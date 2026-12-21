@@ -1,0 +1,107 @@
+# Rust migration plan
+
+This fork is being converted to Rust in phases. This document records the
+target, the order of work, and what "full Rust" means here, so each phase can
+be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
+first ported module; the application still runs the existing JavaScript/Vue
+code unchanged.
+
+## Inventory (measured 2026-12-22, branch `development`)
+
+| Area | Files | Lines |
+| --- | ---: | ---: |
+| JavaScript (`.js`) | 1,147 | 234,349 |
+| Vue components (`.vue`) | 359 | 160,530 |
+| CSS (`.css`) | 228 | 51,719 |
+| SCSS (`.scss`) | — | 8,983 |
+| ESM scripts/tests (`.mjs`) | 1,311 | — |
+| Java (Android, `.java`) | 247 | — |
+| Swift (iOS/tvOS, `.swift`) | 42 | — |
+
+Roughly 395,000 lines of JavaScript and Vue are the migration surface, plus
+the native Android and iOS shells. Nobody ports that in one step; the phases
+below keep the app working at every point.
+
+## Target architecture
+
+- **Tauri 2** replaces Electron/Capacitor as the application shell on
+  desktop and mobile.
+- **Leptos** (Rust compiled to WebAssembly) replaces the Vue renderer.
+- **Rust core crates** under `rust/crates/` hold platform-independent logic:
+  parsing, data models, storage, networking, and eventually the extractor.
+  The core must not depend on Tauri or Leptos, so it stays unit-testable and
+  reusable from any shell.
+- No external dependencies in the core unless a phase proves one is needed.
+
+## Phases
+
+1. **Foundation + OPML (this branch).** Cargo workspace in `rust/`, the
+   `opentubex-core` crate, a port of `src/renderer/helpers/opml.js`
+   (`parse_opml_feeds`, `get_opml_youtube_channel_id`, `build_opml`) with the
+   six JavaScript unit tests mirrored as Rust parity tests, and path-filtered
+   Rust CI. Nothing in the running app changes.
+2. **Pure logic modules.** Port self-contained renderer helpers and data
+   models (settings, profiles, playlists, history shapes) the same way:
+   JavaScript tests first, Rust parity tests, no behavior change.
+3. **Storage and data layer.** Rust ownership of the local databases and
+   import/export formats, reading existing user data in place. Migration of
+   user data must be lossless and reversible until proven.
+4. **Networking and API backends.** Invidious/local API clients in Rust,
+   behind the same interfaces the renderer already uses.
+5. **Tauri shell.** A Tauri 2 shell that hosts the existing renderer first,
+   so packaging, updates, and platform integration are proven before the UI
+   is rewritten.
+6. **Leptos renderer.** Screen by screen, starting with simple list views.
+   The Vue renderer stays shippable until parity is reached.
+7. **Player and extractor last.** Playback (Shaka today), the Innertube
+   extractor, PO-token/BotGuard handling, SABR, downloads, and casting are
+   the highest-risk parts and move only after everything around them is
+   stable in Rust. Some pieces may need a JavaScript bridge for a long time;
+   that is a deliberate, documented exception, not a failure.
+
+## Risks
+
+- **Player:** Shaka Player has no Rust equivalent. A Rust player means
+  building on platform media stacks or keeping a web player inside the
+  WebView. Decide with a prototype, not on paper.
+- **PO token / BotGuard:** attestation currently relies on running Google's
+  JavaScript. A pure Rust replacement may not be possible; plan for a
+  sandboxed JS bridge and treat removing it as a stretch goal.
+- **User data:** subscriptions, history, playlists, and settings must
+  survive every phase. Each data-touching phase ships with round-trip tests
+  against real export formats (OPML first) before it touches live data.
+- **Platforms:** Android (Java/Capacitor) and iOS/tvOS (Swift) shells are
+  separate codebases. Tauri mobile support must be verified per platform
+  before promising parity there.
+- **Upstream drift:** see below.
+
+## Upstream policy during the transition
+
+- `development` keeps tracking upstream OpenTubeX as today; the Rust work
+  lives on its own branches (`rust-foundation`, then one branch per phase)
+  and merges only when a phase is complete and tested.
+- Ported modules record the JavaScript file they came from. When upstream
+  changes a ported file, the Rust port and its parity tests are updated in
+  the same change that merges the upstream commit.
+- The JavaScript originals are deleted only when the Rust replacement is
+  wired into the running app and covered by the same tests. Until then both
+  exist, and the JavaScript one is authoritative.
+
+## What "full Rust" means
+
+Full Rust is reached when: the shell is Tauri, the renderer is Leptos/WASM,
+all first-party logic lives in Rust crates, and the JavaScript/Vue sources
+are removed. Documented bridges for third-party JavaScript that cannot be
+replaced (for example BotGuard attestation, if it proves impossible in Rust)
+are listed here as exceptions with reasons. Anything short of that is a
+phase, and phases are reported as phases, not as "full Rust done".
+
+## Working rules
+
+- Smallest complete change per phase; no drive-by refactors of the
+  JavaScript app.
+- Every ported module carries parity tests mirroring the JavaScript tests.
+- Rust CI (`.github/workflows/rust.yml`) runs `cargo fmt --check`,
+  `cargo clippy -- -D warnings`, and `cargo test`, only when `rust/**`
+  changes.
+- Toolchain is pinned in `rust/rust-toolchain.toml`.
