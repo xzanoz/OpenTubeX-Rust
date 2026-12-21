@@ -21,8 +21,11 @@ jobs:
         working-directory: rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Reads the pinned toolchain and components from rust/rust-toolchain.toml
-      - uses: dtolnay/rust-toolchain@master
+      # Pinned to match rust/rust-toolchain.toml; dtolnay/rust-toolchain
+      # does not read that file, it needs the toolchain named in the ref.
+      - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          components: clippy, rustfmt
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
