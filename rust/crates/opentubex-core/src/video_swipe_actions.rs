@@ -76,7 +76,7 @@ pub fn queue_swipe_action(
         |item: &SwipeQueueItem| videos.iter().any(|video| matches_video(&item.video, video));
     let queued: Vec<&SwipeQueueItem> = queue.iter().filter(|&item| matches(item)).collect();
     let remove = if action_id == "playNext" {
-        queue.first().is_some_and(&matches)
+        queue.first().is_some_and(matches)
     } else {
         !queued.is_empty()
     };
