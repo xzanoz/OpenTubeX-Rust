@@ -413,16 +413,14 @@ fn escape_xml(value: &str) -> String {
 /// Write a subscription list that other apps can import. The feeds are
 /// wrapped in one outline named `title`.
 pub fn build_opml(title: &str, feeds: &[OpmlFeed]) -> String {
-    let outlines: String = feeds
-        .iter()
-        .map(|feed| {
-            let name = escape_xml(feed.title.as_deref().unwrap_or_default());
-            format!(
-                "<outline text=\"{name}\" title=\"{name}\" type=\"rss\" xmlUrl=\"{}\"/>",
-                escape_xml(&feed.xml_url)
-            )
-        })
-        .collect();
+    let mut outlines = String::new();
+    for feed in feeds {
+        let name = escape_xml(feed.title.as_deref().unwrap_or_default());
+        outlines.push_str(&format!(
+            "<outline text=\"{name}\" title=\"{name}\" type=\"rss\" xmlUrl=\"{}\"/>",
+            escape_xml(&feed.xml_url)
+        ));
+    }
     let wrapper = escape_xml(title);
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<opml version=\"1.1\"><head><title>{wrapper}</title></head><body><outline text=\"{wrapper}\" title=\"{wrapper}\">{outlines}</outline></body></opml>\n"
