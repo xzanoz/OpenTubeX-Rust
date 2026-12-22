@@ -8,9 +8,12 @@
 //! source. Primary keys keep strings and numbers as native SQLite
 //! values, so `'5'` and `5` stay distinct like in NeDB.
 
+pub mod backup;
 pub mod children;
 pub mod crud;
+pub mod datastores;
 pub mod legacy;
+pub mod migrate;
 pub mod query;
 
 use std::path::Path;
@@ -205,7 +208,7 @@ impl DocStore {
         let value = self
             .conn
             .query_row(
-                "SELECT value FROM meta WHERE key = ?",
+                "SELECT CAST(value AS TEXT) FROM meta WHERE key = ?",
                 params![key],
                 |row| row.get::<_, Option<String>>(0),
             )
@@ -255,6 +258,65 @@ impl DocStore {
             docs.push(row?);
         }
         Ok(docs)
+    }
+    /// Records the hash of a legacy document as imported.
+    pub fn set_legacy_base(&self, id: &DocId, hash: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO legacy_base (id, hash) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET hash = excluded.hash",
+            params![id, hash],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets one legacy base hash.
+    pub fn remove_legacy_base(&self, id: &DocId) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM legacy_base WHERE id = ?", params![id])?;
+        Ok(())
+    }
+
+    /// Every legacy base hash, with ids mapped like [`Self::all_docs`].
+    pub fn all_legacy_base(&self) -> Result<Vec<(DocId, String)>> {
+        let mut stmt = self.conn.prepare("SELECT id, hash FROM legacy_base")?;
+        let rows = stmt.query_map([], |row| {
+            let id = match row.get_ref(0)? {
+                rusqlite::types::ValueRef::Text(text) => {
+                    DocId::Text(String::from_utf8_lossy(text).into_owned())
+                }
+                rusqlite::types::ValueRef::Integer(number) => DocId::Number(number as f64),
+                rusqlite::types::ValueRef::Real(number) => DocId::Number(number),
+                _ => {
+                    return Err(rusqlite::Error::InvalidColumnType(
+                        0,
+                        "id".to_owned(),
+                        rusqlite::types::Type::Blob,
+                    ))
+                }
+            };
+            Ok((id, row.get::<_, String>(1)?))
+        })?;
+        let mut base = Vec::new();
+        for row in rows {
+            base.push(row?);
+        }
+        Ok(base)
+    }
+
+    /// Removes one `meta` value.
+    pub fn remove_meta(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?", params![key])?;
+        Ok(())
+    }
+
+    /// Empties every table in one transaction, for a legacy re-import.
+    pub fn clear_all(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "DELETE FROM docs; DELETE FROM children; DELETE FROM meta; DELETE FROM legacy_base;",
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 }
 
