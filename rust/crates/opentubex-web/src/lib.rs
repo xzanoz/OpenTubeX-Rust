@@ -8,6 +8,7 @@
 
 pub mod app;
 pub mod components;
+pub mod data;
 pub mod model;
 pub mod player;
 pub mod screens;
