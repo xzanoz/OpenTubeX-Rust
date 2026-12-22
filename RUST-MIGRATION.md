@@ -72,6 +72,14 @@ below keep the app working at every point.
    target, the thin JS bridge for the player, extractor, and PO token,
    how to build and run it, the AGPL-3.0-or-later license, and the
    OpenTubeX/FreeTube fork origin, which stays credited.
+9. **Periodic upstream update schedule, after the port.** Decision by Zan,
+   2026-12-22: once the Rust port is finished and working normally, set up
+   a recurring schedule that watches upstream OpenTubeX releases, assesses
+   which changes matter, and ports the selected fixes and features to Rust
+   batch by batch with parity tests, verified the same way as the port
+   itself (cargo fmt/clippy/test, CI, and the browser gate for web-facing
+   changes). The schedule is created only after the port is done; no cron
+   or other recurring job is created for this during the port.
 
 ## Risks
 
@@ -135,3 +143,8 @@ short of it is a phase, and phases are reported as phases, not as
   browser, and it must cover the Tauri 2 + Leptos/WASM target, the thin
   JS bridge, build and run instructions, AGPL-3.0-or-later, and the
   OpenTubeX/FreeTube fork origin.
+- **Upstream update schedule (Zan, 22 Dec 2026):** after the port is
+  finished and working normally, prepare a recurring schedule to watch
+  upstream OpenTubeX releases, assess important changes, and port
+  selected fixes and features to Rust batch by batch with parity tests.
+  Do not create the cron or any recurring job for this before then.
