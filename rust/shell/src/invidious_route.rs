@@ -1,0 +1,554 @@
+//! Allowlist for the shell's `invidious_get` command.
+//!
+//! The renderer names a route (`search?q=...`, `channels/<id>/videos`,
+//! `playlists/<id>`, `videos/<id>`, plus the older `popular` and
+//! `search/suggestions`); anything else is rejected here instead of
+//! being forwarded to the instance. Pure `std` so the validation can
+//! be unit-tested without the platform webview libraries.
+
+/// A validated Invidious request. Search fields already hold the
+/// values `InvidiousClient::get_search_results` expects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    Popular,
+    Suggestions {
+        query: String,
+    },
+    Search {
+        query: String,
+        page: u32,
+        prioritize: String,
+        time: String,
+        duration: String,
+        result_type: String,
+        features: Vec<String>,
+    },
+    Video {
+        id: String,
+    },
+    Channel {
+        id: String,
+    },
+    ChannelTab {
+        id: String,
+        tab: Tab,
+        continuation: Option<String>,
+        sort_by: Option<String>,
+    },
+    Playlist {
+        id: String,
+        page: Option<u32>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Videos,
+    Shorts,
+    Streams,
+    Playlists,
+}
+
+const MAX_QUERY_CHARS: usize = 500;
+const MAX_CONTINUATION_LEN: usize = 512;
+
+/// Parses `path` (with an optional `?key=value&...` suffix) and the
+/// separate `query` argument (the search text for `search` and
+/// `search/suggestions` when `q` is not in the path).
+pub fn parse_route(path: Option<&str>, query: Option<&str>) -> Result<Route, String> {
+    if let Some(query) = query {
+        check_text(query)?;
+    }
+    let raw = path.unwrap_or("popular");
+    check_text(raw)?;
+    if raw.contains('\\') || raw.contains('#') {
+        return Err(format!("unsupported Invidious path: {raw}"));
+    }
+    let (path_part, params) = match raw.split_once('?') {
+        Some((path_part, query_string)) => (path_part, parse_params(query_string)?),
+        None => (raw, Vec::new()),
+    };
+    // At most one leading and one trailing slash; `//host/...` keeps an
+    // empty first segment and is rejected below, as is any `://`.
+    let trimmed = path_part
+        .strip_prefix('/')
+        .unwrap_or(path_part)
+        .strip_suffix('/')
+        .unwrap_or_else(|| path_part.strip_prefix('/').unwrap_or(path_part));
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    let params = Params(params);
+
+    let route = match segments.as_slice() {
+        ["popular"] => {
+            params.only(&[])?;
+            Route::Popular
+        }
+        ["search", "suggestions"] => {
+            params.only(&["q"])?;
+            Route::Suggestions {
+                query: search_text(&params, query)?,
+            }
+        }
+        ["search"] => {
+            params.only(&["q", "page", "sort", "date", "duration", "type", "features"])?;
+            Route::Search {
+                query: search_text(&params, query)?,
+                page: params.page()?.unwrap_or(1),
+                prioritize: match params.choice(
+                    "sort",
+                    &["relevance", "rating", "upload_date", "view_count", "views"],
+                )? {
+                    Some("views") => "popularity".to_string(),
+                    Some(sort) => sort.to_string(),
+                    None => "relevance".to_string(),
+                },
+                time: params
+                    .choice("date", &["hour", "today", "week", "month", "year"])?
+                    .unwrap_or_default()
+                    .to_string(),
+                duration: match params.choice(
+                    "duration",
+                    &[
+                        "short",
+                        "medium",
+                        "long",
+                        "under_three_mins",
+                        "three_to_twenty_mins",
+                        "over_twenty_mins",
+                    ],
+                )? {
+                    Some("short") => "under_three_mins".to_string(),
+                    Some("medium") => "three_to_twenty_mins".to_string(),
+                    Some("long") => "over_twenty_mins".to_string(),
+                    Some(duration) => duration.to_string(),
+                    None => String::new(),
+                },
+                result_type: params
+                    .choice(
+                        "type",
+                        &["all", "video", "playlist", "channel", "movie", "show"],
+                    )?
+                    .unwrap_or("all")
+                    .to_string(),
+                features: params.features()?,
+            }
+        }
+        ["videos", id] => {
+            params.only(&[])?;
+            Route::Video {
+                id: check_id(id, 64)?,
+            }
+        }
+        ["channels", id] => {
+            params.only(&[])?;
+            Route::Channel {
+                id: check_id(id, 64)?,
+            }
+        }
+        ["channels", id, tab] => {
+            params.only(&["continuation", "sort_by"])?;
+            let tab = match *tab {
+                "videos" => Tab::Videos,
+                "shorts" => Tab::Shorts,
+                "streams" | "live" => Tab::Streams,
+                "playlists" => Tab::Playlists,
+                _ => return Err(format!("unsupported Invidious path: {raw}")),
+            };
+            Route::ChannelTab {
+                id: check_id(id, 64)?,
+                tab,
+                continuation: params.continuation()?,
+                sort_by: params
+                    .choice("sort_by", &["newest", "oldest", "popular"])?
+                    .map(str::to_string),
+            }
+        }
+        ["playlists", id] => {
+            params.only(&["page"])?;
+            Route::Playlist {
+                id: check_id(id, 128)?,
+                page: params.page()?,
+            }
+        }
+        _ => return Err(format!("unsupported Invidious path: {raw}")),
+    };
+    // The separate query argument only means something for search text.
+    if query.is_some() && !matches!(route, Route::Search { .. } | Route::Suggestions { .. }) {
+        return Err("query is only supported for search".to_string());
+    }
+    Ok(route)
+}
+
+/// Validates the instance base URL: http(s), a host, no userinfo,
+/// query, fragment, whitespace, or `..` path segment. A path prefix
+/// (instance served under a subpath) stays allowed.
+pub fn check_instance(instance: &str) -> Result<&str, String> {
+    let instance = instance.trim().trim_end_matches('/');
+    check_text(instance)?;
+    let rest = instance
+        .strip_prefix("https://")
+        .or_else(|| instance.strip_prefix("http://"))
+        .ok_or_else(|| format!("invalid Invidious instance: {instance}"))?;
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, path),
+        None => (rest, ""),
+    };
+    if authority.is_empty()
+        || authority.contains('@')
+        || instance.contains(['?', '#', '\\'])
+        || instance.chars().any(char::is_whitespace)
+        || path
+            .split('/')
+            .any(|segment| segment == ".." || segment.is_empty() && !path.is_empty())
+    {
+        return Err(format!("invalid Invidious instance: {instance}"));
+    }
+    Ok(instance)
+}
+
+fn check_text(text: &str) -> Result<(), String> {
+    if text.chars().any(char::is_control) {
+        return Err("control characters are not allowed".to_string());
+    }
+    Ok(())
+}
+
+/// YouTube ids (video, channel, playlist) are `[A-Za-z0-9_-]`; that
+/// alone excludes `..`, `/`, `%`, `:`, and every scheme/host trick.
+fn check_id(id: &str, max_len: usize) -> Result<String, String> {
+    if id.is_empty()
+        || id.len() > max_len
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!("invalid Invidious id: {id}"));
+    }
+    Ok(id.to_string())
+}
+
+fn check_query_text(query: &str) -> Result<String, String> {
+    check_text(query)?;
+    let query = query.trim();
+    if query.is_empty() || query.chars().count() > MAX_QUERY_CHARS {
+        return Err("query must be 1 to 500 characters".to_string());
+    }
+    Ok(query.to_string())
+}
+
+fn search_text(params: &Params, query: Option<&str>) -> Result<String, String> {
+    let from_path = params.get("q");
+    let text = match (from_path, query) {
+        (Some(a), Some(b)) if a != b => {
+            return Err("conflicting query values".to_string());
+        }
+        (Some(a), _) => a,
+        (None, Some(b)) => b,
+        (None, None) => return Err("query is required for search".to_string()),
+    };
+    check_query_text(text)
+}
+
+/// Decoded `key=value` pairs; duplicate keys are rejected.
+struct Params(Vec<(String, String)>);
+
+impl Params {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Rejects parameters outside `allowed` for this route.
+    fn only(&self, allowed: &[&str]) -> Result<(), String> {
+        for (name, _) in &self.0 {
+            if !allowed.contains(&name.as_str()) {
+                return Err(format!("unsupported Invidious parameter: {name}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn choice(&self, key: &str, allowed: &[&str]) -> Result<Option<&str>, String> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(value) if allowed.contains(&value) => Ok(Some(value)),
+            Some(value) => Err(format!("unsupported {key} value: {value}")),
+        }
+    }
+
+    fn page(&self) -> Result<Option<u32>, String> {
+        match self.get("page") {
+            None => Ok(None),
+            Some(value)
+                if !value.is_empty()
+                    && value.len() <= 4
+                    && value.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                let page: u32 = value.parse().map_err(|_| "invalid page".to_string())?;
+                if page == 0 {
+                    return Err("page must start at 1".to_string());
+                }
+                Ok(Some(page))
+            }
+            Some(_) => Err("invalid page".to_string()),
+        }
+    }
+
+    fn features(&self) -> Result<Vec<String>, String> {
+        const ALLOWED: &[&str] = &[
+            "hd",
+            "subtitles",
+            "creative_commons",
+            "3d",
+            "live",
+            "4k",
+            "360",
+            "location",
+            "hdr",
+            "vr180",
+        ];
+        match self.get("features") {
+            None | Some("") => Ok(Vec::new()),
+            Some(value) => value
+                .split(',')
+                .map(|feature| {
+                    if ALLOWED.contains(&feature) {
+                        Ok(feature.to_string())
+                    } else {
+                        Err(format!("unsupported features value: {feature}"))
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn continuation(&self) -> Result<Option<String>, String> {
+        match self.get("continuation") {
+            None => Ok(None),
+            Some(value)
+                if !value.is_empty()
+                    && value.len() <= MAX_CONTINUATION_LEN
+                    && !value.contains("..")
+                    && value.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '=' | '.')
+                    }) =>
+            {
+                Ok(Some(value.to_string()))
+            }
+            Some(_) => Err("invalid continuation".to_string()),
+        }
+    }
+}
+
+fn parse_params(query_string: &str) -> Result<Vec<(String, String)>, String> {
+    let mut params: Vec<(String, String)> = Vec::new();
+    if query_string.is_empty() {
+        return Ok(params);
+    }
+    for pair in query_string.split('&') {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("unsupported Invidious parameter: {pair}"))?;
+        let key = decode(key)?;
+        let value = decode(value)?;
+        check_text(&key)?;
+        check_text(&value)?;
+        if params.iter().any(|(name, _)| *name == key) {
+            return Err(format!("duplicate Invidious parameter: {key}"));
+        }
+        params.push((key, value));
+    }
+    Ok(params)
+}
+
+/// `application/x-www-form-urlencoded` decoding: `+` is a space,
+/// `%XX` a byte; invalid escapes and non-UTF-8 are rejected.
+fn decode(value: &str) -> Result<String, String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let hex = bytes
+                    .get(index + 1..index + 3)
+                    .ok_or("invalid percent escape")?;
+                let hex = std::str::from_utf8(hex).map_err(|_| "invalid percent escape")?;
+                out.push(u8::from_str_radix(hex, 16).map_err(|_| "invalid percent escape")?);
+                index += 2;
+            }
+            byte => out.push(byte),
+        }
+        index += 1;
+    }
+    String::from_utf8(out).map_err(|_| "parameter is not valid UTF-8".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_allowlisted_routes() {
+        assert_eq!(parse_route(None, None), Ok(Route::Popular));
+        assert_eq!(parse_route(Some("popular"), None), Ok(Route::Popular));
+        assert_eq!(
+            parse_route(Some("videos/dQw4w9WgXcQ"), None),
+            Ok(Route::Video {
+                id: "dQw4w9WgXcQ".to_string()
+            })
+        );
+        assert_eq!(
+            parse_route(Some("/channels/UCabc-123_x/"), None),
+            Ok(Route::Channel {
+                id: "UCabc-123_x".to_string()
+            })
+        );
+        for (name, tab) in [
+            ("videos", Tab::Videos),
+            ("shorts", Tab::Shorts),
+            ("streams", Tab::Streams),
+            ("live", Tab::Streams),
+            ("playlists", Tab::Playlists),
+        ] {
+            assert_eq!(
+                parse_route(
+                    Some(&format!("channels/UCabc/{name}?sort_by=popular")),
+                    None
+                ),
+                Ok(Route::ChannelTab {
+                    id: "UCabc".to_string(),
+                    tab,
+                    continuation: None,
+                    sort_by: Some("popular".to_string()),
+                })
+            );
+        }
+        assert_eq!(
+            parse_route(Some("playlists/PLabc123?page=2"), None),
+            Ok(Route::Playlist {
+                id: "PLabc123".to_string(),
+                page: Some(2)
+            })
+        );
+        assert_eq!(
+            parse_route(Some("search/suggestions"), Some("lofi")),
+            Ok(Route::Suggestions {
+                query: "lofi".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn accepts_search_with_filters() {
+        assert_eq!(
+            parse_route(
+                Some("search?q=lofi+beats%20mix&page=2&sort=views&date=week&duration=short&type=video&features=hd,subtitles"),
+                None
+            ),
+            Ok(Route::Search {
+                query: "lofi beats mix".to_string(),
+                page: 2,
+                prioritize: "popularity".to_string(),
+                time: "week".to_string(),
+                duration: "under_three_mins".to_string(),
+                result_type: "video".to_string(),
+                features: vec!["hd".to_string(), "subtitles".to_string()],
+            })
+        );
+        // Query argument form, defaults for the rest.
+        assert_eq!(
+            parse_route(Some("search"), Some("kucing")),
+            Ok(Route::Search {
+                query: "kucing".to_string(),
+                page: 1,
+                prioritize: "relevance".to_string(),
+                time: String::new(),
+                duration: String::new(),
+                result_type: "all".to_string(),
+                features: Vec::new(),
+            })
+        );
+        assert!(matches!(
+            parse_route(
+                Some("channels/UCabc/videos?continuation=abc-DEF_123="),
+                None
+            ),
+            Ok(Route::ChannelTab {
+                continuation: Some(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_escapes_and_other_hosts() {
+        for path in [
+            "../videos/abc",
+            "videos/../channels/UCabc",
+            "videos/%2e%2e%2fchannels",
+            "channels/..%2f..%2fetc",
+            "https://evil.example/videos/abc",
+            "//evil.example/videos/abc",
+            "videos/https://evil.example",
+            "channels/UCabc/../../playlists/PLabc",
+            "videos/abc\\def",
+            "videos/abc#fragment",
+            "videos/",
+            "videos",
+            "channels/",
+            "playlists",
+            "channels/UCabc/community",
+            "channels/UCabc/search",
+            "comments/abc",
+            "trending",
+            "",
+            "search",
+            "search?q=",
+            "search?q=%00",
+            "search?q=ok&q=again",
+            "search?q=ok&page=0",
+            "search?q=ok&page=-1",
+            "search?q=ok&sort=random",
+            "search?q=ok&fields=title",
+            "videos/abc?fields=title",
+            "channels/UCabc/videos?continuation=../x",
+            "channels/UCabc/videos?sort_by=random",
+            "playlists/PLabc?page=10000",
+        ] {
+            assert!(parse_route(Some(path), None).is_err(), "accepted {path:?}");
+        }
+        assert!(parse_route(Some("videos/abc"), Some("query")).is_err());
+        assert!(parse_route(Some("search?q=a"), Some("b")).is_err());
+        assert!(parse_route(Some("search"), Some("bad\u{7}query")).is_err());
+        assert!(parse_route(Some("videos/abc\u{1f}"), None).is_err());
+    }
+
+    #[test]
+    fn instance_validation() {
+        assert_eq!(
+            check_instance("https://invidious.example/"),
+            Ok("https://invidious.example")
+        );
+        assert_eq!(
+            check_instance("http://localhost:3000/invidious"),
+            Ok("http://localhost:3000/invidious")
+        );
+        for instance in [
+            "invidious.example",
+            "ftp://invidious.example",
+            "https://",
+            "https://user@invidious.example",
+            "https://invidious.example?x=1",
+            "https://invidious.example#frag",
+            "https://invidious.example/../etc",
+            "https://invidious .example",
+            "javascript:alert(1)",
+        ] {
+            assert!(check_instance(instance).is_err(), "accepted {instance:?}");
+        }
+    }
+}

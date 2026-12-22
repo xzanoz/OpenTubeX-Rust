@@ -13,10 +13,13 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use opentubex_net::http::UreqTransport;
-use opentubex_net::invidious::InvidiousClient;
+use opentubex_net::invidious::{InvidiousClient, SearchSettings};
 use opentubex_storage::datastores::{open_datastore, OpenedDatastore};
 use opentubex_storage::{Doc, DocId};
 use serde_json::Value;
+
+mod invidious_route;
+use invidious_route::{check_instance, parse_route, Route, Tab};
 
 struct AppState {
     data_dir: PathBuf,
@@ -124,10 +127,13 @@ fn datastore_remove(
 }
 
 /// Read-only Invidious calls for the renderer, allowlisted by `path`:
-/// `"popular"` (the default), `"search/suggestions"` with `query`, and
-/// `"videos/<videoId>"`. Anything else is rejected instead of being
-/// forwarded to the instance. The blocking transport runs off the
-/// main thread.
+/// `"popular"` (the default), `"search?q=..."` and
+/// `"search/suggestions"` (search text in `q` or the `query`
+/// argument), `"videos/<videoId>"`, `"channels/<channelId>"` with an
+/// optional `videos`/`shorts`/`streams`/`playlists` tab, and
+/// `"playlists/<playlistId>"`. Anything else is rejected instead of
+/// being forwarded to the instance; see `invidious_route`. The
+/// blocking transport runs off the main thread.
 #[tauri::command]
 async fn invidious_get(
     instance: String,
@@ -146,34 +152,62 @@ fn invidious_get_blocking(
     path: Option<&str>,
     query: Option<&str>,
 ) -> Result<Value, String> {
-    let instance = instance.trim().trim_end_matches('/');
-    if !(instance.starts_with("https://") || instance.starts_with("http://"))
-        || instance.chars().any(char::is_whitespace)
-    {
-        return Err(format!("invalid Invidious instance: {instance}"));
-    }
+    let instance = check_instance(instance)?;
+    let route = parse_route(path, query)?;
     let client = InvidiousClient::new(UreqTransport::new(), instance);
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or(0);
-    let result = match path.unwrap_or("popular").trim_matches('/') {
-        "popular" => client.get_popular_feed(now_ms).map(Value::Array),
-        "search/suggestions" => {
-            let query = query.ok_or("query is required for search/suggestions")?;
-            client.get_search_suggestions(query)
+    let result = match route {
+        Route::Popular => client.get_popular_feed(now_ms).map(Value::Array),
+        Route::Suggestions { query } => client.get_search_suggestions(&query),
+        Route::Search {
+            query,
+            page,
+            prioritize,
+            time,
+            duration,
+            result_type,
+            features,
+        } => {
+            let settings = SearchSettings {
+                prioritize,
+                time,
+                duration,
+                result_type,
+                features,
+            };
+            client
+                .get_search_results(&query, page, &settings, now_ms)
+                .map(|results| Value::Array(results.results.unwrap_or_default()))
         }
-        path => match path.strip_prefix("videos/") {
-            Some(video_id)
-                if !video_id.is_empty()
-                    && video_id
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') =>
-            {
-                client.get_video_information(video_id)
+        Route::Video { id } => client.get_video_information(&id),
+        Route::Channel { id } => client.get_channel_info(&id),
+        Route::ChannelTab {
+            id,
+            tab,
+            continuation,
+            sort_by,
+        } => match tab {
+            Tab::Videos => client.get_channel_videos(
+                &id,
+                sort_by.as_deref(),
+                continuation.as_deref(),
+                false,
+                now_ms,
+            ),
+            Tab::Shorts => {
+                client.get_channel_shorts(&id, sort_by.as_deref(), continuation.as_deref())
             }
-            _ => return Err(format!("unsupported Invidious path: {path}")),
+            Tab::Streams => {
+                client.get_channel_live(&id, sort_by.as_deref(), continuation.as_deref(), now_ms)
+            }
+            Tab::Playlists => {
+                client.get_channel_playlists(&id, sort_by.as_deref(), continuation.as_deref())
+            }
         },
+        Route::Playlist { id, page } => client.get_playlist_info(&id, page, now_ms),
     };
     result.map_err(|e| e.to_string())
 }

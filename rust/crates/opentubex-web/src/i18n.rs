@@ -12,6 +12,11 @@
 
 use std::collections::BTreeMap;
 
+/// Pure loader from locale code + YAML texts to a fallback-chained
+/// [`Locale`]; the shell fetches the texts (see `locale_load`).
+#[path = "locale_load.rs"]
+pub mod locale_load;
+
 /// Locale used when a message is missing everywhere else.
 pub const DEFAULT_LOCALE: &str = "en-US";
 
