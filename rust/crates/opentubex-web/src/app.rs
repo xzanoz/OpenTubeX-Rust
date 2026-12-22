@@ -5,12 +5,16 @@
 //! shell supplies storage). Parameterized routes (search, channel,
 //! playlist, watch) fetch their document from the configured
 //! Invidious instance (`defaultInvidiousInstance` setting): through
-//! the Tauri shell's allowlisted `invidious_get` command for watch
-//! when running in Tauri, otherwise with web `fetch` against
+//! the Tauri shell's allowlisted `invidious_get` command when
+//! running in Tauri (its allowlist covers search, channels,
+//! playlists, and videos), otherwise with web `fetch` against
 //! [`crate::data::route_api_urls`]. Each shows loading, error, and
 //! empty states instead of invented content; the last fetched
 //! route is cached so re-renders and subscribe toggles do not
-//! refetch.
+//! refetch. The chosen locale's real YAML is fetched from
+//! `static/locales/` in the background and swapped in when it
+//! arrives; until then (or if the fetch fails) the built-in tables
+//! render, so locale loading never blocks the first paint.
 //!
 //! Two Vue routes collapse in `parse_route`: `/settings`, `/about`,
 //! and `/downloads` all parse as [`Route::RedirectRoot`] because the
@@ -315,19 +319,23 @@ fn start_route_fetch(key: String, route: Route, instance: String, cache: RouteFe
             )));
         }
     });
-    // Watch goes through the Tauri shell command when present: it
-    // is the one parameterized path its allowlist already covers
-    // (`videos/<id>`). Search/channel/playlist fetch the instance
-    // directly until the shell allowlist grows those paths.
-    let done = if let Route::Watch { id } = &route {
-        match tauri_invidious_video(&instance, id, done) {
-            // Taken by the shell command.
-            None => return,
-            Some(done) => done,
+    // In Tauri every parameterized route goes through the shell
+    // command (its allowlist covers search/channels/playlists/
+    // videos); the plain web fetches the instance directly.
+    let paths = invidious_shell_paths(&route);
+    if !paths.is_empty() {
+        if let Some(core) = tauri_core() {
+            tauri_invidious_all(
+                core,
+                instance,
+                paths,
+                Box::new(move |result| {
+                    done(result.and_then(|docs| merge_route_documents(&route, docs)));
+                }),
+            );
+            return;
         }
-    } else {
-        done
-    };
+    }
     let urls = route_api_urls(&instance, &route);
     fetch_urls(
         urls,
@@ -358,15 +366,15 @@ mod promise {
 
     pub type Done = Box<dyn FnOnce(Result<serde_json::Value, String>)>;
 
-    /// A `Done` both promise branches can hold; whichever fires
+    /// A callback both promise branches can hold; whichever fires
     /// first takes it, the other finds nothing.
-    pub type SharedDone = std::rc::Rc<std::cell::RefCell<Option<Done>>>;
+    pub type SharedDone<T> = std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce(T)>>>>;
 
-    pub fn share(done: Done) -> SharedDone {
+    pub fn share<T>(done: Box<dyn FnOnce(T)>) -> SharedDone<T> {
         std::rc::Rc::new(std::cell::RefCell::new(Some(done)))
     }
 
-    pub fn finish(done: &SharedDone, result: Result<serde_json::Value, String>) {
+    pub fn finish<T>(done: &SharedDone<T>, result: T) {
         if let Some(done) = done.borrow_mut().take() {
             done(result);
         }
@@ -442,11 +450,13 @@ mod promise {
     }
 }
 
-/// GETs one API URL as JSON. A non-OK status still parses the body
-/// (Invidious reports errors there); only a body without an `error`
-/// field turns the status itself into the error.
+/// GETs `url` and reads the body with `response[method]()` (`json`
+/// or `text`), handing back the HTTP status and the raw body value.
 #[cfg(target_arch = "wasm32")]
-fn fetch_json(url: String, done: promise::Done) {
+type BodyDone = Box<dyn FnOnce(Result<(i64, wasm_bindgen::JsValue), String>)>;
+
+#[cfg(target_arch = "wasm32")]
+fn fetch_body(url: String, method: &'static str, done: BodyDone) {
     use wasm_bindgen::JsValue;
     let done = promise::share(done);
     let Some(window) = leptos::web_sys::window() else {
@@ -468,27 +478,20 @@ fn fetch_json(url: String, done: promise::Done) {
             let status = promise::get(&response, "status")
                 .and_then(|status| status.as_f64())
                 .unwrap_or(0.0) as i64;
-            match promise::call(&response, "json", &[]) {
-                Ok(json_promise) => {
-                    let done_json = done_ok.clone();
+            match promise::call(&response, method, &[]) {
+                Ok(body_promise) => {
+                    let done_body = done_ok.clone();
                     promise::then(
-                        &json_promise,
-                        Box::new(move |json| {
-                            let result = promise::to_json(&json).and_then(|doc| {
-                                if (200..300).contains(&status) || doc.get("error").is_some() {
-                                    Ok(doc)
-                                } else {
-                                    Err(format!("Invidious instance answered HTTP {status}"))
-                                }
-                            });
-                            promise::finish(&done_json, result);
+                        &body_promise,
+                        Box::new(move |body| {
+                            promise::finish(&done_body, Ok((status, body)));
                             JsValue::UNDEFINED
                         }),
                         Box::new(move |error| {
                             promise::finish(
                                 &done_ok,
                                 Err(format!(
-                                    "Invidious instance answered HTTP {status} without JSON: {}",
+                                    "HTTP {status} without a readable body: {}",
                                     promise::error_text(&error)
                                 )),
                             );
@@ -503,7 +506,7 @@ fn fetch_json(url: String, done: promise::Done) {
             promise::finish(
                 &done,
                 Err(format!(
-                    "Could not reach the Invidious instance: {}",
+                    "Could not reach the server: {}",
                     promise::error_text(&error)
                 )),
             );
@@ -511,18 +514,68 @@ fn fetch_json(url: String, done: promise::Done) {
     );
 }
 
+/// GETs one API URL as JSON. A non-OK status still parses the body
+/// (Invidious reports errors there); only a body without an `error`
+/// field turns the status itself into the error.
 #[cfg(target_arch = "wasm32")]
-fn fetch_urls(mut urls: Vec<String>, done: Box<dyn FnOnce(Result<Vec<Value>, String>)>) {
-    if urls.is_empty() {
+fn fetch_json(url: String, done: promise::Done) {
+    fetch_body(
+        url,
+        "json",
+        Box::new(move |result| {
+            done(result.and_then(|(status, json)| {
+                promise::to_json(&json).and_then(|doc| {
+                    if (200..300).contains(&status) || doc.get("error").is_some() {
+                        Ok(doc)
+                    } else {
+                        Err(format!("Invidious instance answered HTTP {status}"))
+                    }
+                })
+            }));
+        }),
+    );
+}
+
+/// GETs one URL as text (locale YAML); a non-OK status is an error,
+/// so a missing locale file never parses as messages.
+#[cfg(target_arch = "wasm32")]
+fn fetch_text(url: String, done: Box<dyn FnOnce(Result<String, String>)>) {
+    fetch_body(
+        url,
+        "text",
+        Box::new(move |result| {
+            done(result.and_then(|(status, body)| {
+                if (200..300).contains(&status) {
+                    body.as_string()
+                        .ok_or_else(|| "response was not text".to_owned())
+                } else {
+                    Err(format!("HTTP {status}"))
+                }
+            }));
+        }),
+    );
+}
+
+/// Runs `fetch_one` over `items` in order, collecting the documents
+/// (channel header before its tab document); first error wins.
+#[cfg(target_arch = "wasm32")]
+fn fetch_all<T: 'static>(
+    mut items: Vec<T>,
+    fetch_one: std::rc::Rc<dyn Fn(T, promise::Done)>,
+    done: Box<dyn FnOnce(Result<Vec<Value>, String>)>,
+) {
+    if items.is_empty() {
         done(Ok(Vec::new()));
         return;
     }
-    let url = urls.remove(0);
-    fetch_json(
-        url,
+    let item = items.remove(0);
+    let next = fetch_one.clone();
+    fetch_one(
+        item,
         Box::new(move |result| match result {
-            Ok(doc) => fetch_urls(
-                urls,
+            Ok(doc) => fetch_all(
+                items,
+                next,
                 Box::new(move |rest| {
                     done(rest.map(|mut docs| {
                         docs.insert(0, doc);
@@ -535,52 +588,152 @@ fn fetch_urls(mut urls: Vec<String>, done: Box<dyn FnOnce(Result<Vec<Value>, Str
     );
 }
 
-/// `window.__TAURI__.core.invoke('invidious_get', {instance, path})`
-/// when running in the Tauri shell. Returns `done` back untouched
-/// on the plain web, where the caller falls back to `fetch`.
 #[cfg(target_arch = "wasm32")]
-fn tauri_invidious_video(
-    instance: &str,
-    video_id: &str,
-    done: promise::Done,
-) -> Option<promise::Done> {
+fn fetch_urls(urls: Vec<String>, done: Box<dyn FnOnce(Result<Vec<Value>, String>)>) {
+    fetch_all(urls, std::rc::Rc::new(fetch_json), done);
+}
+
+/// Shell `invidious_get` arguments `(path, query)` for a
+/// parameterized route, mirroring [`crate::data::route_api_urls`]
+/// in the shell allowlist's spelling: search text rides in the
+/// `query` argument, the live tab is `streams`. Empty for routes
+/// that need no fetch.
+#[cfg(any(target_arch = "wasm32", test))]
+fn invidious_shell_paths(route: &Route) -> Vec<(String, Option<String>)> {
+    match route {
+        Route::Search { query } => vec![("search".to_owned(), Some(query.clone()))],
+        Route::Watch { id } => vec![(format!("videos/{id}"), None)],
+        Route::Playlist { id } => vec![(format!("playlists/{id}"), None)],
+        Route::Channel { id, tab } => {
+            let channel = format!("channels/{id}");
+            let tab_endpoint = match tab.as_deref() {
+                Some("videos") => Some("videos"),
+                Some("shorts") => Some("shorts"),
+                Some("live") => Some("streams"),
+                Some("playlists") => Some("playlists"),
+                _ => None,
+            };
+            match tab_endpoint {
+                Some(endpoint) => vec![
+                    (channel.clone(), None),
+                    (format!("{channel}/{endpoint}"), None),
+                ],
+                None => vec![(channel, None)],
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `window.__TAURI__.core` when running in the Tauri shell (the
+/// shell enables `withGlobalTauri`); `None` on the plain web.
+#[cfg(target_arch = "wasm32")]
+fn tauri_core() -> Option<wasm_bindgen::JsValue> {
     use wasm_bindgen::JsValue;
-    let core = leptos::web_sys::window()
+    leptos::web_sys::window()
         .map(JsValue::from)
         .and_then(|window| promise::get(&window, "__TAURI__"))
         .and_then(|tauri| promise::get(&tauri, "core"))
-        .filter(|core| promise::get(core, "invoke").is_some());
-    let Some(core) = core else {
-        return Some(done);
-    };
-    let args = serde_json::json!({
-        "instance": instance,
-        "path": format!("videos/{video_id}"),
-    });
-    let Ok(args) = leptos::web_sys::js_sys::JSON::parse(&args.to_string()) else {
-        return Some(done);
-    };
-    match promise::call(&core, "invoke", &[JsValue::from_str("invidious_get"), args]) {
-        Ok(promise) => {
-            let done = promise::share(done);
-            let done_ok = done.clone();
-            promise::then(
-                &promise,
-                Box::new(move |json| {
-                    promise::finish(&done_ok, promise::to_json(&json));
-                    JsValue::UNDEFINED
-                }),
-                Box::new(move |error| {
-                    promise::finish(&done, Err(promise::error_text(&error)));
-                }),
-            );
-            None
-        }
-        Err(message) => {
-            done(Err(message));
-            None
-        }
+        .filter(|core| promise::get(core, "invoke").is_some())
+}
+
+/// One `invoke('invidious_get', {instance, path, query})` call.
+#[cfg(target_arch = "wasm32")]
+fn tauri_invidious_all(
+    core: wasm_bindgen::JsValue,
+    instance: String,
+    paths: Vec<(String, Option<String>)>,
+    done: Box<dyn FnOnce(Result<Vec<Value>, String>)>,
+) {
+    use wasm_bindgen::JsValue;
+    let fetch_one = std::rc::Rc::new(
+        move |(path, query): (String, Option<String>), done: promise::Done| {
+            let args = serde_json::json!({
+                "instance": instance,
+                "path": path,
+                "query": query,
+            });
+            let promise = leptos::web_sys::js_sys::JSON::parse(&args.to_string())
+                .map_err(|error| promise::error_text(&error))
+                .and_then(|args| {
+                    promise::call(&core, "invoke", &[JsValue::from_str("invidious_get"), args])
+                });
+            match promise {
+                Ok(promise) => {
+                    let done = promise::share(done);
+                    let done_ok = done.clone();
+                    promise::then(
+                        &promise,
+                        Box::new(move |json| {
+                            promise::finish(&done_ok, promise::to_json(&json));
+                            JsValue::UNDEFINED
+                        }),
+                        Box::new(move |error| {
+                            promise::finish(&done, Err(promise::error_text(&error)));
+                        }),
+                    );
+                }
+                Err(message) => done(Err(message)),
+            }
+        },
+    );
+    fetch_all(paths, fetch_one, done);
+}
+
+/// Resolved locale code plus the YAML URLs to fetch for it:
+/// `en-US.yaml` first, then the chosen locale's file when it is
+/// not English. Resolution runs against the active-locale codes
+/// baked into [`crate::i18n::ACTIVE_LOCALES`], so `id-ID` loads
+/// `id.yaml` and unknown/`system` codes load plain English.
+#[cfg(any(target_arch = "wasm32", test))]
+fn locale_yaml_urls(code: &str) -> (String, Vec<String>) {
+    use crate::i18n::locale_load::{locale_file_name, resolve_locale_code};
+    let available: Vec<String> = crate::i18n::ACTIVE_LOCALES
+        .iter()
+        .map(|code| (*code).to_owned())
+        .collect();
+    let resolved = resolve_locale_code(code, &available);
+    let mut urls = vec![format!(
+        "static/locales/{}",
+        locale_file_name(crate::i18n::DEFAULT_LOCALE)
+    )];
+    if resolved != crate::i18n::DEFAULT_LOCALE {
+        urls.push(format!("static/locales/{}", locale_file_name(&resolved)));
     }
+    (resolved, urls)
+}
+
+/// Fetches the real locale YAML in the background and swaps it in
+/// with [`crate::i18n::set_locale`]. Any failure leaves the
+/// built-in locale rendering; a failed chosen-locale fetch still
+/// applies the real English file. Never blocks the first paint.
+#[cfg(target_arch = "wasm32")]
+fn load_locale_yaml(code: String) {
+    use crate::i18n::locale_load::load_locale;
+    let (resolved, mut urls) = locale_yaml_urls(&code);
+    let english_url = urls.remove(0);
+    // Promise callbacks run outside the reactive owner tree, so
+    // capture it here for `set_locale`'s context lookup.
+    let owner = Owner::current();
+    fetch_text(
+        english_url,
+        Box::new(move |english| {
+            let Ok(english) = english else { return };
+            let apply = move |chosen: Option<String>| {
+                let locale = load_locale(&resolved, &english, chosen.as_deref());
+                match &owner {
+                    Some(owner) => owner.with(|| crate::i18n::set_locale(locale)),
+                    None => crate::i18n::set_locale(locale),
+                };
+            };
+            match urls.into_iter().next() {
+                Some(chosen_url) => {
+                    fetch_text(chosen_url, Box::new(move |chosen| apply(chosen.ok())));
+                }
+                None => apply(None),
+            }
+        }),
+    );
 }
 
 /// Channel tab body from the merged channel document: video rows
@@ -1011,9 +1164,9 @@ pub fn App() -> impl IntoView {
 #[component]
 pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     let data = RwSignal::new(data.unwrap_or_default());
-    // Screen labels read through i18n; until locale YAML files are
-    // loaded by the shell, the built-in en/id tables apply and every
-    // other code falls back to the English labels.
+    // Screen labels read through i18n. The built-in en/id tables
+    // render first; the real locale YAML loads in the background
+    // and swaps in when it arrives (a failed fetch keeps builtin).
     let locale_code = data
         .get_untracked()
         .settings
@@ -1025,6 +1178,8 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         crate::i18n::Locale::builtin(&locale_code)
             .unwrap_or_else(|| crate::i18n::Locale::builtin("en-US").expect("en builtin")),
     );
+    #[cfg(target_arch = "wasm32")]
+    load_locale_yaml(locale_code);
     #[cfg(target_arch = "wasm32")]
     let initial = destination_from_hash(&current_hash());
     #[cfg(not(target_arch = "wasm32"))]
@@ -1176,6 +1331,77 @@ mod tests {
             })),
             "#/search/a%20b"
         );
+    }
+
+    #[test]
+    fn shell_paths_cover_the_parameterized_routes() {
+        // Search text rides in the query argument, not the path.
+        assert_eq!(
+            invidious_shell_paths(&Route::Search {
+                query: "a b&c".into()
+            }),
+            [("search".to_owned(), Some("a b&c".to_owned()))]
+        );
+        assert_eq!(
+            invidious_shell_paths(&Route::Watch { id: "v1".into() }),
+            [("videos/v1".to_owned(), None)]
+        );
+        assert_eq!(
+            invidious_shell_paths(&Route::Playlist { id: "p1".into() }),
+            [("playlists/p1".to_owned(), None)]
+        );
+        // Channel header first, tab document second; live is the
+        // allowlist's `streams`, home/about need no tab document.
+        assert_eq!(
+            invidious_shell_paths(&Route::Channel {
+                id: "c1".into(),
+                tab: Some("live".into())
+            }),
+            [
+                ("channels/c1".to_owned(), None),
+                ("channels/c1/streams".to_owned(), None)
+            ]
+        );
+        assert_eq!(
+            invidious_shell_paths(&Route::Channel {
+                id: "c1".into(),
+                tab: Some("about".into())
+            }),
+            [("channels/c1".to_owned(), None)]
+        );
+        assert!(invidious_shell_paths(&Route::Home).is_empty());
+    }
+
+    #[test]
+    fn locale_yaml_urls_resolve_against_active_locales() {
+        assert_eq!(
+            locale_yaml_urls("id-ID"),
+            (
+                "id".to_owned(),
+                vec![
+                    "static/locales/en-US.yaml".to_owned(),
+                    "static/locales/id.yaml".to_owned()
+                ]
+            )
+        );
+        assert_eq!(
+            locale_yaml_urls("es-AR").1,
+            [
+                "static/locales/en-US.yaml".to_owned(),
+                "static/locales/es-AR.yaml".to_owned()
+            ]
+        );
+        // system/unknown/English load the English file only.
+        for code in ["system", "xx-YY", "en", "en-US", ""] {
+            assert_eq!(
+                locale_yaml_urls(code),
+                (
+                    "en-US".to_owned(),
+                    vec!["static/locales/en-US.yaml".to_owned()]
+                ),
+                "{code:?}"
+            );
+        }
     }
 
     #[test]

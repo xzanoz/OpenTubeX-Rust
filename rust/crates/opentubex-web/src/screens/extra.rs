@@ -3,7 +3,11 @@
 //! ProfileSettings.
 //!
 //! Sources are the matching files under `src/renderer/views/`, plus
-//! `helpers/downloadFilters.js`, `helpers/timestampNotes.js`,
+//! `helpers/downloadFilters.js`, `helpers/downloadActivity.js`,
+//! `helpers/downloadErrors.js`, `helpers/downloadRecording.js`,
+//! `helpers/downloadPlayback.js`, `helpers/player/castSource.js`,
+//! `helpers/player/dlnaSource.js`, the WatchCast, WatchChromecast
+//! and WatchDlnaCast components, `helpers/timestampNotes.js`,
 //! `helpers/watchStatsChannels.js`, `helpers/fileSize.js` and
 //! `helpers/versionDisplay.js` where a view delegates its logic.
 //! Models are local and parsed from `serde_json::Value` documents
@@ -13,7 +17,10 @@
 //! the active locale through `crate::i18n::tr`, with the English
 //! string as fallback. Charts, menus, swipe actions
 //! and windowed lists stay out until their shell state exists; the
-//! numbers behind them are ported as pure functions.
+//! numbers behind them are ported as pure functions. Downloads and
+//! casting stop at that same line: yt-dlp/FFmpeg processes, file
+//! access, receiver discovery and cast sessions are native/shell
+//! work reported through callbacks, never faked here.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -82,8 +89,10 @@ fn matches(query: &str, fields: &[&str]) -> bool {
             .any(|field| field.to_lowercase().contains(&query))
 }
 
-/// `formatBytes` in `helpers/fileSize.js`: binary units, one decimal
-/// below 10, none above.
+/// `formatBytes` in `helpers/fileSize.js`: binary units, at most
+/// one decimal below 10 and none above, thousands grouped, halves
+/// rounded up as `Intl.NumberFormat` does. The shell localizes the
+/// separators itself.
 pub fn format_bytes(bytes: i64) -> String {
     if bytes <= 0 {
         return "0 B".to_owned();
@@ -91,10 +100,24 @@ pub fn format_bytes(bytes: i64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let index = ((bytes as f64).log(1024.0).floor() as usize).min(UNITS.len() - 1);
     let value = bytes as f64 / 1024f64.powi(index as i32);
-    if value < 10.0 {
-        format!("{value:.1} {}", UNITS[index])
+    let rounded = if value < 10.0 {
+        (value * 10.0).round() / 10.0
     } else {
-        format!("{value:.0} {}", UNITS[index])
+        value.round()
+    };
+    let text = format!("{rounded:.1}");
+    let (integer, fraction) = text.split_once('.').unwrap_or((&text, "0"));
+    let mut grouped = String::new();
+    for (position, digit) in integer.chars().enumerate() {
+        if position > 0 && (integer.len() - position) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    if fraction == "0" {
+        format!("{grouped} {}", UNITS[index])
+    } else {
+        format!("{grouped}.{fraction} {}", UNITS[index])
     }
 }
 
@@ -1099,6 +1122,15 @@ pub fn About(info: AboutInfo) -> impl IntoView {
 }
 
 // -------------------------------------------------------------- downloads
+//
+// Caller boundary: running yt-dlp/FFmpeg, pausing or canceling its
+// process, reading file availability and sizes, opening, sharing or
+// deleting files, and playing a downloaded file are native/shell work
+// the browser build cannot do. This section only parses the records
+// the shell supplies, derives queue order, per-status actions and the
+// row text (status, activity, transfer speed/ETA as supplied strings,
+// errors), and reports choices through callbacks. Speed and ETA are
+// yt-dlp's own strings, never computed here.
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DownloadFile {
@@ -1106,6 +1138,10 @@ pub struct DownloadFile {
     pub author: String,
     pub extension: String,
     pub video_id: String,
+    pub path: String,
+    /// `available !== false` in the renderer: only an explicit false
+    /// makes a file unplayable, so this defaults to true when parsed.
+    pub available: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1128,10 +1164,37 @@ pub struct Download {
     pub video_id: String,
     pub playlist_id: String,
     pub has_retry_payload: bool,
+    pub step: String,
+    pub output: String,
+    /// yt-dlp's transfer strings, e.g. `1.23MiB/s` and `00:42`.
+    pub speed: String,
+    pub eta: String,
+    pub waiting_for: String,
+    pub current_title: String,
+    pub current_video_id: String,
+    pub playlist_index: i64,
+    pub playlist_count: i64,
+    pub retry_is_playlist: bool,
+    pub retry_video_ids: Vec<String>,
+    pub destination_count: i64,
+    pub available_destination_count: i64,
+    pub estimated_size_bytes: Option<i64>,
+    pub available_space_bytes: Option<i64>,
+    pub space_warning: String,
+    pub title_truncated: bool,
+    pub has_log: bool,
+    pub template: String,
+    pub recorded_seconds: Option<f64>,
+    pub recorded_bytes: Option<i64>,
+    pub step_started_at_ms: Option<i64>,
+    /// The caller computed `isExternalMediaDownload` (a non-YouTube
+    /// `retryPayload.externalUrl`); URL classification stays outside.
+    pub external_media: bool,
 }
 
 impl Download {
     pub fn from_value(doc: &Value) -> Self {
+        let retry = doc.get("retryPayload");
         Self {
             id: number(doc, "id").unwrap_or(0),
             title: text(doc, "title"),
@@ -1153,6 +1216,8 @@ impl Download {
                     author: text(file, "author"),
                     extension: text(file, "extension"),
                     video_id: text(file, "videoId"),
+                    path: text(file, "path"),
+                    available: file.get("available").and_then(Value::as_bool) != Some(false),
                 })
                 .collect(),
             completed_at_ms: number(doc, "completedAt"),
@@ -1161,7 +1226,40 @@ impl Download {
             error_message: text(doc, "errorMessage"),
             video_id: text(doc, "videoId"),
             playlist_id: text(doc, "playlistId"),
-            has_retry_payload: doc.get("retryPayload").is_some_and(|v| !v.is_null()),
+            has_retry_payload: retry.is_some_and(|v| !v.is_null()),
+            step: text(doc, "step"),
+            output: text(doc, "output"),
+            speed: text(doc, "speed"),
+            eta: text(doc, "eta"),
+            waiting_for: text(doc, "waitingFor"),
+            current_title: text(doc, "currentTitle"),
+            current_video_id: text(doc, "currentVideoId"),
+            playlist_index: number(doc, "playlistIndex").unwrap_or(0),
+            playlist_count: number(doc, "playlistCount").unwrap_or(0),
+            retry_is_playlist: retry.is_some_and(|v| flag(v, "isPlaylist")),
+            retry_video_ids: retry
+                .map(|v| {
+                    array(v, "videoIds")
+                        .iter()
+                        .filter_map(|id| id.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            destination_count: number(doc, "destinationCount").unwrap_or(0),
+            available_destination_count: number(doc, "availableDestinationCount").unwrap_or(0),
+            estimated_size_bytes: number(doc, "estimatedSizeBytes"),
+            available_space_bytes: number(doc, "availableSpaceBytes"),
+            space_warning: text(doc, "spaceWarning"),
+            title_truncated: flag(doc, "titleTruncated"),
+            has_log: flag(doc, "hasLog"),
+            template: text(doc, "template"),
+            recorded_seconds: doc
+                .get("recordedSeconds")
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite()),
+            recorded_bytes: number(doc, "recordedBytes"),
+            step_started_at_ms: number(doc, "stepStartedAt"),
+            external_media: flag(doc, "externalMedia"),
         }
     }
 
@@ -1189,16 +1287,140 @@ impl Download {
             String::new()
         }
     }
+
+    pub fn is_paused(&self) -> bool {
+        matches!(self.status.as_str(), "paused" | "pausing")
+    }
+
+    /// Statuses the row can still control (pause/resume/cancel).
+    pub fn is_controllable(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "queued" | "preparing" | "downloading" | "processing" | "pausing" | "paused"
+        )
+    }
+
+    /// Waiting in the queue, so it can move earlier or later.
+    pub fn is_queue_pending(&self) -> bool {
+        matches!(self.status.as_str(), "queued" | "paused") && !self.started
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.live && self.status == "downloading"
+    }
+
+    /// The progress bar shows only while work runs, or while a queued
+    /// download installs the missing tools (`step === 'setup'`).
+    pub fn shows_progress(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "preparing" | "downloading" | "processing"
+        ) || (self.status == "queued" && self.step == "setup")
+    }
+
+    /// Only a plain transfer has a meaningful percentage.
+    pub fn progress_indeterminate(&self) -> bool {
+        self.status != "downloading" || self.live
+    }
+
+    pub fn can_retry(&self) -> bool {
+        matches!(self.status.as_str(), "failed" | "cancelled")
+            && (self.has_retry_payload || !self.video_id.is_empty() || !self.playlist_id.is_empty())
+    }
+}
+
+/// Platform gates the renderer reads from build flags; the shell
+/// supplies them, the browser build is none of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DownloadPlatform {
+    pub android: bool,
+    pub ios: bool,
+    pub capacitor: bool,
+}
+
+impl Download {
+    /// `canAccessFiles`: a finished file on disk the shell can open,
+    /// share or delete. Capacitor also exposes a failed download's
+    /// partial files.
+    pub fn can_access_files(&self, platform: DownloadPlatform) -> bool {
+        (self.status == "completed" || (platform.capacitor && self.status == "failed"))
+            && !self.destination.is_empty()
+            && self.availability != "missing"
+    }
+
+    /// `canPlay`: playback-supported mode with at least one playable
+    /// file. Android also plays what a failed download saved.
+    pub fn can_play(&self, platform: DownloadPlatform) -> bool {
+        (self.status == "completed" || (platform.android && self.status == "failed"))
+            && matches!(self.mode.as_str(), "video" | "audio")
+            && self
+                .files
+                .iter()
+                .any(|file| self.plays_file(file, platform))
+    }
+
+    fn plays_file(&self, file: &DownloadFile, platform: DownloadPlatform) -> bool {
+        file.available
+            && (!platform.ios
+                || matches!(
+                    file.extension.to_lowercase().as_str(),
+                    "mp4" | "m4a" | "mp3" | "mov" | "aac"
+                ))
+            && (!self.external_media || downloaded_file_mime_type(self, file).is_some())
+    }
+}
+
+/// `downloadedFileMimeType`: the type the player gets for a file, or
+/// none for files it cannot play. Audio in a video container keeps
+/// its audio type.
+pub fn downloaded_file_mime_type(download: &Download, file: &DownloadFile) -> Option<&'static str> {
+    let extension = if file.extension.is_empty() {
+        file.path.rsplit('.').next().unwrap_or_default()
+    } else {
+        file.extension.as_str()
+    }
+    .to_lowercase();
+    if download.mode == "audio" && extension == "webm" {
+        return Some("audio/webm");
+    }
+    if download.mode == "audio" && extension == "mp4" {
+        return Some("audio/mp4");
+    }
+    Some(match extension.as_str() {
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "m4v" | "mp4" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        _ => return None,
+    })
 }
 
 /// Downloads from an array or the store's `{id: download}` map,
-/// newest id first either way.
+/// newest id first either way. A map record without its own id takes
+/// the key, as the store keys are the ids.
 pub fn downloads_from_value(doc: &Value) -> Vec<Download> {
     let mut downloads: Vec<Download> = match doc.as_array() {
         Some(items) => items.iter().map(Download::from_value).collect(),
         None => doc
             .as_object()
-            .map(|map| map.values().map(Download::from_value).collect())
+            .map(|map| {
+                map.iter()
+                    .map(|(key, value)| {
+                        let mut download = Download::from_value(value);
+                        if value.get("id").is_none() {
+                            download.id = key.parse().unwrap_or(0);
+                        }
+                        download
+                    })
+                    .collect()
+            })
             .unwrap_or_default(),
     };
     downloads.sort_by_key(|download| std::cmp::Reverse(download.id));
@@ -1249,15 +1471,33 @@ pub fn partition_downloads(downloads: &[Download]) -> DownloadSections {
     sections
 }
 
+/// One queued row's place in the queue: 1-based position for the
+/// status text and whether it can move each way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueuePlace {
+    pub position: i64,
+    pub can_move_earlier: bool,
+    pub can_move_later: bool,
+}
+
+pub fn queue_place(queued: &[Download], index: usize) -> QueuePlace {
+    QueuePlace {
+        position: index as i64 + 1,
+        can_move_earlier: index > 0,
+        can_move_later: index + 1 < queued.len(),
+    }
+}
+
 /// `downloadFormats`: file extensions plus destination extensions,
-/// lowercased and deduplicated.
+/// lowercased and deduplicated in first-seen order.
 pub fn download_formats(download: &Download) -> Vec<String> {
     let paths: Vec<&str> = if download.destinations.is_empty() {
         vec![download.destination.as_str()]
     } else {
         download.destinations.iter().map(String::as_str).collect()
     };
-    let mut formats: Vec<String> = download
+    let mut formats: Vec<String> = Vec::new();
+    for format in download
         .files
         .iter()
         .map(|file| file.extension.to_lowercase())
@@ -1269,9 +1509,11 @@ pub fn download_formats(download: &Download) -> Vec<String> {
                 .filter(|ext| !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()))
         }))
         .filter(|format| !format.is_empty())
-        .collect();
-    formats.sort();
-    formats.dedup();
+    {
+        if !formats.contains(&format) {
+            formats.push(format);
+        }
+    }
     formats
 }
 
@@ -1359,7 +1601,7 @@ pub fn downloads_total_size(downloads: &[Download]) -> i64 {
     downloads
         .iter()
         .filter(|download| download.availability != "missing")
-        .map(|download| download.size_bytes.unwrap_or(0).max(0))
+        .map(|download| download.size_bytes.unwrap_or(0))
         .sum()
 }
 
@@ -1393,110 +1635,767 @@ pub fn download_bulk_actions(downloads: &[Download]) -> Vec<&'static str> {
     actions
 }
 
-/// Row actions for one download, from DownloadRow's menu conditions.
-pub fn download_actions(download: &Download) -> Vec<&'static str> {
+/// Row context the list supplies: queue place, a retry already in
+/// flight, and the platform gates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DownloadActionContext {
+    pub can_move_earlier: bool,
+    pub can_move_later: bool,
+    pub retrying: bool,
+    pub platform: DownloadPlatform,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadAction {
+    pub id: &'static str,
+    pub enabled: bool,
+}
+
+fn action(id: &'static str) -> DownloadAction {
+    DownloadAction { id, enabled: true }
+}
+
+/// Row actions for one download, in DownloadRow's order. A live
+/// recording stops instead of pausing; a finished download clears
+/// from the list, and only deletes files through `remove-file`.
+pub fn download_actions(
+    download: &Download,
+    context: DownloadActionContext,
+) -> Vec<DownloadAction> {
     let mut actions = Vec::new();
-    match download.status.as_str() {
-        "queued" | "preparing" | "downloading" | "processing" => actions.push("pause"),
-        "paused" | "pausing" => actions.push("resume"),
-        _ => {}
+    if download.is_controllable() {
+        if download.is_queue_pending() {
+            actions.push(DownloadAction {
+                id: "move-earlier",
+                enabled: context.can_move_earlier,
+            });
+            actions.push(DownloadAction {
+                id: "move-later",
+                enabled: context.can_move_later,
+            });
+        }
+        if download.is_paused() {
+            actions.push(action("resume"));
+        } else if download.is_recording() {
+            actions.push(action("stop"));
+        } else if !download.live {
+            actions.push(action("pause"));
+        }
+        if download.has_log {
+            actions.push(action("log"));
+        }
+        actions.push(action("cancel"));
+        return actions;
     }
-    if matches!(download.status.as_str(), "failed" | "cancelled")
-        && (download.has_retry_payload
-            || !download.video_id.is_empty()
-            || !download.playlist_id.is_empty())
-    {
-        actions.push("retry");
+    if download.can_retry() {
+        actions.push(DownloadAction {
+            id: "retry",
+            enabled: !context.retrying,
+        });
     }
-    if download.status == "completed" && download.availability != "missing" {
-        actions.push("open");
+    if download.can_play(context.platform) {
+        actions.push(action("play"));
+        if !context.platform.ios {
+            actions.push(action("queue"));
+        }
     }
-    actions.push("remove");
+    if download.can_access_files(context.platform) {
+        actions.push(action("open"));
+        actions.push(action("remove-file"));
+    }
+    if download.has_log {
+        actions.push(action("log"));
+    }
+    actions.push(action("clear"));
     actions
 }
 
 /// Localized download action button; the action id stays the
-/// callback value and the English fallback text.
-pub fn download_action_label(action: &str) -> String {
-    let key = match action {
-        "pause" => "Downloads.Pause Download",
-        "resume" => "Downloads.Resume Download",
-        "retry" => "Downloads.Retry Download",
-        "open" => "Downloads.Play Download",
-        "remove" => "Downloads.Clear From List",
-        "pause-all" => "Downloads.Pause All",
-        "resume-all" => "Downloads.Resume All",
-        "retry-all" => "Downloads.Retry All",
-        "clear-failed" => "Downloads.Clear Failed Canceled Skipped And Missing",
-        _ => return action.to_owned(),
-    };
-    tr(key, action)
-}
-
-/// Localized download status; unknown statuses show as supplied.
-pub fn download_status_label(status: &str) -> String {
-    let (key, fallback) = match status {
-        "preparing" => ("Downloads.Preparing", "preparing"),
-        "processing" => ("Downloads.Processing", "processing"),
-        "queued" => ("Downloads.Queued", "queued"),
-        "paused" => ("Downloads.Paused", "paused"),
-        "pausing" => ("Downloads.Pausing", "pausing"),
-        "downloading" => ("Downloads.Downloading", "downloading"),
-        "completed" => ("Downloads.Download Complete", "completed"),
-        "failed" => ("Downloads.Download Failed", "failed"),
-        "cancelled" => ("Downloads.Download Cancelled", "cancelled"),
-        _ => return status.to_owned(),
+/// callback value.
+pub fn download_action_label(action_id: &str) -> String {
+    let (key, fallback) = match action_id {
+        "pause" => ("Downloads.Pause Download", "Pause download"),
+        "resume" => ("Downloads.Resume Download", "Resume download"),
+        "stop" => ("Downloads.Stop Recording", "Stop recording"),
+        "cancel" => ("Downloads.Cancel Download", "Cancel download"),
+        "move-earlier" => ("Downloads.Move Earlier", "Move earlier"),
+        "move-later" => ("Downloads.Move Later", "Move later"),
+        "retry" => ("Downloads.Retry Download", "Retry download"),
+        "play" => ("Downloads.Play Download", "Play download"),
+        "queue" => ("Video.Add to Queue", "Add to queue"),
+        "open" => ("Downloads.Show in Folder", "Show in Folder"),
+        "remove-file" => ("Downloads.Remove File", "Remove file"),
+        "log" => ("Downloads.Log.Show", "Show log"),
+        "clear" => ("Downloads.Clear From List", "Clear from list"),
+        "pause-all" => ("Downloads.Pause All", "Pause all"),
+        "resume-all" => ("Downloads.Resume All", "Resume all"),
+        "retry-all" => ("Downloads.Retry All", "Retry all"),
+        "clear-failed" => (
+            "Downloads.Clear Failed Canceled Skipped And Missing",
+            "Clear failed, canceled, skipped and missing",
+        ),
+        _ => return action_id.to_owned(),
     };
     tr(key, fallback)
 }
 
-fn download_row(download: Download, on_action: Option<Callback<(i64, String)>>) -> impl IntoView {
-    let id = download.id;
-    let channel = download.channel_name();
-    let formats = download_formats(&download)
+/// What a running download is doing, more precisely than its status
+/// (`downloadActivityText`): yt-dlp retries and sleeps from its last
+/// output line, the transfer step, or the post-processor name.
+pub fn download_activity_text(download: &Download) -> String {
+    if download.status == "queued" {
+        return if download.step == "setup" {
+            tr(
+                "Downloads.Activity.Setting Up Tools",
+                "Setting up yt-dlp and FFmpeg…",
+            )
+        } else {
+            String::new()
+        };
+    }
+    if !matches!(
+        download.status.as_str(),
+        "preparing" | "downloading" | "processing"
+    ) || download.is_recording()
+    {
+        return String::new();
+    }
+    if let Some(attempt) = retry_attempt(&download.output) {
+        return tr_format(
+            "Downloads.Activity.Retrying",
+            "Retrying after an error (attempt {attempt})…",
+            &[("attempt", &attempt.to_string())],
+        );
+    }
+    if let Some(seconds) = sleep_seconds(&download.output) {
+        let seconds = seconds.round().max(1.0) as i64;
+        // The locale string names the placeholder {seconds}, where
+        // tr_count only fills {count}.
+        return tr_count(
+            "Downloads.Activity.Waiting",
+            "Waiting {seconds} second… | Waiting {seconds} seconds…",
+            seconds,
+            &seconds.to_string(),
+        )
+        .replace("{seconds}", &seconds.to_string());
+    }
+    match download.status.as_str() {
+        "preparing" => {
+            if download.output.contains("Solving JS challenges") {
+                tr(
+                    "Downloads.Activity.Solving Challenge",
+                    "Solving YouTube's challenge…",
+                )
+            } else {
+                tr("Downloads.Activity.Fetching Info", "Fetching video info…")
+            }
+        }
+        "downloading" => match download.step.as_str() {
+            "video" => tr("Downloads.Activity.Downloading Video", "Downloading video"),
+            "audio" => tr("Downloads.Activity.Downloading Audio", "Downloading audio"),
+            _ => String::new(),
+        },
+        _ => {
+            if download.step.starts_with("Fixup") {
+                return tr("Downloads.Activity.Fixing File", "Fixing the media file…");
+            }
+            let (key, fallback) = match download.step.as_str() {
+                "Merger" => ("Downloads.Activity.Merging", "Merging video and audio…"),
+                "ExtractAudio" => ("Downloads.Activity.Converting Audio", "Converting audio…"),
+                "VideoConvertor" | "VideoRemuxer" => {
+                    ("Downloads.Activity.Converting Video", "Converting video…")
+                }
+                "EmbedSubtitle" => (
+                    "Downloads.Activity.Embedding Subtitles",
+                    "Embedding subtitles…",
+                ),
+                "EmbedThumbnail" => (
+                    "Downloads.Activity.Embedding Cover Art",
+                    "Embedding cover art…",
+                ),
+                "Metadata" => ("Downloads.Activity.Adding Metadata", "Adding metadata…"),
+                "SponsorBlock" => ("Downloads.Activity.Fetching Segments", "Fetching segments…"),
+                "ModifyChapters" => ("Downloads.Activity.Removing Segments", "Removing segments…"),
+                "SplitChapters" => (
+                    "Downloads.Activity.Splitting Chapters",
+                    "Splitting chapters…",
+                ),
+                "SubtitlesConvertor" => (
+                    "Downloads.Activity.Converting Subtitles",
+                    "Converting subtitles…",
+                ),
+                "ThumbnailsConvertor" => (
+                    "Downloads.Activity.Converting Cover Art",
+                    "Converting cover art…",
+                ),
+                "Concat" => ("Downloads.Activity.Joining Files", "Joining files…"),
+                "MoveFiles" => ("Downloads.Activity.Moving Files", "Moving files…"),
+                "Save" => ("Downloads.Activity.Saving", "Saving…"),
+                _ => ("Downloads.Processing", "Processing"),
+            };
+            tr(key, fallback)
+        }
+    }
+}
+
+/// yt-dlp's `Retrying (2/10)...` or `Retrying fragment 3 (2/inf)...`.
+fn retry_attempt(output: &str) -> Option<i64> {
+    let rest = output.split("Retrying").nth(1)?;
+    let open = rest.find('(')?;
+    let between = &rest[..open];
+    if !(between.trim().is_empty()
+        || between
+            .trim()
+            .strip_prefix("fragment ")
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())))
+    {
+        return None;
+    }
+    let inside = &rest[open + 1..];
+    let (attempt, total) = inside.split_once('/')?;
+    let total = total.split(')').next()?;
+    if total != "inf" && (total.is_empty() || !total.chars().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    attempt.parse().ok()
+}
+
+/// yt-dlp's `Sleeping 5.0 seconds`.
+fn sleep_seconds(output: &str) -> Option<f64> {
+    let rest = output.split("Sleeping ").nth(1)?;
+    let (number, _) = rest.split_once(" seconds")?;
+    number.parse().ok()
+}
+
+/// Whether the row keeps a second line for yt-dlp's output or the
+/// transfer numbers (`hasDownloadDetailLine`).
+pub fn has_download_detail_line(download: &Download) -> bool {
+    matches!(
+        download.status.as_str(),
+        "preparing" | "downloading" | "processing"
+    ) && !download.is_recording()
+}
+
+/// The line yt-dlp printed last, while progress does not show work.
+pub fn download_output_line(download: &Download) -> &str {
+    if has_download_detail_line(download) {
+        &download.output
+    } else {
+        ""
+    }
+}
+
+/// When the current phase started, for the elapsed time beside it.
+/// Transfers show progress and remaining time instead.
+pub fn download_activity_start(download: &Download) -> Option<i64> {
+    let timed = matches!(download.status.as_str(), "preparing" | "processing")
+        || (download.status == "queued" && download.step == "setup");
+    if timed && !download.is_recording() {
+        download.step_started_at_ms
+    } else {
+        None
+    }
+}
+
+/// Progress with one decimal, as `formatDownloadPercent` renders it
+/// in English; the shell localizes the decimal separator itself.
+pub fn format_download_percent(percent: f64) -> String {
+    let percent = if percent.is_finite() {
+        percent.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    format!("{:.1}%", (percent * 10.0).round() / 10.0)
+}
+
+/// A transfer's progress, speed and remaining time in one line.
+/// Empty unless a plain (not live) transfer is running.
+pub fn download_transfer_text(download: &Download) -> String {
+    if download.status != "downloading" || download.live {
+        return String::new();
+    }
+    let mut parts = vec![format_download_percent(download.percent)];
+    if !download.speed.is_empty() {
+        parts.push(download.speed.clone());
+    }
+    if !download.eta.is_empty() {
+        parts.push(tr_format(
+            "Downloads.Activity.Time Left",
+            "{time} left",
+            &[("time", &download.eta)],
+        ));
+    }
+    parts.join(" • ")
+}
+
+/// A live recording's length and size so far.
+pub fn recording_status_text(download: &Download) -> String {
+    let mut parts = vec![tr("Downloads.Recording", "Recording")];
+    if let Some(seconds) = download.recorded_seconds {
+        parts.push(format_duration(seconds.floor() as i64));
+    }
+    if let Some(bytes) = download.recorded_bytes {
+        parts.push(format_bytes(bytes));
+    }
+    parts.join(" • ")
+}
+
+/// The row's status line: recording or activity text first, then the
+/// status itself. Completed and canceled rows say nothing, and an
+/// unknown status reads as failed, as in DownloadRow.
+pub fn download_status_text(download: &Download, queue_position: i64) -> String {
+    if download.is_recording() {
+        return recording_status_text(download);
+    }
+    let activity = download_activity_text(download);
+    if !activity.is_empty() {
+        return activity;
+    }
+    match download.status.as_str() {
+        "queued" => match download.waiting_for.as_str() {
+            "unmetered" => tr(
+                "Downloads.Waiting for Unmetered Network",
+                "Waiting for an unmetered network",
+            ),
+            "charging" => tr("Downloads.Waiting for Charging", "Waiting for a charger"),
+            _ if queue_position > 0 => tr_format(
+                "Downloads.Queued Position",
+                "Queued, position {position}",
+                &[("position", &queue_position.to_string())],
+            ),
+            _ => tr("Downloads.Queued", "Queued"),
+        },
+        "paused" => tr("Downloads.Paused", "Paused"),
+        "pausing" => tr("Downloads.Pausing", "Pausing"),
+        "downloading" => tr("Downloads.Downloading", "Downloading"),
+        "preparing" => tr("Downloads.Preparing", "Preparing"),
+        "processing" => tr("Downloads.Processing", "Processing"),
+        "completed" | "cancelled" => String::new(),
+        "skipped" => tr(
+            "Downloads.Automatic Download Skipped",
+            "Skipped by automatic download filters",
+        ),
+        _ => tr("Downloads.Download Failed", "Download failed"),
+    }
+}
+
+/// The playlist video a controllable download is on, since the
+/// progress bar restarts for each one.
+pub fn download_current_video_text(download: &Download) -> String {
+    if !download.is_controllable() || !download.retry_is_playlist {
+        return String::new();
+    }
+    let index = if download.playlist_index != 0 {
+        download.playlist_index
+    } else {
+        download
+            .retry_video_ids
+            .iter()
+            .position(|id| id == &download.current_video_id)
+            .map_or(0, |position| position as i64 + 1)
+    };
+    let count = if download.playlist_count != 0 {
+        download.playlist_count
+    } else {
+        download.retry_video_ids.len() as i64
+    };
+    let mut parts = Vec::new();
+    if index > 0 && count > 0 {
+        parts.push(tr_format(
+            "Downloads.Playlist Video Position",
+            "Video {index} of {count}",
+            &[("index", &index.to_string()), ("count", &count.to_string())],
+        ));
+    }
+    if !download.current_title.is_empty() {
+        parts.push(download.current_title.clone());
+    }
+    parts.join(" • ")
+}
+
+/// Android refused yt-dlp's native libraries (GrapheneOS), which no
+/// yt-dlp update can fix.
+pub fn is_blocked_native_code_error(error: &str) -> bool {
+    let Some(rest) = error.split("couldn't map \"").nth(1) else {
+        return false;
+    };
+    let Some((path, tail)) = rest.split_once("\" segment ") else {
+        return false;
+    };
+    path.contains("/youtubedl-android/")
+        && tail
+            .split_once(": Permission denied")
+            .is_some_and(|(segment, _)| {
+                !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit())
+            })
+}
+
+/// Whether updating or switching yt-dlp could help a failed download.
+pub fn suggests_yt_dlp_update(error: &str) -> bool {
+    error != "DOWNLOAD_STOPPED_UNEXPECTEDLY" && !is_blocked_native_code_error(error)
+}
+
+/// Application error codes become sentences; yt-dlp's own diagnostic
+/// output passes through unchanged (`downloadErrorMessage`).
+pub fn download_error_message(error: &str) -> String {
+    let (key, fallback) = match error {
+        "DOWNLOAD_EXPORT_FAILED" => ("Downloads.Export Failed", "Could not save the file"),
+        "IOS_DOWNLOAD_FAILED" => ("Downloads.Download Failed", "Download failed"),
+        "DOWNLOAD_STOPPED_UNEXPECTEDLY" => (
+            "Downloads.Download Stopped Unexpectedly",
+            "The download stopped unexpectedly.",
+        ),
+        "INVALID_MEDIA_URL" => ("Video.Invalid Media URL", "Invalid media URL"),
+        _ if is_blocked_native_code_error(error) => (
+            "Downloads.Native Code Blocked",
+            "Android blocked yt-dlp from loading its native libraries.",
+        ),
+        _ => return error.to_owned(),
+    };
+    tr(key, fallback)
+}
+
+/// The row's error line. A completed playlist download carries an
+/// error message when yt-dlp skipped videos, so it shows there too.
+pub fn download_error_text(download: &Download) -> String {
+    let skipped = download.status == "completed" && !download.error_message.is_empty();
+    if (download.status != "failed" && !skipped) || download.error_message.is_empty() {
+        return String::new();
+    }
+    match download.error_message.as_str() {
+        "INSUFFICIENT_SPACE" => tr_format(
+            "Downloads.Insufficient Disk Space",
+            "Not enough disk space. About {required} is needed and {available} is available.",
+            &[
+                (
+                    "required",
+                    &format_bytes(download.estimated_size_bytes.unwrap_or(0)),
+                ),
+                (
+                    "available",
+                    &format_bytes(download.available_space_bytes.unwrap_or(0)),
+                ),
+            ],
+        ),
+        "ENOENT" => tr(
+            "Downloads.yt-dlp Not Found",
+            "yt-dlp was not found. Install it or set its path in Settings.",
+        ),
+        error => download_error_message(error),
+    }
+}
+
+/// Whether some playlist videos were skipped, from the same error
+/// message a completed download carries.
+pub fn has_skipped_playlist_videos(download: &Download) -> bool {
+    download.status == "completed" && !download.error_message.is_empty()
+}
+
+/// Missing or partial files, for a completed download.
+pub fn download_availability_text(download: &Download) -> String {
+    if download.status != "completed" {
+        return String::new();
+    }
+    match download.availability.as_str() {
+        "missing" => tr_count(
+            "Downloads.Files Missing",
+            "The downloaded files are no longer available on the filesystem.",
+            download.destination_count,
+            &download.destination_count.to_string(),
+        ),
+        "partial" => tr_format(
+            "Downloads.Files Available",
+            "{available} of {total} downloaded files are available.",
+            &[
+                (
+                    "available",
+                    &download.available_destination_count.to_string(),
+                ),
+                ("total", &download.destination_count.to_string()),
+            ],
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Disk-space warning while a download is still controllable.
+pub fn download_space_warning_text(download: &Download) -> String {
+    if !download.is_controllable() {
+        return String::new();
+    }
+    match download.space_warning.as_str() {
+        "unknown-estimate" => match download.available_space_bytes {
+            Some(available) => tr_format(
+                "Downloads.Unknown Download Size",
+                "Download size is unknown. {available} is available on the destination filesystem.",
+                &[("available", &format_bytes(available))],
+            ),
+            None => String::new(),
+        },
+        "space-check-unavailable" => tr(
+            "Downloads.Disk Space Check Unavailable",
+            "Available disk space could not be checked before starting this download.",
+        ),
+        _ => String::new(),
+    }
+}
+
+fn download_mode_label(mode: &str) -> String {
+    match mode {
+        "video" => tr("Downloads.Video", "Video"),
+        "audio" => tr("Downloads.Audio", "Audio"),
+        "subtitles" => tr("Search Listing.Label.Subtitles", "Subtitles"),
+        _ => String::new(),
+    }
+}
+
+/// `downloadTemplateName`: a built-in template's label, or the name
+/// of a custom `template:<name>`; anything else is unnamed.
+pub fn download_template_name(template: &str) -> String {
+    let (key, fallback) = match template {
+        "video:best" => ("Downloads.Templates.Video Best", "Video - Best Quality"),
+        "video:best:mp4" => return format!("{} (MP4)", download_template_name("video:best")),
+        "video:1080" | "video:1080:mp4" | "video:720" | "video:720:mp4" | "video:480"
+        | "video:480:mp4" => {
+            let resolution = template
+                .trim_start_matches("video:")
+                .trim_end_matches(":mp4");
+            let name = tr_format(
+                "Downloads.Templates.Video Resolution",
+                "Video - {resolution}",
+                &[("resolution", &format!("{resolution}p"))],
+            );
+            return if template.ends_with(":mp4") {
+                format!("{name} (MP4)")
+            } else {
+                name
+            };
+        }
+        "audio:best" => ("Downloads.Templates.Audio Best", "Audio - Best Quality"),
+        "audio:mp3" => {
+            return tr_format(
+                "Downloads.Templates.Audio Format",
+                "Audio - {format}",
+                &[("format", "MP3")],
+            )
+        }
+        "subtitles:srt" => {
+            return tr_format(
+                "Downloads.Templates.Subtitles Format",
+                "Subtitles - {format}",
+                &[("format", "SRT")],
+            )
+        }
+        "subtitles:vtt" => {
+            return tr_format(
+                "Downloads.Templates.Subtitles Format",
+                "Subtitles - {format}",
+                &[("format", "VTT")],
+            )
+        }
+        _ => {
+            return template
+                .strip_prefix("template:")
+                .unwrap_or_default()
+                .to_owned()
+        }
+    };
+    tr(key, fallback)
+}
+
+/// The full row summary: mode, template used, and size when known.
+pub fn download_summary(download: &Download) -> String {
+    let template = download_template_name(&download.template);
+    [
+        download_mode_label(&download.mode),
+        if template.is_empty() {
+            String::new()
+        } else {
+            tr_format(
+                "Downloads.Template Used",
+                "Template: {name}",
+                &[("name", &template)],
+            )
+        },
+        match download.size_bytes {
+            Some(size) if size > 0 => format_bytes(size),
+            _ => String::new(),
+        },
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" • ")
+}
+
+/// The compact (phone) summary: formats or mode, then size, which a
+/// zero size still shows.
+pub fn download_compact_summary(download: &Download) -> String {
+    let formats = download_formats(download)
         .iter()
         .map(|format| format.to_uppercase())
         .collect::<Vec<_>>()
         .join(", ");
-    let size = download.size_bytes.map(format_bytes).unwrap_or_default();
-    let summary = [formats, size]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" | ");
+    [
+        if formats.is_empty() {
+            download_mode_label(&download.mode)
+        } else {
+            formats
+        },
+        match download.size_bytes {
+            Some(size) if size >= 0 => format_bytes(size),
+            _ => String::new(),
+        },
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" | ")
+}
+
+/// Destination paths, capped so a playlist download does not fill
+/// the page, with how many more there are. Downloads from before
+/// the file list was recorded only know their last file.
+pub fn download_destinations(download: &Download) -> (Vec<String>, usize) {
+    const MAX_VISIBLE: usize = 3;
+    let all: Vec<String> = if download.destinations.is_empty() {
+        if download.destination.is_empty() {
+            Vec::new()
+        } else {
+            vec![download.destination.clone()]
+        }
+    } else {
+        download.destinations.clone()
+    };
+    let hidden = all.len().saturating_sub(MAX_VISIBLE);
+    (all.into_iter().take(MAX_VISIBLE).collect(), hidden)
+}
+
+fn download_row(
+    download: Download,
+    place: Option<QueuePlace>,
+    platform: DownloadPlatform,
+    on_action: Option<Callback<(i64, String)>>,
+) -> impl IntoView {
+    let id = download.id;
+    let channel = if download.status == "completed" {
+        download.channel_name()
+    } else {
+        String::new()
+    };
+    let current_video = download_current_video_text(&download);
+    let status = download_status_text(&download, place.map_or(0, |place| place.position));
+    let output = download_output_line(&download).to_owned();
+    let transfer = download_transfer_text(&download);
+    let detail_line = has_download_detail_line(&download);
+    let summary = download_summary(&download);
+    let availability = download_availability_text(&download);
+    let space_warning = download_space_warning_text(&download);
+    let error = download_error_text(&download);
+    let skipped = has_skipped_playlist_videos(&download);
+    let title_truncated = download.title_truncated;
     let percent = download.progress_percent();
-    let failed = download.status == "failed";
-    let actions = download_actions(&download);
-    let show_progress = matches!(
-        download.status.as_str(),
-        "preparing" | "downloading" | "processing" | "pausing" | "paused" | "queued"
+    let shows_progress = download.shows_progress();
+    let indeterminate = download.progress_indeterminate();
+    let (destinations, hidden_destinations) = download_destinations(&download);
+    let actions = download_actions(
+        &download,
+        DownloadActionContext {
+            can_move_earlier: place.is_some_and(|place| place.can_move_earlier),
+            can_move_later: place.is_some_and(|place| place.can_move_later),
+            retrying: false,
+            platform,
+        },
     );
     view! {
         <li class="downloadRow">
             <span class="downloadTitle">{download.title}</span>
             {(!channel.is_empty()).then(|| view! { <span>{channel}</span> })}
-            <span class="downloadStatus">{download_status_label(&download.status)}</span>
-            {show_progress.then(|| {
+            {(!current_video.is_empty())
+                .then(|| view! { <span class="downloadCurrentVideo">{current_video}</span> })}
+            {(!status.is_empty())
+                .then(|| view! { <span class="downloadStatus">{status}</span> })}
+            {if !output.is_empty() {
+                view! { <span class="downloadOutput">{output}</span> }.into_any()
+            } else if detail_line && !transfer.is_empty() {
+                view! { <span class="downloadTransfer">{transfer}</span> }.into_any()
+            } else {
+                view! { <span></span> }.into_any()
+            }}
+            {(!availability.is_empty())
+                .then(|| view! { <span class="downloadAvailability">{availability}</span> })}
+            {shows_progress.then(|| {
                 view! {
-                    <progress max="100" prop:value=percent>
-                        {format!("{percent:.0}%")}
+                    <progress
+                        max="100"
+                        prop:value=percent
+                        aria-valuetext=format_download_percent(percent)
+                        data-indeterminate=indeterminate
+                    >
+                        {format_download_percent(percent)}
                     </progress>
                 }
             })}
             {(!summary.is_empty()).then(|| view! { <span>{summary}</span> })}
-            {(!download.error_message.is_empty() && failed).then(|| {
-                view! { <span class="downloadError">{download.error_message.clone()}</span> }
+            {(!space_warning.is_empty())
+                .then(|| view! { <span class="downloadSpaceWarning">{space_warning}</span> })}
+            {skipped.then(|| {
+                view! {
+                    <span class="downloadWarning">
+                        {tr(
+                            "Downloads.Some Videos Not Downloaded",
+                            "Some videos in this playlist could not be downloaded.",
+                        )}
+                    </span>
+                }
+            })}
+            {(!error.is_empty())
+                .then(|| view! { <span class="downloadError">{error}</span> })}
+            {title_truncated.then(|| {
+                view! {
+                    <span class="downloadWarning">
+                        {tr(
+                            "Downloads.File Name Shortened",
+                            "The file name was shortened because the video title was too long.",
+                        )}
+                    </span>
+                }
+            })}
+            {(!destinations.is_empty()).then(|| {
+                view! {
+                    <ul class="destinationList">
+                        {destinations
+                            .into_iter()
+                            .map(|destination| view! { <li>{destination}</li> })
+                            .collect_view()}
+                        {(hidden_destinations > 0).then(|| {
+                            view! {
+                                <li>
+                                    {tr_count(
+                                        "Downloads.More Files",
+                                        "{count} more files",
+                                        hidden_destinations as i64,
+                                        &hidden_destinations.to_string(),
+                                    )}
+                                </li>
+                            }
+                        })}
+                    </ul>
+                }
             })}
             {actions
                 .into_iter()
                 .map(|action| {
                     view! {
-                        <button on:click=move |_| {
-                            if let Some(on_action) = on_action {
-                                on_action.run((id, action.to_owned()));
+                        <button
+                            disabled=!action.enabled
+                            on:click=move |_| {
+                                if let Some(on_action) = on_action {
+                                    on_action.run((id, action.id.to_owned()));
+                                }
                             }
-                        }>
-                            {download_action_label(action)}
+                        >
+                            {download_action_label(action.id)}
                         </button>
                     }
                 })
@@ -1507,19 +2406,36 @@ fn download_row(download: Download, on_action: Option<Callback<(i64, String)>>) 
 
 /// Downloads: total size, bulk actions, and the Downloading / Queue
 /// / Downloaded / Canceled sections. Completed rows filter by the
-/// search box; other finished rows always show after them.
+/// search box; other finished rows always show after them. An empty
+/// list shows the empty state instead of the header.
 #[component]
 pub fn Downloads(
     #[prop(default = Vec::new())] downloads: Vec<Download>,
     #[prop(default = 0)] now_ms: i64,
+    #[prop(default = DownloadPlatform::default())] platform: DownloadPlatform,
     #[prop(optional)] on_bulk: Option<Callback<String>>,
     #[prop(optional)] on_action: Option<Callback<(i64, String)>>,
 ) -> impl IntoView {
+    if downloads.is_empty() {
+        return view! {
+            <section class="downloadsPage">
+                <p role="status">{tr("Downloads.No Downloads", "No downloads yet")}</p>
+            </section>
+        }
+        .into_any();
+    }
     let (query, set_query) = signal(String::new());
     let total = format_bytes(downloads_total_size(&downloads));
     let bulk = download_bulk_actions(&downloads);
     let sections = partition_downloads(&downloads);
     let finished = sections.finished.clone();
+    let has_completed = finished.iter().any(|d| d.status == "completed");
+    let queued_rows: Vec<(Download, QueuePlace)> = sections
+        .queued
+        .iter()
+        .enumerate()
+        .map(|(index, download)| (download.clone(), queue_place(&sections.queued, index)))
+        .collect();
     let section = |title: String, rows: Vec<Download>| {
         (!rows.is_empty()).then(|| {
             view! {
@@ -1528,7 +2444,7 @@ pub fn Downloads(
                     <ul>
                         {rows
                             .into_iter()
-                            .map(|download| download_row(download, on_action))
+                            .map(|download| download_row(download, None, platform, on_action))
                             .collect_view()}
                     </ul>
                 </section>
@@ -1556,46 +2472,957 @@ pub fn Downloads(
                     .collect_view()}
             </div>
             {section(tr("Downloads.Downloading", "Downloading"), sections.active)}
-            {section(tr("Downloads.Queue", "Queue"), sections.queued)}
-            <section class="downloadSection">
-                <h3>{tr("Downloads.Downloaded", "Downloaded")}</h3>
-                <input
-                    type="search"
-                    placeholder=tr("Downloads.Search Completed", "Search downloads")
-                    aria-label=tr("Downloads.Search Completed", "Search downloads")
-                    prop:value=move || query.get()
-                    on:input=move |ev| set_query.set(event_target_value(&ev))
-                />
-                {move || {
-                    let mut rows =
-                        filter_completed_downloads(&finished, &query.get(), "", "", "date-desc", now_ms);
-                    rows.extend(
-                        finished
-                            .iter()
-                            .filter(|download| download.status != "completed")
-                            .cloned(),
-                    );
-                    if rows.is_empty() {
-                        view! {
-                            <p role="status">
-                                {tr("Downloads.No Matching Downloads", "No Matching Downloads")}
-                            </p>
-                        }
-                        .into_any()
-                    } else {
-                        view! {
-                            <ul>
-                                {rows
-                                    .into_iter()
-                                    .map(|download| download_row(download, on_action))
-                                    .collect_view()}
-                            </ul>
-                        }
-                            .into_any()
-                    }
-                }}
-            </section>
+            {(!queued_rows.is_empty()).then(|| {
+                view! {
+                    <section class="downloadSection">
+                        <h3>{tr("Downloads.Queue", "Queue")}</h3>
+                        <ul>
+                            {queued_rows
+                                .into_iter()
+                                .map(|(download, place)| {
+                                    download_row(download, Some(place), platform, on_action)
+                                })
+                                .collect_view()}
+                        </ul>
+                    </section>
+                }
+            })}
+            {(!finished.is_empty()).then(|| {
+                view! {
+                    <section class="downloadSection">
+                        <h3>{tr("Downloads.Downloaded", "Downloaded")}</h3>
+                        {has_completed.then(|| {
+                            view! {
+                                <input
+                                    type="search"
+                                    placeholder=tr(
+                                        "Downloads.Search Completed",
+                                        "Search downloads",
+                                    )
+                                    aria-label=tr(
+                                        "Downloads.Search Completed",
+                                        "Search downloads",
+                                    )
+                                    prop:value=move || query.get()
+                                    on:input=move |ev| set_query.set(event_target_value(&ev))
+                                />
+                            }
+                        })}
+                        {move || {
+                            let completed = filter_completed_downloads(
+                                &finished,
+                                &query.get(),
+                                "",
+                                "",
+                                "date-desc",
+                                now_ms,
+                            );
+                            let no_matching = has_completed && completed.is_empty();
+                            let mut rows = completed;
+                            rows.extend(
+                                finished
+                                    .iter()
+                                    .filter(|download| download.status != "completed")
+                                    .cloned(),
+                            );
+                            view! {
+                                <div>
+                                    {no_matching.then(|| {
+                                        view! {
+                                            <p role="status">
+                                                {tr(
+                                                    "Downloads.No Matching Downloads",
+                                                    "No Matching Downloads",
+                                                )}
+                                            </p>
+                                        }
+                                    })}
+                                    <ul>
+                                        {rows
+                                            .into_iter()
+                                            .map(|download| {
+                                                download_row(download, None, platform, on_action)
+                                            })
+                                            .collect_view()}
+                                    </ul>
+                                </div>
+                            }
+                        }}
+                    </section>
+                }
+            })}
             {section(tr("Downloads.Canceled", "Canceled"), sections.canceled)}
+        </section>
+    }
+    .into_any()
+}
+
+// --------------------------------------------------------------- casting
+//
+// Caller boundary: discovering receivers on the LAN, the Google
+// Cast/FCast/DLNA sessions, relaying or muxing media for a TV, and
+// polling receiver status are native/shell work (main/cast*.js,
+// main/dlna*.js, Capacitor plugins); a browser page cannot do them.
+// This section only selects the source a receiver can play, merges
+// the protocols' device lists, derives option and error states, and
+// turns a chosen control into the command the shell sends.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastProtocol {
+    Google,
+    Fcast,
+    Dlna,
+}
+
+impl CastProtocol {
+    pub fn id(self) -> &'static str {
+        match self {
+            CastProtocol::Google => "google",
+            CastProtocol::Fcast => "fcast",
+            CastProtocol::Dlna => "dlna",
+        }
+    }
+
+    /// Brand names, the same in every locale.
+    pub fn name(self) -> &'static str {
+        match self {
+            CastProtocol::Google => "Google Cast",
+            CastProtocol::Fcast => "FCast",
+            CastProtocol::Dlna => "DLNA",
+        }
+    }
+}
+
+/// Enabled protocols in WatchCast's order.
+pub fn cast_protocols(google: bool, fcast: bool, dlna: bool) -> Vec<CastProtocol> {
+    [
+        (google, CastProtocol::Google),
+        (fcast, CastProtocol::Fcast),
+        (dlna, CastProtocol::Dlna),
+    ]
+    .into_iter()
+    .filter(|(enabled, _)| *enabled)
+    .map(|(_, protocol)| protocol)
+    .collect()
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CastOption {
+    pub label: String,
+    /// Empty for a status row or divider, which cannot be chosen.
+    pub value: String,
+    pub disabled: bool,
+    pub active: bool,
+    pub divider: bool,
+}
+
+impl CastOption {
+    fn status(label: String) -> Self {
+        Self {
+            label,
+            disabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn divider() -> Self {
+        Self {
+            divider: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// One protocol controller's state as WatchCast sees it. For DLNA
+/// the caller sets `casting` while busy or connected, matching the
+/// `casting-change` the DLNA controller emits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CastProtocolState {
+    pub protocol: CastProtocol,
+    pub busy: bool,
+    pub casting: bool,
+    pub loading: bool,
+    pub options: Vec<CastOption>,
+}
+
+impl CastProtocolState {
+    pub fn is_active(&self) -> bool {
+        self.busy || self.casting
+    }
+}
+
+/// The first active protocol, in enabled order.
+pub fn cast_active_protocol(states: &[CastProtocolState]) -> Option<CastProtocol> {
+    states
+        .iter()
+        .find(|state| state.is_active())
+        .map(|state| state.protocol)
+}
+
+/// A starting, casting or stopping protocol keeps the others
+/// unavailable.
+pub fn cast_protocol_disabled(states: &[CastProtocolState], protocol: CastProtocol) -> bool {
+    states
+        .iter()
+        .any(|state| state.protocol != protocol && state.is_active())
+}
+
+/// Protocols a refresh-all actually refreshes: every enabled one
+/// that is not disabled by another protocol's session.
+pub fn cast_refresh_targets(states: &[CastProtocolState]) -> Vec<CastProtocol> {
+    states
+        .iter()
+        .map(|state| state.protocol)
+        .filter(|protocol| !cast_protocol_disabled(states, *protocol))
+        .collect()
+}
+
+/// Whether a controller accepts a device refresh. Google Cast and
+/// FCast also refuse while connected; DLNA refreshes its list even
+/// then, but never twice at once.
+pub fn cast_can_refresh(
+    protocol: CastProtocol,
+    loading: bool,
+    casting: bool,
+    disposed: bool,
+) -> bool {
+    !loading && !disposed && (protocol == CastProtocol::Dlna || !casting)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CastDeviceRow {
+    pub protocol: CastProtocol,
+    pub label: String,
+    pub value: String,
+    pub disabled: bool,
+    pub active: bool,
+}
+
+/// Every protocol's devices in one list; dividers and the refresh
+/// row stay out, and a protocol another session disables shows its
+/// rows disabled.
+pub fn cast_device_rows(states: &[CastProtocolState]) -> Vec<CastDeviceRow> {
+    states
+        .iter()
+        .flat_map(|state| {
+            let protocol_disabled = cast_protocol_disabled(states, state.protocol);
+            state
+                .options
+                .iter()
+                .filter(|option| !option.divider && option.value != "refresh")
+                .map(move |option| CastDeviceRow {
+                    protocol: state.protocol,
+                    label: option.label.clone(),
+                    value: option.value.clone(),
+                    disabled: option.disabled || protocol_disabled,
+                    active: option.active,
+                })
+        })
+        .collect()
+}
+
+/// Phones list a single protocol directly and several as submenus;
+/// an active protocol always lists directly. Returns the protocol
+/// to list directly, or none for the submenu layout.
+pub fn cast_mobile_direct_protocol(states: &[CastProtocolState]) -> Option<CastProtocol> {
+    if let Some(active) = cast_active_protocol(states) {
+        return Some(active);
+    }
+    if states.len() == 1 {
+        return Some(states[0].protocol);
+    }
+    None
+}
+
+/// A format the player could hand to a receiver.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CastFormat {
+    pub mime_type: String,
+    pub url: String,
+    pub height: i64,
+    pub requires_separate_audio: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CastSource {
+    pub url: String,
+    pub content_type: String,
+    pub height: i64,
+}
+
+fn is_http_url(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn is_mp4_mime(mime_type: &str) -> bool {
+    let lower = mime_type.to_lowercase();
+    lower == "video/mp4" || lower.starts_with("video/mp4;")
+}
+
+/// The type of an inline `data:` Cast manifest, if it is one.
+pub fn inline_cast_manifest_type(url: &str) -> Option<&'static str> {
+    let lower = url.to_lowercase();
+    for manifest_type in [
+        "application/dash+xml",
+        "application/x-mpegurl",
+        "application/vnd.apple.mpegurl",
+    ] {
+        for suffix in [",", ";charset=utf-8,"] {
+            if lower.starts_with(&format!("data:{manifest_type}{suffix}")) {
+                return Some(manifest_type);
+            }
+        }
+    }
+    None
+}
+
+/// Percent-decode as `decodeURIComponent` does: malformed escapes or
+/// invalid UTF-8 are an error, `+` stays a plus.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = text.get(index + 1..index + 3)?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// `selectCastSource`: a DASH/HLS manifest the Default Media
+/// Receiver can load wins, else the tallest progressive MP4 with
+/// H.264 (or no codec named). An inline DASH manifest without a
+/// video adaptation set is audio-only and falls through.
+pub fn select_cast_source(
+    formats: &[CastFormat],
+    manifest_url: Option<&str>,
+    manifest_type: Option<&str>,
+) -> Option<CastSource> {
+    let progressive = formats
+        .iter()
+        .filter(|format| {
+            !format.requires_separate_audio
+                && is_mp4_mime(&format.mime_type)
+                && is_http_url(&format.url)
+                && (!format.mime_type.to_lowercase().contains("codecs=")
+                    || format.mime_type.to_lowercase().contains("avc1"))
+        })
+        .max_by_key(|format| format.height);
+    let inline_type = manifest_url.and_then(inline_cast_manifest_type);
+    let mut manifest_has_video = true;
+    if inline_type == Some("application/dash+xml") {
+        let url = manifest_url.unwrap_or_default();
+        let body = url.split_once(',').map_or("", |(_, body)| body);
+        manifest_has_video = percent_decode(body).is_some_and(|decoded| {
+            let lower = decoded.to_lowercase();
+            lower.contains("mimetype=\"video/")
+                || lower.contains("mimetype='video/")
+                || lower.contains("contenttype=\"video\"")
+                || lower.contains("contenttype='video'")
+        });
+    }
+    if manifest_has_video {
+        if let (Some(url), Some(content_type)) = (manifest_url, manifest_type) {
+            if (is_http_url(url) || inline_type == Some(content_type))
+                && matches!(
+                    content_type,
+                    "application/dash+xml"
+                        | "application/x-mpegurl"
+                        | "application/vnd.apple.mpegurl"
+                )
+            {
+                return Some(CastSource {
+                    url: url.to_owned(),
+                    content_type: content_type.to_owned(),
+                    height: 0,
+                });
+            }
+        }
+    }
+    progressive.map(|format| CastSource {
+        url: format.url.clone(),
+        content_type: "video/mp4".to_owned(),
+        height: format.height,
+    })
+}
+
+/// DLNA source URLs: http(s), plus iOS's registered native media
+/// scheme.
+pub fn is_dlna_source_url(url: &str) -> bool {
+    if is_http_url(url) {
+        return true;
+    }
+    url.strip_prefix("capacitor://localhost/_opentubex_media/")
+        .is_some_and(|id| {
+            !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+/// `selectDlnaSource`: DLNA renderers need one URL with both video
+/// and audio, so the tallest complete MP4.
+pub fn select_dlna_source(formats: &[CastFormat]) -> Option<CastSource> {
+    formats
+        .iter()
+        .filter(|format| {
+            !format.requires_separate_audio
+                && is_mp4_mime(&format.mime_type)
+                && is_dlna_source_url(&format.url)
+        })
+        .max_by_key(|format| format.height)
+        .map(|format| CastSource {
+            url: format.url.clone(),
+            content_type: "video/mp4".to_owned(),
+            height: format.height,
+        })
+}
+
+/// A yt-dlp format, for picking separate DLNA tracks the native
+/// relay muxes without recompressing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DlnaTrackFormat {
+    pub protocol: String,
+    pub url: String,
+    pub extension: String,
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub height: i64,
+    pub fps: i64,
+    pub bitrate: i64,
+    pub format_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DlnaTracks {
+    pub url: String,
+    pub audio_url: String,
+    pub height: i64,
+}
+
+/// `selectDlnaTracks`: H.264 video (tallest, then fastest) plus AAC
+/// audio (loudest, with `-drc` variants last). Both or nothing.
+pub fn select_dlna_tracks(formats: &[DlnaTrackFormat]) -> Option<DlnaTracks> {
+    let direct = |format: &DlnaTrackFormat| {
+        matches!(format.protocol.as_str(), "http" | "https") && is_dlna_source_url(&format.url)
+    };
+    let video = formats
+        .iter()
+        .filter(|format| {
+            direct(format)
+                && format.extension == "mp4"
+                && format.audio_codec == "none"
+                && (format.video_codec.to_lowercase().starts_with("avc1")
+                    || format.video_codec.to_lowercase().starts_with("h264"))
+        })
+        .max_by_key(|format| (format.height, format.fps))?;
+    let audio = formats
+        .iter()
+        .filter(|format| {
+            direct(format)
+                && format.video_codec == "none"
+                && format.extension == "m4a"
+                && matches!(
+                    format.audio_codec.to_lowercase().as_str(),
+                    "mp4a.40.2" | "aac"
+                )
+        })
+        .max_by_key(|format| (!format.format_id.ends_with("-drc"), format.bitrate))?;
+    Some(DlnaTracks {
+        url: video.url.clone(),
+        audio_url: audio.url.clone(),
+        height: video.height,
+    })
+}
+
+/// The merged (separate-track) DLNA source wins only when it is
+/// taller than the combined MP4, or there is no combined one.
+pub fn dlna_preferred_source(
+    combined: Option<CastSource>,
+    merged: Option<CastSource>,
+) -> Option<CastSource> {
+    match (combined, merged) {
+        (Some(combined), Some(merged)) => {
+            if merged.height > combined.height {
+                Some(merged)
+            } else {
+                Some(combined)
+            }
+        }
+        (combined, merged) => merged.or(combined),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CastDevice {
+    pub id: String,
+    pub name: String,
+}
+
+/// The DLNA controller's options: stop while casting, then loading,
+/// no devices, and no MP4 source in that order, else the devices.
+/// Refresh is always offered.
+pub fn dlna_cast_options(
+    devices: &[CastDevice],
+    loading: bool,
+    busy: bool,
+    casting_device_name: Option<&str>,
+    has_source: bool,
+) -> Vec<CastOption> {
+    let mut options = Vec::new();
+    if casting_device_name.is_some() {
+        options.push(CastOption {
+            label: tr("Video.Player.DLNA.Stop", "Stop casting"),
+            value: "stop".to_owned(),
+            disabled: busy,
+            ..Default::default()
+        });
+        options.push(CastOption::divider());
+    }
+    if loading {
+        options.push(CastOption::status(tr(
+            "Theme Discovery.Loading",
+            "Loading…",
+        )));
+    } else if devices.is_empty() {
+        options.push(CastOption::status(tr(
+            "Video.Player.DLNA.No Devices",
+            "No DLNA devices found",
+        )));
+    } else if !has_source {
+        options.push(CastOption::status(tr(
+            "Video.Player.DLNA.No MP4 Source",
+            "No compatible MP4 stream for this video",
+        )));
+    } else {
+        options.extend(devices.iter().map(|device| CastOption {
+            label: device.name.clone(),
+            value: device.id.clone(),
+            disabled: busy || casting_device_name.is_some(),
+            active: casting_device_name == Some(device.name.as_str()),
+            ..Default::default()
+        }));
+    }
+    options.push(CastOption::divider());
+    options.push(CastOption {
+        label: tr("Theme Discovery.Refresh", "Refresh"),
+        value: "refresh".to_owned(),
+        ..Default::default()
+    });
+    options
+}
+
+/// Receiver playback status the shell polls.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CastPlaybackStatus {
+    pub current_time: f64,
+    pub duration: f64,
+    pub paused: bool,
+    pub volume: f64,
+    pub muted: bool,
+    pub buffering: bool,
+    pub active_track_ids: Vec<i64>,
+}
+
+/// The Google Cast/FCast controller's options. Connected, they are
+/// the receiver controls; otherwise loading, no source, and no
+/// devices in that order (the reverse of DLNA's last two), else the
+/// devices as `device-<id>`.
+#[allow(clippy::too_many_arguments)]
+pub fn remote_cast_options(
+    protocol: CastProtocol,
+    devices: &[CastDevice],
+    loading: bool,
+    busy: bool,
+    casting: bool,
+    has_source: bool,
+    is_live: bool,
+    status: &CastPlaybackStatus,
+    caption_labels: &[String],
+) -> Vec<CastOption> {
+    if casting {
+        let mut options = vec![
+            CastOption::status(format!(
+                "{} / {}",
+                format_duration(status.current_time.floor() as i64),
+                format_duration(status.duration.floor() as i64)
+            )),
+            CastOption {
+                label: if status.paused {
+                    tr("Video.Player.Scroll Mini Player.Play", "Play")
+                } else {
+                    tr("Video.Player.Scroll Mini Player.Pause", "Pause")
+                },
+                value: if status.paused { "play" } else { "pause" }.to_owned(),
+                disabled: busy,
+                ..Default::default()
+            },
+            CastOption {
+                label: tr("Video.Player.Google Cast.Rewind", "Rewind 10 seconds"),
+                value: "rewind".to_owned(),
+                disabled: busy || is_live,
+                ..Default::default()
+            },
+            CastOption {
+                label: tr("Video.Player.Google Cast.Forward", "Forward 10 seconds"),
+                value: "forward".to_owned(),
+                disabled: busy || is_live,
+                ..Default::default()
+            },
+            CastOption {
+                label: tr("KeyboardShortcutPrompt.Volume Down", "Volume down"),
+                value: "volume-down".to_owned(),
+                disabled: busy,
+                ..Default::default()
+            },
+            CastOption {
+                label: tr("KeyboardShortcutPrompt.Volume Up", "Volume up"),
+                value: "volume-up".to_owned(),
+                disabled: busy,
+                ..Default::default()
+            },
+            CastOption {
+                label: if status.muted {
+                    tr("Video.Player.SponsorBlock.MuteToastUnmute", "Unmute")
+                } else {
+                    tr("Video.Player.SponsorBlock.MuteActionType", "Mute")
+                },
+                value: "mute".to_owned(),
+                disabled: busy,
+                ..Default::default()
+            },
+        ];
+        if !caption_labels.is_empty() {
+            options.push(CastOption::divider());
+            options.push(CastOption {
+                label: tr("Video.Player.Google Cast.Subtitles Off", "Subtitles off"),
+                value: "caption-0".to_owned(),
+                disabled: busy,
+                active: status.active_track_ids.is_empty(),
+                ..Default::default()
+            });
+            options.extend(
+                caption_labels
+                    .iter()
+                    .enumerate()
+                    .map(|(index, label)| CastOption {
+                        label: label.clone(),
+                        value: format!("caption-{}", index + 1),
+                        disabled: busy,
+                        active: status.active_track_ids.contains(&(index as i64 + 1)),
+                        ..Default::default()
+                    }),
+            );
+        }
+        options.push(CastOption::divider());
+        options.push(CastOption {
+            label: tr(
+                "Video.Player.Google Cast.Return",
+                "Return to local playback",
+            ),
+            value: "stop".to_owned(),
+            disabled: busy,
+            ..Default::default()
+        });
+        return options;
+    }
+    let (no_source, no_devices) = if protocol == CastProtocol::Fcast {
+        (
+            tr(
+                "Video.Player.FCast.No Source",
+                "No compatible stream for FCast",
+            ),
+            tr("Video.Player.FCast.No Devices", "No FCast receivers found"),
+        )
+    } else {
+        (
+            tr(
+                "Video.Player.Google Cast.No Source",
+                "No compatible stream for Google Cast",
+            ),
+            tr(
+                "Video.Player.Google Cast.No Devices",
+                "No Google Cast devices found",
+            ),
+        )
+    };
+    let mut options = if loading {
+        vec![CastOption::status(tr(
+            "Theme Discovery.Loading",
+            "Loading…",
+        ))]
+    } else if !has_source {
+        vec![CastOption::status(no_source)]
+    } else if devices.is_empty() {
+        vec![CastOption::status(no_devices)]
+    } else {
+        devices
+            .iter()
+            .map(|device| CastOption {
+                label: device.name.clone(),
+                value: format!("device-{}", device.id),
+                disabled: busy,
+                ..Default::default()
+            })
+            .collect()
+    };
+    options.push(CastOption::divider());
+    options.push(CastOption {
+        label: tr("Theme Discovery.Refresh", "Refresh"),
+        value: "refresh".to_owned(),
+        disabled: loading || busy,
+        ..Default::default()
+    });
+    options
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CastControl {
+    Refresh,
+    Stop,
+    Play,
+    Pause,
+    Seek(f64),
+    Volume(f64),
+    Mute(bool),
+    Caption(i64),
+    Device(String),
+}
+
+/// What a chosen remote-cast option means, with seek and volume
+/// clamped to the receiver's range. Unknown choices do nothing.
+pub fn cast_control_for_choice(choice: &str, status: &CastPlaybackStatus) -> Option<CastControl> {
+    Some(match choice {
+        "refresh" => CastControl::Refresh,
+        "stop" => CastControl::Stop,
+        "play" => CastControl::Play,
+        "pause" => CastControl::Pause,
+        "rewind" | "forward" => {
+            let delta = if choice == "forward" { 10.0 } else { -10.0 };
+            let mut value = (status.current_time + delta).max(0.0);
+            if status.duration > 0.0 {
+                value = value.min(status.duration);
+            }
+            CastControl::Seek(value)
+        }
+        "volume-up" | "volume-down" => {
+            let delta = if choice == "volume-up" { 0.1 } else { -0.1 };
+            CastControl::Volume((status.volume + delta).clamp(0.0, 1.0))
+        }
+        "mute" => CastControl::Mute(!status.muted),
+        _ => {
+            if let Some(track) = choice.strip_prefix("caption-") {
+                CastControl::Caption(track.parse().ok()?)
+            } else if let Some(device) = choice.strip_prefix("device-") {
+                CastControl::Device(device.to_owned())
+            } else {
+                return None;
+            }
+        }
+    })
+}
+
+/// Startup stage or buffering line over the player, empty when the
+/// receiver is simply playing.
+pub fn cast_progress_label(
+    stage: Option<&str>,
+    casting: bool,
+    buffering: bool,
+    device_name: &str,
+) -> String {
+    match stage {
+        Some("preparing") => tr(
+            "Video.Player.Google Cast.Preparing Video",
+            "Preparing video for casting…",
+        ),
+        Some("connecting") => tr_format(
+            "Video.Player.Google Cast.Connecting",
+            "Connecting to {device}…",
+            &[("device", device_name)],
+        ),
+        Some("launching") => tr(
+            "Video.Player.Google Cast.Starting Receiver",
+            "Starting the Cast receiver…",
+        ),
+        Some("loading") => tr(
+            "Video.Player.Google Cast.Loading Video",
+            "Loading video on the receiver…",
+        ),
+        _ if casting && buffering => tr_format(
+            "Video.Player.Google Cast.Buffering",
+            "Buffering on {device}…",
+            &[("device", device_name)],
+        ),
+        _ => String::new(),
+    }
+}
+
+/// The toast for a failed Google Cast/FCast action: a known error
+/// code becomes its sentence, else the shell's message with the IPC
+/// wrapper stripped, else the plain failure.
+pub fn cast_error_message(code: Option<&str>, message: &str) -> String {
+    let known = code.and_then(|code| {
+        let (key, fallback) = match code {
+            "CAST_UNTRUSTED_CERTIFICATE" => (
+                "Video.Player.Google Cast.Untrusted Receiver",
+                "The receiver's certificate is not trusted. Use an authenticated Google Cast receiver.",
+            ),
+            "CAST_INVALID_AUTHENTICATION" => (
+                "Video.Player.Google Cast.Invalid Authentication",
+                "The receiver sent an invalid authentication response.",
+            ),
+            "CAST_AUTHENTICATION_DECLINED" => (
+                "Video.Player.Google Cast.Authentication Declined",
+                "The receiver declined authentication.",
+            ),
+            "CAST_AUDIO_ONLY" => (
+                "Video.Player.Google Cast.Audio Only Receiver",
+                "The receiver only supports audio casting.",
+            ),
+            "CAST_DISCONNECTED" => (
+                "Video.Player.Google Cast.Disconnected",
+                "Receiver disconnected.",
+            ),
+            "CAST_TIMEOUT" => (
+                "Video.Player.Google Cast.Timeout",
+                "Receiver did not respond.",
+            ),
+            "CAST_BUSY" => (
+                "Video.Player.Google Cast.Busy",
+                "Another window is already casting.",
+            ),
+            "CAST_NOT_AUTHORIZED" => (
+                "Video.Player.Google Cast.Not Authorized",
+                "Activate this window and try again.",
+            ),
+            "CAST_INVALID_REQUEST" => (
+                "Video.Player.Google Cast.Invalid Request",
+                "Invalid casting request.",
+            ),
+            "CAST_IPV4_REQUIRED" => (
+                "Video.Player.Google Cast.IPv4 Required",
+                "An IPv4 connection is required.",
+            ),
+            "CAST_LAUNCH_FAILED" => (
+                "Video.Player.Google Cast.Launch Failed",
+                "Could not start the receiver.",
+            ),
+            "CAST_LOAD_FAILED" => (
+                "Video.Player.Google Cast.Load Failed",
+                "Receiver could not load the video.",
+            ),
+            "CAST_CANCELLED" => (
+                "Video.Player.Google Cast.Cancelled",
+                "Casting was canceled.",
+            ),
+            "CAST_PRIVATE_NOT_AUTHORIZED" => (
+                "Video.Player.Google Cast.Private Not Authorized",
+                "Private media access was not approved.",
+            ),
+            "CAST_INVALID_SUBTITLES" => (
+                "Video.Player.Google Cast.Invalid Subtitles",
+                "Invalid casting subtitles.",
+            ),
+            "CAST_DISCOVERY_FAILED" => (
+                "Video.Player.Google Cast.Discovery Failed",
+                "Could not discover receivers.",
+            ),
+            _ => return None,
+        };
+        Some(tr(key, fallback))
+    });
+    let reason = known.unwrap_or_else(|| strip_ipc_error_prefix(message).to_owned());
+    if reason.is_empty() {
+        tr("Video.Player.Google Cast.Error", "Could not cast the video")
+    } else {
+        tr_format(
+            "Video.Player.Google Cast.Error With Details",
+            "Could not cast the video: {error}",
+            &[("error", &reason)],
+        )
+    }
+}
+
+/// Electron wraps handler errors as
+/// `Error invoking remote method '<name>': Error: <message>`.
+fn strip_ipc_error_prefix(message: &str) -> &str {
+    let Some(rest) = message.strip_prefix("Error invoking remote method '") else {
+        return message;
+    };
+    let Some((_, rest)) = rest.split_once("': ") else {
+        return message;
+    };
+    rest.strip_prefix("Error: ").unwrap_or(rest)
+}
+
+/// The toast for failed DLNA discovery: a denied local-network
+/// permission keeps the shell's own explanation.
+pub fn dlna_discovery_error_message(code: Option<&str>, message: &str) -> String {
+    if code == Some("LOCAL_ACCESS_DENIED") && !message.is_empty() {
+        message.to_owned()
+    } else {
+        tr("Video.Player.DLNA.Error", "Could not cast the video")
+    }
+}
+
+/// Cast device picker: every enabled protocol's rows in one list,
+/// a refresh choice, and the last error when the shell reports one.
+/// Choosing reports `(protocol id, value)`; discovery and the
+/// session itself are the shell's.
+#[component]
+pub fn CastMenu(
+    #[prop(default = Vec::new())] states: Vec<CastProtocolState>,
+    #[prop(default = String::new())] error: String,
+    #[prop(optional)] on_choose: Option<Callback<(String, String)>>,
+) -> impl IntoView {
+    let rows = cast_device_rows(&states);
+    let refreshing = states.iter().any(|state| state.loading);
+    let refresh_targets = cast_refresh_targets(&states);
+    view! {
+        <section class="castMenu">
+            <h3>{tr("Video.Player.Cast", "Cast")}</h3>
+            {(!error.is_empty()).then(|| view! { <p role="alert">{error}</p> })}
+            <ul>
+                {rows
+                    .into_iter()
+                    .map(|row| {
+                        let protocol = row.protocol.id().to_owned();
+                        let value = row.value.clone();
+                        view! {
+                            <li>
+                                <button
+                                    disabled=row.disabled || row.value.is_empty()
+                                    aria-pressed=row.active
+                                    on:click=move |_| {
+                                        if let Some(on_choose) = on_choose {
+                                            on_choose.run((protocol.clone(), value.clone()));
+                                        }
+                                    }
+                                >
+                                    {row.label}
+                                </button>
+                            </li>
+                        }
+                    })
+                    .collect_view()}
+            </ul>
+            <button
+                disabled=refreshing || refresh_targets.is_empty()
+                on:click=move |_| {
+                    if let Some(on_choose) = on_choose {
+                        for protocol in &refresh_targets {
+                            on_choose.run((protocol.id().to_owned(), "refresh".to_owned()));
+                        }
+                    }
+                }
+            >
+                {tr("Theme Discovery.Refresh", "Refresh")}
+            </button>
         </section>
     }
 }
@@ -2817,6 +4644,7 @@ mod tests {
             author: "Singer".to_owned(),
             extension: "mp3".to_owned(),
             video_id: "a".to_owned(),
+            ..Default::default()
         }];
         assert_eq!(download_formats(&done), ["mp3", "mp4"]);
         assert_eq!(done.channel_name(), "Singer");
@@ -2850,24 +4678,671 @@ mod tests {
         assert!(download_bulk_actions(&[live]).is_empty());
     }
 
+    fn action_ids(download: &Download, context: DownloadActionContext) -> Vec<&'static str> {
+        download_actions(download, context)
+            .iter()
+            .map(|action| action.id)
+            .collect()
+    }
+
     #[test]
     fn download_actions_follow_status() {
+        let context = DownloadActionContext::default();
         assert_eq!(
-            download_actions(&download(1, "downloading")),
-            ["pause", "remove"]
+            action_ids(&download(1, "downloading"), context),
+            ["pause", "cancel"]
         );
+        // An unstarted pause sits in the queue and can move.
         assert_eq!(
-            download_actions(&download(1, "paused")),
-            ["resume", "remove"]
+            action_ids(&download(1, "paused"), context),
+            ["move-earlier", "move-later", "resume", "cancel"]
         );
+        // A queued download can move, but not past either end.
+        let queued = download(1, "queued");
+        let actions = download_actions(&queued, context);
+        assert_eq!(
+            actions.iter().map(|a| a.id).collect::<Vec<_>>(),
+            ["move-earlier", "move-later", "pause", "cancel"]
+        );
+        assert!(!actions[0].enabled && !actions[1].enabled);
+        let middle = DownloadActionContext {
+            can_move_earlier: true,
+            can_move_later: true,
+            ..context
+        };
+        assert!(download_actions(&queued, middle)
+            .iter()
+            .all(|action| action.enabled));
+        // A started pause is not queue-pending any more.
+        let mut started_pause = download(1, "paused");
+        started_pause.started = true;
+        assert_eq!(action_ids(&started_pause, middle), ["resume", "cancel"]);
+        // A live recording stops instead of pausing; live but not
+        // downloading offers neither.
+        let mut live = download(1, "downloading");
+        live.live = true;
+        assert_eq!(action_ids(&live, context), ["stop", "cancel"]);
+        live.status = "processing".to_owned();
+        assert_eq!(action_ids(&live, context), ["cancel"]);
+        // Failed without anything to retry from only clears.
         let mut failed = download(1, "failed");
-        assert_eq!(download_actions(&failed), ["remove"]);
+        assert_eq!(action_ids(&failed, context), ["clear"]);
         failed.video_id = "a".to_owned();
-        assert_eq!(download_actions(&failed), ["retry", "remove"]);
+        assert_eq!(action_ids(&failed, context), ["retry", "clear"]);
+        let retrying = DownloadActionContext {
+            retrying: true,
+            ..context
+        };
+        assert!(!download_actions(&failed, retrying)[0].enabled);
+        // Completed: play and queue need a playable file, open and
+        // remove-file need a destination that is not missing.
+        let mut done = download(1, "completed");
+        assert_eq!(action_ids(&done, context), ["clear"]);
+        done.mode = "video".to_owned();
+        done.destination = "/tmp/movie.mp4".to_owned();
+        done.files = vec![DownloadFile {
+            extension: "mp4".to_owned(),
+            available: true,
+            ..Default::default()
+        }];
         assert_eq!(
-            download_actions(&download(1, "completed")),
-            ["open", "remove"]
+            action_ids(&done, context),
+            ["play", "queue", "open", "remove-file", "clear"]
         );
+        done.availability = "missing".to_owned();
+        assert_eq!(action_ids(&done, context), ["play", "queue", "clear"]);
+        done.files[0].available = false;
+        assert_eq!(action_ids(&done, context), ["clear"]);
+        // iOS has no add-to-queue and only plays its extensions.
+        done.availability = String::new();
+        done.files[0].available = true;
+        done.files[0].extension = "mkv".to_owned();
+        let ios = DownloadActionContext {
+            platform: DownloadPlatform {
+                ios: true,
+                ..Default::default()
+            },
+            ..context
+        };
+        assert_eq!(action_ids(&done, ios), ["open", "remove-file", "clear"]);
+        done.files[0].extension = "mp4".to_owned();
+        assert_eq!(
+            action_ids(&done, ios),
+            ["play", "open", "remove-file", "clear"]
+        );
+        // The log button appears only while the shell keeps the log.
+        let mut logged = download(1, "downloading");
+        logged.has_log = true;
+        assert_eq!(action_ids(&logged, context), ["pause", "log", "cancel"]);
+    }
+
+    #[test]
+    fn download_queue_places_and_map_ids() {
+        let downloads = downloads_from_value(&json!({
+            "7": {"status": "queued", "queuePosition": 2},
+            "9": {"status": "queued", "queuePosition": 1},
+            "8": {"status": "queued"}
+        }));
+        // Records take their id from the store key, newest first.
+        assert_eq!(
+            downloads.iter().map(|d| d.id).collect::<Vec<_>>(),
+            [9, 8, 7]
+        );
+        let queued = partition_downloads(&downloads).queued;
+        assert_eq!(queued.iter().map(|d| d.id).collect::<Vec<_>>(), [9, 7, 8]);
+        assert_eq!(
+            queue_place(&queued, 0),
+            QueuePlace {
+                position: 1,
+                can_move_earlier: false,
+                can_move_later: true
+            }
+        );
+        assert_eq!(queue_place(&queued, 2).position, 3);
+        assert!(!queue_place(&queued, 2).can_move_later);
+    }
+
+    #[test]
+    fn download_transfer_status_and_activity_text() {
+        let mut transfer = download(1, "downloading");
+        transfer.percent = 42.04;
+        transfer.speed = "1.23MiB/s".to_owned();
+        transfer.eta = "00:42".to_owned();
+        assert_eq!(
+            download_transfer_text(&transfer),
+            "42.0% • 1.23MiB/s • 00:42 left"
+        );
+        transfer.percent = 150.0;
+        assert!(download_transfer_text(&transfer).starts_with("100.0%"));
+        transfer.live = true;
+        assert_eq!(download_transfer_text(&transfer), "");
+        assert_eq!(format_download_percent(f64::NAN), "0.0%");
+
+        let mut queued = download(2, "queued");
+        assert_eq!(download_status_text(&queued, 3), "Queued, position 3");
+        queued.waiting_for = "charging".to_owned();
+        assert_eq!(download_status_text(&queued, 3), "Waiting for a charger");
+        queued.step = "setup".to_owned();
+        queued.waiting_for = String::new();
+        assert!(queued.shows_progress());
+        assert_eq!(
+            download_status_text(&queued, 1),
+            "Setting up yt-dlp and FFmpeg…"
+        );
+        assert_eq!(download_status_text(&download(3, "completed"), 0), "");
+        assert_eq!(download_status_text(&download(3, "cancelled"), 0), "");
+        assert_eq!(
+            download_status_text(&download(3, "skipped"), 0),
+            "Skipped by automatic download filters"
+        );
+        assert_eq!(
+            download_status_text(&download(3, "mystery"), 0),
+            "Download failed"
+        );
+        // Paused rows show no progress bar in the renderer.
+        assert!(!download(4, "paused").shows_progress());
+        assert!(download(4, "downloading").shows_progress());
+        assert!(download(4, "preparing").progress_indeterminate());
+
+        let mut preparing = download(5, "preparing");
+        preparing.output = "[youtube] Solving JS challenges using node".to_owned();
+        assert_eq!(
+            download_activity_text(&preparing),
+            "Solving YouTube's challenge…"
+        );
+        preparing.output = "WARNING: Retrying fragment 3 (2/inf)...".to_owned();
+        assert_eq!(
+            download_activity_text(&preparing),
+            "Retrying after an error (attempt 2)…"
+        );
+        preparing.output = "Sleeping 4.6 seconds".to_owned();
+        assert_eq!(download_activity_text(&preparing), "Waiting 5 seconds…");
+        let mut processing = download(6, "processing");
+        processing.step = "Merger".to_owned();
+        assert_eq!(
+            download_activity_text(&processing),
+            "Merging video and audio…"
+        );
+        processing.step = "FixupM4a".to_owned();
+        assert_eq!(
+            download_activity_text(&processing),
+            "Fixing the media file…"
+        );
+        processing.step = "Unknown".to_owned();
+        assert_eq!(download_activity_text(&processing), "Processing");
+        assert!(has_download_detail_line(&processing));
+        assert_eq!(download_output_line(&download(7, "paused")), "");
+
+        let mut recording = download(8, "downloading");
+        recording.live = true;
+        recording.recorded_seconds = Some(125.9);
+        recording.recorded_bytes = Some(1536);
+        assert_eq!(
+            download_status_text(&recording, 0),
+            "Recording • 2:05 • 1.5 KiB"
+        );
+    }
+
+    #[test]
+    fn download_error_availability_and_summary_text() {
+        let mut failed = download(1, "failed");
+        failed.error_message = "ENOENT".to_owned();
+        assert!(download_error_text(&failed).starts_with("yt-dlp was not found"));
+        failed.error_message = "DOWNLOAD_STOPPED_UNEXPECTEDLY".to_owned();
+        assert_eq!(
+            download_error_text(&failed),
+            "The download stopped unexpectedly."
+        );
+        assert!(!suggests_yt_dlp_update(&failed.error_message));
+        failed.error_message = "ERROR: unable to download video data".to_owned();
+        assert_eq!(
+            download_error_text(&failed),
+            "ERROR: unable to download video data"
+        );
+        assert!(suggests_yt_dlp_update(&failed.error_message));
+        let blocked =
+            "couldn't map \"/data/app/youtubedl-android/lib.so\" segment 2: Permission denied";
+        assert!(is_blocked_native_code_error(blocked));
+        assert!(!suggests_yt_dlp_update(blocked));
+        failed.error_message = "INSUFFICIENT_SPACE".to_owned();
+        failed.estimated_size_bytes = Some(2048);
+        failed.available_space_bytes = Some(512);
+        assert_eq!(
+            download_error_text(&failed),
+            "Not enough disk space. About 2 KiB is needed and 512 B is available."
+        );
+        // A completed playlist download shows its skipped-videos error.
+        let mut done = download(2, "completed");
+        done.error_message = "Some videos are unavailable".to_owned();
+        assert!(has_skipped_playlist_videos(&done));
+        assert_eq!(download_error_text(&done), "Some videos are unavailable");
+        assert_eq!(download_error_text(&download(3, "paused")), "");
+
+        done.error_message = String::new();
+        done.availability = "partial".to_owned();
+        done.available_destination_count = 2;
+        done.destination_count = 3;
+        assert_eq!(
+            download_availability_text(&done),
+            "2 of 3 downloaded files are available."
+        );
+        done.availability = "missing".to_owned();
+        assert!(download_availability_text(&done).contains("no longer available"));
+
+        let mut queued = download(4, "queued");
+        queued.space_warning = "unknown-estimate".to_owned();
+        queued.available_space_bytes = Some(1024);
+        assert_eq!(
+            download_space_warning_text(&queued),
+            "Download size is unknown. 1 KiB is available on the destination filesystem."
+        );
+        queued.status = "completed".to_owned();
+        assert_eq!(download_space_warning_text(&queued), "");
+
+        let mut summary = download(5, "completed");
+        summary.mode = "video".to_owned();
+        summary.template = "template:My preset".to_owned();
+        summary.size_bytes = Some(0);
+        // A zero size stays out of the full summary, in the compact one.
+        assert_eq!(download_summary(&summary), "Video • Template: My preset");
+        assert_eq!(
+            download_template_name("video:720:mp4"),
+            "Video - 720p (MP4)"
+        );
+        assert_eq!(download_template_name("nonsense"), "");
+        summary.files = vec![DownloadFile {
+            extension: "mp4".to_owned(),
+            available: true,
+            ..Default::default()
+        }];
+        assert_eq!(download_compact_summary(&summary), "MP4 | 0 B");
+
+        let mut many = download(6, "completed");
+        many.destinations = (0..5).map(|i| format!("/tmp/{i}.mp4")).collect();
+        let (visible, hidden) = download_destinations(&many);
+        assert_eq!(visible.len(), 3);
+        assert_eq!(hidden, 2);
+        many.destinations.clear();
+        many.destination = "/tmp/only.mp4".to_owned();
+        assert_eq!(download_destinations(&many).0, ["/tmp/only.mp4"]);
+    }
+
+    #[test]
+    fn format_bytes_matches_file_size_js() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(-5), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1023), "1,023 B");
+        assert_eq!(format_bytes(1024), "1 KiB");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(9 * 1024), "9 KiB");
+        assert_eq!(format_bytes(10 * 1024), "10 KiB");
+        assert_eq!(format_bytes(1023 * 1024), "1,023 KiB");
+        assert_eq!(format_bytes(1024 * 1024), "1 MiB");
+    }
+
+    fn cast_format(mime: &str, url: &str, height: i64) -> CastFormat {
+        CastFormat {
+            mime_type: mime.to_owned(),
+            url: url.to_owned(),
+            height,
+            requires_separate_audio: false,
+        }
+    }
+
+    #[test]
+    fn cast_source_selection_matches_js() {
+        let formats = vec![
+            cast_format(
+                "video/mp4; codecs=\"avc1.640028\"",
+                "https://x/720.mp4",
+                720,
+            ),
+            cast_format("video/mp4; codecs=\"vp09\"", "https://x/1080.mp4", 1080),
+            cast_format("video/webm", "https://x/2160.webm", 2160),
+            cast_format("video/mp4", "https://x/360.mp4", 360),
+        ];
+        // No manifest: tallest progressive MP4 without a non-H.264 codec.
+        let source = select_cast_source(&formats, None, None).unwrap();
+        assert_eq!(source.url, "https://x/720.mp4");
+        assert_eq!(source.content_type, "video/mp4");
+        // A loadable manifest wins over progressive.
+        let source = select_cast_source(
+            &formats,
+            Some("https://x/manifest.mpd"),
+            Some("application/dash+xml"),
+        )
+        .unwrap();
+        assert_eq!(source.content_type, "application/dash+xml");
+        // An inline audio-only DASH manifest falls through.
+        let audio_only = "data:application/dash+xml,%3CMPD%3E%3CAdaptationSet%20mimeType%3D%22audio%2Fmp4%22%2F%3E%3C%2FMPD%3E";
+        assert_eq!(
+            inline_cast_manifest_type(audio_only),
+            Some("application/dash+xml")
+        );
+        let source =
+            select_cast_source(&formats, Some(audio_only), Some("application/dash+xml")).unwrap();
+        assert_eq!(source.url, "https://x/720.mp4");
+        let with_video = "data:application/dash+xml;charset=UTF-8,%3CAdaptationSet%20contentType%3D%22video%22%3E";
+        let source =
+            select_cast_source(&formats, Some(with_video), Some("application/dash+xml")).unwrap();
+        assert_eq!(source.url, with_video);
+        // A manifest type the receiver cannot load is ignored.
+        assert_eq!(
+            select_cast_source(&formats, Some("https://x/m"), Some("video/webm"))
+                .unwrap()
+                .url,
+            "https://x/720.mp4"
+        );
+        assert!(select_cast_source(&[], None, None).is_none());
+        let mut separate = cast_format("video/mp4", "https://x/v.mp4", 1080);
+        separate.requires_separate_audio = true;
+        assert!(select_cast_source(&[separate], None, None).is_none());
+    }
+
+    #[test]
+    fn dlna_source_and_tracks_match_js() {
+        let formats = vec![
+            cast_format("video/mp4", "https://x/720.mp4", 720),
+            cast_format(
+                "video/mp4",
+                "capacitor://localhost/_opentubex_media/abc-123",
+                1080,
+            ),
+            cast_format("video/mp4", "file:///tmp/movie.mp4", 2160),
+        ];
+        assert_eq!(
+            select_dlna_source(&formats).unwrap().height,
+            1080,
+            "the iOS native scheme counts, file:// does not"
+        );
+        assert!(!is_dlna_source_url(
+            "capacitor://localhost/_opentubex_media/a/b"
+        ));
+
+        let track = |extension: &str, vcodec: &str, acodec: &str| DlnaTrackFormat {
+            protocol: "https".to_owned(),
+            url: format!("https://x/{extension}-{vcodec}-{acodec}"),
+            extension: extension.to_owned(),
+            video_codec: vcodec.to_owned(),
+            audio_codec: acodec.to_owned(),
+            ..Default::default()
+        };
+        let mut video = track("mp4", "avc1.640028", "none");
+        video.height = 1080;
+        video.fps = 30;
+        let mut faster = track("mp4", "h264", "none");
+        faster.height = 1080;
+        faster.fps = 60;
+        faster.url = "https://x/fast.mp4".to_owned();
+        let mut drc = track("m4a", "none", "mp4a.40.2");
+        drc.bitrate = 256;
+        drc.format_id = "251-drc".to_owned();
+        drc.url = "https://x/drc.m4a".to_owned();
+        let mut audio = track("m4a", "none", "aac");
+        audio.bitrate = 128;
+        audio.url = "https://x/audio.m4a".to_owned();
+        let tracks = select_dlna_tracks(&[video, faster, drc, audio]).unwrap();
+        assert_eq!(tracks.url, "https://x/fast.mp4");
+        assert_eq!(tracks.audio_url, "https://x/audio.m4a");
+        assert_eq!(tracks.height, 1080);
+        // Both tracks or nothing.
+        assert!(select_dlna_tracks(&[track("mp4", "avc1", "none")]).is_none());
+
+        let combined = CastSource {
+            url: "combined".to_owned(),
+            content_type: "video/mp4".to_owned(),
+            height: 720,
+        };
+        let merged = CastSource {
+            height: 720,
+            ..combined.clone()
+        };
+        // Equal height keeps the combined file; taller merged wins.
+        assert_eq!(
+            dlna_preferred_source(Some(combined.clone()), Some(merged.clone()))
+                .unwrap()
+                .url,
+            "combined"
+        );
+        let taller = CastSource {
+            url: "merged".to_owned(),
+            height: 1080,
+            ..merged
+        };
+        assert_eq!(
+            dlna_preferred_source(Some(combined), Some(taller))
+                .unwrap()
+                .url,
+            "merged"
+        );
+    }
+
+    #[test]
+    fn cast_options_and_protocol_state_match_js() {
+        let devices = vec![CastDevice {
+            id: "tv1".to_owned(),
+            name: "Living room TV".to_owned(),
+        }];
+        // DLNA: no devices is reported before no source.
+        let options = dlna_cast_options(&[], false, false, None, false);
+        assert_eq!(options[0].label, "No DLNA devices found");
+        assert!(options[0].disabled);
+        let options = dlna_cast_options(&devices, false, false, None, false);
+        assert_eq!(options[0].label, "No compatible MP4 stream for this video");
+        let options = dlna_cast_options(&devices, true, false, None, true);
+        assert_eq!(options[0].label, "Loading…");
+        let options = dlna_cast_options(&devices, false, false, Some("Living room TV"), true);
+        assert_eq!(options[0].value, "stop");
+        let device = options.iter().find(|o| o.value == "tv1").unwrap();
+        assert!(device.active && device.disabled);
+        assert_eq!(options.last().unwrap().value, "refresh");
+
+        // Google Cast: no source is reported before no devices.
+        let status = CastPlaybackStatus::default();
+        let options = remote_cast_options(
+            CastProtocol::Google,
+            &[],
+            false,
+            false,
+            false,
+            false,
+            false,
+            &status,
+            &[],
+        );
+        assert_eq!(options[0].label, "No compatible stream for Google Cast");
+        let options = remote_cast_options(
+            CastProtocol::Fcast,
+            &[],
+            false,
+            false,
+            false,
+            true,
+            false,
+            &status,
+            &[],
+        );
+        assert_eq!(options[0].label, "No FCast receivers found");
+        let options = remote_cast_options(
+            CastProtocol::Google,
+            &devices,
+            false,
+            true,
+            false,
+            true,
+            false,
+            &status,
+            &[],
+        );
+        assert_eq!(options[0].value, "device-tv1");
+        assert!(options[0].disabled, "busy disables device rows");
+        assert!(options.last().unwrap().disabled, "busy disables refresh");
+
+        // Connected: receiver controls, live disables seeking.
+        let status = CastPlaybackStatus {
+            current_time: 65.0,
+            duration: 600.0,
+            paused: true,
+            volume: 0.5,
+            muted: false,
+            buffering: false,
+            active_track_ids: vec![1],
+        };
+        let options = remote_cast_options(
+            CastProtocol::Google,
+            &devices,
+            false,
+            false,
+            true,
+            true,
+            true,
+            &status,
+            &["English".to_owned()],
+        );
+        let values: Vec<&str> = options.iter().map(|o| o.value.as_str()).collect();
+        assert_eq!(
+            values,
+            [
+                "",
+                "play",
+                "rewind",
+                "forward",
+                "volume-down",
+                "volume-up",
+                "mute",
+                "",
+                "caption-0",
+                "caption-1",
+                "",
+                "stop"
+            ]
+        );
+        assert_eq!(options[0].label, "1:05 / 10:00");
+        assert!(options[2].disabled && options[3].disabled);
+        assert!(options[9].active && !options[8].active);
+
+        // One active protocol disables the others and refreshes alone.
+        let state = |protocol, busy, casting| CastProtocolState {
+            protocol,
+            busy,
+            casting,
+            loading: false,
+            options: vec![
+                CastOption {
+                    label: "TV".to_owned(),
+                    value: "tv1".to_owned(),
+                    ..Default::default()
+                },
+                CastOption {
+                    label: "Refresh".to_owned(),
+                    value: "refresh".to_owned(),
+                    ..Default::default()
+                },
+            ],
+        };
+        let states = vec![
+            state(CastProtocol::Google, false, false),
+            state(CastProtocol::Dlna, false, true),
+        ];
+        assert_eq!(cast_active_protocol(&states), Some(CastProtocol::Dlna));
+        assert!(cast_protocol_disabled(&states, CastProtocol::Google));
+        assert!(!cast_protocol_disabled(&states, CastProtocol::Dlna));
+        assert_eq!(cast_refresh_targets(&states), [CastProtocol::Dlna]);
+        let rows = cast_device_rows(&states);
+        assert_eq!(rows.len(), 2, "refresh rows stay out of the device list");
+        assert!(rows[0].disabled && !rows[1].disabled);
+        assert_eq!(
+            cast_mobile_direct_protocol(&states),
+            Some(CastProtocol::Dlna)
+        );
+        let idle = vec![
+            state(CastProtocol::Google, false, false),
+            state(CastProtocol::Fcast, false, false),
+        ];
+        assert_eq!(cast_mobile_direct_protocol(&idle), None);
+        assert_eq!(
+            cast_protocols(true, false, true),
+            [CastProtocol::Google, CastProtocol::Dlna]
+        );
+        assert!(!cast_can_refresh(CastProtocol::Google, false, true, false));
+        assert!(cast_can_refresh(CastProtocol::Dlna, false, true, false));
+        assert!(!cast_can_refresh(CastProtocol::Dlna, true, false, false));
+    }
+
+    #[test]
+    fn cast_controls_and_errors_match_js() {
+        let status = CastPlaybackStatus {
+            current_time: 595.0,
+            duration: 600.0,
+            volume: 0.95,
+            muted: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            cast_control_for_choice("forward", &status),
+            Some(CastControl::Seek(600.0))
+        );
+        assert_eq!(
+            cast_control_for_choice("rewind", &status),
+            Some(CastControl::Seek(585.0))
+        );
+        assert_eq!(
+            cast_control_for_choice("volume-up", &status),
+            Some(CastControl::Volume(1.0))
+        );
+        assert_eq!(
+            cast_control_for_choice("mute", &status),
+            Some(CastControl::Mute(false))
+        );
+        assert_eq!(
+            cast_control_for_choice("caption-2", &status),
+            Some(CastControl::Caption(2))
+        );
+        assert_eq!(
+            cast_control_for_choice("device-tv1", &status),
+            Some(CastControl::Device("tv1".to_owned()))
+        );
+        assert_eq!(cast_control_for_choice("nonsense", &status), None);
+        // No duration yet: forward is not clamped to zero.
+        let live = CastPlaybackStatus {
+            current_time: 30.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            cast_control_for_choice("forward", &live),
+            Some(CastControl::Seek(40.0))
+        );
+
+        assert_eq!(
+            cast_error_message(Some("CAST_TIMEOUT"), "ignored"),
+            "Could not cast the video: Receiver did not respond."
+        );
+        assert_eq!(
+            cast_error_message(
+                None,
+                "Error invoking remote method 'cast-start': Error: socket closed"
+            ),
+            "Could not cast the video: socket closed"
+        );
+        assert_eq!(cast_error_message(None, ""), "Could not cast the video");
+        assert_eq!(
+            dlna_discovery_error_message(Some("LOCAL_ACCESS_DENIED"), "Allow local network"),
+            "Allow local network"
+        );
+        assert_eq!(
+            dlna_discovery_error_message(Some("OTHER"), "boom"),
+            "Could not cast the video"
+        );
+        assert_eq!(
+            cast_progress_label(Some("connecting"), false, false, "TV"),
+            "Connecting to TV…"
+        );
+        assert_eq!(
+            cast_progress_label(None, true, true, "TV"),
+            "Buffering on TV…"
+        );
+        assert_eq!(cast_progress_label(None, true, false, "TV"), "");
     }
 
     #[test]
