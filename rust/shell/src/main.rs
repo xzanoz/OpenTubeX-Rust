@@ -261,10 +261,8 @@ const MAX_REMEMBERED_DOWNLOADS: usize = 50;
 /// Starts downloading `url` into the user's Downloads folder under a
 /// sanitized variant of `file_name` (or the URL's last path segment),
 /// never overwriting an existing file. Returns the job snapshot;
-/// poll `download_list` for progress. Only http downloads run today:
-/// the shell has no TLS client dependency, so an https URL is
-/// rejected with that reason instead of failing silently later.
-/// See `native_media`.
+/// poll `download_list` for progress. Http and https URLs both run;
+/// see `native_media`.
 #[tauri::command]
 fn download_start(
     app: tauri::AppHandle,
@@ -274,9 +272,6 @@ fn download_start(
 ) -> Result<Value, String> {
     use tauri::Manager;
     let parsed = native_media::parse_http_url(&url)?;
-    if parsed.is_https() {
-        return Err(native_media::https_unsupported());
-    }
     let dir = app
         .path()
         .download_dir()

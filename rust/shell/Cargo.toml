@@ -17,6 +17,9 @@ tauri = { version = "2", features = [] }
 opentubex-storage = { path = "../crates/opentubex-storage" }
 opentubex-net = { path = "../crates/opentubex-net" }
 serde_json = { version = "1", features = ["preserve_order"] }
+# HTTPS downloads only: rustls (ring + webpki roots), no system OpenSSL.
+# Already in the tree via opentubex-net, so this adds no new crates.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

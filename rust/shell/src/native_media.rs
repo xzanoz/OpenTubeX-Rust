@@ -1,14 +1,13 @@
-//! Native downloads and DLNA casting for the shell, pure `std` so the
-//! parsing and file handling can be unit-tested without the platform
-//! webview libraries (same split as `invidious_route`).
+//! Native downloads and DLNA casting for the shell, kept free of
+//! Tauri types so the parsing and file handling can be unit-tested
+//! without the platform webview libraries (same split as
+//! `invidious_route`).
 //!
-//! Downloads stream over a small HTTP/1.1 client. There is no TLS
-//! client in the shell's dependencies, so an `https://` download is
-//! rejected with that reason instead of being faked; the existing
-//! `opentubex-net` transport reads bodies as lossy UTF-8 text, which
-//! would corrupt a binary file. Adding `ureq` to
-//! `rust/shell/Cargo.toml` is the one-line change that lets
-//! `download_http` grow an https arm with the same streaming,
+//! Downloads stream over a small HTTP/1.1 client for `http://` and
+//! over `ureq` with rustls for `https://` (the `opentubex-net`
+//! transport reads bodies as lossy UTF-8 text, which would corrupt
+//! a binary file). Redirects are followed by hand for both schemes,
+//! so every hop gets the same URL validation, streaming,
 //! cancellation, and no-overwrite rules.
 //!
 //! Casting mirrors `src/main/dlnaCast.js` and `src/dlnaProtocol.js`:
@@ -323,9 +322,8 @@ pub struct Downloaded {
 /// linked into place without overwriting, so a cancelled, failed, or
 /// truncated download never leaves a partial file under the final
 /// name. `progress` receives bytes written and the total when the
-/// server sent a content length. Redirects (at most five) are
-/// followed only to http URLs; an https URL or redirect is the
-/// honest no-TLS-client error described at the top of this module.
+/// server sent a content length. Redirects (at most five) may cross
+/// between http and https; each hop is revalidated like the first.
 pub fn download_http(
     url: &str,
     dir: &Path,
@@ -334,24 +332,21 @@ pub fn download_http(
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<Downloaded, String> {
     let mut current = parse_http_url(url)?;
-    if current.is_https() {
-        return Err(https_unsupported());
-    }
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create download folder: {e}"))?;
     for _ in 0..=MAX_REDIRECTS {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".to_string());
         }
-        let response = open_http(&current, "GET", &[], None)?;
+        let response = if current.is_https() {
+            open_https(&current)?
+        } else {
+            open_http(&current, "GET", &[], None)?
+        };
         if is_redirect(response.status) {
             let location = response
                 .header("location")
                 .ok_or_else(|| format!("HTTP {} without a Location header", response.status))?;
-            let next = parse_http_url(&resolve_url(&current, location)?)?;
-            if next.is_https() {
-                return Err(https_unsupported());
-            }
-            current = next;
+            current = parse_http_url(&resolve_url(&current, location)?)?;
             continue;
         }
         if !(200..300).contains(&response.status) {
@@ -360,12 +355,6 @@ pub fn download_http(
         return write_download(response, dir, file_name, cancel, progress);
     }
     Err(format!("too many redirects (more than {MAX_REDIRECTS})"))
-}
-
-pub fn https_unsupported() -> String {
-    "https downloads are not wired yet: the shell has no TLS client dependency \
-     (add ureq to rust/shell/Cargo.toml); http downloads work"
-        .to_string()
 }
 
 fn is_redirect(status: u16) -> bool {
@@ -586,6 +575,49 @@ fn open_http(
         status,
         headers: response_headers,
         body,
+    })
+}
+
+/// One HTTPS GET via ureq/rustls, shaped like `open_http` so the
+/// download loop cannot tell the schemes apart. Redirects and error
+/// statuses come back as responses (the loop owns both), no proxy is
+/// read from the environment (like the plain client), and identity
+/// encoding keeps the content length exact for progress.
+fn open_https(url: &ParsedUrl) -> Result<HttpResponse, String> {
+    let config = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .proxy(None)
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_per_read(Some(READ_TIMEOUT))
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let response = agent
+        .get(url.render())
+        .header("User-Agent", "OpenTubeX")
+        .header("Accept", "*/*")
+        .header("Accept-Encoding", "identity")
+        .call()
+        .map_err(|error| match error {
+            // BadUri echoes the URL, which can carry a signed query.
+            ureq::Error::BadUri(_) => "invalid URL".to_string(),
+            ureq::Error::Timeout(_) => "download timed out".to_string(),
+            other => format!("cannot download: {other}"),
+        })?;
+    let status = response.status().as_u16();
+    let mut headers = HashMap::new();
+    for (name, value) in response.headers() {
+        if let Ok(value) = value.to_str() {
+            headers
+                .entry(name.as_str().to_ascii_lowercase())
+                .or_insert_with(|| value.to_string());
+        }
+    }
+    let (_, body) = response.into_parts();
+    Ok(HttpResponse {
+        status,
+        headers,
+        body: Box::new(body.into_reader()),
     })
 }
 
@@ -1171,26 +1203,14 @@ mod tests {
         assert!(!dir.join("c.txt").exists());
         assert!(!dir.join(".c.txt.part").exists());
 
-        // Cancelled before it starts, and https is honestly refused.
+        // Cancelled before it starts. An https URL reaches the same
+        // cancel check instead of a scheme rejection; the cancelled
+        // flag keeps the test off the real network.
         let cancelled = AtomicBool::new(true);
-        let error = download_http(
-            &format!("{base}/a"),
-            &dir,
-            "d.txt",
-            &cancelled,
-            &mut |_, _| {},
-        )
-        .unwrap_err();
-        assert_eq!(error, "cancelled");
-        let error = download_http(
-            "https://cdn.example/a.mp4",
-            &dir,
-            "e.mp4",
-            &cancel,
-            &mut |_, _| {},
-        )
-        .unwrap_err();
-        assert!(error.contains("no TLS client"), "{error}");
+        for url in [format!("{base}/a"), "https://cdn.example/a.mp4".to_string()] {
+            let error = download_http(&url, &dir, "d.txt", &cancelled, &mut |_, _| {}).unwrap_err();
+            assert_eq!(error, "cancelled");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

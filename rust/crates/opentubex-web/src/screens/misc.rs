@@ -262,9 +262,11 @@ pub fn normalize_invidious_instance(raw: &str) -> Option<String> {
 /// without `cors: true` drop out too. Invalid addresses drop out,
 /// duplicates keep their first occurrence, order is preserved.
 ///
-/// Fetching the public list stays with the shell/coordinator: pass
-/// the fetched document through here and hand the result to
-/// [`Settings`] as `invidious_instances`, or as a def under
+/// Fetching the public list stays with the shell/coordinator (the
+/// web `fetch` plumbing lives in `app.rs`; screens never fetch):
+/// hand the fetched document to
+/// [`InvidiousInstancesState::from_fetch_result`] and pass that
+/// state to [`Settings`], or pass a list as a def under
 /// `invidiousInstancesList`.
 pub fn invidious_instances_from_value(doc: &Value, require_cors: bool) -> Vec<InvidiousInstance> {
     let mut instances: Vec<InvidiousInstance> = Vec::new();
@@ -349,28 +351,115 @@ pub fn invidious_instances_from_defs(
     instances
 }
 
+/// Public instance list the picker offers, fetched by the shell.
+pub const INVIDIOUS_INSTANCES_URL: &str = "https://api.invidious.io/instances.json";
+
+/// Parses the api.invidious.io `instances.json` document:
+/// `[name, {uri, api, cors, type, ...}]` pairs, where `api`/`cors`
+/// may be `null` and `type` is `"https"`, `"onion"` or `"i2p"`.
+/// Only usable public API instances survive: `type` is `"https"`,
+/// `api` is `true`, and `uri` normalizes to an `https://` address.
+/// Survivors are deduplicated and sorted by address. A document
+/// that is not a list is an error, not an empty list.
+pub fn public_invidious_instances_from_value(
+    doc: &Value,
+) -> Result<Vec<InvidiousInstance>, String> {
+    let Some(items) = doc.as_array() else {
+        return Err("The public Invidious instance list was not a list.".to_owned());
+    };
+    let mut instances: Vec<InvidiousInstance> = Vec::new();
+    for item in items {
+        let Some(info) = item
+            .as_array()
+            .and_then(|pair| pair.get(1))
+            .filter(|info| info.is_object())
+        else {
+            continue;
+        };
+        if text(info, "type") != "https" || !flag(info, "api") {
+            continue;
+        }
+        if let Some(url) = normalize_invidious_instance(&text(info, "uri")) {
+            if url.starts_with("https://") && !instances.iter().any(|instance| instance.url == url)
+            {
+                instances.push(InvidiousInstance { url });
+            }
+        }
+    }
+    instances.sort_by(|a, b| a.url.cmp(&b.url));
+    Ok(instances)
+}
+
+/// Loading state of the public instance list, owned by the shell
+/// (which fetches [`INVIDIOUS_INSTANCES_URL`]) and read by the
+/// picker. `Idle` means nobody has asked for the list yet; an
+/// error keeps the fetch/parse message instead of pretending the
+/// list is merely empty.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InvidiousInstancesState {
+    Idle,
+    Loading,
+    Ready(Vec<InvidiousInstance>),
+    Error(String),
+}
+
+impl InvidiousInstancesState {
+    /// Starts a load unless one is already running; returns
+    /// whether the shell should fetch now. Retrying after an
+    /// error (or reloading a ready list) is allowed.
+    pub fn start_loading(&mut self) -> bool {
+        if matches!(self, Self::Loading) {
+            return false;
+        }
+        *self = Self::Loading;
+        true
+    }
+
+    /// Folds the shell's fetch result in: a fetch error or a
+    /// malformed document becomes [`Self::Error`] with its
+    /// message, a parsed document becomes [`Self::Ready`]
+    /// (possibly empty, when nothing usable was listed).
+    pub fn from_fetch_result(result: Result<Value, String>) -> Self {
+        match result.and_then(|doc| public_invidious_instances_from_value(&doc)) {
+            Ok(instances) => Self::Ready(instances),
+            Err(message) => Self::Error(message),
+        }
+    }
+
+    pub fn instances(&self) -> &[InvidiousInstance] {
+        match self {
+            Self::Ready(instances) => instances,
+            _ => &[],
+        }
+    }
+}
+
 #[component]
 pub fn Settings(
     defs: Vec<SettingDef>,
     #[prop(optional)] on_change: Option<Callback<(String, Value)>>,
-    /// Public instances the shell fetched (api.invidious.io or the
-    /// bundled static list, parsed by
-    /// [`invidious_instances_from_value`]); merged with any list
-    /// already in `defs`. Empty is fine: a custom address can
-    /// still be typed.
+    /// Public instance list state, owned by the shell so its
+    /// fetch updates the picker in place; merged with any list
+    /// already in `defs`. Without it the picker says the list is
+    /// not loaded, and a custom address can still be typed.
     #[prop(optional)]
-    invidious_instances: Vec<InvidiousInstance>,
+    invidious_instances: Option<RwSignal<InvidiousInstancesState>>,
+    /// Asks the shell to fetch [`INVIDIOUS_INSTANCES_URL`] into
+    /// `invidious_instances` (guarded by
+    /// [`InvidiousInstancesState::start_loading`], finished with
+    /// [`InvidiousInstancesState::from_fetch_result`]). Fired
+    /// once when the Advanced panel first shows an idle list,
+    /// and again from the retry button after an error.
+    #[prop(optional)]
+    on_load_invidious_instances: Option<Callback<()>>,
 ) -> impl IntoView {
     // The picker lives in the Advanced panel, where Vue puts
     // AlternativeProvidersSettings; make sure its def exists there
     // as plain text so a custom address is never rejected as an
-    // unknown select option. Select options were harvested above.
-    let mut instances = invidious_instances;
-    for instance in invidious_instances_from_defs(&defs, false) {
-        if !instances.iter().any(|kept| kept.url == instance.url) {
-            instances.push(instance);
-        }
-    }
+    // unknown select option. Select options are harvested in the
+    // picker below.
+    let instances_state =
+        invidious_instances.unwrap_or_else(|| RwSignal::new(InvidiousInstancesState::Idle));
     let mut defs = defs;
     match defs
         .iter_mut()
@@ -396,6 +485,22 @@ pub fn Settings(
     let (instance_error, set_instance_error) = signal(false);
     let (panel, set_panel) = signal(SETTINGS_PANELS[0].0.to_owned());
     let (query, set_query) = signal(String::new());
+
+    // First time the picker panel shows, ask the shell for the
+    // public list. Only `panel` is tracked: an error stays put
+    // until the retry button, never an automatic refetch loop.
+    Effect::new(move |_| {
+        if panel.get() == "advanced"
+            && matches!(
+                instances_state.get_untracked(),
+                InvidiousInstancesState::Idle
+            )
+        {
+            if let Some(on_load) = on_load_invidious_instances {
+                on_load.run(());
+            }
+        }
+    });
 
     let apply = move |key: String, value: Value| {
         let mut accepted = false;
@@ -464,11 +569,108 @@ pub fn Settings(
                             .to_owned();
                         let current =
                             normalize_invidious_instance(&raw).unwrap_or(raw);
-                        let mut options: Vec<String> =
-                            instances.iter().map(|i| i.url.clone()).collect();
+                        // Public list first (already sorted), then
+                        // any list the defs carried, then the
+                        // current value so it always stays
+                        // selectable even if unlisted.
+                        let list_state = instances_state.get();
+                        let mut options: Vec<String> = list_state
+                            .instances()
+                            .iter()
+                            .map(|i| i.url.clone())
+                            .collect();
+                        for instance in invidious_instances_from_defs(&all, false) {
+                            if !options.contains(&instance.url) {
+                                options.push(instance.url);
+                            }
+                        }
                         if !current.is_empty() && !options.contains(&current) {
                             options.push(current.clone());
                         }
+                        let datalist_options = options.clone();
+                        // Honest list status: loading, the fetch
+                        // error with a retry, a ready-but-empty
+                        // list, or no shell loader wired at all.
+                        // A typed custom address works in every
+                        // state.
+                        let list_status = match &list_state {
+                            InvidiousInstancesState::Loading => view! {
+                                <p class="setting-status" role="status" aria-busy="true">
+                                    {tr(
+                                        "Settings.General Settings.Loading Invidious instances",
+                                        "Loading public Invidious instances",
+                                    )}
+                                </p>
+                            }
+                            .into_any(),
+                            InvidiousInstancesState::Error(message) => {
+                                let message = message.clone();
+                                view! {
+                                    <p class="setting-error" role="alert">
+                                        {tr_format(
+                                            "Settings.General Settings.Could not load Invidious instances: {error}",
+                                            "Could not load public Invidious instances: {error}",
+                                            &[("error", &message)],
+                                        )}
+                                    </p>
+                                    {on_load_invidious_instances.map(|on_load| {
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class="invidious-instances-retry"
+                                                on:click=move |_| on_load.run(())
+                                            >
+                                                <svg
+                                                    aria-hidden="true"
+                                                    focusable="false"
+                                                    width="16"
+                                                    height="16"
+                                                    viewBox="0 0 16 16"
+                                                >
+                                                    <path
+                                                        d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.7 1.8v3h-3"
+                                                        fill="none"
+                                                        stroke="currentColor"
+                                                        stroke-width="2"
+                                                        stroke-linecap="round"
+                                                        stroke-linejoin="round"
+                                                    />
+                                                </svg>
+                                                {tr("Global.Retry", "Retry")}
+                                            </button>
+                                        }
+                                    })}
+                                }
+                                .into_any()
+                            }
+                            InvidiousInstancesState::Ready(instances)
+                                if instances.is_empty() =>
+                            {
+                                view! {
+                                    <p class="setting-status" role="status">
+                                        {tr(
+                                            "Settings.General Settings.No public Invidious instances",
+                                            "No usable public Invidious instances were listed. Type an instance address instead.",
+                                        )}
+                                    </p>
+                                }
+                                .into_any()
+                            }
+                            InvidiousInstancesState::Idle
+                                if on_load_invidious_instances.is_none() =>
+                            {
+                                view! {
+                                    <p class="setting-status" role="status">
+                                        {tr(
+                                            "Settings.General Settings.Invidious instance list not loaded",
+                                            "The public Invidious instance list is not loaded. Type an instance address instead.",
+                                        )}
+                                    </p>
+                                }
+                                .into_any()
+                            }
+                            _ => view! { <span></span> }.into_any(),
+                        };
                         let selected = current.clone();
                         let typed = current.clone();
                         let status = (!current.is_empty()).then(|| {
@@ -549,13 +751,14 @@ pub fn Settings(
                                     }
                                 />
                                 <datalist id="invidious-instances">
-                                    {instances
-                                        .iter()
-                                        .map(|instance| {
-                                            view! { <option value=instance.url.clone()></option> }
+                                    {datalist_options
+                                        .into_iter()
+                                        .map(|url| {
+                                            view! { <option value=url></option> }
                                         })
                                         .collect_view()}
                                 </datalist>
+                                {list_status}
                                 {status.map(|status| view! { <p class="setting-status">{status}</p> })}
                                 {move || {
                                     instance_error.get().then(|| {
@@ -1432,6 +1635,91 @@ mod tests {
             .map(|instance| instance.url)
             .collect();
         assert_eq!(urls, ["https://a.example", "https://b.example"]);
+    }
+
+    #[test]
+    fn public_invidious_instances_parse_real_api_shape() {
+        // Trimmed api.invidious.io/instances.json entries: pairs
+        // with flag/region/stats/monitor, `api`/`cors` sometimes
+        // null, `type` https/onion/i2p. Only https + api + an
+        // https uri survive, sorted, duplicates dropped.
+        let doc = json!([
+            ["yt.zeta.example", {"flag": "US", "region": "US",
+                "stats": {"version": "2.0"}, "cors": true, "api": true,
+                "type": "https", "uri": "https://yt.zeta.example",
+                "monitor": {"uptime": 99.7, "down": false}}],
+            ["inv.alpha.example", {"flag": "DE", "region": "DE",
+                "stats": null, "cors": false, "api": true,
+                "type": "https", "uri": "https://inv.alpha.example/",
+                "monitor": null}],
+            ["inv.alpha.example", {"cors": false, "api": true,
+                "type": "https", "uri": "https://inv.alpha.example",
+                "monitor": null}],
+            ["noapi.example", {"cors": false, "api": false,
+                "type": "https", "uri": "https://noapi.example",
+                "monitor": null}],
+            ["unknown.example", {"stats": null, "cors": null, "api": null,
+                "type": "https", "uri": "https://unknown.example",
+                "monitor": null}],
+            ["plain.example", {"cors": true, "api": true,
+                "type": "https", "uri": "http://plain.example",
+                "monitor": null}],
+            ["abc.onion", {"stats": null, "cors": null, "api": true,
+                "type": "onion", "uri": "https://abc.onion",
+                "monitor": null}],
+            ["abc.i2p", {"stats": null, "cors": null, "api": true,
+                "type": "i2p", "uri": "https://abc.i2p",
+                "monitor": null}],
+            ["broken"],
+            "https://not-a-pair.example"
+        ]);
+        let urls: Vec<String> = public_invidious_instances_from_value(&doc)
+            .unwrap()
+            .into_iter()
+            .map(|instance| instance.url)
+            .collect();
+        assert_eq!(
+            urls,
+            ["https://inv.alpha.example", "https://yt.zeta.example"]
+        );
+        // Not a list is an error; an empty list is just empty.
+        assert!(public_invidious_instances_from_value(&json!({"error": "x"})).is_err());
+        assert_eq!(
+            public_invidious_instances_from_value(&json!([])).unwrap(),
+            []
+        );
+    }
+
+    #[test]
+    fn invidious_instances_state_loading_error_ready() {
+        let mut state = InvidiousInstancesState::Idle;
+        assert!(state.instances().is_empty());
+        assert!(state.start_loading());
+        // A second load while one runs is refused.
+        assert!(!state.start_loading());
+        assert_eq!(state, InvidiousInstancesState::Loading);
+
+        // Fetch errors keep their message; retry is allowed.
+        let mut state = InvidiousInstancesState::from_fetch_result(Err(
+            "Could not reach the server".to_owned(),
+        ));
+        assert_eq!(
+            state,
+            InvidiousInstancesState::Error("Could not reach the server".to_owned())
+        );
+        assert!(state.start_loading());
+
+        // A malformed document is an error, not an empty list.
+        assert!(matches!(
+            InvidiousInstancesState::from_fetch_result(Ok(json!(null))),
+            InvidiousInstancesState::Error(_)
+        ));
+
+        let state = InvidiousInstancesState::from_fetch_result(Ok(json!([
+            ["a.example", {"api": true, "type": "https",
+                           "uri": "https://a.example"}]
+        ])));
+        assert_eq!(state.instances()[0].url, "https://a.example");
     }
 
     #[test]
