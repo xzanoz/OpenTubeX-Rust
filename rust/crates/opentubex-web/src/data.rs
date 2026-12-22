@@ -563,11 +563,13 @@ pub fn merge_route_documents(route: &Route, mut docs: Vec<Value>) -> Result<Valu
         }
     }
     let items = match &tab_doc {
-        // Tab endpoints answer `{videos: [...]}` or
-        // `{playlists: [...]}`; a bare array is kept as is.
+        // Tab endpoints answer `{videos: [...]}`,
+        // `{playlists: [...]}` or, for community,
+        // `{comments: [...]}`; a bare array is kept as is.
         Some(doc) => doc
             .get("videos")
             .or_else(|| doc.get("playlists"))
+            .or_else(|| doc.get("comments"))
             .cloned()
             .unwrap_or_else(|| doc.clone()),
         None => object
@@ -576,7 +578,186 @@ pub fn merge_route_documents(route: &Route, mut docs: Vec<Value>) -> Result<Valu
             .unwrap_or(Value::Array(Vec::new())),
     };
     object.insert("tabItems".to_owned(), items);
+    // Keep the tab's continuation token on the merged document so
+    // the screen can ask for the next page (see
+    // [`continuation_from_document`]); without this the first
+    // page's token would be lost in the merge.
+    if let Some(token) = tab_doc.as_ref().and_then(continuation_from_document) {
+        object.insert("continuation".to_owned(), Value::String(token));
+    }
     Ok(channel)
+}
+
+// ---- pagination ----
+
+/// The continuation token of a fetched page document, mirroring
+/// the `continuation` field Invidious returns beside `videos`,
+/// `playlists` or `comments` (`getInvidiousChannelTab`,
+/// `invidiousGetComments`, `invidiousGetCommunityPosts` in
+/// `invidious.js`). `None` when the field is missing, `null` or
+/// empty: the last page, or a page-numbered endpoint (search,
+/// playlist, hashtag) that carries no token at all. Also reads
+/// the token [`merge_route_documents`] preserves on a merged
+/// channel document.
+pub fn continuation_from_document(doc: &Value) -> Option<String> {
+    doc.get("continuation")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+}
+
+/// The next-page URL for a route whose endpoint paginates by
+/// continuation token: channel tabs (`videos`, `shorts`, `live`,
+/// `playlists`, `community`, the tab names the screens use).
+/// `None` for an empty token and for every other route: search,
+/// playlist and hashtag paginate by page number instead (see
+/// [`paged_route_url`]), watch comments need a sort order (see
+/// [`comments_next_page_url`]), and the rest fetch one document.
+/// The channel `sort_by` the JS API can pass is not part of
+/// [`Route`], so a sorted tab cannot page through this yet.
+pub fn next_page_url(instance: &str, route: &Route, continuation: &str) -> Option<String> {
+    if continuation.is_empty() {
+        return None;
+    }
+    let Route::Channel { id, tab } = route else {
+        return None;
+    };
+    // Same tab mapping as `route_api_urls`, plus `community`,
+    // whose endpoint the JS calls by that name
+    // (`invidiousGetCommunityPosts`); `route_api_urls` does not
+    // fetch its first page yet.
+    let endpoint = match tab.as_deref() {
+        Some("videos") => "videos",
+        Some("shorts") => "shorts",
+        Some("live") => "streams",
+        Some("playlists") => "playlists",
+        Some("community") => "community",
+        _ => return None,
+    };
+    Some(format!(
+        "{instance}/api/v1/channels/{}/{endpoint}?continuation={}",
+        percent_encode(id),
+        percent_encode(continuation)
+    ))
+}
+
+/// The next comments page for a video, mirroring
+/// `invidiousGetComments`: `sort_by=new` or `top` must match the
+/// order the token was issued for. `None` for an empty token.
+pub fn comments_next_page_url(
+    instance: &str,
+    video_id: &str,
+    continuation: &str,
+    sort_newest: bool,
+) -> Option<String> {
+    if continuation.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{instance}/api/v1/comments/{}?continuation={}&sort_by={}",
+        percent_encode(video_id),
+        percent_encode(continuation),
+        if sort_newest { "new" } else { "top" }
+    ))
+}
+
+/// A comment's replies page, mirroring `invidiousGetCommentReplies`:
+/// the reply token from the comment's `replies.continuation`
+/// goes to the same comments endpoint, without a sort order.
+/// `None` for an empty token.
+pub fn comment_replies_url(instance: &str, video_id: &str, reply_token: &str) -> Option<String> {
+    if reply_token.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{instance}/api/v1/comments/{}?continuation={}",
+        percent_encode(video_id),
+        percent_encode(reply_token)
+    ))
+}
+
+/// The URL of one page of a page-numbered route, mirroring
+/// `getInvidiousSearchResults`, `invidiousGetPlaylistInfo` and
+/// `getHashtagInvidious`, which take `page` instead of a
+/// continuation token. Pages count from 1; the caller stops when
+/// a page comes back empty or short, as the JS views do. `None`
+/// for page 0 and for routes that do not paginate this way.
+/// Search filters (sort, date, duration, type, features) are not
+/// part of [`Route`], matching the first page `route_api_urls`
+/// already builds.
+pub fn paged_route_url(instance: &str, route: &Route, page: u32) -> Option<String> {
+    if page == 0 {
+        return None;
+    }
+    let base = format!("{instance}/api/v1");
+    Some(match route {
+        Route::Search { query } => {
+            format!("{base}/search/?q={}&page={page}", percent_encode(query))
+        }
+        Route::Playlist { id } => format!("{base}/playlists/{}?page={page}", percent_encode(id)),
+        Route::Hashtag { tag } => format!("{base}/hashtag/{}?page={page}", percent_encode(tag)),
+        _ => return None,
+    })
+}
+
+/// The item rows of a fetched page document, whichever key the
+/// endpoint used: `videos` (channel tabs, playlist), `playlists`,
+/// `comments` (video comments, community posts), `results`
+/// (hashtag), or the document itself when it is a bare array
+/// (search). Empty when none of those is an array.
+pub fn page_items(doc: &Value) -> &[Value] {
+    for key in ["videos", "playlists", "comments", "results"] {
+        if let Some(items) = doc.get(key).and_then(Value::as_array) {
+            return items;
+        }
+    }
+    doc.as_array().map_or(&[], Vec::as_slice)
+}
+
+/// The identity an item deduplicates by, tagged with its field so
+/// a video and a playlist sharing an ID string stay distinct.
+/// Field order matters: a video row also carries `authorId`, a
+/// community post's raw ID is its `commentId`, and only hashtag
+/// rows fall through to `url`. `None` when the row carries no
+/// known ID; such rows are never treated as duplicates.
+fn page_item_id(item: &Value) -> Option<String> {
+    [
+        "videoId",
+        "playlistId",
+        "commentId",
+        "postId",
+        "authorId",
+        "url",
+    ]
+    .iter()
+    .find_map(|key| {
+        item.get(key)
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("{key}:{id}"))
+    })
+}
+
+/// Appends one fetched page to the rows already shown, skipping
+/// rows whose ID is already present (pages overlap when new
+/// uploads shift the list between fetches) and duplicates inside
+/// the page itself. Returns how many rows were added; 0 means
+/// the page brought nothing new, which the caller can treat as
+/// the end alongside a missing continuation token.
+pub fn merge_page_items(existing: &mut Vec<Value>, next: &[Value]) -> usize {
+    let mut seen: Vec<String> = existing.iter().filter_map(page_item_id).collect();
+    let mut added = 0;
+    for item in next {
+        if let Some(id) = page_item_id(item) {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+        }
+        existing.push(item.clone());
+        added += 1;
+    }
+    added
 }
 
 /// What the shell (Tauri commands or web fetch) supplies. Methods
@@ -891,6 +1072,205 @@ mod tests {
             Err("Channel not found".to_owned())
         );
         assert!(merge_route_documents(&home, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn continuation_comes_from_page_documents() {
+        // Channel tab, comments and community pages all carry the
+        // token beside their rows; the last page sends null.
+        let videos = json!({"videos": [{"videoId": "v1"}], "continuation": "tok/1+2="});
+        assert_eq!(
+            continuation_from_document(&videos).as_deref(),
+            Some("tok/1+2=")
+        );
+        let comments = json!({"commentCount": 2, "videoId": "v1",
+                              "continuation": null, "comments": []});
+        assert_eq!(continuation_from_document(&comments), None);
+        assert_eq!(continuation_from_document(&json!({"videos": []})), None);
+        assert_eq!(
+            continuation_from_document(&json!({"continuation": ""})),
+            None
+        );
+        // Search answers a bare array with no token at all.
+        assert_eq!(
+            continuation_from_document(&json!([{"videoId": "v1"}])),
+            None
+        );
+
+        // The merged channel document keeps the tab token, and
+        // community rows land in tabItems like video rows do.
+        let route = Route::Channel {
+            id: "UC1".into(),
+            tab: Some("community".into()),
+        };
+        let merged = merge_route_documents(
+            &route,
+            vec![
+                json!({"authorId": "UC1", "tabs": ["posts"]}),
+                json!({"comments": [{"commentId": "post1", "contentHtml": "hi"}],
+                       "continuation": "next-posts"}),
+            ],
+        )
+        .unwrap();
+        assert_eq!(merged["tabItems"][0]["commentId"], json!("post1"));
+        assert_eq!(
+            continuation_from_document(&merged).as_deref(),
+            Some("next-posts")
+        );
+    }
+
+    #[test]
+    fn next_page_url_covers_continuation_routes_only() {
+        let instance = "https://inv.example";
+        let channel = |tab: &str| Route::Channel {
+            id: "UC1".into(),
+            tab: Some(tab.into()),
+        };
+        // The token is percent-encoded: real ones carry +, / and =.
+        assert_eq!(
+            next_page_url(instance, &channel("videos"), "tok/1+2=").as_deref(),
+            Some("https://inv.example/api/v1/channels/UC1/videos?continuation=tok%2F1%2B2%3D")
+        );
+        assert_eq!(
+            next_page_url(instance, &channel("live"), "t").as_deref(),
+            Some("https://inv.example/api/v1/channels/UC1/streams?continuation=t")
+        );
+        assert_eq!(
+            next_page_url(instance, &channel("playlists"), "t").as_deref(),
+            Some("https://inv.example/api/v1/channels/UC1/playlists?continuation=t")
+        );
+        assert_eq!(
+            next_page_url(instance, &channel("community"), "t").as_deref(),
+            Some("https://inv.example/api/v1/channels/UC1/community?continuation=t")
+        );
+        // Home/about have no tab endpoint; page-numbered and
+        // single-document routes take no token.
+        assert_eq!(next_page_url(instance, &channel("about"), "t"), None);
+        assert_eq!(
+            next_page_url(
+                instance,
+                &Route::Channel {
+                    id: "UC1".into(),
+                    tab: None
+                },
+                "t"
+            ),
+            None
+        );
+        assert_eq!(
+            next_page_url(instance, &Route::Search { query: "x".into() }, "t"),
+            None
+        );
+        assert_eq!(
+            next_page_url(instance, &Route::Watch { id: "v1".into() }, "t"),
+            None
+        );
+        assert_eq!(next_page_url(instance, &channel("videos"), ""), None);
+
+        assert_eq!(
+            comments_next_page_url(instance, "v1", "t", true).as_deref(),
+            Some("https://inv.example/api/v1/comments/v1?continuation=t&sort_by=new")
+        );
+        assert_eq!(
+            comments_next_page_url(instance, "v1", "t", false).as_deref(),
+            Some("https://inv.example/api/v1/comments/v1?continuation=t&sort_by=top")
+        );
+        assert_eq!(comments_next_page_url(instance, "v1", "", true), None);
+        assert_eq!(
+            comment_replies_url(instance, "v1", "reply-tok").as_deref(),
+            Some("https://inv.example/api/v1/comments/v1?continuation=reply-tok")
+        );
+        assert_eq!(comment_replies_url(instance, "v1", ""), None);
+    }
+
+    #[test]
+    fn paged_route_url_covers_page_numbered_routes() {
+        let instance = "https://inv.example";
+        assert_eq!(
+            paged_route_url(
+                instance,
+                &Route::Search {
+                    query: "lofi beats".into()
+                },
+                2
+            )
+            .as_deref(),
+            Some("https://inv.example/api/v1/search/?q=lofi%20beats&page=2")
+        );
+        assert_eq!(
+            paged_route_url(instance, &Route::Playlist { id: "PL1".into() }, 3).as_deref(),
+            Some("https://inv.example/api/v1/playlists/PL1?page=3")
+        );
+        assert_eq!(
+            paged_route_url(instance, &Route::Hashtag { tag: "rust".into() }, 2).as_deref(),
+            Some("https://inv.example/api/v1/hashtag/rust?page=2")
+        );
+        assert_eq!(
+            paged_route_url(instance, &Route::Search { query: "x".into() }, 0),
+            None
+        );
+        assert_eq!(
+            paged_route_url(
+                instance,
+                &Route::Channel {
+                    id: "UC1".into(),
+                    tab: Some("videos".into())
+                },
+                2
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn merge_page_items_dedupes_by_id() {
+        // Overlapping channel-videos pages: v2 repeats.
+        let mut rows = page_items(&json!({"videos": [
+            {"type": "video", "videoId": "v1", "authorId": "UC1"},
+            {"type": "video", "videoId": "v2", "authorId": "UC1"}
+        ], "continuation": "t"}))
+        .to_vec();
+        let next = json!({"videos": [
+            {"type": "video", "videoId": "v2", "authorId": "UC1"},
+            {"type": "video", "videoId": "v3", "authorId": "UC1"},
+            {"type": "video", "videoId": "v3", "authorId": "UC1"}
+        ], "continuation": null});
+        assert_eq!(merge_page_items(&mut rows, page_items(&next)), 1);
+        let ids: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| row["videoId"].as_str())
+            .collect();
+        assert_eq!(ids, ["v1", "v2", "v3"]);
+
+        // Mixed search rows dedupe per kind: a playlist and a
+        // video may share an ID string, channels key on authorId,
+        // hashtags on url, ID-less rows always append.
+        let mut rows = vec![
+            json!({"type": "video", "videoId": "same"}),
+            json!({"type": "channel", "authorId": "UC9"}),
+        ];
+        let next = json!([
+            {"type": "playlist", "playlistId": "same"},
+            {"type": "channel", "authorId": "UC9"},
+            {"type": "hashtag", "title": "rust", "url": "/hashtag/rust"},
+            {"type": "hashtag", "title": "rust", "url": "/hashtag/rust"},
+            {"type": "video", "title": "no id"}
+        ]);
+        assert_eq!(merge_page_items(&mut rows, page_items(&next)), 3);
+        assert_eq!(rows.len(), 5);
+
+        // Comments and community posts key on commentId.
+        let mut rows = page_items(&json!({"comments": [{"commentId": "c1"}]})).to_vec();
+        let next = json!({"comments": [{"commentId": "c1"}, {"commentId": "c2"}]});
+        assert_eq!(merge_page_items(&mut rows, page_items(&next)), 1);
+
+        // Hashtag pages wrap rows in results; unknown shapes are empty.
+        assert_eq!(
+            page_items(&json!({"results": [{"videoId": "v1"}]})).len(),
+            1
+        );
+        assert!(page_items(&json!({"error": "nope"})).is_empty());
+        assert!(page_items(&json!(null)).is_empty());
     }
 
     struct FakeShell;

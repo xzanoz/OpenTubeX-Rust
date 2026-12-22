@@ -12,9 +12,11 @@
 //! empty states instead of invented content; the last fetched
 //! route is cached so re-renders and subscribe toggles do not
 //! refetch. The chosen locale's real YAML is fetched from
-//! `static/locales/` in the background and swapped in when it
-//! arrives; until then (or if the fetch fails) the built-in tables
-//! render, so locale loading never blocks the first paint.
+//! `static/locales/` in the background at startup and again
+//! whenever `currentLocale` changes in Settings, and swapped in
+//! when it arrives; until then the built-in tables render and a
+//! failed fetch falls back to `en-US`, so locale loading never
+//! blocks the first paint.
 //!
 //! Two Vue routes collapse in `parse_route`: `/settings`, `/about`,
 //! and `/downloads` all parse as [`Route::RedirectRoot`] because the
@@ -685,7 +687,6 @@ fn tauri_invidious_all(
 /// not English. Resolution runs against the active-locale codes
 /// baked into [`crate::i18n::ACTIVE_LOCALES`], so `id-ID` loads
 /// `id.yaml` and unknown/`system` codes load plain English.
-#[cfg(any(target_arch = "wasm32", test))]
 fn locale_yaml_urls(code: &str) -> (String, Vec<String>) {
     use crate::i18n::locale_load::{locale_file_name, resolve_locale_code};
     let available: Vec<String> = crate::i18n::ACTIVE_LOCALES
@@ -703,14 +704,35 @@ fn locale_yaml_urls(code: &str) -> (String, Vec<String>) {
     (resolved, urls)
 }
 
+/// The `currentLocale` setting, defaulting to English when it is
+/// missing or not a string.
+fn current_locale_code(data: &AppData) -> String {
+    data.settings
+        .get("currentLocale")
+        .and_then(|value| value.as_str())
+        .unwrap_or(crate::i18n::DEFAULT_LOCALE)
+        .to_owned()
+}
+
+/// Built-in table for a code, English when the code has none;
+/// renders while the real YAML loads and after a failed fetch.
+fn builtin_locale(code: &str) -> crate::i18n::Locale {
+    crate::i18n::Locale::builtin(code).unwrap_or_else(|| {
+        crate::i18n::Locale::builtin(crate::i18n::DEFAULT_LOCALE).expect("en builtin")
+    })
+}
+
 /// Fetches the real locale YAML in the background and swaps it in
-/// with [`crate::i18n::set_locale`]. Any failure leaves the
-/// built-in locale rendering; a failed chosen-locale fetch still
-/// applies the real English file. Never blocks the first paint.
+/// with [`crate::i18n::set_locale`], recording the resolved code
+/// in `requested` so a fetch that finishes after the user picked
+/// another locale is dropped. A failed chosen-locale fetch still
+/// applies the real English file; a failed English fetch applies
+/// built-in `en-US`. Never blocks the first paint.
 #[cfg(target_arch = "wasm32")]
-fn load_locale_yaml(code: String) {
-    use crate::i18n::locale_load::load_locale;
+fn load_locale_yaml(code: String, requested: RwSignal<Option<String>>) {
+    use crate::i18n::locale_load::{locale_after_fetch, locale_fetch_is_current};
     let (resolved, mut urls) = locale_yaml_urls(&code);
+    requested.set(Some(resolved.clone()));
     let english_url = urls.remove(0);
     // Promise callbacks run outside the reactive owner tree, so
     // capture it here for `set_locale`'s context lookup.
@@ -718,19 +740,23 @@ fn load_locale_yaml(code: String) {
     fetch_text(
         english_url,
         Box::new(move |english| {
-            let Ok(english) = english else { return };
+            let english = english.ok();
+            let has_english = english.is_some();
             let apply = move |chosen: Option<String>| {
-                let locale = load_locale(&resolved, &english, chosen.as_deref());
+                if !locale_fetch_is_current(requested.get_untracked().as_deref(), &resolved) {
+                    return;
+                }
+                let locale = locale_after_fetch(&resolved, english.as_deref(), chosen.as_deref());
                 match &owner {
                     Some(owner) => owner.with(|| crate::i18n::set_locale(locale)),
                     None => crate::i18n::set_locale(locale),
                 };
             };
-            match urls.into_iter().next() {
-                Some(chosen_url) => {
+            match (has_english, urls.into_iter().next()) {
+                (true, Some(chosen_url)) => {
                     fetch_text(chosen_url, Box::new(move |chosen| apply(chosen.ok())));
                 }
-                None => apply(None),
+                _ => apply(None),
             }
         }),
     );
@@ -1165,21 +1191,33 @@ pub fn App() -> impl IntoView {
 pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     let data = RwSignal::new(data.unwrap_or_default());
     // Screen labels read through i18n. The built-in en/id tables
-    // render first; the real locale YAML loads in the background
-    // and swaps in when it arrives (a failed fetch keeps builtin).
-    let locale_code = data
-        .get_untracked()
-        .settings
-        .get("currentLocale")
-        .and_then(|value| value.as_str())
-        .unwrap_or("en-US")
-        .to_owned();
-    crate::i18n::provide_locale(
-        crate::i18n::Locale::builtin(&locale_code)
-            .unwrap_or_else(|| crate::i18n::Locale::builtin("en-US").expect("en builtin")),
-    );
-    #[cfg(target_arch = "wasm32")]
-    load_locale_yaml(locale_code);
+    // render first; the effect below loads the real locale YAML
+    // in the background at startup and reloads it whenever
+    // `currentLocale` changes in Settings, swapping the built-in
+    // table in at once and the YAML in when it arrives. Deduping
+    // on the resolved code keeps unrelated data updates and
+    // same-locale edits (`id` to `id-ID`) from refetching.
+    crate::i18n::provide_locale(builtin_locale(&current_locale_code(&data.get_untracked())));
+    let requested_locale = RwSignal::new(None::<String>);
+    // The effect runs under its own owner; capture this one so
+    // `set_locale` finds the locale context provided above.
+    let owner = Owner::current();
+    Effect::new(move |previous: Option<String>| {
+        let code = data.with(current_locale_code);
+        let resolved = locale_yaml_urls(&code).0;
+        if crate::i18n::locale_load::locale_reload_needed(previous.as_deref(), &resolved) {
+            let locale = builtin_locale(&resolved);
+            match &owner {
+                Some(owner) => owner.with(|| crate::i18n::set_locale(locale)),
+                None => crate::i18n::set_locale(locale),
+            };
+            #[cfg(target_arch = "wasm32")]
+            load_locale_yaml(code, requested_locale);
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = (code, requested_locale);
+        }
+        resolved
+    });
     #[cfg(target_arch = "wasm32")]
     let initial = destination_from_hash(&current_hash());
     #[cfg(not(target_arch = "wasm32"))]
@@ -1402,6 +1440,19 @@ mod tests {
                 "{code:?}"
             );
         }
+    }
+
+    #[test]
+    fn current_locale_code_reads_the_setting() {
+        let mut data = AppData::default();
+        assert_eq!(current_locale_code(&data), "en-US");
+        data.settings.insert("currentLocale".into(), json!("id-ID"));
+        assert_eq!(current_locale_code(&data), "id-ID");
+        // A non-string edit falls back to English, not a fetch.
+        data.settings.insert("currentLocale".into(), json!(80));
+        assert_eq!(current_locale_code(&data), "en-US");
+        assert_eq!(builtin_locale("id").code, "id");
+        assert_eq!(builtin_locale("es-AR").code, "en-US");
     }
 
     #[test]

@@ -189,6 +189,46 @@ Not in the bridge: session isolation, queueing, expiry timers, proxy
 routing, and deciding when a token is needed. The host (Rust/Tauri)
 owns those, as the Electron main process did.
 
+## Browser gate harness (`test-harness.html`)
+
+The mock tests above do not exercise the real youtubei.js. Before the
+extractor is relied on in the app, run the local harness in a real
+browser. From the repository root:
+
+```sh
+python3 -m http.server 8765 --bind 127.0.0.1
+```
+
+Then open `http://127.0.0.1:8765/rust/bridge/test-harness.html`
+(not `file://`; module imports fail on CORS there), keep the browser
+console open, and:
+
+1. Click **Run extractor + one real search**. The page imports
+   `./player-bridge.js`, calls `createExtractor({ youtubeiUrl })` with
+   the real youtubei.js `18.3.0` from
+   `https://esm.sh/youtubei.js@18.3.0/web` (the web platform entry; a
+   jsDelivr alternative, `https://cdn.jsdelivr.net/npm/youtubei.js@18.3.0/+esm`,
+   is selectable on the page to tell CDN failures from library
+   failures), then runs one real Innertube search through the bridge
+   handle. The session summary, the raw search payload summary, or the
+   error exactly as returned appear on the page and in the console.
+2. Click **Check bgutils loads (no mint)**. It imports the three
+   bgutils-js `4.0.3` subpaths `mintPoToken` expects
+   (`https://esm.sh/bgutils-js@4.0.3/botguard`, `.../utils`,
+   `.../webpo`) and reports whether `BotGuardClient`, `buildURL` /
+   `GOOG_API_KEY`, and `WebPoMinter` are present. It does not run
+   BotGuard or mint a token; minting needs the isolated session
+   described above, which this page is not.
+
+Expected failure modes that say nothing about the bridge itself:
+YouTube rejecting cross-origin Innertube calls from a
+`http://127.0.0.1` origin (CORS), bot checks or rate limits (403), and
+CDN outages. `createExtractor` may still succeed in those cases because
+the session is generated locally (`generate_session_locally`), with the
+failure surfacing only at the search. Judge the run by the error text
+the page prints, and record the outcome here or in the migration notes
+once it has actually been run; until then the real library is unproven.
+
 ## What must not enter the bridge
 
 - UI, controls, overlays, or any DOM beyond the `<video>` element the

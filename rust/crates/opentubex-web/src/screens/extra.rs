@@ -1,6 +1,7 @@
 //! Remaining screens, phase 6: Trending, Popular, Hashtag, Stats,
-//! About, Downloads, RemovedVideos, TimestampNotes, Post and
-//! ProfileSettings.
+//! About, Downloads, RemovedVideos, TimestampNotes, Post,
+//! ProfileSettings and the channel Community / in-channel Search
+//! tabs.
 //!
 //! Sources are the matching files under `src/renderer/views/`, plus
 //! `helpers/downloadFilters.js`, `helpers/downloadActivity.js`,
@@ -4076,18 +4077,58 @@ pub struct PostInfo {
     pub video: Option<VideoItem>,
 }
 
+/// Post bodies arrive as HTML (`postText` after
+/// `parseInvidiousCommunityData`, raw `contentHtml` before it); the
+/// card renders plain text, so tags drop and line breaks survive.
+pub fn strip_post_html(html: &str) -> String {
+    let mut out = String::new();
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let Some(close) = rest[open..].find('>') else {
+            rest = "";
+            break;
+        };
+        let tag = rest[open + 1..open + close].trim_start_matches('/').trim();
+        if tag.starts_with("br") || tag.starts_with("p") {
+            out.push('\n');
+        }
+        rest = &rest[open + close + 1..];
+    }
+    out.push_str(rest);
+    let out = out
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ");
+    out.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl PostInfo {
     /// Reads a community post doc: `{postId, author, authorId,
     /// authorThumbnails: [{url}], postContent: {type, content},
     /// likeCount, commentCount, publishedTime}`. Plain `text` and
-    /// `imageUrls` shapes are accepted too.
+    /// `imageUrls` shapes are accepted too, as is the raw Invidious
+    /// shape before `parseInvidiousCommunityData` (`commentId`,
+    /// `contentHtml`, `replyCount`, `attachment: {type,
+    /// imageThumbnails | images | videoId}`).
     pub fn from_value(doc: &Value) -> Self {
         let content = doc.get("postContent").unwrap_or(&Value::Null);
         let inner = content.get("content").unwrap_or(&Value::Null);
+        let attachment = doc.get("attachment").unwrap_or(&Value::Null);
         let body_text = [
             text(doc, "text"),
             text(content, "text"),
             text(doc, "contentText"),
+            strip_post_html(&text(doc, "postText")),
+            strip_post_html(&text(doc, "contentHtml")),
+            text(doc, "content"),
         ]
         .into_iter()
         .find(|value| !value.is_empty())
@@ -4097,22 +4138,46 @@ impl PostInfo {
             .iter()
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
+        // Flat `[{url}]` (image) and nested `[[{url}]]` (multiImage)
+        // both occur, parsed and raw; one image per nested group.
+        fn push_images(image_urls: &mut Vec<String>, items: &[Value]) {
+            for item in items {
+                match item.as_array() {
+                    Some(group) => image_urls.extend(
+                        group
+                            .first()
+                            .map(|image| text(image, "url"))
+                            .filter(|url| !url.is_empty()),
+                    ),
+                    None => {
+                        let url = text(item, "url");
+                        if !url.is_empty() {
+                            image_urls.push(url);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(images) = inner.as_array() {
-            image_urls.extend(
-                images
-                    .iter()
-                    .map(|image| text(image, "url"))
-                    .filter(|url| !url.is_empty()),
-            );
+            push_images(&mut image_urls, images);
         } else if inner.is_object() && !text(inner, "url").is_empty() {
             image_urls.push(text(inner, "url"));
         }
-        let video = inner
-            .as_object()
-            .filter(|_| !text(inner, "videoId").is_empty())
-            .map(|_| VideoItem::from_value(inner));
+        push_images(&mut image_urls, array(attachment, "imageThumbnails"));
+        push_images(&mut image_urls, array(attachment, "images"));
+        let video = [inner, attachment]
+            .into_iter()
+            .find(|item| item.is_object() && !text(item, "videoId").is_empty())
+            .map(VideoItem::from_value);
+        let post_id = text(doc, "postId");
+        let kind = text(content, "type");
+        let published = text(doc, "publishedTime");
         Self {
-            post_id: text(doc, "postId"),
+            post_id: if post_id.is_empty() {
+                text(doc, "commentId")
+            } else {
+                post_id
+            },
             author: text(doc, "author"),
             author_id: text(doc, "authorId"),
             author_thumbnail: array(doc, "authorThumbnails")
@@ -4120,10 +4185,18 @@ impl PostInfo {
                 .map(|thumb| text(thumb, "url"))
                 .unwrap_or_default(),
             text: body_text,
-            published_text: text(doc, "publishedTime"),
-            like_count: number(doc, "likeCount"),
-            comment_count: number(doc, "commentCount"),
-            attachment_kind: text(content, "type"),
+            published_text: if published.is_empty() {
+                text(doc, "publishedText")
+            } else {
+                published
+            },
+            like_count: number(doc, "likeCount").or_else(|| number(doc, "voteCount")),
+            comment_count: number(doc, "commentCount").or_else(|| number(doc, "replyCount")),
+            attachment_kind: if kind.is_empty() {
+                text(attachment, "type")
+            } else {
+                kind
+            },
             image_urls,
             video,
         }
@@ -4231,6 +4304,564 @@ pub fn Post(
             }
             .into_any()
         }
+    }
+}
+
+// ------------------------------------------------------- channel tabs
+//
+// Community and in-channel Search (Channel.vue). The shell fetches
+// `channels/{id}/community` and `channels/{id}/search?q=&page=` from
+// Invidious and hands the documents over; these screens never fetch.
+// Local-API (youtubei) shapes are not read here: community posts
+// arrive parsed by `parseInvidiousCommunityData` or raw, search rows
+// are the Invidious video/playlist objects `searchInvidiousChannel`
+// returns, optionally pre-typed with `channelSearchResultType`.
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CommunityPage {
+    pub posts: Vec<PostInfo>,
+    /// Continuation token for the next page, when the doc has one.
+    pub continuation: Option<String>,
+}
+
+/// Reads `{comments: [...], continuation}` (raw Invidious),
+/// `{posts: [...]}` (parsed), a bare array, or the merged channel
+/// doc's `tabItems`. Posts without an id drop and duplicate ids
+/// collapse to the first, feed order kept.
+pub fn community_page_from_value(doc: &Value) -> CommunityPage {
+    let items = match doc.as_array() {
+        Some(items) => items.as_slice(),
+        None => ["comments", "posts", "tabItems", "results"]
+            .iter()
+            .map(|key| array(doc, key))
+            .find(|items| !items.is_empty())
+            .unwrap_or(&[]),
+    };
+    let mut seen = HashSet::new();
+    CommunityPage {
+        posts: items
+            .iter()
+            .map(PostInfo::from_value)
+            .filter(|post| !post.post_id.is_empty() && seen.insert(post.post_id.clone()))
+            .collect(),
+        continuation: doc
+            .get("continuation")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned),
+    }
+}
+
+/// The tab's local filter (`communityQuery` in Channel.vue) over
+/// post text and author.
+pub fn filter_community_posts(posts: &[PostInfo], query: &str) -> Vec<PostInfo> {
+    posts
+        .iter()
+        .filter(|post| matches(query, &[&post.text, &post.author]))
+        .cloned()
+        .collect()
+}
+
+/// Channel Community tab: local post search (shown like Channel.vue,
+/// once there is more than one post or a query), post cards, and
+/// fetch-more while a continuation exists. Loading and error keep
+/// any posts already shown, as `FeedStatus` promises.
+#[component]
+pub fn ChannelCommunity(
+    #[prop(default = Vec::new())] posts: Vec<PostInfo>,
+    #[prop(default = FeedStatus::Ready)] status: FeedStatus,
+    #[prop(default = false)] has_more: bool,
+    #[prop(optional)] on_open: Option<Callback<String>>,
+    #[prop(optional)] on_fetch_more: Option<Callback<()>>,
+    #[prop(optional)] on_retry: Option<Callback<()>>,
+) -> impl IntoView {
+    let (query, set_query) = signal(String::new());
+    let total = posts.len();
+    let error = match &status {
+        FeedStatus::Error(message) => Some(message.clone()),
+        _ => None,
+    };
+    let loading = matches!(status, FeedStatus::Loading);
+    view! {
+        <section
+            id="communityPanel"
+            class="communityPanel"
+            role="tabpanel"
+            aria-labelledby="communityTab"
+        >
+            {error.map(|message| {
+                view! {
+                    <div>
+                        <p role="alert">{message}</p>
+                        {on_retry.map(|on_retry| {
+                            view! {
+                                <button on:click=move |_| on_retry.run(())>
+                                    {tr("User Playlists.SinglePlaylistView.Retry", "Retry")}
+                                </button>
+                            }
+                        })}
+                    </div>
+                }
+            })}
+            {move || {
+                (total > 1 || !query.get().is_empty()).then(|| {
+                    view! {
+                        <input
+                            type="search"
+                            class="channelListSearch"
+                            maxlength="255"
+                            placeholder=tr("Form Inputs.Search Text Hint", "Enter search terms")
+                            aria-label=tr("Channel.Posts.Search Posts", "Search Posts")
+                            prop:value=move || query.get()
+                            on:input=move |ev| set_query.set(event_target_value(&ev))
+                        />
+                    }
+                })
+            }}
+            {move || {
+                let shown = filter_community_posts(&posts, &query.get());
+                if !shown.is_empty() {
+                    return view! {
+                        <div class="communityPosts">
+                            {shown
+                                .into_iter()
+                                .map(|post| {
+                                    let post_id = post.post_id.clone();
+                                    view! {
+                                        <div class="communityPost">
+                                            <Post post=post/>
+                                            {on_open.map(|on_open| {
+                                                view! {
+                                                    <button on:click=move |_| {
+                                                        on_open.run(post_id.clone())
+                                                    }>
+                                                        {tr(
+                                                            "Channel.Posts.View Full Post",
+                                                            "View Full Post",
+                                                        )}
+                                                    </button>
+                                                }
+                                            })}
+                                        </div>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+                    }
+                        .into_any();
+                }
+                if loading {
+                    view! { <p role="status">{tr("Global.Loading", "Loading…")}</p> }.into_any()
+                } else if total > 0 {
+                    // Posts exist; the local filter hid them all.
+                    view! {
+                        <p class="empty" role="status">
+                            {tr(
+                                "Channel.Your search results have returned 0 results",
+                                "Your search results have returned 0 results",
+                            )}
+                        </p>
+                    }
+                        .into_any()
+                } else if matches!(status, FeedStatus::Error(_)) {
+                    // The alert above already says what happened.
+                    view! { <span></span> }.into_any()
+                } else {
+                    view! {
+                        <p class="empty">
+                            {tr(
+                                "Channel.Posts.This channel currently does not have any posts",
+                                "This channel currently does not have any posts",
+                            )}
+                        </p>
+                    }
+                        .into_any()
+                }
+            }}
+            {(has_more && total > 0).then(|| {
+                view! {
+                    <button on:click=move |_| {
+                        if let Some(on_fetch_more) = on_fetch_more {
+                            on_fetch_more.run(());
+                        }
+                    }>
+                        {tr("Search Filters.Fetch more results", "Fetch more results")}
+                    </button>
+                }
+            })}
+        </section>
+    }
+}
+
+/// One in-channel search row; `kind` is a `CHANNEL_SEARCH_FILTERS`
+/// value from `channel-search.js` (`videos`, `shorts`, `live`,
+/// `playlists`, `unlisted`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChannelSearchResult {
+    pub kind: String,
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub length_seconds: i64,
+    pub published_ms: Option<i64>,
+    pub video_count: Option<i64>,
+}
+
+impl ChannelSearchResult {
+    /// `getInvidiousChannelSearchResultType`: playlists by type,
+    /// live/upcoming next, then the 180s short fallback. A supplied
+    /// `channelSearchResultType` (saved/unlisted rows) wins.
+    pub fn from_value(doc: &Value) -> Self {
+        let supplied = text(doc, "channelSearchResultType");
+        let length_seconds = number(doc, "lengthSeconds").unwrap_or(0);
+        let kind = if CHANNEL_SEARCH_FILTERS
+            .iter()
+            .any(|(id, _)| *id == supplied && supplied != "all")
+        {
+            supplied
+        } else if text(doc, "type") == "playlist" {
+            "playlists".to_owned()
+        } else if flag(doc, "liveNow") || flag(doc, "isUpcoming") {
+            "live".to_owned()
+        } else if (1..=180).contains(&length_seconds) {
+            "shorts".to_owned()
+        } else {
+            "videos".to_owned()
+        };
+        let id = if kind == "playlists" {
+            text(doc, "playlistId")
+        } else {
+            text(doc, "videoId")
+        };
+        Self {
+            kind,
+            id: if id.is_empty() { text(doc, "id") } else { id },
+            title: text(doc, "title"),
+            author: text(doc, "author"),
+            length_seconds,
+            published_ms: number(doc, "published"),
+            video_count: number(doc, "videoCount"),
+        }
+    }
+}
+
+/// Reads the bare Invidious array, Yattee's `{videos: [...]}` wrap,
+/// `{results: [...]}` or the merged doc's `tabItems`. Rows without
+/// an id or title drop; duplicate kind+id collapse to the first.
+pub fn channel_search_results_from_value(doc: &Value) -> Vec<ChannelSearchResult> {
+    let items = match doc.as_array() {
+        Some(items) => items.as_slice(),
+        None => ["tabItems", "results", "videos"]
+            .iter()
+            .map(|key| array(doc, key))
+            .find(|items| !items.is_empty())
+            .unwrap_or(&[]),
+    };
+    let mut seen = HashSet::new();
+    items
+        .iter()
+        .map(ChannelSearchResult::from_value)
+        .filter(|row| {
+            !row.id.is_empty()
+                && !row.title.is_empty()
+                && seen.insert((row.kind.clone(), row.id.clone()))
+        })
+        .collect()
+}
+
+/// Result-type filters in display order (`channel-search.js`).
+pub const CHANNEL_SEARCH_FILTERS: &[(&str, &str)] = &[
+    ("all", "All"),
+    ("videos", "Videos"),
+    ("shorts", "Shorts"),
+    ("live", "Live"),
+    ("playlists", "Playlists"),
+    ("unlisted", "Unlisted"),
+];
+
+/// Localized filter label; the const label is the fallback.
+pub fn channel_search_filter_label(id: &str, fallback: &str) -> String {
+    let key = match id {
+        "all" => "Channel.All Results",
+        "videos" => "Global.Videos",
+        "shorts" => "Global.Shorts",
+        "live" => "Global.Live",
+        "playlists" => "Channel.Playlists.Playlists",
+        "unlisted" => "Video.Unlisted",
+        _ => return fallback.to_owned(),
+    };
+    tr(key, fallback)
+}
+
+/// Unknown filters fall back to `all`, as a new search resets it.
+pub fn normalize_channel_search_filter(requested: &str) -> &'static str {
+    CHANNEL_SEARCH_FILTERS
+        .iter()
+        .map(|(id, _)| *id)
+        .find(|id| *id == requested)
+        .unwrap_or("all")
+}
+
+/// `availableChannelSearchFilters`: `all`, then one per visible
+/// channel tab, plus `unlisted` only when such a row exists. With
+/// no tab list supplied, kinds present in the results stand in.
+pub fn available_channel_search_filters(
+    results: &[ChannelSearchResult],
+    visible_tabs: &[String],
+) -> Vec<&'static str> {
+    CHANNEL_SEARCH_FILTERS
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| match *id {
+            "all" => true,
+            "unlisted" => results.iter().any(|row| row.kind == "unlisted"),
+            kind => {
+                if visible_tabs.is_empty() {
+                    results.iter().any(|row| row.kind == kind)
+                } else {
+                    visible_tabs.iter().any(|tab| tab == kind)
+                }
+            }
+        })
+        .collect()
+}
+
+/// `filterChannelSearchResults`.
+pub fn filter_channel_search_results(
+    results: &[ChannelSearchResult],
+    filter: &str,
+) -> Vec<ChannelSearchResult> {
+    let filter = normalize_channel_search_filter(filter);
+    results
+        .iter()
+        .filter(|row| filter == "all" || row.kind == filter)
+        .cloned()
+        .collect()
+}
+
+/// `relevance` keeps the fetched order; `newest`/`oldest` sort by
+/// publish time, rows without one last either way.
+pub fn sort_channel_search_results(
+    mut results: Vec<ChannelSearchResult>,
+    sort: &str,
+) -> Vec<ChannelSearchResult> {
+    match sort {
+        "newest" | "oldest" => {
+            let newest = sort == "newest";
+            results.sort_by(|a, b| match (a.published_ms, b.published_ms) {
+                (Some(a), Some(b)) => {
+                    if newest {
+                        b.cmp(&a)
+                    } else {
+                        a.cmp(&b)
+                    }
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            });
+        }
+        _ => {}
+    }
+    results
+}
+
+fn channel_search_meta(row: &ChannelSearchResult) -> String {
+    let mut parts = Vec::new();
+    if !row.author.is_empty() {
+        parts.push(row.author.clone());
+    }
+    match row.kind.as_str() {
+        "live" => parts.push(tr("Global.Live", "Live")),
+        "playlists" => {
+            if let Some(count) = row.video_count {
+                parts.push(tr_count(
+                    "Global.Counts.Video Count",
+                    "{count} videos",
+                    count,
+                    &format_count(count),
+                ));
+            }
+        }
+        _ if row.length_seconds > 0 => parts.push(format_duration(row.length_seconds)),
+        _ => {}
+    }
+    parts.join(" • ")
+}
+
+/// In-channel Search tab: result-type filters, relevance/newest/
+/// oldest sort (shown like Channel.vue, with more pages or more
+/// than one result), and the rows. `unavailable` is the channel
+/// refusing search; it is not an empty result.
+#[component]
+pub fn ChannelSearch(
+    #[prop(default = String::new())] query: String,
+    #[prop(default = Vec::new())] results: Vec<ChannelSearchResult>,
+    #[prop(default = FeedStatus::Ready)] status: FeedStatus,
+    #[prop(default = false)] unavailable: bool,
+    #[prop(default = Vec::new())] tabs: Vec<String>,
+    #[prop(default = false)] has_more: bool,
+    #[prop(optional)] on_open: Option<Callback<ChannelSearchResult>>,
+    #[prop(optional)] on_fetch_more: Option<Callback<()>>,
+    #[prop(optional)] on_retry: Option<Callback<()>>,
+) -> impl IntoView {
+    let (filter, set_filter) = signal("all".to_owned());
+    let (sort, set_sort) = signal("relevance".to_owned());
+    let total = results.len();
+    let filters = available_channel_search_filters(&results, &tabs);
+    let error = match &status {
+        FeedStatus::Error(message) => Some(message.clone()),
+        _ => None,
+    };
+    let loading = matches!(status, FeedStatus::Loading);
+    let failed = error.is_some();
+    view! {
+        <section class="channelSearch" role="tabpanel" aria-labelledby="searchTab">
+            {(!query.is_empty()).then(|| view! { <p class="channelSearchQuery">{query}</p> })}
+            {error.map(|message| {
+                view! {
+                    <div>
+                        <p role="alert">{message}</p>
+                        {on_retry.map(|on_retry| {
+                            view! {
+                                <button on:click=move |_| on_retry.run(())>
+                                    {tr("User Playlists.SinglePlaylistView.Retry", "Retry")}
+                                </button>
+                            }
+                        })}
+                    </div>
+                }
+            })}
+            <div class="channelSearchControls">
+                <div
+                    class="channelSearchFilters"
+                    role="group"
+                    aria-label=tr("Channel.Search Result Types", "Search result types")
+                >
+                    {filters
+                        .into_iter()
+                        .map(|id| {
+                            let label = CHANNEL_SEARCH_FILTERS
+                                .iter()
+                                .find(|(known, _)| *known == id)
+                                .map(|(known, fallback)| {
+                                    channel_search_filter_label(known, fallback)
+                                })
+                                .unwrap_or_else(|| id.to_owned());
+                            let active = id.to_owned();
+                            let pressed = id.to_owned();
+                            view! {
+                                <button
+                                    type="button"
+                                    class="channelSearchFilter"
+                                    class:selected=move || filter.get() == active
+                                    aria-pressed=move || (filter.get() == pressed).to_string()
+                                    on:click=move |_| set_filter.set(id.to_owned())
+                                >
+                                    {label}
+                                </button>
+                            }
+                        })
+                        .collect_view()}
+                </div>
+                {(has_more || total > 1).then(|| {
+                    view! {
+                        <select
+                            class="channelSearchSort"
+                            aria-label=tr("Global.Sort By", "Sort By")
+                            on:change=move |ev| set_sort.set(event_target_value(&ev))
+                        >
+                            <option value="relevance" prop:selected=true>
+                                {tr("Search Filters.Prioritize.Most Relevant", "Most Relevant")}
+                            </option>
+                            <option value="newest">
+                                {tr("Channel.Videos.Sort Types.Newest", "Newest")}
+                            </option>
+                            <option value="oldest">
+                                {tr("Channel.Videos.Sort Types.Oldest", "Oldest")}
+                            </option>
+                        </select>
+                    }
+                })}
+            </div>
+            {move || {
+                let shown = sort_channel_search_results(
+                    filter_channel_search_results(&results, &filter.get()),
+                    &sort.get(),
+                );
+                if !shown.is_empty() {
+                    return view! {
+                        <ul class="channelSearchResults">
+                            {shown
+                                .into_iter()
+                                .map(|row| {
+                                    let opened = row.clone();
+                                    let meta = channel_search_meta(&row);
+                                    view! {
+                                        <li>
+                                            <button
+                                                class="search-result"
+                                                data-kind=row.kind.clone()
+                                                on:click=move |_| {
+                                                    if let Some(on_open) = on_open {
+                                                        on_open.run(opened.clone());
+                                                    }
+                                                }
+                                            >
+                                                <span class="result-title">{row.title}</span>
+                                                {(!meta.is_empty()).then(|| {
+                                                    view! {
+                                                        <span class="result-subtitle">{meta}</span>
+                                                    }
+                                                })}
+                                            </button>
+                                        </li>
+                                    }
+                                })
+                                .collect_view()}
+                        </ul>
+                    }
+                        .into_any();
+                }
+                if loading {
+                    view! { <p role="status">{tr("Global.Loading", "Loading…")}</p> }.into_any()
+                } else if unavailable {
+                    view! {
+                        <p class="empty" role="status">
+                            {tr(
+                                "Channel.This channel does not allow searching",
+                                "This channel does not allow searching",
+                            )}
+                        </p>
+                    }
+                        .into_any()
+                } else if failed && total == 0 {
+                    view! { <span></span> }.into_any()
+                } else {
+                    view! {
+                        <p class="empty">
+                            {tr(
+                                "Channel.Your search results have returned 0 results",
+                                "Your search results have returned 0 results",
+                            )}
+                        </p>
+                    }
+                        .into_any()
+                }
+            }}
+            {(has_more && total > 0).then(|| {
+                view! {
+                    <button on:click=move |_| {
+                        if let Some(on_fetch_more) = on_fetch_more {
+                            on_fetch_more.run(());
+                        }
+                    }>
+                        {tr("Search Filters.Fetch more results", "Fetch more results")}
+                    </button>
+                }
+            })}
+        </section>
     }
 }
 
@@ -5477,5 +6108,121 @@ mod tests {
         assert_eq!(profiles[1].avatar_text(), "K");
         assert_eq!(filter_profile_subscriptions(&profiles[1], "alp").len(), 1);
         assert_eq!(filter_profile_subscriptions(&profiles[1], "").len(), 2);
+    }
+
+    #[test]
+    fn community_page_reads_raw_and_parsed_docs() {
+        let raw = community_page_from_value(&json!({
+            "continuation": "tok",
+            "comments": [
+                {"commentId": "p1", "author": "Chan", "authorId": "c1",
+                 "contentHtml": "Hello <b>world</b><br>again &amp; more",
+                 "publishedText": "2 days ago", "likeCount": 12, "replyCount": 3,
+                 "attachment": {"type": "multiImage", "images": [
+                     [{"url": "https://img/1.jpg"}, {"url": "https://img/1s.jpg"}],
+                     [{"url": "https://img/2.jpg"}]]}},
+                {"commentId": "p1", "contentHtml": "duplicate"},
+                {"contentHtml": "no id"},
+                {"commentId": "p2", "contentHtml": "clip",
+                 "attachment": {"type": "video", "videoId": "v1", "title": "Clip"}}
+            ]
+        }));
+        assert_eq!(raw.continuation.as_deref(), Some("tok"));
+        assert_eq!(raw.posts.len(), 2);
+        assert_eq!(raw.posts[0].text, "Hello world\nagain & more");
+        assert_eq!(raw.posts[0].comment_count, Some(3));
+        assert_eq!(
+            raw.posts[0].image_urls,
+            ["https://img/1.jpg", "https://img/2.jpg"]
+        );
+        assert_eq!(raw.posts[1].video.as_ref().unwrap().video_id, "v1");
+
+        let parsed = community_page_from_value(&json!({"posts": [
+            {"postId": "p3", "postText": "<p>Parsed</p>", "voteCount": 7,
+             "postContent": {"type": "image", "content": [{"url": "https://img/3.jpg"}]}}
+        ]}));
+        assert_eq!(parsed.continuation, None);
+        assert_eq!(parsed.posts[0].text, "Parsed");
+        assert_eq!(parsed.posts[0].like_count, Some(7));
+        assert!(community_page_from_value(&json!(null)).posts.is_empty());
+        assert_eq!(strip_post_html("a<script>x</script>"), "ax");
+    }
+
+    #[test]
+    fn community_filter_matches_text_and_author() {
+        let page = community_page_from_value(&json!([
+            {"postId": "p1", "author": "Chan", "text": "Rust release"},
+            {"postId": "p2", "author": "Other", "text": "Cooking"}
+        ]));
+        assert_eq!(filter_community_posts(&page.posts, " RUST ").len(), 1);
+        assert_eq!(
+            filter_community_posts(&page.posts, "other")[0].post_id,
+            "p2"
+        );
+        assert_eq!(filter_community_posts(&page.posts, "").len(), 2);
+        assert!(filter_community_posts(&page.posts, "zzz").is_empty());
+    }
+
+    #[test]
+    fn channel_search_classifies_invidious_rows() {
+        let rows = channel_search_results_from_value(&json!([
+            {"type": "video", "videoId": "v1", "title": "Long", "lengthSeconds": 600,
+             "published": 100},
+            {"type": "video", "videoId": "v2", "title": "Short", "lengthSeconds": 180,
+             "published": 300},
+            {"type": "video", "videoId": "v3", "title": "Live", "lengthSeconds": 0,
+             "liveNow": true},
+            {"type": "video", "videoId": "v4", "title": "Soon", "isUpcoming": true},
+            {"type": "playlist", "playlistId": "pl1", "title": "List", "videoCount": 9},
+            {"type": "video", "videoId": "v5", "title": "Saved",
+             "channelSearchResultType": "unlisted", "lengthSeconds": 60},
+            {"type": "video", "videoId": "v1", "title": "Long again"},
+            {"type": "channel", "authorId": "c1", "title": "Chan"},
+            {"type": "video", "title": "No id"}
+        ]));
+        let kinds: Vec<&str> = rows.iter().map(|row| row.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["videos", "shorts", "live", "live", "playlists", "unlisted"]
+        );
+        assert_eq!(rows[4].video_count, Some(9));
+        assert!(channel_search_results_from_value(&json!(null)).is_empty());
+        let wrapped = channel_search_results_from_value(
+            &json!({"videos": [{"videoId": "v9", "title": "Yattee", "lengthSeconds": 999}]}),
+        );
+        assert_eq!(wrapped[0].kind, "videos");
+    }
+
+    #[test]
+    fn channel_search_filters_and_sort() {
+        let rows = channel_search_results_from_value(&json!([
+            {"videoId": "v1", "title": "Old", "lengthSeconds": 600, "published": 100},
+            {"videoId": "v2", "title": "New short", "lengthSeconds": 30, "published": 300},
+            {"playlistId": "pl1", "title": "List", "type": "playlist"}
+        ]));
+        assert_eq!(normalize_channel_search_filter("bogus"), "all");
+        assert_eq!(filter_channel_search_results(&rows, "shorts").len(), 1);
+        assert_eq!(filter_channel_search_results(&rows, "bogus").len(), 3);
+        // Tabs decide the offered filters; unlisted needs such a row.
+        let tabs = vec!["videos".to_owned(), "playlists".to_owned()];
+        assert_eq!(
+            available_channel_search_filters(&rows, &tabs),
+            ["all", "videos", "playlists"]
+        );
+        assert_eq!(
+            available_channel_search_filters(&rows, &[]),
+            ["all", "videos", "shorts", "playlists"]
+        );
+        let newest = sort_channel_search_results(rows.clone(), "newest");
+        assert_eq!(
+            newest.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["v2", "v1", "pl1"]
+        );
+        let oldest = sort_channel_search_results(rows.clone(), "oldest");
+        assert_eq!(
+            oldest.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["v1", "v2", "pl1"]
+        );
+        assert_eq!(sort_channel_search_results(rows, "relevance")[0].id, "v1");
     }
 }

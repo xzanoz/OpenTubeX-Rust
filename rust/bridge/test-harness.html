@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenTubeX bridge browser gate: youtubei.js extractor + bgutils load check</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 1rem; max-width: 60rem; }
+  label { display: block; margin: 0.75rem 0 0.25rem; }
+  input, select { width: 100%; padding: 0.4rem; box-sizing: border-box; }
+  button { margin: 0.75rem 0.5rem 0.75rem 0; padding: 0.5rem 1rem; }
+  #log { background: #111; color: #eee; padding: 1rem; white-space: pre-wrap;
+         word-break: break-word; min-height: 12rem; }
+  .fail { color: #b00020; font-weight: bold; }
+  .pass { color: #0a6c03; font-weight: bold; }
+</style>
+</head>
+<body>
+<h1>Bridge browser gate</h1>
+<p>
+  Loads the real <code>player-bridge.js</code> from this folder and the real
+  youtubei.js <code>18.3.0</code> (the version pinned as <code>^18.3.0</code>
+  in <code>package.json</code>) from a CDN ESM build, runs
+  <code>createExtractor</code>, then one real Innertube search, and shows the
+  result or the error exactly as it comes back, here and in the console.
+  Serve this page over <code>http://127.0.0.1</code> (see README.md);
+  opening it as <code>file://</code> will fail on module CORS.
+</p>
+<p>
+  A failure here is evidence, not a verdict on the bridge: YouTube may reject
+  cross-origin Innertube calls from a localhost origin (CORS), rate-limit, or
+  demand bot checks. Read the error text before concluding anything.
+</p>
+
+<label for="cdn">youtubei.js CDN URL (exact)</label>
+<select id="cdn">
+  <option value="https://esm.sh/youtubei.js@18.3.0/web" selected>
+    https://esm.sh/youtubei.js@18.3.0/web (esm.sh, web platform entry)
+  </option>
+  <option value="https://cdn.jsdelivr.net/npm/youtubei.js@18.3.0/+esm">
+    https://cdn.jsdelivr.net/npm/youtubei.js@18.3.0/+esm (jsDelivr bundle)
+  </option>
+</select>
+
+<label for="query">Search query</label>
+<input id="query" value="lofi" autocomplete="off">
+
+<button id="run" type="button">Run extractor + one real search</button>
+<p id="verdict" aria-live="polite">Not run yet.</p>
+
+<h2>PO token / bgutils (load check only, no minting)</h2>
+<p>
+  Checks that the three bgutils-js <code>4.0.3</code> subpath builds the
+  bridge expects (<code>botguard</code>, <code>utils</code>, <code>webpo</code>)
+  load from esm.sh and expose the names <code>mintPoToken</code> imports.
+  It does <strong>not</strong> run BotGuard and does <strong>not</strong> mint
+  a token: minting must run in an isolated webview/session with no user
+  data (see README.md), which this page is not.
+</p>
+<button id="bgutils" type="button">Check bgutils loads (no mint)</button>
+<p id="bgutils-verdict" aria-live="polite">Not checked yet.</p>
+
+<h2>Log (mirrored to the browser console)</h2>
+<pre id="log"></pre>
+
+<script type="module">
+import { createExtractor, BridgeError } from './player-bridge.js'
+
+const logEl = document.getElementById('log')
+const verdictEl = document.getElementById('verdict')
+const bgVerdictEl = document.getElementById('bgutils-verdict')
+
+function log (line) {
+  logEl.textContent += `${new Date().toISOString()} ${line}\n`
+  console.log('[bridge-gate]', line)
+}
+
+function logError (where, error) {
+  const plain = error instanceof BridgeError
+    ? JSON.stringify(error)
+    : `${error?.name ?? 'Error'}: ${error?.message ?? String(error)}`
+  logEl.textContent += `${new Date().toISOString()} FAIL ${where}: ${plain}\n`
+  if (error?.stack) logEl.textContent += `${error.stack}\n`
+  console.error('[bridge-gate]', where, error)
+}
+
+// The raw search page can be large and may hold cycles; show its shape and
+// a bounded excerpt instead of dumping megabytes into the DOM.
+function summarize (value) {
+  const seen = new WeakSet()
+  let text
+  try {
+    text = JSON.stringify(value, (key, val) => {
+      if (typeof val === 'object' && val !== null) {
+        if (seen.has(val)) return '[circular]'
+        seen.add(val)
+      }
+      return val
+    })
+  } catch (error) {
+    return `not JSON-serializable: ${error.message}`
+  }
+  if (text === undefined) return String(value)
+  const keys = value && typeof value === 'object' ? Object.keys(value) : []
+  return `top-level keys: [${keys.join(', ')}]\n` +
+    `JSON length: ${text.length} chars\n` +
+    `excerpt (first 4000 chars):\n${text.slice(0, 4000)}`
+}
+
+log(`page origin: ${location.origin}`)
+log(`bridge module loaded: createExtractor is ${typeof createExtractor}, ` +
+  `window.OpenTubeXBridge is ${typeof window.OpenTubeXBridge}`)
+
+document.getElementById('run').addEventListener('click', async (event) => {
+  const button = event.currentTarget
+  const youtubeiUrl = document.getElementById('cdn').value
+  const query = document.getElementById('query').value.trim() || 'lofi'
+  button.disabled = true
+  verdictEl.textContent = 'Running...'
+  verdictEl.className = ''
+  try {
+    log(`createExtractor({ youtubeiUrl: '${youtubeiUrl}' }) ...`)
+    const extractor = await createExtractor({ youtubeiUrl })
+    const client = extractor.getContext()?.client ?? {}
+    log('createExtractor OK')
+    log(`session client: name=${client.clientName} version=${client.clientVersion} ` +
+      `hl=${client.hl} gl=${client.gl} visitorData present=${Boolean(client.visitorData)}`)
+    log(`hasPoTokenHook: ${extractor.hasPoTokenHook} (expected false: no hook passed)`)
+
+    log(`search(${JSON.stringify(query)}) via the bridge handle ...`)
+    const page = await extractor.search(query)
+    log('search OK, raw page payload summary:')
+    log(summarize(page))
+    verdictEl.textContent = 'PASS: real youtubei.js loaded, extractor created, ' +
+      'one real Innertube search returned a payload. See log/console.'
+    verdictEl.className = 'pass'
+    console.log('[bridge-gate] search raw page payload:', page)
+  } catch (error) {
+    logError('extractor/search', error)
+    verdictEl.textContent = 'FAIL: see the error in the log/console exactly as ' +
+      'returned. CORS, bot check, or CDN failure are all possible causes; ' +
+      'the error text decides which.'
+    verdictEl.className = 'fail'
+  } finally {
+    button.disabled = false
+  }
+})
+
+const BGUTILS_URLS = {
+  botguard: 'https://esm.sh/bgutils-js@4.0.3/botguard',
+  utils: 'https://esm.sh/bgutils-js@4.0.3/utils',
+  webpo: 'https://esm.sh/bgutils-js@4.0.3/webpo'
+}
+// Names player-bridge.js mintPoToken destructures from each subpath.
+// GOOG_API_KEY is only checked for presence; its value is never printed.
+const BGUTILS_EXPECTED = {
+  botguard: ['BotGuardClient'],
+  utils: ['buildURL', 'GOOG_API_KEY'],
+  webpo: ['WebPoMinter']
+}
+
+document.getElementById('bgutils').addEventListener('click', async (event) => {
+  const button = event.currentTarget
+  button.disabled = true
+  bgVerdictEl.textContent = 'Checking...'
+  bgVerdictEl.className = ''
+  let allLoaded = true
+  for (const [name, url] of Object.entries(BGUTILS_URLS)) {
+    try {
+      log(`import('${url}') ...`)
+      const mod = await import(/* @vite-ignore */ url)
+      const missing = BGUTILS_EXPECTED[name].filter(key => mod[key] === undefined)
+      if (missing.length) {
+        allLoaded = false
+        log(`bgutils ${name}: loaded but missing exports: ${missing.join(', ')}`)
+      } else {
+        log(`bgutils ${name}: loaded, exports present: ${BGUTILS_EXPECTED[name].join(', ')}`)
+      }
+    } catch (error) {
+      allLoaded = false
+      logError(`bgutils ${name} import`, error)
+    }
+  }
+  log('bgutils check done. No BotGuard run, no token minted (needs isolation).')
+  bgVerdictEl.textContent = allLoaded
+    ? 'bgutils: all three subpaths loaded with the expected exports. ' +
+      'Minting itself was not tested and must not run on this page.'
+    : 'bgutils: at least one subpath failed to load or is missing exports. See log.'
+  bgVerdictEl.className = allLoaded ? 'pass' : 'fail'
+  button.disabled = false
+})
+</script>
+</body>
+</html>
