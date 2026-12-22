@@ -208,12 +208,192 @@ pub fn filter_settings<'a>(
         .collect()
 }
 
+/// Setting key the picker writes, through the same `on_change`
+/// save path as every other row.
+pub const INVIDIOUS_INSTANCE_KEY: &str = "defaultInvidiousInstance";
+
+/// Def keys a supplied instance list may arrive under, matching the
+/// Vue store's `invidiousInstancesList` state name.
+const INVIDIOUS_LIST_KEYS: &[&str] = &["invidiousInstancesList", "invidiousInstances"];
+
+/// One selectable Invidious instance, already normalized.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvidiousInstance {
+    pub url: String,
+}
+
+/// Normalizes a typed instance address with the same rules as
+/// `invidious_instance` in `data.rs` (which reads it back from
+/// `AppData`): http(s) only, credentials stripped, trailing slashes
+/// removed, no whitespace, non-empty host. `None` when invalid.
+pub fn normalize_invidious_instance(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let (scheme, rest) = raw.split_once("://")?;
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    // Strip any userinfo: `user:password@host` keeps only the host.
+    let rest = match rest.split_once('/') {
+        Some((authority, path)) => {
+            let host = authority.rsplit('@').next().unwrap_or(authority);
+            format!("{host}/{path}")
+        }
+        None => rest.rsplit('@').next().unwrap_or(rest).to_owned(),
+    };
+    let instance = format!("{scheme}://{}", rest.trim_end_matches('/'));
+    let host = instance
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or_default();
+    if host.is_empty() || instance.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(instance)
+}
+
+/// Parses an instance list document in any shape the app already
+/// produces, mirroring `store/modules/invidious.js`: plain URL
+/// strings (the store list), `{url, cors}` objects (the bundled
+/// `static/invidious-instances.json`), and `[name, {uri, api, cors}]`
+/// pairs (api.invidious.io `instances.json`, where `.onion`/`.i2p`
+/// names and non-API instances drop out). With `require_cors`
+/// (web build, where nothing lifts CORS for Invidious) entries
+/// without `cors: true` drop out too. Invalid addresses drop out,
+/// duplicates keep their first occurrence, order is preserved.
+///
+/// Fetching the public list stays with the shell/coordinator: pass
+/// the fetched document through here and hand the result to
+/// [`Settings`] as `invidious_instances`, or as a def under
+/// `invidiousInstancesList`.
+pub fn invidious_instances_from_value(doc: &Value, require_cors: bool) -> Vec<InvidiousInstance> {
+    let mut instances: Vec<InvidiousInstance> = Vec::new();
+    let mut push = |raw: &str| {
+        if let Some(url) = normalize_invidious_instance(raw) {
+            if !instances.iter().any(|instance| instance.url == url) {
+                instances.push(InvidiousInstance { url });
+            }
+        }
+    };
+    let Some(items) = doc.as_array() else {
+        return instances;
+    };
+    for item in items {
+        match item {
+            Value::String(url) => push(url),
+            Value::Object(_) => {
+                if require_cors && !flag(item, "cors") {
+                    continue;
+                }
+                let url = text(item, "url");
+                let uri = text(item, "uri");
+                push(if url.is_empty() { &uri } else { &url });
+            }
+            Value::Array(pair) => {
+                let (Some(name), Some(info)) = (
+                    pair.first().and_then(Value::as_str),
+                    pair.get(1).filter(|info| info.is_object()),
+                ) else {
+                    continue;
+                };
+                if name.contains(".onion")
+                    || name.contains(".i2p")
+                    || !flag(info, "api")
+                    || (require_cors && !flag(info, "cors"))
+                {
+                    continue;
+                }
+                push(&text(info, "uri"));
+            }
+            _ => {}
+        }
+    }
+    instances
+}
+
+/// Instances already present in the setting definitions: a list
+/// def under [`INVIDIOUS_LIST_KEYS`] (array value, or its JSON
+/// spelling when the shell stringified it), plus the options of a
+/// select-shaped `defaultInvidiousInstance` def.
+pub fn invidious_instances_from_defs(
+    defs: &[SettingDef],
+    require_cors: bool,
+) -> Vec<InvidiousInstance> {
+    let mut instances: Vec<InvidiousInstance> = Vec::new();
+    let mut merge = |found: Vec<InvidiousInstance>| {
+        for instance in found {
+            if !instances.iter().any(|kept| kept.url == instance.url) {
+                instances.push(instance);
+            }
+        }
+    };
+    for def in defs {
+        if INVIDIOUS_LIST_KEYS.contains(&def.key.as_str()) {
+            let doc = match &def.value {
+                Value::String(raw) => serde_json::from_str(raw).unwrap_or(Value::Null),
+                value => value.clone(),
+            };
+            merge(invidious_instances_from_value(&doc, require_cors));
+        } else if def.key == INVIDIOUS_INSTANCE_KEY {
+            if let SettingKind::Select(options) = &def.kind {
+                let doc = Value::Array(
+                    options
+                        .iter()
+                        .map(|(value, _)| Value::String(value.clone()))
+                        .collect(),
+                );
+                merge(invidious_instances_from_value(&doc, require_cors));
+            }
+        }
+    }
+    instances
+}
+
 #[component]
 pub fn Settings(
     defs: Vec<SettingDef>,
     #[prop(optional)] on_change: Option<Callback<(String, Value)>>,
+    /// Public instances the shell fetched (api.invidious.io or the
+    /// bundled static list, parsed by
+    /// [`invidious_instances_from_value`]); merged with any list
+    /// already in `defs`. Empty is fine: a custom address can
+    /// still be typed.
+    #[prop(optional)]
+    invidious_instances: Vec<InvidiousInstance>,
 ) -> impl IntoView {
+    // The picker lives in the Advanced panel, where Vue puts
+    // AlternativeProvidersSettings; make sure its def exists there
+    // as plain text so a custom address is never rejected as an
+    // unknown select option. Select options were harvested above.
+    let mut instances = invidious_instances;
+    for instance in invidious_instances_from_defs(&defs, false) {
+        if !instances.iter().any(|kept| kept.url == instance.url) {
+            instances.push(instance);
+        }
+    }
+    let mut defs = defs;
+    match defs
+        .iter_mut()
+        .find(|def| def.key == INVIDIOUS_INSTANCE_KEY)
+    {
+        Some(def) => {
+            def.panel = "advanced".to_owned();
+            def.kind = SettingKind::Text;
+            if !def.value.is_string() {
+                def.value = Value::String(String::new());
+            }
+        }
+        None => defs.push(SettingDef {
+            key: INVIDIOUS_INSTANCE_KEY.to_owned(),
+            label: "Invidious instance".to_owned(),
+            panel: "advanced".to_owned(),
+            description: String::new(),
+            kind: SettingKind::Text,
+            value: Value::String(String::new()),
+        }),
+    }
     let (defs, set_defs) = signal(defs);
+    let (instance_error, set_instance_error) = signal(false);
     let (panel, set_panel) = signal(SETTINGS_PANELS[0].0.to_owned());
     let (query, set_query) = signal(String::new());
 
@@ -263,11 +443,153 @@ pub fn Settings(
             <div class="settings-rows">
                 {move || {
                     let all = defs.get();
-                    let rows = filter_settings(&all, &panel.get(), &query.get());
-                    if rows.is_empty() {
+                    let query_text = query.get();
+                    // Invidious instance picker, Advanced panel like
+                    // Vue's AlternativeProvidersSettings. Choosing or
+                    // typing a valid address writes
+                    // `defaultInvidiousInstance` through `apply`, the
+                    // same save path as every other row; an invalid
+                    // address saves nothing and shows an error.
+                    let picker = (panel.get() == "advanced"
+                        && (query_text.trim().is_empty()
+                            || "invidious instance"
+                                .contains(&query_text.trim().to_lowercase())))
+                    .then(|| {
+                        let raw = all
+                            .iter()
+                            .find(|def| def.key == INVIDIOUS_INSTANCE_KEY)
+                            .and_then(|def| def.value.as_str())
+                            .unwrap_or_default()
+                            .trim()
+                            .to_owned();
+                        let current =
+                            normalize_invidious_instance(&raw).unwrap_or(raw);
+                        let mut options: Vec<String> =
+                            instances.iter().map(|i| i.url.clone()).collect();
+                        if !current.is_empty() && !options.contains(&current) {
+                            options.push(current.clone());
+                        }
+                        let selected = current.clone();
+                        let typed = current.clone();
+                        let status = (!current.is_empty()).then(|| {
+                            tr_format(
+                                "Settings.General Settings.The currently set default instance is {instance}",
+                                "The currently set default instance is {instance}",
+                                &[("instance", &current)],
+                            )
+                        });
+                        view! {
+                            <div class="setting-row invidious-instance-picker">
+                                <span class="setting-label">
+                                    {tr(
+                                        "Settings.General Settings.Current Invidious Instance",
+                                        "Invidious instance",
+                                    )}
+                                </span>
+                                <select
+                                    aria-label=tr(
+                                        "Settings.General Settings.Current Invidious Instance",
+                                        "Invidious instance",
+                                    )
+                                    on:change=move |ev| {
+                                        set_instance_error.set(false);
+                                        apply(
+                                            INVIDIOUS_INSTANCE_KEY.to_owned(),
+                                            Value::String(event_target_value(&ev)),
+                                        );
+                                    }
+                                >
+                                    <option value="" prop:selected=selected.is_empty()>
+                                        {tr(
+                                            "Settings.General Settings.No default instance has been set",
+                                            "No default instance has been set",
+                                        )}
+                                    </option>
+                                    {options
+                                        .into_iter()
+                                        .map(|url| {
+                                            let is_selected = url == selected;
+                                            let label = url.clone();
+                                            view! {
+                                                <option value=url prop:selected=is_selected>
+                                                    {label}
+                                                </option>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </select>
+                                <input
+                                    type="text"
+                                    list="invidious-instances"
+                                    placeholder="https://your-instance.example"
+                                    aria-label=tr(
+                                        "Settings.General Settings.Current Invidious Instance",
+                                        "Invidious instance",
+                                    )
+                                    prop:value=typed
+                                    on:change=move |ev| {
+                                        let value = event_target_value(&ev);
+                                        if value.trim().is_empty() {
+                                            set_instance_error.set(false);
+                                            apply(
+                                                INVIDIOUS_INSTANCE_KEY.to_owned(),
+                                                Value::String(String::new()),
+                                            );
+                                        } else if let Some(url) =
+                                            normalize_invidious_instance(&value)
+                                        {
+                                            set_instance_error.set(false);
+                                            apply(
+                                                INVIDIOUS_INSTANCE_KEY.to_owned(),
+                                                Value::String(url),
+                                            );
+                                        } else {
+                                            set_instance_error.set(true);
+                                        }
+                                    }
+                                />
+                                <datalist id="invidious-instances">
+                                    {instances
+                                        .iter()
+                                        .map(|instance| {
+                                            view! { <option value=instance.url.clone()></option> }
+                                        })
+                                        .collect_view()}
+                                </datalist>
+                                {status.map(|status| view! { <p class="setting-status">{status}</p> })}
+                                {move || {
+                                    instance_error.get().then(|| {
+                                        view! {
+                                            <p class="setting-error" role="alert">
+                                                {tr(
+                                                    "Settings.General Settings.Yattee Server.Errors.Invalid URL",
+                                                    "Enter the server URL, starting with https:// or http://.",
+                                                )}
+                                            </p>
+                                        }
+                                    })
+                                }}
+                                <a href="https://api.invidious.io">
+                                    {tr(
+                                        "Settings.General Settings.View all Invidious instance information",
+                                        "View all Invidious instance information",
+                                    )}
+                                </a>
+                            </div>
+                        }
+                    });
+                    let rows: Vec<&SettingDef> =
+                        filter_settings(&all, &panel.get(), &query_text)
+                            .into_iter()
+                            .filter(|def| {
+                                def.key != INVIDIOUS_INSTANCE_KEY
+                                    && !INVIDIOUS_LIST_KEYS.contains(&def.key.as_str())
+                            })
+                            .collect();
+                    if rows.is_empty() && picker.is_none() {
                         return view! { <p class="empty">{tr("Settings.No Settings Found", "No Settings")}</p> }.into_any();
                     }
-                    rows.into_iter()
+                    let rows_view = rows.into_iter()
                         .map(|def| {
                             let def = def.clone();
                             let key = def.key.clone();
@@ -345,8 +667,8 @@ pub fn Settings(
                                 </label>
                             }
                         })
-                        .collect_view()
-                        .into_any()
+                        .collect_view();
+                    view! { {picker} {rows_view} }.into_any()
                 }}
             </div>
         </section>
@@ -1026,6 +1348,90 @@ mod tests {
             "autoplay"
         );
         assert!(filter_settings(&defs, "privacy", "").is_empty());
+    }
+
+    #[test]
+    fn invidious_instance_validation_matches_data_rs() {
+        assert_eq!(
+            normalize_invidious_instance(" https://user:secret@inv.example/// ").as_deref(),
+            Some("https://inv.example")
+        );
+        assert_eq!(
+            normalize_invidious_instance("http://localhost:3000/invidious/").as_deref(),
+            Some("http://localhost:3000/invidious")
+        );
+        for bad in [
+            "",
+            "inv.example",
+            "ftp://inv.example",
+            "https://",
+            "https://a b",
+        ] {
+            assert_eq!(normalize_invidious_instance(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn invidious_instances_parse_every_list_shape() {
+        // Store list: plain strings, invalid and duplicates dropped.
+        let urls: Vec<String> = invidious_instances_from_value(
+            &json!(["https://a.example/", "https://a.example", "nope", 42]),
+            true,
+        )
+        .into_iter()
+        .map(|instance| instance.url)
+        .collect();
+        assert_eq!(urls, ["https://a.example"]);
+
+        // Bundled static file: {url, cors}; CORS gates the web build.
+        let doc = json!([
+            {"url": "https://cors.example", "cors": true},
+            {"url": "https://blocked.example", "cors": false},
+            {"url": "https://unknown.example"}
+        ]);
+        assert_eq!(invidious_instances_from_value(&doc, true).len(), 1);
+        assert_eq!(invidious_instances_from_value(&doc, false).len(), 3);
+
+        // api.invidious.io: [name, {uri, api, cors}] pairs; onion,
+        // i2p and non-API instances drop out like in the Vue store.
+        let doc = json!([
+            ["good.example", {"uri": "https://good.example/", "api": true, "cors": true}],
+            ["x.onion", {"uri": "http://x.onion", "api": true, "cors": true}],
+            ["y.i2p", {"uri": "http://y.i2p", "api": true, "cors": true}],
+            ["noapi.example", {"uri": "https://noapi.example", "api": false, "cors": true}],
+            ["nocors.example", {"uri": "https://nocors.example", "api": true, "cors": false}],
+            ["broken"]
+        ]);
+        let urls: Vec<String> = invidious_instances_from_value(&doc, true)
+            .into_iter()
+            .map(|instance| instance.url)
+            .collect();
+        assert_eq!(urls, ["https://good.example"]);
+        assert_eq!(invidious_instances_from_value(&doc, false).len(), 2);
+        assert!(invidious_instances_from_value(&json!(null), false).is_empty());
+    }
+
+    #[test]
+    fn invidious_instances_come_from_defs() {
+        let defs: Vec<SettingDef> = [
+            // Shell-stringified list document.
+            json!({"key": "invidiousInstancesList", "label": "x", "panel": "general",
+                   "kind": "text",
+                   "value": "[{\"url\": \"https://a.example\", \"cors\": true}]"}),
+            // Select-shaped instance def: options are the list.
+            json!({"key": "defaultInvidiousInstance", "label": "x", "panel": "general",
+                   "kind": "select", "value": "https://b.example",
+                   "options": ["https://b.example", "https://a.example"]}),
+            json!({"key": "autoplay", "label": "x", "panel": "playback"}),
+        ]
+        .iter()
+        .map(SettingDef::from_value)
+        .collect();
+        let urls: Vec<String> = invidious_instances_from_defs(&defs, false)
+            .into_iter()
+            .map(|instance| instance.url)
+            .collect();
+        assert_eq!(urls, ["https://a.example", "https://b.example"]);
     }
 
     #[test]

@@ -11,7 +11,11 @@
 //! [`crate::data::route_api_urls`]. Each shows loading, error, and
 //! empty states instead of invented content; the last fetched
 //! route is cached so re-renders and subscribe toggles do not
-//! refetch. The chosen locale's real YAML is fetched from
+//! refetch. Paginated routes (channel tabs by continuation,
+//! search and playlist by page number) keep their merged items
+//! and next-page marker in that cache and offer Load more; a
+//! failed next page keeps the items already shown. The chosen
+//! locale's real YAML is fetched from
 //! `static/locales/` in the background at startup and again
 //! whenever `currentLocale` changes in Settings, and swapped in
 //! when it arrives; until then the built-in tables render and a
@@ -29,7 +33,10 @@
 use leptos::prelude::*;
 use serde_json::{json, Value};
 
-use crate::data::{invidious_instance, parse_route, AppData, Route};
+use crate::data::{
+    continuation_from_document, invidious_instance, merge_page_items, next_page_url, page_items,
+    paged_route_url, parse_route, AppData, Route,
+};
 #[cfg(target_arch = "wasm32")]
 use crate::data::{merge_route_documents, route_api_urls};
 use crate::screens::extra::{
@@ -269,7 +276,144 @@ fn error_note(message: &str) -> impl IntoView {
 enum FetchState {
     Loading,
     Error(String),
-    Ready(Value),
+    Ready(RoutePage),
+}
+
+/// How the next page of a route is addressed: a continuation
+/// token (channel tabs) or a page number (search, playlist).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+enum NextPage {
+    Continuation(String),
+    Page(u32),
+}
+
+/// One fetched route document plus its pagination state: the
+/// merged item rows across every page fetched so far, where the
+/// next page lives (`None` on the last page), and the Load more
+/// attempt in flight or failed. A failed attempt keeps `items`
+/// and `next`, so the button stays as a retry.
+#[derive(Clone, Debug, PartialEq)]
+struct RoutePage {
+    doc: Value,
+    items: Vec<Value>,
+    next: Option<NextPage>,
+    loading_more: bool,
+    load_error: Option<String>,
+}
+
+/// Pagination state for a route's first document. Channel tabs
+/// page by the continuation [`crate::data::merge_route_documents`]
+/// preserved on the merged document; search and playlist page by
+/// number, stopping at the playlist's `videoCount` when it says
+/// the first page already holds everything. Watch (comments are
+/// not fetched yet), hashtag (no first fetch yet), channel home
+/// and about have no next page here.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn initial_page(route: &Route, doc: Value) -> RoutePage {
+    let items: Vec<Value> = match route {
+        Route::Channel { .. } => doc
+            .get("tabItems")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        Route::Search { .. } | Route::Playlist { .. } => page_items(&doc).to_vec(),
+        _ => Vec::new(),
+    };
+    let next = match route {
+        Route::Channel { .. } => continuation_from_document(&doc)
+            .filter(|token| next_page_url("", route, token).is_some())
+            .map(NextPage::Continuation),
+        Route::Search { .. } if !items.is_empty() => Some(NextPage::Page(2)),
+        Route::Playlist { .. } if !items.is_empty() && !playlist_complete(&doc, items.len()) => {
+            Some(NextPage::Page(2))
+        }
+        _ => None,
+    };
+    RoutePage {
+        doc,
+        items,
+        next,
+        loading_more: false,
+        load_error: None,
+    }
+}
+
+/// Whether a playlist document's `videoCount` says `held` rows
+/// are all of them. No count means unknown, not complete.
+fn playlist_complete(doc: &Value, held: usize) -> bool {
+    doc.get("videoCount")
+        .and_then(Value::as_i64)
+        .is_some_and(|total| total >= 0 && held >= total as usize)
+}
+
+/// Starts a Load more attempt: the page to fetch, or `None`
+/// when there is no next page or one is already in flight
+/// (double clicks fetch once).
+fn begin_load_more(page: &mut RoutePage) -> Option<NextPage> {
+    if page.loading_more {
+        return None;
+    }
+    let next = page.next.clone()?;
+    page.loading_more = true;
+    page.load_error = None;
+    Some(next)
+}
+
+/// Folds one fetched next page into the state. Success merges
+/// rows without duplicates and advances the marker: a fresh
+/// continuation token (a repeated token or a page with nothing
+/// new ends the list instead of looping), the next page number
+/// (an empty or all-duplicate page, or reaching `videoCount`,
+/// ends it). Failure, including an `error` field in the
+/// document, records the message and keeps items and marker.
+fn apply_next_page(page: &mut RoutePage, route: &Route, result: Result<Value, String>) {
+    page.loading_more = false;
+    let doc = match result.and_then(|doc| match doc.get("error") {
+        Some(Value::String(message)) => Err(message.clone()),
+        Some(other) => Err(other.to_string()),
+        None => Ok(doc),
+    }) {
+        Ok(doc) => doc,
+        Err(message) => {
+            page.load_error = Some(message);
+            return;
+        }
+    };
+    page.load_error = None;
+    let added = merge_page_items(&mut page.items, page_items(&doc));
+    page.next = match &page.next {
+        Some(NextPage::Continuation(previous)) if added > 0 => continuation_from_document(&doc)
+            .filter(|token| token != previous && next_page_url("", route, token).is_some())
+            .map(NextPage::Continuation),
+        Some(NextPage::Page(number)) if added > 0 => {
+            let complete = matches!(route, Route::Playlist { .. })
+                && (playlist_complete(&doc, page.items.len())
+                    || playlist_complete(&page.doc, page.items.len()));
+            (!complete).then(|| NextPage::Page(number + 1))
+        }
+        _ => None,
+    };
+}
+
+/// The API URL of the next page, from the data layer's builders.
+fn next_page_api_url(instance: &str, route: &Route, next: &NextPage) -> Option<String> {
+    match next {
+        NextPage::Continuation(token) => next_page_url(instance, route, token),
+        NextPage::Page(number) => paged_route_url(instance, route, *number),
+    }
+}
+
+/// The shell `invidious_get` path for an API URL this shell
+/// built: the URL minus its `{instance}/api/v1/` prefix, which
+/// is exactly the allowlist's spelling (`channels/<id>/videos?
+/// continuation=…`, `search/?q=…&page=2`, `playlists/<id>?
+/// page=2`). `None` when the URL is not under that prefix.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn shell_path_for_api_url(instance: &str, url: &str) -> Option<String> {
+    url.strip_prefix(instance)?
+        .strip_prefix("/api/v1/")
+        .map(str::to_owned)
 }
 
 type RouteFetchCache = RwSignal<Option<(String, FetchState)>>;
@@ -307,6 +451,7 @@ fn route_fetch(cache: RouteFetchCache, route: &Route, snapshot: &AppData) -> Fet
 /// user has already moved to another route (its key wins).
 #[cfg(target_arch = "wasm32")]
 fn start_route_fetch(key: String, route: Route, instance: String, cache: RouteFetchCache) {
+    let done_route = route.clone();
     let done: Box<dyn FnOnce(Result<Value, String>)> = Box::new(move |result| {
         if cache
             .get_untracked()
@@ -315,7 +460,7 @@ fn start_route_fetch(key: String, route: Route, instance: String, cache: RouteFe
             cache.set(Some((
                 key,
                 match result {
-                    Ok(doc) => FetchState::Ready(doc),
+                    Ok(doc) => FetchState::Ready(initial_page(&done_route, doc)),
                     Err(message) => FetchState::Error(message),
                 },
             )));
@@ -356,6 +501,177 @@ fn start_route_fetch(key: String, _route: Route, _instance: String, cache: Route
                 .to_owned(),
         ),
     )));
+}
+
+/// Load more click: marks the cached page loading and fetches
+/// its next page through the same transport as the first page
+/// (Tauri shell command when present, web fetch otherwise).
+/// The outcome folds back only while the cache still holds
+/// this route's page awaiting that same next page, so a late
+/// answer never lands on another route.
+fn load_more(cache: RouteFetchCache, route: Route, instance: String) {
+    let key = format!("{instance}|{}", route.to_path());
+    let mut next = None;
+    cache.update(|cached| {
+        if let Some((cached_key, FetchState::Ready(page))) = cached {
+            if *cached_key == key {
+                next = begin_load_more(page);
+            }
+        }
+    });
+    let Some(next) = next else {
+        return;
+    };
+    let Some(url) = next_page_api_url(&instance, &route, &next) else {
+        finish_load_more(
+            cache,
+            key,
+            route,
+            next,
+            Err("This page has no next-page address.".to_owned()),
+        );
+        return;
+    };
+    start_load_more(cache, key, route, instance, next, url);
+}
+
+fn finish_load_more(
+    cache: RouteFetchCache,
+    key: String,
+    route: Route,
+    next: NextPage,
+    result: Result<Value, String>,
+) {
+    cache.update(|cached| {
+        if let Some((cached_key, FetchState::Ready(page))) = cached {
+            if *cached_key == key && page.loading_more && page.next.as_ref() == Some(&next) {
+                apply_next_page(page, &route, result);
+            }
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn start_load_more(
+    cache: RouteFetchCache,
+    key: String,
+    route: Route,
+    instance: String,
+    next: NextPage,
+    url: String,
+) {
+    let done: Box<dyn FnOnce(Result<Value, String>)> = Box::new(move |result| {
+        finish_load_more(cache, key, route, next, result);
+    });
+    if let Some(core) = tauri_core() {
+        match shell_path_for_api_url(&instance, &url) {
+            Some(path) => {
+                tauri_invidious_all(
+                    core,
+                    instance,
+                    vec![(path, None)],
+                    Box::new(move |result| {
+                        done(result.and_then(|mut docs| {
+                            if docs.is_empty() {
+                                Err("no document fetched for this page".to_owned())
+                            } else {
+                                Ok(docs.remove(0))
+                            }
+                        }));
+                    }),
+                );
+                return;
+            }
+            None => {
+                done(Err(format!(
+                    "The Tauri shell cannot fetch this page: {url}"
+                )));
+                return;
+            }
+        }
+    }
+    fetch_json(url, done);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn start_load_more(
+    cache: RouteFetchCache,
+    key: String,
+    route: Route,
+    _instance: String,
+    next: NextPage,
+    _url: String,
+) {
+    finish_load_more(
+        cache,
+        key,
+        route,
+        next,
+        Err(
+            "Fetching needs the browser or the Tauri shell; this host build has neither."
+                .to_owned(),
+        ),
+    );
+}
+
+/// Load more button plus its error note, under a paginated
+/// route's items. Nothing renders on the last page; a failed
+/// attempt keeps the button as the retry and says why above it.
+fn load_more_view(
+    cache: RouteFetchCache,
+    route: Route,
+    snapshot: &AppData,
+    page: &RoutePage,
+) -> AnyView {
+    let Some(instance) = invidious_instance(snapshot) else {
+        return view! { <span></span> }.into_any();
+    };
+    let error = page.load_error.clone();
+    let button = page.next.as_ref().map(|_| {
+        let label = if page.loading_more {
+            crate::i18n::tr("Global.Loading More", "Loading more")
+        } else if matches!(&route, Route::Channel { tab: Some(tab), .. } if tab == "playlists") {
+            crate::i18n::tr("User Playlists.Load More Playlists", "Load more playlists")
+        } else if matches!(route, Route::Search { .. }) {
+            crate::i18n::tr("Theme Discovery.Load More", "Load more")
+        } else {
+            crate::i18n::tr("Subscriptions.Load More Videos", "Load more videos")
+        };
+        let loading = page.loading_more;
+        view! {
+            <button
+                type="button"
+                class="load-more"
+                disabled=loading
+                aria-busy=loading.then_some("true")
+                on:click=move |_| load_more(cache, route.clone(), instance.clone())
+            >
+                <svg
+                    aria-hidden="true"
+                    focusable="false"
+                    width="16"
+                    height="16"
+                    viewBox="0 0 16 16"
+                >
+                    <path
+                        d="M8 3v10M3 8h10"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                    />
+                </svg>
+                {label}
+            </button>
+        }
+    });
+    view! {
+        <div class="load-more-row">
+            {error.map(|message| error_note(&message))}
+            {button}
+        </div>
+    }
+    .into_any()
 }
 
 // Promise plumbing through `Reflect` + `js_sys::Function`, like the
@@ -762,15 +1078,17 @@ fn load_locale_yaml(code: String, requested: RwSignal<Option<String>>) {
     );
 }
 
-/// Channel tab body from the merged channel document: video rows
-/// for home/videos/shorts/live, playlist rows for playlists, the
+/// Channel tab body from the merged channel document and the
+/// pagination state's merged rows: video rows for
+/// home/videos/shorts/live, playlist rows for playlists, the
 /// description for about. Empty tabs say so.
-fn channel_tab_content(doc: &Value, tab: Option<&str>, go: Callback<Route>) -> AnyView {
-    let items = doc
-        .get("tabItems")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+fn channel_tab_content(
+    doc: &Value,
+    items: &[Value],
+    tab: Option<&str>,
+    go: Callback<Route>,
+) -> AnyView {
+    let items = items.to_vec();
     match tab {
         Some("about") => {
             let description = doc
@@ -947,10 +1265,11 @@ fn render_destination(
                 match route_fetch(fetch_cache, &route, &snapshot) {
                     FetchState::Loading => loading_note("search results").into_any(),
                     FetchState::Error(message) => error_note(&message).into_any(),
-                    FetchState::Ready(doc) => view! {
+                    FetchState::Ready(page) => view! {
+                        <div>
                         <SearchResults
                             query=query
-                            items=search_results_from_value(&doc)
+                            items=search_results_from_value(&Value::Array(page.items.clone()))
                             on_open=Callback::new(
                                 move |item: crate::screens::misc::SearchResultItem| {
                                     go.run(match item.kind {
@@ -966,6 +1285,8 @@ fn render_destination(
                                 },
                             )
                         />
+                        {load_more_view(fetch_cache, route.clone(), &snapshot, &page)}
+                        </div>
                     }
                     .into_any(),
                 }
@@ -977,8 +1298,9 @@ fn render_destination(
                 };
                 let state = route_fetch(fetch_cache, &route, &snapshot);
                 let subscribed = snapshot.is_subscribed(&id);
-                let (info, tabs, content) = match &state {
-                    FetchState::Ready(doc) => {
+                let (info, tabs, content, load_more) = match &state {
+                    FetchState::Ready(page) => {
+                        let doc = &page.doc;
                         let mut info = ChannelInfo::from_value(doc);
                         if info.id.is_empty() {
                             info.id = id.clone();
@@ -1004,7 +1326,12 @@ fn render_destination(
                         if !tabs.iter().any(|tab| tab == "about") {
                             tabs.push("about".to_owned());
                         }
-                        (info, tabs, channel_tab_content(doc, tab.as_deref(), go))
+                        (
+                            info,
+                            tabs,
+                            channel_tab_content(doc, &page.items, tab.as_deref(), go),
+                            load_more_view(fetch_cache, route.clone(), &snapshot, page),
+                        )
                     }
                     FetchState::Loading => (
                         ChannelInfo {
@@ -1014,6 +1341,7 @@ fn render_destination(
                         },
                         vec!["home".to_owned()],
                         loading_note("channel").into_any(),
+                        view! { <span></span> }.into_any(),
                     ),
                     FetchState::Error(message) => (
                         ChannelInfo {
@@ -1023,6 +1351,7 @@ fn render_destination(
                         },
                         vec!["home".to_owned()],
                         error_note(message).into_any(),
+                        view! { <span></span> }.into_any(),
                     ),
                 };
                 let channel_id = id.clone();
@@ -1047,6 +1376,7 @@ fn render_destination(
                             })
                         />
                         {content}
+                        {load_more}
                     </div>
                 }
                 .into_any()
@@ -1056,8 +1386,10 @@ fn render_destination(
                 match route_fetch(fetch_cache, &route, &snapshot) {
                     FetchState::Loading => loading_note("playlist videos").into_any(),
                     FetchState::Error(message) => error_note(&message).into_any(),
-                    FetchState::Ready(doc) => {
-                        let (mut info, items) = playlist_from_value(&doc);
+                    FetchState::Ready(page) => {
+                        let (mut info, _) = playlist_from_value(&page.doc);
+                        let items: Vec<VideoRow> =
+                            page.items.iter().map(VideoRow::from_value).collect();
                         if info.id.is_empty() {
                             info.id = id.clone();
                         }
@@ -1090,6 +1422,7 @@ fn render_destination(
                                     }
                                     .into_any()
                                 }}
+                                {load_more_view(fetch_cache, route.clone(), &snapshot, &page)}
                             </div>
                         }
                         .into_any()
@@ -1119,12 +1452,13 @@ fn render_destination(
                         </div>
                     }
                     .into_any(),
-                    FetchState::Ready(doc) => {
-                        let mut info = WatchInfo::from_value(&doc);
+                    FetchState::Ready(page) => {
+                        let mut info = WatchInfo::from_value(&page.doc);
                         if info.video_id.is_empty() {
                             info.video_id = id;
                         }
-                        let queue: Vec<VideoRow> = doc
+                        let queue: Vec<VideoRow> = page
+                            .doc
                             .get("recommendedVideos")
                             .and_then(Value::as_array)
                             .map(|videos| videos.iter().map(VideoRow::from_value).collect())
@@ -1469,5 +1803,184 @@ mod tests {
         // Numbers edit as their JSON spelling.
         assert_eq!(defs[2].value, json!("80"));
         assert!(defs.iter().all(|def| def.panel == "general"));
+    }
+
+    #[test]
+    fn initial_page_marks_continuation_and_page_routes() {
+        let channel = Route::Channel {
+            id: "c1".into(),
+            tab: Some("videos".into()),
+        };
+        let page = initial_page(
+            &channel,
+            json!({"tabItems": [{"videoId": "v1"}], "continuation": "tok1"}),
+        );
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.next, Some(NextPage::Continuation("tok1".into())));
+        // Home and about carry no continuation, token or not.
+        for tab in [None, Some("home".into()), Some("about".into())] {
+            let route = Route::Channel {
+                id: "c1".into(),
+                tab,
+            };
+            let page = initial_page(
+                &route,
+                json!({"tabItems": [{"videoId": "v1"}], "continuation": "tok1"}),
+            );
+            assert_eq!(page.next, None);
+        }
+        // Search pages by number; an empty first page is the end.
+        let search = Route::Search { query: "q".into() };
+        assert_eq!(
+            initial_page(&search, json!([{"videoId": "v1"}])).next,
+            Some(NextPage::Page(2))
+        );
+        assert_eq!(initial_page(&search, json!([])).next, None);
+        // Playlist stops when videoCount says page one is all.
+        let playlist = Route::Playlist { id: "p1".into() };
+        assert_eq!(
+            initial_page(
+                &playlist,
+                json!({"videoCount": 3, "videos": [{"videoId": "v1"}]})
+            )
+            .next,
+            Some(NextPage::Page(2))
+        );
+        assert_eq!(
+            initial_page(
+                &playlist,
+                json!({"videoCount": 1, "videos": [{"videoId": "v1"}]})
+            )
+            .next,
+            None
+        );
+        // Watch has no next page until comments are fetched.
+        let watch = Route::Watch { id: "v1".into() };
+        assert_eq!(
+            initial_page(&watch, json!({"continuation": "tok"})).next,
+            None
+        );
+    }
+
+    #[test]
+    fn apply_next_page_merges_without_duplicates_and_advances() {
+        let channel = Route::Channel {
+            id: "c1".into(),
+            tab: Some("videos".into()),
+        };
+        let mut page = initial_page(
+            &channel,
+            json!({"tabItems": [{"videoId": "v1"}, {"videoId": "v2"}], "continuation": "tok1"}),
+        );
+        assert_eq!(
+            begin_load_more(&mut page),
+            Some(NextPage::Continuation("tok1".into()))
+        );
+        // A second click while loading starts nothing.
+        assert_eq!(begin_load_more(&mut page), None);
+        apply_next_page(
+            &mut page,
+            &channel,
+            Ok(json!({"videos": [{"videoId": "v2"}, {"videoId": "v3"}], "continuation": "tok2"})),
+        );
+        let ids: Vec<&str> = page
+            .items
+            .iter()
+            .filter_map(|item| item.get("videoId")?.as_str())
+            .collect();
+        assert_eq!(ids, ["v1", "v2", "v3"]);
+        assert_eq!(page.next, Some(NextPage::Continuation("tok2".into())));
+        assert!(!page.loading_more);
+        assert_eq!(page.load_error, None);
+        // A page with nothing new ends the list, token or not.
+        begin_load_more(&mut page);
+        apply_next_page(
+            &mut page,
+            &channel,
+            Ok(json!({"videos": [{"videoId": "v3"}], "continuation": "tok3"})),
+        );
+        assert_eq!(page.next, None);
+        assert_eq!(page.items.len(), 3);
+    }
+
+    #[test]
+    fn apply_next_page_failure_keeps_items_and_marker() {
+        let search = Route::Search { query: "q".into() };
+        let mut page = initial_page(&search, json!([{"videoId": "v1"}]));
+        begin_load_more(&mut page);
+        apply_next_page(&mut page, &search, Err("HTTP 500".into()));
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.next, Some(NextPage::Page(2)));
+        assert_eq!(page.load_error.as_deref(), Some("HTTP 500"));
+        assert!(!page.loading_more);
+        // An error document is a failure too, and the retry works.
+        begin_load_more(&mut page);
+        assert_eq!(page.load_error, None);
+        apply_next_page(&mut page, &search, Ok(json!({"error": "quota"})));
+        assert_eq!(page.load_error.as_deref(), Some("quota"));
+        assert_eq!(page.next, Some(NextPage::Page(2)));
+        begin_load_more(&mut page);
+        apply_next_page(&mut page, &search, Ok(json!([{"videoId": "v2"}])));
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.next, Some(NextPage::Page(3)));
+        // An empty page ends page-numbered routes.
+        begin_load_more(&mut page);
+        apply_next_page(&mut page, &search, Ok(json!([])));
+        assert_eq!(page.next, None);
+        assert_eq!(page.items.len(), 2);
+    }
+
+    #[test]
+    fn playlist_next_page_stops_at_video_count() {
+        let playlist = Route::Playlist { id: "p1".into() };
+        let mut page = initial_page(
+            &playlist,
+            json!({"videoCount": 2, "videos": [{"videoId": "v1"}]}),
+        );
+        begin_load_more(&mut page);
+        apply_next_page(
+            &mut page,
+            &playlist,
+            Ok(json!({"videoCount": 2, "videos": [{"videoId": "v2"}]})),
+        );
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.next, None);
+    }
+
+    #[test]
+    fn next_page_urls_and_shell_paths_agree() {
+        let instance = "https://inv.example";
+        let channel = Route::Channel {
+            id: "c1".into(),
+            tab: Some("live".into()),
+        };
+        let url = next_page_api_url(instance, &channel, &NextPage::Continuation("tok/1".into()))
+            .expect("channel continuation url");
+        assert_eq!(
+            url,
+            "https://inv.example/api/v1/channels/c1/streams?continuation=tok%2F1"
+        );
+        assert_eq!(
+            shell_path_for_api_url(instance, &url).as_deref(),
+            Some("channels/c1/streams?continuation=tok%2F1")
+        );
+        let search = Route::Search {
+            query: "a b".into(),
+        };
+        let url = next_page_api_url(instance, &search, &NextPage::Page(2)).expect("search url");
+        assert_eq!(
+            shell_path_for_api_url(instance, &url).as_deref(),
+            Some("search/?q=a%20b&page=2")
+        );
+        let playlist = Route::Playlist { id: "p1".into() };
+        let url = next_page_api_url(instance, &playlist, &NextPage::Page(3)).expect("playlist url");
+        assert_eq!(
+            shell_path_for_api_url(instance, &url).as_deref(),
+            Some("playlists/p1?page=3")
+        );
+        assert_eq!(
+            shell_path_for_api_url(instance, "https://other.example/api/v1/search"),
+            None
+        );
     }
 }

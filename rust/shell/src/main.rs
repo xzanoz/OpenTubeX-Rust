@@ -8,9 +8,12 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::HashMap;
+use std::net::UdpSocket;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use opentubex_net::http::UreqTransport;
 use opentubex_net::invidious::{InvidiousClient, SearchSettings};
@@ -19,11 +22,51 @@ use opentubex_storage::{Doc, DocId};
 use serde_json::Value;
 
 mod invidious_route;
+mod native_media;
 use invidious_route::{check_instance, parse_route, Route, Tab};
+use native_media::DlnaDevice;
 
 struct AppState {
     data_dir: PathBuf,
     opened: Mutex<Vec<OpenedDatastore>>,
+    downloads: Arc<Mutex<Vec<Arc<DownloadJob>>>>,
+    next_download_id: AtomicU64,
+    cast_devices: Arc<Mutex<HashMap<String, DlnaDevice>>>,
+    active_cast: Arc<Mutex<Option<String>>>,
+}
+
+/// One native download. The worker thread updates the atomics and
+/// the locked fields; `download_list` snapshots them for the
+/// renderer. Status is `active`, `done`, `error`, or `cancelled`.
+struct DownloadJob {
+    id: u64,
+    url: String,
+    file_name: String,
+    path: Mutex<Option<String>>,
+    status: Mutex<String>,
+    error: Mutex<Option<String>>,
+    bytes: AtomicU64,
+    total: Mutex<Option<u64>>,
+    cancel: AtomicBool,
+}
+
+impl DownloadJob {
+    fn snapshot(&self) -> Value {
+        serde_json::json!({
+            "id": self.id,
+            "url": self.url,
+            "fileName": self.file_name,
+            "path": self.path.lock().ok().and_then(|path| path.clone()),
+            "status": self.status.lock().map(|s| s.clone()).unwrap_or_default(),
+            "error": self.error.lock().ok().and_then(|error| error.clone()),
+            "bytes": self.bytes.load(Ordering::Relaxed),
+            "total": self.total.lock().ok().and_then(|total| *total),
+        })
+    }
+
+    fn is_active(&self) -> bool {
+        self.status.lock().is_ok_and(|status| *status == "active")
+    }
 }
 
 /// Runs `f` on the named catalog datastore, opening it on first use.
@@ -212,6 +255,312 @@ fn invidious_get_blocking(
     result.map_err(|e| e.to_string())
 }
 
+const MAX_ACTIVE_DOWNLOADS: usize = 4;
+const MAX_REMEMBERED_DOWNLOADS: usize = 50;
+
+/// Starts downloading `url` into the user's Downloads folder under a
+/// sanitized variant of `file_name` (or the URL's last path segment),
+/// never overwriting an existing file. Returns the job snapshot;
+/// poll `download_list` for progress. Only http downloads run today:
+/// the shell has no TLS client dependency, so an https URL is
+/// rejected with that reason instead of failing silently later.
+/// See `native_media`.
+#[tauri::command]
+fn download_start(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    url: String,
+    file_name: Option<String>,
+) -> Result<Value, String> {
+    use tauri::Manager;
+    let parsed = native_media::parse_http_url(&url)?;
+    if parsed.is_https() {
+        return Err(native_media::https_unsupported());
+    }
+    let dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("cannot find the Downloads folder: {e}"))?;
+    let file_name = native_media::sanitize_file_name(file_name.as_deref(), &parsed);
+    let job = Arc::new(DownloadJob {
+        id: state.next_download_id.fetch_add(1, Ordering::Relaxed) + 1,
+        url,
+        file_name: file_name.clone(),
+        path: Mutex::new(None),
+        status: Mutex::new("active".to_string()),
+        error: Mutex::new(None),
+        bytes: AtomicU64::new(0),
+        total: Mutex::new(None),
+        cancel: AtomicBool::new(false),
+    });
+    {
+        let mut downloads = state.downloads.lock().map_err(|e| e.to_string())?;
+        if downloads.iter().filter(|job| job.is_active()).count() >= MAX_ACTIVE_DOWNLOADS {
+            return Err(format!(
+                "too many active downloads (limit {MAX_ACTIVE_DOWNLOADS})"
+            ));
+        }
+        downloads.push(Arc::clone(&job));
+        while downloads.len() > MAX_REMEMBERED_DOWNLOADS {
+            match downloads.iter().position(|job| !job.is_active()) {
+                Some(index) => {
+                    downloads.remove(index);
+                }
+                None => break,
+            }
+        }
+    }
+    let snapshot = job.snapshot();
+    let worker = Arc::clone(&job);
+    std::thread::spawn(move || {
+        let progress_job = Arc::clone(&worker);
+        let mut progress = move |bytes: u64, total: Option<u64>| {
+            progress_job.bytes.store(bytes, Ordering::Relaxed);
+            if let Ok(mut slot) = progress_job.total.lock() {
+                *slot = total;
+            }
+        };
+        let result = native_media::download_http(
+            &worker.url,
+            &dir,
+            &file_name,
+            &worker.cancel,
+            &mut progress,
+        );
+        let (status, error) = match result {
+            Ok(downloaded) => {
+                worker.bytes.store(downloaded.bytes, Ordering::Relaxed);
+                if let Ok(mut path) = worker.path.lock() {
+                    *path = Some(downloaded.path.display().to_string());
+                }
+                ("done", None)
+            }
+            Err(error) if error == "cancelled" => ("cancelled", None),
+            Err(error) => ("error", Some(error)),
+        };
+        if let Ok(mut slot) = worker.error.lock() {
+            *slot = error;
+        }
+        if let Ok(mut slot) = worker.status.lock() {
+            *slot = status.to_string();
+        }
+    });
+    Ok(snapshot)
+}
+
+/// Snapshots of remembered downloads, oldest first.
+#[tauri::command]
+fn download_list(state: tauri::State<'_, AppState>) -> Result<Vec<Value>, String> {
+    let downloads = state.downloads.lock().map_err(|e| e.to_string())?;
+    Ok(downloads.iter().map(|job| job.snapshot()).collect())
+}
+
+/// Asks an active download to stop; its partial file is removed.
+/// Returns whether a running download was found.
+#[tauri::command]
+fn download_cancel(state: tauri::State<'_, AppState>, id: u64) -> Result<bool, String> {
+    let downloads = state.downloads.lock().map_err(|e| e.to_string())?;
+    match downloads.iter().find(|job| job.id == id && job.is_active()) {
+        Some(job) => {
+            job.cancel.store(true, Ordering::Relaxed);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// Discovers DLNA MediaRenderer devices on the local network (SSDP,
+/// about 2.5 seconds) and remembers them for `cast_start`. Returns
+/// `[{id, name, address}]`; an empty list means nothing answered,
+/// which is reported as-is.
+#[tauri::command]
+async fn cast_discover(state: tauri::State<'_, AppState>) -> Result<Vec<Value>, String> {
+    let cast_devices = Arc::clone(&state.cast_devices);
+    let devices = tauri::async_runtime::spawn_blocking(discover_dlna_devices)
+        .await
+        .map_err(|e| e.to_string())??;
+    let list = devices
+        .iter()
+        .map(|device| {
+            serde_json::json!({
+                "id": device.id,
+                "name": device.name,
+                "address": device.address,
+            })
+        })
+        .collect();
+    let mut known = cast_devices.lock().map_err(|e| e.to_string())?;
+    for device in devices {
+        known.insert(device.id.clone(), device);
+    }
+    Ok(list)
+}
+
+fn discover_dlna_devices() -> Result<Vec<DlnaDevice>, String> {
+    let socket =
+        UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("cannot open a discovery socket: {e}"))?;
+    socket
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .map_err(|e| e.to_string())?;
+    socket
+        .send_to(
+            native_media::msearch_request().as_bytes(),
+            "239.255.255.250:1900",
+        )
+        .map_err(|e| format!("cannot send the discovery search: {e}"))?;
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    let mut locations: HashMap<String, String> = HashMap::new();
+    let mut buffer = [0u8; 8192];
+    while Instant::now() < deadline {
+        match socket.recv_from(&mut buffer) {
+            Ok((read, sender)) => {
+                let message = String::from_utf8_lossy(&buffer[..read]);
+                let sender_ip = sender.ip().to_string();
+                if let Some(location) = native_media::parse_ssdp_location(&message, &sender_ip) {
+                    locations.entry(location).or_insert(sender_ip);
+                }
+            }
+            // Read timeouts just mean no reply yet; other errors end
+            // discovery with whatever was found.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    let mut devices = Vec::new();
+    for (location, sender_ip) in locations {
+        let Ok((status, body)) = native_media::http_request("GET", &location, &[], None, 256_000)
+        else {
+            continue;
+        };
+        if !(200..300).contains(&status) {
+            continue;
+        }
+        let description = String::from_utf8_lossy(&body);
+        if let Some(device) = native_media::parse_dlna_device(&description, &location, &sender_ip) {
+            devices.push(device);
+        }
+    }
+    devices.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(devices)
+}
+
+/// Starts casting `media_url` to a device found by `cast_discover`.
+/// An unknown device is an error, never a pretend success. The media
+/// URL is handed to the device as-is: unlike the Electron shell
+/// there is no local media proxy or audio mux in the Tauri shell yet,
+/// so a URL the device cannot fetch itself will not play.
+#[tauri::command]
+async fn cast_start(
+    state: tauri::State<'_, AppState>,
+    device_id: String,
+    media_url: String,
+    title: String,
+) -> Result<Value, String> {
+    let cast_devices = Arc::clone(&state.cast_devices);
+    let active_cast = Arc::clone(&state.active_cast);
+    native_media::parse_http_url(&media_url)?;
+    if title.chars().count() > 500 {
+        return Err("title is too long".to_string());
+    }
+    let device = {
+        let known = cast_devices.lock().map_err(|e| e.to_string())?;
+        known.get(&device_id).cloned().ok_or_else(|| {
+            "casting device is not discovered or no longer connected; \
+             run cast_discover first"
+                .to_string()
+        })?
+    };
+    {
+        let active = active_cast.lock().map_err(|e| e.to_string())?;
+        if active.is_some() {
+            return Err("already casting; stop the current cast first".to_string());
+        }
+    }
+    let cast_device = device.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let metadata = native_media::dlna_metadata(&title, &media_url);
+        avtransport(
+            &cast_device,
+            "SetAVTransportURI",
+            &[
+                ("InstanceID", "0"),
+                ("CurrentURI", &media_url),
+                ("CurrentURIMetaData", &metadata),
+            ],
+        )?;
+        if let Err(error) =
+            avtransport(&cast_device, "Play", &[("InstanceID", "0"), ("Speed", "1")])
+        {
+            let _ = avtransport(&cast_device, "Stop", &[("InstanceID", "0")]);
+            return Err(error);
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    *active_cast.lock().map_err(|e| e.to_string())? = Some(device.id.clone());
+    Ok(serde_json::json!({
+        "deviceId": device.id,
+        "deviceName": device.name,
+    }))
+}
+
+/// Stops the active cast. With no active cast this is an error, not
+/// a pretend success.
+#[tauri::command]
+async fn cast_stop(state: tauri::State<'_, AppState>) -> Result<Value, String> {
+    let cast_devices = Arc::clone(&state.cast_devices);
+    let active_cast = Arc::clone(&state.active_cast);
+    let device_id = active_cast
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or_else(|| "no active cast to stop".to_string())?;
+    let device = {
+        let known = cast_devices.lock().map_err(|e| e.to_string())?;
+        known.get(&device_id).cloned()
+    };
+    let Some(device) = device else {
+        *active_cast.lock().map_err(|e| e.to_string())? = None;
+        return Err("casting device is no longer connected".to_string());
+    };
+    let stop_device = device.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        avtransport(&stop_device, "Stop", &[("InstanceID", "0")])
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    *active_cast.lock().map_err(|e| e.to_string())? = None;
+    Ok(serde_json::json!({
+        "deviceId": device.id,
+        "deviceName": device.name,
+    }))
+}
+
+fn avtransport(device: &DlnaDevice, action: &str, fields: &[(&str, &str)]) -> Result<(), String> {
+    let body = native_media::avtransport_body(&device.service_type, action, fields);
+    let soap_action = format!("\"{}#{action}\"", device.service_type);
+    let (status, _) = native_media::http_request(
+        "POST",
+        &device.control_url,
+        &[
+            ("Content-Type", "text/xml; charset=\"utf-8\""),
+            ("SOAPACTION", &soap_action),
+        ],
+        Some(body.as_bytes()),
+        256_000,
+    )?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!("{action} failed with HTTP {status}"))
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -221,6 +570,10 @@ fn main() {
             app.manage(AppState {
                 data_dir,
                 opened: Mutex::new(Vec::new()),
+                downloads: Arc::new(Mutex::new(Vec::new())),
+                next_download_id: AtomicU64::new(0),
+                cast_devices: Arc::new(Mutex::new(HashMap::new())),
+                active_cast: Arc::new(Mutex::new(None)),
             });
             Ok(())
         })
@@ -228,7 +581,13 @@ fn main() {
             datastore_documents,
             datastore_upsert,
             datastore_remove,
-            invidious_get
+            invidious_get,
+            download_start,
+            download_list,
+            download_cancel,
+            cast_discover,
+            cast_start,
+            cast_stop
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenTubeX shell");
