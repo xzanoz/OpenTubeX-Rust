@@ -115,3 +115,9 @@ short of it is a phase, and phases are reported as phases, not as
   `cargo clippy -- -D warnings`, and `cargo test`, only when `rust/**`
   changes.
 - Toolchain is pinned in `rust/rust-toolchain.toml`.
+
+- **Browser verification gate (Zan, 22 Dec 2026):** the renderer/web phase
+  is not done on green `cargo` runs or endpoint checks alone. The
+  Leptos/WASM web build must be opened and exercised in a real browser,
+  including the mobile layout and the thin JS player bridge, before
+  yt.nazuaf.com is pointed at the new Rust build on Cloudflare Pages.
