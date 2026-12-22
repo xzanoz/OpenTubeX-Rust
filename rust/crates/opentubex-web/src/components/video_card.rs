@@ -6,6 +6,7 @@
 
 use leptos::prelude::*;
 
+use crate::i18n::{tr, tr_count};
 use crate::model::VideoItem;
 
 /// Formats a duration like `formatDurationAsTimestamp` in
@@ -93,11 +94,11 @@ pub enum VideoBadge {
 }
 
 impl VideoBadge {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Live => "LIVE",
-            Self::Upcoming => "UPCOMING",
-            Self::Short => "SHORT",
+            Self::Live => tr("Video.Live Badge", "LIVE"),
+            Self::Upcoming => tr("Video.Upcoming Badge", "UPCOMING"),
+            Self::Short => tr("Video.Short Badge", "SHORT"),
         }
     }
 
@@ -128,12 +129,12 @@ pub fn video_badge(video: &VideoItem) -> Option<VideoBadge> {
 pub fn duration_overlay(video: &VideoItem) -> Option<(String, &'static str)> {
     match video_badge(video) {
         Some(badge @ (VideoBadge::Live | VideoBadge::Upcoming)) => {
-            Some((badge.label().to_owned(), badge.class()))
+            Some((badge.label(), badge.class()))
         }
         _ if video.length_seconds > 0 => {
             Some((format_duration(video.length_seconds), "videoDuration"))
         }
-        Some(badge) => Some((badge.label().to_owned(), badge.class())),
+        Some(badge) => Some((badge.label(), badge.class())),
         None => None,
     }
 }
@@ -141,13 +142,24 @@ pub fn duration_overlay(video: &VideoItem) -> Option<(String, &'static str)> {
 /// View-count line under the title: watching count while live, view
 /// count otherwise, nothing for upcoming or unknown counts.
 pub fn view_count_label(video: &VideoItem) -> Option<String> {
-    let count = format_view_count(video.view_count?);
+    let raw = video.view_count?;
+    let count = format_view_count(raw);
     if video.is_live {
-        Some(format!("{count} watching"))
+        Some(tr_count(
+            "Global.Counts.Watching Count",
+            "{count} watching",
+            raw,
+            &count,
+        ))
     } else if video.is_upcoming {
         None
     } else {
-        Some(format!("{count} views"))
+        Some(tr_count(
+            "Global.Counts.View Count",
+            "{count} views",
+            raw,
+            &count,
+        ))
     }
 }
 

@@ -429,6 +429,156 @@ impl AppData {
 
 // ---- shell boundary ----
 
+/// The configured Invidious instance (`defaultInvidiousInstance`
+/// setting), normalized like `normalizeInvidiousInstanceUrl` in
+/// `src/apiBackends.js`: credentials stripped (they live in their
+/// own setting), trailing slashes removed. `None` when unset or not
+/// an http(s) URL, which the shell shows as a configuration error
+/// instead of guessing an instance.
+pub fn invidious_instance(data: &AppData) -> Option<String> {
+    let raw = data.setting_str("defaultInvidiousInstance", "").trim();
+    let (scheme, rest) = raw.split_once("://")?;
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    // Strip any userinfo: `user:password@host` keeps only the host.
+    let rest = match rest.split_once('/') {
+        Some((authority, path)) => {
+            let host = authority.rsplit('@').next().unwrap_or(authority);
+            format!("{host}/{path}")
+        }
+        None => rest.rsplit('@').next().unwrap_or(rest).to_owned(),
+    };
+    let instance = format!("{scheme}://{}", rest.trim_end_matches('/'));
+    let host = instance
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or_default();
+    if host.is_empty() || instance.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(instance)
+}
+
+/// Invidious API URLs a parameterized route fetches, mirroring
+/// `invidiousAPICall`'s `{instance}/api/v1/{resource}/{id}` shape in
+/// `opentubex-net`. Channel tabs with their own endpoint fetch the
+/// channel document first (header) and the tab document second;
+/// home/about read everything from the channel document. Empty for
+/// routes that need no fetch.
+pub fn route_api_urls(instance: &str, route: &Route) -> Vec<String> {
+    let base = format!("{instance}/api/v1");
+    match route {
+        Route::Search { query } => {
+            vec![format!("{base}/search/?q={}&page=1", percent_encode(query))]
+        }
+        Route::Watch { id } => vec![format!("{base}/videos/{}", percent_encode(id))],
+        Route::Playlist { id } => vec![format!("{base}/playlists/{}", percent_encode(id))],
+        Route::Channel { id, tab } => {
+            let channel = format!("{base}/channels/{}", percent_encode(id));
+            // Tab names as the screens use them; the API calls the
+            // live tab `streams` (see `get_channel_info` in net).
+            let tab_endpoint = match tab.as_deref() {
+                Some("videos") => Some("videos"),
+                Some("shorts") => Some("shorts"),
+                Some("live") => Some("streams"),
+                Some("playlists") => Some("playlists"),
+                _ => None,
+            };
+            match tab_endpoint {
+                Some(endpoint) => vec![channel.clone(), format!("{channel}/{endpoint}")],
+                None => vec![channel],
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// One fetched document's `error` field as an error, like
+/// `invidiousAPICall` deciding on the body even for error statuses.
+fn document_error(doc: &Value) -> Option<String> {
+    match doc.get("error") {
+        Some(Value::String(message)) => Some(message.clone()),
+        Some(other) => Some(other.to_string()),
+        None => None,
+    }
+}
+
+/// The widest image URL from an Invidious thumbnail/banner array
+/// (`[{url, width, height}]`), or the value itself when a document
+/// already carries a plain string.
+fn widest_image_url(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(url)) => url.clone(),
+        Some(Value::Array(images)) => images
+            .iter()
+            .max_by_key(|image| image.get("width").and_then(Value::as_i64).unwrap_or(0))
+            .and_then(|image| image.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// Merges the documents [`route_api_urls`] fetched into the one
+/// document the screen reads. Channel documents get their image
+/// arrays flattened to the strings `ChannelInfo::from_value`
+/// expects, tab names mapped back to screen names, and the tab
+/// rows (or `latestVideos` on home) under `tabItems`. An `error`
+/// field in any document fails the whole route.
+pub fn merge_route_documents(route: &Route, mut docs: Vec<Value>) -> Result<Value, String> {
+    for doc in &docs {
+        if let Some(error) = document_error(doc) {
+            return Err(error);
+        }
+    }
+    if docs.is_empty() {
+        return Err("no document fetched for this route".to_owned());
+    }
+    if !matches!(route, Route::Channel { .. }) {
+        return Ok(docs.remove(0));
+    }
+    let tab_doc = if docs.len() > 1 {
+        Some(docs.remove(1))
+    } else {
+        None
+    };
+    let mut channel = docs.remove(0);
+    let Some(object) = channel.as_object_mut() else {
+        return Err("channel document is not an object".to_owned());
+    };
+    for key in ["authorThumbnails", "authorBanners"] {
+        let url = widest_image_url(object.get(key));
+        object.insert(key.to_owned(), Value::String(url));
+    }
+    if let Some(tabs) = object.get_mut("tabs").and_then(Value::as_array_mut) {
+        for tab in tabs.iter_mut() {
+            match tab.as_str() {
+                Some("streams") => *tab = Value::String("live".to_owned()),
+                Some("posts") => *tab = Value::String("community".to_owned()),
+                _ => {}
+            }
+        }
+    }
+    let items = match &tab_doc {
+        // Tab endpoints answer `{videos: [...]}` or
+        // `{playlists: [...]}`; a bare array is kept as is.
+        Some(doc) => doc
+            .get("videos")
+            .or_else(|| doc.get("playlists"))
+            .cloned()
+            .unwrap_or_else(|| doc.clone()),
+        None => object
+            .get("latestVideos")
+            .cloned()
+            .unwrap_or(Value::Array(Vec::new())),
+    };
+    object.insert("tabItems".to_owned(), items);
+    Ok(channel)
+}
+
 /// What the shell (Tauri commands or web fetch) supplies. Methods
 /// are synchronous at this layer: an async shell resolves its
 /// futures before handing state over, keeping screens testable on
@@ -616,6 +766,131 @@ mod tests {
         // Unmodeled subscription fields survive a save round trip.
         let saved = data.profiles_to_values();
         assert_eq!(saved[0]["subscriptions"][0]["feedTypes"], json!(["videos"]));
+    }
+
+    #[test]
+    fn invidious_instance_normalizes_and_rejects() {
+        let mut data = AppData::default();
+        assert_eq!(invidious_instance(&data), None);
+        data.settings.insert(
+            "defaultInvidiousInstance".into(),
+            json!("https://user:secret@inv.example///"),
+        );
+        assert_eq!(
+            invidious_instance(&data).as_deref(),
+            Some("https://inv.example")
+        );
+        data.settings.insert(
+            "defaultInvidiousInstance".into(),
+            json!("http://localhost:3000/invidious/"),
+        );
+        assert_eq!(
+            invidious_instance(&data).as_deref(),
+            Some("http://localhost:3000/invidious")
+        );
+        for bad in [
+            "",
+            "inv.example",
+            "ftp://inv.example",
+            "https://",
+            "https://a b",
+        ] {
+            data.settings
+                .insert("defaultInvidiousInstance".into(), json!(bad));
+            assert_eq!(invidious_instance(&data), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn route_api_urls_cover_parameterized_routes() {
+        let instance = "https://inv.example";
+        assert_eq!(
+            route_api_urls(
+                instance,
+                &Route::Search {
+                    query: "lofi beats".into()
+                }
+            ),
+            ["https://inv.example/api/v1/search/?q=lofi%20beats&page=1"]
+        );
+        assert_eq!(
+            route_api_urls(instance, &Route::Watch { id: "v1".into() }),
+            ["https://inv.example/api/v1/videos/v1"]
+        );
+        assert_eq!(
+            route_api_urls(instance, &Route::Playlist { id: "PL1".into() }),
+            ["https://inv.example/api/v1/playlists/PL1"]
+        );
+        assert_eq!(
+            route_api_urls(
+                instance,
+                &Route::Channel {
+                    id: "UC1".into(),
+                    tab: Some("live".into())
+                }
+            ),
+            [
+                "https://inv.example/api/v1/channels/UC1",
+                "https://inv.example/api/v1/channels/UC1/streams"
+            ]
+        );
+        assert_eq!(
+            route_api_urls(
+                instance,
+                &Route::Channel {
+                    id: "UC1".into(),
+                    tab: None
+                }
+            ),
+            ["https://inv.example/api/v1/channels/UC1"]
+        );
+        assert!(route_api_urls(instance, &Route::History).is_empty());
+    }
+
+    #[test]
+    fn merge_channel_documents_flattens_images_and_tab_rows() {
+        let route = Route::Channel {
+            id: "UC1".into(),
+            tab: Some("videos".into()),
+        };
+        let merged = merge_route_documents(
+            &route,
+            vec![
+                json!({
+                    "authorId": "UC1", "author": "Chan",
+                    "authorThumbnails": [
+                        {"url": "small.png", "width": 48},
+                        {"url": "big.png", "width": 176}
+                    ],
+                    "authorBanners": [{"url": "banner.png", "width": 1280}],
+                    "tabs": ["videos", "streams", "posts"],
+                    "latestVideos": [{"videoId": "old"}]
+                }),
+                json!({"videos": [{"videoId": "v1", "title": "One"}]}),
+            ],
+        )
+        .unwrap();
+        assert_eq!(merged["authorThumbnails"], json!("big.png"));
+        assert_eq!(merged["authorBanners"], json!("banner.png"));
+        assert_eq!(merged["tabs"], json!(["videos", "live", "community"]));
+        assert_eq!(merged["tabItems"][0]["videoId"], json!("v1"));
+
+        // Home reads latestVideos; an error field fails the route.
+        let home = Route::Channel {
+            id: "UC1".into(),
+            tab: None,
+        };
+        let merged = merge_route_documents(
+            &home,
+            vec![json!({"authorId": "UC1", "latestVideos": [{"videoId": "v9"}]})],
+        )
+        .unwrap();
+        assert_eq!(merged["tabItems"][0]["videoId"], json!("v9"));
+        assert_eq!(
+            merge_route_documents(&home, vec![json!({"error": "Channel not found"})]),
+            Err("Channel not found".to_owned())
+        );
+        assert!(merge_route_documents(&home, Vec::new()).is_err());
     }
 
     struct FakeShell;

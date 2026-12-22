@@ -85,9 +85,11 @@ below keep the app working at every point.
    state, `styles.css` covers every screen class (mobile bottom nav),
    and `i18n.rs` parses the `static/locales` YAML with fallback and
    interpolation plus built-in en/id navigation labels (70 tests,
-   wasm32 check green). Parameterized screens still show loading
-   shells until the shell/bridge fetch lands; screen labels are
-   English until they read through i18n. Browser gate re-run
+   wasm32 check green). Parameterized screens (search, channel, playlist, watch) now fetch
+   real Invidious documents from the configured instance (watch via
+   the shell command in Tauri), with loading/error/empty states, and
+   screen labels read through i18n with English fallback (built-in
+   en/id until locale YAML loading lands in the shell). Browser gate re-run
    2026-12-23 in Camoucat at 390x844: release WASM (1.2 MB) renders
    Home with CSS and bottom navigation, hash routes to History and
    Subscriptions render their screens, no console errors.
@@ -110,8 +112,11 @@ below keep the app working at every point.
    (2026-12-23): the compiled build is UMD, so the bridge falls back
    to the `shaka` global; a public DASH manifest then played through
    the bridge (currentTime advancing, 50 variant tracks, full event
-   stream, no console errors). youtubei.js/PO-token paths are not
-   yet exercised against the real libraries.
+   stream, no console errors). The extractor surface (host-global youtubei.js, getBasicInfo with
+   deciphered DASH/HLS/format URLs, optional PO-token hook, coded
+   BridgeError) is implemented and mock-tested 9/9 in
+   rust/bridge/player-bridge.test.mjs; youtubei.js/PO-token paths are
+   not yet exercised against the real libraries or live YouTube.
 8. **README and release docs, last.** Decision by Zan, 2026-12-22: the
    repository README is replaced only after the Rust port is finished and
    working normally, verified in a real browser (see the browser

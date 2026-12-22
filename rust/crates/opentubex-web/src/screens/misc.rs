@@ -12,6 +12,8 @@
 use leptos::prelude::*;
 use serde_json::Value;
 
+use crate::i18n::{tr, tr_count, tr_format};
+
 // ---------------------------------------------------------------- helpers
 
 fn text(doc: &Value, key: &str) -> String {
@@ -64,7 +66,8 @@ pub fn format_duration(seconds: i64) -> String {
 // ---------------------------------------------------------------- settings
 
 /// Settings panels in menu order, from `SETTINGS_SECTION_COMPONENTS`
-/// in Settings.vue. Titles are the English labels; i18n comes later.
+/// in Settings.vue. Titles are the English fallback labels;
+/// [`settings_panel_label`] looks the active locale up by panel id.
 pub const SETTINGS_PANELS: &[(&str, &str)] = &[
     ("general", "General"),
     ("appearance", "Appearance"),
@@ -78,6 +81,25 @@ pub const SETTINGS_PANELS: &[(&str, &str)] = &[
     ("sync", "Sync"),
     ("advanced", "Advanced"),
 ];
+
+/// Localized panel title; the const title is the English fallback.
+pub fn settings_panel_label(id: &str, fallback: &str) -> String {
+    let key = match id {
+        "general" => "Settings.General Settings.General Settings",
+        "appearance" => "Settings.Categories.Appearance",
+        "playback" => "Settings.Quick Settings.Playback",
+        "add-ons" => "Settings.Categories.Add-ons",
+        "subscriptions" => "Subscriptions.Subscriptions",
+        "download" => "Settings.Download Settings.Download Settings",
+        "focus" => "Settings.Categories.Focus",
+        "privacy" => "Settings.Privacy Settings.Privacy Settings",
+        "data" => "Settings.Data Settings.Data Settings",
+        "sync" => "Settings.Sync Settings.Sync Settings",
+        "advanced" => "Settings.Categories.Advanced",
+        _ => return fallback.to_owned(),
+    };
+    tr(key, fallback)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SettingKind {
@@ -211,15 +233,15 @@ pub fn Settings(
 
     view! {
         <section class="settings">
-            <h2>"Settings"</h2>
+            <h2>{tr("Settings.Settings", "Settings")}</h2>
             <input
                 type="search"
-                placeholder="Search Settings"
-                aria-label="Search Settings"
+                placeholder=tr("Settings.Search Settings", "Search Settings")
+                aria-label=tr("Settings.Search Settings", "Search Settings")
                 prop:value=move || query.get()
                 on:input=move |ev| set_query.set(event_target_value(&ev))
             />
-            <nav class="settings-panels" aria-label="Settings panels">
+            <nav class="settings-panels" aria-label=tr("Settings.Settings panels", "Settings panels")>
                 {SETTINGS_PANELS
                     .iter()
                     .map(|(id, title)| {
@@ -232,7 +254,7 @@ pub fn Settings(
                                 aria-pressed=move || (panel.get() == pressed_id).to_string()
                                 on:click=move |_| set_panel.set(id.clone())
                             >
-                                {*title}
+                                {settings_panel_label(&id, title)}
                             </button>
                         }
                     })
@@ -243,7 +265,7 @@ pub fn Settings(
                     let all = defs.get();
                     let rows = filter_settings(&all, &panel.get(), &query.get());
                     if rows.is_empty() {
-                        return view! { <p class="empty">"No Settings"</p> }.into_any();
+                        return view! { <p class="empty">{tr("Settings.No Settings Found", "No Settings")}</p> }.into_any();
                     }
                     rows.into_iter()
                         .map(|def| {
@@ -426,13 +448,21 @@ pub fn SearchResults(
 ) -> impl IntoView {
     view! {
         <section class="search-results">
-            <h2>"Search Results"</h2>
+            <h2>{tr("Search Filters.Search Results", "Search Results")}</h2>
             <p class="search-query">{query}</p>
             {correction.map(|corrected| {
-                view! { <p class="search-correction" role="status">"Did you mean: " {corrected}</p> }
+                view! {
+                    <p class="search-correction" role="status">
+                        {tr_format(
+                            "Search Filters.Did you mean",
+                            "Did you mean: {query}",
+                            &[("query", &corrected)],
+                        )}
+                    </p>
+                }
             })}
             {if items.is_empty() {
-                view! { <p class="empty">"No results"</p> }.into_any()
+                view! { <p class="empty">{tr("Search Filters.No results", "No results")}</p> }.into_any()
             } else {
                 view! {
                     <ul>
@@ -492,6 +522,22 @@ pub const CHANNEL_TABS: &[(&str, &str)] = &[
     ("search", "Search"),
 ];
 
+/// Localized channel tab label; the const label is the fallback.
+pub fn channel_tab_label(id: &str, fallback: &str) -> String {
+    let key = match id {
+        "home" => "Channel.Home.Home",
+        "videos" => "Global.Videos",
+        "shorts" => "Global.Shorts",
+        "live" => "Global.Live",
+        "playlists" => "Playlists",
+        "community" => "About.Community",
+        "about" => "Channel.About.About",
+        "search" => "Search Bar.Search",
+        _ => return fallback.to_owned(),
+    };
+    tr(key, fallback)
+}
+
 /// The requested tab if visible, else the first visible tab, else home.
 pub fn normalize_channel_tab(requested: &str, visible: &[String]) -> String {
     if visible.iter().any(|tab| tab == requested) {
@@ -549,7 +595,7 @@ pub fn ChannelHeader(
                 .then(|| view! { <img class="channel-avatar" src=info.thumbnail_url alt="" /> })}
             <h2>
                 {info.name}
-                {info.verified.then(|| view! { <span class="verified" aria-label="Verified">" ✓"</span> })}
+                {info.verified.then(|| view! { <span class="verified" aria-label=tr("Channel.Verified", "Verified")>" ✓"</span> })}
             </h2>
             {(!info.handle.is_empty())
                 .then(|| view! { <p class="channel-handle">{info.handle}</p> })}
@@ -557,7 +603,14 @@ pub fn ChannelHeader(
                 .subscriber_count
                 .map(|count| {
                     view! {
-                        <p class="channel-subs">{format_count(count)} " subscribers"</p>
+                        <p class="channel-subs">
+                            {tr_count(
+                                "Global.Counts.Subscriber Count",
+                                "{count} subscribers",
+                                count,
+                                &format_count(count),
+                            )}
+                        </p>
                     }
                 })}
             <button
@@ -569,16 +622,20 @@ pub fn ChannelHeader(
                     }
                 }
             >
-                {if info.is_subscribed { "Subscribed" } else { "Subscribe" }}
+                {if info.is_subscribed {
+                    tr("Comments.Subscribed", "Subscribed")
+                } else {
+                    tr("Channel.Subscribe", "Subscribe")
+                }}
             </button>
-            <nav class="channel-tabs" role="tablist" aria-label="Channel tabs">
+            <nav class="channel-tabs" role="tablist" aria-label=tr("Channel.Channel tabs", "Channel tabs")>
                 {tabs
                     .into_iter()
                     .map(|tab| {
                         let label = CHANNEL_TABS
                             .iter()
                             .find(|(id, _)| *id == tab)
-                            .map(|(_, label)| label.to_string())
+                            .map(|(id, label)| channel_tab_label(id, label))
                             .unwrap_or_else(|| tab.clone());
                         let selected = tab == current;
                         view! {
@@ -689,8 +746,25 @@ pub fn PlaylistHeader(
             {(!info.channel_name.is_empty())
                 .then(|| view! { <p class="playlist-channel">{info.channel_name}</p> })}
             <p class="playlist-meta">
-                {count} " videos · " {format_duration(total_duration(&items))}
-                {info.view_count.map(|views| format!(" · {} views", format_count(views)))}
+                {tr_count(
+                    "Global.Counts.Video Count",
+                    "{count} videos",
+                    count,
+                    &count.to_string(),
+                )}
+                " · "
+                {format_duration(total_duration(&items))}
+                {info.view_count.map(|views| {
+                    format!(
+                        " · {}",
+                        tr_count(
+                            "Global.Counts.View Count",
+                            "{count} views",
+                            views,
+                            &format_count(views),
+                        )
+                    )
+                })}
             </p>
             {(!info.description.is_empty())
                 .then(|| view! { <p class="playlist-description">{info.description}</p> })}
@@ -704,7 +778,7 @@ pub fn PlaylistHeader(
                             }
                         }
                     >
-                        "Play all"
+                        {tr("User Playlists.Play all", "Play all")}
                     </button>
                 }
             })}
@@ -742,7 +816,7 @@ pub fn PlaylistList(
                                 <span class="item-index">{index + 1}</span>
                                 <span class="item-title">
                                     {if item.unavailable {
-                                        "Unavailable video".to_owned()
+                                        tr("Video.Unavailable video", "Unavailable video")
                                     } else {
                                         item.title.clone()
                                     }}
@@ -821,14 +895,34 @@ pub fn WatchShell(
             <h2 class="watch-title">{info.title}</h2>
             <p class="watch-meta">
                 {info.author}
-                {info.view_count.map(|views| format!(" · {} views", format_count(views)))}
-                {info.like_count.map(|likes| format!(" · {} likes", format_count(likes)))}
+                {info.view_count.map(|views| {
+                    format!(
+                        " · {}",
+                        tr_count(
+                            "Global.Counts.View Count",
+                            "{count} views",
+                            views,
+                            &format_count(views),
+                        )
+                    )
+                })}
+                {info.like_count.map(|likes| {
+                    format!(
+                        " · {}",
+                        tr_count(
+                            "Global.Counts.Like Count",
+                            "{count} likes",
+                            likes,
+                            &format_count(likes),
+                        )
+                    )
+                })}
             </p>
             {(!info.description.is_empty())
                 .then(|| {
                     view! {
                         <details class="watch-description">
-                            <summary>"Description"</summary>
+                            <summary>{tr("Description.Title", "Description")}</summary>
                             <p>{info.description}</p>
                         </details>
                     }
@@ -837,7 +931,7 @@ pub fn WatchShell(
                 .then(|| {
                     view! {
                         <aside class="watch-queue">
-                            <h3>"Up next"</h3>
+                            <h3>{tr("Up Next", "Up next")}</h3>
                             <PlaylistList
                                 items=queue
                                 current_id=current_id

@@ -5,8 +5,9 @@
 // quality/caption policy, network filters) is Rust. See README.md.
 //
 // No library is bundled here. The caller (Rust/WASM or the Tauri shell)
-// loads this module and passes the URLs of the shaka-player, youtubei.js
-// and bgutils-js builds it ships; they are pulled in with dynamic import().
+// loads this module and hands it the shaka-player, youtubei.js and
+// bgutils-js builds it ships, as a host library object, a page global, or
+// a URL pulled in with dynamic import().
 // All values crossing the bridge are plain JSON-serializable data, and all
 // events go to one caller-supplied callback, so Rust never touches a
 // Shaka or youtubei.js object directly.
@@ -177,12 +178,138 @@ export async function createPlayer({ shakaUrl, video, config, onEvent, requestFi
 }
 
 /**
+ * Structured bridge failure. `code` is stable for Rust to match on;
+ * JSON.stringify yields exactly { name, code, message }.
+ * Codes: extractor/library-missing, extractor/library-invalid,
+ * extractor/init-failed, extractor/invalid-argument,
+ * extractor/po-token-failed, extractor/request-failed,
+ * extractor/no-player.
+ */
+export class BridgeError extends Error {
+  constructor(code, message, cause) {
+    super(message, cause === undefined ? undefined : { cause })
+    this.name = 'BridgeError'
+    this.code = code
+  }
+
+  toJSON() {
+    return { name: this.name, code: this.code, message: this.message }
+  }
+}
+
+const bridgeFail = (code, message, cause) => new BridgeError(
+  code, cause?.message ? `${message}: ${cause.message}` : message, cause)
+
+const invalidArgument = message => bridgeFail('extractor/invalid-argument', message)
+
+function requireNonEmptyString(value, name) {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw invalidArgument(`${name} must be a non-empty string`)
+  }
+}
+
+// Accepts every shape a host can hand over: a module namespace
+// ({ Innertube, Platform, UniversalCache }), a default export wrapping
+// one, or the Innertube class alone. Returns null when none matches.
+function normalizeLibrary(candidate) {
+  if (!candidate || (typeof candidate !== 'object' && typeof candidate !== 'function')) return null
+  const sources = [candidate, candidate.default]
+    .filter(source => source && (typeof source === 'object' || typeof source === 'function'))
+  let innertube = sources.find(source => typeof source.Innertube?.create === 'function')?.Innertube
+  innertube ??= sources.find(source => typeof source.create === 'function')
+  if (!innertube) return null
+  const all = [...sources, innertube]
+  const pickFrom = key => all.find(source => source[key] != null)?.[key]
+  let poHook = null
+  for (const key of ['poTokenHook', 'getPoToken', 'mintPoToken']) {
+    const owner = all.find(source => typeof source[key] === 'function')
+    if (owner) { poHook = { fn: owner[key], thisArg: owner }; break }
+  }
+  return {
+    innertube,
+    platform: pickFrom('Platform'),
+    universalCache: pickFrom('UniversalCache'),
+    poHook
+  }
+}
+
+const normalizeOrInvalid = (candidate, what) => normalizeLibrary(candidate) ??
+  (() => { throw bridgeFail('extractor/library-invalid', `${what} has no Innertube.create`) })()
+
+// Resolution order: host `library`, then the `globalName` page global,
+// then `youtubeiUrl` via dynamic import (falling back to the global a
+// UMD build lands on), then the default `window.OpenTubeXYoutubei`.
+async function resolveLibrary({ library, globalName, youtubeiUrl }) {
+  if (library != null) return normalizeOrInvalid(library, 'options.library')
+  if (globalName && globalThis[globalName] != null) {
+    return normalizeOrInvalid(globalThis[globalName], `global ${globalName}`)
+  }
+  if (youtubeiUrl) {
+    let mod, importError
+    try {
+      mod = await import(/* @vite-ignore */ youtubeiUrl)
+    } catch (error) {
+      importError = error
+    }
+    const imported = importError ? null : normalizeLibrary(mod)
+    if (imported) return imported
+    const fallback = (globalName ? globalThis[globalName] : undefined) ??
+      globalThis.OpenTubeXYoutubei
+    if (fallback != null) return normalizeOrInvalid(fallback, 'youtubei.js global')
+    if (importError) {
+      throw bridgeFail('extractor/library-missing',
+        `Could not load youtubei.js from ${youtubeiUrl}`, importError)
+    }
+    if (mod && (Object.keys(mod).length || mod.default != null)) {
+      throw bridgeFail('extractor/library-invalid',
+        `Module at ${youtubeiUrl} has no Innertube.create`)
+    }
+    throw bridgeFail('extractor/library-missing',
+      `Module at ${youtubeiUrl} exported nothing and set no global`)
+  }
+  if (globalThis.OpenTubeXYoutubei != null) {
+    return normalizeOrInvalid(globalThis.OpenTubeXYoutubei, 'global OpenTubeXYoutubei')
+  }
+  throw bridgeFail('extractor/library-missing',
+    'youtubei.js library not found: pass library, globalName or youtubeiUrl, ' +
+    'or load it as window.OpenTubeXYoutubei')
+}
+
+// Plain format view for Rust: camelCase primitives plus the resolved
+// URL (null when there is none); youtubei.js objects never cross.
+const FORMAT_FIELDS = [
+  ['itag', 'itag'], ['mime_type', 'mimeType'], ['bitrate', 'bitrate'],
+  ['average_bitrate', 'averageBitrate'], ['width', 'width'],
+  ['height', 'height'], ['quality_label', 'qualityLabel'],
+  ['quality', 'quality'], ['fps', 'fps'],
+  ['audio_quality', 'audioQuality'],
+  ['audio_sample_rate', 'audioSampleRate'],
+  ['audio_channels', 'audioChannels'],
+  ['content_length', 'contentLength'],
+  ['approx_duration_ms', 'approxDurationMs'],
+  ['loudness_db', 'loudnessDb'], ['language', 'language']
+]
+
+function formatView(format) {
+  const view = {}
+  for (const [from, to] of FORMAT_FIELDS) {
+    if (format?.[from] !== undefined) view[to] = format[from]
+  }
+  view.url = format?.url ?? null
+  return view
+}
+
+/**
  * Creates an Innertube extractor. Mirrors the youtubei.js surface
  * helpers/api/local.js uses, but every method resolves to plain JSON:
  * responses are requested unparsed (parse: false) so all parsing of
  * Innertube payloads happens in Rust, not here.
- * @param {object} options
- * @param {string} options.youtubeiUrl URL of the youtubei.js ESM build the app ships
+ * @param {object} [options]
+ * @param {object|Function} [options.library] host-loaded youtubei.js:
+ *   namespace, default export, or the Innertube class alone
+ * @param {string} [options.globalName] page global holding the library
+ * @param {string} [options.youtubeiUrl] URL of the youtubei.js build the
+ *   app ships, pulled in with dynamic import()
  * @param {boolean} [options.withPlayer] retrieve the player script so
  *   streaming URLs can be deciphered (slower; local.js createInnertube)
  * @param {string} [options.language] YouTube hl code
@@ -193,57 +320,160 @@ export async function createPlayer({ shakaUrl, video, config, onEvent, requestFi
  * @param {Function} [options.fetch] transport supplied by Rust; defaults to global fetch
  * @param {Function} [options.evalShim] Platform.shim.eval replacement
  *   (local.js installs its player-script evaluator); default is youtubei.js's own
+ * @param {string} [options.poToken] session PO token (SessionOptions.po_token)
+ * @param {Function} [options.poTokenHook] async (videoId, { context }) =>
+ *   token; falls back to a poTokenHook/getPoToken/mintPoToken on the library
  */
-export async function createExtractor({
-  youtubeiUrl, withPlayer = false, language, location, safetyMode = false,
-  clientType, generateSessionLocally = true, fetch: fetchFunc, evalShim
-}) {
-  const yt = await import(/* @vite-ignore */ youtubeiUrl)
-  if (evalShim) yt.Platform.shim.eval = evalShim
-  const innertube = await yt.Innertube.create({
-    // local.js disables the session cache to avoid linking sessions
-    enable_session_cache: false,
-    retrieve_innertube_config: !generateSessionLocally,
-    retrieve_player: !!withPlayer,
-    lang: language,
-    location,
-    enable_safety_mode: !!safetyMode,
-    client_type: clientType,
-    fetch: fetchFunc,
-    cache: withPlayer ? new yt.UniversalCache(false) : undefined,
-    generate_session_locally: !!generateSessionLocally
-  })
-  const { session } = innertube
+export async function createExtractor(options = {}) {
+  const {
+    library, globalName, youtubeiUrl, withPlayer = false, language, location,
+    safetyMode = false, clientType, generateSessionLocally = true,
+    fetch: fetchFunc, evalShim, poToken, poTokenHook
+  } = options ?? {}
+  for (const [value, name] of [
+    [globalName, 'globalName'], [youtubeiUrl, 'youtubeiUrl'], [poToken, 'poToken']
+  ]) {
+    if (value != null) requireNonEmptyString(value, name)
+  }
+  for (const [value, name] of [
+    [fetchFunc, 'fetch'], [evalShim, 'evalShim'], [poTokenHook, 'poTokenHook']
+  ]) {
+    if (value != null && typeof value !== 'function') {
+      throw invalidArgument(`${name} must be a function`)
+    }
+  }
+
+  const resolved = await resolveLibrary({ library, globalName, youtubeiUrl })
+  if (evalShim) {
+    if (!resolved.platform?.shim || typeof resolved.platform.shim !== 'object') {
+      throw bridgeFail('extractor/library-invalid',
+        'evalShim needs a library exposing Platform.shim')
+    }
+    resolved.platform.shim.eval = evalShim
+  }
+  const poHook = poTokenHook ? { fn: poTokenHook, thisArg: undefined } : resolved.poHook
+
+  let innertube
+  try {
+    innertube = await resolved.innertube.create({
+      // local.js disables the session cache to avoid linking sessions
+      enable_session_cache: false,
+      retrieve_innertube_config: !generateSessionLocally,
+      retrieve_player: !!withPlayer,
+      lang: language,
+      location,
+      enable_safety_mode: !!safetyMode,
+      client_type: clientType,
+      fetch: fetchFunc,
+      cache: withPlayer && typeof resolved.universalCache === 'function'
+        ? new resolved.universalCache(false)
+        : undefined,
+      generate_session_locally: !!generateSessionLocally,
+      po_token: poToken
+    })
+  } catch (error) {
+    throw bridgeFail('extractor/init-failed', 'Innertube.create failed', error)
+  }
+  const session = innertube?.session
+  if (!session) {
+    throw bridgeFail('extractor/init-failed', 'Innertube.create returned no session')
+  }
+
+  const runPoHook = async videoId => {
+    if (!poHook) return null
+    try {
+      return await poHook.fn.call(poHook.thisArg, videoId, { context: session.context }) ?? null
+    } catch (error) {
+      throw bridgeFail('extractor/po-token-failed', 'PO token hook failed', error)
+    }
+  }
 
   /** Raw Innertube call: execute('/player', { videoId, client, ... }). */
-  const execute = async (endpoint, payload = {}) =>
-    (await session.actions.execute(endpoint, { parse: false, ...payload })).data
+  const execute = async (endpoint, payload = {}) => {
+    requireNonEmptyString(endpoint, 'endpoint')
+    try {
+      return (await session.actions.execute(endpoint, { parse: false, ...payload }))?.data
+    } catch (error) {
+      throw bridgeFail('extractor/request-failed', `Innertube execute ${endpoint} failed`, error)
+    }
+  }
+
+  /** Decipher a streaming/manifest URL with the retrieved player script. */
+  const decipher = async url => {
+    requireNonEmptyString(url, 'url')
+    if (typeof session.player?.decipher !== 'function') {
+      throw bridgeFail('extractor/no-player',
+        'No player script retrieved; create the extractor with withPlayer: true')
+    }
+    try {
+      return await session.player.decipher(url)
+    } catch (error) {
+      throw bridgeFail('extractor/request-failed', 'Could not decipher URL', error)
+    }
+  }
 
   return {
     execute,
+    decipher,
+    /** True when a PO token hook (option or library) is available. */
+    hasPoTokenHook: !!poHook,
+    /** Mint a PO token for videoId via the hook; null when there is none. */
+    async getPoToken(videoId) {
+      requireNonEmptyString(videoId, 'videoId')
+      return runPoHook(videoId)
+    },
     /** Session context (client version, visitorData, ...) for PO-token minting. */
     getContext: () => session.context,
     getSignatureTimestamp: () => session.player?.signature_timestamp,
-    /** Decipher a streaming/manifest URL with the retrieved player script. */
-    decipher: url => session.player.decipher(url),
 
-    /** local.js getBasicInfo path: playability + deciphered streaming data. */
-    async getBasicInfo(videoId, { client, poToken } = {}) {
-      const info = await innertube.getBasicInfo(videoId, { client, po_token: poToken })
-      const streaming = info.streaming_data
-      if (streaming && session.player) {
-        for (const format of [...(streaming.formats ?? []), ...(streaming.adaptive_formats ?? [])]) {
-          if (!format.url && format.signature_cipher) format.url = await format.decipher(session.player)
+    /**
+     * local.js getBasicInfo path: playability, captions and streaming
+     * data, with manifest/format URLs deciphered when withPlayer is set.
+     * An explicit poToken wins over the hook; skipPoTokenHook disables it.
+     */
+    async getBasicInfo(videoId, { client, poToken: explicitPoToken, skipPoTokenHook = false } = {}) {
+      requireNonEmptyString(videoId, 'videoId')
+      let token = explicitPoToken
+      if (token == null && !skipPoTokenHook) token = await runPoHook(videoId)
+      let info
+      try {
+        info = await innertube.getBasicInfo(videoId, { client, po_token: token ?? undefined })
+      } catch (error) {
+        if (error instanceof BridgeError) throw error
+        throw bridgeFail('extractor/request-failed', `getBasicInfo ${videoId} failed`, error)
+      }
+      const streaming = info?.streaming_data ?? null
+      if (withPlayer && streaming) {
+        try {
+          const formats = [...(streaming.formats ?? []), ...(streaming.adaptive_formats ?? [])]
+          for (const format of formats) {
+            if (!format.url && format.signature_cipher &&
+                typeof format.decipher === 'function') {
+              if (!session.player) {
+                throw bridgeFail('extractor/no-player',
+                  'No player script retrieved; create the extractor with withPlayer: true')
+              }
+              format.url = await format.decipher(session.player)
+            }
+          }
+          for (const key of ['dash_manifest_url', 'hls_manifest_url', 'server_abr_streaming_url']) {
+            if (streaming[key]) streaming[key] = await decipher(streaming[key])
+          }
+        } catch (error) {
+          if (error instanceof BridgeError) throw error
+          throw bridgeFail('extractor/request-failed',
+            'Could not decipher streaming URLs', error)
         }
-        if (streaming.dash_manifest_url) streaming.dash_manifest_url = await session.player.decipher(streaming.dash_manifest_url)
-        if (streaming.hls_manifest_url) streaming.hls_manifest_url = await session.player.decipher(streaming.hls_manifest_url)
-        if (streaming.server_abr_streaming_url) streaming.server_abr_streaming_url = await session.player.decipher(streaming.server_abr_streaming_url)
       }
       return {
-        playabilityStatus: info.playability_status,
-        basicInfo: info.basic_info,
-        streamingData: streaming ?? null,
-        captions: info.captions ?? null
+        playabilityStatus: info?.playability_status ?? null,
+        basicInfo: info?.basic_info ?? null,
+        captions: info?.captions ?? null,
+        dashManifestUrl: streaming?.dash_manifest_url ?? null,
+        hlsManifestUrl: streaming?.hls_manifest_url ?? null,
+        formats: (streaming?.formats ?? []).map(formatView),
+        adaptiveFormats: (streaming?.adaptive_formats ?? []).map(formatView),
+        streamingData: streaming
       }
     },
 
@@ -434,7 +664,7 @@ export async function send(json) {
 }
 
 export const OpenTubeXBridge = {
-  createPlayer, createExtractor, mintPoToken, mintFromAttestation,
+  BridgeError, createPlayer, createExtractor, mintPoToken, mintFromAttestation,
   poTokenValidForSecs, discardAttestation, attachPlayer, onEvent, emitEvent, send
 }
 

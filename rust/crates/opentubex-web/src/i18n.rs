@@ -116,6 +116,87 @@ impl Locale {
     pub fn format(&self, key: &str, vars: &[(&str, &str)]) -> String {
         interpolate(self.t(key), vars)
     }
+
+    /// Message for `key`, or `fallback` (the exact English label the
+    /// screen used before i18n) when no locale in the chain has it.
+    pub fn get_or<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
+        self.get(key).unwrap_or(fallback)
+    }
+
+    /// [`Locale::get_or`] with `{name}` placeholders filled from
+    /// `vars`; `fallback` is the English template, placeholders and
+    /// all, so a miss renders exactly the old label.
+    pub fn format_or(&self, key: &str, fallback: &str, vars: &[(&str, &str)]) -> String {
+        interpolate(self.get_or(key, fallback), vars)
+    }
+
+    /// Count label (`Global.Counts.*` shape): the locale string may
+    /// carry `singular | {count} plural` alternatives, picked by
+    /// `count`; `{count}` renders as `display` (compact forms like
+    /// `14K` included). `fallback` is the old English template.
+    pub fn count_or(&self, key: &str, fallback: &str, count: i64, display: &str) -> String {
+        let template = self.get_or(key, fallback);
+        let picked = match template.split_once(" | ") {
+            Some((singular, _)) if count == 1 => singular,
+            Some((_, plural)) => plural,
+            None => template,
+        };
+        interpolate(picked, &[("count", display)])
+    }
+}
+
+/// Makes `locale` the active locale for screens below the caller in
+/// the component tree. The shell calls this once at startup (from the
+/// settings locale, loading that code's YAML with English fallback);
+/// screens read it through [`tr`] and friends, so no screen prop
+/// carries a locale. Until the shell wires this, screens render the
+/// English fallback labels.
+pub fn provide_locale(locale: Locale) {
+    leptos::prelude::provide_context(leptos::prelude::RwSignal::new(locale));
+}
+
+/// Replaces the active locale (settings change); `false` when no
+/// locale was provided above the caller.
+pub fn set_locale(locale: Locale) -> bool {
+    use leptos::prelude::{use_context, RwSignal, Set};
+    match use_context::<RwSignal<Locale>>() {
+        Some(signal) => {
+            signal.set(locale);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Active-locale label for `key`, or the exact English `fallback`
+/// when no locale is provided or the key is untranslated. Reading
+/// the locale signal subscribes the calling view, so a
+/// [`set_locale`] re-renders labels.
+pub fn tr(key: &str, fallback: &str) -> String {
+    use leptos::prelude::{use_context, RwSignal, With};
+    match use_context::<RwSignal<Locale>>() {
+        Some(signal) => signal.with(|locale| locale.get_or(key, fallback).to_owned()),
+        None => fallback.to_owned(),
+    }
+}
+
+/// [`tr`] with `{name}` placeholders; `fallback` is the English
+/// template.
+pub fn tr_format(key: &str, fallback: &str, vars: &[(&str, &str)]) -> String {
+    use leptos::prelude::{use_context, RwSignal, With};
+    match use_context::<RwSignal<Locale>>() {
+        Some(signal) => signal.with(|locale| locale.format_or(key, fallback, vars)),
+        None => interpolate(fallback, vars),
+    }
+}
+
+/// [`tr`] for count labels; see [`Locale::count_or`].
+pub fn tr_count(key: &str, fallback: &str, count: i64, display: &str) -> String {
+    use leptos::prelude::{use_context, RwSignal, With};
+    match use_context::<RwSignal<Locale>>() {
+        Some(signal) => signal.with(|locale| locale.count_or(key, fallback, count, display)),
+        None => Locale::default().count_or(key, fallback, count, display),
+    }
 }
 
 /// Built-in navigation label for `code` (`id`/`id-ID`, else English),
@@ -449,6 +530,66 @@ Wrapped: 'first part
         let id = Locale::builtin("id-ID").expect("builtin id");
         assert_eq!(id.t("Search"), "Cari");
         assert!(Locale::builtin("fr-FR").is_none());
+    }
+
+    #[test]
+    fn label_fallback_is_exact_english() {
+        // No locale at all, and a locale missing the key, both render
+        // the screen's old English label verbatim.
+        let empty = Locale::default();
+        assert_eq!(empty.get_or("History.History", "History"), "History");
+        assert_eq!(
+            empty.format_or(
+                "Downloads.Total Size",
+                "Total Size: {size}",
+                &[("size", "1.5 KiB")]
+            ),
+            "Total Size: 1.5 KiB"
+        );
+        assert_eq!(
+            empty.count_or("Global.Counts.View Count", "{count} views", 1, "1"),
+            "1 views"
+        );
+        // Outside a component tree there is no provided locale.
+        assert_eq!(tr("History.History", "History"), "History");
+        assert_eq!(
+            tr_count("Global.Counts.View Count", "{count} views", 14_000, "14K"),
+            "14K views"
+        );
+    }
+
+    #[test]
+    fn indonesian_locale_labels_and_counts() {
+        let id = Locale::from_yaml(
+            "id",
+            "History:\n  History: 'Riwayat'\nGlobal:\n  Counts:\n    View Count: 1 ditonton | {count} ditonton\n",
+        )
+        .with_fallback(Locale::from_yaml("en-US", EN));
+        assert_eq!(id.get_or("History.History", "History"), "Riwayat");
+        // Missing in id, present in the English fallback locale.
+        assert_eq!(id.get_or("About.About", "About"), "About");
+        // Missing everywhere: the screen's English label.
+        assert_eq!(id.get_or("Stats.Breakdown", "Breakdown"), "Breakdown");
+        assert_eq!(
+            id.count_or("Global.Counts.View Count", "{count} views", 1, "1"),
+            "1 ditonton"
+        );
+        assert_eq!(
+            id.count_or("Global.Counts.View Count", "{count} views", 14_000, "14K"),
+            "14K ditonton"
+        );
+    }
+
+    #[test]
+    fn provided_locale_drives_tr() {
+        let owner = leptos::prelude::Owner::new();
+        owner.set();
+        assert_eq!(tr("History.History", "History"), "History");
+        provide_locale(Locale::from_yaml("id", "History:\n  History: 'Riwayat'\n"));
+        assert_eq!(tr("History.History", "History"), "Riwayat");
+        assert!(set_locale(Locale::builtin("id").expect("builtin id")));
+        assert_eq!(tr("Search", "Search"), "Cari");
+        owner.unset();
     }
 
     #[test]

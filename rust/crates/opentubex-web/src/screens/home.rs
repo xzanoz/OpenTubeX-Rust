@@ -35,6 +35,7 @@
 use leptos::prelude::*;
 
 use crate::components::video_card::VideoList;
+use crate::i18n::tr;
 use crate::model::VideoItem;
 
 /// Load state of a feed, as supplied by the shell.
@@ -120,10 +121,10 @@ pub fn group_by_day(
     days.into_iter()
         .map(|(day, videos)| FeedGroup {
             label: match day {
-                Some(day) if day == today => "Today".to_owned(),
-                Some(day) if day == today - 1 => "Yesterday".to_owned(),
+                Some(day) if day == today => tr("Search Filters.Time.Today", "Today"),
+                Some(day) if day == today - 1 => tr("Global.Yesterday", "Yesterday"),
                 Some(day) => date_label(day),
-                None => "Unknown date".to_owned(),
+                None => tr("Global.Unknown date", "Unknown date"),
             },
             videos,
         })
@@ -148,7 +149,7 @@ pub fn group_by_channel(videos: Vec<VideoItem>) -> Vec<FeedGroup> {
                 key,
                 FeedGroup {
                     label: if video.author.is_empty() {
-                        "Unknown channel".to_owned()
+                        tr("Stats.Unknown channel", "Unknown channel")
                     } else {
                         video.author.clone()
                     },
@@ -162,19 +163,16 @@ pub fn group_by_channel(videos: Vec<VideoItem>) -> Vec<FeedGroup> {
 
 /// Shared loading/error/empty/list body for both screens.
 #[component]
-fn FeedBody(
-    groups: Vec<FeedGroup>,
-    status: FeedStatus,
-    empty_message: &'static str,
-) -> impl IntoView {
+fn FeedBody(groups: Vec<FeedGroup>, status: FeedStatus, empty_message: String) -> impl IntoView {
     let has_videos = groups.iter().any(|group| !group.videos.is_empty());
     let banner = match &status {
         FeedStatus::Error(message) => {
             Some(view! { <p class="feed-error" role="alert">{message.clone()}</p> }.into_any())
         }
-        FeedStatus::Loading if has_videos => {
-            Some(view! { <p class="feed-loading" role="status">"Loading…"</p> }.into_any())
-        }
+        FeedStatus::Loading if has_videos => Some(
+            view! { <p class="feed-loading" role="status">{tr("Global.Loading", "Loading…")}</p> }
+                .into_any(),
+        ),
         _ => None,
     };
     let body = if has_videos {
@@ -193,7 +191,7 @@ fn FeedBody(
     } else {
         match status {
             FeedStatus::Loading => {
-                view! { <p class="feed-loading" role="status">"Loading…"</p> }.into_any()
+                view! { <p class="feed-loading" role="status">{tr("Global.Loading", "Loading…")}</p> }.into_any()
             }
             FeedStatus::Error(_) => ().into_any(),
             FeedStatus::Ready => view! { <p class="feed-empty">{empty_message}</p> }.into_any(),
@@ -215,11 +213,11 @@ pub fn Home(
 ) -> impl IntoView {
     view! {
         <div class="home">
-            <h2>"Home"</h2>
+            <h2>{tr("Channel.Home.Home", "Home")}</h2>
             <FeedBody
                 groups=group_by_channel(videos)
                 status=status
-                empty_message="Nothing here yet"
+                empty_message=tr("Home Page.Nothing here yet", "Nothing here yet")
             />
         </div>
     }
@@ -237,11 +235,14 @@ pub fn Subscriptions(
 ) -> impl IntoView {
     view! {
         <div class="subscriptions">
-            <h2>"Subscriptions"</h2>
+            <h2>{tr("Subscriptions.Subscriptions", "Subscriptions")}</h2>
             <FeedBody
                 groups=group_by_day(videos, now_ms, utc_offset_minutes)
                 status=status
-                empty_message="Your subscribed channels currently do not have any videos."
+                empty_message=tr(
+                    "Subscriptions.Empty Channels",
+                    "Your subscribed channels currently do not have any videos.",
+                )
             />
         </div>
     }

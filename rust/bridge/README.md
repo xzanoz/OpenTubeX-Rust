@@ -15,9 +15,10 @@ by default; growing this surface needs a deliberate decision, recorded
 here.
 
 `player-bridge.js` is a plain ES module. It bundles no library: the
-caller passes the URLs of the library builds the app ships and the
-bridge pulls them in with dynamic `import()`. It also sets
-`window.OpenTubeXBridge` for hosts that load it as a page script.
+caller hands it the library builds the app ships, as a host object, a
+page global, or a URL the bridge pulls in with dynamic `import()`. It
+also sets `window.OpenTubeXBridge` for hosts that load it as a page
+script.
 
 Library versions are the ones the app already pins in `package.json`;
 the bridge is written against them and must be rechecked on upgrades
@@ -27,7 +28,7 @@ the bridge is written against them and must be rechecked on upgrades
 | Library | Version | Loaded from |
 | --- | --- | --- |
 | shaka-player | `^5.3.7` | `shakaUrl` |
-| youtubei.js | `^18.3.0` | `youtubeiUrl` |
+| youtubei.js | `^18.3.0` | `library` / `globalName` / `youtubeiUrl` / `window.OpenTubeXYoutubei` |
 | bgutils-js | `^4.0.3` | `bgutilsUrls.botguard` / `.utils` / `.webpo` |
 
 ## How Rust calls it
@@ -95,18 +96,52 @@ SponsorBlock, chapters, thumbnails, VR, fullscreen/PiP handling, and
 every request/response filter implementation. Those were renderer
 logic around Shaka and stay Rust.
 
-### Extractor: `createExtractor({ youtubeiUrl, withPlayer?, language?, location?, safetyMode?, clientType?, generateSessionLocally?, fetch?, evalShim? })`
+### Extractor: `createExtractor({ library?, globalName?, youtubeiUrl?, withPlayer?, language?, location?, safetyMode?, clientType?, generateSessionLocally?, fetch?, evalShim?, poToken?, poTokenHook? })`
 
 Mirrors `createInnertube` in `src/renderer/helpers/api/local.js`,
 including `enable_session_cache: false` so sessions are not linked.
+The youtubei.js library is resolved in this order:
+
+1. `library`: a host-loaded namespace (`{ Innertube, Platform, ... }`),
+   a default export wrapping one, or the `Innertube` class alone.
+2. The page global named by `globalName`, in any of those shapes.
+3. `youtubeiUrl` via dynamic `import()`, accepting a namespace or
+   default export and falling back to the global a UMD build lands on
+   (`globalName`, else `window.OpenTubeXYoutubei`).
+4. The default global `window.OpenTubeXYoutubei`.
+
+`language`, `location`, `safetyMode`, `clientType`,
+`generateSessionLocally` (default `true`), `fetch` and `withPlayer`
+map to the youtubei.js session options (`lang`, `location`,
+`enable_safety_mode`, `client_type`, `generate_session_locally`,
+`fetch`, `retrieve_player`); `poToken` maps to
+`SessionOptions.po_token`. `evalShim` replaces `Platform.shim.eval`
+(local.js installs its player-script evaluator there); omit it to use
+youtubei.js's default, and a library without `Platform.shim` rejects
+it as invalid.
+
+PO tokens: `poTokenHook` is `async (videoId, { context }) => token`.
+Without it, a `poTokenHook`, `getPoToken` or `mintPoToken` function on
+the library is used, in that order. The handle exposes
+`hasPoTokenHook` and `getPoToken(videoId)` (the hook's token, or
+`null` when there is no hook).
+
 Resolves to a handle:
 
 - `execute(endpoint, payload)`: raw Innertube call, always unparsed
   (`parse: false`), resolves to the response JSON. This is the main
   entry point; Rust parses.
-- `getBasicInfo(videoId, { client?, poToken? })`:
-  `{ playabilityStatus, basicInfo, streamingData, captions }` with
-  format/manifest URLs deciphered when `withPlayer` is set.
+- `getBasicInfo(videoId, { client?, poToken?, skipPoTokenHook? })`:
+  `{ playabilityStatus, basicInfo, captions, dashManifestUrl,
+  hlsManifestUrl, formats, adaptiveFormats, streamingData }`. An
+  explicit `poToken` wins over the hook and is passed as `po_token`;
+  `skipPoTokenHook` disables the hook for that call. When `withPlayer`
+  is set, DASH/HLS/server-ABR manifest URLs and signature-ciphered
+  format URLs are deciphered with the retrieved player script.
+  `formats` and `adaptiveFormats` are plain views (camelCase
+  primitives plus the resolved `url`, `null` when there is none);
+  `streamingData` is the youtubei.js streaming data with its URLs
+  deciphered in place.
 - `decipher(url)`, `getSignatureTimestamp()`, `getContext()` (session
   context, needed for PO-token minting).
 - `search`, `getChannel`, `getPlaylist`, `getComments`, `getHashtag`,
@@ -116,8 +151,22 @@ Resolves to a handle:
 - `getSearchSuggestions(query)`, `translate(text, targetLanguage)`:
   already plain results from youtubei.js.
 
-`evalShim` replaces `Platform.shim.eval` (local.js installs its
-player-script evaluator there); omit it to use youtubei.js's default.
+Failures reject with `BridgeError` (also on `OpenTubeXBridge`), whose
+JSON form is exactly `{ name, code, message }`. Codes:
+`extractor/library-missing` (no library found or the URL failed to
+load), `extractor/library-invalid` (a library without
+`Innertube.create`, or `evalShim` without `Platform.shim`),
+`extractor/init-failed` (`Innertube.create` failed or returned no
+session), `extractor/invalid-argument`, `extractor/po-token-failed`
+(the hook threw), `extractor/request-failed` (`execute`, `decipher`
+and `getBasicInfo` failures), and `extractor/no-player` (deciphering
+without a retrieved player script).
+
+`player-bridge.test.mjs` covers this surface against a mock
+youtubei.js library (`node --test rust/bridge/player-bridge.test.mjs`).
+It does not exercise the real youtubei.js or YouTube; that still needs
+a live check with the shipped library build before the extractor is
+relied on in the app.
 
 Not in the bridge: parsing/normalizing any Innertube payload, feed and
 comment shaping, watch-page scraping policy, client fallback policy
@@ -150,7 +199,7 @@ owns those, as the Electron main process did.
   pick; when to retry, refresh a token, or give up.
 - Network filter implementations, proxy handling, or credentials.
 - Bundled copies of shaka-player, youtubei.js, or bgutils-js; the
-  caller supplies their URLs.
+  caller supplies them as a host object, a page global, or a URL.
 
 If a change seems to need one of these in JS, it belongs in Rust, with
 at most a new plain-data call or event added here and documented above.

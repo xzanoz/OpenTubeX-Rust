@@ -9,6 +9,8 @@
 
 use serde_json::Value;
 
+use crate::i18n::{tr, tr_count, tr_format};
+
 fn text(doc: &Value, keys: &[&str]) -> String {
     keys.iter()
         .find_map(|key| doc.get(key).and_then(Value::as_str))
@@ -122,8 +124,8 @@ pub fn group_history_by_day(
             _ => days.push(HistoryDay {
                 day_start_ms: index * DAY_MS - utc_offset_minutes * 60_000,
                 label: match today - index {
-                    0 => "Today".to_owned(),
-                    1 => "Yesterday".to_owned(),
+                    0 => tr("Search Filters.Time.Today", "Today"),
+                    1 => tr("Global.Yesterday", "Yesterday"),
                     _ => iso_date(index),
                 },
                 entries: vec![entry],
@@ -172,11 +174,12 @@ pub fn playlists_from_values(docs: &[Value]) -> Vec<PlaylistSummary> {
 }
 
 pub fn video_count_label(count: usize) -> String {
-    if count == 1 {
-        "1 video".to_owned()
-    } else {
-        format!("{count} videos")
-    }
+    tr_count(
+        "Global.Counts.Video Count",
+        "1 video | {count} videos",
+        count as i64,
+        &count.to_string(),
+    )
 }
 
 /// One subscribed channel as the grid shows it.
@@ -240,14 +243,21 @@ pub fn History(
     let days = group_history_by_day(entries, now_ms, utc_offset_minutes);
     view! {
         <section class="history">
-            <h2>"History"</h2>
+            <h2>{tr("History.History", "History")}</h2>
             {if days.is_empty() {
-                view! { <p class="empty">"Your history list is currently empty."</p> }.into_any()
+                view! { <p class="empty">{tr(
+                            "History.Your history list is currently empty.",
+                            "Your history list is currently empty.",
+                        )}</p> }.into_any()
             } else {
                 days.into_iter().map(|day| {
                     let entries = day.entries.into_iter().map(|entry| {
                         let video_id = entry.video_id.clone();
-                        let remove_label = format!("Remove {} from history", entry.title);
+                        let remove_label = tr_format(
+                            "History.Remove from history",
+                            "Remove {title} from history",
+                            &[("title", &entry.title)],
+                        );
                         view! {
                             <li class="history-entry">
                                 <span class="title">{entry.title}</span>
@@ -258,7 +268,7 @@ pub fn History(
                                         aria-label=remove_label
                                         on:click=move |_| on_remove.run(video_id.clone())
                                     >
-                                        "Remove"
+                                        {tr("User Playlists.Remove", "Remove")}
                                     </button>
                                 })}
                             </li>
@@ -281,9 +291,9 @@ pub fn History(
 pub fn UserPlaylists(playlists: Vec<PlaylistSummary>) -> impl IntoView {
     view! {
         <section class="user-playlists">
-            <h2>"Playlists"</h2>
+            <h2>{tr("Playlists", "Playlists")}</h2>
             {if playlists.is_empty() {
-                view! { <p class="empty">"No playlists yet."</p> }.into_any()
+                view! { <p class="empty">{tr("User Playlists.No playlists yet", "No playlists yet.")}</p> }.into_any()
             } else {
                 view! {
                     <ul>
@@ -309,9 +319,9 @@ pub fn SubscribedChannels(channels: Vec<ChannelSummary>) -> impl IntoView {
     sort_channels_by_name(&mut channels);
     view! {
         <section class="subscribed-channels">
-            <h2>"Channels"</h2>
+            <h2>{tr("Channels.Channels", "Channels")}</h2>
             {if channels.is_empty() {
-                view! { <p class="empty">"No subscribed channels yet."</p> }.into_any()
+                view! { <p class="empty">{tr("Channels.No subscribed channels yet", "No subscribed channels yet.")}</p> }.into_any()
             } else {
                 view! {
                     <ul class="channel-grid">

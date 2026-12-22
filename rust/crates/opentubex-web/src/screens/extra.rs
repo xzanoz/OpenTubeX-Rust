@@ -9,8 +9,9 @@
 //! Models are local and parsed from `serde_json::Value` documents
 //! shaped like the renderer objects; the shell supplies
 //! storage/networking and these screens never fetch. Video lists
-//! reuse [`VideoItem`] and `components::video_card`. Labels are the
-//! English strings; i18n comes later. Charts, menus, swipe actions
+//! reuse [`VideoItem`] and `components::video_card`. Labels read
+//! the active locale through `crate::i18n::tr`, with the English
+//! string as fallback. Charts, menus, swipe actions
 //! and windowed lists stay out until their shell state exists; the
 //! numbers behind them are ported as pure functions.
 
@@ -22,6 +23,7 @@ use serde_json::Value;
 use super::home::FeedStatus;
 use super::misc::format_count;
 use crate::components::video_card::{format_duration, VideoList};
+use crate::i18n::{tr, tr_count, tr_format};
 use crate::model::VideoItem;
 
 // ---------------------------------------------------------------- helpers
@@ -99,18 +101,27 @@ pub fn format_bytes(bytes: i64) -> String {
 /// `formatWatchDuration`: whole minutes, `Less than a minute` under
 /// 60 seconds, `0 minutes` at zero.
 pub fn format_watch_duration(seconds: i64) -> String {
-    if seconds <= 0 {
-        return "0 minutes".to_owned();
+    if seconds < 60 && seconds > 0 {
+        return tr("Stats.Less than a minute", "Less than a minute");
     }
-    if seconds < 60 {
-        return "Less than a minute".to_owned();
-    }
-    let minutes = (seconds as f64 / 60.0).round() as i64;
+    let minutes = if seconds <= 0 {
+        0
+    } else {
+        (seconds as f64 / 60.0).round() as i64
+    };
     let (hours, rest) = (minutes / 60, minutes % 60);
     match (hours, rest) {
-        (0, m) => format!("{m} minutes"),
-        (h, 0) => format!("{h} hours"),
-        (h, m) => format!("{h} hours {m} minutes"),
+        (0, m) => tr_format(
+            "Stats.Minutes",
+            "{minutes} minutes",
+            &[("minutes", &m.to_string())],
+        ),
+        (h, 0) => tr_format("Stats.Hours", "{hours} hours", &[("hours", &h.to_string())]),
+        (h, m) => tr_format(
+            "Stats.Hours and minutes",
+            "{hours} hours {minutes} minutes",
+            &[("hours", &h.to_string()), ("minutes", &m.to_string())],
+        ),
     }
 }
 
@@ -157,12 +168,14 @@ pub fn date_key(days: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn feed_body(videos: Vec<VideoItem>, status: &FeedStatus, empty: &'static str) -> AnyView {
+fn feed_body(videos: Vec<VideoItem>, status: &FeedStatus, empty: String) -> AnyView {
     if !videos.is_empty() {
         return view! { <VideoList videos=videos/> }.into_any();
     }
     match status {
-        FeedStatus::Loading => view! { <p role="status">"Loading…"</p> }.into_any(),
+        FeedStatus::Loading => {
+            view! { <p role="status">{tr("Global.Loading", "Loading…")}</p> }.into_any()
+        }
         FeedStatus::Error(message) => view! { <p role="alert">{message.clone()}</p> }.into_any(),
         FeedStatus::Ready => view! { <p class="empty">{empty}</p> }.into_any(),
     }
@@ -177,6 +190,18 @@ pub const TRENDING_TABS: &[(&str, &str)] = &[
     ("sports", "Sports"),
     ("podcasts", "Podcasts"),
 ];
+
+/// Localized trending tab label; the const label is the fallback.
+pub fn trending_tab_label(id: &str, fallback: &str) -> String {
+    let key = match id {
+        "gaming" => "Trending.Gaming",
+        "music" => "Trending.Music",
+        "sports" => "Trending.Sports",
+        "podcasts" => "Channel.Podcasts.Podcasts",
+        _ => return fallback.to_owned(),
+    };
+    tr(key, fallback)
+}
 
 /// Unknown or stale stored tabs fall back to gaming, the default.
 pub fn normalize_trending_tab(requested: &str) -> &'static str {
@@ -214,11 +239,12 @@ pub fn Trending(
     let (tab, set_tab) = signal(normalize_trending_tab(&tab).to_owned());
     view! {
         <section class="trendingPage">
-            <h2>"Trending"</h2>
-            <div role="tablist" aria-label="Trending Tabs">
+            <h2>{tr("Trending.Trending", "Trending")}</h2>
+            <div role="tablist" aria-label=tr("Trending.Trending Tabs", "Trending Tabs")>
                 {TRENDING_TABS
                     .iter()
                     .map(|(id, label)| {
+                        let label = trending_tab_label(id, label);
                         let id = id.to_string();
                         let active = id.clone();
                         let pressed = id.clone();
@@ -234,14 +260,18 @@ pub fn Trending(
                                     }
                                 }
                             >
-                                {*label}
+                                {label}
                             </button>
                         }
                     })
                     .collect_view()}
             </div>
             <div id="trendingPanel" role="tabpanel">
-                {feed_body(videos, &status, "No trending videos")}
+                {feed_body(
+                    videos,
+                    &status,
+                    tr("Trending.No trending videos", "No trending videos"),
+                )}
             </div>
         </section>
     }
@@ -257,8 +287,12 @@ pub fn Popular(
 ) -> impl IntoView {
     view! {
         <section class="popularPage">
-            <h2>"Most Popular"</h2>
-            {feed_body(videos, &status, "No popular videos")}
+            <h2>{tr("Most Popular", "Most Popular")}</h2>
+            {feed_body(
+                videos,
+                &status,
+                tr("Most Popular.No popular videos", "No popular videos"),
+            )}
         </section>
     }
 }
@@ -305,10 +339,20 @@ pub fn normalize_hashtag(raw: &str) -> String {
 pub fn hashtag_stats_text(info: &HashtagInfo) -> String {
     let mut parts = Vec::new();
     if let Some(count) = info.video_count {
-        parts.push(format!("{} videos", format_count(count)));
+        parts.push(tr_count(
+            "Global.Counts.Video Count",
+            "{count} videos",
+            count,
+            &format_count(count),
+        ));
     }
     if let Some(count) = info.channel_count {
-        parts.push(format!("{} channels", format_count(count)));
+        parts.push(tr_count(
+            "Global.Counts.Channel Count",
+            "{count} channels",
+            count,
+            &format_count(count),
+        ));
     }
     parts.join(" • ")
 }
@@ -330,13 +374,13 @@ pub fn Hashtag(
         <section class="hashtagPage">
             <h2>{info.tag}</h2>
             {(!stats.is_empty()).then(|| view! { <p class="hashtagStats">{stats}</p> })}
-            <div role="tablist" aria-label="Hashtag">
+            <div role="tablist" aria-label=tr("Hashtag.Hashtag", "Hashtag")>
                 <button
                     role="tab"
                     aria-selected=move || (tab.get() == "videos").to_string()
                     on:click=move |_| set_tab.set("videos".to_owned())
                 >
-                    "Videos"
+                    {tr("Global.Videos", "Videos")}
                 </button>
                 {has_shorts.then(|| {
                     view! {
@@ -345,7 +389,7 @@ pub fn Hashtag(
                             aria-selected=move || (tab.get() == "shorts").to_string()
                             on:click=move |_| set_tab.set("shorts".to_owned())
                         >
-                            "Shorts"
+                            {tr("Global.Shorts", "Shorts")}
                         </button>
                     }
                 })}
@@ -356,7 +400,11 @@ pub fn Hashtag(
                 } else {
                     videos.clone()
                 };
-                feed_body(items, &status, "No videos for this hashtag")
+                feed_body(
+                    items,
+                    &status,
+                    tr("Hashtag.No videos for this hashtag", "No videos for this hashtag"),
+                )
             }}
             {has_more.then(|| {
                 view! {
@@ -365,7 +413,7 @@ pub fn Hashtag(
                             on_fetch_more.run(tab.get());
                         }
                     }>
-                        "Fetch more results"
+                        {tr("Search Filters.Fetch more results", "Fetch more results")}
                     </button>
                 }
             })}
@@ -452,9 +500,9 @@ pub fn stats_from_value(doc: &Value) -> Vec<WatchDay> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StatSummary {
-    pub label: &'static str,
+    pub label: String,
     pub seconds: i64,
-    pub hint: &'static str,
+    pub hint: String,
 }
 
 /// Summary cards: today, last 7 days, total, daily average over the
@@ -483,24 +531,24 @@ pub fn stat_summaries(days: &[WatchDay], today: &str) -> Vec<StatSummary> {
     let span = (today - first + 1).max(1);
     vec![
         StatSummary {
-            label: "Today",
+            label: tr("Stats.Today", "Today"),
             seconds: seconds_on(today),
-            hint: "So far today",
+            hint: tr("Stats.So far today", "So far today"),
         },
         StatSummary {
-            label: "This week",
+            label: tr("Stats.This week", "This week"),
             seconds: (0..7).map(|back| seconds_on(today - back)).sum(),
-            hint: "Last 7 days",
+            hint: tr("Stats.Last 7 days", "Last 7 days"),
         },
         StatSummary {
-            label: "Total watch time",
+            label: tr("Stats.Total watch time", "Total watch time"),
             seconds: total,
-            hint: "All recorded time",
+            hint: tr("Stats.All recorded time", "All recorded time"),
         },
         StatSummary {
-            label: "Daily average",
+            label: tr("Stats.Daily average", "Daily average"),
             seconds: total / span,
-            hint: "Per calendar day",
+            hint: tr("Stats.Per calendar day", "Per calendar day"),
         },
     ]
 }
@@ -539,6 +587,20 @@ pub const STATS_RANGES: &[(&str, &str)] = &[
     ("365", "Last 12 months"),
     ("all", "All time"),
 ];
+
+/// Localized range label; the const label is the fallback.
+pub fn stats_range_label(value: &str, fallback: &str) -> String {
+    let key = match value {
+        "7" => "Stats.Last 7 days",
+        "14" => "Stats.Last 14 days",
+        "30" => "Stats.Last 30 days",
+        "90" => "Stats.Last 90 days",
+        "365" => "Stats.Last 12 months",
+        "all" => "Stats.All time",
+        _ => return fallback.to_owned(),
+    };
+    tr(key, fallback)
+}
 
 /// Chart points for a range ending today: daily up to 90 days,
 /// monthly for 12 months and all time. Missing days read as zero.
@@ -726,8 +788,8 @@ pub fn Stats(
     };
     view! {
         <section class="statsPage">
-            <h2>"Stats"</h2>
-            <div class="summaryGrid" aria-label="Watch time summary">
+            <h2>{tr("Stats.Stats", "Stats")}</h2>
+            <div class="summaryGrid" aria-label=tr("Stats.Watch time summary", "Watch time summary")>
                 {summaries
                     .into_iter()
                     .map(|summary| {
@@ -745,14 +807,15 @@ pub fn Stats(
                 view! {
                     <div>
                         <label>
-                            "Range"
+                            {tr("Stats.Range", "Range")}
                             <select on:change=move |ev| set_range.set(event_target_value(&ev))>
                                 {STATS_RANGES
                                     .iter()
                                     .map(|(value, label)| {
+                                        let label = stats_range_label(value, label);
                                         view! {
                                             <option value=*value prop:selected=*value == "14">
-                                                {*label}
+                                                {label}
                                             </option>
                                         }
                                     })
@@ -762,16 +825,16 @@ pub fn Stats(
                         <div class="periodChart" role="group">
                             {move || bars(period_points(&chart_days, &range.get(), &chart_today))}
                         </div>
-                        <h3>"Week by week"</h3>
-                        <p>"Last 8 weeks"</p>
+                        <h3>{tr("Stats.Week by week", "Week by week")}</h3>
+                        <p>{tr("Stats.Last 8 weeks", "Last 8 weeks")}</p>
                         <div class="weeklyChart">{bars(weekly)}</div>
-                        <h3>"Breakdown"</h3>
+                        <h3>{tr("Stats.Breakdown Title", "Breakdown")}</h3>
                         <label>
-                            "Sort by"
+                            {tr("Stats.Sort by", "Sort by")}
                             <select on:change=move |ev| set_sort.set(event_target_value(&ev))>
-                                <option value="time" prop:selected=true>"Watch time"</option>
-                                <option value="videos">"Videos"</option>
-                                <option value="completion">"Completion rate"</option>
+                                <option value="time" prop:selected=true>{tr("Stats.Watch time", "Watch time")}</option>
+                                <option value="videos">{tr("Global.Videos", "Videos")}</option>
+                                <option value="completion">{tr("Stats.Completion rate", "Completion rate")}</option>
                             </select>
                         </label>
                         {move || {
@@ -789,13 +852,15 @@ pub fn Stats(
                                             .into_iter()
                                             .map(|row| {
                                                 let name = if row.name.is_empty() {
-                                                    "Unknown channel".to_owned()
+                                                    tr("Stats.Unknown channel", "Unknown channel")
                                                 } else {
                                                     row.name.clone()
                                                 };
-                                                let meta = format!(
-                                                    "{} videos",
-                                                    row.videos
+                                                let meta = tr_count(
+                                                    "Global.Counts.Video Count",
+                                                    "{count} videos",
+                                                    row.videos as i64,
+                                                    &row.videos.to_string(),
                                                 );
                                                 view! {
                                                     <li class="breakdownRow">
@@ -816,9 +881,13 @@ pub fn Stats(
                                             }>
                                                 {move || {
                                                     if show_all.get() {
-                                                        "Show fewer".to_owned()
+                                                        tr("Stats.Show fewer", "Show fewer")
                                                     } else {
-                                                        format!("Show all ({total})")
+                                                        tr_format(
+                                                            "Stats.Show all",
+                                                            "Show all ({count})",
+                                                            &[("count", &total.to_string())],
+                                                        )
                                                     }
                                                 }}
                                             </button>
@@ -831,7 +900,7 @@ pub fn Stats(
                 }
                     .into_any()
             } else {
-                view! { <p class="empty">"No data"</p> }.into_any()
+                view! { <p class="empty">{tr("Stats.No data", "No data")}</p> }.into_any()
             }}
         </section>
     }
@@ -882,7 +951,8 @@ pub fn nightly_commit(version: &str, commit: &str) -> String {
     }
 }
 
-/// Link sections from About.vue, English labels.
+/// Link sections from About.vue; labels are English fallbacks,
+/// localized at render by [`about_label`].
 pub const ABOUT_SECTIONS: &[(&str, &[(&str, &str)])] = &[
     (
         "Project",
@@ -928,6 +998,31 @@ pub const ABOUT_SECTIONS: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
+/// Localized About section/link label (`About.*` in the locale
+/// files); unknown labels (Fluxer) keep the English fallback.
+pub fn about_label(label: &str) -> String {
+    let key = match label {
+        "Project" => "About.Project",
+        "Website" => "About.Website",
+        "Downloads" => "About.Downloads",
+        "Changelog" => "About.Changelog",
+        "GitHub releases" => "About.GitHub releases",
+        "Help" => "About.Help",
+        "Documentation" => "About.Documentation",
+        "Discussions" => "About.Discussions",
+        "Report a problem" => "About.Report a problem",
+        "Community" => "About.Community",
+        "Matrix" => "About.Matrix",
+        "Contribute" => "About.Contribute",
+        "Source code" => "About.Source code",
+        "AGPLv3" => "About.AGPLv3",
+        "Translate" => "About.Translate",
+        "Donate" => "About.Donate",
+        _ => return label.to_owned(),
+    };
+    tr(key, label)
+}
+
 #[component]
 pub fn About(info: AboutInfo) -> impl IntoView {
     let commit = nightly_commit(&info.version, &info.commit);
@@ -937,12 +1032,18 @@ pub fn About(info: AboutInfo) -> impl IntoView {
     );
     view! {
         <section class="about">
-            <h2>"OpenTubeX"</h2>
-            <p class="version">{format!("v{} Beta", info.version.trim_start_matches('v'))}</p>
+            <h2>{tr("About.App Name", "OpenTubeX")}</h2>
+            <p class="version">
+                {tr_format(
+                    "About.Version",
+                    "v{version} Beta",
+                    &[("version", info.version.trim_start_matches('v'))],
+                )}
+            </p>
             {(!commit.is_empty()).then(|| {
                 view! {
                     <p class="commit">
-                        "Commit: "
+                        {tr("About.Commit Prefix", "Commit: ")}
                         <a href=commit_url>{commit}</a>
                     </p>
                 }
@@ -970,19 +1071,22 @@ pub fn About(info: AboutInfo) -> impl IntoView {
                 .map(|(title, links)| {
                     view! {
                         <figure class="chunk">
-                            <h3>{*title}</h3>
+                            <h3>{about_label(title)}</h3>
                             <div class="links">
                                 {links
                                     .iter()
                                     .map(|(label, href)| {
-                                        view! { <a href=*href>{*label}</a> }
+                                        view! { <a href=*href>{about_label(label)}</a> }
                                     })
                                     .collect_view()}
                             </div>
                             {(*title == "Help").then(|| {
                                 view! {
                                     <div class="note">
-                                        "Please check for duplicates before posting"
+                                        {tr(
+                                            "About.Please check for duplicates before posting",
+                                            "Please check for duplicates before posting",
+                                        )}
                                     </div>
                                 }
                             })}
@@ -1311,6 +1415,41 @@ pub fn download_actions(download: &Download) -> Vec<&'static str> {
     actions
 }
 
+/// Localized download action button; the action id stays the
+/// callback value and the English fallback text.
+pub fn download_action_label(action: &str) -> String {
+    let key = match action {
+        "pause" => "Downloads.Pause Download",
+        "resume" => "Downloads.Resume Download",
+        "retry" => "Downloads.Retry Download",
+        "open" => "Downloads.Play Download",
+        "remove" => "Downloads.Clear From List",
+        "pause-all" => "Downloads.Pause All",
+        "resume-all" => "Downloads.Resume All",
+        "retry-all" => "Downloads.Retry All",
+        "clear-failed" => "Downloads.Clear Failed Canceled Skipped And Missing",
+        _ => return action.to_owned(),
+    };
+    tr(key, action)
+}
+
+/// Localized download status; unknown statuses show as supplied.
+pub fn download_status_label(status: &str) -> String {
+    let (key, fallback) = match status {
+        "preparing" => ("Downloads.Preparing", "preparing"),
+        "processing" => ("Downloads.Processing", "processing"),
+        "queued" => ("Downloads.Queued", "queued"),
+        "paused" => ("Downloads.Paused", "paused"),
+        "pausing" => ("Downloads.Pausing", "pausing"),
+        "downloading" => ("Downloads.Downloading", "downloading"),
+        "completed" => ("Downloads.Download Complete", "completed"),
+        "failed" => ("Downloads.Download Failed", "failed"),
+        "cancelled" => ("Downloads.Download Cancelled", "cancelled"),
+        _ => return status.to_owned(),
+    };
+    tr(key, fallback)
+}
+
 fn download_row(download: Download, on_action: Option<Callback<(i64, String)>>) -> impl IntoView {
     let id = download.id;
     let channel = download.channel_name();
@@ -1336,7 +1475,7 @@ fn download_row(download: Download, on_action: Option<Callback<(i64, String)>>) 
         <li class="downloadRow">
             <span class="downloadTitle">{download.title}</span>
             {(!channel.is_empty()).then(|| view! { <span>{channel}</span> })}
-            <span class="downloadStatus">{download.status}</span>
+            <span class="downloadStatus">{download_status_label(&download.status)}</span>
             {show_progress.then(|| {
                 view! {
                     <progress max="100" prop:value=percent>
@@ -1357,7 +1496,7 @@ fn download_row(download: Download, on_action: Option<Callback<(i64, String)>>) 
                                 on_action.run((id, action.to_owned()));
                             }
                         }>
-                            {action}
+                            {download_action_label(action)}
                         </button>
                     }
                 })
@@ -1381,7 +1520,7 @@ pub fn Downloads(
     let bulk = download_bulk_actions(&downloads);
     let sections = partition_downloads(&downloads);
     let finished = sections.finished.clone();
-    let section = |title: &'static str, rows: Vec<Download>| {
+    let section = |title: String, rows: Vec<Download>| {
         (!rows.is_empty()).then(|| {
             view! {
                 <section class="downloadSection">
@@ -1398,8 +1537,8 @@ pub fn Downloads(
     };
     view! {
         <section class="downloadsPage">
-            <h2>"Downloads"</h2>
-            <p>{format!("Total Size: {total}")}</p>
+            <h2>{tr("Settings.Download Settings.Download Settings", "Downloads")}</h2>
+            <p>{tr_format("Downloads.Total Size", "Total Size: {size}", &[("size", &total)])}</p>
             <div class="downloadsBulk">
                 {bulk
                     .into_iter()
@@ -1410,20 +1549,20 @@ pub fn Downloads(
                                     on_bulk.run(action.to_owned());
                                 }
                             }>
-                                {action}
+                                {download_action_label(action)}
                             </button>
                         }
                     })
                     .collect_view()}
             </div>
-            {section("Downloading", sections.active)}
-            {section("Queue", sections.queued)}
+            {section(tr("Downloads.Downloading", "Downloading"), sections.active)}
+            {section(tr("Downloads.Queue", "Queue"), sections.queued)}
             <section class="downloadSection">
-                <h3>"Downloaded"</h3>
+                <h3>{tr("Downloads.Downloaded", "Downloaded")}</h3>
                 <input
                     type="search"
-                    placeholder="Search downloads"
-                    aria-label="Search downloads"
+                    placeholder=tr("Downloads.Search Completed", "Search downloads")
+                    aria-label=tr("Downloads.Search Completed", "Search downloads")
                     prop:value=move || query.get()
                     on:input=move |ev| set_query.set(event_target_value(&ev))
                 />
@@ -1437,7 +1576,12 @@ pub fn Downloads(
                             .cloned(),
                     );
                     if rows.is_empty() {
-                        view! { <p role="status">"No Matching Downloads"</p> }.into_any()
+                        view! {
+                            <p role="status">
+                                {tr("Downloads.No Matching Downloads", "No Matching Downloads")}
+                            </p>
+                        }
+                        .into_any()
                     } else {
                         view! {
                             <ul>
@@ -1451,7 +1595,7 @@ pub fn Downloads(
                     }
                 }}
             </section>
-            {section("Canceled", sections.canceled)}
+            {section(tr("Downloads.Canceled", "Canceled"), sections.canceled)}
         </section>
     }
 }
@@ -1468,15 +1612,16 @@ pub const REMOVED_STATUSES: &[&str] = &[
     "unverified",
 ];
 
-pub fn removed_status_label(status: &str) -> &'static str {
-    match status {
-        "deleted" => "Deleted",
-        "private" => "Private",
-        "unlisted" => "Unlisted",
-        "unavailable" => "Unavailable",
-        "unverified" => "Unverified",
-        _ => "All Statuses",
-    }
+pub fn removed_status_label(status: &str) -> String {
+    let (key, fallback) = match status {
+        "deleted" => ("Removed Videos.Statuses.Deleted", "Deleted"),
+        "private" => ("Removed Videos.Statuses.Private", "Private"),
+        "unlisted" => ("Removed Videos.Statuses.Unlisted", "Unlisted"),
+        "unavailable" => ("Removed Videos.Statuses.Unavailable", "Unavailable"),
+        "unverified" => ("Removed Videos.Statuses.Unverified", "Unverified"),
+        _ => ("Removed Videos.All Statuses", "All Statuses"),
+    };
+    tr(key, fallback)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1587,21 +1732,21 @@ pub fn RemovedVideos(
     let total = videos.len();
     view! {
         <section class="removedVideosPage">
-            <h2>"Removed Videos"</h2>
-            {(!tracking_enabled).then(|| view! { <p role="status">"Tracking Off"</p> })}
+            <h2>{tr("Removed Videos.Removed Videos", "Removed Videos")}</h2>
+            {(!tracking_enabled).then(|| view! { <p role="status">{tr("Removed Videos.Tracking Off", "Tracking Off")}</p> })}
             <div class="removedVideoFilters">
                 <select
-                    aria-label="Channel"
+                    aria-label=tr("Channels.Channel Column", "Channel")
                     on:change=move |ev| set_channel.set(event_target_value(&ev))
                 >
-                    <option value="">"All Channels"</option>
+                    <option value="">{tr("Profile.All Channels", "All Channels")}</option>
                     {channels
                         .into_iter()
                         .map(|(id, name)| view! { <option value=id>{name}</option> })
                         .collect_view()}
                 </select>
                 <select
-                    aria-label="Status"
+                    aria-label=tr("Removed Videos.Status Filter", "Status")
                     on:change=move |ev| set_status.set(event_target_value(&ev))
                 >
                     {REMOVED_STATUSES
@@ -1614,15 +1759,15 @@ pub fn RemovedVideos(
                         .collect_view()}
                 </select>
                 <select
-                    aria-label="Detected"
+                    aria-label=tr("Removed Videos.Detected Filter", "Detected")
                     on:change=move |ev| {
                         set_detected.set(event_target_value(&ev).parse().unwrap_or(0))
                     }
                 >
-                    <option value="0">"Any time"</option>
-                    <option value="7">"Last 7 days"</option>
-                    <option value="30">"Last 30 days"</option>
-                    <option value="365">"Last year"</option>
+                    <option value="0">{tr("Removed Videos.Any time", "Any time")}</option>
+                    <option value="7">{tr("Stats.Last 7 days", "Last 7 days")}</option>
+                    <option value="30">{tr("Stats.Last 30 days", "Last 30 days")}</option>
+                    <option value="365">{tr("Removed Videos.Last year", "Last year")}</option>
                 </select>
             </div>
             {move || {
@@ -1635,9 +1780,12 @@ pub fn RemovedVideos(
                 );
                 if rows.is_empty() {
                     let message = if total > 0 {
-                        "No removed videos match these filters"
+                        tr(
+                            "Removed Videos.Empty Filter Message",
+                            "No removed videos match these filters",
+                        )
                     } else {
-                        "No removed videos"
+                        tr("Removed Videos.Empty", "No removed videos")
                     };
                     return view! { <p class="empty">{message}</p> }.into_any();
                 }
@@ -1672,9 +1820,20 @@ pub fn RemovedVideos(
                                         <span>{removed_status_label(&video.status)}</span>
                                         <span>
                                             {format!(
-                                                "Last seen {} • Detected {}",
-                                                day_label(video.last_seen_ms),
-                                                day_label(Some(video.detected_ms)),
+                                                "{} • {}",
+                                                tr_format(
+                                                    "Removed Videos.Last Seen",
+                                                    "Last seen {date}",
+                                                    &[("date", &day_label(video.last_seen_ms))],
+                                                ),
+                                                tr_format(
+                                                    "Removed Videos.Detected",
+                                                    "Detected {date}",
+                                                    &[(
+                                                        "date",
+                                                        &day_label(Some(video.detected_ms)),
+                                                    )],
+                                                ),
                                             )}
                                         </span>
                                         <button on:click=move |_| {
@@ -1682,7 +1841,7 @@ pub fn RemovedVideos(
                                                 on_action.run((keep_id.clone(), "keep".to_owned()));
                                             }
                                         }>
-                                            "Keep"
+                                            {tr("Removed Videos.Keep", "Keep")}
                                         </button>
                                         <button on:click=move |_| {
                                             if let Some(on_action) = on_action {
@@ -1690,7 +1849,7 @@ pub fn RemovedVideos(
                                                     .run((dismiss_id.clone(), "dismiss".to_owned()));
                                             }
                                         }>
-                                            "Dismiss"
+                                            {tr("Dismiss", "Dismiss")}
                                         </button>
                                     </li>
                                 }
@@ -1936,44 +2095,56 @@ pub fn TimestampNotes(
     let total = notes.len();
     view! {
         <section class="timestampNotesPage">
-            <h2>"Notes"</h2>
-            {(!enabled).then(|| view! { <p role="status">"Timestamp notes are turned off"</p> })}
+            <h2>{tr("Timestamp Notes.Notes", "Notes")}</h2>
+            {(!enabled).then(|| view! {
+                        <p role="status">
+                            {tr("Timestamp Notes.Turned Off", "Timestamp notes are turned off")}
+                        </p>
+                    })}
             <div class="notesToolbar">
                 <input
                     type="search"
-                    placeholder="Search notes"
-                    aria-label="Search notes"
+                    placeholder=tr("Timestamp Notes.Search", "Search notes")
+                    aria-label=tr("Timestamp Notes.Search", "Search notes")
                     prop:value=move || query.get()
                     on:input=move |ev| set_query.set(event_target_value(&ev))
                 />
-                <select aria-label="Type" on:change=move |ev| set_kind.set(event_target_value(&ev))>
-                    <option value="all">"All"</option>
-                    <option value="notes">"Notes"</option>
-                    <option value="markers">"Markers"</option>
+                <select aria-label=tr("Timestamp Notes.Type", "Type") on:change=move |ev| set_kind.set(event_target_value(&ev))>
+                    <option value="all">{tr("Timestamp Notes.All Types", "All")}</option>
+                    <option value="notes">{tr("Timestamp Notes.Only Notes", "Notes")}</option>
+                    <option value="markers">{tr("Timestamp Notes.Only Markers", "Markers")}</option>
                 </select>
-                <select aria-label="Sort" on:change=move |ev| set_sort.set(event_target_value(&ev))>
-                    <option value="newest">"Newest"</option>
-                    <option value="oldest">"Oldest"</option>
-                    <option value="title">"Title"</option>
+                <select aria-label=tr("Global.Sort By", "Sort") on:change=move |ev| set_sort.set(event_target_value(&ev))>
+                    <option value="newest">{tr("Timestamp Notes.Newest First", "Newest")}</option>
+                    <option value="oldest">{tr("Timestamp Notes.Oldest First", "Oldest")}</option>
+                    <option value="title">{tr("Timestamp Notes.Title Order", "Title")}</option>
                 </select>
                 <span aria-live="polite">
-                    {move || format!("{} selected", selected.get().len())}
+                    {move || {
+                        let count = selected.get().len();
+                        tr_count(
+                            "Timestamp Notes.Selected Count",
+                            "{count} selected",
+                            count as i64,
+                            &count.to_string(),
+                        )
+                    }}
                 </span>
                 <button on:click=move |_| {
                     if let Some(on_delete) = on_delete {
                         on_delete.run(selected.get());
                     }
                 }>
-                    "Delete selected"
+                    {tr("Profile.Delete Selected", "Delete selected")}
                 </button>
             </div>
             {move || {
                 let groups = group_timestamp_notes(&notes, &query.get(), &kind.get(), &sort.get());
                 if groups.is_empty() {
                     let message = if total > 0 {
-                        "No notes match your search"
+                        tr("Timestamp Notes.Empty Search", "No notes match your search")
                     } else {
-                        "No timestamp notes yet"
+                        tr("Timestamp Notes.Empty", "No timestamp notes yet")
                     };
                     return view! { <p class="empty">{message}</p> }.into_any();
                 }
@@ -2000,7 +2171,7 @@ pub fn TimestampNotes(
                                                     let checked_id = note.id.clone();
                                                     let route = timestamp_note_route(&note);
                                                     let label = if note.is_marker() {
-                                                        "Marker".to_owned()
+                                                        tr("Timestamp Notes.Marker", "Marker")
                                                     } else {
                                                         note.text.clone()
                                                     };
@@ -2008,7 +2179,7 @@ pub fn TimestampNotes(
                                                         <li class="noteRow">
                                                             <input
                                                                 type="checkbox"
-                                                                aria-label="Select note"
+                                                                aria-label=tr("Timestamp Notes.Select Note", "Select note")
                                                                 prop:checked=move || {
                                                                     selected.get().contains(&checked_id)
                                                                 }
@@ -2142,34 +2313,59 @@ pub fn Post(
     #[prop(optional)] on_retry: Option<Callback<()>>,
 ) -> impl IntoView {
     match (status, post) {
-        (PostStatus::Loading, _) => view! { <p role="status">"Loading…"</p> }.into_any(),
-        (PostStatus::Unsupported, _) => {
-            view! { <p role="status">"This page is not supported by the selected backend"</p> }
+        (PostStatus::Loading, _) => {
+            view! { <p role="status">{tr("Global.Loading", "Loading…")}</p> }.into_any()
+        }
+        (PostStatus::Unsupported, _) => view! {
+            <p role="status">
+                {tr(
+                    "Post.Unsupported backend",
+                    "This page is not supported by the selected backend",
+                )}
+            </p>
+        }
+        .into_any(),
+        (PostStatus::NotFound, _) => {
+            view! { <p role="status">{tr("Post.Post unavailable", "Post unavailable")}</p> }
                 .into_any()
         }
-        (PostStatus::NotFound, _) => view! { <p role="status">"Post unavailable"</p> }.into_any(),
         (PostStatus::Failed, _) => view! {
             <div>
-                <p role="alert">"Failed to load post"</p>
+                <p role="alert">{tr("Post.Failed to load post", "Failed to load post")}</p>
                 <button on:click=move |_| {
                     if let Some(on_retry) = on_retry {
                         on_retry.run(());
                     }
                 }>
-                    "Retry"
+                    {tr("Storage Startup Error.Retry", "Retry")}
                 </button>
             </div>
         }
         .into_any(),
-        (PostStatus::Ready, None) => view! { <p class="empty">"Post unavailable"</p> }.into_any(),
+        (PostStatus::Ready, None) => {
+            view! { <p class="empty">{tr("Post.Post unavailable", "Post unavailable")}</p> }
+                .into_any()
+        }
         (PostStatus::Ready, Some(post)) => {
             let counts = [
-                post.like_count
-                    .map(|count| format!("{} likes", format_count(count))),
+                post.like_count.map(|count| {
+                    tr_count(
+                        "Global.Counts.Like Count",
+                        "{count} likes",
+                        count,
+                        &format_count(count),
+                    )
+                }),
                 (!hide_comments)
                     .then(|| {
-                        post.comment_count
-                            .map(|count| format!("{} comments", format_count(count)))
+                        post.comment_count.map(|count| {
+                            tr_count(
+                                "Global.Counts.Comment Count",
+                                "{count} comments",
+                                count,
+                                &format_count(count),
+                            )
+                        })
                     })
                     .flatten(),
             ]
@@ -2330,7 +2526,7 @@ pub fn ProfileSettings(
     let list = profiles.clone();
     view! {
         <section class="profileSettings">
-            <h2>"Profile Manager"</h2>
+            <h2>{tr("Profile.Profile Manager", "Profile Manager")}</h2>
             <div class="profileList">
                 {list
                     .into_iter()
@@ -2354,7 +2550,9 @@ pub fn ProfileSettings(
                             >
                                 <span class="profileAvatar">{profile.avatar_text()}</span>
                                 {profile.name.clone()}
-                                {profile.is_main().then(|| view! { <span>" (main)"</span> })}
+                                {profile
+                                    .is_main()
+                                    .then(|| view! { <span>{tr("Profile.Main suffix", " (main)")}</span> })}
                             </button>
                         }
                     })
@@ -2364,29 +2562,33 @@ pub fn ProfileSettings(
                         on_create.run(());
                     }
                 }>
-                    "Create New Profile"
+                    {tr("Profile.Create New Profile", "Create New Profile")}
                 </button>
             </div>
-            <div role="tablist" aria-label="Profile">
+            <div role="tablist" aria-label=tr("Profile.Profile Settings", "Profile")>
                 <button
                     role="tab"
                     aria-selected=move || (tab.get() == "customization").to_string()
                     on:click=move |_| set_tab.set("customization".to_owned())
                 >
-                    "Customization"
+                    {tr("Profile.Customization", "Customization")}
                 </button>
                 <button
                     role="tab"
                     aria-selected=move || (tab.get() == "subscriptions").to_string()
                     on:click=move |_| set_tab.set("subscriptions".to_owned())
                 >
-                    "Manage Profile Subscriptions"
+                    {tr(
+                        "Profile.Manage Profile Subscriptions",
+                        "Manage Profile Subscriptions",
+                    )}
                 </button>
             </div>
             {move || {
                 let Some(profile) = profiles.iter().find(|profile| profile.id == opened.get())
                 else {
-                    return view! { <p class="empty">"No profiles"</p> }.into_any();
+                    return view! { <p class="empty">{tr("Profile.No profiles", "No profiles")}</p> }
+                        .into_any();
                 };
                 if tab.get() == "subscriptions" {
                     let rows: Vec<ProfileSubscription> =
@@ -2398,8 +2600,8 @@ pub fn ProfileSettings(
                         <div role="tabpanel">
                             <input
                                 type="search"
-                                placeholder="Search subscriptions"
-                                aria-label="Search subscriptions"
+                                placeholder=tr("Profile.Search subscriptions", "Search subscriptions")
+                                aria-label=tr("Profile.Search subscriptions", "Search subscriptions")
                                 prop:value=move || query.get()
                                 on:input=move |ev| set_query.set(event_target_value(&ev))
                             />
@@ -2422,10 +2624,22 @@ pub fn ProfileSettings(
                 } else {
                     view! {
                         <div role="tabpanel" class="profileCustomization">
-                            <p>{format!("Name: {}", profile.name)}</p>
-                            <p>{format!("Background: {}", profile.bg_color)}</p>
-                            <p>{format!("Text: {}", profile.text_color)}</p>
-                            {(profile.separate).then(|| view! { <p>"Separate settings"</p> })}
+                            <p>{tr_format("Profile.Name", "Name: {name}", &[("name", &profile.name)])}</p>
+                            <p>
+                                {tr_format(
+                                    "Profile.Background",
+                                    "Background: {color}",
+                                    &[("color", &profile.bg_color)],
+                                )}
+                            </p>
+                            <p>
+                                {tr_format(
+                                    "Profile.Text",
+                                    "Text: {color}",
+                                    &[("color", &profile.text_color)],
+                                )}
+                            </p>
+                            {(profile.separate).then(|| view! { <p>{tr("Profile.Keep Settings Separate", "Separate settings")}</p> })}
                         </div>
                     }
                         .into_any()
