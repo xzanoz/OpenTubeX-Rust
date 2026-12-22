@@ -53,20 +53,27 @@ below keep the app working at every point.
    is rewritten.
 6. **Leptos renderer.** Screen by screen, starting with simple list views.
    The Vue renderer stays shippable until parity is reached.
-7. **Player and extractor last.** Playback (Shaka today), the Innertube
-   extractor, PO-token/BotGuard handling, SABR, downloads, and casting are
-   the highest-risk parts and move only after everything around them is
-   stable in Rust. Some pieces may need a JavaScript bridge for a long time;
-   that is a deliberate, documented exception, not a failure.
+7. **Player and extractor last, behind one thin JS bridge.** Decision by
+   Zan, 2026-12-22: the player is not forced into pure Rust. The official
+   target is a Rust application with one thin, documented JavaScript bridge
+   containing only Shaka Player with DASH/HLS playback, the
+   Innertube/youtubei.js extractor, and PO-token/BotGuard handling. All
+   logic around them is Rust: queue, history, quality selection, captions,
+   SponsorBlock, and controls. This phase is done when that bridge is the
+   only first-party JavaScript left, its surface is documented here, and
+   everything around it runs from Rust crates. SABR, downloads, and casting
+   move with the surrounding logic; only the pieces named above stay in the
+   bridge.
 
 ## Risks
 
-- **Player:** Shaka Player has no Rust equivalent. A Rust player means
-  building on platform media stacks or keeping a web player inside the
-  WebView. Decide with a prototype, not on paper.
+- **Player:** Shaka Player has no Rust equivalent. Per the 2026-12-22
+  decision it stays in the documented JS bridge; the risk to manage is the
+  bridge surface growing, so new logic goes in Rust by default and bridge
+  additions need a reason recorded here.
 - **PO token / BotGuard:** attestation currently relies on running Google's
-  JavaScript. A pure Rust replacement may not be possible; plan for a
-  sandboxed JS bridge and treat removing it as a stretch goal.
+  JavaScript. It stays in the same documented JS bridge; removing it is a
+  stretch goal, not a completion requirement.
 - **User data:** subscriptions, history, playlists, and settings must
   survive every phase. Each data-touching phase ships with round-trip tests
   against real export formats (OPML first) before it touches live data.
@@ -91,10 +98,13 @@ below keep the app working at every point.
 
 Full Rust is reached when: the shell is Tauri, the renderer is Leptos/WASM,
 all first-party logic lives in Rust crates, and the JavaScript/Vue sources
-are removed. Documented bridges for third-party JavaScript that cannot be
-replaced (for example BotGuard attestation, if it proves impossible in Rust)
-are listed here as exceptions with reasons. Anything short of that is a
-phase, and phases are reported as phases, not as "full Rust done".
+are removed, except the one thin documented JS bridge decided on
+2026-12-22: Shaka Player with DASH/HLS playback, the Innertube/youtubei.js
+extractor, and PO-token/BotGuard handling. Everything around the bridge
+(queue, history, quality, captions, SponsorBlock, controls) is Rust. That
+bridge is the official end state, not an unfinished remainder; anything
+short of it is a phase, and phases are reported as phases, not as
+"full Rust done".
 
 ## Working rules
 
