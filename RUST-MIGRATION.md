@@ -64,6 +64,14 @@ below keep the app working at every point.
    everything around it runs from Rust crates. SABR, downloads, and casting
    move with the surrounding logic; only the pieces named above stay in the
    bridge.
+8. **README and release docs, last.** Decision by Zan, 2026-12-22: the
+   repository README is replaced only after the Rust port is finished and
+   working normally, verified in a real browser (see the browser
+   verification gate below). Until then the README stays as it is. The new
+   README describes this Rust application: the Tauri 2 + Leptos/WASM
+   target, the thin JS bridge for the player, extractor, and PO token,
+   how to build and run it, the AGPL-3.0-or-later license, and the
+   OpenTubeX/FreeTube fork origin, which stays credited.
 
 ## Risks
 
@@ -121,3 +129,9 @@ short of it is a phase, and phases are reported as phases, not as
   Leptos/WASM web build must be opened and exercised in a real browser,
   including the mobile layout and the thin JS player bridge, before
   yt.nazuaf.com is pointed at the new Rust build on Cloudflare Pages.
+- **README gate (Zan, 22 Dec 2026):** do not replace the repository
+  README during the port. It is rewritten in the final phase (phase 8),
+  only after the Rust build works normally and is verified in a real
+  browser, and it must cover the Tauri 2 + Leptos/WASM target, the thin
+  JS bridge, build and run instructions, AGPL-3.0-or-later, and the
+  OpenTubeX/FreeTube fork origin.
