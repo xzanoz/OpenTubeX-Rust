@@ -8,6 +8,13 @@
 //! test for this component; the tests below follow the source
 //! branches.
 
+/// `settingsSubpageKey` from
+/// `src/renderer/components/FtSettingsSubpage/settingsSubpage.js`:
+/// the description of the unique `Symbol('settingsSubpage')`
+/// injection key. Identity stays with the caller, which owns the
+/// actual symbol; only the description is data.
+pub const SETTINGS_SUBPAGE_KEY_DESCRIPTION: &str = "settingsSubpage";
+
 pub const DEFAULT_GROW_WITH_CONTENT: bool = false;
 pub const DEFAULT_FLUSH: bool = false;
 pub const CLOSE_EVENT: &str = "close";
