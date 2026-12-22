@@ -8,6 +8,11 @@
 //! source. Primary keys keep strings and numbers as native SQLite
 //! values, so `'5'` and `5` stay distinct like in NeDB.
 
+pub mod children;
+pub mod crud;
+pub mod legacy;
+pub mod query;
+
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
@@ -216,6 +221,40 @@ impl DocStore {
             params![key, value],
         )?;
         Ok(())
+    }
+    /// Every stored document with its id, in storage order.
+    pub fn all_docs(&self) -> Result<Vec<(DocId, Doc)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, data, has_children FROM docs")?;
+        let rows = stmt.query_map([], |row| {
+            let id = match row.get_ref(0)? {
+                rusqlite::types::ValueRef::Text(text) => {
+                    DocId::Text(String::from_utf8_lossy(text).into_owned())
+                }
+                rusqlite::types::ValueRef::Integer(number) => DocId::Number(number as f64),
+                rusqlite::types::ValueRef::Real(number) => DocId::Number(number),
+                _ => {
+                    return Err(rusqlite::Error::InvalidColumnType(
+                        0,
+                        "id".to_owned(),
+                        rusqlite::types::Type::Blob,
+                    ))
+                }
+            };
+            Ok((
+                id,
+                Doc {
+                    data: row.get(1)?,
+                    has_children: row.get::<_, i64>(2)? != 0,
+                },
+            ))
+        })?;
+        let mut docs = Vec::new();
+        for row in rows {
+            docs.push(row?);
+        }
+        Ok(docs)
     }
 }
 
