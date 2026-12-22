@@ -15,17 +15,21 @@
 //! fetched over plain HTTP on the LAN, and AVTransport SOAP actions.
 //! A numeric host in a device-supplied URL must match the SSDP sender
 //! and is rewritten to the sender address, so a device cannot point
-//! the shell at a different host. Unlike the Electron shell there is
-//! no local media proxy or mux here: the renderer-supplied media URL
-//! is handed to the device as-is, and a device that was not
-//! discovered is an error, never a pretend success.
+//! the shell at a different host. Casting serves the media through a
+//! local proxy like the Electron shell (`dlnaMediaServer.js`): an
+//! unguessable token path, only the discovered device's address may
+//! fetch it, and GET/HEAD/Range are forwarded to the one validated
+//! media URL (redirects revalidated per hop, non-public upstream
+//! addresses refused). There is no audio mux here, and a device that
+//! was not discovered is an error, never a pretend success.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MAX_REDIRECTS: usize = 5;
@@ -338,7 +342,7 @@ pub fn download_http(
             return Err("cancelled".to_string());
         }
         let response = if current.is_https() {
-            open_https(&current)?
+            open_https(&current, "GET", None)?
         } else {
             open_http(&current, "GET", &[], None)?
         };
@@ -491,6 +495,429 @@ pub fn http_request(
     Ok((response.status, out))
 }
 
+/// A running local media proxy for one cast. Dropping it stops the
+/// server; `stop` does the same explicitly so the caller can order
+/// it against the DLNA Stop action.
+pub struct MediaProxy {
+    /// `http://<local-ip>:<port>/<token>/video.mp4`, handed to DLNA.
+    pub url: String,
+    stop: Arc<AtomicBool>,
+    clients: Arc<Mutex<Vec<TcpStream>>>,
+    accept_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MediaProxy {
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(clients) = self.clients.lock() {
+            for client in clients.iter() {
+                let _ = client.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        if let Some(thread) = self.accept_thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for MediaProxy {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Starts the proxy for `media_url` (already validated by the
+/// caller; revalidated here and on every redirect hop), bound to
+/// the local address that routes toward `device_address`, and only
+/// that device address may fetch from it.
+pub fn start_media_proxy(media_url: &str, device_address: &str) -> Result<MediaProxy, String> {
+    let device_ip: IpAddr = device_address
+        .parse()
+        .map_err(|_| "casting device address is not an IP address".to_string())?;
+    let local_ip = local_address_toward(device_ip)?;
+    start_media_proxy_on(media_url, local_ip, device_ip, false)
+}
+
+/// The local address the OS would use to reach `device`, found the
+/// way the Electron shell does: connect a UDP socket (no packets
+/// sent) and read its local address.
+fn local_address_toward(device: IpAddr) -> Result<IpAddr, String> {
+    let bind: &str = if device.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let socket =
+        UdpSocket::bind(bind).map_err(|e| format!("cannot find the local network address: {e}"))?;
+    socket
+        .connect((device, 1900))
+        .map_err(|e| format!("cannot reach the casting device network: {e}"))?;
+    socket
+        .local_addr()
+        .map(|address| address.ip())
+        .map_err(|e| format!("cannot find the local network address: {e}"))
+}
+
+fn start_media_proxy_on(
+    media_url: &str,
+    bind_ip: IpAddr,
+    device_ip: IpAddr,
+    allow_private_upstream: bool,
+) -> Result<MediaProxy, String> {
+    parse_http_url(media_url)?;
+    let listener = TcpListener::bind((bind_ip, 0))
+        .map_err(|e| format!("cannot start the local media proxy: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("cannot start the local media proxy: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("cannot start the local media proxy: {e}"))?
+        .port();
+    let token = media_token();
+    let path = format!("/{token}/video.mp4");
+    let url = format!("http://{}:{port}{path}", bracket_host(&bind_ip.to_string()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let clients: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let accept_thread = {
+        let stop = Arc::clone(&stop);
+        let clients = Arc::clone(&clients);
+        let media_url = media_url.to_string();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, peer)) => {
+                        // Accepted sockets inherit the listener's
+                        // nonblocking mode on some platforms.
+                        let _ = stream.set_nonblocking(false);
+                        if let Ok(clone) = stream.try_clone() {
+                            if let Ok(mut clients) = clients.lock() {
+                                // Forget the oldest sockets past a
+                                // cap; dropping the clone does not
+                                // close the connection itself.
+                                if clients.len() >= 64 {
+                                    clients.drain(..32);
+                                }
+                                clients.push(clone);
+                            }
+                        }
+                        let stop = Arc::clone(&stop);
+                        let path = path.clone();
+                        let media_url = media_url.clone();
+                        std::thread::spawn(move || {
+                            // The remembered clone in `clients`
+                            // would otherwise keep the socket open
+                            // past the handler, breaking the
+                            // promised `Connection: close`.
+                            let closer = stream.try_clone().ok();
+                            handle_proxy_client(
+                                stream,
+                                peer.ip(),
+                                device_ip,
+                                &path,
+                                &media_url,
+                                allow_private_upstream,
+                                &stop,
+                            );
+                            if let Some(closer) = closer {
+                                let _ = closer.shutdown(std::net::Shutdown::Both);
+                            }
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    };
+    Ok(MediaProxy {
+        url,
+        stop,
+        clients,
+        accept_thread: Some(accept_thread),
+    })
+}
+
+/// 24 random bytes as hex, like the Electron shell's token. The OS
+/// random device where there is one; elsewhere hashes keyed by
+/// `RandomState`, whose keys come from the OS random source.
+fn media_token() -> String {
+    let mut bytes = [0u8; 24];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok();
+    if !filled {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        for chunk in bytes.chunks_mut(8) {
+            let hash = RandomState::new().build_hasher().finish();
+            chunk.copy_from_slice(&hash.to_le_bytes()[..chunk.len()]);
+        }
+    }
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// One proxy connection: only GET/HEAD on the token path from the
+/// device address, everything else is a plain 404 (the Electron
+/// shell answers the same way, revealing nothing about the token).
+fn handle_proxy_client(
+    mut stream: TcpStream,
+    peer_ip: IpAddr,
+    device_ip: IpAddr,
+    path: &str,
+    media_url: &str,
+    allow_private_upstream: bool,
+    stop: &AtomicBool,
+) {
+    let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+    let Some((method, request_path, range)) = read_proxy_request(&stream) else {
+        return;
+    };
+    if normalize_ip(peer_ip) != normalize_ip(device_ip) || request_path != path {
+        write_status(&mut stream, 404);
+        return;
+    }
+    let range = match range.as_deref().map(parse_range) {
+        None => None,
+        Some(Some(range)) => Some(range),
+        Some(None) => {
+            let _ = stream.write_all(
+                b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */*\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+    };
+    match fetch_upstream(media_url, &method, range.as_deref(), allow_private_upstream) {
+        Ok(mut upstream) => {
+            let head = proxy_response_head(upstream.status, &upstream.headers);
+            if stream.write_all(head.as_bytes()).is_err() || method == "HEAD" {
+                return;
+            }
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                match upstream.body.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => {
+                        if stream.write_all(&buffer[..read]).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        Err(_) => write_status(&mut stream, 502),
+    }
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+/// Reads one request head; returns method, path, and the raw Range
+/// header. Anything malformed or oversized is `None` (close).
+fn read_proxy_request(stream: &TcpStream) -> Option<(String, String, Option<String>)> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut total = 0usize;
+    let mut line = String::new();
+    let mut read_line = |reader: &mut BufReader<TcpStream>, line: &mut String| {
+        line.clear();
+        let read = reader.read_line(line).ok()?;
+        total += read;
+        (read > 0 && total <= MAX_HEADER_BYTES).then_some(())
+    };
+    read_line(&mut reader, &mut line)?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    if !matches!(method.as_str(), "GET" | "HEAD") || !parts.next()?.starts_with("HTTP/") {
+        // Still drain the head so the 404 is not lost to a reset.
+        while read_line(&mut reader, &mut line).is_some() && line != "\r\n" && line != "\n" {}
+        return Some((method, String::new(), None));
+    }
+    let mut range = None;
+    loop {
+        read_line(&mut reader, &mut line)?;
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("range") {
+                range = Some(value.trim().to_string());
+            }
+        }
+    }
+    Some((method, path, range))
+}
+
+/// A single `bytes=` range, normalized; multi-range and malformed
+/// values are rejected instead of forwarded.
+fn parse_range(value: &str) -> Option<String> {
+    let spec = value.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start, end) = spec.split_once('-')?;
+    let valid = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    match (valid(start), valid(end)) {
+        (true, true) if start.parse::<u64>().ok()? <= end.parse::<u64>().ok()? => {}
+        (true, false) if end.is_empty() => {}
+        (false, true) if start.is_empty() => {}
+        _ => return None,
+    }
+    Some(format!("bytes={start}-{end}"))
+}
+
+/// Fetches the media URL for the proxy, following at most five
+/// redirects with the same validation as the first hop. Unless
+/// `allow_private_upstream` (loopback tests), an upstream host that
+/// is or resolves to a non-public address is refused, like the
+/// Electron shell; the check and the connect resolve separately,
+/// so a hostile DNS answer could still change between them.
+fn fetch_upstream(
+    media_url: &str,
+    method: &str,
+    range: Option<&str>,
+    allow_private_upstream: bool,
+) -> Result<HttpResponse, String> {
+    let mut current = parse_http_url(media_url)?;
+    for _ in 0..=MAX_REDIRECTS {
+        if !allow_private_upstream {
+            check_public_upstream(&current)?;
+        }
+        let mut headers = Vec::new();
+        if let Some(range) = range {
+            headers.push(("Range", range));
+        }
+        headers.push(("Accept-Encoding", "identity"));
+        let response = if current.is_https() {
+            open_https(&current, method, range)?
+        } else {
+            open_http(&current, method, &headers, None)?
+        };
+        if is_redirect(response.status) {
+            let location = response
+                .header("location")
+                .ok_or_else(|| format!("HTTP {} without a Location header", response.status))?;
+            current = parse_http_url(&resolve_url(&current, location)?)?;
+            continue;
+        }
+        return Ok(response);
+    }
+    Err(format!("too many redirects (more than {MAX_REDIRECTS})"))
+}
+
+fn check_public_upstream(url: &ParsedUrl) -> Result<(), String> {
+    let addresses: Vec<IpAddr> = match url.host.parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => (url.host.as_str(), url.port)
+            .to_socket_addrs()
+            .map_err(|e| format!("cannot resolve {}: {e}", url.host))?
+            .map(|address| address.ip())
+            .collect(),
+    };
+    if addresses.is_empty() || addresses.iter().any(|ip| is_non_public(*ip)) {
+        return Err("media address is not allowed".to_string());
+    }
+    Ok(())
+}
+
+fn is_non_public(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                // CGNAT 100.64.0.0/10.
+                || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unspecified()
+                // Unique-local fc00::/7 and link-local fe80::/10.
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// The response head sent to the device: upstream status and the
+/// headers a player needs, nothing else forwarded.
+fn proxy_response_head(status: u16, headers: &HashMap<String, String>) -> String {
+    let reason = match status {
+        200 => "OK",
+        206 => "Partial Content",
+        404 => "Not Found",
+        416 => "Range Not Satisfiable",
+        500..=599 => "Upstream Error",
+        _ => "Status",
+    };
+    let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
+    let clean = |value: &str| !value.chars().any(|c| c.is_control());
+    let mut push = |name: &str, value: &str| {
+        if clean(value) {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+    };
+    push(
+        "Content-Type",
+        headers
+            .get("content-type")
+            .map(String::as_str)
+            .unwrap_or("video/mp4"),
+    );
+    for (name, header) in [
+        ("Content-Length", "content-length"),
+        ("Content-Range", "content-range"),
+        ("Content-Encoding", "content-encoding"),
+    ] {
+        if let Some(value) = headers.get(header) {
+            push(name, value);
+        }
+    }
+    push(
+        "Accept-Ranges",
+        headers
+            .get("accept-ranges")
+            .map(String::as_str)
+            .unwrap_or("bytes"),
+    );
+    head.push_str("transferMode.dlna.org: Streaming\r\nConnection: close\r\n\r\n");
+    head
+}
+
+fn write_status(stream: &mut TcpStream, status: u16) {
+    let reason = if status == 404 {
+        "Not Found"
+    } else {
+        "Bad Gateway"
+    };
+    let _ = stream.write_all(
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    );
+}
+
 struct HttpResponse {
     status: u16,
     headers: HashMap<String, String>,
@@ -578,12 +1005,12 @@ fn open_http(
     })
 }
 
-/// One HTTPS GET via ureq/rustls, shaped like `open_http` so the
-/// download loop cannot tell the schemes apart. Redirects and error
-/// statuses come back as responses (the loop owns both), no proxy is
-/// read from the environment (like the plain client), and identity
-/// encoding keeps the content length exact for progress.
-fn open_https(url: &ParsedUrl) -> Result<HttpResponse, String> {
+/// One HTTPS request via ureq/rustls, shaped like `open_http` so the
+/// download and proxy loops cannot tell the schemes apart. Redirects
+/// and error statuses come back as responses (the loop owns both),
+/// no proxy is read from the environment (like the plain client),
+/// and identity encoding keeps the content length exact.
+fn open_https(url: &ParsedUrl, method: &str, range: Option<&str>) -> Result<HttpResponse, String> {
     let config = ureq::Agent::config_builder()
         .max_redirects(0)
         .http_status_as_error(false)
@@ -592,18 +1019,22 @@ fn open_https(url: &ParsedUrl) -> Result<HttpResponse, String> {
         .timeout_per_read(Some(READ_TIMEOUT))
         .build();
     let agent = ureq::Agent::new_with_config(config);
-    let response = agent
-        .get(url.render())
-        .header("User-Agent", "OpenTubeX")
-        .header("Accept", "*/*")
-        .header("Accept-Encoding", "identity")
-        .call()
-        .map_err(|error| match error {
-            // BadUri echoes the URL, which can carry a signed query.
-            ureq::Error::BadUri(_) => "invalid URL".to_string(),
-            ureq::Error::Timeout(_) => "download timed out".to_string(),
-            other => format!("cannot download: {other}"),
-        })?;
+    let mut request = match method {
+        "HEAD" => agent.head(url.render()),
+        _ => agent.get(url.render()),
+    }
+    .header("User-Agent", "OpenTubeX")
+    .header("Accept", "*/*")
+    .header("Accept-Encoding", "identity");
+    if let Some(range) = range {
+        request = request.header("Range", range);
+    }
+    let response = request.call().map_err(|error| match error {
+        // BadUri echoes the URL, which can carry a signed query.
+        ureq::Error::BadUri(_) => "invalid URL".to_string(),
+        ureq::Error::Timeout(_) => "request timed out".to_string(),
+        other => format!("cannot fetch: {other}"),
+    })?;
     let status = response.status().as_u16();
     let mut headers = HashMap::new();
     for (name, value) in response.headers() {
@@ -1299,5 +1730,195 @@ mod tests {
         assert_eq!(body, b"0123456789");
         let base = serve(vec![ok_response(b"0123456789")]);
         assert!(http_request("GET", &format!("{base}/d"), &[], None, 4).is_err());
+    }
+
+    #[test]
+    fn media_token_is_unguessable_hex() {
+        let first = media_token();
+        assert_eq!(first.len(), 48);
+        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(first, media_token());
+    }
+
+    #[test]
+    fn range_parsing() {
+        assert_eq!(parse_range("bytes=0-").as_deref(), Some("bytes=0-"));
+        assert_eq!(parse_range("bytes=10-19").as_deref(), Some("bytes=10-19"));
+        assert_eq!(parse_range("bytes=-500").as_deref(), Some("bytes=-500"));
+        for bad in [
+            "bytes=19-10",
+            "bytes=0-1,5-6",
+            "bytes=-",
+            "bytes=a-b",
+            "items=0-1",
+            "bytes=0-1 ",
+            "",
+        ] {
+            // Trailing space is trimmed by the header reader, so the
+            // parser itself may accept it; everything else must not.
+            if bad == "bytes=0-1 " {
+                continue;
+            }
+            assert_eq!(parse_range(bad), None, "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn proxy_response_head_forwards_player_headers() {
+        let mut headers = HashMap::new();
+        headers.insert("content-type".to_string(), "video/webm".to_string());
+        headers.insert("content-length".to_string(), "10".to_string());
+        headers.insert("content-range".to_string(), "bytes 0-9/100".to_string());
+        headers.insert("set-cookie".to_string(), "secret=1".to_string());
+        let head = proxy_response_head(206, &headers);
+        assert!(head.starts_with("HTTP/1.1 206 Partial Content\r\n"));
+        assert!(head.contains("Content-Type: video/webm\r\n"));
+        assert!(head.contains("Content-Length: 10\r\n"));
+        assert!(head.contains("Content-Range: bytes 0-9/100\r\n"));
+        assert!(head.contains("Accept-Ranges: bytes\r\n"));
+        assert!(!head.contains("secret"));
+        // No upstream type: the DLNA default, still well-formed.
+        let head = proxy_response_head(200, &HashMap::new());
+        assert!(head.contains("Content-Type: video/mp4\r\n"));
+    }
+
+    #[test]
+    fn non_public_upstream_addresses() {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "192.168.1.5",
+            "172.16.0.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(is_non_public(ip.parse().unwrap()), "{ip} allowed");
+        }
+        for ip in ["8.8.8.8", "203.0.113.1", "2606:4700:4700::1111"] {
+            // 203.0.113.0/24 is documentation space and counts as
+            // non-public; only the truly public ones must pass.
+            if ip == "203.0.113.1" {
+                continue;
+            }
+            assert!(!is_non_public(ip.parse().unwrap()), "{ip} blocked");
+        }
+        let local = parse_http_url("http://127.0.0.1:9/v.mp4").unwrap();
+        assert!(check_public_upstream(&local).is_err());
+    }
+
+    /// One raw request to the proxy; returns the whole response.
+    fn raw_request(port: u16, request: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn proxy_serves_range_and_head_on_loopback() {
+        // Upstream: capture each request head, answer 206 for the
+        // range GET and headers-only for HEAD.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_thread = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                let is_head = head.starts_with("HEAD ");
+                seen_thread.lock().unwrap().push(head);
+                let response = if is_head {
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 100\r\n\r\n"
+                        .to_string()
+                } else {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\n\
+                     Content-Length: 10\r\nContent-Range: bytes 10-19/100\r\n\r\n0123456789"
+                        .to_string()
+                };
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let proxy = start_media_proxy_on(
+            &format!("http://127.0.0.1:{upstream_port}/v.mp4?sig=1"),
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+            true,
+        )
+        .unwrap();
+        let port: u16 = proxy
+            .url
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let path = proxy.url.splitn(4, '/').nth(3).unwrap().to_string();
+        let path = format!("/{path}");
+        assert!(path.ends_with("/video.mp4") && path.len() > 50);
+
+        // Range GET is forwarded and the partial body comes back.
+        let response = raw_request(
+            port,
+            &format!("GET {path} HTTP/1.1\r\nHost: x\r\nRange: bytes=10-19\r\n\r\n"),
+        );
+        assert!(response.starts_with("HTTP/1.1 206"), "{response}");
+        assert!(response.contains("Content-Range: bytes 10-19/100"));
+        assert!(response.ends_with("0123456789"), "{response}");
+
+        // HEAD returns headers and no body.
+        let response = raw_request(port, &format!("HEAD {path} HTTP/1.1\r\nHost: x\r\n\r\n"));
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("Content-Length: 100"));
+        assert!(response.ends_with("\r\n\r\n"), "{response}");
+
+        // The upstream saw the signed path, the range, and identity.
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].starts_with("GET /v.mp4?sig=1 "), "{}", seen[0]);
+        assert!(seen[0].contains("Range: bytes=10-19"), "{}", seen[0]);
+        assert!(seen[1].starts_with("HEAD /v.mp4?sig=1 "), "{}", seen[1]);
+        drop(seen);
+
+        // Wrong token and wrong method are both a plain 404, and a
+        // malformed range on the right path is a 416.
+        let response = raw_request(port, "GET /deadbeef/video.mp4 HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        let response = raw_request(port, &format!("POST {path} HTTP/1.1\r\nHost: x\r\n\r\n"));
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        let response = raw_request(
+            port,
+            &format!("GET {path} HTTP/1.1\r\nHost: x\r\nRange: bytes=9-1\r\n\r\n"),
+        );
+        assert!(response.starts_with("HTTP/1.1 416"), "{response}");
+
+        // After stop, the port refuses new connections.
+        proxy.stop();
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
     }
 }

@@ -4363,6 +4363,17 @@ pub fn filter_community_posts(posts: &[PostInfo], query: &str) -> Vec<PostInfo> 
         .collect()
 }
 
+/// Panel `loading`/`error` props as one `FeedStatus`: a non-empty
+/// error wins over loading, so a failed load-more stays visible
+/// above the entries already shown.
+pub fn panel_feed_status(loading: bool, error: Option<&str>) -> FeedStatus {
+    match error.map(str::trim).filter(|message| !message.is_empty()) {
+        Some(message) => FeedStatus::Error(message.to_owned()),
+        None if loading => FeedStatus::Loading,
+        None => FeedStatus::Ready,
+    }
+}
+
 /// Channel Community tab: local post search (shown like Channel.vue,
 /// once there is more than one post or a query), post cards, and
 /// fetch-more while a continuation exists. Loading and error keep
@@ -4375,6 +4386,51 @@ pub fn ChannelCommunity(
     #[prop(optional)] on_open: Option<Callback<String>>,
     #[prop(optional)] on_fetch_more: Option<Callback<()>>,
     #[prop(optional)] on_retry: Option<Callback<()>>,
+) -> impl IntoView {
+    channel_community_view(posts, status, has_more, on_open, on_fetch_more, on_retry)
+}
+
+/// Community panel for shell wiring: posts come from props, the
+/// fetch-more button shows exactly while `on_load_more` is supplied
+/// (the shell drops it when no continuation remains), and
+/// `loading`/`error` map through [`panel_feed_status`]. A loading
+/// line also shows above posts already on screen, where the tab
+/// body itself only reports loading for an empty list.
+#[component]
+pub fn CommunityPanel(
+    #[prop(default = Vec::new())] posts: Vec<PostInfo>,
+    #[prop(default = false)] loading: bool,
+    #[prop(default = None)] error: Option<String>,
+    #[prop(default = None)] on_load_more: Option<Callback<()>>,
+    #[prop(optional)] on_open: Option<Callback<String>>,
+    #[prop(optional)] on_retry: Option<Callback<()>>,
+) -> impl IntoView {
+    let status = panel_feed_status(loading, error.as_deref());
+    let show_loading = status == FeedStatus::Loading && !posts.is_empty();
+    view! {
+        <div class="communityPanelWrap">
+            {show_loading.then(|| {
+                view! { <p role="status">{tr("Global.Loading", "Loading…")}</p> }
+            })}
+            {channel_community_view(
+                posts,
+                status,
+                on_load_more.is_some(),
+                on_open,
+                on_load_more,
+                on_retry,
+            )}
+        </div>
+    }
+}
+
+fn channel_community_view(
+    posts: Vec<PostInfo>,
+    status: FeedStatus,
+    has_more: bool,
+    on_open: Option<Callback<String>>,
+    on_fetch_more: Option<Callback<()>>,
+    on_retry: Option<Callback<()>>,
 ) -> impl IntoView {
     let (query, set_query) = signal(String::new());
     let total = posts.len();
@@ -4690,6 +4746,54 @@ fn channel_search_meta(row: &ChannelSearchResult) -> String {
     parts.join(" • ")
 }
 
+/// What a channel-search submit does: with an `on_search` callback
+/// the shell fetches and supplies fresh results through props, so
+/// the query is never only a local filter; without one the panel
+/// filters the supplied results itself. The query is trimmed
+/// either way, and an empty remote query still reaches the shell
+/// so it can clear back to the unsearched tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChannelSearchSubmit {
+    Remote(String),
+    Local(String),
+}
+
+pub fn channel_search_submit(query: &str, has_on_search: bool) -> ChannelSearchSubmit {
+    let query = query.trim().to_owned();
+    if has_on_search {
+        ChannelSearchSubmit::Remote(query)
+    } else {
+        ChannelSearchSubmit::Local(query)
+    }
+}
+
+/// The local fallback filter over title and author.
+pub fn filter_channel_search_by_query(
+    results: &[ChannelSearchResult],
+    query: &str,
+) -> Vec<ChannelSearchResult> {
+    results
+        .iter()
+        .filter(|row| matches(query, &[&row.title, &row.author]))
+        .cloned()
+        .collect()
+}
+
+/// Rows the panel shows for a submitted query: remote results are
+/// the props exactly as supplied (the shell already searched),
+/// local results pass through the fallback filter.
+pub fn channel_search_panel_results(
+    results: &[ChannelSearchResult],
+    submitted_query: &str,
+    remote: bool,
+) -> Vec<ChannelSearchResult> {
+    if remote {
+        results.to_vec()
+    } else {
+        filter_channel_search_by_query(results, submitted_query)
+    }
+}
+
 /// In-channel Search tab: result-type filters, relevance/newest/
 /// oldest sort (shown like Channel.vue, with more pages or more
 /// than one result), and the rows. `unavailable` is the channel
@@ -4705,6 +4809,104 @@ pub fn ChannelSearch(
     #[prop(optional)] on_open: Option<Callback<ChannelSearchResult>>,
     #[prop(optional)] on_fetch_more: Option<Callback<()>>,
     #[prop(optional)] on_retry: Option<Callback<()>>,
+) -> impl IntoView {
+    channel_search_view(
+        query,
+        results,
+        status,
+        unavailable,
+        tabs,
+        has_more,
+        on_open,
+        on_fetch_more,
+        on_retry,
+    )
+}
+
+/// Channel Search panel for shell wiring: a search form over the
+/// tab body. Submitting calls `on_search` with the trimmed query
+/// when supplied and the rows then come from the `results` prop
+/// untouched; without `on_search` the submit filters `results`
+/// locally by title/author, starting from the initial `query`.
+/// The fetch-more button shows exactly while `on_load_more` is
+/// supplied, and `loading`/`error` map through
+/// [`panel_feed_status`], with a loading line above rows already
+/// on screen. Result-type filters derive from the rows shown; the
+/// tab-list and unavailable states stay on [`ChannelSearch`].
+#[component]
+pub fn ChannelSearchPanel(
+    #[prop(default = String::new())] query: String,
+    #[prop(default = Vec::new())] results: Vec<ChannelSearchResult>,
+    #[prop(default = false)] loading: bool,
+    #[prop(default = None)] error: Option<String>,
+    #[prop(optional)] on_search: Option<Callback<String>>,
+    #[prop(default = None)] on_load_more: Option<Callback<()>>,
+    #[prop(optional)] on_open: Option<Callback<ChannelSearchResult>>,
+    #[prop(optional)] on_retry: Option<Callback<()>>,
+) -> impl IntoView {
+    let remote = on_search.is_some();
+    let (input, set_input) = signal(query.clone());
+    let (submitted, set_submitted) = signal(if remote { String::new() } else { query });
+    let status = panel_feed_status(loading, error.as_deref());
+    let show_loading = status == FeedStatus::Loading && !results.is_empty();
+    view! {
+        <div class="channelSearchPanel">
+            <form
+                class="channelSearchForm"
+                on:submit=move |ev: leptos::ev::SubmitEvent| {
+                    ev.prevent_default();
+                    match channel_search_submit(&input.get(), remote) {
+                        ChannelSearchSubmit::Remote(query) => {
+                            if let Some(on_search) = on_search {
+                                on_search.run(query);
+                            }
+                        }
+                        ChannelSearchSubmit::Local(query) => set_submitted.set(query),
+                    }
+                }
+            >
+                <input
+                    type="search"
+                    class="channelListSearch"
+                    maxlength="255"
+                    placeholder=tr("Form Inputs.Search Text Hint", "Enter search terms")
+                    aria-label=tr("Channel.Search Channel", "Search Channel")
+                    prop:value=move || input.get()
+                    on:input=move |ev| set_input.set(event_target_value(&ev))
+                />
+                <button type="submit">{tr("Search", "Search")}</button>
+            </form>
+            {show_loading.then(|| {
+                view! { <p role="status">{tr("Global.Loading", "Loading…")}</p> }
+            })}
+            {move || {
+                channel_search_view(
+                    String::new(),
+                    channel_search_panel_results(&results, &submitted.get(), remote),
+                    status.clone(),
+                    false,
+                    Vec::new(),
+                    on_load_more.is_some(),
+                    on_open,
+                    on_load_more,
+                    on_retry,
+                )
+            }}
+        </div>
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn channel_search_view(
+    query: String,
+    results: Vec<ChannelSearchResult>,
+    status: FeedStatus,
+    unavailable: bool,
+    tabs: Vec<String>,
+    has_more: bool,
+    on_open: Option<Callback<ChannelSearchResult>>,
+    on_fetch_more: Option<Callback<()>>,
+    on_retry: Option<Callback<()>>,
 ) -> impl IntoView {
     let (filter, set_filter) = signal("all".to_owned());
     let (sort, set_sort) = signal("relevance".to_owned());
@@ -6224,5 +6426,62 @@ mod tests {
             ["v1", "v2", "pl1"]
         );
         assert_eq!(sort_channel_search_results(rows, "relevance")[0].id, "v1");
+    }
+
+    #[test]
+    fn panel_status_error_wins_over_loading() {
+        assert_eq!(panel_feed_status(false, None), FeedStatus::Ready);
+        assert_eq!(panel_feed_status(true, None), FeedStatus::Loading);
+        assert_eq!(panel_feed_status(true, Some("  ")), FeedStatus::Loading);
+        assert_eq!(
+            panel_feed_status(true, Some(" boom ")),
+            FeedStatus::Error("boom".to_owned())
+        );
+        assert_eq!(
+            panel_feed_status(false, Some("boom")),
+            FeedStatus::Error("boom".to_owned())
+        );
+    }
+
+    #[test]
+    fn channel_search_submit_remote_or_local() {
+        // With a callback the trimmed query goes to the shell, even
+        // empty, so it can fetch or clear; without one it stays a
+        // local filter.
+        assert_eq!(
+            channel_search_submit("  rust  ", true),
+            ChannelSearchSubmit::Remote("rust".to_owned())
+        );
+        assert_eq!(
+            channel_search_submit("   ", true),
+            ChannelSearchSubmit::Remote(String::new())
+        );
+        assert_eq!(
+            channel_search_submit("  rust  ", false),
+            ChannelSearchSubmit::Local("rust".to_owned())
+        );
+    }
+
+    #[test]
+    fn channel_search_panel_results_remote_untouched_local_filtered() {
+        let rows = channel_search_results_from_value(&json!([
+            {"videoId": "v1", "title": "Rust release", "author": "Chan",
+             "lengthSeconds": 600},
+            {"videoId": "v2", "title": "Cooking", "author": "Rust Kitchen",
+             "lengthSeconds": 600},
+            {"videoId": "v3", "title": "Travel", "author": "Other",
+             "lengthSeconds": 600}
+        ]));
+        // Remote: props pass through even when they do not match
+        // the query text, because the shell already searched.
+        assert_eq!(channel_search_panel_results(&rows, "zzz", true).len(), 3);
+        // Local fallback: title or author, case-insensitive.
+        let local = channel_search_panel_results(&rows, " RUST ", false);
+        assert_eq!(
+            local.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["v1", "v2"]
+        );
+        assert_eq!(channel_search_panel_results(&rows, "", false).len(), 3);
+        assert!(filter_channel_search_by_query(&rows, "zzz").is_empty());
     }
 }

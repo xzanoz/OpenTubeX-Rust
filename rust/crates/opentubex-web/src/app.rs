@@ -11,10 +11,16 @@
 //! [`crate::data::route_api_urls`]. Each shows loading, error, and
 //! empty states instead of invented content; the last fetched
 //! route is cached so re-renders and subscribe toggles do not
-//! refetch. Paginated routes (channel tabs by continuation,
-//! search and playlist by page number) keep their merged items
-//! and next-page marker in that cache and offer Load more; a
-//! failed next page keeps the items already shown. The chosen
+//! refetch. Paginated routes (channel tabs and watch comments by
+//! continuation, search, playlist, and hashtag by page number)
+//! keep their merged items and next-page marker in that cache and
+//! offer Load more; a failed next page keeps the items already
+//! shown. Watch comments fetch in their own cache under the video,
+//! so a comments failure never takes the video down with it. The
+//! shell allowlist also covers hashtag, community, channel search,
+//! and comments. Settings
+//! loads the public instance list through the same web fetch when
+//! its Advanced panel first shows. The chosen
 //! locale's real YAML is fetched from
 //! `static/locales/` in the background at startup and again
 //! whenever `currentLocale` changes in Settings, and swapped in
@@ -33,21 +39,30 @@
 use leptos::prelude::*;
 use serde_json::{json, Value};
 
-use crate::data::{
-    continuation_from_document, invidious_instance, merge_page_items, next_page_url, page_items,
-    paged_route_url, parse_route, AppData, Route,
-};
+#[cfg(any(target_arch = "wasm32", test))]
+use crate::data::comments_first_page_url;
 #[cfg(target_arch = "wasm32")]
-use crate::data::{merge_route_documents, route_api_urls};
+use crate::data::merge_route_documents;
+#[cfg(any(target_arch = "wasm32", test))]
+use crate::data::route_api_urls;
+use crate::data::{
+    channel_search_url, comments_next_page_url, continuation_from_document, invidious_instance,
+    merge_page_items, next_page_url, page_items, paged_route_url, parse_route, AppData, Route,
+};
 use crate::screens::extra::{
-    date_key, normalize_timestamp_notes, stats_from_value, About, AboutInfo, Hashtag, HashtagInfo,
-    Popular, Post, PostStatus, RemovedVideos, Stats, TimestampNotes, Trending,
+    channel_search_results_from_value, community_page_from_value, date_key, normalize_hashtag,
+    normalize_timestamp_notes, stats_from_value, videos_from_value, About, AboutInfo,
+    ChannelCommunity, ChannelSearchPanel, ChannelSearchResult, Hashtag, HashtagInfo, Popular, Post,
+    PostInfo, PostStatus, RemovedVideos, Stats, TimestampNotes, Trending,
 };
 use crate::screens::home::{FeedStatus, Home, Subscriptions};
 use crate::screens::library::{History, SubscribedChannels, UserPlaylists};
+#[cfg(target_arch = "wasm32")]
+use crate::screens::misc::INVIDIOUS_INSTANCES_URL;
 use crate::screens::misc::{
-    playlist_from_value, search_results_from_value, ChannelHeader, ChannelInfo, PlaylistHeader,
-    PlaylistList, SearchKind, SearchResults, SettingDef, Settings, VideoRow, WatchInfo, WatchShell,
+    playlist_from_value, search_results_from_value, ChannelHeader, ChannelInfo,
+    InvidiousInstancesState, PlaylistHeader, PlaylistList, SearchKind, SearchResults, SettingDef,
+    Settings, VideoRow, WatchInfo, WatchShell,
 };
 
 /// Top-level screens the shell can show, one per route kind plus
@@ -304,11 +319,12 @@ struct RoutePage {
 
 /// Pagination state for a route's first document. Channel tabs
 /// page by the continuation [`crate::data::merge_route_documents`]
-/// preserved on the merged document; search and playlist page by
-/// number, stopping at the playlist's `videoCount` when it says
-/// the first page already holds everything. Watch (comments are
-/// not fetched yet), hashtag (no first fetch yet), channel home
-/// and about have no next page here.
+/// preserved on the merged document; search, playlist, and hashtag
+/// page by number, stopping at the playlist's `videoCount` when it
+/// says the first page already holds everything. A watch document
+/// here is the comments document (the video itself has its own
+/// cache entry), paging by its continuation. Channel home and
+/// about have no next page here.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn initial_page(route: &Route, doc: Value) -> RoutePage {
     let items: Vec<Value> = match route {
@@ -317,14 +333,20 @@ fn initial_page(route: &Route, doc: Value) -> RoutePage {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default(),
-        Route::Search { .. } | Route::Playlist { .. } => page_items(&doc).to_vec(),
+        Route::Search { .. }
+        | Route::Playlist { .. }
+        | Route::Hashtag { .. }
+        | Route::Watch { .. } => page_items(&doc).to_vec(),
         _ => Vec::new(),
     };
     let next = match route {
         Route::Channel { .. } => continuation_from_document(&doc)
             .filter(|token| next_page_url("", route, token).is_some())
             .map(NextPage::Continuation),
-        Route::Search { .. } if !items.is_empty() => Some(NextPage::Page(2)),
+        Route::Watch { .. } => continuation_from_document(&doc).map(NextPage::Continuation),
+        Route::Search { .. } | Route::Hashtag { .. } if !items.is_empty() => {
+            Some(NextPage::Page(2))
+        }
         Route::Playlist { .. } if !items.is_empty() && !playlist_complete(&doc, items.len()) => {
             Some(NextPage::Page(2))
         }
@@ -384,7 +406,11 @@ fn apply_next_page(page: &mut RoutePage, route: &Route, result: Result<Value, St
     let added = merge_page_items(&mut page.items, page_items(&doc));
     page.next = match &page.next {
         Some(NextPage::Continuation(previous)) if added > 0 => continuation_from_document(&doc)
-            .filter(|token| token != previous && next_page_url("", route, token).is_some())
+            .filter(|token| {
+                token != previous
+                    && next_page_api_url("", route, &NextPage::Continuation(token.clone()))
+                        .is_some()
+            })
             .map(NextPage::Continuation),
         Some(NextPage::Page(number)) if added > 0 => {
             let complete = matches!(route, Route::Playlist { .. })
@@ -397,11 +423,39 @@ fn apply_next_page(page: &mut RoutePage, route: &Route, result: Result<Value, St
 }
 
 /// The API URL of the next page, from the data layer's builders.
+/// Watch pages are its comments, newest first, matching the first
+/// comments fetch.
 fn next_page_api_url(instance: &str, route: &Route, next: &NextPage) -> Option<String> {
-    match next {
-        NextPage::Continuation(token) => next_page_url(instance, route, token),
-        NextPage::Page(number) => paged_route_url(instance, route, *number),
+    match (route, next) {
+        (Route::Watch { id }, NextPage::Continuation(token)) => {
+            comments_next_page_url(instance, id, token, true)
+        }
+        (_, NextPage::Continuation(token)) => next_page_url(instance, route, token),
+        (_, NextPage::Page(number)) => paged_route_url(instance, route, *number),
     }
+}
+
+/// First-page API URLs for a parameterized route.
+#[cfg(any(target_arch = "wasm32", test))]
+fn first_page_urls(instance: &str, route: &Route) -> Vec<String> {
+    route_api_urls(instance, route)
+}
+
+/// First comments page for a video, newest first
+/// (`invidiousGetComments` with an empty continuation).
+#[cfg(any(target_arch = "wasm32", test))]
+fn comments_first_url(instance: &str, video_id: &str) -> String {
+    comments_first_page_url(instance, video_id, true)
+}
+
+/// In-channel search page (`searchInvidiousChannel`).
+fn channel_search_api_url(
+    instance: &str,
+    channel_id: &str,
+    query: &str,
+    page: u32,
+) -> Option<String> {
+    channel_search_url(instance, channel_id, query, page)
 }
 
 /// The shell `invidious_get` path for an API URL this shell
@@ -447,6 +501,299 @@ fn route_fetch(cache: RouteFetchCache, route: &Route, snapshot: &AppData) -> Fet
     FetchState::Loading
 }
 
+/// Comments fetch state for one video, in its own cache so a
+/// comments failure stays under the video. Same keying and
+/// no-refetch rule as [`route_fetch`]; Load more reuses
+/// [`load_more`] with the watch route, whose next page is the
+/// comments continuation.
+fn comments_fetch(cache: RouteFetchCache, video_id: &str, snapshot: &AppData) -> FetchState {
+    let instance = invidious_instance(snapshot);
+    let key = format!(
+        "{}|comments:{video_id}",
+        instance.as_deref().unwrap_or_default()
+    );
+    if let Some((cached_key, state)) = cache.get() {
+        if cached_key == key {
+            return state;
+        }
+    }
+    let Some(instance) = instance else {
+        let state = FetchState::Error(
+            "No Invidious instance is configured. Set defaultInvidiousInstance in Settings."
+                .to_owned(),
+        );
+        cache.set(Some((key, state.clone())));
+        return state;
+    };
+    cache.set(Some((key.clone(), FetchState::Loading)));
+    start_comments_fetch(key, video_id.to_owned(), instance, cache);
+    FetchState::Loading
+}
+
+#[cfg(target_arch = "wasm32")]
+fn start_comments_fetch(key: String, video_id: String, instance: String, cache: RouteFetchCache) {
+    fetch_api_url(
+        instance.clone(),
+        comments_first_url(&instance, &video_id),
+        Box::new(move |result| {
+            if cache
+                .get_untracked()
+                .is_some_and(|(cached_key, _)| cached_key == key)
+            {
+                let route = Route::Watch { id: video_id };
+                cache.set(Some((
+                    key,
+                    match result.and_then(|doc| match doc.get("error") {
+                        Some(Value::String(message)) => Err(message.clone()),
+                        Some(other) => Err(other.to_string()),
+                        None => Ok(doc),
+                    }) {
+                        Ok(doc) => FetchState::Ready(initial_page(&route, doc)),
+                        Err(message) => FetchState::Error(message),
+                    },
+                )));
+            }
+        }),
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn start_comments_fetch(key: String, _video_id: String, _instance: String, cache: RouteFetchCache) {
+    cache.set(Some((
+        key,
+        FetchState::Error(
+            "Fetching needs the browser or the Tauri shell; this host build has neither."
+                .to_owned(),
+        ),
+    )));
+}
+
+/// Fetches the public instance list into the Settings picker
+/// state. [`InvidiousInstancesState::start_loading`] guards
+/// double clicks and the panel's first-show effect; an error
+/// stays until the picker's retry asks again.
+fn load_invidious_instances(state: RwSignal<InvidiousInstancesState>) {
+    let mut start = false;
+    state.update(|state| start = state.start_loading());
+    if !start {
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    fetch_json(
+        INVIDIOUS_INSTANCES_URL.to_owned(),
+        Box::new(move |result| {
+            state.set(InvidiousInstancesState::from_fetch_result(result));
+        }),
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    state.set(InvidiousInstancesState::from_fetch_result(Err(
+        "Fetching needs the browser or the Tauri shell; this host build has neither.".to_owned(),
+    )));
+}
+
+type ChannelSearchCache = RwSignal<Option<(String, String, FetchState)>>;
+
+fn channel_search_key(instance: &str, channel_id: &str, query: &str) -> String {
+    format!("{instance}|channel-search:{channel_id}|{query}")
+}
+
+#[cfg(target_arch = "wasm32")]
+fn channel_search_initial_page(doc: Value) -> RoutePage {
+    let items = page_items(&doc).to_vec();
+    RoutePage {
+        next: (!items.is_empty()).then_some(NextPage::Page(2)),
+        doc,
+        items,
+        loading_more: false,
+        load_error: None,
+    }
+}
+
+fn run_channel_search(
+    cache: ChannelSearchCache,
+    channel_id: String,
+    instance: Option<String>,
+    query: String,
+) {
+    let query = query.trim().to_owned();
+    if query.is_empty() {
+        cache.set(None);
+        return;
+    }
+    let Some(instance) = instance else {
+        cache.set(Some((
+            channel_search_key("", &channel_id, &query),
+            query,
+            FetchState::Error(
+                "No Invidious instance is configured. Set defaultInvidiousInstance in Settings."
+                    .to_owned(),
+            ),
+        )));
+        return;
+    };
+    let key = channel_search_key(&instance, &channel_id, &query);
+    cache.set(Some((key.clone(), query.clone(), FetchState::Loading)));
+    let Some(url) = channel_search_api_url(&instance, &channel_id, &query, 1) else {
+        return;
+    };
+    #[cfg(target_arch = "wasm32")]
+    fetch_api_url(
+        instance,
+        url,
+        Box::new(move |result| {
+            if cache
+                .get_untracked()
+                .is_some_and(|(cached_key, _, _)| cached_key == key)
+            {
+                cache.set(Some((
+                    key,
+                    query,
+                    match result.and_then(|doc| match doc.get("error") {
+                        Some(Value::String(message)) => Err(message.clone()),
+                        Some(other) => Err(other.to_string()),
+                        None => Ok(doc),
+                    }) {
+                        Ok(doc) => FetchState::Ready(channel_search_initial_page(doc)),
+                        Err(message) => FetchState::Error(message),
+                    },
+                )));
+            }
+        }),
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = url;
+        cache.set(Some((
+            key,
+            query,
+            FetchState::Error(
+                "Fetching needs the browser or the Tauri shell; this host build has neither."
+                    .to_owned(),
+            ),
+        )));
+    }
+}
+
+fn load_more_channel_search(
+    cache: ChannelSearchCache,
+    channel_id: String,
+    instance: Option<String>,
+) {
+    let Some(instance) = instance else {
+        return;
+    };
+    let mut request = None;
+    cache.update(|cached| {
+        if let Some((key, query, FetchState::Ready(page))) = cached {
+            if *key == channel_search_key(&instance, &channel_id, query) {
+                if let Some(next) = begin_load_more(page) {
+                    request = Some((key.clone(), query.clone(), next));
+                }
+            }
+        }
+    });
+    let Some((key, query, next)) = request else {
+        return;
+    };
+    let NextPage::Page(number) = next.clone() else {
+        return;
+    };
+    let Some(url) = channel_search_api_url(&instance, &channel_id, &query, number) else {
+        return;
+    };
+    let route = Route::Channel {
+        id: channel_id,
+        tab: Some("search".to_owned()),
+    };
+    #[cfg(target_arch = "wasm32")]
+    fetch_api_url(
+        instance,
+        url,
+        Box::new(move |result| {
+            cache.update(|cached| {
+                if let Some((cached_key, _, FetchState::Ready(page))) = cached {
+                    if *cached_key == key && page.loading_more && page.next.as_ref() == Some(&next)
+                    {
+                        apply_next_page(page, &route, result);
+                    }
+                }
+            });
+        }),
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (url, route);
+        cache.update(|cached| {
+            if let Some((cached_key, _, FetchState::Ready(page))) = cached {
+                if *cached_key == key {
+                    page.loading_more = false;
+                    page.load_error = Some(
+                        "Fetching needs the browser or the Tauri shell; this host build has neither."
+                            .to_owned(),
+                    );
+                }
+            }
+        });
+    }
+}
+
+/// Retry button for a failed first fetch: clearing the cache
+/// re-renders the screen, which starts the fetch again.
+fn retry_view(cache: RouteFetchCache) -> AnyView {
+    view! {
+        <button
+            type="button"
+            class="route-retry"
+            on:click=move |_| cache.set(None)
+        >
+            <svg
+                aria-hidden="true"
+                focusable="false"
+                width="16"
+                height="16"
+                viewBox="0 0 16 16"
+            >
+                <path
+                    d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.7 1.8v3h-3"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                />
+            </svg>
+            {crate::i18n::tr("Global.Retry", "Retry")}
+        </button>
+    }
+    .into_any()
+}
+
+/// One API document through the Tauri shell when present and the
+/// URL is under the configured instance, otherwise web fetch.
+#[cfg(target_arch = "wasm32")]
+fn fetch_api_url(instance: String, url: String, done: Box<dyn FnOnce(Result<Value, String>)>) {
+    if let Some(core) = tauri_core() {
+        if let Some(path) = shell_path_for_api_url(&instance, &url) {
+            tauri_invidious_all(
+                core,
+                instance,
+                vec![(path, None)],
+                Box::new(move |result| {
+                    done(result.and_then(|mut docs| {
+                        if docs.is_empty() {
+                            Err("no document fetched for this page".to_owned())
+                        } else {
+                            Ok(docs.remove(0))
+                        }
+                    }));
+                }),
+            );
+            return;
+        }
+    }
+    fetch_json(url, done);
+}
+
 /// Runs the fetch and stores its outcome under `key`, unless the
 /// user has already moved to another route (its key wins).
 #[cfg(target_arch = "wasm32")]
@@ -466,9 +813,8 @@ fn start_route_fetch(key: String, route: Route, instance: String, cache: RouteFe
             )));
         }
     });
-    // In Tauri every parameterized route goes through the shell
-    // command (its allowlist covers search/channels/playlists/
-    // videos); the plain web fetches the instance directly.
+    // In Tauri allowlisted routes go through the shell command;
+    // every route fetches the instance directly on the plain web.
     let paths = invidious_shell_paths(&route);
     if !paths.is_empty() {
         if let Some(core) = tauri_core() {
@@ -483,7 +829,7 @@ fn start_route_fetch(key: String, route: Route, instance: String, cache: RouteFe
             return;
         }
     }
-    let urls = route_api_urls(&instance, &route);
+    let urls = first_page_urls(&instance, &route);
     fetch_urls(
         urls,
         Box::new(move |result| {
@@ -560,37 +906,11 @@ fn start_load_more(
     next: NextPage,
     url: String,
 ) {
-    let done: Box<dyn FnOnce(Result<Value, String>)> = Box::new(move |result| {
-        finish_load_more(cache, key, route, next, result);
-    });
-    if let Some(core) = tauri_core() {
-        match shell_path_for_api_url(&instance, &url) {
-            Some(path) => {
-                tauri_invidious_all(
-                    core,
-                    instance,
-                    vec![(path, None)],
-                    Box::new(move |result| {
-                        done(result.and_then(|mut docs| {
-                            if docs.is_empty() {
-                                Err("no document fetched for this page".to_owned())
-                            } else {
-                                Ok(docs.remove(0))
-                            }
-                        }));
-                    }),
-                );
-                return;
-            }
-            None => {
-                done(Err(format!(
-                    "The Tauri shell cannot fetch this page: {url}"
-                )));
-                return;
-            }
-        }
-    }
-    fetch_json(url, done);
+    fetch_api_url(
+        instance,
+        url,
+        Box::new(move |result| finish_load_more(cache, key, route, next, result)),
+    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -634,6 +954,8 @@ fn load_more_view(
             crate::i18n::tr("User Playlists.Load More Playlists", "Load more playlists")
         } else if matches!(route, Route::Search { .. }) {
             crate::i18n::tr("Theme Discovery.Load More", "Load more")
+        } else if matches!(route, Route::Watch { .. }) {
+            crate::i18n::tr("Comments.Load More Comments", "Load more comments")
         } else {
             crate::i18n::tr("Subscriptions.Load More Videos", "Load more videos")
         };
@@ -914,14 +1236,15 @@ fn fetch_urls(urls: Vec<String>, done: Box<dyn FnOnce(Result<Vec<Value>, String>
 /// Shell `invidious_get` arguments `(path, query)` for a
 /// parameterized route, mirroring [`crate::data::route_api_urls`]
 /// in the shell allowlist's spelling: search text rides in the
-/// `query` argument, the live tab is `streams`. Empty for routes
-/// that need no fetch.
+/// `query` argument, the live tab is `streams`, and hashtag uses
+/// its page-numbered endpoint. Empty for routes that need no fetch.
 #[cfg(any(target_arch = "wasm32", test))]
 fn invidious_shell_paths(route: &Route) -> Vec<(String, Option<String>)> {
     match route {
         Route::Search { query } => vec![("search".to_owned(), Some(query.clone()))],
         Route::Watch { id } => vec![(format!("videos/{id}"), None)],
         Route::Playlist { id } => vec![(format!("playlists/{id}"), None)],
+        Route::Hashtag { tag } => vec![(format!("hashtag/{}?page=1", tag.to_lowercase()), None)],
         Route::Channel { id, tab } => {
             let channel = format!("channels/{id}");
             let tab_endpoint = match tab.as_deref() {
@@ -929,6 +1252,7 @@ fn invidious_shell_paths(route: &Route) -> Vec<(String, Option<String>)> {
                 Some("shorts") => Some("shorts"),
                 Some("live") => Some("streams"),
                 Some("playlists") => Some("playlists"),
+                Some("community") => Some("community"),
                 _ => None,
             };
             match tab_endpoint {
@@ -1160,6 +1484,9 @@ fn render_destination(
     data: RwSignal<AppData>,
     navigate: Callback<Destination>,
     fetch_cache: RouteFetchCache,
+    comments_cache: RouteFetchCache,
+    channel_search_cache: ChannelSearchCache,
+    invidious_instances: RwSignal<InvidiousInstancesState>,
 ) -> AnyView {
     let snapshot = data.get();
     let go = Callback::new(move |route: Route| navigate.run(Destination::Route(route)));
@@ -1249,6 +1576,10 @@ fn render_destination(
             Route::RedirectRoot => view! {
                 <Settings
                     defs=settings_defs(&snapshot)
+                    invidious_instances=invidious_instances
+                    on_load_invidious_instances=Callback::new(move |()| {
+                        load_invidious_instances(invidious_instances);
+                    })
                     on_change=Callback::new(move |(key, value): (String, Value)| {
                         data.update(|data| {
                             data.settings.insert(key, value);
@@ -1306,9 +1637,17 @@ fn render_destination(
                             info.id = id.clone();
                         }
                         info.is_subscribed = subscribed;
-                        // Only tabs this shell fetches; community
-                        // and channel search have no fetch yet.
-                        let supported = ["home", "videos", "shorts", "live", "playlists", "about"];
+                        // Only tabs this shell fetches.
+                        let supported = [
+                            "home",
+                            "videos",
+                            "shorts",
+                            "live",
+                            "playlists",
+                            "community",
+                            "search",
+                            "about",
+                        ];
                         let mut tabs: Vec<String> = doc
                             .get("tabs")
                             .and_then(Value::as_array)
@@ -1323,14 +1662,153 @@ fn render_destination(
                         if !tabs.iter().any(|tab| tab == "home") {
                             tabs.insert(0, "home".to_owned());
                         }
+                        if !tabs.iter().any(|tab| tab == "search") {
+                            tabs.push("search".to_owned());
+                        }
                         if !tabs.iter().any(|tab| tab == "about") {
                             tabs.push("about".to_owned());
                         }
+                        let community = tab.as_deref() == Some("community");
+                        let searching = tab.as_deref() == Some("search");
+                        let content = if community {
+                            let posts = community_page_from_value(
+                                &json!({ "tabItems": page.items.clone() }),
+                            )
+                            .posts;
+                            let status = match &page.load_error {
+                                Some(message) => FeedStatus::Error(message.clone()),
+                                None if page.loading_more => FeedStatus::Loading,
+                                None => FeedStatus::Ready,
+                            };
+                            let instance = invidious_instance(&snapshot);
+                            let fetch_route = route.clone();
+                            let retry_route = route.clone();
+                            let retry_instance = instance.clone();
+                            view! {
+                                <ChannelCommunity
+                                    posts=posts
+                                    status=status
+                                    has_more=page.next.is_some()
+                                    on_open=Callback::new(move |post_id: String| {
+                                        go.run(Route::Post { id: post_id });
+                                    })
+                                    on_fetch_more=Callback::new(move |()| {
+                                        if let Some(instance) = instance.clone() {
+                                            load_more(fetch_cache, fetch_route.clone(), instance);
+                                        }
+                                    })
+                                    on_retry=Callback::new(move |()| {
+                                        if let Some(instance) = retry_instance.clone() {
+                                            load_more(fetch_cache, retry_route.clone(), instance);
+                                        }
+                                    })
+                                />
+                            }
+                            .into_any()
+                        } else if searching {
+                            let instance = invidious_instance(&snapshot);
+                            let cached = channel_search_cache.get().filter(|(key, query, _)| {
+                                *key == channel_search_key(
+                                    instance.as_deref().unwrap_or_default(),
+                                    &id,
+                                    query,
+                                )
+                            });
+                            let (query, results, loading, error, has_more) = match &cached {
+                                Some((_, query, FetchState::Loading)) => {
+                                    (query.clone(), Vec::new(), true, None, false)
+                                }
+                                Some((_, query, FetchState::Error(message))) => (
+                                    query.clone(),
+                                    Vec::new(),
+                                    false,
+                                    Some(message.clone()),
+                                    false,
+                                ),
+                                Some((_, query, FetchState::Ready(search_page))) => (
+                                    query.clone(),
+                                    channel_search_results_from_value(&Value::Array(
+                                        search_page.items.clone(),
+                                    )),
+                                    search_page.loading_more,
+                                    search_page.load_error.clone(),
+                                    search_page.next.is_some(),
+                                ),
+                                None => (String::new(), Vec::new(), false, None, false),
+                            };
+                            let search_channel = id.clone();
+                            let search_instance = instance.clone();
+                            let more_channel = id.clone();
+                            let more_instance = instance.clone();
+                            let retry_channel = id.clone();
+                            let retry_instance = instance.clone();
+                            let retry_query = query.clone();
+                            let retry_has_more = has_more;
+                            view! {
+                                <ChannelSearchPanel
+                                    query=query
+                                    results=results
+                                    loading=loading
+                                    error=error
+                                    on_search=Callback::new(move |query: String| {
+                                        run_channel_search(
+                                            channel_search_cache,
+                                            search_channel.clone(),
+                                            search_instance.clone(),
+                                            query,
+                                        );
+                                    })
+                                    on_load_more=has_more.then(|| {
+                                        Callback::new(move |()| {
+                                            load_more_channel_search(
+                                                channel_search_cache,
+                                                more_channel.clone(),
+                                                more_instance.clone(),
+                                            );
+                                        })
+                                    })
+                                    on_open=Callback::new(
+                                        move |row: ChannelSearchResult| {
+                                            go.run(if row.kind == "playlists" {
+                                                Route::Playlist { id: row.id }
+                                            } else {
+                                                Route::Watch { id: row.id }
+                                            });
+                                        },
+                                    )
+                                    on_retry=Callback::new(move |()| {
+                                        if retry_has_more {
+                                            load_more_channel_search(
+                                                channel_search_cache,
+                                                retry_channel.clone(),
+                                                retry_instance.clone(),
+                                            );
+                                        } else {
+                                            run_channel_search(
+                                                channel_search_cache,
+                                                retry_channel.clone(),
+                                                retry_instance.clone(),
+                                                retry_query.clone(),
+                                            );
+                                        }
+                                    })
+                                />
+                            }
+                            .into_any()
+                        } else {
+                            channel_tab_content(doc, &page.items, tab.as_deref(), go)
+                        };
                         (
                             info,
                             tabs,
-                            channel_tab_content(doc, &page.items, tab.as_deref(), go),
-                            load_more_view(fetch_cache, route.clone(), &snapshot, page),
+                            content,
+                            // Community and channel search carry
+                            // their own fetch-more button and retry.
+                            if community || searching {
+                                view! { <span></span> }.into_any()
+                            } else {
+                                load_more_view(fetch_cache, route.clone(), &snapshot, page)
+                            },
                         )
                     }
                     FetchState::Loading => (
@@ -1350,7 +1828,13 @@ fn render_destination(
                             ..Default::default()
                         },
                         vec!["home".to_owned()],
-                        error_note(message).into_any(),
+                        view! {
+                            <div>
+                                {error_note(message)}
+                                {retry_view(fetch_cache)}
+                            </div>
+                        }
+                        .into_any(),
                         view! { <span></span> }.into_any(),
                     ),
                 };
@@ -1455,7 +1939,7 @@ fn render_destination(
                     FetchState::Ready(page) => {
                         let mut info = WatchInfo::from_value(&page.doc);
                         if info.video_id.is_empty() {
-                            info.video_id = id;
+                            info.video_id = id.clone();
                         }
                         let queue: Vec<VideoRow> = page
                             .doc
@@ -1463,26 +1947,137 @@ fn render_destination(
                             .and_then(Value::as_array)
                             .map(|videos| videos.iter().map(VideoRow::from_value).collect())
                             .unwrap_or_default();
+                        let comments = match comments_fetch(comments_cache, &id, &snapshot) {
+                            FetchState::Loading => loading_note("comments").into_any(),
+                            FetchState::Error(message) => view! {
+                                <div>
+                                    {error_note(&message)}
+                                    {retry_view(comments_cache)}
+                                </div>
+                            }
+                            .into_any(),
+                            FetchState::Ready(comments) => {
+                                let posts: Vec<PostInfo> =
+                                    comments.items.iter().map(PostInfo::from_value).collect();
+                                let empty = posts.is_empty();
+                                view! {
+                                    <div class="watch-comments">
+                                        {if empty {
+                                            view! {
+                                                <p class="empty">
+                                                    {crate::i18n::tr(
+                                                        "Comments.There are no comments available for this video",
+                                                        "There are no comments available for this video",
+                                                    )}
+                                                </p>
+                                            }
+                                            .into_any()
+                                        } else {
+                                            view! {
+                                                <div>
+                                                    {posts
+                                                        .into_iter()
+                                                        .map(|post| {
+                                                            view! {
+                                                                <Post post=post hide_comments=true/>
+                                                            }
+                                                        })
+                                                        .collect_view()}
+                                                </div>
+                                            }
+                                            .into_any()
+                                        }}
+                                        {load_more_view(
+                                            comments_cache,
+                                            route.clone(),
+                                            &snapshot,
+                                            &comments,
+                                        )}
+                                    </div>
+                                }
+                                .into_any()
+                            }
+                        };
                         view! {
-                            <WatchShell
-                                info=info
-                                queue=queue
-                                on_queue_open=Callback::new(move |item: VideoRow| {
-                                    go.run(Route::Watch { id: item.video_id });
-                                })
-                            />
+                            <div>
+                                <WatchShell
+                                    info=info
+                                    queue=queue
+                                    on_queue_open=Callback::new(move |item: VideoRow| {
+                                        go.run(Route::Watch { id: item.video_id });
+                                    })
+                                />
+                                <section class="comments">
+                                    <h3>
+                                        {crate::i18n::tr("Comments.Comments", "Comments")}
+                                    </h3>
+                                    {comments}
+                                </section>
+                            </div>
                         }
                         .into_any()
                     }
                 }
             }
-            Route::Hashtag { tag } => view! {
-                <Hashtag
-                    info=HashtagInfo { tag, ..Default::default() }
-                    status=FeedStatus::Loading
-                />
+            Route::Hashtag { tag } => {
+                let route = Route::Hashtag { tag: tag.clone() };
+                match route_fetch(fetch_cache, &route, &snapshot) {
+                    FetchState::Loading => view! {
+                        <Hashtag
+                            info=HashtagInfo { tag: normalize_hashtag(&tag), ..Default::default() }
+                            status=FeedStatus::Loading
+                        />
+                    }
+                    .into_any(),
+                    FetchState::Error(message) => view! {
+                        <div>
+                            <Hashtag
+                                info=HashtagInfo {
+                                    tag: normalize_hashtag(&tag),
+                                    ..Default::default()
+                                }
+                                status=FeedStatus::Error(message)
+                            />
+                            {retry_view(fetch_cache)}
+                        </div>
+                    }
+                    .into_any(),
+                    FetchState::Ready(page) => {
+                        let instance = invidious_instance(&snapshot);
+                        let fetch_route = route.clone();
+                        view! {
+                            <div>
+                                <Hashtag
+                                    info=HashtagInfo {
+                                        tag: normalize_hashtag(&tag),
+                                        videos: videos_from_value(&Value::Array(
+                                            page.items.clone(),
+                                        )),
+                                        has_more: page.next.is_some(),
+                                        ..Default::default()
+                                    }
+                                    status=if page.loading_more {
+                                        FeedStatus::Loading
+                                    } else {
+                                        FeedStatus::Ready
+                                    }
+                                    on_fetch_more=Callback::new(move |_tab: String| {
+                                        if let Some(instance) = instance.clone() {
+                                            load_more(fetch_cache, fetch_route.clone(), instance);
+                                        }
+                                    })
+                                />
+                                {page
+                                    .load_error
+                                    .as_deref()
+                                    .map(|message| error_note(message).into_any())}
+                                {page.loading_more.then(|| loading_note("more videos").into_any())}
+                            </div>
+                        }
+                        .into_any()
+                    }
+                }
             }
-            .into_any(),
             Route::Post { .. } => view! { <Post status=PostStatus::Loading/> }.into_any(),
             Route::ExternalMedia
             | Route::ExternalChannel
@@ -1558,6 +2153,9 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     let initial = Destination::Route(Route::Home);
     let destination = RwSignal::new(initial);
     let fetch_cache: RouteFetchCache = RwSignal::new(None);
+    let comments_cache: RouteFetchCache = RwSignal::new(None);
+    let channel_search_cache: ChannelSearchCache = RwSignal::new(None);
+    let invidious_instances = RwSignal::new(InvidiousInstancesState::Idle);
 
     // Clicking updates the hash in the browser (the hashchange
     // listener then sets the signal) and the signal directly on
@@ -1611,7 +2209,17 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                     .collect_view()}
             </nav>
             <main>
-                {move || render_destination(destination.get(), data, navigate, fetch_cache)}
+                {move || {
+                    render_destination(
+                        destination.get(),
+                        data,
+                        navigate,
+                        fetch_cache,
+                        comments_cache,
+                        channel_search_cache,
+                        invidious_instances,
+                    )
+                }}
             </main>
         </div>
     }
@@ -1741,7 +2349,54 @@ mod tests {
             }),
             [("channels/c1".to_owned(), None)]
         );
+        assert_eq!(
+            invidious_shell_paths(&Route::Hashtag { tag: "Rust".into() }),
+            [("hashtag/rust?page=1".to_owned(), None)]
+        );
+        assert_eq!(
+            invidious_shell_paths(&Route::Channel {
+                id: "c1".into(),
+                tab: Some("community".into())
+            }),
+            [
+                ("channels/c1".to_owned(), None),
+                ("channels/c1/community".to_owned(), None)
+            ]
+        );
         assert!(invidious_shell_paths(&Route::Home).is_empty());
+    }
+
+    #[test]
+    fn first_page_urls_cover_hashtag_and_community() {
+        let instance = "https://inv.example";
+        assert_eq!(
+            first_page_urls(instance, &Route::Hashtag { tag: "a b".into() }),
+            ["https://inv.example/api/v1/hashtag/a%20b?page=1"]
+        );
+        assert_eq!(
+            first_page_urls(
+                instance,
+                &Route::Channel {
+                    id: "c1".into(),
+                    tab: Some("community".into())
+                }
+            ),
+            [
+                "https://inv.example/api/v1/channels/c1",
+                "https://inv.example/api/v1/channels/c1/community"
+            ]
+        );
+        assert_eq!(
+            comments_first_url(instance, "v 1"),
+            "https://inv.example/api/v1/comments/v%201?continuation=&sort_by=new"
+        );
+        // Channel search encodes both segments.
+        assert_eq!(
+            channel_search_api_url(instance, "c1", "a&b", 2).as_deref(),
+            Some("https://inv.example/api/v1/channels/c1/search?q=a%26b&page=2")
+        );
+        assert_eq!(channel_search_api_url(instance, "c1", "  ", 1), None);
+        assert_eq!(channel_search_api_url(instance, "c1", "x", 0), None);
     }
 
     #[test]
@@ -1854,12 +2509,36 @@ mod tests {
             .next,
             None
         );
-        // Watch has no next page until comments are fetched.
+        // Hashtag pages by number over its `results` rows.
+        let hashtag = Route::Hashtag { tag: "x".into() };
+        let page = initial_page(&hashtag, json!({"results": [{"videoId": "v1"}]}));
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.next, Some(NextPage::Page(2)));
+        assert_eq!(initial_page(&hashtag, json!({"results": []})).next, None);
+        // A watch page here is its comments document, paging by
+        // continuation; no token is the last page.
         let watch = Route::Watch { id: "v1".into() };
+        let page = initial_page(
+            &watch,
+            json!({"comments": [{"commentId": "k1"}], "continuation": "tok"}),
+        );
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.next, Some(NextPage::Continuation("tok".into())));
         assert_eq!(
-            initial_page(&watch, json!({"continuation": "tok"})).next,
+            initial_page(&watch, json!({"comments": [{"commentId": "k1"}]})).next,
             None
         );
+        // Community posts arrive as tabItems with the token the
+        // merge preserved.
+        let community = Route::Channel {
+            id: "c1".into(),
+            tab: Some("community".into()),
+        };
+        let page = initial_page(
+            &community,
+            json!({"tabItems": [{"commentId": "p1"}], "continuation": "tok1"}),
+        );
+        assert_eq!(page.next, Some(NextPage::Continuation("tok1".into())));
     }
 
     #[test]
@@ -1982,5 +2661,51 @@ mod tests {
             shell_path_for_api_url(instance, "https://other.example/api/v1/search"),
             None
         );
+        // Hashtag next page, community continuation, and watch
+        // comments continuation (newest first, like page one).
+        let hashtag = Route::Hashtag { tag: "a b".into() };
+        assert_eq!(
+            next_page_api_url(instance, &hashtag, &NextPage::Page(2)).as_deref(),
+            Some("https://inv.example/api/v1/hashtag/a%20b?page=2")
+        );
+        let community = Route::Channel {
+            id: "c1".into(),
+            tab: Some("community".into()),
+        };
+        assert_eq!(
+            next_page_api_url(
+                instance,
+                &community,
+                &NextPage::Continuation("tok/1".into())
+            )
+            .as_deref(),
+            Some("https://inv.example/api/v1/channels/c1/community?continuation=tok%2F1")
+        );
+        let watch = Route::Watch { id: "v1".into() };
+        assert_eq!(
+            next_page_api_url(instance, &watch, &NextPage::Continuation("tok/1".into())).as_deref(),
+            Some("https://inv.example/api/v1/comments/v1?continuation=tok%2F1&sort_by=new")
+        );
+    }
+
+    #[test]
+    fn comments_next_page_merges_and_ends_without_a_token() {
+        let watch = Route::Watch { id: "v1".into() };
+        let mut page = initial_page(
+            &watch,
+            json!({"comments": [{"commentId": "k1"}], "continuation": "tok1"}),
+        );
+        assert_eq!(
+            begin_load_more(&mut page),
+            Some(NextPage::Continuation("tok1".into()))
+        );
+        apply_next_page(
+            &mut page,
+            &watch,
+            Ok(json!({"comments": [{"commentId": "k1"}, {"commentId": "k2"}]})),
+        );
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.next, None);
+        assert_eq!(page.load_error, None);
     }
 }

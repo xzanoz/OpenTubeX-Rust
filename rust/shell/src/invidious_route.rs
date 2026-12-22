@@ -39,6 +39,20 @@ pub enum Route {
         id: String,
         page: Option<u32>,
     },
+    ChannelSearch {
+        id: String,
+        query: String,
+        page: u32,
+    },
+    Comments {
+        id: String,
+        continuation: Option<String>,
+        sort_newest: bool,
+    },
+    Hashtag {
+        tag: String,
+        page: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +61,7 @@ pub enum Tab {
     Shorts,
     Streams,
     Playlists,
+    Community,
 }
 
 const MAX_QUERY_CHARS: usize = 500;
@@ -145,15 +160,28 @@ pub fn parse_route(path: Option<&str>, query: Option<&str>) -> Result<Route, Str
                 id: check_id(id, 64)?,
             }
         }
+        ["channels", id, "search"] => {
+            params.only(&["q", "page"])?;
+            Route::ChannelSearch {
+                id: check_id(id, 64)?,
+                query: search_text(&params, query)?,
+                page: params.page()?.unwrap_or(1),
+            }
+        }
         ["channels", id, tab] => {
-            params.only(&["continuation", "sort_by"])?;
             let tab = match *tab {
                 "videos" => Tab::Videos,
                 "shorts" => Tab::Shorts,
                 "streams" | "live" => Tab::Streams,
                 "playlists" => Tab::Playlists,
+                "community" => Tab::Community,
                 _ => return Err(format!("unsupported Invidious path: {raw}")),
             };
+            if tab == Tab::Community {
+                params.only(&["continuation"])?;
+            } else {
+                params.only(&["continuation", "sort_by"])?;
+            }
             Route::ChannelTab {
                 id: check_id(id, 64)?,
                 tab,
@@ -161,6 +189,24 @@ pub fn parse_route(path: Option<&str>, query: Option<&str>) -> Result<Route, Str
                 sort_by: params
                     .choice("sort_by", &["newest", "oldest", "popular"])?
                     .map(str::to_string),
+            }
+        }
+        ["comments", id] => {
+            params.only(&["continuation", "sort_by"])?;
+            Route::Comments {
+                id: check_id(id, 64)?,
+                continuation: params.continuation()?,
+                sort_newest: match params.choice("sort_by", &["new", "top"])? {
+                    Some("top") => false,
+                    _ => true,
+                },
+            }
+        }
+        ["hashtag", tag] => {
+            params.only(&["page"])?;
+            Route::Hashtag {
+                tag: check_hashtag(tag)?,
+                page: params.page()?.unwrap_or(1),
             }
         }
         ["playlists", id] => {
@@ -173,7 +219,12 @@ pub fn parse_route(path: Option<&str>, query: Option<&str>) -> Result<Route, Str
         _ => return Err(format!("unsupported Invidious path: {raw}")),
     };
     // The separate query argument only means something for search text.
-    if query.is_some() && !matches!(route, Route::Search { .. } | Route::Suggestions { .. }) {
+    if query.is_some()
+        && !matches!(
+            route,
+            Route::Search { .. } | Route::Suggestions { .. } | Route::ChannelSearch { .. }
+        )
+    {
         return Err("query is only supported for search".to_string());
     }
     Ok(route)
@@ -225,6 +276,19 @@ fn check_id(id: &str, max_len: usize) -> Result<String, String> {
         return Err(format!("invalid Invidious id: {id}"));
     }
     Ok(id.to_string())
+}
+
+fn check_hashtag(tag: &str) -> Result<String, String> {
+    let tag = decode(tag)?.trim().trim_start_matches('#').to_lowercase();
+    if tag.is_empty()
+        || tag.chars().count() > 100
+        || tag
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '\\')
+    {
+        return Err("invalid hashtag".to_string());
+    }
+    Ok(tag)
 }
 
 fn check_query_text(query: &str) -> Result<String, String> {
@@ -327,9 +391,9 @@ impl Params {
     fn continuation(&self) -> Result<Option<String>, String> {
         match self.get("continuation") {
             None => Ok(None),
+            Some("") => Ok(None),
             Some(value)
-                if !value.is_empty()
-                    && value.len() <= MAX_CONTINUATION_LEN
+                if value.len() <= MAX_CONTINUATION_LEN
                     && !value.contains("..")
                     && value.chars().all(|c| {
                         c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '=' | '.')
@@ -435,6 +499,38 @@ mod tests {
             })
         );
         assert_eq!(
+            parse_route(Some("channels/UCabc/community?continuation=tok_1"), None),
+            Ok(Route::ChannelTab {
+                id: "UCabc".to_string(),
+                tab: Tab::Community,
+                continuation: Some("tok_1".to_string()),
+                sort_by: None,
+            })
+        );
+        assert_eq!(
+            parse_route(Some("channels/UCabc/search?q=lofi+beats&page=2"), None),
+            Ok(Route::ChannelSearch {
+                id: "UCabc".to_string(),
+                query: "lofi beats".to_string(),
+                page: 2,
+            })
+        );
+        assert_eq!(
+            parse_route(Some("comments/abc123?continuation=&sort_by=top"), None),
+            Ok(Route::Comments {
+                id: "abc123".to_string(),
+                continuation: None,
+                sort_newest: false,
+            })
+        );
+        assert_eq!(
+            parse_route(Some("hashtag/RustLang?page=3"), None),
+            Ok(Route::Hashtag {
+                tag: "rustlang".to_string(),
+                page: 3,
+            })
+        );
+        assert_eq!(
             parse_route(Some("search/suggestions"), Some("lofi")),
             Ok(Route::Suggestions {
                 query: "lofi".to_string()
@@ -501,9 +597,6 @@ mod tests {
             "videos",
             "channels/",
             "playlists",
-            "channels/UCabc/community",
-            "channels/UCabc/search",
-            "comments/abc",
             "trending",
             "",
             "search",

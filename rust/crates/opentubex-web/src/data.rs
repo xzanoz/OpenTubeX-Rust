@@ -464,9 +464,14 @@ pub fn invidious_instance(data: &AppData) -> Option<String> {
 /// Invidious API URLs a parameterized route fetches, mirroring
 /// `invidiousAPICall`'s `{instance}/api/v1/{resource}/{id}` shape in
 /// `opentubex-net`. Channel tabs with their own endpoint fetch the
-/// channel document first (header) and the tab document second;
-/// home/about read everything from the channel document. Empty for
-/// routes that need no fetch.
+/// channel document first (header) and the tab document second
+/// (`invidiousGetCommunityPosts` for the community tab);
+/// home/about read everything from the channel document. The
+/// hashtag route fetches page 1 of `getHashtagInvidious`, with the
+/// tag lowercased like `Hashtag.vue` (hashtag pages only exist in
+/// lowercase). Empty for routes that need no fetch. Channel search
+/// is not a route (its query is not in [`Route`]); see
+/// [`channel_search_url`].
 pub fn route_api_urls(instance: &str, route: &Route) -> Vec<String> {
     let base = format!("{instance}/api/v1");
     match route {
@@ -475,6 +480,12 @@ pub fn route_api_urls(instance: &str, route: &Route) -> Vec<String> {
         }
         Route::Watch { id } => vec![format!("{base}/videos/{}", percent_encode(id))],
         Route::Playlist { id } => vec![format!("{base}/playlists/{}", percent_encode(id))],
+        Route::Hashtag { tag } => {
+            vec![format!(
+                "{base}/hashtag/{}?page=1",
+                percent_encode(&tag.to_lowercase())
+            )]
+        }
         Route::Channel { id, tab } => {
             let channel = format!("{base}/channels/{}", percent_encode(id));
             // Tab names as the screens use them; the API calls the
@@ -484,6 +495,7 @@ pub fn route_api_urls(instance: &str, route: &Route) -> Vec<String> {
                 Some("shorts") => Some("shorts"),
                 Some("live") => Some("streams"),
                 Some("playlists") => Some("playlists"),
+                Some("community") => Some("community"),
                 _ => None,
             };
             match tab_endpoint {
@@ -526,16 +538,47 @@ fn widest_image_url(value: Option<&Value>) -> String {
 /// document the screen reads. Channel documents get their image
 /// arrays flattened to the strings `ChannelInfo::from_value`
 /// expects, tab names mapped back to screen names, and the tab
-/// rows (or `latestVideos` on home) under `tabItems`. An `error`
-/// field in any document fails the whole route.
+/// rows (or `latestVideos` on home) under `tabItems`, deduplicated
+/// by ID; `continuation` on the merged document is the tab page's
+/// token, or absent on the last page. A hashtag document keeps its
+/// raw `results` and gains `hashtag`, the same rows deduplicated
+/// under `videos` (the key `HashtagInfo::from_value` reads), and
+/// `hasMore` (the JS view pages while a page comes back non-empty).
+/// An `error` field in any document fails the whole route, except
+/// the community tab's "hasn't posted yet", which
+/// `invidiousAPICall` resolves as an empty post list.
 pub fn merge_route_documents(route: &Route, mut docs: Vec<Value>) -> Result<Value, String> {
-    for doc in &docs {
+    for doc in &mut docs {
         if let Some(error) = document_error(doc) {
-            return Err(error);
+            if error == "This channel hasn't posted yet" {
+                *doc = serde_json::json!({ "comments": [] });
+            } else {
+                return Err(error);
+            }
         }
     }
     if docs.is_empty() {
         return Err("no document fetched for this route".to_owned());
+    }
+    if let Route::Hashtag { tag } = route {
+        let mut doc = docs.remove(0);
+        let Some(object) = doc.as_object_mut() else {
+            return Err("hashtag document is not an object".to_owned());
+        };
+        let results = object
+            .get("results")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let has_more = !results.is_empty();
+        let mut videos = Vec::new();
+        merge_page_items(&mut videos, &results);
+        object
+            .entry("hashtag".to_owned())
+            .or_insert_with(|| Value::String(tag.to_lowercase()));
+        object.insert("videos".to_owned(), Value::Array(videos));
+        object.insert("hasMore".to_owned(), Value::Bool(has_more));
+        return Ok(doc);
     }
     if !matches!(route, Route::Channel { .. }) {
         return Ok(docs.remove(0));
@@ -562,28 +605,34 @@ pub fn merge_route_documents(route: &Route, mut docs: Vec<Value>) -> Result<Valu
             }
         }
     }
-    let items = match &tab_doc {
+    let rows = match &tab_doc {
         // Tab endpoints answer `{videos: [...]}`,
         // `{playlists: [...]}` or, for community,
-        // `{comments: [...]}`; a bare array is kept as is.
-        Some(doc) => doc
-            .get("videos")
-            .or_else(|| doc.get("playlists"))
-            .or_else(|| doc.get("comments"))
-            .cloned()
-            .unwrap_or_else(|| doc.clone()),
+        // `{comments: [...]}`; channel search answers a bare
+        // array (wrapped in `videos` by Yattee servers).
+        Some(doc) => page_items(doc).to_vec(),
         None => object
             .get("latestVideos")
+            .and_then(Value::as_array)
             .cloned()
-            .unwrap_or(Value::Array(Vec::new())),
+            .unwrap_or_default(),
     };
-    object.insert("tabItems".to_owned(), items);
+    let mut items = Vec::new();
+    merge_page_items(&mut items, &rows);
+    object.insert("tabItems".to_owned(), Value::Array(items));
     // Keep the tab's continuation token on the merged document so
     // the screen can ask for the next page (see
     // [`continuation_from_document`]); without this the first
-    // page's token would be lost in the merge.
-    if let Some(token) = tab_doc.as_ref().and_then(continuation_from_document) {
-        object.insert("continuation".to_owned(), Value::String(token));
+    // page's token would be lost in the merge. A missing or null
+    // token (last page, channel search, home) removes any stale
+    // one instead of paging from it.
+    match tab_doc.as_ref().and_then(continuation_from_document) {
+        Some(token) => {
+            object.insert("continuation".to_owned(), Value::String(token));
+        }
+        None => {
+            object.remove("continuation");
+        }
     }
     Ok(channel)
 }
@@ -622,10 +671,9 @@ pub fn next_page_url(instance: &str, route: &Route, continuation: &str) -> Optio
     let Route::Channel { id, tab } = route else {
         return None;
     };
-    // Same tab mapping as `route_api_urls`, plus `community`,
-    // whose endpoint the JS calls by that name
-    // (`invidiousGetCommunityPosts`); `route_api_urls` does not
-    // fetch its first page yet.
+    // Same tab mapping as `route_api_urls`; the JS calls the
+    // community endpoint by that name
+    // (`invidiousGetCommunityPosts`).
     let endpoint = match tab.as_deref() {
         Some("videos") => "videos",
         Some("shorts") => "shorts",
@@ -638,6 +686,47 @@ pub fn next_page_url(instance: &str, route: &Route, continuation: &str) -> Optio
         "{instance}/api/v1/channels/{}/{endpoint}?continuation={}",
         percent_encode(id),
         percent_encode(continuation)
+    ))
+}
+
+/// The first comments page for a video, mirroring
+/// `invidiousGetComments` with no token yet: the JS always sends
+/// `continuation` (empty on the first page) beside `sort_by`, so
+/// this URL does too. Page on with [`comments_next_page_url`]
+/// using the document's token ([`continuation_from_document`]);
+/// its rows are [`page_items`]' `comments`.
+pub fn comments_first_page_url(instance: &str, video_id: &str, sort_newest: bool) -> String {
+    format!(
+        "{instance}/api/v1/comments/{}?continuation=&sort_by={}",
+        percent_encode(video_id),
+        if sort_newest { "new" } else { "top" }
+    )
+}
+
+/// One page of searching inside a channel, mirroring
+/// `searchInvidiousChannel`: `channels/{id}/search?q=&page=`,
+/// answering a bare array of video/playlist rows (Yattee servers
+/// wrap it in `videos`; [`page_items`] reads both). Pages count
+/// from 1 and there is no continuation token: the JS view stops
+/// at the first empty page. `None` for page 0 and an empty query,
+/// which the JS view clears instead of searching. Merge a page
+/// into the channel document by passing it as the second document
+/// to [`merge_route_documents`] with a `search` tab, or append
+/// further pages with [`merge_page_items`].
+pub fn channel_search_url(
+    instance: &str,
+    channel_id: &str,
+    query: &str,
+    page: u32,
+) -> Option<String> {
+    let query = query.trim();
+    if page == 0 || query.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{instance}/api/v1/channels/{}/search?q={}&page={page}",
+        percent_encode(channel_id),
+        percent_encode(query)
     ))
 }
 
@@ -695,18 +784,22 @@ pub fn paged_route_url(instance: &str, route: &Route, page: u32) -> Option<Strin
             format!("{base}/search/?q={}&page={page}", percent_encode(query))
         }
         Route::Playlist { id } => format!("{base}/playlists/{}?page={page}", percent_encode(id)),
-        Route::Hashtag { tag } => format!("{base}/hashtag/{}?page={page}", percent_encode(tag)),
+        Route::Hashtag { tag } => format!(
+            "{base}/hashtag/{}?page={page}",
+            percent_encode(&tag.to_lowercase())
+        ),
         _ => return None,
     })
 }
 
 /// The item rows of a fetched page document, whichever key the
 /// endpoint used: `videos` (channel tabs, playlist), `playlists`,
-/// `comments` (video comments, community posts), `results`
-/// (hashtag), or the document itself when it is a bare array
-/// (search). Empty when none of those is an array.
+/// `comments` (video comments, raw community posts), `posts`
+/// (parsed community posts), `results` (hashtag), or the document
+/// itself when it is a bare array (search, channel search).
+/// Empty when none of those is an array.
 pub fn page_items(doc: &Value) -> &[Value] {
-    for key in ["videos", "playlists", "comments", "results"] {
+    for key in ["videos", "playlists", "comments", "posts", "results"] {
         if let Some(items) = doc.get(key).and_then(Value::as_array) {
             return items;
         }
@@ -716,26 +809,30 @@ pub fn page_items(doc: &Value) -> &[Value] {
 
 /// The identity an item deduplicates by, tagged with its field so
 /// a video and a playlist sharing an ID string stay distinct.
-/// Field order matters: a video row also carries `authorId`, a
-/// community post's raw ID is its `commentId`, and only hashtag
-/// rows fall through to `url`. `None` when the row carries no
-/// known ID; such rows are never treated as duplicates.
+/// Field order matters: a video row also carries `authorId`, and
+/// only hashtag rows fall through to `url`. `None` when the
+/// row carries no known ID; such rows are never treated as duplicates.
 fn page_item_id(item: &Value) -> Option<String> {
-    [
-        "videoId",
-        "playlistId",
-        "commentId",
-        "postId",
-        "authorId",
-        "url",
-    ]
-    .iter()
-    .find_map(|key| {
-        item.get(key)
+    // A community post's raw ID is `commentId` and its parsed ID
+    // (`parseInvidiousCommunityData`) is `postId`, same value:
+    // canonicalize both so a post dedupes across the two shapes.
+    for key in ["commentId", "postId"] {
+        if let Some(id) = item
+            .get(key)
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
-            .map(|id| format!("{key}:{id}"))
-    })
+        {
+            return Some(format!("comment:{id}"));
+        }
+    }
+    ["videoId", "playlistId", "authorId", "url"]
+        .iter()
+        .find_map(|key| {
+            item.get(key)
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(|id| format!("{key}:{id}"))
+        })
 }
 
 /// Appends one fetched page to the rows already shown, skipping
@@ -1025,6 +1122,29 @@ mod tests {
             ),
             ["https://inv.example/api/v1/channels/UC1"]
         );
+        assert_eq!(
+            route_api_urls(
+                instance,
+                &Route::Channel {
+                    id: "UC1".into(),
+                    tab: Some("community".into())
+                }
+            ),
+            [
+                "https://inv.example/api/v1/channels/UC1",
+                "https://inv.example/api/v1/channels/UC1/community"
+            ]
+        );
+        // Hashtag tags lowercase before fetching, like Hashtag.vue.
+        assert_eq!(
+            route_api_urls(
+                instance,
+                &Route::Hashtag {
+                    tag: "ShiorinSketch".into()
+                }
+            ),
+            ["https://inv.example/api/v1/hashtag/shiorinsketch?page=1"]
+        );
         assert!(route_api_urls(instance, &Route::History).is_empty());
     }
 
@@ -1202,8 +1322,15 @@ mod tests {
             Some("https://inv.example/api/v1/playlists/PL1?page=3")
         );
         assert_eq!(
-            paged_route_url(instance, &Route::Hashtag { tag: "rust".into() }, 2).as_deref(),
-            Some("https://inv.example/api/v1/hashtag/rust?page=2")
+            paged_route_url(
+                instance,
+                &Route::Hashtag {
+                    tag: "RustLang".into()
+                },
+                2
+            )
+            .as_deref(),
+            Some("https://inv.example/api/v1/hashtag/rustlang?page=2")
         );
         assert_eq!(
             paged_route_url(instance, &Route::Search { query: "x".into() }, 0),
@@ -1271,6 +1398,116 @@ mod tests {
         );
         assert!(page_items(&json!({"error": "nope"})).is_empty());
         assert!(page_items(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn channel_search_and_comments_first_page_urls() {
+        let instance = "https://inv.example";
+        assert_eq!(
+            channel_search_url(instance, "UC1", "lofi beats", 1).as_deref(),
+            Some("https://inv.example/api/v1/channels/UC1/search?q=lofi%20beats&page=1")
+        );
+        assert_eq!(
+            channel_search_url(instance, "UC1", "a&b", 3).as_deref(),
+            Some("https://inv.example/api/v1/channels/UC1/search?q=a%26b&page=3")
+        );
+        assert_eq!(channel_search_url(instance, "UC1", "x", 0), None);
+        assert_eq!(channel_search_url(instance, "UC1", "", 1), None);
+
+        // First page sends the empty continuation the JS sends;
+        // the next page swaps in the issued token, same sort.
+        assert_eq!(
+            comments_first_page_url(instance, "v1", true),
+            "https://inv.example/api/v1/comments/v1?continuation=&sort_by=new"
+        );
+        assert_eq!(
+            comments_first_page_url(instance, "v1", false),
+            "https://inv.example/api/v1/comments/v1?continuation=&sort_by=top"
+        );
+    }
+
+    #[test]
+    fn merge_hashtag_community_and_channel_search_documents() {
+        // Hashtag: raw results stay, rows dedupe under videos,
+        // hasMore follows the raw page being non-empty.
+        let route = Route::Hashtag {
+            tag: "RustLang".into(),
+        };
+        let merged = merge_route_documents(
+            &route,
+            vec![json!({"results": [
+                {"type": "video", "videoId": "v1"},
+                {"type": "video", "videoId": "v1"},
+                {"type": "video", "videoId": "v2"}
+            ]})],
+        )
+        .unwrap();
+        assert_eq!(merged["hashtag"], json!("rustlang"));
+        assert_eq!(merged["videos"].as_array().unwrap().len(), 2);
+        assert_eq!(merged["results"].as_array().unwrap().len(), 3);
+        assert_eq!(merged["hasMore"], json!(true));
+        assert_eq!(page_items(&merged).len(), 2);
+        let merged = merge_route_documents(&route, vec![json!({"results": []})]).unwrap();
+        assert_eq!(merged["hasMore"], json!(false));
+        assert!(merge_route_documents(&route, vec![json!({"error": "nope"})]).is_err());
+
+        // Community: "hasn't posted yet" is an empty tab, not an
+        // error; duplicate posts collapse and no token remains.
+        let route = Route::Channel {
+            id: "UC1".into(),
+            tab: Some("community".into()),
+        };
+        let merged = merge_route_documents(
+            &route,
+            vec![
+                json!({"authorId": "UC1", "tabs": ["posts"], "continuation": "stale"}),
+                json!({"error": "This channel hasn't posted yet"}),
+            ],
+        )
+        .unwrap();
+        assert_eq!(merged["tabItems"], json!([]));
+        assert_eq!(continuation_from_document(&merged), None);
+
+        // Channel search: bare array (and Yattee's videos wrap)
+        // lands in tabItems deduplicated, with no continuation.
+        let route = Route::Channel {
+            id: "UC1".into(),
+            tab: Some("search".into()),
+        };
+        for tab_doc in [
+            json!([
+                {"type": "video", "videoId": "v1", "authorId": "UC1"},
+                {"type": "video", "videoId": "v1", "authorId": "UC1"},
+                {"type": "playlist", "playlistId": "PL1"}
+            ]),
+            json!({"videos": [{"type": "video", "videoId": "v1"}]}),
+        ] {
+            let merged = merge_route_documents(
+                &route,
+                vec![json!({"authorId": "UC1", "continuation": "stale"}), tab_doc],
+            )
+            .unwrap();
+            assert_eq!(merged["tabItems"][0]["videoId"], json!("v1"));
+            assert_eq!(continuation_from_document(&merged), None);
+        }
+        let merged = merge_route_documents(
+            &route,
+            vec![
+                json!({"authorId": "UC1"}),
+                json!([{"videoId": "v1"}, {"videoId": "v1"}]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(merged["tabItems"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn merge_page_items_dedupes_community_post_shapes() {
+        // Raw commentId and parsed postId are the same post.
+        let mut rows = page_items(&json!({"comments": [{"commentId": "p1"}]})).to_vec();
+        let next = json!({"posts": [{"postId": "p1"}, {"postId": "p2"}]});
+        assert_eq!(merge_page_items(&mut rows, page_items(&next)), 1);
+        assert_eq!(rows.len(), 2);
     }
 
     struct FakeShell;

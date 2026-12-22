@@ -27,14 +27,22 @@ This is a phase report, not "full Rust done". As of 2026-12-23:
   Invidious documents from the configured instance, with loading, error,
   and empty states. Labels read through i18n (195 keys) with locale YAML
   loading and reload when the Settings locale changes. Lists paginate
-  with "Load more"; the channel screen has community and channel-search
-  tabs; Settings has an Invidious instance picker (111 web tests,
-  wasm32 check green).
+  with "Load more", including comments, hashtag, and channel community
+  continuation pages; the channel screen has community and
+  channel-search tabs wired end to end; Settings fetches the public
+  Invidious instance list for its picker (121 web tests, wasm32 check
+  green). A local release `dist` is assembled for the real-browser
+  fetch, locale, and phone-layout gate; that gate has not passed yet.
 - **Tauri shell (phase 5): started, desktop CI only so far.** Datastore
   and Invidious commands run over `opentubex-storage` and
-  `opentubex-net`, with a strict Invidious route allowlist, native
-  downloads over http, and DLNA discovery. Https downloads are still to
-  come. First green shell build 2026-12-23 (run 51177968978, Ubuntu CI).
+  `opentubex-net`, with a strict Invidious route allowlist (including
+  community, channel search, comments, and hashtag), native downloads
+  over http and https, DLNA discovery, and a local casting media proxy
+  (unguessable token path, discovered-device address only, GET/HEAD/
+  Range forwarded to the one validated media URL). CI runs the shell
+  tests on Ubuntu, Windows, and macOS; no physical DLNA device or audio
+  mux is proven. First green shell build 2026-12-23 (run 51177968978,
+  Ubuntu CI).
 - **Thin JS bridge (phase 7): started.** `rust/bridge/player-bridge.js`
   is the one documented bridge (Shaka Player, Innertube/youtubei.js
   extractor, PO-token/BotGuard hook); the Rust player state machine,
@@ -50,8 +58,8 @@ This is a phase report, not "full Rust done". As of 2026-12-23:
 
 | Platform | Proven so far | Not yet proven / not done |
 | --- | --- | --- |
-| Web | Release WASM (1.2 MB) rendered in Camoucat at 390x844: Home with CSS and bottom navigation, hash routes to History and Subscriptions, no console errors. Parameterized screens fetch real Invidious documents; i18n (195 keys, locale YAML, reload), "Load more" pagination, channel community/search tabs, and the instance picker are implemented with 111 web tests. A public DASH manifest played through the bridge with real shaka-player 5.3.7 in Camoucat. | Live-browser check on a real phone including the player; the browser-gate harness run; youtubei.js/PO-token against the real libraries and live YouTube; yt.nazuaf.com switch-over; load measurement against the current build. |
-| Desktop | Tauri shell builds green in Ubuntu CI (run 51177968978) with datastore and Invidious commands, a strict Invidious route allowlist, native downloads over http, and DLNA discovery. | Https downloads; a packaged desktop app exercised end to end in a real browser/webview with the Leptos frontend and player; other desktop operating systems. |
+| Web | Release WASM (1.2 MB) rendered in Camoucat at 390x844: Home with CSS and bottom navigation, hash routes to History and Subscriptions, no console errors. Parameterized screens fetch real Invidious documents; i18n (195 keys, locale YAML, reload), "Load more" pagination, channel community/search tabs, comments/hashtag/community pagination, and the public-instance picker fetch are implemented with 121 web tests. A public DASH manifest played through the bridge with real shaka-player 5.3.7 in Camoucat. | Live-browser check on a real phone including the player; the browser-gate harness run; youtubei.js/PO-token against the real libraries and live YouTube; yt.nazuaf.com switch-over; load measurement against the current build. |
+| Desktop | Tauri shell builds green in Ubuntu CI (run 51177968978) with datastore and Invidious commands, a strict Invidious route allowlist, native downloads over http and https, DLNA discovery, and a local casting media proxy. CI now runs shell tests on Ubuntu, Windows, and macOS. | A packaged desktop app exercised end to end in a real browser/webview with the Leptos frontend and player; casting on a physical DLNA device; audio mux. |
 | Android | Nothing Rust-side yet; the existing Java/Capacitor shell remains authoritative. | Any Tauri Android build, emulator or device run, and parity of downloads, casting, and playback there. |
 | iOS | Nothing Rust-side yet; the existing Swift shell remains authoritative. | Any Tauri iOS build, simulator or device run, and parity of downloads, casting, and playback there. |
 | tvOS | Nothing Rust-side yet; the existing Swift tvOS shell remains authoritative. | Any Tauri tvOS build or run, and whether Tauri covers tvOS at all; parity there is unproven. |

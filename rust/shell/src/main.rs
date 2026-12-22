@@ -24,7 +24,7 @@ use serde_json::Value;
 mod invidious_route;
 mod native_media;
 use invidious_route::{check_instance, parse_route, Route, Tab};
-use native_media::DlnaDevice;
+use native_media::{DlnaDevice, MediaProxy};
 
 struct AppState {
     data_dir: PathBuf,
@@ -32,7 +32,19 @@ struct AppState {
     downloads: Arc<Mutex<Vec<Arc<DownloadJob>>>>,
     next_download_id: AtomicU64,
     cast_devices: Arc<Mutex<HashMap<String, DlnaDevice>>>,
-    active_cast: Arc<Mutex<Option<String>>>,
+    active_cast: Arc<Mutex<Option<CastSlot>>>,
+}
+
+/// The one cast slot. `Starting` reserves it while the proxy starts
+/// and the SOAP actions run, so a second start or a stop cannot
+/// interleave with a half-started cast; `Active` owns the media
+/// proxy, which stops with the cast.
+enum CastSlot {
+    Starting,
+    Active {
+        device_id: String,
+        proxy: MediaProxy,
+    },
 }
 
 /// One native download. The worker thread updates the atomics and
@@ -249,8 +261,26 @@ fn invidious_get_blocking(
             Tab::Playlists => {
                 client.get_channel_playlists(&id, sort_by.as_deref(), continuation.as_deref())
             }
+            Tab::Community => client
+                .get_community_posts(&id, continuation.as_deref(), now_ms)
+                .map(|(posts, continuation)| {
+                    serde_json::json!({"comments": posts, "continuation": continuation})
+                }),
         },
         Route::Playlist { id, page } => client.get_playlist_info(&id, page, now_ms),
+        Route::ChannelSearch { id, query, page } => {
+            client.search_channel(&id, &query, page, now_ms)
+        }
+        Route::Comments {
+            id,
+            continuation,
+            sort_newest,
+        } => client
+            .get_comments(&id, continuation.as_deref(), sort_newest, now_ms)
+            .map(|(response, _)| response),
+        Route::Hashtag { tag, page } => client
+            .get_hashtag(&tag, page, now_ms)
+            .map(|results| serde_json::json!({"results": results})),
     };
     result.map_err(|e| e.to_string())
 }
@@ -445,9 +475,10 @@ fn discover_dlna_devices() -> Result<Vec<DlnaDevice>, String> {
 
 /// Starts casting `media_url` to a device found by `cast_discover`.
 /// An unknown device is an error, never a pretend success. The media
-/// URL is handed to the device as-is: unlike the Electron shell
-/// there is no local media proxy or audio mux in the Tauri shell yet,
-/// so a URL the device cannot fetch itself will not play.
+/// is served to the device through the local proxy in `native_media`
+/// (token path, device address only, GET/HEAD/Range forwarded to
+/// `media_url`); there is no audio mux in the Tauri shell yet. A
+/// failed start stops the proxy and frees the slot.
 #[tauri::command]
 async fn cast_start(
     state: tauri::State<'_, AppState>,
@@ -470,20 +501,59 @@ async fn cast_start(
         })?
     };
     {
-        let active = active_cast.lock().map_err(|e| e.to_string())?;
+        let mut active = active_cast.lock().map_err(|e| e.to_string())?;
         if active.is_some() {
             return Err("already casting; stop the current cast first".to_string());
         }
+        *active = Some(CastSlot::Starting);
     }
+    let started = start_cast(&device, &media_url, &title).await;
+    match started {
+        Ok(proxy) => {
+            let Ok(mut active) = active_cast.lock() else {
+                // Poisoned lock: dropping the proxy stops it rather
+                // than leaving a cast nobody can stop.
+                drop(proxy);
+                return Err("cast state is unavailable".to_string());
+            };
+            *active = Some(CastSlot::Active {
+                device_id: device.id.clone(),
+                proxy,
+            });
+            Ok(serde_json::json!({
+                "deviceId": device.id,
+                "deviceName": device.name,
+            }))
+        }
+        Err(error) => {
+            if let Ok(mut active) = active_cast.lock() {
+                *active = None;
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Starts the media proxy, then SetAVTransportURI and Play against
+/// the proxy URL. Any failure stops the proxy; a Play failure also
+/// sends Stop, since the device already holds the URI.
+async fn start_cast(
+    device: &DlnaDevice,
+    media_url: &str,
+    title: &str,
+) -> Result<MediaProxy, String> {
+    let proxy = native_media::start_media_proxy(media_url, &device.address)?;
+    let proxy_url = proxy.url.clone();
     let cast_device = device.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let metadata = native_media::dlna_metadata(&title, &media_url);
+    let title = title.to_string();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let metadata = native_media::dlna_metadata(&title, &proxy_url);
         avtransport(
             &cast_device,
             "SetAVTransportURI",
             &[
                 ("InstanceID", "0"),
-                ("CurrentURI", &media_url),
+                ("CurrentURI", &proxy_url),
                 ("CurrentURIMetaData", &metadata),
             ],
         )?;
@@ -496,31 +566,43 @@ async fn cast_start(
         Ok::<(), String>(())
     })
     .await
-    .map_err(|e| e.to_string())??;
-    *active_cast.lock().map_err(|e| e.to_string())? = Some(device.id.clone());
-    Ok(serde_json::json!({
-        "deviceId": device.id,
-        "deviceName": device.name,
-    }))
+    .map_err(|e| e.to_string())?;
+    match result {
+        Ok(()) => Ok(proxy),
+        Err(error) => {
+            proxy.stop();
+            Err(error)
+        }
+    }
 }
 
-/// Stops the active cast. With no active cast this is an error, not
-/// a pretend success.
+/// Stops the active cast and its media proxy. With no active cast
+/// this is an error, not a pretend success. The proxy stops first
+/// (like the Electron shell), so the slot is freed even when the
+/// device does not answer Stop; that failure is still reported.
 #[tauri::command]
 async fn cast_stop(state: tauri::State<'_, AppState>) -> Result<Value, String> {
     let cast_devices = Arc::clone(&state.cast_devices);
     let active_cast = Arc::clone(&state.active_cast);
-    let device_id = active_cast
-        .lock()
-        .map_err(|e| e.to_string())?
-        .clone()
-        .ok_or_else(|| "no active cast to stop".to_string())?;
+    let slot = {
+        let mut active = active_cast.lock().map_err(|e| e.to_string())?;
+        match &*active {
+            None => return Err("no active cast to stop".to_string()),
+            Some(CastSlot::Starting) => {
+                return Err("cast is still starting; try again in a moment".to_string())
+            }
+            Some(CastSlot::Active { .. }) => active.take(),
+        }
+    };
+    let Some(CastSlot::Active { device_id, proxy }) = slot else {
+        return Err("no active cast to stop".to_string());
+    };
+    proxy.stop();
     let device = {
         let known = cast_devices.lock().map_err(|e| e.to_string())?;
         known.get(&device_id).cloned()
     };
     let Some(device) = device else {
-        *active_cast.lock().map_err(|e| e.to_string())? = None;
         return Err("casting device is no longer connected".to_string());
     };
     let stop_device = device.clone();
@@ -529,7 +611,6 @@ async fn cast_stop(state: tauri::State<'_, AppState>) -> Result<Value, String> {
     })
     .await
     .map_err(|e| e.to_string())??;
-    *active_cast.lock().map_err(|e| e.to_string())? = None;
     Ok(serde_json::json!({
         "deviceId": device.id,
         "deviceName": device.name,
