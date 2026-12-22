@@ -21,9 +21,12 @@ const VIDEO_EVENTS = [
   'timeupdate', 'ratechange', 'volumechange', 'loadedmetadata', 'error'
 ]
 
-async function importDefault(url) {
+async function importDefault(url, globalName) {
   const mod = await import(/* @vite-ignore */ url)
-  return mod.default ?? mod
+  // shaka-player's compiled build is UMD: dynamic import() yields an
+  // empty module namespace and the library lands on the global.
+  // Verified against shaka-player 5.3.7 in a real browser.
+  return mod.default ?? (globalName ? globalThis[globalName] : undefined) ?? mod
 }
 
 function pick(obj, keys) {
@@ -60,7 +63,7 @@ function errorView(error) {
  *   supplied by Rust: (type, response) => void | Promise<void>
  */
 export async function createPlayer({ shakaUrl, video, config, onEvent, requestFilter, responseFilter }) {
-  const shaka = await importDefault(shakaUrl)
+  const shaka = await importDefault(shakaUrl, 'shaka')
   shaka.polyfill?.installAll()
   const player = new shaka.Player()
   await player.attach(video)

@@ -101,8 +101,12 @@ below keep the app working at every point.
    (surface in `rust/bridge/README.md`), `opentubex-web::player` is
    the Rust state machine/queue/quality/caption/SponsorBlock logic
    around it, and the remaining screens plus app data/routing state
-   landed (60 web tests). Not yet exercised against the real
-   libraries in a browser.
+   landed. Exercised against real shaka-player 5.3.7 in Camoucat
+   (2026-12-23): the compiled build is UMD, so the bridge falls back
+   to the `shaka` global; a public DASH manifest then played through
+   the bridge (currentTime advancing, 50 variant tracks, full event
+   stream, no console errors). youtubei.js/PO-token paths are not
+   yet exercised against the real libraries.
 8. **README and release docs, last.** Decision by Zan, 2026-12-22: the
    repository README is replaced only after the Rust port is finished and
    working normally, verified in a real browser (see the browser
