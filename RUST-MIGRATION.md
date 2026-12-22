@@ -50,9 +50,19 @@ below keep the app working at every point.
    import/export formats, reading existing user data in place. Migration of
    user data must be lossless and reversible until proven.
    Started 2026-12-23: `opentubex-storage` mirrors the `sqlite.js` schema
-   (docs/children/meta/legacy_base, schema version guard) on rusqlite.
+   (docs/children/meta/legacy_base, schema version guard) on rusqlite,
+   with NeDB-style query matching and update modifiers, legacy NeDB
+   datafile parsing and migration with `legacy_base` change detection,
+   document CRUD, child-row member operations, the datastore catalog
+   (desktop set and separate-profile files), and the unified backup
+   format with its ZIP container and the FreeTube/Invidious/LibreTube/
+   NewPipe/Takeout import conversions (69 storage tests).
 4. **Networking and API backends.** Invidious/local API clients in Rust,
    behind the same interfaces the renderer already uses.
+   Started 2026-12-23: `opentubex-net` holds the HTTP transport
+   (ureq, fetch semantics), the Invidious client and parsers, and the
+   subscription RSS parser (40 tests). The local extractor stays in
+   the JS bridge (phase 7).
 5. **Tauri shell.** A Tauri 2 shell that hosts the existing renderer first,
    so packaging, updates, and platform integration are proven before the UI
    is rewritten.

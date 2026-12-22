@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/opentubex-core", "crates/opentubex-storage"]
+members = ["crates/opentubex-core", "crates/opentubex-storage", "crates/opentubex-net"]
 resolver = "2"
 
 [workspace.package]

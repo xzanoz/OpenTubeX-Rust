@@ -8,6 +8,7 @@
 //! source. Primary keys keep strings and numbers as native SQLite
 //! values, so `'5'` and `5` stay distinct like in NeDB.
 
+pub mod archive;
 pub mod backup;
 pub mod children;
 pub mod crud;

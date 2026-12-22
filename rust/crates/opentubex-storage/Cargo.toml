@@ -9,3 +9,4 @@ description = "SQLite storage layer for the OpenTubeX Rust migration"
 [dependencies]
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

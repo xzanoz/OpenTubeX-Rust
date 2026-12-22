@@ -1,0 +1,589 @@
+//! HTTP transport behind the renderer's `fetch` calls.
+//!
+//! Source behavior this preserves (`src/renderer/helpers/api/`):
+//! - `invidious.js` `invidiousFetch` sends GETs with an optional
+//!   `Authorization` header and no explicit timeout; cancellation and
+//!   fail-over timing come from the caller's `AbortSignal`
+//!   (`requestWait.js`, `fallback.js`). Here the caller passes a
+//!   per-request timeout instead; there is no abort of a blocking call.
+//! - `fetch` does not throw on HTTP error statuses. `invidiousAPICall`
+//!   checks `response.ok`, still parses a JSON body on error statuses
+//!   (returning it, so a payload `error` field is reported by the
+//!   caller), and only raises an HTTP error carrying the status when
+//!   the error body is not JSON (`invidiousErrors.js`
+//!   `createInvidiousHttpError`). A non-JSON body on a success status
+//!   is an invalid-response error wrapping the parse error.
+//! - A transport failure is a distinct error from an HTTP status
+//!   (`formatApiFetchError` wraps it as "unreachable" with the original
+//!   as cause), so [`Error::Network`] and [`Error::Timeout`] stay
+//!   separate from [`Error::Http`].
+//! - Nothing retries at this layer. `fallback.js` retries a failed
+//!   request once on the other API, which is the caller's decision,
+//!   and a cancelled request never falls back.
+
+use std::fmt;
+use std::time::Duration;
+
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Post,
+}
+
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub method: Method,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+    /// Whole-operation budget (connect through body read), the
+    /// blocking equivalent of the caller's abort deadline.
+    pub timeout: Option<Duration>,
+}
+
+impl Request {
+    pub fn get(url: impl Into<String>) -> Self {
+        Self {
+            method: Method::Get,
+            url: url.into(),
+            headers: Vec::new(),
+            body: None,
+            timeout: None,
+        }
+    }
+
+    pub fn post(url: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            method: Method::Post,
+            url: url.into(),
+            headers: Vec::new(),
+            body: Some(body.into()),
+            timeout: None,
+        }
+    }
+
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    fn has_header(&self, name: &str) -> bool {
+        self.headers
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case(name))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    pub status: u16,
+    pub body: String,
+}
+
+impl Response {
+    /// `fetch`'s `response.ok`: 200-299.
+    pub fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// Parse the body as JSON with the source's error mapping: a
+    /// non-JSON body on an error status is [`Error::Http`] (status
+    /// and raw body kept for the caller, e.g. a proxy error page),
+    /// on a success status it is [`Error::InvalidJson`]. A JSON body
+    /// is returned whatever the status, like `invidiousAPICall`.
+    pub fn json(&self) -> Result<Value, Error> {
+        serde_json::from_str(&self.body).map_err(|error| {
+            if self.ok() {
+                Error::InvalidJson {
+                    status: self.status,
+                    body: self.body.clone(),
+                    message: error.to_string(),
+                }
+            } else {
+                Error::Http {
+                    status: self.status,
+                    body: self.body.clone(),
+                }
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// Non-JSON body on a non-2xx status; `status` is what the
+    /// renderer branches on (401, 429, 404, ...).
+    Http {
+        status: u16,
+        body: String,
+    },
+    /// Non-JSON body on a 2xx status (bot-check or rate-limit page).
+    InvalidJson {
+        status: u16,
+        body: String,
+        message: String,
+    },
+    /// Connection, DNS, TLS, or protocol failure before a usable
+    /// response; the renderer's "unreachable" case.
+    Network(String),
+    Timeout,
+}
+
+impl Error {
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Error::Http { status, .. } | Error::InvalidJson { status, .. } => Some(*status),
+            Error::Network(_) | Error::Timeout => None,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Http { status, .. } => write!(f, "HTTP {status}"),
+            Error::InvalidJson { message, .. } => write!(f, "invalid JSON response: {message}"),
+            Error::Network(message) => write!(f, "network error: {message}"),
+            Error::Timeout => write!(f, "request timed out"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// One blocking HTTP exchange. Clients take `&dyn Transport` (or a
+/// generic) so tests substitute a fake and never touch the network.
+pub trait Transport {
+    /// Send one request. Any HTTP status is a response, not an
+    /// error, matching `fetch`; only transport failures error.
+    fn send(&self, request: &Request) -> Result<Response, Error>;
+
+    fn get_json(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout: Option<Duration>,
+    ) -> Result<Value, Error> {
+        let mut request = Request::get(url);
+        request.headers = owned_headers(headers);
+        request.timeout = timeout;
+        self.send(&request)?.json()
+    }
+
+    fn post_json(
+        &self,
+        url: &str,
+        body: &Value,
+        headers: &[(&str, &str)],
+        timeout: Option<Duration>,
+    ) -> Result<Value, Error> {
+        let mut request = Request::post(url, body.to_string());
+        request.headers = owned_headers(headers);
+        if !request.has_header("content-type") {
+            request
+                .headers
+                .push(("Content-Type".to_owned(), "application/json".to_owned()));
+        }
+        request.timeout = timeout;
+        self.send(&request)?.json()
+    }
+
+    fn get_text(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout: Option<Duration>,
+    ) -> Result<String, Error> {
+        let mut request = Request::get(url);
+        request.headers = owned_headers(headers);
+        request.timeout = timeout;
+        text(self.send(&request)?)
+    }
+
+    fn post_text(
+        &self,
+        url: &str,
+        body: &str,
+        headers: &[(&str, &str)],
+        timeout: Option<Duration>,
+    ) -> Result<String, Error> {
+        let mut request = Request::post(url, body);
+        request.headers = owned_headers(headers);
+        request.timeout = timeout;
+        text(self.send(&request)?)
+    }
+}
+
+fn owned_headers(headers: &[(&str, &str)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+fn text(response: Response) -> Result<String, Error> {
+    if response.ok() {
+        Ok(response.body)
+    } else {
+        Err(Error::Http {
+            status: response.status,
+            body: response.body,
+        })
+    }
+}
+
+/// Real transport over ureq. No proxy is read from the environment
+/// and no cookies are kept, matching the renderer's credential-free
+/// API calls; the only credential is an explicit `Authorization`
+/// header the caller adds for its own server.
+#[derive(Debug, Clone)]
+pub struct UreqTransport {
+    agent: ureq::Agent,
+}
+
+impl UreqTransport {
+    pub fn new() -> Self {
+        let config = ureq::Agent::config_builder()
+            // fetch semantics: error statuses are responses.
+            .http_status_as_error(false)
+            .build();
+        Self {
+            agent: ureq::Agent::new_with_config(config),
+        }
+    }
+}
+
+impl Default for UreqTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Transport for UreqTransport {
+    fn send(&self, request: &Request) -> Result<Response, Error> {
+        let result = match request.method {
+            Method::Get => {
+                let mut builder = self.agent.get(&request.url);
+                for (name, value) in &request.headers {
+                    builder = builder.header(name, value);
+                }
+                builder
+                    .config()
+                    .timeout_global(request.timeout)
+                    .build()
+                    .call()
+            }
+            Method::Post => {
+                let mut builder = self.agent.post(&request.url);
+                for (name, value) in &request.headers {
+                    builder = builder.header(name, value);
+                }
+                let builder = builder.config().timeout_global(request.timeout).build();
+                match &request.body {
+                    Some(body) => builder.send(body.as_str()),
+                    None => builder.send_empty(),
+                }
+            }
+        };
+        let mut response = result.map_err(map_ureq_error)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(map_ureq_error)?;
+        Ok(Response { status, body })
+    }
+}
+
+fn map_ureq_error(error: ureq::Error) -> Error {
+    match error {
+        ureq::Error::Timeout(_) => Error::Timeout,
+        // Unreachable with http_status_as_error(false), kept so a
+        // config change cannot silently lose the status.
+        ureq::Error::StatusCode(status) => Error::Http {
+            status,
+            body: String::new(),
+        },
+        // BadUri echoes the URL, which can carry credentials.
+        ureq::Error::BadUri(_) => Error::Network("bad URI".to_owned()),
+        other => Error::Network(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+    use std::thread;
+
+    #[derive(Default)]
+    struct FakeTransport {
+        responses: Mutex<VecDeque<Result<Response, Error>>>,
+        requests: Mutex<Vec<Request>>,
+    }
+
+    impl FakeTransport {
+        fn with(responses: Vec<Result<Response, Error>>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Transport for FakeTransport {
+        fn send(&self, request: &Request) -> Result<Response, Error> {
+            self.requests.lock().unwrap().push(request.clone());
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("fake ran out of canned responses")
+        }
+    }
+
+    fn response(status: u16, body: &str) -> Result<Response, Error> {
+        Ok(Response {
+            status,
+            body: body.to_owned(),
+        })
+    }
+
+    #[test]
+    fn get_json_records_method_headers_and_timeout() {
+        let fake = FakeTransport::with(vec![response(200, r#"{"title":"x"}"#)]);
+        let value = fake
+            .get_json(
+                "https://instance.example/api/v1/videos/abc",
+                &[("Authorization", "Basic secret")],
+                Some(Duration::from_secs(5)),
+            )
+            .unwrap();
+        assert_eq!(value["title"], "x");
+        let requests = fake.requests.lock().unwrap();
+        assert_eq!(requests[0].method, Method::Get);
+        assert_eq!(
+            requests[0].headers,
+            vec![("Authorization".to_owned(), "Basic secret".to_owned())]
+        );
+        assert_eq!(requests[0].timeout, Some(Duration::from_secs(5)));
+        assert_eq!(requests[0].body, None);
+    }
+
+    #[test]
+    fn json_error_body_on_error_status_is_returned_like_source() {
+        // invidiousAPICall returns the parsed JSON even when !ok;
+        // the caller then reports its `error` field.
+        let fake = FakeTransport::with(vec![response(404, r#"{"error":"Video unavailable"}"#)]);
+        let value = fake.get_json("https://i.example/x", &[], None).unwrap();
+        assert_eq!(value["error"], "Video unavailable");
+    }
+
+    #[test]
+    fn non_json_error_body_maps_to_http_with_status_and_body() {
+        let fake = FakeTransport::with(vec![response(503, "<html>down</html>")]);
+        let error = fake.get_json("https://i.example/x", &[], None).unwrap_err();
+        assert_eq!(
+            error,
+            Error::Http {
+                status: 503,
+                body: "<html>down</html>".to_owned()
+            }
+        );
+        assert_eq!(error.status(), Some(503));
+    }
+
+    #[test]
+    fn non_json_success_body_maps_to_invalid_json() {
+        let fake = FakeTransport::with(vec![response(200, "<html>bot check</html>")]);
+        let error = fake.get_json("https://i.example/x", &[], None).unwrap_err();
+        assert!(matches!(error, Error::InvalidJson { status: 200, .. }));
+    }
+
+    #[test]
+    fn post_json_serializes_body_and_sets_content_type_once() {
+        let fake = FakeTransport::with(vec![response(200, "{}"), response(200, "{}")]);
+        let body = serde_json::json!({"query": "cats"});
+        fake.post_json("https://i.example/search", &body, &[], None)
+            .unwrap();
+        fake.post_json(
+            "https://i.example/search",
+            &body,
+            &[("content-type", "application/json; charset=utf-8")],
+            None,
+        )
+        .unwrap();
+        let requests = fake.requests.lock().unwrap();
+        assert_eq!(requests[0].method, Method::Post);
+        assert_eq!(requests[0].body.as_deref(), Some(r#"{"query":"cats"}"#));
+        assert_eq!(
+            requests[0].headers,
+            vec![("Content-Type".to_owned(), "application/json".to_owned())]
+        );
+        assert_eq!(requests[1].headers.len(), 1);
+    }
+
+    #[test]
+    fn text_helpers_error_on_non_ok_and_pass_network_errors_through() {
+        let fake = FakeTransport::with(vec![
+            response(200, "<rss/>"),
+            response(429, "slow down"),
+            Err(Error::Network("connection refused".to_owned())),
+        ]);
+        assert_eq!(
+            fake.get_text("https://i.example/feed", &[], None).unwrap(),
+            "<rss/>"
+        );
+        assert_eq!(
+            fake.post_text("https://i.example/x", "body", &[], None)
+                .unwrap_err(),
+            Error::Http {
+                status: 429,
+                body: "slow down".to_owned()
+            }
+        );
+        assert_eq!(
+            fake.get_text("https://i.example/feed", &[], None)
+                .unwrap_err()
+                .status(),
+            None
+        );
+    }
+
+    /// One-shot HTTP server on loopback; returns the base URL and a
+    /// handle yielding the raw request it received.
+    fn serve_once(status_line: &str, body: &str) -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let reply = format!(
+            "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut chunk).unwrap();
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+                if request_complete(&raw) {
+                    break;
+                }
+            }
+            stream.write_all(reply.as_bytes()).unwrap();
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+        (url, handle)
+    }
+
+    fn request_complete(raw: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(raw);
+        let Some((headers, body)) = text.split_once("\r\n\r\n") else {
+            return false;
+        };
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        body.len() >= content_length
+    }
+
+    #[test]
+    fn ureq_get_sends_authorization_and_parses_json() {
+        let (url, server) = serve_once("200 OK", r#"{"ok":true}"#);
+        let transport = UreqTransport::new();
+        let value = transport
+            .get_json(
+                &format!("{url}/api/v1/stats"),
+                &[("Authorization", "Basic secret")],
+                Some(Duration::from_secs(5)),
+            )
+            .unwrap();
+        assert_eq!(value["ok"], true);
+        let raw = server.join().unwrap().to_ascii_lowercase();
+        assert!(raw.starts_with("get /api/v1/stats http/1.1"), "{raw}");
+        assert!(raw.contains("authorization: basic secret"), "{raw}");
+    }
+
+    #[test]
+    fn ureq_post_json_sends_body_and_content_type() {
+        let (url, server) = serve_once("201 Created", r#"{"id":1}"#);
+        let transport = UreqTransport::new();
+        let value = transport
+            .post_json(
+                &format!("{url}/api/v1/auth/tokens"),
+                &serde_json::json!({"scopes": ["GET:feed"]}),
+                &[],
+                Some(Duration::from_secs(5)),
+            )
+            .unwrap();
+        assert_eq!(value["id"], 1);
+        let raw = server.join().unwrap();
+        assert!(
+            raw.starts_with("POST /api/v1/auth/tokens HTTP/1.1"),
+            "{raw}"
+        );
+        assert!(
+            raw.to_ascii_lowercase()
+                .contains("content-type: application/json"),
+            "{raw}"
+        );
+        assert!(raw.ends_with(r#"{"scopes":["GET:feed"]}"#), "{raw}");
+    }
+
+    #[test]
+    fn ureq_error_status_is_a_response_not_an_error() {
+        let (url, server) = serve_once("503 Service Unavailable", "<html>down</html>");
+        let transport = UreqTransport::new();
+        let response = transport
+            .send(&Request::get(format!("{url}/api/v1/stats")))
+            .unwrap();
+        assert_eq!(response.status, 503);
+        assert!(!response.ok());
+        assert_eq!(
+            response.json().unwrap_err(),
+            Error::Http {
+                status: 503,
+                body: "<html>down</html>".to_owned()
+            }
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ureq_timeout_maps_to_timeout_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/slow", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(500));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        });
+        let transport = UreqTransport::new();
+        let error = transport
+            .get_json(&url, &[], Some(Duration::from_millis(100)))
+            .unwrap_err();
+        assert_eq!(error, Error::Timeout);
+        server.join().unwrap();
+    }
+}
