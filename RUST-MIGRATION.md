@@ -71,7 +71,9 @@ below keep the app working at every point.
    commands over `opentubex-storage` (documents/upsert/remove) and
    `opentubex-net` (Invidious popular/search-suggestions/video-info).
    CI job `shell` builds it on Ubuntu with the webview libraries
-   (placeholder frontendDist; the real Trunk build is browser-gated).
+   (placeholder frontendDist; the real Trunk build is browser-gated;
+   stable toolchain because current Tauri deps need rustc 1.92).
+   First green shell build 2026-12-23 (run 51177968978).
 6. **Leptos renderer.** Screen by screen, starting with simple list views.
    The Vue renderer stays shippable until parity is reached.
    Started 2026-12-23: `opentubex-web` (Leptos 0.7 CSR, the newest
@@ -85,7 +87,10 @@ below keep the app working at every point.
    interpolation plus built-in en/id navigation labels (70 tests,
    wasm32 check green). Parameterized screens still show loading
    shells until the shell/bridge fetch lands; screen labels are
-   English until they read through i18n.
+   English until they read through i18n. Browser gate re-run
+   2026-12-23 in Camoucat at 390x844: release WASM (1.2 MB) renders
+   Home with CSS and bottom navigation, hash routes to History and
+   Subscriptions render their screens, no console errors.
 7. **Player and extractor last, behind one thin JS bridge.** Decision by
    Zan, 2026-12-22: the player is not forced into pure Rust. The official
    target is a Rust application with one thin, documented JavaScript bridge
