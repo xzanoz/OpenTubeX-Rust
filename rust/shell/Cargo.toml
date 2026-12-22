@@ -1,0 +1,22 @@
+[package]
+name = "opentubex-shell"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+rust-version = "1.85"
+description = "Tauri 2 shell for the OpenTubeX Rust migration"
+
+# Excluded from the main workspace: building the shell needs the
+# platform webview libraries (webkit2gtk on Linux), which the main
+# Rust CI job does not install. Build it explicitly:
+#   cargo build --manifest-path rust/shell/Cargo.toml
+[workspace]
+
+[dependencies]
+tauri = { version = "2", features = [] }
+opentubex-storage = { path = "../crates/opentubex-storage" }
+opentubex-net = { path = "../crates/opentubex-net" }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

@@ -1,0 +1,1026 @@
+//! Settings, Search, Channel, Playlist and Watch shells, phase 6 batch D.
+//!
+//! Sources: `src/renderer/views/Settings/Settings.vue` (panel list),
+//! `SearchPage/SearchPage.vue`, `Channel/Channel.vue`,
+//! `Playlist/Playlist.vue`, `Watch/Watch.vue` (frame only; the player
+//! itself stays in the thin JS bridge of phase 7, mounted by the caller
+//! into `#player-bridge`). Models are local and parsed from
+//! `serde_json::Value` documents shaped like the renderer objects, so
+//! the shell supplies storage/networking and these screens stay
+//! testable on the host.
+
+use leptos::prelude::*;
+use serde_json::Value;
+
+// ---------------------------------------------------------------- helpers
+
+fn text(doc: &Value, key: &str) -> String {
+    doc.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn number(doc: &Value, key: &str) -> Option<i64> {
+    doc.get(key).and_then(|value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_f64().map(|n| n as i64))
+            .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+    })
+}
+
+fn flag(doc: &Value, key: &str) -> bool {
+    doc.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// `1234` -> `1.2K`, `1234567` -> `1.2M`; small counts stay exact.
+pub fn format_count(count: i64) -> String {
+    let abs = count.unsigned_abs();
+    let (value, suffix) = if abs >= 1_000_000_000 {
+        (count as f64 / 1e9, "B")
+    } else if abs >= 1_000_000 {
+        (count as f64 / 1e6, "M")
+    } else if abs >= 10_000 {
+        (count as f64 / 1e3, "K")
+    } else {
+        return count.to_string();
+    };
+    let rounded = format!("{value:.1}");
+    format!("{}{suffix}", rounded.strip_suffix(".0").unwrap_or(&rounded))
+}
+
+/// Seconds -> `m:ss`, or `h:mm:ss` past an hour. Negative reads as zero.
+pub fn format_duration(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    let (h, m, s) = (seconds / 3600, (seconds % 3600) / 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+// ---------------------------------------------------------------- settings
+
+/// Settings panels in menu order, from `SETTINGS_SECTION_COMPONENTS`
+/// in Settings.vue. Titles are the English labels; i18n comes later.
+pub const SETTINGS_PANELS: &[(&str, &str)] = &[
+    ("general", "General"),
+    ("appearance", "Appearance"),
+    ("playback", "Playback"),
+    ("add-ons", "Add-ons"),
+    ("subscriptions", "Subscriptions"),
+    ("download", "Downloads"),
+    ("focus", "Focus"),
+    ("privacy", "Privacy"),
+    ("data", "Data"),
+    ("sync", "Sync"),
+    ("advanced", "Advanced"),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingKind {
+    Toggle,
+    /// `(value, label)` pairs.
+    Select(Vec<(String, String)>),
+    Text,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingDef {
+    pub key: String,
+    pub label: String,
+    pub panel: String,
+    pub description: String,
+    pub kind: SettingKind,
+    pub value: Value,
+}
+
+impl SettingDef {
+    /// Reads `{key, label, panel, description, kind, options, value}`;
+    /// `kind` is `"toggle"` (default), `"select"` or `"text"`, and
+    /// `options` is `[{value, label}]` or plain strings. The value is
+    /// coerced to the kind, so a stale stored value cannot break the row.
+    pub fn from_value(doc: &Value) -> Self {
+        let options: Vec<(String, String)> = doc
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| match item.as_str() {
+                        Some(value) => (value.to_owned(), value.to_owned()),
+                        None => (text(item, "value"), text(item, "label")),
+                    })
+                    .filter(|(value, _)| !value.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let kind = match text(doc, "kind").as_str() {
+            "select" if !options.is_empty() => SettingKind::Select(options),
+            "text" => SettingKind::Text,
+            _ => SettingKind::Toggle,
+        };
+        let mut def = Self {
+            key: text(doc, "key"),
+            label: text(doc, "label"),
+            panel: text(doc, "panel"),
+            description: text(doc, "description"),
+            kind,
+            value: Value::Null,
+        };
+        def.value = def
+            .coerced(doc.get("value").cloned().unwrap_or(Value::Null))
+            .unwrap_or_else(|| def.default_value());
+        def
+    }
+
+    fn default_value(&self) -> Value {
+        match &self.kind {
+            SettingKind::Toggle => Value::Bool(false),
+            SettingKind::Select(options) => {
+                Value::String(options.first().map(|(v, _)| v.clone()).unwrap_or_default())
+            }
+            SettingKind::Text => Value::String(String::new()),
+        }
+    }
+
+    fn coerced(&self, value: Value) -> Option<Value> {
+        match &self.kind {
+            SettingKind::Toggle => value.as_bool().map(Value::Bool),
+            SettingKind::Select(options) => value
+                .as_str()
+                .filter(|v| options.iter().any(|(option, _)| option == v))
+                .map(|v| Value::String(v.to_owned())),
+            SettingKind::Text => value.as_str().map(|v| Value::String(v.to_owned())),
+        }
+    }
+
+    /// Applies a change if it fits the kind; returns whether it stuck.
+    pub fn apply_change(&mut self, value: Value) -> bool {
+        match self.coerced(value) {
+            Some(value) => {
+                self.value = value;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Settings of one panel, optionally narrowed by a label/key search.
+pub fn filter_settings<'a>(
+    defs: &'a [SettingDef],
+    panel: &str,
+    query: &str,
+) -> Vec<&'a SettingDef> {
+    let query = query.trim().to_lowercase();
+    defs.iter()
+        .filter(|def| def.panel == panel)
+        .filter(|def| {
+            query.is_empty()
+                || def.label.to_lowercase().contains(&query)
+                || def.key.to_lowercase().contains(&query)
+        })
+        .collect()
+}
+
+#[component]
+pub fn Settings(
+    defs: Vec<SettingDef>,
+    #[prop(optional)] on_change: Option<Callback<(String, Value)>>,
+) -> impl IntoView {
+    let (defs, set_defs) = signal(defs);
+    let (panel, set_panel) = signal(SETTINGS_PANELS[0].0.to_owned());
+    let (query, set_query) = signal(String::new());
+
+    let apply = move |key: String, value: Value| {
+        let mut accepted = false;
+        set_defs.update(|defs| {
+            if let Some(def) = defs.iter_mut().find(|def| def.key == key) {
+                accepted = def.apply_change(value.clone());
+            }
+        });
+        if accepted {
+            if let Some(on_change) = on_change {
+                on_change.run((key, value));
+            }
+        }
+    };
+
+    view! {
+        <section class="settings">
+            <h2>"Settings"</h2>
+            <input
+                type="search"
+                placeholder="Search Settings"
+                aria-label="Search Settings"
+                prop:value=move || query.get()
+                on:input=move |ev| set_query.set(event_target_value(&ev))
+            />
+            <nav class="settings-panels" aria-label="Settings panels">
+                {SETTINGS_PANELS
+                    .iter()
+                    .map(|(id, title)| {
+                        let id = id.to_string();
+                        let active_id = id.clone();
+                        let pressed_id = id.clone();
+                        view! {
+                            <button
+                                class:active=move || panel.get() == active_id
+                                aria-pressed=move || (panel.get() == pressed_id).to_string()
+                                on:click=move |_| set_panel.set(id.clone())
+                            >
+                                {*title}
+                            </button>
+                        }
+                    })
+                    .collect_view()}
+            </nav>
+            <div class="settings-rows">
+                {move || {
+                    let all = defs.get();
+                    let rows = filter_settings(&all, &panel.get(), &query.get());
+                    if rows.is_empty() {
+                        return view! { <p class="empty">"No Settings"</p> }.into_any();
+                    }
+                    rows.into_iter()
+                        .map(|def| {
+                            let def = def.clone();
+                            let key = def.key.clone();
+                            let control = match &def.kind {
+                                SettingKind::Toggle => {
+                                    let checked = def.value.as_bool().unwrap_or(false);
+                                    view! {
+                                        <input
+                                            type="checkbox"
+                                            prop:checked=checked
+                                            on:change=move |ev| {
+                                                apply(key.clone(), Value::Bool(event_target_checked(&ev)))
+                                            }
+                                        />
+                                    }
+                                        .into_any()
+                                }
+                                SettingKind::Select(options) => {
+                                    let current =
+                                        def.value.as_str().unwrap_or_default().to_owned();
+                                    view! {
+                                        <select on:change=move |ev| {
+                                            apply(
+                                                key.clone(),
+                                                Value::String(event_target_value(&ev)),
+                                            )
+                                        }>
+                                            {options
+                                                .iter()
+                                                .map(|(value, label)| {
+                                                    view! {
+                                                        <option
+                                                            value=value.clone()
+                                                            prop:selected=*value == current
+                                                        >
+                                                            {label.clone()}
+                                                        </option>
+                                                    }
+                                                })
+                                                .collect_view()}
+                                        </select>
+                                    }
+                                        .into_any()
+                                }
+                                SettingKind::Text => {
+                                    let current =
+                                        def.value.as_str().unwrap_or_default().to_owned();
+                                    view! {
+                                        <input
+                                            type="text"
+                                            prop:value=current
+                                            on:change=move |ev| {
+                                                apply(
+                                                    key.clone(),
+                                                    Value::String(event_target_value(&ev)),
+                                                )
+                                            }
+                                        />
+                                    }
+                                        .into_any()
+                                }
+                            };
+                            view! {
+                                <label class="setting-row">
+                                    <span class="setting-label">{def.label.clone()}</span>
+                                    {(!def.description.is_empty())
+                                        .then(|| {
+                                            view! {
+                                                <span class="setting-description">
+                                                    {def.description.clone()}
+                                                </span>
+                                            }
+                                        })}
+                                    {control}
+                                </label>
+                            }
+                        })
+                        .collect_view()
+                        .into_any()
+                }}
+            </div>
+        </section>
+    }
+}
+
+// ------------------------------------------------------------------ search
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchKind {
+    Video,
+    Channel,
+    Playlist,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchResultItem {
+    pub kind: SearchKind,
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+}
+
+impl SearchResultItem {
+    /// `type` is `"video"` (default), `"channel"` or `"playlist"`; the id
+    /// comes from `videoId` / `authorId` / `playlistId` (or plain `id`).
+    pub fn from_value(doc: &Value) -> Self {
+        let kind = match text(doc, "type").as_str() {
+            "channel" => SearchKind::Channel,
+            "playlist" => SearchKind::Playlist,
+            _ => SearchKind::Video,
+        };
+        let id_key = match kind {
+            SearchKind::Video => "videoId",
+            SearchKind::Channel => "authorId",
+            SearchKind::Playlist => "playlistId",
+        };
+        let mut id = text(doc, id_key);
+        if id.is_empty() {
+            id = text(doc, "id");
+        }
+        let mut title = text(doc, "title");
+        if title.is_empty() {
+            title = text(doc, "author");
+        }
+        Self {
+            kind,
+            id,
+            title,
+            subtitle: text(doc, "author"),
+        }
+    }
+}
+
+/// Parses a results array (or `{results: [...]}`), dropping rows without
+/// an id or title and later duplicates of the same kind and id.
+pub fn search_results_from_value(doc: &Value) -> Vec<SearchResultItem> {
+    let items = doc
+        .as_array()
+        .or_else(|| doc.get("results").and_then(Value::as_array));
+    let mut seen: Vec<(SearchKind, String)> = Vec::new();
+    items
+        .map(|items| {
+            items
+                .iter()
+                .map(SearchResultItem::from_value)
+                .filter(|item| !item.id.is_empty() && !item.title.is_empty())
+                .filter(|item| {
+                    let key = (item.kind, item.id.clone());
+                    if seen.contains(&key) {
+                        false
+                    } else {
+                        seen.push(key);
+                        true
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `(videos, channels, playlists)` in a result list.
+pub fn count_by_kind(items: &[SearchResultItem]) -> (usize, usize, usize) {
+    items
+        .iter()
+        .fold((0, 0, 0), |(v, c, p), item| match item.kind {
+            SearchKind::Video => (v + 1, c, p),
+            SearchKind::Channel => (v, c + 1, p),
+            SearchKind::Playlist => (v, c, p + 1),
+        })
+}
+
+#[component]
+pub fn SearchResults(
+    query: String,
+    items: Vec<SearchResultItem>,
+    #[prop(optional)] correction: Option<String>,
+    #[prop(optional)] on_open: Option<Callback<SearchResultItem>>,
+) -> impl IntoView {
+    view! {
+        <section class="search-results">
+            <h2>"Search Results"</h2>
+            <p class="search-query">{query}</p>
+            {correction.map(|corrected| {
+                view! { <p class="search-correction" role="status">"Did you mean: " {corrected}</p> }
+            })}
+            {if items.is_empty() {
+                view! { <p class="empty">"No results"</p> }.into_any()
+            } else {
+                view! {
+                    <ul>
+                        {items
+                            .into_iter()
+                            .map(|item| {
+                                let opened = item.clone();
+                                let subtitle = (!item.subtitle.is_empty()
+                                    && item.subtitle != item.title)
+                                    .then(|| item.subtitle.clone());
+                                let kind = match item.kind {
+                                    SearchKind::Video => "video",
+                                    SearchKind::Channel => "channel",
+                                    SearchKind::Playlist => "playlist",
+                                };
+                                view! {
+                                    <li>
+                                        <button
+                                            class="search-result"
+                                            data-kind=kind
+                                            on:click=move |_| {
+                                                if let Some(on_open) = on_open {
+                                                    on_open.run(opened.clone());
+                                                }
+                                            }
+                                        >
+                                            <span class="result-title">{item.title}</span>
+                                            {subtitle.map(|subtitle| {
+                                                view! {
+                                                    <span class="result-subtitle">{subtitle}</span>
+                                                }
+                                            })}
+                                        </button>
+                                    </li>
+                                }
+                            })
+                            .collect_view()}
+                    </ul>
+                }
+                    .into_any()
+            }}
+        </section>
+    }
+}
+
+// ----------------------------------------------------------------- channel
+
+/// Channel tabs in order, from Channel.vue `currentTab` values.
+pub const CHANNEL_TABS: &[(&str, &str)] = &[
+    ("home", "Home"),
+    ("videos", "Videos"),
+    ("shorts", "Shorts"),
+    ("live", "Live"),
+    ("playlists", "Playlists"),
+    ("community", "Community"),
+    ("about", "About"),
+    ("search", "Search"),
+];
+
+/// The requested tab if visible, else the first visible tab, else home.
+pub fn normalize_channel_tab(requested: &str, visible: &[String]) -> String {
+    if visible.iter().any(|tab| tab == requested) {
+        requested.to_owned()
+    } else {
+        visible
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "home".to_owned())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChannelInfo {
+    pub id: String,
+    pub name: String,
+    pub handle: String,
+    pub subscriber_count: Option<i64>,
+    pub verified: bool,
+    pub banner_url: String,
+    pub thumbnail_url: String,
+    pub is_subscribed: bool,
+}
+
+impl ChannelInfo {
+    pub fn from_value(doc: &Value) -> Self {
+        Self {
+            id: text(doc, "authorId"),
+            name: text(doc, "author"),
+            handle: text(doc, "authorHandle"),
+            subscriber_count: number(doc, "subCount"),
+            verified: flag(doc, "authorVerified"),
+            banner_url: text(doc, "authorBanners"),
+            thumbnail_url: text(doc, "authorThumbnails"),
+            is_subscribed: flag(doc, "isSubscribed"),
+        }
+    }
+}
+
+#[component]
+pub fn ChannelHeader(
+    info: ChannelInfo,
+    tabs: Vec<String>,
+    current_tab: String,
+    #[prop(optional)] on_tab: Option<Callback<String>>,
+    #[prop(optional)] on_subscribe: Option<Callback<String>>,
+) -> impl IntoView {
+    let current = normalize_channel_tab(&current_tab, &tabs);
+    let channel_id = info.id.clone();
+    view! {
+        <header class="channel-header">
+            {(!info.banner_url.is_empty())
+                .then(|| view! { <img class="channel-banner" src=info.banner_url alt="" /> })}
+            {(!info.thumbnail_url.is_empty())
+                .then(|| view! { <img class="channel-avatar" src=info.thumbnail_url alt="" /> })}
+            <h2>
+                {info.name}
+                {info.verified.then(|| view! { <span class="verified" aria-label="Verified">" ✓"</span> })}
+            </h2>
+            {(!info.handle.is_empty())
+                .then(|| view! { <p class="channel-handle">{info.handle}</p> })}
+            {info
+                .subscriber_count
+                .map(|count| {
+                    view! {
+                        <p class="channel-subs">{format_count(count)} " subscribers"</p>
+                    }
+                })}
+            <button
+                class="subscribe"
+                aria-pressed=info.is_subscribed.to_string()
+                on:click=move |_| {
+                    if let Some(on_subscribe) = on_subscribe {
+                        on_subscribe.run(channel_id.clone());
+                    }
+                }
+            >
+                {if info.is_subscribed { "Subscribed" } else { "Subscribe" }}
+            </button>
+            <nav class="channel-tabs" role="tablist" aria-label="Channel tabs">
+                {tabs
+                    .into_iter()
+                    .map(|tab| {
+                        let label = CHANNEL_TABS
+                            .iter()
+                            .find(|(id, _)| *id == tab)
+                            .map(|(_, label)| label.to_string())
+                            .unwrap_or_else(|| tab.clone());
+                        let selected = tab == current;
+                        view! {
+                            <button
+                                role="tab"
+                                class:active=selected
+                                aria-selected=selected.to_string()
+                                on:click=move |_| {
+                                    if let Some(on_tab) = on_tab {
+                                        on_tab.run(tab.clone());
+                                    }
+                                }
+                            >
+                                {label}
+                            </button>
+                        }
+                    })
+                    .collect_view()}
+            </nav>
+        </header>
+    }
+}
+
+// ---------------------------------------------------------------- playlist
+
+/// One row of a playlist or of the watch queue.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VideoRow {
+    pub video_id: String,
+    pub title: String,
+    pub author: String,
+    pub length_seconds: i64,
+    pub unavailable: bool,
+}
+
+impl VideoRow {
+    pub fn from_value(doc: &Value) -> Self {
+        Self {
+            video_id: text(doc, "videoId"),
+            title: text(doc, "title"),
+            author: text(doc, "author"),
+            length_seconds: number(doc, "lengthSeconds").unwrap_or(0),
+            unavailable: flag(doc, "unavailable") || text(doc, "type") == "unavailableVideo",
+        }
+    }
+}
+
+pub type PlaylistItem = VideoRow;
+
+/// Total length of the playable rows; unavailable rows do not count.
+pub fn total_duration(items: &[VideoRow]) -> i64 {
+    items
+        .iter()
+        .filter(|item| !item.unavailable)
+        .map(|item| item.length_seconds.max(0))
+        .sum()
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlaylistInfo {
+    pub id: String,
+    pub title: String,
+    pub channel_name: String,
+    pub channel_id: String,
+    pub description: String,
+    pub video_count: Option<i64>,
+    pub view_count: Option<i64>,
+}
+
+impl PlaylistInfo {
+    pub fn from_value(doc: &Value) -> Self {
+        Self {
+            id: text(doc, "playlistId"),
+            title: text(doc, "title"),
+            channel_name: text(doc, "author"),
+            channel_id: text(doc, "authorId"),
+            description: text(doc, "description"),
+            video_count: number(doc, "videoCount"),
+            view_count: number(doc, "viewCount"),
+        }
+    }
+}
+
+/// Header info plus rows from one playlist document (`videos: [...]`).
+pub fn playlist_from_value(doc: &Value) -> (PlaylistInfo, Vec<PlaylistItem>) {
+    let items = doc
+        .get("videos")
+        .and_then(Value::as_array)
+        .map(|videos| videos.iter().map(VideoRow::from_value).collect())
+        .unwrap_or_default();
+    (PlaylistInfo::from_value(doc), items)
+}
+
+#[component]
+pub fn PlaylistHeader(
+    info: PlaylistInfo,
+    items: Vec<PlaylistItem>,
+    #[prop(optional)] on_play: Option<Callback<String>>,
+) -> impl IntoView {
+    let first_playable = items
+        .iter()
+        .find(|item| !item.unavailable && !item.video_id.is_empty())
+        .map(|item| item.video_id.clone());
+    let count = info.video_count.unwrap_or(items.len() as i64);
+    view! {
+        <header class="playlist-header">
+            <h2>{info.title}</h2>
+            {(!info.channel_name.is_empty())
+                .then(|| view! { <p class="playlist-channel">{info.channel_name}</p> })}
+            <p class="playlist-meta">
+                {count} " videos · " {format_duration(total_duration(&items))}
+                {info.view_count.map(|views| format!(" · {} views", format_count(views)))}
+            </p>
+            {(!info.description.is_empty())
+                .then(|| view! { <p class="playlist-description">{info.description}</p> })}
+            {first_playable.map(|video_id| {
+                view! {
+                    <button
+                        class="play-all"
+                        on:click=move |_| {
+                            if let Some(on_play) = on_play {
+                                on_play.run(video_id.clone());
+                            }
+                        }
+                    >
+                        "Play all"
+                    </button>
+                }
+            })}
+        </header>
+    }
+}
+
+#[component]
+pub fn PlaylistList(
+    items: Vec<PlaylistItem>,
+    #[prop(optional)] current_id: Option<String>,
+    #[prop(optional)] on_open: Option<Callback<PlaylistItem>>,
+) -> impl IntoView {
+    view! {
+        <ol class="playlist-items">
+            {items
+                .into_iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    let opened = item.clone();
+                    let is_current = current_id.as_deref() == Some(item.video_id.as_str());
+                    view! {
+                        <li>
+                            <button
+                                class="playlist-item"
+                                class:current=is_current
+                                aria-current=is_current.then_some("true")
+                                disabled=item.unavailable
+                                on:click=move |_| {
+                                    if let Some(on_open) = on_open {
+                                        on_open.run(opened.clone());
+                                    }
+                                }
+                            >
+                                <span class="item-index">{index + 1}</span>
+                                <span class="item-title">
+                                    {if item.unavailable {
+                                        "Unavailable video".to_owned()
+                                    } else {
+                                        item.title.clone()
+                                    }}
+                                </span>
+                                {(!item.author.is_empty())
+                                    .then(|| view! { <span class="item-author">{item.author}</span> })}
+                                <span class="item-length">
+                                    {format_duration(item.length_seconds)}
+                                </span>
+                            </button>
+                        </li>
+                    }
+                })
+                .collect_view()}
+        </ol>
+    }
+}
+
+// ------------------------------------------------------------------- watch
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WatchInfo {
+    pub video_id: String,
+    pub title: String,
+    pub author: String,
+    pub author_id: String,
+    pub description: String,
+    pub view_count: Option<i64>,
+    pub like_count: Option<i64>,
+}
+
+impl WatchInfo {
+    pub fn from_value(doc: &Value) -> Self {
+        Self {
+            video_id: text(doc, "videoId"),
+            title: text(doc, "title"),
+            author: text(doc, "author"),
+            author_id: text(doc, "authorId"),
+            description: text(doc, "description"),
+            view_count: number(doc, "viewCount"),
+            like_count: number(doc, "likeCount"),
+        }
+    }
+}
+
+/// Next playable queue row after `current_id` (no wrap-around); the
+/// first playable row when the current one is not in the queue.
+pub fn next_in_queue<'a>(queue: &'a [VideoRow], current_id: &str) -> Option<&'a VideoRow> {
+    let playable = |item: &&VideoRow| !item.unavailable && !item.video_id.is_empty();
+    match queue.iter().position(|item| item.video_id == current_id) {
+        Some(index) => queue[index + 1..].iter().find(playable),
+        None => queue.iter().find(playable),
+    }
+}
+
+/// Watch frame around the phase 7 player bridge: the caller mounts the
+/// JS player into `#player-bridge` when `on_player_bridge` fires with
+/// the video id, once, after mount.
+#[component]
+pub fn WatchShell(
+    info: WatchInfo,
+    queue: Vec<VideoRow>,
+    #[prop(optional)] on_player_bridge: Option<Callback<String>>,
+    #[prop(optional)] on_queue_open: Option<Callback<VideoRow>>,
+) -> impl IntoView {
+    let video_id = info.video_id.clone();
+    Effect::new(move |_| {
+        if let Some(on_player_bridge) = on_player_bridge {
+            on_player_bridge.run(video_id.clone());
+        }
+    });
+    let current_id = info.video_id.clone();
+    view! {
+        <section class="watch">
+            <div id="player-bridge" class="player-bridge" data-video-id=info.video_id.clone()></div>
+            <h2 class="watch-title">{info.title}</h2>
+            <p class="watch-meta">
+                {info.author}
+                {info.view_count.map(|views| format!(" · {} views", format_count(views)))}
+                {info.like_count.map(|likes| format!(" · {} likes", format_count(likes)))}
+            </p>
+            {(!info.description.is_empty())
+                .then(|| {
+                    view! {
+                        <details class="watch-description">
+                            <summary>"Description"</summary>
+                            <p>{info.description}</p>
+                        </details>
+                    }
+                })}
+            {(!queue.is_empty())
+                .then(|| {
+                    view! {
+                        <aside class="watch-queue">
+                            <h3>"Up next"</h3>
+                            <PlaylistList
+                                items=queue
+                                current_id=current_id
+                                on_open=Callback::new(move |item: VideoRow| {
+                                    if let Some(on_queue_open) = on_queue_open {
+                                        on_queue_open.run(item);
+                                    }
+                                })
+                            />
+                        </aside>
+                    }
+                })}
+        </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn panels_match_settings_vue_order() {
+        let ids: Vec<&str> = SETTINGS_PANELS.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            [
+                "general",
+                "appearance",
+                "playback",
+                "add-ons",
+                "subscriptions",
+                "download",
+                "focus",
+                "privacy",
+                "data",
+                "sync",
+                "advanced"
+            ]
+        );
+    }
+
+    #[test]
+    fn setting_value_is_coerced_to_kind() {
+        let toggle = SettingDef::from_value(&json!({
+            "key": "autoplay", "label": "Autoplay", "panel": "playback",
+            "kind": "toggle", "value": "yes"
+        }));
+        assert_eq!(toggle.value, Value::Bool(false));
+
+        let select = SettingDef::from_value(&json!({
+            "key": "quality", "label": "Quality", "panel": "playback",
+            "kind": "select", "value": "9999p",
+            "options": [{"value": "720", "label": "720p"}, "1080"]
+        }));
+        assert_eq!(select.value, json!("720"));
+        assert_eq!(
+            select.kind,
+            SettingKind::Select(vec![
+                ("720".into(), "720p".into()),
+                ("1080".into(), "1080".into())
+            ])
+        );
+    }
+
+    #[test]
+    fn apply_change_rejects_wrong_type_and_unknown_option() {
+        let mut def = SettingDef::from_value(&json!({
+            "key": "quality", "label": "Quality", "panel": "playback",
+            "kind": "select", "value": "720", "options": ["720", "1080"]
+        }));
+        assert!(!def.apply_change(json!(1080)));
+        assert!(!def.apply_change(json!("480")));
+        assert_eq!(def.value, json!("720"));
+        assert!(def.apply_change(json!("1080")));
+        assert_eq!(def.value, json!("1080"));
+    }
+
+    #[test]
+    fn filter_settings_by_panel_and_query() {
+        let defs: Vec<SettingDef> = [
+            json!({"key": "autoplay", "label": "Autoplay", "panel": "playback"}),
+            json!({"key": "volume", "label": "Volume", "panel": "playback"}),
+            json!({"key": "theme", "label": "Theme", "panel": "appearance"}),
+        ]
+        .iter()
+        .map(SettingDef::from_value)
+        .collect();
+        assert_eq!(filter_settings(&defs, "playback", "").len(), 2);
+        assert_eq!(
+            filter_settings(&defs, "playback", " AUTO ")[0].key,
+            "autoplay"
+        );
+        assert!(filter_settings(&defs, "privacy", "").is_empty());
+    }
+
+    #[test]
+    fn search_results_dedupe_and_drop_incomplete() {
+        let items = search_results_from_value(&json!({"results": [
+            {"type": "video", "videoId": "a", "title": "One", "author": "Chan"},
+            {"type": "video", "videoId": "a", "title": "One again"},
+            {"type": "channel", "authorId": "a", "author": "Chan"},
+            {"type": "playlist", "playlistId": "p", "title": "List"},
+            {"type": "video", "title": "No id"},
+            {"type": "video", "videoId": "b"}
+        ]}));
+        assert_eq!(items.len(), 3);
+        assert_eq!(count_by_kind(&items), (1, 1, 1));
+        assert_eq!(items[1].title, "Chan");
+        assert!(search_results_from_value(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn channel_tab_falls_back_to_first_visible() {
+        let visible = vec!["videos".to_owned(), "about".to_owned()];
+        assert_eq!(normalize_channel_tab("about", &visible), "about");
+        assert_eq!(normalize_channel_tab("shorts", &visible), "videos");
+        assert_eq!(normalize_channel_tab("videos", &[]), "home");
+    }
+
+    #[test]
+    fn channel_info_parses_string_counts() {
+        let info = ChannelInfo::from_value(&json!({
+            "authorId": "UC1", "author": "Chan", "authorHandle": "@chan",
+            "subCount": "1234567", "authorVerified": true, "isSubscribed": true
+        }));
+        assert_eq!(info.subscriber_count, Some(1_234_567));
+        assert!(info.verified && info.is_subscribed);
+    }
+
+    #[test]
+    fn format_count_and_duration() {
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(12_345), "12.3K");
+        assert_eq!(format_count(1_200_000), "1.2M");
+        assert_eq!(format_count(2_000_000_000), "2B");
+        assert_eq!(format_duration(0), "0:00");
+        assert_eq!(format_duration(65), "1:05");
+        assert_eq!(format_duration(3661), "1:01:01");
+        assert_eq!(format_duration(-5), "0:00");
+    }
+
+    #[test]
+    fn playlist_total_skips_unavailable() {
+        let (info, items) = playlist_from_value(&json!({
+            "playlistId": "PL1", "title": "List", "author": "Chan",
+            "videoCount": "3",
+            "videos": [
+                {"videoId": "a", "title": "One", "lengthSeconds": 60},
+                {"videoId": "b", "title": "Gone", "lengthSeconds": 600,
+                 "type": "unavailableVideo"},
+                {"videoId": "c", "title": "Two", "lengthSeconds": "30"}
+            ]
+        }));
+        assert_eq!(info.video_count, Some(3));
+        assert_eq!(items.len(), 3);
+        assert!(items[1].unavailable);
+        assert_eq!(total_duration(&items), 90);
+    }
+
+    #[test]
+    fn next_in_queue_skips_unavailable_and_stops_at_end() {
+        let queue: Vec<VideoRow> = [
+            json!({"videoId": "a", "title": "One"}),
+            json!({"videoId": "b", "title": "Gone", "unavailable": true}),
+            json!({"videoId": "c", "title": "Two"}),
+        ]
+        .iter()
+        .map(VideoRow::from_value)
+        .collect();
+        assert_eq!(next_in_queue(&queue, "a").unwrap().video_id, "c");
+        assert!(next_in_queue(&queue, "c").is_none());
+        assert_eq!(next_in_queue(&queue, "missing").unwrap().video_id, "a");
+        assert!(next_in_queue(&[], "a").is_none());
+    }
+
+    #[test]
+    fn watch_info_parses_counts() {
+        let info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "title": "Title", "author": "Chan",
+            "viewCount": 12_345.0, "likeCount": "42"
+        }));
+        assert_eq!(info.view_count, Some(12_345));
+        assert_eq!(info.like_count, Some(42));
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "opentubex-web"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Leptos/WASM renderer for the OpenTubeX Rust migration"
+
+[dependencies]
+leptos = { version = "0.7", features = ["csr"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+wasm-bindgen = "0.2"

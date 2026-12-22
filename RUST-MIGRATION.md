@@ -66,8 +66,18 @@ below keep the app working at every point.
 5. **Tauri shell.** A Tauri 2 shell that hosts the existing renderer first,
    so packaging, updates, and platform integration are proven before the UI
    is rewritten.
+   Started 2026-12-23: `rust/shell` (excluded from the main workspace
+   because it needs platform webview libraries) with a datastore
+   command over `opentubex-storage`. Not yet built in CI.
 6. **Leptos renderer.** Screen by screen, starting with simple list views.
    The Vue renderer stays shippable until parity is reached.
+   Started 2026-12-23: `opentubex-web` (Leptos 0.7 CSR, the newest
+   line that builds on the pinned rustc 1.85) with the app frame,
+   video card/list, Home, Subscriptions, History, UserPlaylists,
+   SubscribedChannels, Settings, Search, Channel, Playlist, and the
+   Watch shell around the phase-7 bridge placeholder (28 tests,
+   wasm32 check green). Screens take data from the shell; they do
+   not fetch yet, and labels are English until i18n lands.
 7. **Player and extractor last, behind one thin JS bridge.** Decision by
    Zan, 2026-12-22: the player is not forced into pure Rust. The official
    target is a Rust application with one thin, documented JavaScript bridge
