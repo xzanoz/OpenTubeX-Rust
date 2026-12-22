@@ -10,8 +10,12 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use opentubex_net::http::UreqTransport;
+use opentubex_net::invidious::InvidiousClient;
 use opentubex_storage::datastores::{open_datastore, OpenedDatastore};
+use opentubex_storage::{Doc, DocId};
 use serde_json::Value;
 
 struct AppState {
@@ -19,24 +23,159 @@ struct AppState {
     opened: Mutex<Vec<OpenedDatastore>>,
 }
 
+/// Runs `f` on the named catalog datastore, opening it on first use.
+/// Unknown names are rejected by the storage catalog.
+fn with_datastore<T>(
+    state: &AppState,
+    name: &str,
+    f: impl FnOnce(&mut OpenedDatastore) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut opened = state.opened.lock().map_err(|e| e.to_string())?;
+    if !opened.iter().any(|entry| entry.spec.name == name) {
+        let entry = open_datastore(&state.data_dir, name).map_err(|e| e.to_string())?;
+        opened.push(entry);
+    }
+    let entry = opened
+        .iter_mut()
+        .find(|entry| entry.spec.name == name)
+        .expect("just opened");
+    f(entry)
+}
+
+/// Document ids keep text and numbers distinct, like the store does:
+/// `"5"` and `5` are different documents.
+fn doc_id(value: &Value) -> Result<DocId, String> {
+    match value {
+        Value::String(text) => Ok(DocId::Text(text.clone())),
+        Value::Number(number) => number
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(DocId::Number)
+            .ok_or_else(|| "_id must be a string or a finite number".to_string()),
+        _ => Err("_id must be a string or a finite number".to_string()),
+    }
+}
+
 #[tauri::command]
 fn datastore_documents(
     state: tauri::State<'_, AppState>,
     name: String,
 ) -> Result<Vec<Value>, String> {
-    let mut opened = state.opened.lock().map_err(|e| e.to_string())?;
-    if !opened.iter().any(|entry| entry.spec.name == name) {
-        let entry = open_datastore(&state.data_dir, &name).map_err(|e| e.to_string())?;
-        opened.push(entry);
+    with_datastore(&state, &name, |entry| {
+        entry
+            .store
+            .find(&serde_json::json!({}))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Inserts or replaces one document, returning the stored document.
+/// A missing or `null` `_id` gets a generated id, like `insertAsync`.
+/// Child rows are not split out here, matching the storage CRUD layer:
+/// an existing document's `has_children` flag and child rows are kept.
+#[tauri::command]
+fn datastore_upsert(
+    state: tauri::State<'_, AppState>,
+    name: String,
+    doc: Value,
+) -> Result<Value, String> {
+    with_datastore(&state, &name, |entry| {
+        let object = doc
+            .as_object()
+            .ok_or_else(|| "Documents must be objects".to_string())?;
+        match object.get("_id") {
+            None | Some(Value::Null) => entry.store.insert(&doc).map_err(|e| e.to_string()),
+            Some(value) => {
+                let id = doc_id(value)?;
+                let has_children = entry
+                    .store
+                    .get(&id)
+                    .map_err(|e| e.to_string())?
+                    .map(|existing| existing.has_children)
+                    .unwrap_or(false);
+                entry
+                    .store
+                    .upsert(
+                        &id,
+                        &Doc {
+                            data: doc.to_string(),
+                            has_children,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(doc)
+            }
+        }
+    })
+}
+
+/// Removes one document and its child rows. Returns whether it existed.
+/// `id` is a string or a number; the two stay distinct.
+#[tauri::command]
+fn datastore_remove(
+    state: tauri::State<'_, AppState>,
+    name: String,
+    id: Value,
+) -> Result<bool, String> {
+    let id = doc_id(&id)?;
+    with_datastore(&state, &name, |entry| {
+        entry.store.remove(&id).map_err(|e| e.to_string())
+    })
+}
+
+/// Read-only Invidious calls for the renderer, allowlisted by `path`:
+/// `"popular"` (the default), `"search/suggestions"` with `query`, and
+/// `"videos/<videoId>"`. Anything else is rejected instead of being
+/// forwarded to the instance. The blocking transport runs off the
+/// main thread.
+#[tauri::command]
+async fn invidious_get(
+    instance: String,
+    path: Option<String>,
+    query: Option<String>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        invidious_get_blocking(&instance, path.as_deref(), query.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn invidious_get_blocking(
+    instance: &str,
+    path: Option<&str>,
+    query: Option<&str>,
+) -> Result<Value, String> {
+    let instance = instance.trim().trim_end_matches('/');
+    if !(instance.starts_with("https://") || instance.starts_with("http://"))
+        || instance.chars().any(char::is_whitespace)
+    {
+        return Err(format!("invalid Invidious instance: {instance}"));
     }
-    let entry = opened
-        .iter()
-        .find(|entry| entry.spec.name == name)
-        .expect("just opened");
-    entry
-        .store
-        .find(&serde_json::json!({}))
-        .map_err(|e| e.to_string())
+    let client = InvidiousClient::new(UreqTransport::new(), instance);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0);
+    let result = match path.unwrap_or("popular").trim_matches('/') {
+        "popular" => client.get_popular_feed(now_ms).map(Value::Array),
+        "search/suggestions" => {
+            let query = query.ok_or("query is required for search/suggestions")?;
+            client.get_search_suggestions(query)
+        }
+        path => match path.strip_prefix("videos/") {
+            Some(video_id)
+                if !video_id.is_empty()
+                    && video_id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') =>
+            {
+                client.get_video_information(video_id)
+            }
+            _ => return Err(format!("unsupported Invidious path: {path}")),
+        },
+    };
+    result.map_err(|e| e.to_string())
 }
 
 fn main() {
@@ -51,7 +190,12 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![datastore_documents])
+        .invoke_handler(tauri::generate_handler![
+            datastore_documents,
+            datastore_upsert,
+            datastore_remove,
+            invidious_get
+        ])
         .run(tauri::generate_context!())
         .expect("error while running OpenTubeX shell");
 }

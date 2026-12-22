@@ -1,0 +1,463 @@
+//! Locale messages for the renderer, ported from `static/locales/*.yaml`
+//! plus `static/locales/activeLocales.json`.
+//!
+//! Only the YAML subset those files use is parsed: nested keys indented
+//! with spaces, scalar values (plain, single- or double-quoted, and the
+//! `|` / `>` block scalars), plain values folded over following indented
+//! lines, and `#` comments. No locale file is embedded; the shell loads
+//! the YAML text for the chosen code and hands it to [`Locale::from_yaml`],
+//! with English as the fallback locale. A small built-in navigation table
+//! (English and Indonesian, copied from `en-US.yaml` / `id.yaml`) covers
+//! the shell chrome before any file is loaded.
+
+use std::collections::BTreeMap;
+
+/// Locale used when a message is missing everywhere else.
+pub const DEFAULT_LOCALE: &str = "en-US";
+
+/// Codes from `static/locales/activeLocales.json`, in file order.
+pub const ACTIVE_LOCALES: &[&str] = &[
+    "en-US", "en-GB", "af", "ar", "az", "be", "bg", "br", "ca", "cs", "cy", "da", "de-DE", "el",
+    "eo", "es", "es-AR", "es-MX", "et", "eu", "fa", "fi", "fr-FR", "gl", "he", "hu", "hr", "id",
+    "is", "it", "ja", "ko", "lt", "nb-NO", "nl", "nn", "pl", "pt", "pt-BR", "pt-PT", "ro", "ru",
+    "sk", "sl", "sr", "sv", "ta", "tr", "uk", "ur", "vi", "zh-CN", "zh-TW",
+];
+
+/// Navigation labels from `en-US.yaml`, keyed by the English label name.
+pub const NAV_LABELS_EN: &[(&str, &str)] = &[
+    ("Home", "Home"),
+    ("Subscriptions", "Subscriptions"),
+    ("History", "History"),
+    ("Playlists", "Playlists"),
+    ("Settings", "Settings"),
+    ("Search", "Search"),
+    ("Trending", "Trending"),
+    ("Popular", "Most Popular"),
+    ("About", "About"),
+    ("Downloads", "Downloads"),
+];
+
+/// Navigation labels from `id.yaml`. `Downloads` has no standalone entry
+/// there; `Unduhan` is taken from its `Downloads / Changelog` string.
+pub const NAV_LABELS_ID: &[(&str, &str)] = &[
+    ("Home", "Beranda"),
+    ("Subscriptions", "Langganan"),
+    ("History", "Riwayat"),
+    ("Playlists", "Daftar Putar"),
+    ("Settings", "Pengaturan"),
+    ("Search", "Cari"),
+    ("Trending", "Sedang Tren"),
+    ("Popular", "Paling Populer"),
+    ("About", "Tentang"),
+    ("Downloads", "Unduhan"),
+];
+
+/// One locale's messages, flattened to dotted keys (`History.History`),
+/// with an optional fallback locale consulted on a miss.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Locale {
+    pub code: String,
+    pub messages: BTreeMap<String, String>,
+    pub fallback: Option<Box<Locale>>,
+}
+
+impl Locale {
+    /// Parses locale YAML text (the `static/locales/*.yaml` subset).
+    pub fn from_yaml(code: &str, text: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            messages: parse_yaml_messages(text),
+            fallback: None,
+        }
+    }
+
+    /// Built-in navigation-only locale for `en`/`en-US`/`en-GB` and
+    /// `id`/`id-ID` (the latter falling back to English), else `None`.
+    pub fn builtin(code: &str) -> Option<Self> {
+        let table = match code {
+            "en" | "en-US" | "en-GB" => NAV_LABELS_EN,
+            "id" | "id-ID" => NAV_LABELS_ID,
+            _ => return None,
+        };
+        let mut locale = Self {
+            code: code.to_owned(),
+            messages: table
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+            fallback: None,
+        };
+        if table == NAV_LABELS_ID {
+            locale = locale.with_fallback(Self::builtin(DEFAULT_LOCALE)?);
+        }
+        Some(locale)
+    }
+
+    /// Sets the locale consulted when a key is missing here.
+    pub fn with_fallback(mut self, fallback: Locale) -> Self {
+        self.fallback = Some(Box::new(fallback));
+        self
+    }
+
+    /// Message for a dotted key, following the fallback chain.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.messages
+            .get(key)
+            .map(String::as_str)
+            .or_else(|| self.fallback.as_deref().and_then(|next| next.get(key)))
+    }
+
+    /// Message for a dotted key, or the key itself when untranslated.
+    pub fn t<'a>(&'a self, key: &'a str) -> &'a str {
+        self.get(key).unwrap_or(key)
+    }
+
+    /// [`Locale::t`] with `{name}` placeholders filled from `vars`.
+    pub fn format(&self, key: &str, vars: &[(&str, &str)]) -> String {
+        interpolate(self.t(key), vars)
+    }
+}
+
+/// Built-in navigation label for `code` (`id`/`id-ID`, else English),
+/// falling back to the English label, `None` for an unknown key.
+pub fn nav_label(code: &str, key: &str) -> Option<&'static str> {
+    let table = if matches!(code, "id" | "id-ID") {
+        NAV_LABELS_ID
+    } else {
+        NAV_LABELS_EN
+    };
+    table
+        .iter()
+        .chain(NAV_LABELS_EN)
+        .find(|(name, _)| *name == key)
+        .map(|(_, label)| *label)
+}
+
+/// Next code to try when `code` has no file: `id-ID` -> `id` -> `en-US`.
+pub fn fallback_code(code: &str) -> Option<&str> {
+    if code == DEFAULT_LOCALE {
+        None
+    } else if let Some((language, _)) = code.rsplit_once('-').filter(|(lang, _)| !lang.is_empty()) {
+        Some(language)
+    } else {
+        Some(DEFAULT_LOCALE)
+    }
+}
+
+/// Codes listed in `activeLocales.json` text (a JSON array of strings).
+pub fn parse_active_locales(json: &str) -> Vec<String> {
+    let mut codes = Vec::new();
+    let mut rest = json;
+    while let Some(start) = rest.find('"') {
+        rest = &rest[start + 1..];
+        match rest.find('"') {
+            Some(end) => {
+                codes.push(rest[..end].to_owned());
+                rest = &rest[end + 1..];
+            }
+            None => break,
+        }
+    }
+    codes
+}
+
+/// Replaces `{name}` placeholders with values from `vars`; unknown
+/// placeholders are left as written.
+pub fn interpolate(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        match after.find('}') {
+            Some(close) => {
+                let name = &after[..close];
+                match vars.iter().find(|(key, _)| *key == name) {
+                    Some((_, value)) => out.push_str(value),
+                    None => {
+                        out.push('{');
+                        out.push_str(name);
+                        out.push('}');
+                    }
+                }
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push_str(&rest[open..]);
+                return out;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Flattens locale YAML into dotted-key messages. Lines outside the
+/// supported subset are skipped rather than failing the whole file.
+pub fn parse_yaml_messages(text: &str) -> BTreeMap<String, String> {
+    let mut messages: BTreeMap<String, String> = BTreeMap::new();
+    // (indent, key) of each open parent mapping.
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    // Last scalar written, for plain values folded onto following lines.
+    let mut last: Option<(usize, String)> = None;
+    // Open block scalar: (key indent, dotted key, folded with spaces).
+    let mut block: Option<(usize, String, bool)> = None;
+    // Quoted scalar not yet closed on its first line: (dotted key, quote).
+    let mut pending_quote: Option<(String, char)> = None;
+
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let content = &line[indent..];
+
+        if let Some((key_indent, key, folded)) = &block {
+            if content.is_empty() {
+                if let Some(value) = messages.get_mut(key) {
+                    value.push('\n');
+                }
+                continue;
+            }
+            if indent > *key_indent {
+                if let Some(value) = messages.get_mut(key) {
+                    if !value.is_empty() && !value.ends_with('\n') {
+                        value.push(if *folded { ' ' } else { '\n' });
+                    }
+                    value.push_str(content.trim());
+                }
+                continue;
+            }
+            if let Some(value) = messages.get_mut(key) {
+                *value = value.trim_end_matches('\n').to_owned();
+            }
+            block = None;
+        }
+
+        if let Some((dotted, quote)) = &pending_quote {
+            if !content.is_empty() {
+                if let Some(value) = messages.get_mut(dotted) {
+                    value.push(' ');
+                    value.push_str(content.trim());
+                    if let Some((parsed, _)) = read_quoted(value, *quote) {
+                        *value = parsed;
+                        pending_quote = None;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if content.is_empty() || content.starts_with('#') {
+            continue;
+        }
+
+        let Some((key, value)) = split_key_value(content) else {
+            // Continuation of a plain scalar folded over several lines.
+            if let Some((key_indent, dotted)) = &last {
+                if indent > *key_indent {
+                    if let Some(existing) = messages.get_mut(dotted) {
+                        existing.push(' ');
+                        existing.push_str(content.trim());
+                    }
+                }
+            }
+            continue;
+        };
+
+        while stack.last().is_some_and(|(parent, _)| *parent >= indent) {
+            stack.pop();
+        }
+        let mut dotted: Vec<&str> = stack.iter().map(|(_, name)| name.as_str()).collect();
+        dotted.push(&key);
+        let dotted = dotted.join(".");
+
+        let value = value.trim();
+        if value.is_empty() {
+            stack.push((indent, key));
+            last = None;
+        } else if value == "|" || value == ">" || value == "|-" || value == ">-" {
+            messages.insert(dotted.clone(), String::new());
+            block = Some((indent, dotted, value.starts_with('>')));
+            last = None;
+        } else {
+            let quote = value.chars().next().filter(|c| *c == '\'' || *c == '"');
+            if let Some(quote) = quote.filter(|q| read_quoted(value, *q).is_none()) {
+                messages.insert(dotted.clone(), value.to_owned());
+                pending_quote = Some((dotted, quote));
+                last = None;
+            } else {
+                messages.insert(dotted.clone(), unquote(value));
+                last = Some((indent, dotted));
+            }
+        }
+    }
+    messages
+}
+
+/// Splits `key: value` / `key:` at the mapping colon, honouring a quoted
+/// key; `None` when the line is not a mapping entry.
+fn split_key_value(content: &str) -> Option<(String, &str)> {
+    if let Some(quote) = content.chars().next().filter(|c| *c == '\'' || *c == '"') {
+        let (key, rest) = read_quoted(content, quote)?;
+        let rest = rest.strip_prefix(':')?;
+        if rest.is_empty() || rest.starts_with(' ') {
+            return Some((key, rest));
+        }
+        return None;
+    }
+    if let Some(key) = content.strip_suffix(':') {
+        if !key.contains(": ") {
+            return Some((key.trim().to_owned(), ""));
+        }
+    }
+    let (key, value) = content.split_once(": ")?;
+    Some((key.trim().to_owned(), value))
+}
+
+/// Reads a quoted scalar at the start of `text`, returning its value and
+/// the remainder after the closing quote.
+fn read_quoted(text: &str, quote: char) -> Option<(String, &str)> {
+    let mut value = String::new();
+    let mut chars = text[quote.len_utf8()..].char_indices().peekable();
+    while let Some((offset, ch)) = chars.next() {
+        match ch {
+            '\\' if quote == '"' => match chars.next() {
+                Some((_, 'n')) => value.push('\n'),
+                Some((_, 't')) => value.push('\t'),
+                Some((_, 'r')) => value.push('\r'),
+                Some((_, other)) => value.push(other),
+                None => return None,
+            },
+            _ if ch == quote => {
+                // A doubled '' inside single quotes is an escaped quote.
+                if quote == '\'' && chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                    chars.next();
+                    value.push('\'');
+                } else {
+                    return Some((value, &text[quote.len_utf8() + offset + 1..]));
+                }
+            }
+            _ => value.push(ch),
+        }
+    }
+    None
+}
+
+/// Value of a scalar: unquotes it, or strips a trailing ` #comment`
+/// from a plain scalar.
+fn unquote(value: &str) -> String {
+    if let Some(quote) = value.chars().next().filter(|c| *c == '\'' || *c == '"') {
+        if let Some((parsed, _)) = read_quoted(value, quote) {
+            return parsed;
+        }
+    }
+    match value.find(" #") {
+        Some(at) => value[..at].trim_end().to_owned(),
+        None => value.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EN: &str = "\
+# comment
+Locale Name: English (US)
+History:
+  History: History
+  Empty: Your history list is currently empty.
+Settings:
+  Title: \"Settings and profiles\"
+  Hint: 'It''s here'
+About:
+  About: About
+  Licensed: Licensed under the {licenseLink}
+Folded: A download is still running. Restart
+  anyway?
+Block: |
+  First line
+  Second: with colon
+Wrapped: 'first part
+  second part'
+";
+
+    #[test]
+    fn parses_nested_quoted_and_folded() {
+        let locale = Locale::from_yaml("en-US", EN);
+        assert_eq!(locale.get("Locale Name"), Some("English (US)"));
+        assert_eq!(locale.get("History.History"), Some("History"));
+        assert_eq!(
+            locale.get("History.Empty"),
+            Some("Your history list is currently empty.")
+        );
+        assert_eq!(locale.get("Settings.Title"), Some("Settings and profiles"));
+        assert_eq!(locale.get("Settings.Hint"), Some("It's here"));
+        assert_eq!(
+            locale.get("Folded"),
+            Some("A download is still running. Restart anyway?")
+        );
+        assert_eq!(locale.get("Block"), Some("First line\nSecond: with colon"));
+        assert_eq!(locale.get("Wrapped"), Some("first part second part"));
+        assert_eq!(locale.get("History"), None);
+    }
+
+    #[test]
+    fn quoted_keys_and_comments() {
+        let locale = Locale::from_yaml(
+            "id",
+            "Search Filters:\n  '< 3 minutes': '< 3 menit' # short\n  Plain: value # note\n",
+        );
+        assert_eq!(locale.get("Search Filters.< 3 minutes"), Some("< 3 menit"));
+        assert_eq!(locale.get("Search Filters.Plain"), Some("value"));
+    }
+
+    #[test]
+    fn fallback_chain_to_english() {
+        let id = Locale::from_yaml("id", "History:\n  History: 'Riwayat'\n")
+            .with_fallback(Locale::from_yaml("en-US", EN));
+        assert_eq!(id.t("History.History"), "Riwayat");
+        assert_eq!(id.t("About.About"), "About");
+        assert_eq!(id.t("No.Such.Key"), "No.Such.Key");
+        assert_eq!(fallback_code("id-ID"), Some("id"));
+        assert_eq!(fallback_code("id"), Some("en-US"));
+        assert_eq!(fallback_code("en-US"), None);
+        assert_eq!(fallback_code("en"), Some("en-US"));
+    }
+
+    #[test]
+    fn interpolation_fills_known_names_only() {
+        assert_eq!(
+            interpolate(
+                "About {appName}, {count} left, {missing}",
+                &[("appName", "OpenTubeX"), ("count", "3")]
+            ),
+            "About OpenTubeX, 3 left, {missing}"
+        );
+        let locale = Locale::from_yaml("en-US", EN);
+        assert_eq!(
+            locale.format("About.Licensed", &[("licenseLink", "AGPLv3")]),
+            "Licensed under the AGPLv3"
+        );
+    }
+
+    #[test]
+    fn builtin_nav_labels() {
+        assert_eq!(nav_label("id-ID", "Home"), Some("Beranda"));
+        assert_eq!(nav_label("id", "Popular"), Some("Paling Populer"));
+        assert_eq!(nav_label("fr-FR", "Settings"), Some("Settings"));
+        assert_eq!(nav_label("id", "Nope"), None);
+        let id = Locale::builtin("id-ID").expect("builtin id");
+        assert_eq!(id.t("Search"), "Cari");
+        assert!(Locale::builtin("fr-FR").is_none());
+    }
+
+    #[test]
+    fn active_locales_list() {
+        assert_eq!(
+            parse_active_locales("[\"en-US\", \"id\"]"),
+            vec!["en-US".to_owned(), "id".to_owned()]
+        );
+        assert!(ACTIVE_LOCALES.contains(&"id"));
+        assert_eq!(ACTIVE_LOCALES.first(), Some(&DEFAULT_LOCALE));
+    }
+}
