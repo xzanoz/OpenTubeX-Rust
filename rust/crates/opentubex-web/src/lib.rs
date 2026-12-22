@@ -9,4 +9,5 @@
 pub mod app;
 pub mod components;
 pub mod model;
+pub mod player;
 pub mod screens;
