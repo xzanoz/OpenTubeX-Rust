@@ -43,9 +43,14 @@ below keep the app working at every point.
 2. **Pure logic modules.** Port self-contained renderer helpers and data
    models (settings, profiles, playlists, history shapes) the same way:
    JavaScript tests first, Rust parity tests, no behavior change.
+   Done 2026-12-23: every `src/` JavaScript, Vue, CSS, and SCSS file has a
+   Rust module in `opentubex-core` (1,908 modules, 10,402 tests). The app
+   still runs the JavaScript renderer; wiring is later phases.
 3. **Storage and data layer.** Rust ownership of the local databases and
    import/export formats, reading existing user data in place. Migration of
    user data must be lossless and reversible until proven.
+   Started 2026-12-23: `opentubex-storage` mirrors the `sqlite.js` schema
+   (docs/children/meta/legacy_base, schema version guard) on rusqlite.
 4. **Networking and API backends.** Invidious/local API clients in Rust,
    behind the same interfaces the renderer already uses.
 5. **Tauri shell.** A Tauri 2 shell that hosts the existing renderer first,
