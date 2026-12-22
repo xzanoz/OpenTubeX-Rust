@@ -75,7 +75,7 @@ below keep the app working at every point.
    line that builds on the pinned rustc 1.85) with the app frame,
    video card/list, Home, Subscriptions, History, UserPlaylists,
    SubscribedChannels, Settings, Search, Channel, Playlist, and the
-   Watch shell around the phase-7 bridge placeholder (28 tests,
+   Watch shell around the phase-7 bridge placeholder (60 tests,
    wasm32 check green). Screens take data from the shell; they do
    not fetch yet, and labels are English until i18n lands.
 7. **Player and extractor last, behind one thin JS bridge.** Decision by
@@ -89,6 +89,12 @@ below keep the app working at every point.
    everything around it runs from Rust crates. SABR, downloads, and casting
    move with the surrounding logic; only the pieces named above stay in the
    bridge.
+   Started 2026-12-23: `rust/bridge/player-bridge.js` is that bridge
+   (surface in `rust/bridge/README.md`), `opentubex-web::player` is
+   the Rust state machine/queue/quality/caption/SponsorBlock logic
+   around it, and the remaining screens plus app data/routing state
+   landed (60 web tests). Not yet exercised against the real
+   libraries in a browser.
 8. **README and release docs, last.** Decision by Zan, 2026-12-22: the
    repository README is replaced only after the Rust port is finished and
    working normally, verified in a real browser (see the browser
