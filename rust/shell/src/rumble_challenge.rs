@@ -23,14 +23,14 @@
 //! Electron window shared the app session. Cookies Rumble or
 //! Cloudflare already set there are sent, and the clearance
 //! cookie earned by passing the check persists in that store
-//! for the next challenge window. Honest limit: `rumble_fetch`
-//! keeps its own in-memory jar in the net crate, which has no
-//! cookie export/import yet, so the clearance cookie does not
-//! reach the fetch session and the retry can still be
-//! challenged; wiring that transfer (and aligning the fetch's
-//! `OpenTubeX` user agent with this window's default webview
-//! user agent, which Cloudflare ties the cookie to) is
-//! follow-up work outside this module. The stored session
+//! for the next challenge window. `rumble_fetch` reads that
+//! same store for the page it is about to load and seeds its
+//! session jar with what it finds, so the clearance reaches
+//! the retry. Honest limit: the fetch still sends its
+//! `OpenTubeX` user agent, not this window's default webview
+//! user agent, which Cloudflare ties the cookie to, so the
+//! retry can still be challenged until those are aligned.
+//! The stored session
 //! proxy is applied like on every other shell window, so the
 //! check runs from the same egress the rest of the app uses.
 //!
@@ -154,8 +154,9 @@ fn settle(inner: &Mutex<Inner>, result: Result<(), String>) -> bool {
 
 /// Whether `label` is a shell renderer window (`main` or
 /// `window-<n>`), the only callers allowed to open the
-/// challenge window. Same shape as the PO-token command guard.
-fn renderer_window(label: &str) -> bool {
+/// challenge window or spend its session cookies in
+/// `rumble_fetch`. Same shape as the PO-token command guard.
+pub(crate) fn renderer_window(label: &str) -> bool {
     label == "main"
         || label
             .strip_prefix("window-")

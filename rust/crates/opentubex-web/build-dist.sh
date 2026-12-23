@@ -7,11 +7,15 @@
 #
 # Result: dist/{index.html,styles.css,player-bridge.js,shaka-player.js,
 #               opentubex-web.js,opentubex-web_bg.wasm,static/...}
-# `./build-dist.sh --shaka-only` only drops shaka-player.js into an
-# existing dist/ (the CI web job runs it after the Trunk build, whose
-# index.html copies the bridge but not Shaka).
+# `./build-dist.sh --shaka-only` drops shaka-player.js into an
+# existing dist/ and refreshes its player-bridge.js from
+# rust/bridge/ (the CI web job runs it after the Trunk build, whose
+# index.html copies the bridge but not Shaka; locally it is also
+# the cheap resync after a bridge edit, no full rebuild needed).
 # `./build-dist.sh --verify` only checks an existing dist/ (either
-# build path) and fails hard on any missing file or reference; the
+# build path) and fails hard on any missing file or reference, or
+# a player-bridge.js that differs from rust/bridge/player-bridge.js
+# (a stale copy from before the last bridge edit); the
 # normal and --shaka-only paths run the same check before returning,
 # so a broken dist cannot pass silently. Run --verify again right
 # before the real-browser gate if dist/ may have been touched since.
@@ -87,6 +91,16 @@ copy_shaka() {
   if [ -n "$tmp" ]; then rm -rf "$tmp"; fi
 }
 
+# The one bridge copy path, shared by the full rebuild and
+# --shaka-only, so both ship rust/bridge/player-bridge.js as-is.
+# Rename into place like copy_shaka: never truncate the live
+# dist/ copy the browser gate may be serving.
+copy_bridge() {
+  dest=${1:-dist}
+  cp ../../bridge/player-bridge.js "$dest/.player-bridge.js.tmp.$$"
+  mv "$dest/.player-bridge.js.tmp.$$" "$dest/player-bridge.js"
+}
+
 # One mutating run at a time, and undo a mid-swap kill first.
 # The lock is this script file: no lock file to gitignore, and
 # it is released by the kernel if the run dies. Without flock
@@ -116,7 +130,8 @@ begin_mutation() {
 # bridge, service worker; hashed names under Trunk).
 # There is no static #player-bridge to check: WatchShell creates it
 # at runtime, so the player gate is bridge + Shaka being present and
-# really being the bridge/Shaka builds. CSP and viewport in
+# really being the current bridge/Shaka builds (the bridge copy
+# must byte-match rust/bridge/player-bridge.js). CSP and viewport in
 # dist/index.html must match index.html beside this script (exactly
 # one meta each, parsed directives, no wildcard script/style/etc.
 # source), so the heredoc below cannot drift from the Trunk source
@@ -166,11 +181,25 @@ for rel in ("static/invidious-instances.json",
 
 bridge = dist / "player-bridge.js"
 if bridge.is_file():
-    if bridge.stat().st_size < 10_000:
+    data = bridge.read_bytes()
+    if len(data) < 10_000:
         problems.append("dist/player-bridge.js suspiciously small: "
-                        f"{bridge.stat().st_size} bytes")
-    if b"OpenTubeXBridge" not in bridge.read_bytes():
+                        f"{len(data)} bytes")
+    if b"OpenTubeXBridge" not in data:
         problems.append("dist/player-bridge.js does not define OpenTubeXBridge")
+    # Presence is not freshness: a bridge edited after the dist
+    # build leaves a stale copy that passes every check above
+    # while the gate tests yesterday's bridge. Both build paths
+    # copy rust/bridge/player-bridge.js verbatim (Trunk
+    # copy-file, copy_bridge above), so require byte equality.
+    source = Path("../../bridge/player-bridge.js")
+    if not source.is_file():
+        problems.append("rust/bridge/player-bridge.js missing; "
+                        "bridge drift cannot be checked")
+    elif data != source.read_bytes():
+        problems.append("dist/player-bridge.js drifts from "
+                        "rust/bridge/player-bridge.js (stale copy; "
+                        "run ./build-dist.sh --shaka-only or rebuild)")
 shaka = dist / "shaka-player.js"
 if shaka.is_file():
     data = shaka.read_bytes()
@@ -473,6 +502,7 @@ case "${1:-}" in
   --shaka-only)
     begin_mutation
     mkdir -p dist
+    copy_bridge
     copy_shaka
     verify_dist
     exit 0
@@ -497,7 +527,7 @@ mkdir -p dist.new
 wasm-bindgen --target web --out-dir dist.new --out-name opentubex-web \
   ../../target/wasm32-unknown-unknown/release/opentubex-web.wasm
 cp styles.css dist.new/
-cp ../../bridge/player-bridge.js dist.new/
+copy_bridge dist.new
 copy_shaka dist.new
 cp -R ../../../static dist.new/static
 cat > dist.new/index.html <<'HTML'

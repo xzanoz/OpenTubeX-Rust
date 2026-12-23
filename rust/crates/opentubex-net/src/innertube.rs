@@ -98,11 +98,23 @@ impl ClientContext {
 /// bridge products (BotGuard mint, retrieved player script); without a
 /// PO token YouTube may answer SABR-only, which [`VideoInfo`] reports
 /// instead of hiding.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct PlayerRequest {
     pub video_id: String,
     pub po_token: Option<String>,
     pub signature_timestamp: Option<u64>,
+}
+
+// The PO token is carried in the request body, never printed:
+// `Debug` reports only its presence, like the SABR URL below.
+impl fmt::Debug for PlayerRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlayerRequest")
+            .field("video_id", &self.video_id)
+            .field("po_token", &self.po_token.as_ref().map(|_| "<redacted>"))
+            .field("signature_timestamp", &self.signature_timestamp)
+            .finish()
+    }
 }
 
 impl PlayerRequest {
@@ -1718,8 +1730,14 @@ mod tests {
             video_id: "jNQXAC9IVRw".into(),
             po_token: Some("token-1".into()),
             signature_timestamp: Some(20000),
+        };
+        // The token rides in the body, never in `Debug` output a
+        // log line could carry; presence still shows.
+        for printed in [format!("{attested:?}"), format!("{attested:#?}")] {
+            assert!(!printed.contains("token-1"), "{printed}");
+            assert!(printed.contains("<redacted>"), "{printed}");
         }
-        .body(&context());
+        let attested = attested.body(&context());
         assert_eq!(attested["serviceIntegrityDimensions"]["poToken"], "token-1");
         assert_eq!(
             attested["playbackContext"]["contentPlaybackContext"]["signatureTimestamp"],

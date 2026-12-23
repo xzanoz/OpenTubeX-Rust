@@ -2188,14 +2188,16 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
 
   // Advancing position over the sample window: strongest verdict the
   // gate may give, still not a pass, probeSupport untouched by default.
-  setTimeout(() => { state.currentTime = 5.5 }, 10)
+  setTimeout(() => { state.currentTime = 5.04 }, 10)
   const live = await gate({ sampleMs: 40 })
   assert.equal(live.passed, false)
   assert.equal(live.verdict, 'live-playback-observed-manual-pending')
   assert.equal(byId(live)['player-live'].status, 'pass')
   assert.equal(byId(live)['player-live'].detail.classification, 'playing-observed')
   assert.equal(byId(live)['player-live'].detail.sample.advancing, true)
-  assert.equal(byId(live)['player-live'].detail.bufferedAheadSec, 44.5)
+  assert.equal(byId(live)['player-live'].detail.bufferedAheadSec, 44.96)
+  assert.equal(byId(live)['viewport'].status, 'pass')
+  assert.equal(byId(live)['viewport'].detail.phoneViewport, true)
   assert.equal(byId(live)['player-live'].detail.tracks.variant.active.height, 720)
   assert.equal(byId(live)['player-live'].detail.stats.decodedFrames, 120)
   assert.ok(!JSON.stringify(live).includes('must-not-ride'))
@@ -2220,6 +2222,40 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   assert.equal(byId(frozen)['player-live'].detail.classification, 'not-advancing')
   assert.equal(frozen.verdict, 'ready-for-manual-check')
   assert.equal(frozen.passed, false)
+
+  // A one-frame creep over the window is not advancing, and a jump
+  // far past it is a seek, not observed playback.
+  setTimeout(() => { state.currentTime += 0.001 }, 10)
+  const creep = await gate({ sampleMs: 40 })
+  assert.equal(byId(creep)['player-live'].detail.sample.advancing, false)
+  assert.equal(byId(creep)['player-live'].detail.classification, 'not-advancing')
+  setTimeout(() => { state.currentTime += 5 }, 10)
+  const jumped = await gate({ sampleMs: 40 })
+  assert.equal(byId(jumped)['player-live'].detail.sample.advancing, false)
+  assert.equal(byId(jumped)['player-live'].detail.classification, 'position-jumped')
+  assert.equal(jumped.verdict, 'ready-for-manual-check')
+
+  // Advancing playback on a desktop window cannot earn the phone
+  // verdict; landscape phone size can, sideways overflow cannot.
+  win.innerWidth = 1920
+  win.innerHeight = 1080
+  setTimeout(() => { state.currentTime += 0.04 }, 10)
+  const desktop = await gate({ sampleMs: 40 })
+  assert.equal(byId(desktop)['viewport'].status, 'warn')
+  assert.equal(byId(desktop)['viewport'].detail.phoneViewport, false)
+  assert.equal(byId(desktop)['player-live'].status, 'pass')
+  assert.equal(desktop.verdict, 'ready-for-manual-check')
+  win.innerWidth = 844
+  win.innerHeight = 390
+  const landscape = await gate()
+  assert.equal(byId(landscape)['viewport'].status, 'pass')
+  doc.documentElement = { scrollWidth: 999 }
+  const overflow = await gate()
+  assert.equal(byId(overflow)['viewport'].status, 'warn')
+  assert.equal(byId(overflow)['viewport'].detail.horizontalOverflow, true)
+  delete doc.documentElement
+  win.innerWidth = 390
+  win.innerHeight = 844
 
   // Paused after load, then a media error: warn, then blocked.
   state.paused = true

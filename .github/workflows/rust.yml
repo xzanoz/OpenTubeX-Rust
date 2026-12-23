@@ -1,6 +1,10 @@
 name: Rust
 
 on:
+  # Manual runs verify the same jobs as a push, iOS included
+  # (see the ios job condition), without an empty commit just
+  # to re-queue the macOS runners after a cancelled run.
+  workflow_dispatch:
   push:
     paths:
       - 'rust/**'
@@ -9,11 +13,28 @@ on:
       # to the pinned Shaka tarball); a patch-only change must not
       # wait for the next rust/** push to be verified.
       - 'patches/shaka-player@*.patch'
+      # Inputs outside rust/** that the build embeds: the shell
+      # include_str!s the cast roots, Trunk copies static/ into
+      # the dist every shell and mobile bundle embeds, the web
+      # i18n tests read static/locales, and build-dist.sh
+      # --verify requires the two JSON files below. A change
+      # that breaks any of them must not wait for the next
+      # rust/** push either. The rest of static/ is copied
+      # verbatim and checked by nothing here, so it stays out.
+      - '_scripts/go/cast-sender/cast_roots.pem'
+      - 'static/locales/**'
+      - 'static/invidious-instances.json'
+      - 'static/external-player-map.json'
   pull_request:
+    # Same paths as push above; keep the two lists in sync.
     paths:
       - 'rust/**'
       - '.github/workflows/rust.yml'
       - 'patches/shaka-player@*.patch'
+      - '_scripts/go/cast-sender/cast_roots.pem'
+      - 'static/locales/**'
+      - 'static/invidious-instances.json'
+      - 'static/external-player-map.json'
 
 permissions:
   contents: read
@@ -121,7 +142,9 @@ jobs:
       # the page; without it every bundled shell ships a player
       # that cannot start. build-dist.sh owns the pinned version,
       # checksum, and repo patch, so CI reuses it instead of
-      # duplicating them here.
+      # duplicating them here. --shaka-only also refreshes the
+      # bridge copy, and --verify byte-checks it against
+      # rust/bridge/player-bridge.js, so a stale bridge cannot ship.
       - name: Add Shaka Player to dist
         working-directory: rust/crates/opentubex-web
         timeout-minutes: 5
@@ -343,10 +366,11 @@ jobs:
       # artifact where its format allows it. Windows is config
       # only here: the NSIS payload is compressed and the MSI
       # string pool encoding is not a stable grep target. The
-      # mobile entry in the same config only takes effect once
-      # tauri-plugin-deep-link is a shell dependency (its build
-      # script rewrites the generated AndroidManifest/Info.plist),
-      # so the android/ios jobs below do not assert it yet.
+      # mobile entry in the same config takes effect through
+      # tauri-plugin-deep-link, now a shell dependency whose
+      # build script rewrites the generated
+      # AndroidManifest/Info.plist; the android/ios jobs below
+      # assert the scheme landed there.
       - name: Verify opentubex:// scheme claim in bundle
         shell: bash
         timeout-minutes: 5
@@ -403,14 +427,15 @@ jobs:
   # hide it. Desktop-only Tauri APIs (for example
   # Window::request_user_attention, which only exists in the
   # #[cfg(desktop)] impl) must stay cfg-gated in the shell or
-  # the cargo check step fails with E0599 on mobile targets.
-  # The iOS job below is a hard gate on push too: no
+  # the cargo clippy step fails with E0599 on mobile targets.
+  # The iOS job below is a hard gate on push and manual
+  # dispatch too: no
   # continue-on-error. It was a probe while queued macOS runs
   # kept being cancelled by the next push; the concurrency
   # group above now lets a push run finish, so an iOS failure
   # here is a real signal and turns the run red instead of
-  # being recorded and ignored. It stays push-only to save
-  # scarce macOS runners on pull requests, which the status
+  # being recorded and ignored. It stays off pull requests
+  # to save scarce macOS runners there, which the status
   # job at the end reports as skipped, not passed.
   #
   # tvOS has no Tauri target: Tauri's platform list is Windows,
@@ -446,7 +471,7 @@ jobs:
     # (1.85.0, no Android target installed) because rustup reads
     # the toolchain file from the current directory, not from
     # --manifest-path. Name stable for the whole job, like the
-    # web job does for Trunk, so cargo check, cargo tauri
+    # web job does for Trunk, so cargo clippy, cargo tauri
     # android init/build, and the Gradle Rust build all use the
     # toolchain that actually has aarch64-linux-android.
     env:
@@ -467,6 +492,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy
           targets: aarch64-linux-android
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -549,7 +575,11 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
           test "${PIPESTATUS[1]}" -eq 0
           set -o pipefail
-      - run: cargo check --locked --manifest-path rust/shell/Cargo.toml --target aarch64-linux-android
+      # Clippy, not just check: desktop clippy in the shell
+      # matrix cannot see cfg(android) code, so mobile-only
+      # warnings would otherwise never be linted. Clippy
+      # type-checks everything check did.
+      - run: cargo clippy --locked --manifest-path rust/shell/Cargo.toml --target aarch64-linux-android -- -D warnings
         timeout-minutes: 20
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: tauri-cli-cache
@@ -572,6 +602,18 @@ jobs:
         run: |
           cargo tauri android init
           cargo tauri android build --debug --apk --target aarch64
+      # The opentubex:// claim on mobile comes from
+      # plugins.deep-link in tauri.conf.json through
+      # tauri-plugin-deep-link's build script, which rewrites
+      # the generated manifest. Assert it landed, like the
+      # shell matrix asserts the desktop claim, so a renamed
+      # config key cannot silently drop it. The manifest is
+      # generated in this job and never committed.
+      - name: Verify opentubex:// scheme claim in AndroidManifest
+        timeout-minutes: 5
+        run: |
+          grep -F 'android:scheme="opentubex"' \
+            rust/shell/gen/android/app/src/main/AndroidManifest.xml
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: opentubex-shell-android-debug
@@ -585,17 +627,18 @@ jobs:
         run: |
           {
             echo "## Android (Tauri)"
-            echo "Hard gate: cargo check for aarch64-linux-android plus a debug APK build (aarch64, Gradle debug key)."
+            echo "Hard gate: cargo clippy for aarch64-linux-android plus a debug APK build (aarch64, Gradle debug key), with the opentubex:// scheme asserted in the generated AndroidManifest."
             echo "Not covered: emulator or device run, other ABIs, signed release APK/AAB, Play upload."
           } >> "$GITHUB_STEP_SUMMARY"
 
   ios:
     needs: [rust, web]
-    # Push only, like ios.yml: on pull requests this job would
-    # only queue against the shell macOS leg for the same scarce
-    # runners. Skipped on a PR is reported as skipped by the
-    # status job, never as passed. On push it is a hard gate.
-    if: github.event_name == 'push'
+    # Push and manual dispatch only, like ios.yml on push: on
+    # pull requests this job would only queue against the
+    # shell macOS leg for the same scarce runners. Skipped on
+    # a PR is reported as skipped by the status job, never as
+    # passed. On push and dispatch it is a hard gate.
+    if: github.event_name != 'pull_request'
     runs-on: macos-latest
     env:
       # Same as android: rust/rust-toolchain.toml pins 1.85 for the
@@ -616,6 +659,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy
           targets: aarch64-apple-ios, aarch64-apple-ios-sim
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -630,7 +674,11 @@ jobs:
         with:
           name: opentubex-web-dist
           path: rust/crates/opentubex-web/dist
-      - run: cargo check --locked --manifest-path rust/shell/Cargo.toml --target aarch64-apple-ios
+      # Clippy, not just check, for the same reason as the
+      # android job: cfg(ios) code is invisible to desktop
+      # clippy. The device target is linted; the simulator
+      # build below covers aarch64-apple-ios-sim compilation.
+      - run: cargo clippy --locked --manifest-path rust/shell/Cargo.toml --target aarch64-apple-ios -- -D warnings
         timeout-minutes: 15
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: tauri-cli-cache
@@ -686,6 +734,20 @@ jobs:
         run: |
           cargo tauri ios init
           cargo tauri ios build --debug --target aarch64-sim --no-sign
+      # Same claim as the android job: the plugin build script
+      # writes the custom scheme into the generated project's
+      # Info.plist (CFBundleURLTypes). The exact generated
+      # path carries the app name, so search gen/apple instead
+      # of hardcoding it; no match fails the job.
+      - name: Verify opentubex:// scheme claim in generated Info.plist
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          grep -rl 'opentubex' rust/shell/gen/apple \
+            --include='Info.plist' | grep -q .
+          grep -rh -A2 'CFBundleURLSchemes' \
+            rust/shell/gen/apple --include='Info.plist' \
+            | grep -q 'opentubex'
       # error, not warn: a build that produced no .app must fail
       # the job, or a green run proves nothing.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -699,8 +761,8 @@ jobs:
         run: |
           {
             echo "## iOS (Tauri)"
-            echo "Hard gate on push, skipped on pull requests: a green push run means this simulator build passed; a green PR run says nothing about iOS."
-            echo "When it runs: cargo check for aarch64-apple-ios plus an unsigned simulator build (aarch64-sim, --no-sign)."
+            echo "Hard gate on push and manual dispatch, skipped on pull requests: a green push or dispatch run means this simulator build passed; a green PR run says nothing about iOS."
+            echo "When it runs: cargo clippy for aarch64-apple-ios plus an unsigned simulator build (aarch64-sim, --no-sign), with the opentubex:// scheme asserted in the generated Info.plist."
             echo "Not covered: device build, signing, IPA, TestFlight/App Store, simulator or device run."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -743,7 +805,8 @@ jobs:
   # from running after a manual/concurrency cancellation, where
   # the run is already marked cancelled). It fails if any job
   # failed or was cancelled, or was skipped for any reason other
-  # than iOS on a pull request, so a green status job can be
+  # than iOS on a pull request (push and manual dispatch both
+  # run iOS), so a green status job can be
   # trusted as the single required check. It adds no coverage of
   # its own and never turns a red job green.
   status:
@@ -775,7 +838,7 @@ jobs:
             case "$2" in
               success) ;;
               skipped)
-                if [ "$1" = "ios" ] && [ "$EVENT_NAME" != "push" ]; then
+                if [ "$1" = "ios" ] && [ "$EVENT_NAME" = "pull_request" ]; then
                   echo "ios skipped on $EVENT_NAME: expected, not iOS coverage" >> "$GITHUB_STEP_SUMMARY"
                 else
                   echo "::error::$1 was skipped"

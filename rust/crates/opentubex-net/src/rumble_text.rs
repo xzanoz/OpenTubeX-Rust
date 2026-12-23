@@ -1461,6 +1461,28 @@ impl<T> SessionTransport<T> {
         &self.inner
     }
 
+    /// Seeds the jar from the shell webview's session store: the
+    /// cookies that store holds for `url`, each in `Set-Cookie`
+    /// form, as the challenge window earned them passing
+    /// Cloudflare's check in the shared app session. They go
+    /// through the same store path as a response's `Set-Cookie`
+    /// headers, so the domain scope, caps, and expiry rules are
+    /// identical and a cookie scoped outside Rumble is dropped,
+    /// never sent. Returns whether `url` is a Rumble page at
+    /// all; anything else imports nothing. Values are never
+    /// logged or echoed, here or in the headers handed back.
+    pub fn import_session_cookies(&self, url: &str, set_cookie_headers: &[String]) -> bool {
+        let Some(address) = parse_address(url, None).filter(is_rumble_page) else {
+            return false;
+        };
+        let headers: Vec<(String, String)> = set_cookie_headers
+            .iter()
+            .map(|value| ("Set-Cookie".to_owned(), value.clone()))
+            .collect();
+        self.lock_jar().store(&address, &headers, now_ms());
+        true
+    }
+
     fn lock_jar(&self) -> std::sync::MutexGuard<'_, CookieJar> {
         // A poisoned lock still holds a usable jar; refusing every
         // later request over one panicked holder helps nobody.
@@ -2655,5 +2677,48 @@ Second line</p></a></article>
         assert!(sent[3].clone().unwrap().contains("kept=1"));
         assert!(!sent[3].clone().unwrap().contains("gone="));
         assert!(!sent[5].clone().unwrap().contains("kept="));
+    }
+
+    #[test]
+    fn imported_session_cookies_stay_on_rumble_and_out_of_sight() {
+        let session = session_with(vec![headed(200, &[], ""), headed(200, &[], "")]);
+        // The challenge window's clearance, in the `Set-Cookie`
+        // form the webview store hands back, plus cookies scoped
+        // outside Rumble that must never be carried.
+        let stored = [
+            "cf_clearance=clearance-secret; Domain=.rumble.com; Path=/; Secure; HttpOnly",
+            "elsewhere=1; Domain=evil.example.test; Path=/",
+            "suffix=1; Domain=com; Path=/",
+        ]
+        .map(str::to_owned);
+        assert!(session.import_session_cookies("https://rumble.com/c/ExampleChannel", &stored));
+        // A non-Rumble page imports nothing, whatever it claims.
+        for url in [
+            "https://evil.example.test/c/ExampleChannel",
+            "https://rumble.com.evil.example.test/",
+            "https://a.b.rumble.com/",
+            "http://rumble.com/c/ExampleChannel",
+        ] {
+            assert!(!session.import_session_cookies(url, &stored), "{url}");
+        }
+        // The clearance answers the fetch and its www redirect
+        // target; the foreign cookies never travel.
+        session
+            .send(&Request::get("https://rumble.com/c/ExampleChannel"))
+            .unwrap();
+        session
+            .send(&Request::get(
+                "https://www.rumble.com/search/video?q=example",
+            ))
+            .unwrap();
+        assert_eq!(
+            sent_cookies(&session),
+            [
+                Some("cf_clearance=clearance-secret".to_owned()),
+                Some("cf_clearance=clearance-secret".to_owned()),
+            ]
+        );
+        // Redacted everywhere a caller could log it.
+        assert!(!format!("{session:?}").contains("clearance-secret"));
     }
 }

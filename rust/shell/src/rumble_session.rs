@@ -10,9 +10,14 @@
 //! cookies only to Rumble hosts, follows redirects only to other
 //! Rumble pages (so the redirect that sets the cookie is answered
 //! with it), and strips `Set-Cookie` from what it hands back.
-//! Cookies are anonymous, stay in memory, and are never written to
-//! disk, logged, or echoed in an error or the command's answer;
-//! that is the net crate's design, and this module keeps it.
+//! Before each fetch the command also seeds that jar from the
+//! calling window's webview session store, the store the
+//! challenge window shares, so a clearance cookie earned there
+//! is sent as the `Cookie` header here, as Electron's one app
+//! session sent it. Cookies stay in memory in this module and
+//! are never written to disk, logged, or echoed in an error or
+//! the command's answer; that is the net crate's design, and
+//! this module keeps it.
 //!
 //! Caller boundary: the coordinator registers
 //! `mod rumble_session;`, manages one [`RumbleState`], and adds
@@ -129,8 +134,14 @@ pub fn validate_rumble_url(url: &str) -> Result<String, String> {
 pub fn fetch_rumble_page<T: Transport>(
     session: &SessionTransport<T>,
     url: &str,
+    session_cookies: &[String],
 ) -> Result<Value, String> {
     validate_rumble_url(url)?;
+    // The webview store's cookies for this page, in `Set-Cookie`
+    // form. Seeding after validation, through the jar's own
+    // scope rules, keeps a foreign-scoped cookie from ever
+    // being sent; the values go no further than the jar.
+    session.import_session_cookies(url, session_cookies);
     let request = Request::get(url)
         .header("Accept", "text/html")
         // One stable user agent for every hop and fetch: the
@@ -414,7 +425,7 @@ mod tests {
             answer(200, "<html>search</html>", &[]),
         ]);
         let session = SessionTransport::new(fake);
-        let page = fetch_rumble_page(&session, "https://rumble.com/c/ExampleChannel").unwrap();
+        let page = fetch_rumble_page(&session, "https://rumble.com/c/ExampleChannel", &[]).unwrap();
         assert_eq!(page["status"], 200);
         assert_eq!(page["text"], "<html>channel</html>");
         assert_eq!(page["challenge"], false);
@@ -422,7 +433,7 @@ mod tests {
         assert!(!page.to_string().contains("s3cr3tvalue"));
 
         let search =
-            fetch_rumble_page(&session, "https://rumble.com/search/video?q=example").unwrap();
+            fetch_rumble_page(&session, "https://rumble.com/search/video?q=example", &[]).unwrap();
         assert_eq!(search["text"], "<html>search</html>");
 
         // First hop bare, redirect hop and the later fetch carry
@@ -445,10 +456,10 @@ mod tests {
             answer(404, "<html>missing</html>", &[]),
         ]);
         let session = SessionTransport::new(fake);
-        let challenged = fetch_rumble_page(&session, "https://rumble.com/c/X").unwrap();
+        let challenged = fetch_rumble_page(&session, "https://rumble.com/c/X", &[]).unwrap();
         assert_eq!(challenged["status"], 403);
         assert_eq!(challenged["challenge"], true);
-        let missing = fetch_rumble_page(&session, "https://rumble.com/c/Y").unwrap();
+        let missing = fetch_rumble_page(&session, "https://rumble.com/c/Y", &[]).unwrap();
         assert_eq!(missing["status"], 404);
         assert_eq!(missing["challenge"], false);
     }
@@ -462,17 +473,62 @@ mod tests {
             Err(http::Error::Timeout),
         ]);
         let session = SessionTransport::new(fake);
-        let failed = fetch_rumble_page(&session, "https://rumble.com/search/video?q=private+terms")
-            .unwrap_err();
+        let failed = fetch_rumble_page(
+            &session,
+            "https://rumble.com/search/video?q=private+terms",
+            &[],
+        )
+        .unwrap_err();
         assert_eq!(failed, "Rumble request failed");
         assert!(!failed.contains("private"));
         assert_eq!(
-            fetch_rumble_page(&session, "https://rumble.com/c/X").unwrap_err(),
+            fetch_rumble_page(&session, "https://rumble.com/c/X", &[]).unwrap_err(),
             "Rumble page timed out"
         );
         // A refused URL is refused before anything is sent.
         assert_eq!(
-            fetch_rumble_page(&session, "https://evil.example/c/X").unwrap_err(),
+            fetch_rumble_page(&session, "https://evil.example/c/X", &[]).unwrap_err(),
+            "Not a Rumble page"
+        );
+        assert_eq!(session.inner().requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn session_store_cookies_are_forwarded_and_never_echoed() {
+        // What the command reads from the webview store for this
+        // page after the challenge window passed: the clearance
+        // in `Set-Cookie` form, plus a foreign-scoped cookie the
+        // jar must drop.
+        let stored = [
+            "cf_clearance=clearance-secret; Domain=.rumble.com; Path=/; Secure; HttpOnly"
+                .to_string(),
+            "elsewhere=1; Domain=evil.example; Path=/".to_string(),
+        ];
+        let fake = FakeTransport::with(vec![
+            answer(200, "<html>channel</html>", &[]),
+            Err(http::Error::Network(
+                "connect failed with cf_clearance=clearance-secret".to_string(),
+            )),
+        ]);
+        let session = SessionTransport::new(fake);
+        let page =
+            fetch_rumble_page(&session, "https://rumble.com/c/ExampleChannel", &stored).unwrap();
+        assert_eq!(page["status"], 200);
+        assert!(!page.to_string().contains("clearance-secret"));
+        // Sent on the first hop already, and only the Rumble one.
+        assert_eq!(
+            session.inner().cookie_headers(),
+            [Some("cf_clearance=clearance-secret".to_string())]
+        );
+        // A failure naming the cookie still reaches the caller
+        // as plain text without it.
+        let failed = fetch_rumble_page(&session, "https://rumble.com/c/X", &stored).unwrap_err();
+        assert_eq!(failed, "Rumble request failed");
+        assert!(!failed.contains("clearance-secret"));
+        // Off-allowlist, nothing is sent and the store's cookies
+        // are not seeded for a later page either.
+        assert_eq!(
+            fetch_rumble_page(&session, "https://evil.example/c/X", &stored).unwrap_err(),
             "Not a Rumble page"
         );
         assert_eq!(session.inner().requests.lock().unwrap().len(), 2);
@@ -484,16 +540,46 @@ mod tests {
 /// CORS-free Rumble page GET for the renderer through the shell
 /// session: `url` must be an https Rumble page, and the answer is
 /// `{status, text, challenge}` as `fetchRumblePage` settled it.
-/// The blocking fetch runs off the main thread; the session (and
+/// The calling window's session-store cookies for that page are
+/// seeded into the jar first, so the challenge window's
+/// clearance is sent; they are never logged or returned. The
+/// blocking fetch runs off the main thread; the session (and
 /// its cookie jar) is the managed [`RumbleState`], shared by
 /// every window.
 #[tauri::command]
 pub async fn rumble_fetch(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, RumbleState>,
     url: String,
 ) -> Result<Value, String> {
+    // Only shell windows may spend the session store's cookies;
+    // the challenge page itself cannot ask for them to be sent.
+    if !crate::rumble_challenge::renderer_window(window.label()) {
+        return Err(format!("unknown window label {:?}", window.label()));
+    }
+    // Validate before touching the store, so it is only ever
+    // queried for an allowlisted Rumble page.
+    validate_rumble_url(&url)?;
     let session = Arc::clone(&state.session);
-    tauri::async_runtime::spawn_blocking(move || fetch_rumble_page(&session, &url))
-        .await
-        .map_err(|_| "Rumble request failed".to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        // Read on this blocking thread, not the main thread:
+        // Tauri warns the cookie store deadlocks there on
+        // Windows. Android's store answers empty, so the fetch
+        // simply goes bare there. A store failure likewise
+        // degrades to a bare fetch rather than failing the page;
+        // neither the cookies nor the error are logged.
+        let session_cookies = tauri::Url::parse(&url)
+            .ok()
+            .and_then(|parsed| window.cookies_for_url(parsed).ok())
+            .map(|cookies| {
+                cookies
+                    .iter()
+                    .map(|cookie| cookie.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        fetch_rumble_page(&session, &url, &session_cookies)
+    })
+    .await
+    .map_err(|_| "Rumble request failed".to_string())?
 }

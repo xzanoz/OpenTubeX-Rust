@@ -3520,19 +3520,43 @@ export async function browserGate(options = {}) {
       note: 'not a secure context: MSE/EME and service workers may be blocked'
     }))
   }
+  const scrollWidth = Math.max(doc?.documentElement?.scrollWidth ?? 0,
+    doc?.body?.scrollWidth ?? 0) || null
   const viewport = {
     width: win?.innerWidth ?? null,
     height: win?.innerHeight ?? null,
     devicePixelRatio: win?.devicePixelRatio ?? null,
+    visualWidth: win?.visualViewport?.width ?? null,
+    visualScale: win?.visualViewport?.scale ?? null,
     screenWidth: win?.screen?.width ?? null,
     screenHeight: win?.screen?.height ?? null,
     orientation: win?.screen?.orientation?.type ?? null,
     maxTouchPoints: nav?.maxTouchPoints ?? null,
+    scrollWidth,
     fullscreenEnabled: doc?.fullscreenEnabled ?? null,
     pictureInPictureEnabled: doc?.pictureInPictureEnabled ?? null
   }
-  checks.push(gateCheck('viewport',
-    viewport.width > 0 && viewport.height > 0 ? 'pass' : 'warn', viewport))
+  // Phone-sized means the short side fits a phone in either
+  // orientation (landscape watch pages are wider than 480) and the
+  // long side is not a desktop/tablet window; touch is required so a
+  // narrow desktop window cannot earn the pass, pinch zoom must be
+  // reset, and the page must not scroll sideways. Anything else is
+  // 'warn', not 'fail': a desktop run is still useful diagnostics,
+  // it just cannot support the phone verdict below.
+  viewport.phoneViewport = viewport.width > 0 && viewport.height > 0 &&
+    Math.min(viewport.width, viewport.height) <= 480 &&
+    Math.max(viewport.width, viewport.height) <= 1024
+  viewport.horizontalOverflow = scrollWidth != null && viewport.width > 0
+    ? scrollWidth > viewport.width : null
+  const viewportOk = viewport.phoneViewport &&
+    viewport.maxTouchPoints > 0 &&
+    viewport.horizontalOverflow !== true &&
+    (viewport.visualScale == null || viewport.visualScale <= 1.01)
+  viewport.note = viewportOk
+    ? 'phone-sized touch viewport, no horizontal overflow'
+    : 'not a phone viewport run: need short side <= 480, long side ' +
+      '<= 1024, touch points, zoom reset, no horizontal overflow'
+  checks.push(gateCheck('viewport', viewportOk ? 'pass' : 'warn', viewport))
 
   const mediaSource = win?.MediaSource ?? win?.ManagedMediaSource ?? null
   const codecProbes = {}
@@ -3656,10 +3680,21 @@ export async function browserGate(options = {}) {
         const delta = Number.isFinite(state.currentTime) &&
             Number.isFinite(first.currentTime)
           ? state.currentTime - first.currentTime : null
+        // Advancing means the position moved at roughly playback
+        // speed: a one-frame creep over the whole window is a frozen
+        // frame, and a jump far past the window is a seek (or a
+        // stub), not observed playback. Allow buffering slack below
+        // and timer/rate slack above.
+        const rate = Number.isFinite(state.playbackRate) &&
+            state.playbackRate > 0 ? state.playbackRate : 1
+        const expectedDeltaSec = (sampleMs / 1000) * rate
         sample = {
           sampleMs, sampled: true,
           currentTimeDeltaSec: delta,
-          advancing: delta != null && delta > 0
+          expectedDeltaSec,
+          advancing: delta != null &&
+            delta >= expectedDeltaSec * 0.25 &&
+            delta <= expectedDeltaSec * 2 + 0.25
         }
       }
       const bufferedAheadSec = Array.isArray(state.buffered) &&
@@ -3702,7 +3737,10 @@ export async function browserGate(options = {}) {
           state, bufferedAheadSec, tracks, stats, sample,
           classification: state.error ? 'error'
             : liveObserved ? 'playing-observed'
-            : playing ? 'not-advancing'
+            : playing && sample.sampled &&
+                sample.currentTimeDeltaSec > sample.expectedDeltaSec * 2 + 0.25
+              ? 'position-jumped'
+              : playing ? 'not-advancing'
             : state.isBuffering ? 'buffering'
             : state.manifestType ? 'loaded-not-playing' : 'not-loaded',
           note: sample.sampled
@@ -3729,9 +3767,12 @@ export async function browserGate(options = {}) {
     version: 1,
     generatedAt: new Date().toISOString(),
     passed: false,
+    // Playback advancing on a desktop window is not the phone gate:
+    // the live verdict also needs the phone viewport check above.
     verdict: blocked ? 'blocked'
-      : liveObserved ? 'live-playback-observed-manual-pending'
-      : 'ready-for-manual-check',
+      : liveObserved && viewportOk
+        ? 'live-playback-observed-manual-pending'
+        : 'ready-for-manual-check',
     note: 'passed is always false here: the manual checklist and a ' +
       'real SABR watch on the phone decide the gate, not this report',
     summary,

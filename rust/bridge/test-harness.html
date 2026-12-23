@@ -376,8 +376,15 @@ window.__bridgeGate = gate
 
 function publishGate () {
   gate.passed = false
-  gate.manualPending = MANUAL_IDS.filter(
-    id => gate.checks[id].status === 'manual-pending')
+  // Manual items can never be earned on this page, so force them back
+  // even if the console mutated gate.checks directly: a copied JSON
+  // must always list every manual item as still owed.
+  for (const id of MANUAL_IDS) {
+    if (gate.checks[id]?.status !== 'manual-pending') {
+      gate.checks[id] = { status: 'manual-pending' }
+    }
+  }
+  gate.manualPending = [...MANUAL_IDS]
   const automated = CHECK_IDS.filter(id => !MANUAL_IDS.includes(id))
   gate.verdict = CHECK_IDS.some(id => gate.checks[id].status === 'fail')
     ? 'blocked-manual-pending'
@@ -385,7 +392,12 @@ function publishGate () {
       ? 'automated-observed-manual-pending'
       : 'manual-pending'
   gate.updatedAt = new Date().toISOString()
-  gate.viewport = { innerWidth, innerHeight, devicePixelRatio }
+  gate.viewport = {
+    innerWidth, innerHeight, devicePixelRatio,
+    visualWidth: visualViewport?.width ?? null,
+    visualScale: visualViewport?.scale ?? null,
+    maxTouchPoints: navigator.maxTouchPoints
+  }
   const statuses = CHECK_IDS.map(id => gate.checks[id].status)
   gate.summary = {
     pass: statuses.filter(s => s === 'pass').length,
@@ -485,7 +497,20 @@ function showEnv () {
   return lines
 }
 showEnv()
-addEventListener('resize', showEnv)
+addEventListener('resize', () => {
+  showEnv()
+  // A viewport pass is only about the size it was earned at: growing
+  // past phone width (or rotating to landscape) after the check
+  // makes it stale, so drop it back to FAIL until rerun at phone
+  // width instead of letting the copied JSON claim both sizes.
+  if (gate.checks.viewport.status === 'pass' && innerWidth > 480) {
+    setCheck('viewport', false,
+      `FAIL: stale viewport pass invalidated by resize to ` +
+      `${innerWidth}x${innerHeight}; rerun at a phone width (<= 480)`)
+  } else {
+    publishGate()
+  }
+})
 
 document.getElementById('env-check').addEventListener('click', () => {
   showEnv().forEach(line => log(`env ${line}`))
@@ -504,15 +529,21 @@ document.getElementById('env-check').addEventListener('click', () => {
     ['1', '1.0'].includes(tokens['initial-scale']) &&
     tokens['viewport-fit'] === 'cover'
   const touch = navigator.maxTouchPoints > 0
-  const ok = phoneWidth && noOverflow && metaOk && touch
+  // Pinch zoom shrinks the visual viewport without changing
+  // innerWidth; a zoomed-in page is not the layout a phone user
+  // gets, so require the zoom reset.
+  const zoomReset = (visualViewport?.scale ?? 1) <= 1.01
+  const ok = phoneWidth && noOverflow && metaOk && touch && zoomReset
   log(`viewport check: phoneWidth(<=480)=${phoneWidth} noOverflow=${noOverflow} ` +
-    `viewportMetaOk=${metaOk} (${metas.length} meta) touch=${touch}`)
+    `viewportMetaOk=${metaOk} (${metas.length} meta) touch=${touch} ` +
+    `visualScale=${visualViewport?.scale ?? 'n/a'}`)
   setCheck('viewport', ok,
     ok ? `pass at ${innerWidth}x${innerHeight}, no horizontal overflow, ` +
          `maxTouchPoints=${navigator.maxTouchPoints}`
        : `FAIL: width=${innerWidth} scrollWidth=${scrollWidth} ` +
-         `viewportMetaOk=${metaOk} maxTouchPoints=${navigator.maxTouchPoints}` +
-         ' (run at a touch phone viewport, e.g. 360x740)')
+         `viewportMetaOk=${metaOk} maxTouchPoints=${navigator.maxTouchPoints} ` +
+         `visualScale=${visualViewport?.scale ?? 'n/a'}` +
+         ' (run at a touch phone viewport, e.g. 360x740, zoom reset)')
 })
 
 async function fetchWithTimeout (url, options = {}, ms = 15000) {

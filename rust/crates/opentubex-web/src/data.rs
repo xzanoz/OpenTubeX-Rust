@@ -1810,12 +1810,19 @@ pub fn route_backend_plan(data: &AppData, route: &Route) -> Vec<Backend> {
 }
 
 /// A raw Innertube answer for `route` as the document its screen
-/// reads, dispatching to the per-endpoint folder. `Err` for
-/// routes the local API does not answer here, so a caller mixing
-/// the plan up fails loudly instead of rendering a raw answer.
-pub fn innertube_document_for_route(route: &Route, raw: &Value) -> Result<Value, String> {
+/// reads, dispatching to the per-endpoint folder. `bgutils_urls`
+/// is the caller's configured bgutils-js builds for the watch
+/// document (see [`innertube_player_document`]); other routes
+/// ignore it. `Err` for routes the local API does not answer
+/// here, so a caller mixing the plan up fails loudly instead of
+/// rendering a raw answer.
+pub fn innertube_document_for_route(
+    route: &Route,
+    raw: &Value,
+    bgutils_urls: Option<&Value>,
+) -> Result<Value, String> {
     match route {
-        Route::Watch { .. } => innertube_player_document(raw),
+        Route::Watch { .. } => innertube_player_document(raw, bgutils_urls),
         Route::Search { .. } => innertube_search_document(raw),
         _ => Err("the local API does not answer this route yet".to_owned()),
     }
@@ -2131,12 +2138,34 @@ fn search_short_lockup_row(renderer: &Value) -> Option<Value> {
 /// `unplayable`, `noStreams`, mirroring the net crate's
 /// classification), `playabilityStatus`/`playabilityReason`,
 /// `serverAbrStreamingUrl`, and `cipheredFormatCount`. Only formats
-/// with a direct URL enter the stream lists; ciphered and SABR
-/// answers keep their counts and route for the bridge instead of
-/// posing as playable. An unplayable answer is a document with its
+/// with a direct URL enter `formatStreams`; adaptive formats also
+/// enter with their SABR manifest fields (init/index ranges,
+/// `lastModified`, `xtags`, duration) when they carry both ranges,
+/// URL or not, so the watch player can build the SABR manifest
+/// from this document instead of the route alone. Ciphered formats
+/// keep their count instead of posing as playable. An unplayable answer is a document with its
 /// reason, not an error, so the screen can show it; only an
 /// Innertube `{error}` payload or a shapeless answer errors.
-pub fn innertube_player_document(raw: &Value) -> Result<Value, String> {
+/// PO-token mint data rides along when the raw answer already
+/// carries it (a shell/bridge merge of the watch page's
+/// `window.ytAtN(...)` attestation and `ytcfg`, which a bare
+/// `/player` answer does not contain): `initialAttestationData`
+/// only with an object `R`, plus object `ytConfig` and `context`,
+/// under the names `sabr_mint_request` reads. `bgutilsUrls` is
+/// the app's own config, never YouTube's: the caller passes the
+/// configured bgutils-js builds (`bgutils_urls`, from the
+/// settings carrier / host injection in `app.rs`) and each key
+/// falls back to a raw-carried value; only the three bridge keys
+/// with non-empty string values survive, trimmed. No shipped
+/// source fills it yet (no bundled bgutils-js in dist, no shell
+/// injection), so `None` leaves the field absent rather than
+/// inventing a URL the CSP would block anyway. Absent or
+/// malformed mint data stays absent instead of posing as
+/// attestation the mint would only refuse later.
+pub fn innertube_player_document(
+    raw: &Value,
+    bgutils_urls: Option<&Value>,
+) -> Result<Value, String> {
     if let Some(error) = innertube_error(raw) {
         return Err(error);
     }
@@ -2178,11 +2207,55 @@ pub fn innertube_player_document(raw: &Value) -> Result<Value, String> {
             })
             .collect()
     };
-    let (format_rows, adaptive_rows) = (stream_rows(&format_streams), stream_rows(&adaptive));
+    // Adaptive rows also carry the SABR manifest fields
+    // (`player::sabr_source_from_innertube` reads them): a format
+    // with init/index ranges but no URL is a SABR stream, not a
+    // direct one, so it enters the list without posing as direct
+    // (the route below counts only rows with a URL).
+    let adaptive_rows: Vec<Value> = adaptive
+        .iter()
+        .filter_map(|format| {
+            let url = innertube_str(format, "url");
+            let (init_range, index_range) = (format.get("initRange"), format.get("indexRange"));
+            if url.is_none() && !(init_range.is_some() && index_range.is_some()) {
+                return None;
+            }
+            Some(serde_json::json!({
+                "itag": innertube_u64(format, "itag"),
+                "type": innertube_str(format, "mimeType").unwrap_or_default(),
+                "mimeType": innertube_str(format, "mimeType"),
+                "url": url,
+                "qualityLabel": innertube_str(format, "qualityLabel"),
+                "quality": innertube_str(format, "quality"),
+                "width": innertube_u64(format, "width"),
+                "height": innertube_u64(format, "height"),
+                "fps": innertube_u64(format, "fps"),
+                "bitrate": innertube_u64(format, "bitrate"),
+                "approxDurationMs": innertube_u64(format, "approxDurationMs"),
+                "lastModified": innertube_str(format, "lastModified"),
+                "xtags": innertube_str(format, "xtags"),
+                "initRange": init_range.cloned(),
+                "indexRange": index_range.cloned(),
+                "audioSampleRate": innertube_u64(format, "audioSampleRate"),
+                "audioChannels": innertube_u64(format, "audioChannels"),
+                "language": innertube_str(format, "language"),
+                "label": format.get("audioTrack")
+                    .and_then(|track| innertube_str(track, "displayName")),
+                "colorInfo": format.get("colorInfo").cloned(),
+                "targetDurationSec": format.get("targetDurationSec")
+                    .and_then(Value::as_f64)
+                    .filter(|secs| secs.is_finite() && *secs > 0.0),
+            }))
+        })
+        .collect();
+    let format_rows = stream_rows(&format_streams);
+    let adaptive_direct = adaptive_rows
+        .iter()
+        .any(|row| row.get("url").is_some_and(|url| !url.is_null()));
     let server_abr = streaming.and_then(|data| innertube_str(data, "serverAbrStreamingUrl"));
     let route = if status != "OK" {
         "unplayable"
-    } else if !format_rows.is_empty() || !adaptive_rows.is_empty() {
+    } else if !format_rows.is_empty() || adaptive_direct {
         "direct"
     } else if ciphered > 0 {
         "needsDecipher"
@@ -2215,7 +2288,7 @@ pub fn innertube_player_document(raw: &Value) -> Result<Value, String> {
         })
         .unwrap_or_default();
     let detail = |field: &str| details.and_then(|details| innertube_str(details, field));
-    Ok(serde_json::json!({
+    let mut doc = serde_json::json!({
         "videoId": detail("videoId").unwrap_or_default(),
         "title": detail("title").unwrap_or_default(),
         "author": detail("author").unwrap_or_default(),
@@ -2238,7 +2311,56 @@ pub fn innertube_player_document(raw: &Value) -> Result<Value, String> {
         "playabilityStatus": status,
         "playabilityReason": innertube_str(playability, "reason"),
         "playbackRoute": route,
-    }))
+    });
+    // Mint data the raw answer already carries, verbatim; the
+    // attestation needs the object `R` the mint validates.
+    if let Some(attestation) = raw
+        .get("initialAttestationData")
+        .filter(|data| data.get("R").is_some_and(Value::is_object))
+    {
+        doc["initialAttestationData"] = attestation.clone();
+    }
+    for key in ["ytConfig", "context"] {
+        if let Some(value) = raw.get(key).filter(|value| value.is_object()) {
+            doc[key] = value.clone();
+        }
+    }
+    // Configured builds win per key over a raw-carried set, like
+    // the mint's own source order; junk keys and values drop.
+    let mut bgutils = Map::new();
+    for key in ["botguard", "utils", "webpo"] {
+        let url = [bgutils_urls, raw.get("bgutilsUrls")]
+            .iter()
+            .find_map(|source| {
+                source
+                    .and_then(|source| source.get(key))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+            });
+        if let Some(url) = url {
+            bgutils.insert(key.into(), Value::String(url.to_owned()));
+        }
+    }
+    if !bgutils.is_empty() {
+        doc["bgutilsUrls"] = Value::Object(bgutils);
+    }
+    // SABR session data for `sabr_source_from_innertube`: a
+    // raw-carried `sabrData` verbatim, else the ustreamer config
+    // the /player answer nests under `playerConfig` (youtubei.js
+    // `player_config.media_common_config...` in Watch.js). No
+    // token is invented; minting stays the mint request's job.
+    if let Some(sabr_data) = raw.get("sabrData").filter(|data| data.is_object()) {
+        doc["sabrData"] = sabr_data.clone();
+    } else if let Some(config) = raw
+        .get("playerConfig")
+        .and_then(|config| config.get("mediaCommonConfig"))
+        .and_then(|config| config.get("mediaUstreamerRequestConfig"))
+        .and_then(|config| innertube_str(config, "videoPlaybackUstreamerConfig"))
+    {
+        doc["sabrData"] = serde_json::json!({ "ustreamerConfig": config });
+    }
+    Ok(doc)
 }
 
 // ---- Home / Subscriptions / Trending / Popular feeds ----
@@ -8612,8 +8734,8 @@ mod tests {
         );
 
         // The document dispatch refuses routes without a folder.
-        assert!(innertube_document_for_route(&Route::History, &json!({})).is_err());
-        assert!(innertube_document_for_route(&search, &json!({})).is_ok());
+        assert!(innertube_document_for_route(&Route::History, &json!({}), None).is_err());
+        assert!(innertube_document_for_route(&search, &json!({}), None).is_ok());
     }
 
     #[test]
@@ -8863,7 +8985,7 @@ mod tests {
                   "name": { "simpleText": "English" }, "languageCode": "en" }
             ] } }
         });
-        let doc = innertube_player_document(&raw).unwrap();
+        let doc = innertube_player_document(&raw, None).unwrap();
         assert_eq!(doc["playbackRoute"], "sabr");
         assert_eq!(doc["authorId"], "UC4QobU6STFB0P71PMvOGN5A");
         assert_eq!(doc["lengthSeconds"], 19);
@@ -8873,6 +8995,68 @@ mod tests {
             doc["serverAbrStreamingUrl"],
             "https://rr.example/videoplayback?sabr=1"
         );
+        // A bare /player answer carries no mint data, so none is
+        // invented for the document.
+        assert!(doc.get("initialAttestationData").is_none());
+        assert!(doc.get("ytConfig").is_none());
+
+        // Adaptive formats with init/index ranges are SABR
+        // streams: their manifest fields survive into the
+        // document (still no URL, still route `sabr`, never
+        // `direct`), and the ustreamer config rides as sabrData,
+        // so the watch player can build the SABR manifest from
+        // this document alone.
+        raw["streamingData"]["adaptiveFormats"] = json!([
+            { "itag": 137, "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+              "bitrate": 4000000, "width": 1920, "height": 1080, "fps": 30,
+              "qualityLabel": "1080p", "approxDurationMs": "100500",
+              "lastModified": "1700000000000",
+              "initRange": { "start": "0", "end": "740" },
+              "indexRange": { "start": "741", "end": "2000" } },
+            { "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+              "bitrate": 128000, "audioSampleRate": "44100", "audioChannels": 2,
+              "approxDurationMs": "100000",
+              "audioTrack": { "displayName": "English" },
+              "initRange": { "start": "0", "end": "600" },
+              "indexRange": { "start": "601", "end": "1500" } }
+        ]);
+        raw["playerConfig"] = json!({ "mediaCommonConfig": {
+            "mediaUstreamerRequestConfig": {
+                "videoPlaybackUstreamerConfig": "config-1" } } });
+        let doc = innertube_player_document(&raw, None).unwrap();
+        assert_eq!(doc["playbackRoute"], "sabr");
+        let rows = doc["adaptiveFormats"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0]["url"].is_null());
+        assert_eq!(rows[0]["initRange"]["end"], "740");
+        assert_eq!(rows[0]["indexRange"]["start"], "741");
+        assert_eq!(rows[0]["lastModified"], "1700000000000");
+        assert_eq!(rows[0]["approxDurationMs"], 100500);
+        assert_eq!(rows[1]["audioSampleRate"], 44100);
+        assert_eq!(rows[1]["label"], "English");
+        assert_eq!(doc["sabrData"]["ustreamerConfig"], "config-1");
+
+        // Mint data a shell/bridge merge already put on the raw
+        // answer rides into the document verbatim, under the
+        // names `sabr_mint_request` reads.
+        raw["initialAttestationData"] =
+            json!({ "R": { "bgChallenge": { "program": "p" } }, "T": "eacr" });
+        raw["ytConfig"] = json!({ "EVENT_ID": "e1" });
+        raw["context"] = json!({ "client": { "clientName": "WEB" } });
+        raw["bgutilsUrls"] = json!({ "botguard": "https://example.invalid/botguard.js" });
+        let doc = innertube_player_document(&raw, None).unwrap();
+        assert_eq!(doc["initialAttestationData"], raw["initialAttestationData"]);
+        assert_eq!(doc["ytConfig"], raw["ytConfig"]);
+        assert_eq!(doc["context"], raw["context"]);
+        assert_eq!(doc["bgutilsUrls"], raw["bgutilsUrls"]);
+
+        // Malformed mint data drops out instead of reaching the
+        // mint: no object `R`, no attestation.
+        raw["initialAttestationData"] = json!({ "R": "challenge" });
+        raw["ytConfig"] = json!("config");
+        let doc = innertube_player_document(&raw, None).unwrap();
+        assert!(doc.get("initialAttestationData").is_none());
+        assert!(doc.get("ytConfig").is_none());
 
         // Direct and ciphered formats route apart; only direct URLs
         // enter the stream lists screens play from.
@@ -8880,7 +9064,7 @@ mod tests {
             { "itag": 18, "mimeType": "video/mp4", "height": 360,
               "qualityLabel": "360p", "url": "https://rr.example/v18" }
         ]);
-        let doc = innertube_player_document(&raw).unwrap();
+        let doc = innertube_player_document(&raw, None).unwrap();
         assert_eq!(doc["playbackRoute"], "direct");
         assert_eq!(doc["formatStreams"][0]["url"], "https://rr.example/v18");
         assert_eq!(doc["formatStreams"][0]["type"], "video/mp4");
@@ -8889,28 +9073,78 @@ mod tests {
             { "itag": 18, "mimeType": "video/mp4",
               "signatureCipher": "s=abc&sp=sig&url=https://rr.example/v18" }
         ]);
-        let doc = innertube_player_document(&raw).unwrap();
+        let doc = innertube_player_document(&raw, None).unwrap();
         assert_eq!(doc["playbackRoute"], "needsDecipher");
         assert_eq!(doc["cipheredFormatCount"], 1);
         assert_eq!(doc["formatStreams"], json!([]));
 
+        // A PO token on the raw answer never enters the
+        // document, and empty attestation/bgutils shapes stay
+        // unusable: no object `R` drops the attestation, a
+        // non-object `bgutilsUrls` drops out entirely.
+        let mut enriched = raw.clone();
+        enriched["poToken"] = json!("token-secret");
+        enriched["initialAttestationData"] = json!({});
+        enriched["bgutilsUrls"] = json!("https://example.invalid/b.js");
+        let doc = innertube_player_document(&enriched, None).unwrap();
+        assert!(doc.get("poToken").is_none());
+        assert!(!doc.to_string().contains("token-secret"), "{doc}");
+        assert!(doc.get("initialAttestationData").is_none());
+        assert!(doc.get("bgutilsUrls").is_none());
+        enriched["initialAttestationData"] = json!({ "R": null });
+        enriched["bgutilsUrls"] = json!({});
+        let doc = innertube_player_document(&enriched, None).unwrap();
+        assert!(doc.get("initialAttestationData").is_none());
+        assert!(doc.get("bgutilsUrls").is_none());
+
+        // Configured bgutils builds fill the document per key,
+        // trimmed, winning over a raw-carried set; junk keys and
+        // values drop, and a key the config lacks falls back to
+        // the raw set.
+        raw["bgutilsUrls"] = json!({
+            "botguard": "https://example.invalid/raw-botguard.js",
+            "webpo": "https://example.invalid/raw-webpo.js",
+        });
+        let configured = json!({
+            "botguard": " https://example.invalid/botguard.js ",
+            "utils": "https://example.invalid/utils.js",
+            "webpo": "  ",
+            "extra": "https://example.invalid/extra.js",
+        });
+        let doc = innertube_player_document(&raw, Some(&configured)).unwrap();
+        assert_eq!(
+            doc["bgutilsUrls"],
+            json!({
+                "botguard": "https://example.invalid/botguard.js",
+                "utils": "https://example.invalid/utils.js",
+                "webpo": "https://example.invalid/raw-webpo.js",
+            })
+        );
+        // No config and no raw set: absent, never invented.
+        raw.as_object_mut().unwrap().remove("bgutilsUrls");
+        let doc = innertube_player_document(&raw, Some(&json!({ "utils": 7 }))).unwrap();
+        assert!(doc.get("bgutilsUrls").is_none());
+
         // Unplayable is a document with its reason; an Innertube
         // error payload and a shapeless answer are errors.
-        let doc = innertube_player_document(&json!({
-            "playabilityStatus": {
-                "status": "LOGIN_REQUIRED",
-                "reason": "Sign in to confirm you're not a bot"
-            }
-        }))
+        let doc = innertube_player_document(
+            &json!({
+                "playabilityStatus": {
+                    "status": "LOGIN_REQUIRED",
+                    "reason": "Sign in to confirm you're not a bot"
+                }
+            }),
+            None,
+        )
         .unwrap();
         assert_eq!(doc["playbackRoute"], "unplayable");
         assert_eq!(
             doc["playabilityReason"],
             "Sign in to confirm you're not a bot"
         );
-        assert!(innertube_player_document(&json!({})).is_err());
+        assert!(innertube_player_document(&json!({}), None).is_err());
         assert_eq!(
-            innertube_player_document(&json!({ "error": { "message": "bad" } })),
+            innertube_player_document(&json!({ "error": { "message": "bad" } }), None),
             Err("bad".into())
         );
     }

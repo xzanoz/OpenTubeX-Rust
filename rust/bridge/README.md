@@ -257,7 +257,11 @@ exception is `{"type":"browserGate","sampleMs":2000}` (also
 phone-plus-player gate report below, which runs even with no player
 attached so a broken attach still reports. Its `passed` is always
 `false`, its verdict tops out at
-`live-playback-observed-manual-pending`, its SABR part is an offline
+`live-playback-observed-manual-pending` (and only when the viewport
+check passes as a phone-sized touch viewport with no horizontal
+overflow and zoom reset, and the sampled position advances at
+roughly playback speed; a desktop window, a one-frame creep, or a
+seek jump caps it at `ready-for-manual-check`), its SABR part is an offline
 mock labeled `countsAsLivePlayback: false`, and its six
 `manual:*` checks (tap play, seek, quality/captions,
 fullscreen/rotate, background/foreground, a real SABR video watched
@@ -276,7 +280,9 @@ enabled, console open) changes the automated ones. The gate JSON
 `"passed": false`, a `verdict` that tops out at
 `automated-observed-manual-pending`, and `manualPending` naming
 every human item still owed; no button, run-all, or console call
-flips `passed`, and the page refuses to mark a manual item itself.
+flips `passed`, the page refuses to mark a manual item itself, and
+publishing the JSON forces any console-mutated manual status back
+to `manual-pending`.
 Only human evidence the parent records outside the page closes the
 gate. Record the browser, device or emulation (an emulated viewport
 is not a real phone; say which it was), viewport, date, and the page
@@ -334,9 +340,11 @@ items 10-12 are human only and stay `manual-pending` in the JSON.
 1. **Check phone viewport + overflow.** Reports inner size, pixel
    ratio, touch points, `navigator.language(s)`, and whether the page
    scrolls sideways. Passes only at a phone width (<= 480 CSS px)
-   with the single expected viewport meta, touch points, and no
-   horizontal overflow, so a narrow desktop window cannot earn it.
-   It checks this page, not the app.
+   with the single expected viewport meta, touch points, pinch zoom
+   reset (`visualViewport.scale` ~1), and no horizontal overflow, so
+   a narrow desktop window cannot earn it. Resizing past phone width
+   afterwards invalidates the pass as stale until rerun. It checks
+   this page, not the app.
 2. **Check dist assets + locales.** Fetches `dist/index.html`,
    requires its single CSP meta (no wildcard script source) and
    single viewport meta and no `<base>`, derives every local

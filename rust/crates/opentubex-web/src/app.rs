@@ -2552,6 +2552,33 @@ fn host_bgutils_urls() -> Option<Value> {
     None
 }
 
+/// The configured bgutils-js builds, merged per key from the
+/// settings carrier (`bgutilsUrls`) over the host shell's
+/// `window.OpenTubeXHost.bgutilsUrls` injection, the same order
+/// the bridge falls back in. Only the three bridge keys with
+/// non-empty string values survive, trimmed; `None` when no
+/// source configures any, so callers leave the field absent
+/// instead of inventing a URL. Nothing ships a source yet (no
+/// bundled bgutils-js in dist, no shell injection), so this is
+/// the parameter the player path and the mint both read until
+/// one lands.
+fn bgutils_urls_config(data: &AppData, host_bgutils: Option<&Value>) -> Option<Value> {
+    let sources = [data.setting("bgutilsUrls"), host_bgutils];
+    let mut urls = serde_json::Map::new();
+    for key in ["botguard", "utils", "webpo"] {
+        if let Some(url) = sources.iter().find_map(|source| {
+            source
+                .and_then(|source| source.get(key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+        }) {
+            urls.insert(key.into(), Value::String(url.to_owned()));
+        }
+    }
+    (!urls.is_empty()).then_some(Value::Object(urls))
+}
+
 fn sabr_mint_request_from(
     data: &AppData,
     doc: Option<&Value>,
@@ -2585,11 +2612,8 @@ fn sabr_mint_request_from(
     if !sabr_active {
         return None;
     }
-    let bgutils_sources = [
-        doc.get("bgutilsUrls"),
-        data.setting("bgutilsUrls"),
-        host_bgutils,
-    ];
+    let configured = bgutils_urls_config(data, host_bgutils);
+    let bgutils_sources = [doc.get("bgutilsUrls"), configured.as_ref()];
     let bgutils_key = |key: &str| {
         bgutils_sources
             .iter()
@@ -4460,9 +4484,15 @@ fn attempt_route_fetch(
                 retry("the local API has no session for this route".to_owned());
                 return;
             }
+            // The watch document carries the configured bgutils
+            // builds, so the SABR mint reads them off the
+            // document like the rest of its mint data.
+            let bgutils_urls = bgutils_urls_config(&snapshot, host_bgutils_urls().as_ref());
             let finish: Box<dyn FnOnce(Result<Value, String>)> =
                 Box::new(move |result| {
-                    match result.and_then(|raw| innertube_document_for_route(&route, &raw)) {
+                    match result.and_then(|raw| {
+                        innertube_document_for_route(&route, &raw, bgutils_urls.as_ref())
+                    }) {
                         Ok(doc) => promise::finish(&done, Ok(doc)),
                         Err(message) => retry(format!(
                             "Local API (Innertube) failed: {message}. \
@@ -7357,6 +7387,18 @@ mod tests {
         assert_eq!(request.context["client"]["clientName"], "WEB");
         assert_eq!(request.yt_config["EVENT_ID"], "e1");
 
+        // The config merge the player path stamps onto the watch
+        // document: settings win per key over the host injection,
+        // values trim, junk drops, and no source stays `None`.
+        assert_eq!(bgutils_urls_config(&data, Some(&host)), Some(urls.clone()));
+        let mut junk = AppData::default();
+        junk.settings.insert(
+            "bgutilsUrls".into(),
+            json!({ "botguard": "  ", "extra": "https://example.invalid/x.js" }),
+        );
+        assert_eq!(bgutils_urls_config(&junk, None), None);
+        assert_eq!(bgutils_urls_config(&AppData::default(), None), None);
+
         // Not SABR, no document, and missing mint data all stay
         // None, however complete the rest is.
         let mut direct = doc.clone();
@@ -7384,6 +7426,111 @@ mod tests {
             .remove("serverAbrStreamingUrl");
         unrouted["sabrData"] = json!({});
         assert!(sabr_mint_request_from(&data, Some(&unrouted), "v1", None).is_none());
+
+        // A document carrying every mint field itself needs no
+        // settings/host fallback. Its session values reach the
+        // mint call, but never `Debug` output; a stray top-level
+        // PO token is not carried into the request at all.
+        let mut full = doc.clone();
+        full["bgutilsUrls"] = json!({
+            "botguard": "https://example.invalid/botguard.js",
+            "utils": "https://example.invalid/utils.js",
+            "webpo": "https://example.invalid/webpo.js",
+        });
+        full["initialAttestationData"] =
+            json!({ "R": { "bgChallenge": {} }, "T": "attestation-secret" });
+        full["context"] = json!({ "client": { "visitorData": "visitor-secret" } });
+        full["ytConfig"] = json!({ "EVENT_ID": "event-secret" });
+        full["poToken"] = json!("token-secret");
+        let request = sabr_mint_request_from(&AppData::default(), Some(&full), "v1", None)
+            .expect("full SABR doc builds a request without fallbacks");
+        for printed in [format!("{request:?}"), format!("{request:#?}")] {
+            for secret in [
+                "attestation-secret",
+                "visitor-secret",
+                "event-secret",
+                "token-secret",
+            ] {
+                assert!(!printed.contains(secret), "{printed}");
+            }
+            assert!(printed.contains("<redacted>"), "{printed}");
+        }
+        assert!(!request
+            .bridge_options()
+            .to_string()
+            .contains("token-secret"));
+        assert!(!request
+            .tauri_invoke_args(None)
+            .unwrap()
+            .to_string()
+            .contains("token-secret"));
+
+        // Empty or shapeless attestation is no attestation,
+        // however complete the bgutils URLs are.
+        for attestation in [
+            json!({}),
+            json!({ "R": null }),
+            json!({ "R": "challenge" }),
+            json!(null),
+            json!("challenge"),
+        ] {
+            let mut empty = full.clone();
+            empty["initialAttestationData"] = attestation;
+            assert!(
+                sabr_mint_request_from(&AppData::default(), Some(&empty), "v1", None).is_none(),
+                "attestation {} must not mint",
+                empty["initialAttestationData"]
+            );
+        }
+
+        // Empty bgutils values in every source are no URLs:
+        // missing keys, blank/whitespace text, and non-strings.
+        for bgutils in [
+            json!({}),
+            json!({ "botguard": "", "utils": " ", "webpo": null }),
+            json!({ "botguard": 1, "utils": true, "webpo": [] }),
+        ] {
+            let mut empty = full.clone();
+            empty["bgutilsUrls"] = bgutils;
+            assert!(
+                sabr_mint_request_from(&AppData::default(), Some(&empty), "v1", Some(&json!({})))
+                    .is_none(),
+                "bgutilsUrls {} must not mint",
+                empty["bgutilsUrls"]
+            );
+        }
+
+        // Blank document keys fall through per key to settings,
+        // then host; a filled document key wins over both.
+        let mut split = full.clone();
+        split["bgutilsUrls"] = json!({
+            "botguard": " https://example.invalid/doc-botguard.js ",
+            "utils": " ",
+            "webpo": "",
+        });
+        let mut settings = AppData::default();
+        settings.settings.insert(
+            "bgutilsUrls".into(),
+            json!({
+                "botguard": "https://example.invalid/settings-botguard.js",
+                "utils": "https://example.invalid/settings-utils.js",
+            }),
+        );
+        let host = json!({ "webpo": "https://example.invalid/host-webpo.js" });
+        let request = sabr_mint_request_from(&settings, Some(&split), "v1", Some(&host))
+            .expect("blank keys fall back per key");
+        assert_eq!(
+            request.bgutils_urls.botguard,
+            "https://example.invalid/doc-botguard.js"
+        );
+        assert_eq!(
+            request.bgutils_urls.utils,
+            "https://example.invalid/settings-utils.js"
+        );
+        assert_eq!(
+            request.bgutils_urls.webpo,
+            "https://example.invalid/host-webpo.js"
+        );
     }
 
     #[test]

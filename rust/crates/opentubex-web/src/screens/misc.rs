@@ -4102,6 +4102,14 @@ pub struct WatchInfo {
     /// DASH/HLS manifest for the bridge `load` command, when the
     /// document carries one (`dashUrl`/`hlsUrl` in Invidious shape).
     pub manifest_src: Option<String>,
+    /// The SABR playback document (server-ABR URL, adaptive
+    /// formats with segment ranges, captions, `sabrData`), when
+    /// the watch document carries a `serverAbrStreamingUrl`;
+    /// [`watch_player`] resolves it through
+    /// `Player::load_from_innertube` so the bridge gets a
+    /// `loadSabr` manifest and the player a SABR session, instead
+    /// of a plain load with no manifest at all.
+    pub playback_doc: Option<Value>,
     pub length_seconds: i64,
     pub formats: Vec<crate::player::Format>,
     pub captions: Vec<crate::player::CaptionTrack>,
@@ -4159,6 +4167,34 @@ impl WatchInfo {
                 .iter()
                 .map(|key| text(doc, key))
                 .find(|url| !url.trim().is_empty()),
+            playback_doc: (!text(doc, "serverAbrStreamingUrl").trim().is_empty()).then(|| {
+                // Only the fields the SABR source builder reads;
+                // the rest of the watch document stays out.
+                let mut playback = serde_json::Map::new();
+                for key in [
+                    "serverAbrStreamingUrl",
+                    "adaptiveFormats",
+                    "formatStreams",
+                    "captions",
+                    "lengthSeconds",
+                    "liveNow",
+                    "liveTargetDurationSec",
+                    "dashUrl",
+                    "hlsUrl",
+                    "sabrData",
+                    "poToken",
+                    "ustreamerConfig",
+                    "clientInfo",
+                    "cpn",
+                    "playabilityStatus",
+                    "playabilityReason",
+                ] {
+                    if let Some(value) = doc.get(key).filter(|value| !value.is_null()) {
+                        playback.insert(key.to_owned(), value.clone());
+                    }
+                }
+                Value::Object(playback)
+            }),
             length_seconds: number(doc, "lengthSeconds").unwrap_or(0),
             formats: list(&["adaptiveFormats", "formatStreams", "legacyFormats"])
                 .iter()
@@ -4215,6 +4251,24 @@ pub fn watch_player(
     );
     let commands = if info.video_id.is_empty() {
         Vec::new()
+    } else if let Some(doc) = &info.playback_doc {
+        // SABR document: resolve it to a source (SABR manifest
+        // first, direct/manifest fallback inside) so the bridge
+        // receives `loadSabr` and the player holds the SABR
+        // session its tick/status read. The bridge itself
+        // registers the manifest parser + scheme plugin, so the
+        // host side counts as present; segment requests still
+        // reject honestly there when no UMP hook is injected.
+        // A document that resolves to nothing falls back to a
+        // plain manifest load when one exists, else the error
+        // state `load_from_innertube` set stands.
+        match player.load_from_innertube(&info.video_id, doc, true, 0.0, true) {
+            Ok(commands) => commands,
+            Err(_) if info.manifest_src.is_some() => {
+                player.load(&info.video_id, info.manifest_src.clone(), 0.0, true)
+            }
+            Err(_) => Vec::new(),
+        }
     } else {
         player.load(&info.video_id, info.manifest_src.clone(), 0.0, true)
     };
@@ -5970,6 +6024,78 @@ mod tests {
         let (player, commands) = watch_player(&WatchInfo::default(), &[]);
         assert_eq!(player.state, PlayerState::Idle);
         assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn watch_player_loads_sabr_document_as_load_sabr() {
+        use crate::player::{BridgeCommand, PlayerState};
+        // The normalized Innertube SABR document shape
+        // (`innertube_player_document`): no manifest URL, adaptive
+        // formats with segment ranges and no stream URLs.
+        let info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "title": "Title", "lengthSeconds": 100,
+            "playbackRoute": "sabr",
+            "serverAbrStreamingUrl": "https://rr.example/videoplayback?sabr=1",
+            "sabrData": { "ustreamerConfig": "config-1" },
+            "adaptiveFormats": [
+                { "itag": 137, "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                  "bitrate": 4000000, "width": 1920, "height": 1080,
+                  "approxDurationMs": 100500, "lastModified": "1700000000000",
+                  "initRange": { "start": "0", "end": "740" },
+                  "indexRange": { "start": "741", "end": "2000" } },
+                { "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                  "bitrate": 128000, "audioSampleRate": 44100, "audioChannels": 2,
+                  "approxDurationMs": 100000, "label": "English",
+                  "initRange": { "start": "0", "end": "600" },
+                  "indexRange": { "start": "601", "end": "1500" } }
+            ],
+            "captions": [
+                { "label": "English", "languageCode": "en",
+                  "url": "https://example.com/en.vtt" }
+            ]
+        }));
+        assert!(info.manifest_src.is_none());
+        assert!(info.playback_doc.is_some());
+        let (player, commands) = watch_player(&info, &[]);
+        assert_eq!(player.state, PlayerState::Loading);
+        assert!(player.sabr_session.is_some());
+        assert!(player.source.as_ref().is_some_and(|s| s.is_sabr()));
+        let [BridgeCommand::LoadSabr {
+            video_id,
+            manifest,
+            sabr_data,
+            ..
+        }] = commands.as_slice()
+        else {
+            panic!("expected one loadSabr command, got {commands:?}");
+        };
+        assert_eq!(video_id, "v1");
+        assert_eq!(manifest["formats"].as_array().unwrap().len(), 2);
+        assert_eq!(manifest["formats"][0]["initRange"]["end"], 740);
+        assert_eq!(manifest["duration"], 100.0);
+        assert_eq!(manifest["scheme"], sabr_data["scheme"]);
+        assert_eq!(sabr_data["url"], "https://rr.example/videoplayback?sabr=1");
+        assert_eq!(sabr_data["ustreamerConfig"], "config-1");
+
+        // A SABR URL whose formats carry no ranges resolves to
+        // nothing: the DASH manifest still loads plainly instead
+        // of an error state hiding a playable stream.
+        let info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "lengthSeconds": 100,
+            "serverAbrStreamingUrl": "https://rr.example/videoplayback?sabr=1",
+            "dashUrl": "https://example.com/manifest.mpd",
+            "adaptiveFormats": [{ "itag": 140, "mimeType": "audio/mp4" }]
+        }));
+        let (player, commands) = watch_player(&info, &[]);
+        assert_eq!(player.state, PlayerState::Loading);
+        assert!(player.sabr_session.is_none());
+        assert!(matches!(
+            commands.as_slice(),
+            [BridgeCommand::Load {
+                manifest_src: Some(url),
+                ..
+            }] if url == "https://example.com/manifest.mpd"
+        ));
     }
 
     #[test]
