@@ -1399,7 +1399,7 @@ fn build_app_menu(app: &tauri::App) -> tauri::Result<()> {
     let defaults = opentubex_core::keyboard_shortcuts::default_keyboard_shortcuts();
     let mut submenus = Vec::new();
     for name in ["File", "Edit", "View", "Navigate", "Tabs", "Window"] {
-        let mut items: Vec<MenuItem> = Vec::new();
+        let mut items: Vec<MenuItem<tauri::Wry>> = Vec::new();
         for spec in parity_audit::menu_spec()
             .iter()
             .filter(|spec| spec.submenu == name)
@@ -1511,13 +1511,13 @@ fn handle_menu_event(app: &tauri::AppHandle, id: &str) {
         }
         "zoom-in" | "zoom-out" | "zoom-reset" => {
             let state = app.state::<AppState>();
-            if let Ok(mut zoom) = state.zoom.lock() {
-                if let Some(next) = next_zoom(*zoom, id) {
-                    *zoom = next;
-                    if let Some(window) = window {
-                        let _ = window.set_zoom(next);
-                    }
-                }
+            let zoom = state.zoom.lock().ok().and_then(|mut zoom| {
+                let next = next_zoom(*zoom, id)?;
+                *zoom = next;
+                Some(next)
+            });
+            if let (Some(next), Some(window)) = (zoom, window) {
+                let _ = window.set_zoom(next);
             }
         }
         _ => {
@@ -1560,14 +1560,12 @@ pub fn run() {
     }
     let event_state_dir = Arc::clone(&state_dir);
     let last_window_save: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-    tauri::Builder::default()
-        .plugin(tauri_plugin_notification::init())
-        .on_menu_event(|app, event| {
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            handle_menu_event(app, event.id().as_ref());
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            let _ = (app, event);
-        })
+    let builder = tauri::Builder::default().plugin(tauri_plugin_notification::init());
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.on_menu_event(|app, event| {
+        handle_menu_event(app, event.id().as_ref());
+    });
+    builder
         .on_window_event(move |_window, _event| {
             let _ = (&event_state_dir, &last_window_save);
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
