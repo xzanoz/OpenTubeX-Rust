@@ -107,11 +107,24 @@ pub fn settings_panel_label(id: &str, fallback: &str) -> String {
     tr(key, fallback)
 }
 
+/// Bounds of a Vue `FtSlider` setting. `min_label` replaces the
+/// minimum value in the readout (`Auto`, `Off`), like
+/// `min-value-label` in Vue.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliderSpec {
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+    pub unit: &'static str,
+    pub min_label: Option<&'static str>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum SettingKind {
     Toggle,
     /// `(value, label)` pairs.
     Select(Vec<(String, String)>),
+    Slider(SliderSpec),
     Text,
 }
 
@@ -127,7 +140,8 @@ pub struct SettingDef {
 
 impl SettingDef {
     /// Reads `{key, label, panel, description, kind, options, value}`;
-    /// `kind` is `"toggle"` (default), `"select"` or `"text"`, and
+    /// `kind` is `"toggle"` (default), `"select"`, `"slider"` or
+    /// `"text"`, and
     /// `options` is `[{value, label}]` or plain strings. The value is
     /// coerced to the kind, so a stale stored value cannot break the row.
     pub fn from_value(doc: &Value) -> Self {
@@ -174,9 +188,17 @@ impl SettingDef {
                 }
             }
         }
+        // A known Vue slider arrives as a text row holding the
+        // number's JSON spelling, like the selects above.
+        let slider = if options.is_empty() && text(doc, "kind") != "toggle" {
+            setting_slider_spec(&key).map(|(_, spec)| spec)
+        } else {
+            None
+        };
         let kind = match text(doc, "kind").as_str() {
             "toggle" => SettingKind::Toggle,
             _ if !options.is_empty() => SettingKind::Select(options),
+            _ if slider.is_some() => SettingKind::Slider(slider.unwrap()),
             "text" => SettingKind::Text,
             _ => SettingKind::Toggle,
         };
@@ -200,6 +222,7 @@ impl SettingDef {
             SettingKind::Select(options) => {
                 Value::String(options.first().map(|(v, _)| v.clone()).unwrap_or_default())
             }
+            SettingKind::Slider(spec) => slider_value(&self.key, spec, spec.min),
             SettingKind::Text => Value::String(String::new()),
         }
     }
@@ -239,6 +262,16 @@ impl SettingDef {
                     }
                 }
                 Some(value)
+            }
+            SettingKind::Slider(spec) => {
+                // DOM changes and text rows carry the number as a
+                // string; the stored value is always a number,
+                // clamped and snapped like the range input itself.
+                let number = value
+                    .as_f64()
+                    .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+                    .filter(|n| n.is_finite())?;
+                Some(slider_value(&self.key, spec, number))
             }
             SettingKind::Text => value.as_str().map(|v| Value::String(v.to_owned())),
         }
@@ -292,6 +325,131 @@ fn is_numeric_select_key(key: &str) -> bool {
             | "scheduledBackupInterval"
             | "scheduledBackupKeepCount"
     )
+}
+
+/// `(panel, spec)` of a known Vue `FtSlider` setting, from the
+/// `min-value`/`max-value`/`step`/`value-extension` props in
+/// `src/renderer/components/Settings/**` and the constants they
+/// name. Web bounds where Vue splits by platform (`uiScale`).
+/// Two maxima follow other settings and are tightened in
+/// [`enrich_setting_defs`]: `defaultPlayback` (the
+/// `maxVideoPlaybackRate` value) and
+/// `onlyShowLatestFromChannelNumber` (15 with RSS feeds, else
+/// 30). Caption and per-channel sliders edit sub-objects, not
+/// top-level settings, so they are not here.
+pub fn setting_slider_spec(key: &str) -> Option<(&'static str, SliderSpec)> {
+    let (panel, min, max, step, unit, min_label) = match key {
+        // General
+        // Stored 0 is Auto, one step below the narrowest width;
+        // see `slider_value` / `slider_position`.
+        "fixedTabWidth" => ("general", 70.0, 320.0, 10.0, "px", Some("Auto")),
+        "verticalTabHeight" => ("general", 24.0, 56.0, 2.0, "px", None),
+        // Appearance
+        "uiScale" => ("appearance", 50.0, 300.0, 5.0, "%", None),
+        "uiRoundness" => ("appearance", 0.0, 200.0, 5.0, "%", None),
+        "animationSpeed" => ("appearance", 25.0, 200.0, 5.0, "%", None),
+        "scrollSpeed" => ("appearance", 25.0, 300.0, 5.0, "%", None),
+        "scrollbarThumbWidth" => ("appearance", 4.0, 20.0, 1.0, "px", None),
+        "visibleSearchSuggestions" => ("appearance", 5.0, 50.0, 1.0, "", None),
+        "fontSize" => ("appearance", 75.0, 150.0, 5.0, "%", None),
+        // Phone grids cap these at 100 in Vue; the stored value
+        // is not rewritten there, so the web slider keeps 180.
+        "thumbnailSize" | "playlistThumbnailSize" => ("appearance", 60.0, 180.0, 10.0, "%", None),
+        // Playback
+        "ambientModeStrength" => ("playback", 0.0, 100.0, 5.0, "%", None),
+        "defaultVolume" => ("playback", 0.0, 100.0, 1.0, "%", None),
+        "videoVolumeInterval" => ("playback", 1.0, 25.0, 1.0, "%", None),
+        "defaultSkipInterval" => ("playback", 1.0, 70.0, 1.0, "s", None),
+        "rewindOnResume" => ("playback", 0.0, 30.0, 1.0, "s", None),
+        "rewindOnResumeMinimumPause" => ("playback", 0.0, 60.0, 1.0, "s", None),
+        "defaultInterval" => ("playback", 0.0, 60.0, 1.0, "s", None),
+        "defaultAutoplayInterruptionIntervalHours" => ("playback", 1.0, 12.0, 1.0, "h", None),
+        "defaultPlayback" => ("playback", 0.1, 3.0, 0.05, "x", None),
+        "maxVideoPlaybackRate" => ("playback", 2.0, 10.0, 1.0, "x", None),
+        "playingInterfaceHideDelay" | "pausedInterfaceHideDelay" => {
+            ("playback", 0.5, 10.0, 0.5, "s", None)
+        }
+        "screenshotQuality" => ("playback", 0.0, 100.0, 1.0, "%", None),
+        "bufferAhead" | "bufferBehind" => ("playback", 10.0, 600.0, 5.0, "s", None),
+        "bufferBeforePlaying" => ("playback", 0.0, 10.0, 1.0, "s", None),
+        // Add-ons
+        "sponsorBlockSkippedToastDuration" => ("add-ons", 2.0, 15.0, 1.0, "s", None),
+        "voiceOverTranslationVolume" | "voiceOverTranslationOriginalVolume" => {
+            ("add-ons", 0.0, 100.0, 1.0, "%", None)
+        }
+        // Subscriptions
+        "onlyShowLatestFromChannelNumber" => ("subscriptions", 1.0, 30.0, 1.0, "", None),
+        // Privacy
+        "watchedPercentageThreshold" => ("privacy", 0.0, 100.0, 1.0, "%", None),
+        // Data
+        "ytDlpPlaybackCacheMaxEntrySize" => ("data", 0.0, 16.0, 1.0, " MB", None),
+        // Advanced
+        "segmentPrefetchLimit" => ("advanced", 1.0, 10.0, 1.0, "", None),
+        "ytDlpPreloadCount" => ("advanced", 0.0, 10.0, 1.0, "", Some("Off")),
+        "ytDlpPreloadConcurrency" => ("advanced", 1.0, 32.0, 1.0, "", None),
+        _ => return None,
+    };
+    Some((
+        panel,
+        SliderSpec {
+            min,
+            max,
+            step,
+            unit,
+            min_label,
+        },
+    ))
+}
+
+/// Stored value for a slider position: clamped to the spec,
+/// snapped to its step grid, integral steps stored as integers
+/// (Vue emits a JS number either way). `fixedTabWidth` at its
+/// Auto position stores 0.
+pub fn slider_value(key: &str, spec: &SliderSpec, position: f64) -> Value {
+    let snapped = spec.min
+        + ((position.clamp(spec.min, spec.max) - spec.min) / spec.step).round() * spec.step;
+    // Step grids like 0.05 leave float dust (0.15000000000000002).
+    let snapped = (snapped * 1e6).round() / 1e6;
+    if key == "fixedTabWidth" && snapped == spec.min {
+        return Value::from(0);
+    }
+    if snapped.fract() == 0.0 {
+        Value::from(snapped as i64)
+    } else {
+        serde_json::Number::from_f64(snapped)
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::from(spec.min as i64))
+    }
+}
+
+/// Slider position for a stored value, clamped to the spec;
+/// stored `fixedTabWidth` 0 (Auto) sits at the minimum.
+pub fn slider_position(key: &str, spec: &SliderSpec, value: &Value) -> f64 {
+    let number = value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+        .filter(|n| n.is_finite())
+        .unwrap_or(spec.min);
+    if key == "fixedTabWidth" && number <= 0.0 {
+        return spec.min;
+    }
+    number.clamp(spec.min, spec.max)
+}
+
+/// Readout beside a slider, `FtSlider`'s display value: the
+/// minimum label at the minimum, else the value at the step's
+/// precision plus its unit.
+pub fn slider_readout(spec: &SliderSpec, position: f64) -> String {
+    if position == spec.min {
+        if let Some(label) = spec.min_label {
+            return label.to_owned();
+        }
+    }
+    let precision = format!("{}", spec.step)
+        .split_once('.')
+        .map(|(_, frac)| frac.trim_end_matches('0').len())
+        .unwrap_or(0);
+    format!("{position:.precision$}{}", spec.unit)
 }
 
 /// Built-in base themes, `BUILTIN_BASE_THEMES` in `src/constants.js`
@@ -587,6 +745,16 @@ fn select_catalog(key: &str) -> Option<(&'static str, Vec<String>)> {
         "linkUnderline" => &["hover", "never", "always"],
         "reducedMotion" => &["system", "on", "off"],
         "listType" | "playlistViewType" => &["grid", "fullWidth", "list"],
+        // Per-page view types (`PAGE_LIST_TYPE_SETTINGS`); the
+        // empty value follows the global `listType`.
+        "homeListType"
+        | "subscriptionsListType"
+        | "userPlaylistsListType"
+        | "historyListType"
+        | "trendingListType"
+        | "popularListType"
+        | "twitchListType"
+        | "searchListType" => &["", "grid", "fullWidth", "list"],
         "gridColumns" | "playlistGridColumns" => {
             &["0", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
         }
@@ -735,6 +903,14 @@ fn select_catalog(key: &str) -> Option<(&'static str, Vec<String>)> {
         | "reducedMotion"
         | "listType"
         | "playlistViewType"
+        | "homeListType"
+        | "subscriptionsListType"
+        | "userPlaylistsListType"
+        | "historyListType"
+        | "trendingListType"
+        | "popularListType"
+        | "twitchListType"
+        | "searchListType"
         | "gridColumns"
         | "playlistGridColumns"
         | "titleLineLimit"
@@ -829,10 +1005,12 @@ pub fn setting_select_options(key: &str) -> Option<Vec<(String, String)>> {
     })
 }
 
-/// Panel a known select belongs to, for shells that hand every
-/// row over in the general panel.
+/// Panel a known select or slider belongs to, for shells that
+/// hand every row over in the general panel.
 pub fn setting_panel_for_key(key: &str) -> Option<&'static str> {
-    select_catalog(key).map(|(panel, _)| panel)
+    select_catalog(key)
+        .map(|(panel, _)| panel)
+        .or_else(|| setting_slider_spec(key).map(|(panel, _)| panel))
 }
 
 /// Custom themes from a `customThemes` value: `[{id, name}]`, or
@@ -867,11 +1045,10 @@ pub fn custom_theme_options(value: &Value) -> Vec<(String, String)> {
 /// custom theme, a custom accent) as an extra option instead of
 /// silently resetting it. Idempotent.
 pub fn enrich_setting_def(def: &mut SettingDef) {
-    let Some((panel, _)) = select_catalog(&def.key) else {
-        return;
-    };
-    if def.panel.is_empty() || def.panel == "general" {
-        def.panel = panel.to_owned();
+    if let Some(panel) = setting_panel_for_key(&def.key) {
+        if def.panel.is_empty() || def.panel == "general" {
+            def.panel = panel.to_owned();
+        }
     }
     if matches!(def.kind, SettingKind::Text) {
         if let Some(mut options) = setting_select_options(&def.key) {
@@ -881,6 +1058,12 @@ pub fn enrich_setting_def(def: &mut SettingDef) {
                 }
             }
             def.kind = SettingKind::Select(options);
+        } else if let Some((_, spec)) = setting_slider_spec(&def.key) {
+            // Text rows hold the number's JSON spelling; the
+            // slider row holds the number itself.
+            let position = slider_position(&def.key, &spec, &def.value);
+            def.value = slider_value(&def.key, &spec, position);
+            def.kind = SettingKind::Slider(spec);
         }
     }
 }
@@ -893,8 +1076,22 @@ pub fn enrich_setting_defs(defs: &mut [SettingDef]) {
         .find(|def| def.key == "customThemes")
         .map(|def| custom_theme_options(&def.value))
         .unwrap_or_default();
+    // Slider maxima that follow other settings in Vue.
+    let max_rate = setting_number(defs, "maxVideoPlaybackRate", 3.0);
+    let rss_max = if setting_flag(defs, "useRssFeeds", false) {
+        15.0
+    } else {
+        30.0
+    };
     for def in defs.iter_mut() {
         enrich_setting_def(def);
+        if let SettingKind::Slider(spec) = &mut def.kind {
+            match def.key.as_str() {
+                "defaultPlayback" if max_rate > spec.min => spec.max = max_rate,
+                "onlyShowLatestFromChannelNumber" => spec.max = rss_max,
+                _ => {}
+            }
+        }
         if matches!(
             def.key.as_str(),
             "baseTheme" | "systemLightTheme" | "systemDarkTheme"
@@ -2030,13 +2227,20 @@ pub fn Settings(
     });
 
     let apply = move |key: String, value: Value| -> bool {
-        let mut accepted = false;
+        // The shell stores what `on_change` emits, so emit the
+        // coerced value (a numeric select/slider DOM string
+        // stores as a number, like Vue's dispatch), not the raw
+        // event value.
+        let mut accepted = None;
         set_defs.update(|defs| {
             if let Some(def) = defs.iter_mut().find(|def| def.key == key) {
-                accepted = def.apply_change(value.clone());
+                if def.apply_change(value.clone()) {
+                    accepted = Some(def.value.clone());
+                }
             }
         });
-        if accepted {
+        let stored = accepted.is_some();
+        if let Some(value) = accepted {
             let change = theme_change(&key, &value);
             if let Some(on_change) = on_change {
                 on_change.run((key, value));
@@ -2048,7 +2252,7 @@ pub fn Settings(
                 }
             }
         }
-        accepted
+        stored
     };
 
     view! {
@@ -2878,6 +3082,40 @@ pub fn Settings(
                                                 })
                                                 .collect_view()}
                                         </select>
+                                    }
+                                        .into_any()
+                                }
+                                SettingKind::Slider(spec) => {
+                                    let spec = *spec;
+                                    let position =
+                                        slider_position(&def.key, &spec, &def.value);
+                                    let aria = def.label.clone();
+                                    // Vue disables screenshot quality
+                                    // for PNG, which has no quality.
+                                    let disabled = def.key == "screenshotQuality"
+                                        && setting_text(&all, "screenshotFormat", "png")
+                                            == "png";
+                                    view! {
+                                        <span class="setting-slider">
+                                            <span class="setting-slider-value">
+                                                {slider_readout(&spec, position)}
+                                            </span>
+                                            <input
+                                                type="range"
+                                                aria-label=aria
+                                                min=spec.min.to_string()
+                                                max=spec.max.to_string()
+                                                step=spec.step.to_string()
+                                                prop:value=position.to_string()
+                                                prop:disabled=disabled
+                                                on:change=move |ev| {
+                                                    apply(
+                                                        key.clone(),
+                                                        Value::String(event_target_value(&ev)),
+                                                    );
+                                                }
+                                            />
+                                        </span>
                                     }
                                         .into_any()
                                 }
@@ -4273,6 +4511,79 @@ mod tests {
             assert!(def.apply_change(change), "{key}");
             assert_eq!(def.value, stored, "{key}");
         }
+    }
+
+    #[test]
+    fn known_sliders_get_vue_bounds_and_store_numbers() {
+        // The shell sends numeric rows as text holding JSON
+        // spelling; a known Vue slider still renders as a slider
+        // in its panel and stores a number.
+        let mut volume = SettingDef::from_value(&json!({
+            "key": "defaultVolume", "label": "defaultVolume",
+            "panel": "general", "kind": "text", "value": "40"
+        }));
+        enrich_setting_def(&mut volume);
+        assert_eq!(volume.panel, "playback");
+        let SettingKind::Slider(spec) = volume.kind else {
+            panic!("defaultVolume must be a slider");
+        };
+        assert_eq!(
+            (spec.min, spec.max, spec.step, spec.unit),
+            (0.0, 100.0, 1.0, "%")
+        );
+        assert_eq!(volume.value, json!(40));
+        assert!(volume.apply_change(json!("250")));
+        assert_eq!(volume.value, json!(100));
+        assert!(!volume.apply_change(json!("loud")));
+        assert_eq!(slider_readout(&spec, 40.0), "40%");
+
+        // Fractional steps snap without float dust.
+        let mut rate = SettingDef::from_value(&json!({
+            "key": "defaultPlayback", "label": "Speed",
+            "panel": "general", "kind": "text", "value": "1"
+        }));
+        enrich_setting_def(&mut rate);
+        assert!(rate.apply_change(json!("1.13")));
+        assert_eq!(rate.value, json!(1.15));
+
+        // Dynamic maxima follow their parent settings.
+        let mut defs: Vec<SettingDef> = [
+            json!({"key": "maxVideoPlaybackRate", "label": "Max",
+                   "panel": "general", "kind": "text", "value": "5"}),
+            json!({"key": "defaultPlayback", "label": "Speed",
+                   "panel": "general", "kind": "text", "value": "1"}),
+            json!({"key": "useRssFeeds", "label": "RSS",
+                   "panel": "general", "kind": "toggle", "value": true}),
+            json!({"key": "onlyShowLatestFromChannelNumber", "label": "To",
+                   "panel": "general", "kind": "text", "value": "3"}),
+        ]
+        .iter()
+        .map(SettingDef::from_value)
+        .collect();
+        enrich_setting_defs(&mut defs);
+        let max_of = |key: &str| match defs.iter().find(|d| d.key == key).unwrap().kind {
+            SettingKind::Slider(spec) => spec.max,
+            _ => panic!("{key} must be a slider"),
+        };
+        assert_eq!(max_of("defaultPlayback"), 5.0);
+        assert_eq!(max_of("onlyShowLatestFromChannelNumber"), 15.0);
+
+        // fixedTabWidth Auto: stored 0 sits at the slider minimum
+        // and choosing that position stores 0 again.
+        let mut width = SettingDef::from_value(&json!({
+            "key": "fixedTabWidth", "label": "Tab width",
+            "panel": "general", "kind": "text", "value": "0"
+        }));
+        enrich_setting_def(&mut width);
+        let SettingKind::Slider(spec) = width.kind else {
+            panic!("fixedTabWidth must be a slider");
+        };
+        assert_eq!(slider_position("fixedTabWidth", &spec, &width.value), 70.0);
+        assert_eq!(slider_readout(&spec, 70.0), "Auto");
+        assert!(width.apply_change(json!("200")));
+        assert_eq!(width.value, json!(200));
+        assert!(width.apply_change(json!("70")));
+        assert_eq!(width.value, json!(0));
     }
 
     #[test]

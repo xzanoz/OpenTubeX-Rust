@@ -80,7 +80,14 @@
 //! per `startupBehavior`, saved whenever tabs change, an
 //! explicitly opened hash appended after the restored tabs);
 //! only the menu is a no-op there. The web session holds
-//! open tabs and the active id, not the closed stack. Shell
+//! open tabs and the active id, not the closed stack. The
+//! menu's incognito tab opens a tab that never reaches either
+//! session, the closed stack, or watch history. Settings
+//! theme changes apply to the document root at once (the
+//! resolved light/dark palette plus `data-theme` attributes);
+//! pairing requests land in a shell-owned state signal and
+//! report that no sync pairing handler exists in this build
+//! yet, instead of pending forever. Shell
 //! deep links land the same way: at startup the renderer
 //! takes the queued link through `deep_link_take` and then
 //! listens for `deep-link` events, mapping each YouTube URL
@@ -130,8 +137,8 @@ use crate::screens::home::{FeedStatus, Home, Subscriptions};
 use crate::screens::library::{History, HistoryEntry, SubscribedChannels, UserPlaylists};
 use crate::screens::misc::{
     playlist_from_value, search_results_from_value, ChannelHeader, ChannelInfo,
-    InvidiousInstancesState, PlaylistHeader, PlaylistList, SearchKind, SearchResults, SettingDef,
-    Settings, VideoRow, WatchInfo, WatchShell,
+    InvidiousInstancesState, PairingAction, PairingState, PlaylistHeader, PlaylistList, SearchKind,
+    SearchResults, SettingDef, Settings, ThemeChange, VideoRow, WatchInfo, WatchShell,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::screens::misc::{INVIDIOUS_INSTANCES_STATIC_PATH, INVIDIOUS_INSTANCES_URL};
@@ -443,6 +450,10 @@ pub fn destination_from_deep_link(url: &str) -> Option<Destination> {
 struct TabState {
     id: String,
     destination: Destination,
+    /// Incognito tabs live only in memory: never saved to a
+    /// tab session, never reopened from the closed stack,
+    /// and watching in one records no history.
+    incognito: bool,
 }
 
 /// Tab bar label for a destination: the nav label where one
@@ -483,11 +494,17 @@ fn fresh_tab_id(tabs: &[TabState], closed: &[TabState]) -> String {
 
 /// Opens `destination` as a new tab at the end and returns its
 /// id. The caller makes it active.
-fn open_tab(tabs: &mut Vec<TabState>, closed: &[TabState], destination: Destination) -> String {
+fn open_tab(
+    tabs: &mut Vec<TabState>,
+    closed: &[TabState],
+    destination: Destination,
+    incognito: bool,
+) -> String {
     let id = fresh_tab_id(tabs, closed);
     tabs.push(TabState {
         id: id.clone(),
         destination,
+        incognito,
     });
     id
 }
@@ -507,7 +524,7 @@ fn close_tab(
 ) -> Option<(String, Destination)> {
     let index = tabs.iter().position(|tab| tab.id == id)?;
     let tab = tabs.remove(index);
-    if !matches!(tab.destination, Destination::Unknown(_)) {
+    if !tab.incognito && !matches!(tab.destination, Destination::Unknown(_)) {
         closed.push(tab);
         // The shell keeps at most 50 closed tabs.
         if closed.len() > 50 {
@@ -516,7 +533,7 @@ fn close_tab(
     }
     if tabs.is_empty() {
         let home = Destination::Route(Route::Home);
-        let new_id = open_tab(tabs, closed, home.clone());
+        let new_id = open_tab(tabs, closed, home.clone(), false);
         return Some((new_id, home));
     }
     if active != id {
@@ -560,7 +577,7 @@ fn tab_session_entry(tab: &TabState) -> Value {
 fn tabs_session_value(tabs: &[TabState], active: &str, closed: &[TabState]) -> Option<Value> {
     let saved: Vec<&TabState> = tabs
         .iter()
-        .filter(|tab| !matches!(tab.destination, Destination::Unknown(_)))
+        .filter(|tab| !tab.incognito && !matches!(tab.destination, Destination::Unknown(_)))
         .collect();
     let first = saved.first()?;
     let active_id = if saved.iter().any(|tab| tab.id == active) {
@@ -573,7 +590,9 @@ fn tabs_session_value(tabs: &[TabState], active: &str, closed: &[TabState]) -> O
         "activeTabId": active_id,
         "closedTabs": closed
             .iter()
-            .filter(|tab| !matches!(tab.destination, Destination::Unknown(_)))
+            .filter(|tab| {
+                !tab.incognito && !matches!(tab.destination, Destination::Unknown(_))
+            })
             .map(tab_session_entry)
             .collect::<Vec<_>>(),
     }))
@@ -610,6 +629,7 @@ fn tabs_from_session_list(list: Option<&Value>) -> Vec<TabState> {
             tabs.push(TabState {
                 id: id.to_owned(),
                 destination,
+                incognito: false,
             });
         }
     }
@@ -636,8 +656,9 @@ fn tabs_from_session(session: &Value) -> Option<(Vec<TabState>, String, Vec<TabS
 /// Open tabs as the persisted web session: unknown-hash tabs
 /// drop out like in [`tabs_session_value`], and a dropped or
 /// stale active id falls back to the first saved tab. The
-/// renderer holds no pinned or incognito flag, so both save
-/// as `false`, matching `tab_session_entry`.
+/// renderer holds no pinned flag, so that saves as `false`,
+/// matching `tab_session_entry`; incognito tabs carry their
+/// flag so the persist sanitizer drops them before storage.
 fn persisted_tab_state(tabs: &[TabState], active: &str) -> crate::persist::PersistedTabState {
     let tabs: Vec<crate::persist::PersistedTab> = tabs
         .iter()
@@ -647,7 +668,7 @@ fn persisted_tab_state(tabs: &[TabState], active: &str) -> crate::persist::Persi
             url: hash_for_destination(&tab.destination),
             title: tab_title(&tab.destination),
             is_pinned: false,
-            is_incognito: false,
+            is_incognito: tab.incognito,
         })
         .collect();
     let active_tab_id = tabs
@@ -706,6 +727,7 @@ fn merge_open_tabs(
         tabs.push(TabState {
             id,
             destination: tab.destination,
+            incognito: tab.incognito,
         });
     }
     (tabs, active)
@@ -743,13 +765,14 @@ fn restore_replaces(initial: &Destination) -> bool {
 /// A renderer action for one `app-menu` event id from the shell.
 /// Window actions (new window, minimize, zoom, fullscreen,
 /// devtools, close window) run in the shell and are never
-/// emitted; ids with no renderer equivalent yet (incognito
-/// tab, inspect element, GPU internals) map to `None` and are
-/// ignored, not faked.
+/// emitted; ids with no renderer equivalent yet (inspect
+/// element, GPU internals) map to `None` and are ignored,
+/// not faked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MenuAction {
     Navigate(Destination),
     NewTab,
+    NewIncognitoTab,
     CloseTab,
     NextTab,
     PreviousTab,
@@ -764,6 +787,7 @@ fn menu_action(id: &str) -> Option<MenuAction> {
     let route = |route: Route| Some(MenuAction::Navigate(Destination::Route(route)));
     match id {
         "new-tab" => Some(MenuAction::NewTab),
+        "new-incognito-tab" => Some(MenuAction::NewIncognitoTab),
         "close-tab" => Some(MenuAction::CloseTab),
         "next-tab" => Some(MenuAction::NextTab),
         "previous-tab" => Some(MenuAction::PreviousTab),
@@ -785,6 +809,195 @@ fn menu_action(id: &str) -> Option<MenuAction> {
         "reopen-closed-window" => Some(MenuAction::RestoreSession),
         _ => None,
     }
+}
+
+/// Whether a built-in base theme is a light theme. `None`
+/// for `system`, `dynamic`, custom themes, and unknown
+/// names, which follow the system scheme instead.
+#[cfg(any(target_arch = "wasm32", test))]
+fn theme_is_light(theme: &str) -> Option<bool> {
+    Some(match theme {
+        "light"
+        | "openTubeXLight"
+        | "materialLight"
+        | "pastelPink"
+        | "catppuccinLatte"
+        | "everforestLightHard"
+        | "everforestLightMedium"
+        | "everforestLightLow"
+        | "gruvboxLight"
+        | "solarizedLight"
+        | "tokyoNightDay"
+        | "rosePineDawn"
+        | "kanagawaLotus"
+        | "ayuLight" => true,
+        "dark"
+        | "black"
+        | "openTubeXDark"
+        | "materialDark"
+        | "materialBlack"
+        | "nordic"
+        | "hotPink"
+        | "catppuccinFrappe"
+        | "catppuccinMacchiato"
+        | "catppuccinMocha"
+        | "dracula"
+        | "everforestDarkHard"
+        | "everforestDarkMedium"
+        | "everforestDarkLow"
+        | "gruvboxDark"
+        | "solarizedDark"
+        | "tokyoNightNight"
+        | "tokyoNightStorm"
+        | "tokyoNightMoon"
+        | "rosePine"
+        | "rosePineMoon"
+        | "kanagawaWave"
+        | "kanagawaDragon"
+        | "ayuDark"
+        | "ayuMirage"
+        | "oneDark"
+        | "carbonfox" => false,
+        _ => return None,
+    })
+}
+
+/// The theme the renderer shows: the `baseTheme` setting,
+/// resolving `system` through `systemLightTheme` /
+/// `systemDarkTheme` and the OS scheme, plus whether it is
+/// light. Defaults match Settings (`system`,
+/// `openTubeXLight`, `openTubeXDark`).
+#[cfg(any(target_arch = "wasm32", test))]
+fn resolved_theme(data: &AppData, system_dark: bool) -> (String, bool) {
+    let setting = |key: &str, fallback: &str| {
+        data.setting(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(fallback)
+            .to_owned()
+    };
+    let base = setting("baseTheme", "system");
+    let theme = if base == "system" {
+        if system_dark {
+            setting("systemDarkTheme", "openTubeXDark")
+        } else {
+            setting("systemLightTheme", "openTubeXLight")
+        }
+    } else {
+        base
+    };
+    let light = theme_is_light(&theme).unwrap_or(!system_dark);
+    (theme, light)
+}
+
+/// Applies the resolved theme to the document root: the
+/// `data-theme` / `data-main-color` / `data-sec-color`
+/// attributes and the light, dark, or black palette from
+/// `styles.css` as inline custom properties, so a Settings
+/// change (or an import) repaints at once instead of waiting
+/// for the OS scheme. Named themes share their light/dark
+/// palette until their own tokens land in `styles.css`.
+fn apply_theme(data: &AppData) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsValue;
+        let Some(window) = leptos::web_sys::window().map(JsValue::from) else {
+            return;
+        };
+        let system_dark = promise::call(
+            &window,
+            "matchMedia",
+            &[JsValue::from_str("(prefers-color-scheme: dark)")],
+        )
+        .ok()
+        .and_then(|query| promise::get(&query, "matches"))
+        .and_then(|matches| matches.as_bool())
+        .unwrap_or(true);
+        let (theme, light) = resolved_theme(data, system_dark);
+        let Some(root) = promise::get(&window, "document")
+            .and_then(|document| promise::get(&document, "documentElement"))
+        else {
+            return;
+        };
+        let setting = |key: &str| {
+            data.setting(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        for (name, value) in [
+            ("data-theme", theme.as_str()),
+            ("data-main-color", &setting("mainColor")),
+            ("data-sec-color", &setting("secColor")),
+        ] {
+            let _ = promise::call(
+                &root,
+                "setAttribute",
+                &[JsValue::from_str(name), JsValue::from_str(value)],
+            );
+        }
+        let Some(style) = promise::get(&root, "style") else {
+            return;
+        };
+        let black = matches!(theme.as_str(), "black" | "materialBlack");
+        let palette: &[(&str, &str)] = if light {
+            &[
+                ("color-scheme", "light"),
+                ("--bg", "#f9f9f9"),
+                ("--bg-raised", "#fff"),
+                ("--bg-hover", "#ececec"),
+                ("--bg-input", "#fff"),
+                ("--text", "#0f0f0f"),
+                ("--text-muted", "#606060"),
+                ("--border", "#e0e0e0"),
+                ("--accent-soft", "rgba(230, 33, 23, 0.1)"),
+                ("--error", "#c81e15"),
+                ("--shadow", "0 8px 24px rgba(0, 0, 0, 0.14)"),
+            ]
+        } else if black {
+            &[
+                ("color-scheme", "dark"),
+                ("--bg", "#000"),
+                ("--bg-raised", "#0a0a0a"),
+                ("--bg-hover", "#1a1a1a"),
+                ("--bg-input", "#000"),
+            ]
+        } else {
+            &[
+                ("color-scheme", "dark"),
+                ("--bg", "#181818"),
+                ("--bg-raised", "#212121"),
+                ("--bg-hover", "#2c2c2c"),
+                ("--bg-input", "#121212"),
+                ("--text", "#f1f1f1"),
+                ("--text-muted", "#aaa"),
+                ("--border", "#303030"),
+                ("--accent-soft", "rgba(230, 33, 23, 0.16)"),
+                ("--error", "#ff6b61"),
+                ("--shadow", "0 8px 24px rgba(0, 0, 0, 0.45)"),
+            ]
+        };
+        for (name, value) in palette {
+            let _ = promise::call(
+                &style,
+                "setProperty",
+                &[JsValue::from_str(name), JsValue::from_str(value)],
+            );
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = data;
+}
+
+/// The pairing outcome this renderer can honestly report:
+/// no shell command runs the sync pairing exchange yet, so
+/// a request ends in this error in the shell-owned
+/// [`PairingState`] instead of pending forever. The typed
+/// request is the seam the shell handler replaces.
+fn pairing_unavailable(_action: &PairingAction) -> PairingState {
+    PairingState::Error(
+        "Pairing needs the sync shell handler, which this build does not have yet.".to_owned(),
+    )
 }
 
 /// Settings rows from the stored settings map: booleans toggle,
@@ -3493,6 +3706,9 @@ fn render_destination(
     sponsor_cache: SponsorCache,
     channel_search_cache: ChannelSearchCache,
     invidious_instances: RwSignal<InvidiousInstancesState>,
+    applied_theme: RwSignal<Option<ThemeChange>>,
+    pairing_state: RwSignal<PairingState>,
+    incognito: bool,
 ) -> AnyView {
     let snapshot = data.get();
     let go = Callback::new(move |route: Route| navigate.run(Destination::Route(route)));
@@ -3737,6 +3953,18 @@ fn render_destination(
                             data.settings.insert(key, value);
                         });
                     })
+                    on_theme_change=Callback::new(move |_change: ThemeChange| {
+                        // Persistence already landed through
+                        // `on_change`; repaint from the stored
+                        // settings so system light/dark picks
+                        // resolve against the whole set.
+                        apply_theme(&data.get_untracked());
+                    })
+                    applied_theme=applied_theme
+                    on_pairing=Callback::new(move |action: PairingAction| {
+                        pairing_state.set(pairing_unavailable(&action));
+                    })
+                    pairing_state=pairing_state
                 />
             }
             .into_any(),
@@ -4145,7 +4373,7 @@ fn render_destination(
                         // a no-op re-render never touches the
                         // signal it renders from.
                         let mut probe = snapshot.clone();
-                        if record_watch_history(&mut probe, &info, now_ms()) {
+                        if !incognito && record_watch_history(&mut probe, &info, now_ms()) {
                             data.set(probe);
                         }
                         let queue: Vec<VideoRow> = page
@@ -4533,6 +4761,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     let tabs = RwSignal::new(vec![TabState {
         id: "main".to_owned(),
         destination: initial,
+        incognito: false,
     }]);
     let active_tab = RwSignal::new("main".to_owned());
     let closed_tabs = RwSignal::new(Vec::<TabState>::new());
@@ -4541,6 +4770,17 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     let sponsor_cache: SponsorCache = RwSignal::new(None);
     let channel_search_cache: ChannelSearchCache = RwSignal::new(None);
     let invidious_instances = RwSignal::new(InvidiousInstancesState::Idle);
+    // Shell-owned Settings state: the last applied theme
+    // change and the pairing outcome, so both survive the
+    // Settings screen remounting.
+    let applied_theme = RwSignal::new(None::<ThemeChange>);
+    let pairing_state = RwSignal::new(PairingState::Idle);
+    // Apply the stored theme at startup and whenever a theme
+    // setting changes, however it changed (Settings select,
+    // import, or a shell-supplied document).
+    Effect::new(move |_| {
+        data.with(apply_theme);
+    });
 
     // Clicking updates the hash in the browser (the hashchange
     // listener then sets the signal) and the signal directly on
@@ -4577,7 +4817,19 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
 
     let open_new_tab = Callback::new(move |target: Destination| {
         let mut open = tabs.get_untracked();
-        let id = open_tab(&mut open, &closed_tabs.get_untracked(), target);
+        let id = open_tab(&mut open, &closed_tabs.get_untracked(), target, false);
+        tabs.set(open);
+        activate_tab.run(id);
+    });
+
+    let open_incognito_tab = Callback::new(move |()| {
+        let mut open = tabs.get_untracked();
+        let id = open_tab(
+            &mut open,
+            &closed_tabs.get_untracked(),
+            Destination::Route(Route::Home),
+            true,
+        );
         tabs.set(open);
         activate_tab.run(id);
     });
@@ -4662,6 +4914,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 tabs.set(vec![TabState {
                     id: "main".to_owned(),
                     destination: Destination::Route(Route::Home),
+                    incognito: false,
                 }]);
                 activate_tab.run("main".to_owned());
             }
@@ -4742,6 +4995,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 tabs.set(vec![TabState {
                     id: "main".to_owned(),
                     destination: Destination::Route(Route::Home),
+                    incognito: false,
                 }]);
                 closed_tabs.set(Vec::new());
                 session_ready.set(true);
@@ -4791,6 +5045,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         listen_app_menu(move |id| match menu_action(&id) {
             Some(MenuAction::Navigate(target)) => navigate.run(target),
             Some(MenuAction::NewTab) => open_new_tab.run(Destination::Route(Route::Home)),
+            Some(MenuAction::NewIncognitoTab) => open_incognito_tab.run(()),
             Some(MenuAction::CloseTab) => close_one_tab.run(active_tab.get_untracked()),
             Some(MenuAction::NextTab) => cycle_one_tab.run(true),
             Some(MenuAction::PreviousTab) => cycle_one_tab.run(false),
@@ -4842,12 +5097,16 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         let session = tabs_session_value(&tabs.get(), &active_tab.get(), &closed_tabs.get());
         let encoded = session.as_ref().map(Value::to_string).unwrap_or_default();
         if session_ready.get() && previous.as_deref() != Some(encoded.as_str()) {
-            if let Some(session) = session {
-                invoke_shell(
+            match session {
+                Some(session) => invoke_shell(
                     "tab_session_save",
                     json!({ "session": session }),
                     Box::new(|_| {}),
-                );
+                ),
+                // Only incognito or unknown tabs are open:
+                // clear the saved session instead of leaving
+                // a stale one to restore next startup.
+                None => invoke_shell("tab_session_clear", json!({}), Box::new(|_| {})),
             }
         }
         encoded
@@ -4910,7 +5169,11 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         tabs.get()
                             .into_iter()
                             .map(|tab| {
-                                let title = tab_title(&tab.destination);
+                                let title = if tab.incognito {
+                                    format!("{} (incognito)", tab_title(&tab.destination))
+                                } else {
+                                    tab_title(&tab.destination)
+                                };
                                 let close_label = format!("Close tab {title}");
                                 let id = tab.id.clone();
                                 let selected_id = tab.id.clone();
@@ -4965,6 +5228,12 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         sponsor_cache,
                         channel_search_cache,
                         invidious_instances,
+                        applied_theme,
+                        pairing_state,
+                        tabs.get()
+                            .iter()
+                            .find(|tab| tab.id == active_tab.get())
+                            .is_some_and(|tab| tab.incognito),
                     )
                 }}
             </main>
@@ -5226,6 +5495,7 @@ mod tests {
         let watch_tab = TabState {
             id: "main".into(),
             destination: Destination::Route(Route::Watch { id: "abc".into() }),
+            incognito: false,
         };
         let session =
             tabs_session_value(std::slice::from_ref(&watch_tab), "main", &[]).expect("session");
@@ -5239,6 +5509,7 @@ mod tests {
         let downloads_tab = TabState {
             id: "main".into(),
             destination: Destination::Downloads,
+            incognito: false,
         };
         let session = tabs_session_value(&[downloads_tab], "main", &[]).expect("session");
         assert_eq!(session["tabs"][0]["title"], "Downloads");
@@ -5250,6 +5521,7 @@ mod tests {
         let unknown_tab = TabState {
             id: "main".into(),
             destination: Destination::Unknown("#/nope".into()),
+            incognito: false,
         };
         assert_eq!(tabs_session_value(&[unknown_tab], "main", &[]), None);
         // Bare route paths restore; a stale active id falls back
@@ -5298,14 +5570,17 @@ mod tests {
             TabState {
                 id: "main".into(),
                 destination: Destination::Route(Route::Home),
+                incognito: false,
             },
             TabState {
                 id: "tab-2".into(),
                 destination: Destination::Route(Route::Watch { id: "abc".into() }),
+                incognito: false,
             },
             TabState {
                 id: "tab-3".into(),
                 destination: Destination::Unknown("#/nope".into()),
+                incognito: false,
             },
         ];
         // Unknown-hash tabs never persist; the active tab and
@@ -5356,10 +5631,11 @@ mod tests {
         let mut tabs = vec![TabState {
             id: "main".into(),
             destination: home.clone(),
+            incognito: false,
         }];
         let mut closed = Vec::new();
-        let search_id = open_tab(&mut tabs, &closed, search.clone());
-        let watch_id = open_tab(&mut tabs, &closed, watch.clone());
+        let search_id = open_tab(&mut tabs, &closed, search.clone(), false);
+        let watch_id = open_tab(&mut tabs, &closed, watch.clone(), false);
         assert_ne!(search_id, watch_id);
         assert_eq!(tab_title(&search), "Search: lofi");
         assert_eq!(tab_title(&watch), "Watch abc");
@@ -5406,11 +5682,13 @@ mod tests {
             vec![TabState {
                 id: "main".into(),
                 destination: home.clone(),
+                incognito: false,
             }],
             &[],
             vec![TabState {
                 id: "main".into(),
                 destination: watch.clone(),
+                incognito: false,
             }],
             "main",
         );
@@ -5514,6 +5792,10 @@ mod tests {
         );
         assert_eq!(menu_action("reload-tab"), Some(MenuAction::Reload));
         assert_eq!(
+            menu_action("new-incognito-tab"),
+            Some(MenuAction::NewIncognitoTab)
+        );
+        assert_eq!(
             menu_action("reopen-closed-tab"),
             Some(MenuAction::ReopenClosedTab)
         );
@@ -5531,7 +5813,6 @@ mod tests {
             "zoom-in",
             "zoom-out",
             "zoom-reset",
-            "new-incognito-tab",
             "inspect-element",
             "gpu-internals",
             "bogus",
@@ -5539,6 +5820,74 @@ mod tests {
         ] {
             assert_eq!(menu_action(id), None, "{id}");
         }
+    }
+
+    #[test]
+    fn incognito_tabs_never_reach_sessions_or_the_closed_stack() {
+        let mut tabs = vec![TabState {
+            id: "main".into(),
+            destination: Destination::Route(Route::Home),
+            incognito: false,
+        }];
+        let mut closed = Vec::new();
+        let secret_id = open_tab(
+            &mut tabs,
+            &closed,
+            Destination::Route(Route::Watch { id: "abc".into() }),
+            true,
+        );
+        // The shell session holds only the normal tab, with
+        // the active id repaired off the incognito tab.
+        let session = tabs_session_value(&tabs, &secret_id, &closed).expect("session");
+        assert_eq!(session["tabs"].as_array().map(Vec::len), Some(1));
+        assert_eq!(session["activeTabId"], "main");
+        // The web session carries the flag for its sanitizer,
+        // and restoring it drops the incognito tab.
+        let persisted = persisted_tab_state(&tabs, &secret_id);
+        assert!(persisted.tabs[1].is_incognito);
+        let (restored, active) = tabs_from_persisted(&persisted).expect("restored");
+        assert_eq!(restored.len(), 1);
+        assert_eq!(active, "main");
+        // Closing it records nothing to reopen, and a strip of
+        // only incognito tabs saves no session at all.
+        assert!(close_tab(&mut tabs, &mut closed, &secret_id, &secret_id).is_some());
+        assert!(closed.is_empty());
+        tabs[0].incognito = true;
+        assert_eq!(tabs_session_value(&tabs, "main", &closed), None);
+    }
+
+    #[test]
+    fn theme_resolution_and_pairing_outcome_are_honest() {
+        let mut data = AppData::default();
+        // Defaults: system resolves through the OS scheme.
+        assert_eq!(
+            resolved_theme(&data, true),
+            ("openTubeXDark".to_owned(), false)
+        );
+        assert_eq!(
+            resolved_theme(&data, false),
+            ("openTubeXLight".to_owned(), true)
+        );
+        data.settings
+            .insert("systemDarkTheme".into(), json!("dracula"));
+        assert_eq!(resolved_theme(&data, true), ("dracula".to_owned(), false));
+        // A named light theme wins over a dark OS scheme, and
+        // an unknown/custom name follows the scheme.
+        data.settings
+            .insert("baseTheme".into(), json!("catppuccinLatte"));
+        assert_eq!(
+            resolved_theme(&data, true),
+            ("catppuccinLatte".to_owned(), true)
+        );
+        data.settings.insert("baseTheme".into(), json!("myTheme"));
+        assert_eq!(resolved_theme(&data, true), ("myTheme".to_owned(), false));
+        assert_eq!(resolved_theme(&data, false), ("myTheme".to_owned(), true));
+        // Pairing ends in a named error, never pending.
+        let state = pairing_unavailable(&PairingAction::Create {
+            device_name: "desk".into(),
+        });
+        assert!(!state.is_pending());
+        assert!(matches!(state, PairingState::Error(_)));
     }
 
     #[test]

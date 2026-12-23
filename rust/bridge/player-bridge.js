@@ -172,8 +172,48 @@ function requireFunction(value, name, code) {
 //     no segment callback either it rejects player/sabr-unsupported
 //     instead of inventing init/index bytes.
 // A legacy options.sabrSetup still wins over all of this in loadSabr.
+//
+// Host injection: the Rust host creates the player with only
+// { shakaUrl, video, onEvent } and loadSabr commands cross send() as
+// JSON, so neither path can carry the umpRequest function. The host
+// therefore injects it out of band, either by calling
+// setSabrUmpRequest(fn) on the bridge or by exposing
+// window.OpenTubeXHost.sabrUmpRequest. The injected hook is resolved
+// at segment-request time, so injecting after createPlayer or even
+// after loadSabr still wires playback up; an explicit per-load or
+// createPlayer sabrUmpRequest wins over the injected one, and
+// setSabrUmpRequest(null) clears it. With nothing injected and no
+// explicit callback, segment requests reject player/sabr-unsupported
+// naming the injection points instead of faking a segment.
 
 const sabrUnsupported = message => bridgeFail('player/sabr-unsupported', message)
+
+let hostSabrUmpRequest = null
+
+/** Injects (or clears, with null) the host's SABR UMP request hook. */
+export function setSabrUmpRequest(request) {
+  requireFunction(request, 'sabrUmpRequest', 'player/invalid-argument')
+  hostSabrUmpRequest = request ?? null
+}
+
+// Late-bound stand-in for the injected hook, handed to the scheme
+// plugin when no explicit umpRequest was supplied.
+const hostSabrUmpHook = () => {
+  const hook = hostSabrUmpRequest ?? globalThis.OpenTubeXHost?.sabrUmpRequest
+  return typeof hook === 'function' ? hook : null
+}
+
+function injectedSabrUmpRequest(request, context) {
+  const hook = hostSabrUmpHook()
+  if (!hook) {
+    throw sabrUnsupported(
+      'SABR segment request has no host/Rust callback: inject one with ' +
+      'OpenTubeXBridge.setSabrUmpRequest(fn) or ' +
+      'window.OpenTubeXHost.sabrUmpRequest, or pass ' +
+      'options.sabrUmpRequest / options.sabrSegmentRequest / options.sabrSetup')
+  }
+  return hook(request, context)
+}
 
 // The Innertube client version is a session value Rust injects through
 // the bridge config (options.innertubeClientVersion, or the same key in
@@ -1161,7 +1201,11 @@ export function createSabrSchemePlugin(sabrData, {
             fromCache: false
           }
         } catch (error) {
-          if (!segmentRequest && !umpRequest) throw error
+          // The injected stand-in only counts when a hook is really
+          // injected right now; otherwise the document error stands.
+          const umpAvailable = umpRequest &&
+            (umpRequest !== injectedSabrUmpRequest || hostSabrUmpHook())
+          if (!segmentRequest && !umpAvailable) throw error
         }
       }
       // A segment sent ahead in an earlier UMP response answers
@@ -1310,7 +1354,9 @@ export function createSabrSchemePlugin(sabrData, {
  * on `shaka` and returns { cleanup, scheme, sabrData } with the
  * client version injected. cleanup unregisters both (when the shaka
  * build exposes the unregister calls) and is idempotent.
- * Options: segmentRequest, umpRequest (raw UMP host hook),
+ * Options: segmentRequest, umpRequest (raw UMP host hook; without
+ * one the host-injected hook from setSabrUmpRequest /
+ * window.OpenTubeXHost.sabrUmpRequest is used),
  * parseManifest, sabrManifestParser (parser factory), sabrSchemePlugin
  * (ready scheme plugin), manifestData (the JSON manifest, so the
  * parser need not decode the data: URI), innertubeClientVersion,
@@ -1352,7 +1398,10 @@ export function setupSabr(shaka, sabrData, options = {}) {
       hasInitIndexSource: initIndex.hasSource, sabrData: data, shaka
     }))
   const schemePlugin = sabrSchemePlugin ?? createSabrSchemePlugin(data, {
-    segmentRequest, umpRequest, shaka, manifestData,
+    // No explicit hook: fall back to the host-injected one, resolved
+    // per segment request so late injection still counts.
+    segmentRequest, umpRequest: umpRequest ?? injectedSabrUmpRequest,
+    shaka, manifestData,
     requestInitIndex: initIndex.resolve,
     hasInitIndexSource: initIndex.hasSource
   })
@@ -1429,7 +1478,10 @@ export function setupSabr(shaka, sabrData, options = {}) {
  *   the bridge extracts the wanted segment. The request carries
  *   formatId/format, isInit, sequenceNumber, startTimeMs, resolution,
  *   videoFormatId and the session inputs (url, poToken,
- *   ustreamerConfig, clientInfo).
+ *   ustreamerConfig, clientInfo). When the host cannot pass it here
+ *   (the Rust host passes only shakaUrl/video/onEvent), inject it
+ *   with setSabrUmpRequest(fn) or window.OpenTubeXHost.sabrUmpRequest
+ *   instead; explicit options win over the injected hook.
  * @param {Function} [options.sabrSegmentRequest] host/Rust SABR segment
  *   callback returning finished segment bytes instead of raw UMP;
  *   wins over sabrUmpRequest. Without either (and without
@@ -1685,7 +1737,11 @@ async function createPlayerOnce(options, forget) {
               getManifest: () => player.getManifest?.() ?? null,
               initIndexRequest: loadInitIndexRequest ?? sabrInitIndexRequest ?? null,
               initIndexDocuments: loadInitIndexDocuments ??
-                sabrInitIndexDocuments ?? sabrData.initIndexDocuments ?? null
+                sabrInitIndexDocuments ?? sabrData.initIndexDocuments ?? null,
+              // Resolved UMP hook for a legacy setup that registers
+              // its own scheme plugin but still wants the host fetch.
+              sabrUmpRequest: loadUmpRequest ?? sabrUmpRequest ??
+                injectedSabrUmpRequest
             }) ?? null
             : setupSabr(shaka, sabrData, {
               segmentRequest: loadSegmentRequest ?? sabrSegmentRequest,
@@ -2422,7 +2478,9 @@ export async function send(json) {
     }
     case 'loadSabr': {
       // Callbacks cannot cross as JSON: segment/manifest/init-index
-      // callbacks are createPlayer options; the client version and
+      // callbacks are createPlayer options, and the UMP hook may
+      // instead be host-injected (setSabrUmpRequest /
+      // window.OpenTubeXHost.sabrUmpRequest); the client version and
       // the raw init/index documents (base64, in sabrData or here)
       // ride along as plain data.
       const loaded = await player.loadSabr(command.manifest, {
@@ -2470,7 +2528,7 @@ export async function send(json) {
 export const OpenTubeXBridge = {
   BridgeError, SABR_MANIFEST_MIME_TYPE, SabrManifestParser,
   createSabrSchemePlugin, createSabrInitIndexResolver, parseSabrUmpResponse,
-  setupSabr,
+  setupSabr, setSabrUmpRequest,
   createPlayer, createExtractor,
   mintPoToken, mintFromAttestation, poTokenValidForSecs, discardAttestation,
   attachPlayer, onEvent, emitEvent, send

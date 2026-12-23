@@ -18,7 +18,7 @@ import {
   attachPlayer, createExtractor, createPlayer, createSabrInitIndexResolver,
   createSabrSchemePlugin, parseSabrUmpResponse,
   discardAttestation, emitEvent, mintFromAttestation, mintPoToken, onEvent,
-  poTokenValidForSecs, send, setupSabr
+  poTokenValidForSecs, send, setSabrUmpRequest, setupSabr
 } from './player-bridge.js'
 
 function mockLibrary({ poHook, createError, basicInfoError } = {}) {
@@ -1090,6 +1090,54 @@ test('loadSabr init/index: host callback, Rust documents, cleanup, honest errors
   assert.equal(OpenTubeXBridge.createSabrInitIndexResolver, createSabrInitIndexResolver)
 })
 
+// Hand-built UMP segment bytes (MEDIA_HEADER + MEDIA + MEDIA_END)
+// for the mock host hooks below.
+const protoVarint = (out, value) => {
+  let v = BigInt(value)
+  do {
+    let byte = Number(v & 0x7fn)
+    v >>= 7n
+    if (v) byte |= 0x80
+    out.push(byte)
+  } while (v)
+}
+const protoField = (out, number, value) => {
+  protoVarint(out, number << 3)
+  protoVarint(out, value)
+}
+const protoBytes = (out, number, bytes) => {
+  protoVarint(out, (number << 3) | 2)
+  protoVarint(out, bytes.length)
+  out.push(...bytes)
+}
+const umpVarint = value => value < 0x80 ? [value]
+  : [0x80 | (value & 0x3f), value >> 6]
+const umpPart = (type, payload) =>
+  [...umpVarint(type), ...umpVarint(payload.length), ...payload]
+// One complete segment as MEDIA_HEADER + MEDIA + MEDIA_END parts.
+const umpSegment = (headerId, format, { isInit, sequence, data }) => {
+  const formatId = []
+  protoField(formatId, 1, format.itag)
+  protoField(formatId, 2, Number(format.lastModified))
+  if (format.xtags) protoBytes(formatId, 3, [...new TextEncoder().encode(format.xtags)])
+  const header = []
+  protoField(header, 1, headerId)
+  if (isInit) protoField(header, 8, 1)
+  if (sequence != null) protoField(header, 9, sequence)
+  if (!isInit) {
+    protoField(header, 11, (sequence - 1) * 6000)
+    protoField(header, 12, 6000)
+  }
+  protoBytes(header, 13, formatId)
+  protoField(header, 14, data.length)
+  return [
+    ...umpPart(20, header),
+    ...umpPart(21, [...umpVarint(headerId), ...data]),
+    ...umpPart(22, umpVarint(headerId))
+  ]
+}
+
+
 // Bridge-built SABR playback path, mock Shaka + mock UMP host hook
 // only: the minimal parser builds the VOD manifest (variants,
 // timeline, segment references) from plain manifest data, and the
@@ -1099,51 +1147,6 @@ test('loadSabr init/index: host callback, Rust documents, cleanup, honest errors
 // the UMP bytes are hand-built here with the same part/field numbers
 // the proven harness fetch measured.
 test('loadSabr minimal parser + UMP hook: manifest, extraction, cache, honest errors', async () => {
-  const protoVarint = (out, value) => {
-    let v = BigInt(value)
-    do {
-      let byte = Number(v & 0x7fn)
-      v >>= 7n
-      if (v) byte |= 0x80
-      out.push(byte)
-    } while (v)
-  }
-  const protoField = (out, number, value) => {
-    protoVarint(out, number << 3)
-    protoVarint(out, value)
-  }
-  const protoBytes = (out, number, bytes) => {
-    protoVarint(out, (number << 3) | 2)
-    protoVarint(out, bytes.length)
-    out.push(...bytes)
-  }
-  const umpVarint = value => value < 0x80 ? [value]
-    : [0x80 | (value & 0x3f), value >> 6]
-  const umpPart = (type, payload) =>
-    [...umpVarint(type), ...umpVarint(payload.length), ...payload]
-  // One complete segment as MEDIA_HEADER + MEDIA + MEDIA_END parts.
-  const umpSegment = (headerId, format, { isInit, sequence, data }) => {
-    const formatId = []
-    protoField(formatId, 1, format.itag)
-    protoField(formatId, 2, Number(format.lastModified))
-    if (format.xtags) protoBytes(formatId, 3, [...new TextEncoder().encode(format.xtags)])
-    const header = []
-    protoField(header, 1, headerId)
-    if (isInit) protoField(header, 8, 1)
-    if (sequence != null) protoField(header, 9, sequence)
-    if (!isInit) {
-      protoField(header, 11, (sequence - 1) * 6000)
-      protoField(header, 12, 6000)
-    }
-    protoBytes(header, 13, formatId)
-    protoField(header, 14, data.length)
-    return [
-      ...umpPart(20, header),
-      ...umpPart(21, [...umpVarint(headerId), ...data]),
-      ...umpPart(22, umpVarint(headerId))
-    ]
-  }
-
   const audio = {
     itag: 140, lastModified: '1700000000000', mimeType: 'audio/mp4; codecs="mp4a.40.2"',
     bitrate: 128000, language: 'en', isOriginal: true,
@@ -1302,6 +1305,100 @@ test('loadSabr minimal parser + UMP hook: manifest, extraction, cache, honest er
   assert.throws(() => parseSabrUmpResponse(new Uint8Array([20, 5, 1])),
     error => error.code === 'player/operation-failed')
   assert.equal(OpenTubeXBridge.parseSabrUmpResponse, parseSabrUmpResponse)
+})
+
+// Host injection: the Rust host creates the player with only
+// { shakaUrl, video, onEvent } and loadSabr crosses send() as JSON, so
+// the UMP hook arrives out of band via setSabrUmpRequest or
+// window.OpenTubeXHost.sabrUmpRequest, resolved per segment request.
+// Mock Shaka + mock UMP bytes only; no real SABR session is proven.
+test('loadSabr host injection: late setSabrUmpRequest, OpenTubeXHost, precedence', async () => {
+  const format = { itag: 248, lastModified: '1700000000000' }
+  const manifest = {
+    scheme: 'sabr0', duration: 12, segmentDurationSec: 6,
+    formats: [{
+      ...format, mimeType: 'video/webm; codecs="vp9"', bitrate: 2500000,
+      width: 1920, height: 1080, initRange: { start: 0, end: 3 },
+      indexRange: { start: 4, end: 5 }
+    }],
+    captions: []
+  }
+  const sabrData = {
+    scheme: 'sabr0', url: 'https://example.invalid/sabr?cpn=mock-cpn',
+    poToken: 'mock-token', ustreamerConfig: 'mock-ustreamer-config'
+  }
+  const segmentUri = sequence =>
+    `sabr0://video?formatId=248-1700000000000-&sq=${sequence}` +
+    `&startTimeMs=${(sequence - 1) * 6000}`
+  const umpHook = (seen, byte) => async request => {
+    seen.push(request)
+    return new Uint8Array(umpSegment(1, format,
+      { sequence: request.sequenceNumber, data: [byte] }))
+  }
+  assert.throws(() => setSabrUmpRequest('not-a-function'),
+    error => error.code === 'player/invalid-argument')
+  assert.equal(OpenTubeXBridge.setSabrUmpRequest, setSabrUmpRequest)
+  try {
+    // No sabr callback at createPlayer, exactly like the Rust host.
+    await withMockPlayer({}, async ({ player, calls }) => {
+      attachPlayer(player)
+      try {
+        await send(JSON.stringify({ type: 'loadSabr', manifest, sabrData }))
+        const plugin = calls.schemes.get('sabr0')
+        // Nothing injected yet: honest unsupported, naming the fix.
+        await assert.rejects(plugin(segmentUri(1), {}, 1).promise,
+          error => error.code === 'player/sabr-unsupported' &&
+            error.message.includes('setSabrUmpRequest'))
+        // Injecting after loadSabr wires the already-registered
+        // scheme plugin up (late binding at request time).
+        const seen = []
+        setSabrUmpRequest(umpHook(seen, 9))
+        const first = await plugin(segmentUri(1), {}, 1).promise
+        assert.deepEqual([...new Uint8Array(first.data)], [9])
+        assert.equal(seen[0].formatId, '248-1700000000000-')
+        assert.equal(seen[0].url, sabrData.url)
+        assert.equal(seen[0].poToken, 'mock-token')
+        // Clearing the setter falls back to the page-global host hook.
+        setSabrUmpRequest(null)
+        const globalSeen = []
+        globalThis.OpenTubeXHost = { sabrUmpRequest: umpHook(globalSeen, 7) }
+        const second = await plugin(segmentUri(2), {}, 1).promise
+        assert.deepEqual([...new Uint8Array(second.data)], [7])
+        assert.equal(globalSeen.length, 1)
+        await player.destroy()
+      } finally {
+        attachPlayer(null)
+      }
+    })
+
+    // An explicit createPlayer hook wins over the injected one, and a
+    // legacy sabrSetup receives the resolved hook in its context.
+    const injectedSeen = []
+    setSabrUmpRequest(umpHook(injectedSeen, 3))
+    const explicitSeen = []
+    await withMockPlayer({}, async ({ player, calls }) => {
+      await player.loadSabr(manifest, { sabrData })
+      const response = await calls.schemes.get('sabr0')(segmentUri(1), {}, 1).promise
+      assert.deepEqual([...new Uint8Array(response.data)], [5])
+      assert.equal(explicitSeen.length, 1)
+      assert.equal(injectedSeen.length, 0)
+      await player.destroy()
+    }, { sabrUmpRequest: umpHook(explicitSeen, 5) })
+    let setupCtx = null
+    await withMockPlayer({}, async ({ player }) => {
+      await player.loadSabr(manifest, { sabrData })
+      assert.equal(typeof setupCtx.sabrUmpRequest, 'function')
+      const raw = await setupCtx.sabrUmpRequest(
+        { sequenceNumber: 1 }, { signal: undefined })
+      assert.deepEqual([...raw],
+        umpSegment(1, format, { sequence: 1, data: [3] }))
+      assert.equal(injectedSeen.length, 1)
+      await player.destroy()
+    }, { sabrSetup: (_data, ctx) => { setupCtx = ctx; return { cleanup() {} } } })
+  } finally {
+    setSabrUmpRequest(null)
+    delete globalThis.OpenTubeXHost
+  }
 })
 
 test('emitEvent: type cannot be overridden by detail', () => {

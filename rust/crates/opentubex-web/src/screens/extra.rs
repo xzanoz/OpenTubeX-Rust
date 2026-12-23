@@ -250,9 +250,22 @@ pub fn next_trending_tab(current: &str, forward: bool) -> &'static str {
     TRENDING_TABS[next].0
 }
 
+/// Category a tab click must reload, if any (`changeTab` in
+/// Trending.vue): re-clicking the current tab is a no-op, so it
+/// never refetches the category already shown.
+pub fn trending_reload_tab(current: &str, requested: &str) -> Option<&'static str> {
+    let requested = normalize_trending_tab(requested);
+    (normalize_trending_tab(current) != requested).then_some(requested)
+}
+
 /// Trending: category tabs over the shell-supplied videos for the
-/// selected tab. Switching tabs only reports through `on_tab`; the
-/// shell refetches and passes the new list.
+/// `tab` category. Switching tabs reports the new category through
+/// `on_tab` once; the shell reloads it and answers by passing that
+/// category as `tab` with its videos/status. Until then the panel
+/// shows the loader, never the previous category's videos under
+/// the new tab (Trending.vue shows `FtLoader` for a category with
+/// no cached results). Without `on_tab` nothing can reload, so
+/// clicks keep the shown category instead of faking a switch.
 #[component]
 pub fn Trending(
     #[prop(default = Vec::new())] videos: Vec<VideoItem>,
@@ -260,7 +273,8 @@ pub fn Trending(
     #[prop(default = "gaming".to_owned())] tab: String,
     #[prop(optional)] on_tab: Option<Callback<String>>,
 ) -> impl IntoView {
-    let (tab, set_tab) = signal(normalize_trending_tab(&tab).to_owned());
+    let loaded_tab = normalize_trending_tab(&tab).to_owned();
+    let (tab, set_tab) = signal(loaded_tab.clone());
     view! {
         <section class="trendingPage">
             <h2>{tr("Trending.Trending", "Trending")}</h2>
@@ -278,10 +292,16 @@ pub fn Trending(
                                 class:selectedTab=move || tab.get() == active
                                 aria-selected=move || (tab.get() == pressed).to_string()
                                 on:click=move |_| {
-                                    set_tab.set(id.clone());
-                                    if let Some(on_tab) = on_tab {
-                                        on_tab.run(id.clone());
-                                    }
+                                    let Some(next) =
+                                        trending_reload_tab(&tab.get_untracked(), &id)
+                                    else {
+                                        return;
+                                    };
+                                    let Some(on_tab) = on_tab else {
+                                        return;
+                                    };
+                                    set_tab.set(next.to_owned());
+                                    on_tab.run(next.to_owned());
                                 }
                             >
                                 {label}
@@ -291,11 +311,21 @@ pub fn Trending(
                     .collect_view()}
             </div>
             <div id="trendingPanel" role="tabpanel">
-                {feed_body(
-                    videos,
-                    &status,
-                    tr("Trending.No trending videos", "No trending videos"),
-                )}
+                {move || {
+                    if tab.get() == loaded_tab {
+                        feed_body(
+                            videos.clone(),
+                            &status,
+                            tr("Trending.No trending videos", "No trending videos"),
+                        )
+                    } else {
+                        feed_body(
+                            Vec::new(),
+                            &FeedStatus::Loading,
+                            tr("Trending.No trending videos", "No trending videos"),
+                        )
+                    }
+                }}
             </div>
         </section>
     }
@@ -5591,9 +5621,9 @@ pub fn ProfileSettings(
 // `components/Settings/<Panel>/*.vue` files, in section order,
 // with the Vue i18n key and its en-US label. Kind follows the
 // control and the `settingsDefaults.js` default type: switches
-// toggle, numeric defaults and sliders edit as numbers, string
-// defaults (including selects, whose option lists stay with the
-// shell for now) edit as text, array/object defaults as their
+// toggle, known Vue selects and sliders render as those controls
+// (catalogs in `misc`), other numeric defaults edit as numbers,
+// string defaults edit as text, array/object defaults as their
 // JSON spelling, and the Yattee password as a password field.
 // Custom controls without a setting key (theme gallery, data
 // import/export and storage actions, sync pairing, account
@@ -5602,7 +5632,10 @@ pub fn ProfileSettings(
 // as the settings map and changes leave through `on_change`,
 // the same `(key, value)` shape the General panel uses.
 
-use super::misc::{settings_panel_label, SettingDef, SettingKind};
+use super::misc::{
+    enrich_setting_def, setting_select_options, setting_slider_spec, settings_panel_label,
+    slider_position, slider_readout, slider_value, SettingDef, SettingKind,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPanelKind {
@@ -5644,6 +5677,7 @@ use SettingsPanelKind::{Json, Number, Password, Text, Toggle};
 pub const SETTINGS_PANEL_ROWS: &[SettingsPanelRow] = &[
     row("appearance", "capacitorLayoutMode", "Settings.General Settings.Mobile Layout.Mobile Layout", "Mobile layout", Text),
     row("appearance", "tvLayout", "Settings.Theme Settings.TV Layout", "TV layout", Toggle),
+    row("appearance", "uiScale", "Settings.Theme Settings.UI Scale", "UI scale", Number),
     row("appearance", "customTitleBar", "Settings.Theme Settings.Use Custom Title Bar", "Use custom title bar", Toggle),
     row("appearance", "uiDensity", "Settings.Theme Settings.UI Density.UI Density", "Spacing", Text),
     row("appearance", "uiRoundness", "Settings.Theme Settings.UI Roundness", "Corner roundness", Number),
@@ -5690,6 +5724,9 @@ pub const SETTINGS_PANEL_ROWS: &[SettingsPanelRow] = &[
     row("playback", "defaultQuality", "Settings.Player Settings.Default Quality.Default Quality", "Default quality", Text),
     row("playback", "meteredNetworkQualityLimit", "Settings.Player Settings.Quality Limit on Metered Networks.Quality Limit on Metered Networks", "Quality limit on metered networks", Text),
     row("playback", "defaultVideoFormat", "Settings.Player Settings.Default Media Format.Default Media Format", "Default media format", Text),
+    row("playback", "bufferAhead", "Settings.Player Settings.Buffering.Buffer Ahead", "Buffer ahead", Number),
+    row("playback", "bufferBehind", "Settings.Player Settings.Buffering.Rewind Buffer", "Rewind buffer", Number),
+    row("playback", "bufferBeforePlaying", "Settings.Player Settings.Buffering.Buffer Before Playing", "Buffer before playing", Number),
     row("playback", "enableSubtitlesByDefault", "Settings.Player Settings.Turn on Subtitles by Default", "Enable subtitles by default", Toggle),
     row("playback", "autoSelectDubs", "Settings.Player Settings.Auto Select Dubs", "Dub videos in languages you don't read", Toggle),
     row("playback", "autoOpenChapters", "Settings.Player Settings.Automatically Open Chapters", "Automatically open chapters", Toggle),
@@ -5948,6 +5985,38 @@ pub fn settings_panel_value_text(row: &SettingsPanelRow, value: Option<&Value>) 
 /// Parses edited text back to the stored type. Invalid numbers
 /// and JSON are rejected, never saved as strings.
 pub fn coerce_settings_panel_value(row: &SettingsPanelRow, raw: &str) -> Option<Value> {
+    // Known Vue selects/sliders keep their stored types: a
+    // numeric select stores a number, a slider stores its
+    // clamped, snapped number, and an unknown option is
+    // rejected instead of saved.
+    if !matches!(
+        row.kind,
+        SettingsPanelKind::Toggle | SettingsPanelKind::Json | SettingsPanelKind::Password
+    ) {
+        if let Some((_, spec)) = setting_slider_spec(row.key) {
+            let number: f64 = raw.trim().parse().ok()?;
+            return number
+                .is_finite()
+                .then(|| slider_value(row.key, &spec, number));
+        }
+        if let Some(options) = setting_select_options(row.key) {
+            if !options.iter().any(|(value, _)| value == raw) {
+                return None;
+            }
+            let mut def = SettingDef {
+                key: row.key.to_owned(),
+                label: String::new(),
+                panel: row.panel.to_owned(),
+                description: String::new(),
+                kind: SettingKind::Text,
+                value: Value::String(raw.to_owned()),
+            };
+            enrich_setting_def(&mut def);
+            return def
+                .apply_change(Value::String(raw.to_owned()))
+                .then_some(def.value);
+        }
+    }
     match row.kind {
         SettingsPanelKind::Toggle => match raw {
             "true" => Some(Value::Bool(true)),
@@ -6009,14 +6078,18 @@ pub fn settings_panel_defs(panel: &str, values: &Value) -> Vec<SettingDef> {
                     Value::String(settings_panel_value_text(row, stored)),
                 ),
             };
-            SettingDef {
+            let mut def = SettingDef {
                 key: row.key.to_owned(),
                 label: tr(row.label_key, row.label),
                 panel: row.panel.to_owned(),
                 description: String::new(),
                 kind,
                 value,
-            }
+            };
+            // Known selects/sliders arrive as their real control,
+            // not a text row the caller must enrich first.
+            enrich_setting_def(&mut def);
+            def
         })
         .collect()
 }
@@ -6056,7 +6129,87 @@ pub fn SettingsPanel(
                                         }
                                     }
                                 };
-                                let control = match row.kind {
+                                let control = if let Some(mut options) =
+                                    setting_select_options(key)
+                                        .filter(|_| row.kind != SettingsPanelKind::Toggle)
+                                {
+                                    let current = settings_panel_value_text(
+                                        row,
+                                        values.get_untracked().get(key),
+                                    );
+                                    if !current.is_empty()
+                                        && !options.iter().any(|(value, _)| *value == current)
+                                    {
+                                        options.push((current.clone(), current));
+                                    }
+                                    view! {
+                                        <select
+                                            aria-label=label.clone()
+                                            prop:value=move || {
+                                                settings_panel_value_text(
+                                                    row,
+                                                    values.get().get(key),
+                                                )
+                                            }
+                                            on:change=move |ev| emit(event_target_value(&ev))
+                                        >
+                                            {options
+                                                .into_iter()
+                                                .map(|(value, label)| {
+                                                    view! {
+                                                        <option value=value>{label}</option>
+                                                    }
+                                                })
+                                                .collect_view()}
+                                        </select>
+                                    }
+                                    .into_any()
+                                } else if let Some((_, spec)) = setting_slider_spec(key)
+                                    .filter(|_| row.kind == SettingsPanelKind::Number)
+                                {
+                                    view! {
+                                        <span class="setting-slider">
+                                            <span class="setting-slider-value">
+                                                {move || {
+                                                    slider_readout(
+                                                        &spec,
+                                                        slider_position(
+                                                            key,
+                                                            &spec,
+                                                            values
+                                                                .get()
+                                                                .get(key)
+                                                                .unwrap_or(&Value::Null),
+                                                        ),
+                                                    )
+                                                }}
+                                            </span>
+                                            <input
+                                                type="range"
+                                                aria-label=label.clone()
+                                                min=spec.min.to_string()
+                                                max=spec.max.to_string()
+                                                step=spec.step.to_string()
+                                                prop:value=move || {
+                                                    slider_position(
+                                                        key,
+                                                        &spec,
+                                                        values
+                                                            .get()
+                                                            .get(key)
+                                                            .unwrap_or(&Value::Null),
+                                                    )
+                                                    .to_string()
+                                                }
+                                                on:change=move |ev| {
+                                                    emit(event_target_value(&ev))
+                                                }
+                                            />
+                                        </span>
+                                    }
+                                    .into_any()
+                                } else {
+                                    match row.kind {
                                     SettingsPanelKind::Toggle => view! {
                                         <input
                                             type="checkbox"
@@ -6092,6 +6245,7 @@ pub fn SettingsPanel(
                                             />
                                         }
                                         .into_any()
+                                    }
                                     }
                                 };
                                 view! {
@@ -6206,6 +6360,25 @@ mod tests {
             coerce_settings_panel_value(text, "https://example.test"),
             Some(json!("https://example.test"))
         );
+        // Known selects reject unknown options; sliders clamp and
+        // snap to their Vue bounds instead of saving raw numbers.
+        let quality = settings_panel_row("playback", "defaultQuality").unwrap();
+        assert_eq!(
+            coerce_settings_panel_value(quality, "720"),
+            Some(json!("720"))
+        );
+        assert_eq!(coerce_settings_panel_value(quality, "9999"), None);
+        let scale = settings_panel_row("appearance", "uiScale").unwrap();
+        assert_eq!(coerce_settings_panel_value(scale, "999"), Some(json!(300)));
+        assert_eq!(coerce_settings_panel_value(scale, "102"), Some(json!(100)));
+        // Panel defs carry the real control kinds.
+        let defs = settings_panel_defs(
+            "appearance",
+            &json!({"uiScale": 125, "uiDensity": "compact"}),
+        );
+        let kind_of = |key: &str| &defs.iter().find(|def| def.key == key).unwrap().kind;
+        assert!(matches!(kind_of("uiScale"), SettingKind::Slider(_)));
+        assert!(matches!(kind_of("uiDensity"), SettingKind::Select(_)));
     }
 
     #[test]
@@ -6273,6 +6446,12 @@ mod tests {
         assert_eq!(next_trending_tab("podcasts", true), "gaming");
         assert_eq!(next_trending_tab("gaming", false), "podcasts");
         assert_eq!(next_trending_tab("music", true), "sports");
+        // A category change reloads exactly that category;
+        // re-clicking the shown one reloads nothing.
+        assert_eq!(trending_reload_tab("gaming", "music"), Some("music"));
+        assert_eq!(trending_reload_tab("music", "music"), None);
+        assert_eq!(trending_reload_tab("news", "gaming"), None);
+        assert_eq!(trending_reload_tab("music", "news"), Some("gaming"));
     }
 
     #[test]

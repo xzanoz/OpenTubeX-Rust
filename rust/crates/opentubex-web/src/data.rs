@@ -654,7 +654,9 @@ fn widest_image_url(value: Option<&Value>) -> String {
 /// raw `results` and gains `hashtag`, the same rows deduplicated
 /// under `videos` (the key `HashtagInfo::from_value` reads), and
 /// `hasMore` (the JS view pages while a page comes back non-empty).
-/// An `error` field in any document fails the whole route, except
+/// A playlist document is normalized like `invidiousGetPlaylistInfo`
+/// (see [`playlist_document`]). An `error` field in any document
+/// fails the whole route, except
 /// the community tab's "hasn't posted yet", which
 /// `invidiousAPICall` resolves as an empty post list.
 pub fn merge_route_documents(route: &Route, mut docs: Vec<Value>) -> Result<Value, String> {
@@ -696,6 +698,9 @@ pub fn merge_route_documents(route: &Route, mut docs: Vec<Value>) -> Result<Valu
         object.insert("videos".to_owned(), Value::Array(videos));
         object.insert("hasMore".to_owned(), Value::Bool(has_more));
         return Ok(doc);
+    }
+    if matches!(route, Route::Playlist { .. }) {
+        return Ok(playlist_document(docs.remove(0)));
     }
     if !matches!(route, Route::Channel { .. }) {
         return Ok(docs.remove(0));
@@ -771,6 +776,57 @@ pub fn merge_route_documents(route: &Route, mut docs: Vec<Value>) -> Result<Valu
         }
     }
     Ok(channel)
+}
+
+/// One Invidious playlist document as `invidiousGetPlaylistInfo`
+/// hands it to the playlist page: `pageVideoCount` is the row
+/// count before unavailable rows (empty title and author, no
+/// author ID) drop out, so paging can tell a short page from the
+/// last one, and an RD mix answer (`{title, mixId, videos}` only)
+/// gains the playlist fields the screen reads, with the filtered
+/// row count as its `videoCount`. Rows normalize like feed rows;
+/// with no clock here a live row keeps its reported `published`.
+/// A document without a `videos` array reads as an empty playlist
+/// instead of failing the route. The net crate's
+/// `parse_playlist_info` is the same normalization for its path.
+fn playlist_document(mut doc: Value) -> Value {
+    let Some(object) = doc.as_object_mut() else {
+        return doc;
+    };
+    let rows = object
+        .get("videos")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let page_video_count = rows.len();
+    let mut videos: Vec<Value> = rows
+        .into_iter()
+        .filter(|row| {
+            !(row.get("title").and_then(Value::as_str) == Some("")
+                && row.get("author").and_then(Value::as_str) == Some("")
+                && row.get("authorId").is_none_or(Value::is_null))
+        })
+        .collect();
+    for row in &mut videos {
+        normalize_feed_row(row, None, "videos", 0);
+    }
+    if let Some(mix_id) = object.get("mixId").filter(|id| !id.is_null()).cloned() {
+        object.insert("playlistId".to_owned(), mix_id);
+        object.insert("author".to_owned(), Value::String(String::new()));
+        object.insert("authorId".to_owned(), Value::String(String::new()));
+        object.insert("authorThumbnails".to_owned(), Value::Array(Vec::new()));
+        object.insert("description".to_owned(), Value::String(String::new()));
+        object.insert("descriptionHtml".to_owned(), Value::String(String::new()));
+        object.insert("videoCount".to_owned(), Value::from(videos.len() as u64));
+        object.insert("viewCount".to_owned(), Value::from(-1));
+        object.insert("updated".to_owned(), Value::Null);
+    }
+    object.insert(
+        "pageVideoCount".to_owned(),
+        Value::from(page_video_count as u64),
+    );
+    object.insert("videos".to_owned(), Value::Array(videos));
+    doc
 }
 
 // ---- pagination ----
@@ -943,6 +999,10 @@ pub fn page_items(doc: &Value) -> &[Value] {
 
 /// The identity an item deduplicates by, tagged with its kind so
 /// a video and a playlist sharing an ID string stay distinct.
+/// A playlist row's position is part of its identity
+/// (`mergeInvidiousPlaylistVideos`): a playlist can intentionally
+/// contain the same video more than once, so only an overlapping
+/// page repeating the same position is a duplicate.
 /// The row's `type` decides which field is its ID: a video row
 /// also carries `authorId`, and keying an ID-less video on it
 /// would collapse every video from that channel into one.
@@ -956,6 +1016,18 @@ fn page_item_id(item: &Value) -> Option<String> {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
     };
+    if item.get("videoId").is_some() {
+        if let Some(index) = item
+            .get("index")
+            .and_then(Value::as_i64)
+            .filter(|index| *index >= 0)
+        {
+            return Some(format!(
+                "index:{index}:video:{}",
+                field("videoId").unwrap_or("")
+            ));
+        }
+    }
     // A community post's raw ID is `commentId` and its parsed ID
     // (`parseInvidiousCommunityData`, type `community`) is
     // `postId`, same value: canonicalize both so a post dedupes
@@ -2690,9 +2762,13 @@ fn normalize_feed_row(row: &mut Value, channel_id: Option<&str>, feed: &str, now
         object.remove("premiereTimestamp");
     }
     if object.get("authorId").and_then(Value::as_str) == Some("") {
-        if let Some(channel_id) = channel_id.filter(|id| !id.is_empty()) {
-            object.insert("authorId".into(), Value::String(channel_id.to_owned()));
-        }
+        // `normalizeOneInvidiousVideoAttributes`: an empty author
+        // ID takes the fallback, or null when there is none.
+        let author_id = channel_id
+            .filter(|id| !id.is_empty())
+            .map(|id| Value::String(id.to_owned()))
+            .unwrap_or(Value::Null);
+        object.insert("authorId".into(), author_id);
     }
     let flag = |object: &Map<String, Value>, key: &str| {
         object.get(key).and_then(Value::as_bool).unwrap_or(false)
@@ -3671,6 +3747,78 @@ mod tests {
             1
         );
         assert!(page_items(&json!({"videos": []})).is_empty());
+    }
+
+    #[test]
+    fn merge_playlist_documents_and_dedupes_by_position() {
+        // `invidiousGetPlaylistInfo`: unavailable rows drop out,
+        // `pageVideoCount` counts them anyway, an intentional
+        // repeat at another position stays, and rows normalize.
+        let route = Route::Playlist { id: "PL1".into() };
+        let merged = merge_route_documents(
+            &route,
+            vec![json!({
+                "playlistId": "PL1", "title": "List", "videoCount": 4,
+                "videos": [
+                    {"videoId": "v1", "index": 0, "title": "One",
+                     "author": "Chan", "authorId": "UC1",
+                     "published": 1_700_000_000},
+                    {"videoId": "gone", "index": 1, "title": "",
+                     "author": "", "authorId": null},
+                    {"videoId": "v1", "index": 2, "title": "One again",
+                     "author": "Chan", "authorId": "UC1"},
+                    {"videoId": "v2", "index": 3, "title": "Two",
+                     "author": "Other", "authorId": "",
+                     "liveNow": true, "premiereTimestamp": 1_800_000_000}
+                ]
+            })],
+        )
+        .unwrap();
+        assert_eq!(merged["pageVideoCount"], json!(4));
+        let ids: Vec<&str> = merged["videos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["videoId"].as_str())
+            .collect();
+        assert_eq!(ids, ["v1", "v1", "v2"]);
+        assert_eq!(merged["videos"][0]["published"], json!(1_700_000_000_000.0));
+        assert_eq!(merged["videos"][2]["authorId"], Value::Null);
+        assert_eq!(merged["videos"][2]["isPremiere"], json!(true));
+
+        // An RD mix answer gains the playlist fields, counted
+        // after unavailable rows drop out.
+        let merged = merge_route_documents(
+            &route,
+            vec![json!({
+                "title": "Mix", "mixId": "RDx",
+                "videos": [
+                    {"videoId": "v1", "index": 0, "title": "One",
+                     "author": "Chan", "authorId": "UC1"},
+                    {"videoId": "gone", "index": 1, "title": "",
+                     "author": "", "authorId": null}
+                ]
+            })],
+        )
+        .unwrap();
+        assert_eq!(merged["playlistId"], json!("RDx"));
+        assert_eq!(merged["videoCount"], json!(1));
+        assert_eq!(merged["pageVideoCount"], json!(2));
+        assert_eq!(merged["viewCount"], json!(-1));
+        assert_eq!(merged["author"], json!(""));
+
+        // Paging: an overlapping position dedupes, the same video
+        // at a new position is a repeat the playlist meant, and
+        // rows without a position still dedupe by video ID.
+        let mut rows = vec![json!({"videoId": "v1", "index": 0})];
+        let next = json!([
+            {"videoId": "v1", "index": 0},
+            {"videoId": "v1", "index": 5},
+            {"videoId": "v2"},
+            {"videoId": "v2"}
+        ]);
+        assert_eq!(merge_page_items(&mut rows, page_items(&next)), 2);
+        assert_eq!(rows.len(), 3);
     }
 
     fn sponsor_data(settings: Value) -> AppData {

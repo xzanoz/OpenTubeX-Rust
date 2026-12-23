@@ -19,7 +19,12 @@
 //!   stream identity is that format-id string, its segment URIs are
 //!   `{scheme}:{audio|video}?formatId=...` plus `&init` for the
 //!   initialization segment, and mime type/codecs/bandwidth come from
-//!   the adaptive format's `mimeType` and `bitrate`.
+//!   the adaptive format's `mimeType` and `bitrate`. Segment
+//!   references are the measured `format.segments` when an index
+//!   supplied them ([`InitIndex::apply_to`]), else references tiled
+//!   every `segmentDurationSec` (the format's `targetDurationSec`),
+//!   the two shapes the player bridge accepts; a format with
+//!   neither gets no invented references.
 //! - `src/renderer/helpers/player/streamByteRanges.js`
 //!   (`parseMp4ByteRanges`) and `Mp4SegmentIndexParser.js`
 //!   (`parseMp4SegmentIndex`, adapted from Shaka): in a raw MP4
@@ -799,6 +804,38 @@ pub struct SabrFormat {
     /// response, when known (`initRange` in the source manifest).
     pub init_range: Option<(u64, u64)>,
     pub index_range: Option<(u64, u64)>,
+    /// Nominal segment duration in seconds (`segmentDurationSec`
+    /// in the manifest JSON): the format's `targetDurationSec`, or
+    /// the first measured segment's duration after
+    /// [`InitIndex::apply_to`]. `None`/non-positive means unknown.
+    pub segment_duration_sec: Option<f64>,
+    /// Measured segment references (`format.segments`), exact
+    /// times from the segment index; empty when unmeasured.
+    pub segments: Vec<ManifestSegment>,
+}
+
+/// One measured segment reference, the manifest JSON's
+/// `{ startTime, endTime, sequenceNumber, startTimeMs }` in
+/// integer milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManifestSegment {
+    pub sequence_number: u32,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+impl ManifestSegment {
+    pub fn start_sec(&self) -> f64 {
+        self.start_ms as f64 / 1000.0
+    }
+
+    pub fn end_sec(&self) -> f64 {
+        self.end_ms as f64 / 1000.0
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.end_ms > self.start_ms
+    }
 }
 
 impl SabrFormat {
@@ -823,7 +860,55 @@ impl SabrFormat {
             index_range: ranges
                 .and_then(|ranges| ranges.index_range)
                 .map(|range| (range.start, range.end)),
+            segment_duration_sec: format
+                .target_duration_sec
+                .filter(|sec| sec.is_finite() && *sec > 0.0),
+            segments: Vec::new(),
         }
+    }
+
+    /// Segment references for a presentation of `duration_ms`:
+    /// the measured [`segments`](Self::segments) when present
+    /// (invalid or non-increasing entries yield `None`, never a
+    /// silent fallback), else references tiled every
+    /// `segment_duration_sec` with the last one clipped to the
+    /// duration, as the player bridge tiles them. `None` when
+    /// neither source can pace the presentation.
+    pub fn segment_references(&self, duration_ms: u64) -> Option<Vec<ManifestSegment>> {
+        if !self.segments.is_empty() {
+            let valid = self.segments.iter().all(ManifestSegment::is_valid)
+                && self
+                    .segments
+                    .windows(2)
+                    .all(|pair| pair[1].start_ms >= pair[0].end_ms);
+            return valid.then(|| self.segments.clone());
+        }
+        let step_ms = (self.segment_duration_sec? * 1000.0).round();
+        if !step_ms.is_finite() || step_ms < 1.0 || duration_ms == 0 {
+            return None;
+        }
+        let step_ms = step_ms as u64;
+        // A sub-millisecond or absurd duration must not allocate an
+        // unbounded reference list; real SABR segments are seconds.
+        if duration_ms / step_ms > 100_000 {
+            return None;
+        }
+        let mut references = Vec::new();
+        let mut start_ms = 0;
+        while start_ms < duration_ms {
+            references.push(ManifestSegment {
+                sequence_number: references.len() as u32 + 1,
+                start_ms,
+                end_ms: start_ms.saturating_add(step_ms).min(duration_ms),
+            });
+            start_ms += step_ms;
+        }
+        Some(references)
+    }
+
+    fn nominal_segment_duration_ms(&self) -> Option<u64> {
+        let ms = (self.segment_duration_sec? * 1000.0).round();
+        (ms.is_finite() && ms >= 1.0).then_some(ms as u64)
     }
 
     pub fn is_audio(&self) -> bool {
@@ -906,6 +991,18 @@ impl InitIndex {
     pub fn apply_to(&self, format: &mut SabrFormat) {
         format.init_range = Some((self.init_range.start, self.init_range.end));
         format.index_range = Some((self.index_range.start, self.index_range.end));
+        format.segments = self
+            .references
+            .iter()
+            .map(|reference| ManifestSegment {
+                sequence_number: reference.sequence_number,
+                start_ms: reference.start_ms,
+                end_ms: reference.end_ms,
+            })
+            .collect();
+        if let Some(first) = format.segments.first().filter(|s| s.is_valid()) {
+            format.segment_duration_sec = Some((first.end_ms - first.start_ms) as f64 / 1000.0);
+        }
     }
 
     /// Build from ranges the caller already knows (a format's
@@ -1239,12 +1336,58 @@ pub fn dash_manifest(
             // parse_init_index and the player's segment index, as in
             // the source, where they slice the init response rather
             // than the manifest.
-            mpd.push_str(&format!(
-                "<SegmentTemplate timescale=\"1000\" duration=\"{}\" startNumber=\"{}\" \
-                 initialization=\"{segment_base}&amp;init\" \
-                 media=\"{segment_base}&amp;sq=$Number$&amp;startTimeMs=$Time$\"/>",
-                options.segment_duration_ms, options.start_number
-            ));
+            // Measured segments become a SegmentTimeline (exact
+            // $Time$ per segment); otherwise the format's own
+            // segmentDurationSec paces the template, falling back
+            // to the caller's nominal duration.
+            match format.segment_references(options.duration_ms) {
+                Some(segments) if !format.segments.is_empty() => {
+                    mpd.push_str(&format!(
+                        "<SegmentTemplate timescale=\"1000\" startNumber=\"{}\" \
+                         initialization=\"{segment_base}&amp;init\" \
+                         media=\"{segment_base}&amp;sq=$Number$&amp;startTimeMs=$Time$\">\
+                         <SegmentTimeline>",
+                        segments[0].sequence_number
+                    ));
+                    let mut index = 0;
+                    while index < segments.len() {
+                        let segment = segments[index];
+                        let duration = segment.end_ms - segment.start_ms;
+                        let mut repeat = 0;
+                        while index + repeat + 1 < segments.len() {
+                            let next = segments[index + repeat + 1];
+                            if next.start_ms != segments[index + repeat].end_ms
+                                || next.end_ms - next.start_ms != duration
+                            {
+                                break;
+                            }
+                            repeat += 1;
+                        }
+                        mpd.push_str(&format!(
+                            "<S t=\"{}\" d=\"{duration}\"{}/>",
+                            segment.start_ms,
+                            if repeat > 0 {
+                                format!(" r=\"{repeat}\"")
+                            } else {
+                                String::new()
+                            }
+                        ));
+                        index += repeat + 1;
+                    }
+                    mpd.push_str("</SegmentTimeline></SegmentTemplate>");
+                }
+                _ => {
+                    mpd.push_str(&format!(
+                        "<SegmentTemplate timescale=\"1000\" duration=\"{}\" startNumber=\"{}\" \
+                         initialization=\"{segment_base}&amp;init\" \
+                         media=\"{segment_base}&amp;sq=$Number$&amp;startTimeMs=$Time$\"/>",
+                        format
+                            .nominal_segment_duration_ms()
+                            .unwrap_or(options.segment_duration_ms),
+                        options.start_number
+                    ));
+                }
+            }
             mpd.push_str("</Representation>\n");
         }
         mpd.push_str("</AdaptationSet>\n");
@@ -1813,6 +1956,8 @@ mod tests {
                 fps: None,
                 init_range: Some((0, 100)),
                 index_range: Some((101, 200)),
+                segment_duration_sec: None,
+                segments: Vec::new(),
             },
             SabrFormat {
                 format_id: FormatId::new(137),
@@ -1823,6 +1968,8 @@ mod tests {
                 fps: Some(30),
                 init_range: None,
                 index_range: None,
+                segment_duration_sec: None,
+                segments: Vec::new(),
             },
             // Duplicate id and a non-media format are skipped.
             SabrFormat {
@@ -1834,6 +1981,8 @@ mod tests {
                 fps: None,
                 init_range: None,
                 index_range: None,
+                segment_duration_sec: None,
+                segments: Vec::new(),
             },
         ];
         let manifest = dash_manifest(
@@ -1892,6 +2041,7 @@ mod tests {
             quality_label: None,
             audio_quality: None,
             approx_duration_ms: None,
+            target_duration_sec: Some(5.0),
             content_length: None,
             url: None,
             signature_cipher: None,
@@ -1902,6 +2052,128 @@ mod tests {
         assert_eq!(sabr.codecs(), Some("mp4a.40.2"));
         assert_eq!(sabr.init_range, None);
         assert_eq!(sabr.index_range, None);
+        assert_eq!(sabr.segment_duration_sec, Some(5.0));
+        assert!(sabr.segments.is_empty());
+    }
+
+    #[test]
+    fn segment_references_tile_segment_duration_and_prefer_measured() {
+        let mut format = SabrFormat::from_innertube(
+            &Format {
+                itag: 140,
+                mime_type: "audio/mp4".to_owned(),
+                bitrate: None,
+                width: None,
+                height: None,
+                fps: None,
+                quality_label: None,
+                audio_quality: None,
+                approx_duration_ms: Some(12_500),
+                target_duration_sec: Some(5.0),
+                content_length: None,
+                url: None,
+                signature_cipher: None,
+            },
+            None,
+        );
+        // Tiled every segmentDurationSec, last clipped (bridge shape).
+        assert_eq!(
+            format.segment_references(12_500),
+            Some(vec![
+                ManifestSegment {
+                    sequence_number: 1,
+                    start_ms: 0,
+                    end_ms: 5_000
+                },
+                ManifestSegment {
+                    sequence_number: 2,
+                    start_ms: 5_000,
+                    end_ms: 10_000
+                },
+                ManifestSegment {
+                    sequence_number: 3,
+                    start_ms: 10_000,
+                    end_ms: 12_500
+                },
+            ])
+        );
+        assert_eq!(format.segment_references(0), None);
+
+        // Measured segments win over the nominal duration, and an
+        // invalid measured list is refused, not silently tiled over.
+        format.segments = vec![
+            ManifestSegment {
+                sequence_number: 7,
+                start_ms: 0,
+                end_ms: 4_000,
+            },
+            ManifestSegment {
+                sequence_number: 8,
+                start_ms: 4_000,
+                end_ms: 9_000,
+            },
+        ];
+        assert_eq!(format.segment_references(12_500).unwrap().len(), 2);
+        format.segments[1].end_ms = 4_000;
+        assert_eq!(format.segment_references(12_500), None);
+
+        // No duration and no segments: nothing invented.
+        format.segments.clear();
+        format.segment_duration_sec = None;
+        assert_eq!(format.segment_references(12_500), None);
+        format.segment_duration_sec = Some(0.0);
+        assert_eq!(format.segment_references(12_500), None);
+    }
+
+    #[test]
+    fn dash_manifest_uses_measured_timeline_and_format_duration() {
+        let base = SabrFormat {
+            format_id: FormatId::new(140),
+            mime_type: "audio/mp4; codecs=\"mp4a.40.2\"".to_owned(),
+            bitrate: Some(128_000),
+            width: None,
+            height: None,
+            fps: None,
+            init_range: None,
+            index_range: None,
+            segment_duration_sec: Some(4.0),
+            segments: vec![
+                ManifestSegment {
+                    sequence_number: 3,
+                    start_ms: 0,
+                    end_ms: 4_000,
+                },
+                ManifestSegment {
+                    sequence_number: 4,
+                    start_ms: 4_000,
+                    end_ms: 8_000,
+                },
+                ManifestSegment {
+                    sequence_number: 5,
+                    start_ms: 8_000,
+                    end_ms: 10_500,
+                },
+            ],
+        };
+        let options = ManifestOptions {
+            duration_ms: 10_500,
+            ..ManifestOptions::default()
+        };
+        let manifest = dash_manifest(&[base.clone()], "https://rr.example/x", &options).unwrap();
+        assert!(manifest.mpd.contains("startNumber=\"3\""));
+        assert!(manifest.mpd.contains("<S t=\"0\" d=\"4000\" r=\"1\"/>"));
+        assert!(manifest.mpd.contains("<S t=\"8000\" d=\"2500\"/>"));
+        assert!(!manifest.mpd.contains("duration=\"5000\""));
+
+        // Without measured segments the format's own
+        // segmentDurationSec paces the template, not the default.
+        let unmeasured = SabrFormat {
+            segments: Vec::new(),
+            ..base
+        };
+        let manifest = dash_manifest(&[unmeasured], "https://rr.example/x", &options).unwrap();
+        assert!(manifest.mpd.contains("duration=\"4000\""));
+        assert!(!manifest.mpd.contains("SegmentTimeline"));
     }
 
     #[test]
@@ -2042,10 +2314,28 @@ mod tests {
             fps: None,
             init_range: None,
             index_range: None,
+            segment_duration_sec: None,
+            segments: Vec::new(),
         };
         index.apply_to(&mut format);
         assert_eq!(format.init_range, Some((0, init_end)));
         assert_eq!(format.index_range, Some((init_end + 1, index_end)));
+        assert_eq!(
+            format.segments,
+            vec![
+                ManifestSegment {
+                    sequence_number: 1,
+                    start_ms: 0,
+                    end_ms: 5_000
+                },
+                ManifestSegment {
+                    sequence_number: 2,
+                    start_ms: 5_000,
+                    end_ms: 10_000
+                },
+            ]
+        );
+        assert_eq!(format.segment_duration_sec, Some(5.0));
         assert_eq!(
             InitIndex::from_ranges(&raw, index.init_range, index.index_range).unwrap(),
             index

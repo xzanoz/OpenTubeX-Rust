@@ -46,6 +46,16 @@
     "createUpdaterArtifacts": false
   },
   "plugins": {
+    "deep-link": {
+      "mobile": [
+        {
+          "scheme": ["opentubex"]
+        }
+      ],
+      "desktop": {
+        "schemes": ["opentubex"]
+      }
+    },
     "updater": {
       "pubkey": "",
       "endpoints": [

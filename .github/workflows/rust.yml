@@ -280,6 +280,44 @@ jobs:
             echo "updater artifacts: skipped (no signing key or empty pubkey)"
           fi
           cargo tauri build --bundles ${{ matrix.bundles }} "${extra[@]}"
+      # The opentubex:// claim comes from plugins.deep-link in
+      # tauri.conf.json: the Tauri CLI parses the desktop entry
+      # itself (a malformed value fails the bundle above) and the
+      # bundler writes it into the Linux .desktop MimeType, the
+      # macOS Info.plist CFBundleURLTypes, and the Windows
+      # NSIS/MSI registry entries, with no plugin crate needed.
+      # Assert the config on every OS so a renamed key cannot
+      # silently drop the claim, then inspect the produced
+      # artifact where its format allows it. Windows is config
+      # only here: the NSIS payload is compressed and the MSI
+      # string pool encoding is not a stable grep target. The
+      # mobile entry in the same config only takes effect once
+      # tauri-plugin-deep-link is a shell dependency (its build
+      # script rewrites the generated AndroidManifest/Info.plist),
+      # so the android/ios jobs below do not assert it yet.
+      - name: Verify opentubex:// scheme claim in bundle
+        shell: bash
+        run: |
+          node -e "const d=require('./rust/shell/tauri.conf.json').plugins['deep-link'];if(!d.desktop.schemes.includes('opentubex'))process.exit(1);if(!d.mobile.some(m=>m.scheme.includes('opentubex')))process.exit(1)"
+          case "${{ runner.os }}" in
+            Linux)
+              deb=$(echo rust/shell/target/release/bundle/deb/*.deb)
+              tmp=$(mktemp -d)
+              dpkg-deb -x "$deb" "$tmp"
+              grep -Eq '^MimeType=.*x-scheme-handler/opentubex(;|$)' \
+                "$tmp"/usr/share/applications/*.desktop
+              grep -Eq '^Exec=.*%U' \
+                "$tmp"/usr/share/applications/*.desktop
+              ;;
+            macOS)
+              plist=$(echo rust/shell/target/release/bundle/macos/*.app/Contents/Info.plist)
+              /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' \
+                "$plist" | grep -Eq '^[[:space:]]*opentubex$'
+              ;;
+            Windows)
+              echo "windows: config assert only, see step comment"
+              ;;
+          esac
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: opentubex-shell-${{ runner.os }}

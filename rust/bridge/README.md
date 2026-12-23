@@ -61,6 +61,22 @@ the boundary clean:
 Mirrors what `FtShakaVideoPlayer.vue` uses. Resolves to a handle:
 
 - `load(url, startTime?, mimeType?)`, `unload()`, `destroy()`
+- `loadSabr(manifest, { sabrData, startTime?, ... })`: YouTube SABR
+  playback. The bridge registers its manifest parser
+  (`application/sabr+json`) and segment scheme plugin with Shaka and
+  extracts init/media segments from the raw UMP response a host hook
+  returns for one `VideoPlaybackAbrRequest` POST. The hook is
+  `options.sabrUmpRequest` on `createPlayer` (or per load), but the
+  Rust host passes only `{ shakaUrl, video, onEvent }` and `send()`
+  commands are JSON, so the host normally injects it out of band:
+  `OpenTubeXBridge.setSabrUmpRequest(fn)` (clear with `null`) or
+  `window.OpenTubeXHost.sabrUmpRequest`. Injection is resolved per
+  segment request, so injecting after `createPlayer`/`loadSabr` still
+  works; explicit options win over the injected hook, a legacy
+  `options.sabrSetup` still registers everything itself (and receives
+  the resolved hook as `ctx.sabrUmpRequest`), and with no hook at all
+  segment requests reject `player/sabr-unsupported` naming the
+  injection points.
 - `play()`, `pause()`, `seek(seconds)`, `setVolume(v)`, `setMuted(b)`,
   `setPlaybackRate(rate)`, `setLoop(b)`, `retryStreaming()`, `goToLive()`
 - `getState()`: `currentTime`, `duration`, `paused`, `ended`, `seeking`,
@@ -182,7 +198,7 @@ arguments (`extractor/invalid-argument`) and wrap failures as
 
 `player-bridge.test.mjs` covers this surface against mock youtubei.js,
 shaka-player and bgutils-js libraries plus a fake media element
-(`node --test rust/bridge/player-bridge.test.mjs`, 21 tests, including
+(`node --test rust/bridge/player-bridge.test.mjs`, 26 tests, including
 the harness `--json` mode below against a mock library in the pinned
 dist layout, and the PO-token `globalObject` fallback described
 below). The real youtubei.js/bgutils-js builds were exercised

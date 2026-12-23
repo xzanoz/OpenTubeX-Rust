@@ -29,6 +29,22 @@
 //! Home channel-group heading links to that channel when its id
 //! is known; day-group headings stay plain text.
 //!
+//! Home also renders the local recommendations section when the
+//! shell passes [`HomeRecommendations`], following the state order
+//! in `Home.vue`: disabled intro, need-history note, loader, then
+//! unavailable/empty notes, else the ranked cards in rank order
+//! (never re-sorted by date). Ranking, candidate fetching, options
+//! and feedback stay with the shell/core; this screen only shows
+//! the result and forwards enable/hide/refresh clicks.
+//!
+//! Subscription RSS reaches both screens as raw per-channel XML
+//! (`rss_feeds`: channel id + document, the `useRssFeeds` source);
+//! it is parsed here with core `feed_rss`, merged under the rows
+//! the shell already supplied (richer API rows win a duplicate id,
+//! as in the feed dedupe), and a channel whose document fails to
+//! parse adds a channel error above the list instead of failing
+//! the feed, like `SubscriptionChannelErrors`.
+//!
 //! Not ported: Home section layout/customizer and shelves,
 //! Subscriptions tabs (shorts/live/posts/new/feeds/platforms),
 //! subscription groups, sort/filter controls, mark-all-seen, refresh
@@ -51,6 +67,109 @@ pub enum FeedStatus {
     /// Settled with a failure message. Entries, if any, stay visible
     /// under the error, mirroring channel errors above the list.
     Error(String),
+}
+
+/// The Home recommendations section as the shell supplies it.
+/// `enabled` mirrors `enableHomeRecommendations` (off by default in
+/// `settingsDefaults.js`); `have_history` mirrors
+/// `recommendationsHaveHistory`. Passing `None` to [`Home`] hides
+/// the section entirely, like a section switched off in the layout.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HomeRecommendations {
+    /// Ranked cards, best first; shown in this order.
+    pub videos: Vec<VideoItem>,
+    pub status: FeedStatus,
+    pub enabled: bool,
+    pub have_history: bool,
+}
+
+/// Which body the recommendations section shows, in the `Home.vue`
+/// branch order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecommendationState {
+    /// Feature off: the introduction with enable/hide actions.
+    Disabled,
+    /// On, but nothing to learn from yet.
+    NeedHistory,
+    /// First page in flight with no cards yet.
+    Loading,
+    /// Settled empty with an error: unavailable, with retry.
+    Unavailable,
+    /// Settled empty without an error.
+    Empty,
+    /// Cards to show (a refresh may still be in flight).
+    Ready,
+}
+
+pub fn recommendation_state(recommendations: &HomeRecommendations) -> RecommendationState {
+    if !recommendations.enabled {
+        RecommendationState::Disabled
+    } else if !opentubex_core::home_recommendations::recommendations_shown(
+        recommendations.enabled,
+        recommendations.have_history,
+    ) {
+        RecommendationState::NeedHistory
+    } else if recommendations.videos.is_empty() {
+        match recommendations.status {
+            FeedStatus::Loading => RecommendationState::Loading,
+            FeedStatus::Error(_) => RecommendationState::Unavailable,
+            FeedStatus::Ready => RecommendationState::Empty,
+        }
+    } else {
+        RecommendationState::Ready
+    }
+}
+
+/// Ranked cards with duplicate ids collapsed to the first (best
+/// ranked) occurrence; rank order is kept, unlike the date-sorted
+/// subscription feed.
+pub fn ranked_recommendations(videos: Vec<VideoItem>) -> Vec<VideoItem> {
+    deduped(videos)
+}
+
+/// Merges raw per-channel subscription RSS documents into a feed.
+/// Returns the combined rows (supplied rows first, so they win the
+/// grouping dedupe over an RSS copy of the same video) and one
+/// error line per channel whose document did not parse.
+pub fn merge_rss_feeds(
+    mut videos: Vec<VideoItem>,
+    rss_feeds: &[(String, String)],
+) -> (Vec<VideoItem>, Vec<String>) {
+    let mut errors = Vec::new();
+    for (channel_id, xml) in rss_feeds {
+        match opentubex_core::feed_rss::parse_subscription_rss(xml, channel_id) {
+            Ok(feed) => videos.extend(feed.videos.into_iter().map(|video| VideoItem {
+                video_id: video.video_id,
+                title: video.title,
+                author: video.author,
+                author_id: video.author_id,
+                // RSS carries no duration (`lengthSeconds: '0:00'`)
+                // and no thumbnail; the card synthesizes ytimg.
+                length_seconds: 0,
+                view_count: video.view_count,
+                published_ms: Some(video.published_ms),
+                is_short: video.is_short,
+                ..Default::default()
+            })),
+            Err(error) => errors.push(format!("{channel_id}: {}", error.message())),
+        }
+    }
+    (videos, errors)
+}
+
+/// Folds RSS channel errors into the feed status: they banner
+/// above whatever rows exist once settled, and append to an
+/// existing failure. While loading they wait for the settled
+/// render the shell makes next.
+fn status_with_rss_errors(status: FeedStatus, errors: Vec<String>) -> FeedStatus {
+    if errors.is_empty() || status == FeedStatus::Loading {
+        return status;
+    }
+    let joined = errors.join("\n");
+    match status {
+        FeedStatus::Error(message) => FeedStatus::Error(format!("{message}\n{joined}")),
+        _ => FeedStatus::Error(joined),
+    }
 }
 
 /// One labeled run of videos in a grouped feed.
@@ -253,27 +372,154 @@ fn FeedBody(
     }
 }
 
-/// Home: the shell's recommended/activity videos, grouped by
-/// channel. Props default so the shell can mount `<Home/>` before
-/// data wiring lands; it then shows the empty state.
+/// The recommendations section body, per [`RecommendationState`].
+/// Action buttons render only when the shell wires the callback,
+/// so a button never sits dead.
+#[component]
+fn RecommendationSection(
+    recommendations: HomeRecommendations,
+    #[prop(default = None)] on_enable: Option<Callback<()>>,
+    #[prop(default = None)] on_hide: Option<Callback<()>>,
+    #[prop(default = None)] on_refresh: Option<Callback<()>>,
+) -> impl IntoView {
+    let state = recommendation_state(&recommendations);
+    let loading = recommendations.status == FeedStatus::Loading;
+    let refresh = (recommendations.enabled && recommendations.have_history)
+        .then_some(on_refresh)
+        .flatten()
+        .map(|on_refresh| {
+            view! {
+                <button disabled=loading on:click=move |_| on_refresh.run(())>
+                    {tr("KeyboardShortcutPrompt.Refresh", "Refresh")}
+                </button>
+            }
+        });
+    let body = match state {
+        RecommendationState::Disabled => view! {
+            <div class="recommendation-introduction">
+                <p>{tr(
+                    "Home Page.Recommendations description",
+                    "Rank videos on your device using your watch history. Channel IDs and topic searches are sent to your selected backend to find videos.",
+                )}</p>
+                <p>{tr(
+                    "Home Page.Related discovery privacy",
+                    "Video IDs are also sent to find related videos.",
+                )}</p>
+                {on_enable.map(|on_enable| view! {
+                    <button on:click=move |_| on_enable.run(())>
+                        {tr("Home Page.Enable recommendations", "Enable recommendations")}
+                    </button>
+                })}
+                {on_hide.map(|on_hide| view! {
+                    <button on:click=move |_| on_hide.run(())>
+                        {tr(
+                            "Home Page.Keep disabled and hide this section",
+                            "Keep disabled and hide this section",
+                        )}
+                    </button>
+                })}
+            </div>
+        }
+        .into_any(),
+        RecommendationState::NeedHistory => view! {
+            <p role="status">{tr(
+                "Home Page.Recommendations need history",
+                "Watch some videos with history enabled to get recommendations.",
+            )}</p>
+        }
+        .into_any(),
+        RecommendationState::Loading => view! {
+            <p class="feed-loading" role="status">{tr("Global.Loading", "Loading…")}</p>
+        }
+        .into_any(),
+        RecommendationState::Unavailable => view! {
+            <div>
+                <p role="status">{tr(
+                    "Home Page.Recommendations unavailable",
+                    "Could not load recommendations. Try again later.",
+                )}</p>
+                {on_refresh.map(|on_refresh| view! {
+                    <button disabled=loading on:click=move |_| on_refresh.run(())>
+                        {tr("User Playlists.SinglePlaylistView.Retry", "Retry")}
+                    </button>
+                })}
+            </div>
+        }
+        .into_any(),
+        RecommendationState::Empty => view! {
+            <p role="status">{tr(
+                "Home Page.No recommendations",
+                "No recommendations found. Try refreshing after watching more videos.",
+            )}</p>
+        }
+        .into_any(),
+        RecommendationState::Ready => view! {
+            <div>
+                {(loading).then(|| view! {
+                    <p class="feed-loading" role="status">
+                        {tr("Global.Loading", "Loading…")}
+                    </p>
+                })}
+                <VideoList videos=ranked_recommendations(recommendations.videos)/>
+            </div>
+        }
+        .into_any(),
+    };
+    view! {
+        <section class="home-recommendations" aria-busy=loading>
+            <h3>
+                {tr("Home Page.Recommended for you", "Recommended for you")}
+                {refresh}
+            </h3>
+            {body}
+        </section>
+    }
+}
+
+/// Home: the recommendations section (when the shell passes it)
+/// above the shell's activity videos grouped by channel, with any
+/// subscription RSS documents merged into that feed. Props default
+/// so the shell can mount `<Home/>` before data wiring lands; it
+/// then shows the empty state.
 #[component]
 pub fn Home(
     #[prop(default = Vec::new())] videos: Vec<VideoItem>,
     #[prop(default = FeedStatus::Ready)] status: FeedStatus,
+    #[prop(default = Vec::new())] rss_feeds: Vec<(String, String)>,
+    #[prop(default = None)] recommendations: Option<HomeRecommendations>,
+    #[prop(optional)] on_enable_recommendations: Option<Callback<()>>,
+    #[prop(optional)] on_hide_recommendations: Option<Callback<()>>,
+    #[prop(optional)] on_refresh_recommendations: Option<Callback<()>>,
 ) -> impl IntoView {
+    let (videos, rss_errors) = merge_rss_feeds(videos, &rss_feeds);
+    let status = status_with_rss_errors(status, rss_errors);
     let busy = status == FeedStatus::Loading;
+    // With a recommendations section on screen, an empty settled
+    // activity feed adds nothing: the section is the content, as
+    // in the Vue overview's visible-activity check.
+    let show_feed = recommendations.is_none() || !videos.is_empty() || status != FeedStatus::Ready;
     view! {
         <div class="home" aria-busy=busy>
             <h2>{tr("Channel.Home.Home", "Home")}</h2>
-            <FeedBody
-                groups=group_by_channel(videos)
-                status=status
-                empty_message=tr("Home Page.Nothing here yet", "Nothing here yet")
-                empty_description=tr(
-                    "Home Page.Empty description",
-                    "Videos you start, playlists you use, downloads, and reminders will appear here.",
-                )
-            />
+            {recommendations.map(|recommendations| view! {
+                <RecommendationSection
+                    recommendations=recommendations
+                    on_enable=on_enable_recommendations
+                    on_hide=on_hide_recommendations
+                    on_refresh=on_refresh_recommendations
+                />
+            })}
+            {show_feed.then(|| view! {
+                <FeedBody
+                    groups=group_by_channel(videos)
+                    status=status
+                    empty_message=tr("Home Page.Nothing here yet", "Nothing here yet")
+                    empty_description=tr(
+                        "Home Page.Empty description",
+                        "Videos you start, playlists you use, downloads, and reminders will appear here.",
+                    )
+                />
+            })}
         </div>
     }
 }
@@ -289,10 +535,13 @@ pub fn Home(
 pub fn Subscriptions(
     #[prop(default = Vec::new())] videos: Vec<VideoItem>,
     #[prop(default = FeedStatus::Ready)] status: FeedStatus,
+    #[prop(default = Vec::new())] rss_feeds: Vec<(String, String)>,
     #[prop(default = 0)] now_ms: i64,
     #[prop(default = 0)] utc_offset_minutes: i32,
     #[prop(default = true)] has_subscriptions: bool,
 ) -> impl IntoView {
+    let (videos, rss_errors) = merge_rss_feeds(videos, &rss_feeds);
+    let status = status_with_rss_errors(status, rss_errors);
     let busy = status == FeedStatus::Loading;
     let (empty_message, empty_description) = if has_subscriptions {
         (
@@ -465,6 +714,123 @@ mod tests {
         ]);
         assert_eq!(groups[0].label, "Real Name");
         assert_eq!(groups[0].href.as_deref(), Some("#/channel/chan-a"));
+    }
+
+    #[test]
+    fn recommendation_state_follows_home_vue_branch_order() {
+        let rec = |enabled, have_history, status, videos| HomeRecommendations {
+            videos,
+            status,
+            enabled,
+            have_history,
+        };
+        let one = vec![video("v", "A", "a", None)];
+        assert_eq!(
+            recommendation_state(&rec(false, true, FeedStatus::Ready, one.clone())),
+            RecommendationState::Disabled
+        );
+        assert_eq!(
+            recommendation_state(&rec(true, false, FeedStatus::Loading, Vec::new())),
+            RecommendationState::NeedHistory
+        );
+        assert_eq!(
+            recommendation_state(&rec(true, true, FeedStatus::Loading, Vec::new())),
+            RecommendationState::Loading
+        );
+        assert_eq!(
+            recommendation_state(&rec(
+                true,
+                true,
+                FeedStatus::Error("boom".to_owned()),
+                Vec::new()
+            )),
+            RecommendationState::Unavailable
+        );
+        assert_eq!(
+            recommendation_state(&rec(true, true, FeedStatus::Ready, Vec::new())),
+            RecommendationState::Empty
+        );
+        // Cards stay up while a refresh loads or fails.
+        assert_eq!(
+            recommendation_state(&rec(true, true, FeedStatus::Loading, one.clone())),
+            RecommendationState::Ready
+        );
+        assert_eq!(
+            recommendation_state(&rec(true, true, FeedStatus::Error("x".into()), one)),
+            RecommendationState::Ready
+        );
+    }
+
+    #[test]
+    fn ranked_recommendations_keep_rank_order_and_dedupe() {
+        let ranked = ranked_recommendations(vec![
+            video("older-top", "A", "a", Some(NOW - 5 * DAY_MS)),
+            video("newer", "B", "b", Some(NOW)),
+            video("older-top", "A", "a", Some(NOW - 5 * DAY_MS)),
+        ]);
+        let ids: Vec<&str> = ranked.iter().map(|v| v.video_id.as_str()).collect();
+        assert_eq!(ids, ["older-top", "newer"]);
+    }
+
+    fn rss(channel: &str, entries: &[(&str, &str)]) -> (String, String) {
+        let mut xml = format!(
+            "<feed xmlns:yt=\"http://www.youtube.com/xml/schemas/2015\">\
+             <author><name>{channel}</name></author>"
+        );
+        for (id, published) in entries {
+            xml.push_str(&format!(
+                "<entry><yt:videoId>{id}</yt:videoId><title>Upload {id}</title>\
+                 <link href=\"https://www.youtube.com/watch?v={id}\"/>\
+                 <published>{published}</published></entry>"
+            ));
+        }
+        xml.push_str("</feed>");
+        (format!("UC-{channel}"), xml)
+    }
+
+    #[test]
+    fn rss_rows_merge_under_supplied_rows_and_errors_banner() {
+        let supplied = vec![video("dup", "Rich", "UC-A", Some(NOW))];
+        let (videos, errors) = merge_rss_feeds(
+            supplied,
+            &[
+                rss(
+                    "A",
+                    &[
+                        ("dup", "2026-12-23T00:00:00Z"),
+                        ("fresh", "2026-12-23T06:00:00Z"),
+                    ],
+                ),
+                ("UC-bad".to_owned(), "<html>nope</html>".to_owned()),
+            ],
+        );
+        assert_eq!(errors, ["UC-bad: Invalid subscription RSS root"]);
+        // Grouping dedupe keeps the supplied row for "dup" and
+        // sorts the RSS row in by its published time.
+        let groups = group_by_channel(videos);
+        assert_eq!(groups[0].label, "Rich");
+        assert_eq!(groups[0].videos.len(), 2);
+        assert_eq!(groups[0].videos[0].video_id, "dup");
+        assert_eq!(groups[0].videos[1].title, "Upload fresh");
+        assert_eq!(groups[0].videos[1].author_id, "UC-A");
+        assert_eq!(groups[0].videos[1].length_seconds, 0);
+
+        assert_eq!(
+            status_with_rss_errors(FeedStatus::Ready, errors.clone()),
+            FeedStatus::Error("UC-bad: Invalid subscription RSS root".to_owned())
+        );
+        assert_eq!(
+            status_with_rss_errors(FeedStatus::Error("api".into()), errors),
+            FeedStatus::Error("api\nUC-bad: Invalid subscription RSS root".to_owned())
+        );
+        assert_eq!(
+            status_with_rss_errors(FeedStatus::Loading, vec!["e".into()]),
+            FeedStatus::Loading
+        );
+        assert_eq!(
+            status_with_rss_errors(FeedStatus::Ready, Vec::new()),
+            FeedStatus::Ready
+        );
     }
 
     #[test]

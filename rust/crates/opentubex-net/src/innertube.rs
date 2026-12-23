@@ -539,6 +539,11 @@ pub struct Format {
     pub quality_label: Option<String>,
     pub audio_quality: Option<String>,
     pub approx_duration_ms: Option<u64>,
+    /// `targetDurationSec`: nominal segment duration, present on
+    /// live/post-live formats (youtubei.js `Format.target_duration_sec`).
+    /// Only a finite positive value is kept; anything else cannot
+    /// pace segment references.
+    pub target_duration_sec: Option<f64>,
     pub content_length: Option<u64>,
     pub url: Option<String>,
     pub signature_cipher: Option<String>,
@@ -891,6 +896,8 @@ fn parse_formats(formats: Option<&Value>) -> Vec<Format> {
                 quality_label: str_field(format, "qualityLabel"),
                 audio_quality: str_field(format, "audioQuality"),
                 approx_duration_ms: u64_field(format, "approxDurationMs"),
+                target_duration_sec: f64_field(format, "targetDurationSec")
+                    .filter(|sec| sec.is_finite() && *sec > 0.0),
                 content_length: u64_field(format, "contentLength"),
                 url: str_field(format, "url"),
                 // Older clients name the same field `cipher`.
@@ -942,6 +949,16 @@ fn byte_range_field(format: &Value, field: &str) -> Option<ByteRange> {
     let start = u64_field(range, "start")?;
     let end = u64_field(range, "end")?;
     (end >= start).then_some(ByteRange { start, end })
+}
+
+/// Like [`u64_field`] for fractional values (`targetDurationSec`
+/// may arrive as `5`, `5.0`, or `"5"`).
+fn f64_field(value: &Value, field: &str) -> Option<f64> {
+    match value.get(field)? {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
 }
 
 fn parse_captions(raw: &Value) -> Vec<CaptionTrack> {
@@ -1461,6 +1478,21 @@ mod tests {
                   "languageCode": "en", "isTranslatable": true }
             ] } }
         })
+    }
+
+    #[test]
+    fn target_duration_sec_parses_number_string_and_rejects_junk() {
+        let mut fixture = sabr_player_fixture(3);
+        let formats = fixture["streamingData"]["adaptiveFormats"]
+            .as_array_mut()
+            .unwrap();
+        formats[0]["targetDurationSec"] = json!(5);
+        formats[1]["targetDurationSec"] = json!("2.5");
+        formats[2]["targetDurationSec"] = json!(0);
+        let info = parse_player_response(&fixture).unwrap();
+        assert_eq!(info.adaptive_formats[0].target_duration_sec, Some(5.0));
+        assert_eq!(info.adaptive_formats[1].target_duration_sec, Some(2.5));
+        assert_eq!(info.adaptive_formats[2].target_duration_sec, None);
     }
 
     #[test]

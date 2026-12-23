@@ -1080,6 +1080,28 @@ fn sabr_manifest_format(format: &Value) -> Option<Value> {
     );
     put("width", json!(first_number(format, &["width"])));
     put("height", json!(first_number(format, &["height"])));
+    // Bridge VOD SABR needs segmentDurationSec (youtubei.js
+    // targetDurationSec) or measured format.segments; pass both
+    // through when the document carries them.
+    put(
+        "segmentDurationSec",
+        json!(first_number(
+            format,
+            &[
+                "segmentDurationSec",
+                "targetDurationSec",
+                "target_duration_sec"
+            ]
+        )
+        .filter(|value| value.is_finite() && *value > 0.0)),
+    );
+    if let Some(segments) = format
+        .get("segments")
+        .and_then(Value::as_array)
+        .filter(|segments| !segments.is_empty())
+    {
+        put("segments", Value::Array(segments.clone()));
+    }
     put(
         "frameRate",
         json!(first_number(format, &["fps", "frameRate", "frame_rate"])),
