@@ -20,23 +20,25 @@
 //! unguessable token path, only the discovered device's address may
 //! fetch it, and GET/HEAD/Range are forwarded to the one validated
 //! media URL (redirects revalidated per hop, non-public upstream
-//! addresses refused). There is no audio mux here, and a device that
+//! addresses refused, connects pinned to the validated addresses).
+//! There is no audio mux here, and a device that
 //! was not discovered is an error, never a pretend success.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_REDIRECTS: usize = 5;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_FILE_NAME_CHARS: usize = 180;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_PROXY_HANDLERS: usize = 16;
 
 /// A validated http(s) URL, split for the HTTP client and for
 /// resolving device-supplied relative URLs.
@@ -342,9 +344,9 @@ pub fn download_http(
             return Err("cancelled".to_string());
         }
         let response = if current.is_https() {
-            open_https(&current, "GET", None)?
+            open_https(&current, "GET", None, None)?
         } else {
-            open_http(&current, "GET", &[], None)?
+            open_http(&current, "GET", &[], None, None)?
         };
         if is_redirect(response.status) {
             let location = response
@@ -476,7 +478,7 @@ pub fn http_request(
     if parsed.is_https() {
         return Err("device URLs must be plain http on the local network".to_string());
     }
-    let mut response = open_http(&parsed, method, headers, body)?;
+    let mut response = open_http(&parsed, method, headers, body, None)?;
     let mut out = Vec::new();
     let mut buffer = [0u8; 16 * 1024];
     loop {
@@ -495,6 +497,8 @@ pub fn http_request(
     Ok((response.status, out))
 }
 
+type ProxyClients = Arc<Mutex<Vec<(TcpStream, Arc<AtomicBool>)>>>;
+
 /// A running local media proxy for one cast. Dropping it stops the
 /// server; `stop` does the same explicitly so the caller can order
 /// it against the DLNA Stop action.
@@ -502,7 +506,10 @@ pub struct MediaProxy {
     /// `http://<local-ip>:<port>/<token>/video.mp4`, handed to DLNA.
     pub url: String,
     stop: Arc<AtomicBool>,
-    clients: Arc<Mutex<Vec<TcpStream>>>,
+    /// Live client sockets with a done flag each, so `stop` can cut
+    /// every handler still running (finished ones are pruned on the
+    /// next accept instead of pushing live ones out of a capped vec).
+    clients: ProxyClients,
     accept_thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -514,7 +521,7 @@ impl MediaProxy {
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Ok(clients) = self.clients.lock() {
-            for client in clients.iter() {
+            for (client, _) in clients.iter() {
                 let _ = client.shutdown(std::net::Shutdown::Both);
             }
         }
@@ -582,30 +589,35 @@ fn start_media_proxy_on(
     let path = format!("/{token}/video.mp4");
     let url = format!("http://{}:{port}{path}", bracket_host(&bind_ip.to_string()));
     let stop = Arc::new(AtomicBool::new(false));
-    let clients: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let clients: ProxyClients = Arc::new(Mutex::new(Vec::new()));
     let accept_thread = {
         let stop = Arc::clone(&stop);
         let clients = Arc::clone(&clients);
         let media_url = media_url.to_string();
+        // Bounded handlers: anyone on the LAN can connect to this
+        // port, and each connection costs a thread plus an upstream
+        // fetch, so excess connections are dropped, not queued.
+        let handlers = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, peer)) => {
+                        if handlers.fetch_add(1, Ordering::Relaxed) >= MAX_PROXY_HANDLERS {
+                            handlers.fetch_sub(1, Ordering::Relaxed);
+                            continue;
+                        }
                         // Accepted sockets inherit the listener's
                         // nonblocking mode on some platforms.
                         let _ = stream.set_nonblocking(false);
+                        let done = Arc::new(AtomicBool::new(false));
                         if let Ok(clone) = stream.try_clone() {
                             if let Ok(mut clients) = clients.lock() {
-                                // Forget the oldest sockets past a
-                                // cap; dropping the clone does not
-                                // close the connection itself.
-                                if clients.len() >= 64 {
-                                    clients.drain(..32);
-                                }
-                                clients.push(clone);
+                                clients.retain(|(_, done)| !done.load(Ordering::Relaxed));
+                                clients.push((clone, Arc::clone(&done)));
                             }
                         }
                         let stop = Arc::clone(&stop);
+                        let handlers = Arc::clone(&handlers);
                         let path = path.clone();
                         let media_url = media_url.clone();
                         std::thread::spawn(move || {
@@ -626,6 +638,8 @@ fn start_media_proxy_on(
                             if let Some(closer) = closer {
                                 let _ = closer.shutdown(std::net::Shutdown::Both);
                             }
+                            done.store(true, Ordering::Relaxed);
+                            handlers.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -694,9 +708,18 @@ fn handle_proxy_client(
             return;
         }
     };
-    match fetch_upstream(media_url, &method, range.as_deref(), allow_private_upstream) {
+    match fetch_upstream(
+        media_url,
+        &method,
+        range.as_deref(),
+        allow_private_upstream,
+        stop,
+    ) {
         Ok(mut upstream) => {
-            let head = proxy_response_head(upstream.status, &upstream.headers);
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let head = proxy_response_head(upstream.status, &upstream.headers, &method);
             if stream.write_all(head.as_bytes()).is_err() || method == "HEAD" {
                 return;
             }
@@ -729,15 +752,71 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Reads one line (through `\n`) into `line`, refusing to buffer
+/// more than `max` bytes: `read_line` alone would grow without
+/// bound on a peer that never sends a newline. With a `deadline`,
+/// a peer trickling bytes to hold the connection open is cut off
+/// too (the socket read timeout bounds each wait in between).
+/// Returns the byte count, 0 at EOF before any byte.
+fn read_line_bounded(
+    reader: &mut (impl BufRead + ?Sized),
+    line: &mut String,
+    max: usize,
+    deadline: Option<Instant>,
+) -> std::io::Result<usize> {
+    line.clear();
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "line read timed out",
+            ));
+        }
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        let take = available
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|index| index + 1)
+            .unwrap_or(available.len());
+        if bytes.len() + take > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "line is too long",
+            ));
+        }
+        bytes.extend_from_slice(&available[..take]);
+        let done = bytes.ends_with(b"\n");
+        reader.consume(take);
+        if done {
+            break;
+        }
+    }
+    let read = bytes.len();
+    *line = String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "line is not UTF-8"))?;
+    Ok(read)
+}
+
 /// Reads one request head; returns method, path, and the raw Range
-/// header. Anything malformed or oversized is `None` (close).
+/// header. Anything malformed or oversized is `None` (close). The
+/// whole head must arrive within `CONNECT_TIMEOUT`.
 fn read_proxy_request(stream: &TcpStream) -> Option<(String, String, Option<String>)> {
     let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
     let mut total = 0usize;
     let mut line = String::new();
     let mut read_line = |reader: &mut BufReader<TcpStream>, line: &mut String| {
-        line.clear();
-        let read = reader.read_line(line).ok()?;
+        let read = read_line_bounded(
+            reader,
+            line,
+            MAX_HEADER_BYTES - total.min(MAX_HEADER_BYTES),
+            Some(deadline),
+        )
+        .ok()?;
         total += read;
         (read > 0 && total <= MAX_HEADER_BYTES).then_some(())
     };
@@ -787,28 +866,33 @@ fn parse_range(value: &str) -> Option<String> {
 /// redirects with the same validation as the first hop. Unless
 /// `allow_private_upstream` (loopback tests), an upstream host that
 /// is or resolves to a non-public address is refused, like the
-/// Electron shell; the check and the connect resolve separately,
-/// so a hostile DNS answer could still change between them.
+/// Electron shell. The addresses are resolved once per hop and the
+/// connect is pinned to them, so a DNS answer that changes between
+/// the check and the connect (rebinding) cannot redirect the fetch
+/// to a private address; the `Host` header and TLS name still use
+/// the URL's host.
 fn fetch_upstream(
     media_url: &str,
     method: &str,
     range: Option<&str>,
     allow_private_upstream: bool,
+    stop: &AtomicBool,
 ) -> Result<HttpResponse, String> {
     let mut current = parse_http_url(media_url)?;
     for _ in 0..=MAX_REDIRECTS {
-        if !allow_private_upstream {
-            check_public_upstream(&current)?;
+        if stop.load(Ordering::Relaxed) {
+            return Err("casting stopped".to_string());
         }
+        let addresses = resolve_upstream(&current, allow_private_upstream)?;
         let mut headers = Vec::new();
         if let Some(range) = range {
             headers.push(("Range", range));
         }
         headers.push(("Accept-Encoding", "identity"));
         let response = if current.is_https() {
-            open_https(&current, method, range)?
+            open_https(&current, method, range, Some(addresses))?
         } else {
-            open_http(&current, method, &headers, None)?
+            open_http(&current, method, &headers, None, Some(&addresses))?
         };
         if is_redirect(response.status) {
             let location = response
@@ -822,19 +906,27 @@ fn fetch_upstream(
     Err(format!("too many redirects (more than {MAX_REDIRECTS})"))
 }
 
-fn check_public_upstream(url: &ParsedUrl) -> Result<(), String> {
-    let addresses: Vec<IpAddr> = match url.host.parse::<IpAddr>() {
-        Ok(ip) => vec![ip],
+/// Resolves the upstream host once, refusing non-public addresses
+/// unless `allow_private_upstream`. At most 16 addresses are kept
+/// (the ureq resolver's cap), but every resolved address is
+/// checked, so a host answering with a mix is refused outright.
+fn resolve_upstream(
+    url: &ParsedUrl,
+    allow_private_upstream: bool,
+) -> Result<Vec<SocketAddr>, String> {
+    let addresses: Vec<SocketAddr> = match url.host.parse::<IpAddr>() {
+        Ok(ip) => vec![SocketAddr::new(ip, url.port)],
         Err(_) => (url.host.as_str(), url.port)
             .to_socket_addrs()
             .map_err(|e| format!("cannot resolve {}: {e}", url.host))?
-            .map(|address| address.ip())
             .collect(),
     };
-    if addresses.is_empty() || addresses.iter().any(|ip| is_non_public(*ip)) {
+    if addresses.is_empty()
+        || (!allow_private_upstream && addresses.iter().any(|a| is_non_public(a.ip())))
+    {
         return Err("media address is not allowed".to_string());
     }
-    Ok(())
+    Ok(addresses.into_iter().take(16).collect())
 }
 
 fn is_non_public(ip: IpAddr) -> bool {
@@ -847,23 +939,42 @@ fn is_non_public(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_documentation()
+                // 0.0.0.0/8 ("this host"): connecting to 0.x.y.z
+                // reaches loopback on Linux, not just 0.0.0.0.
+                || v4.octets()[0] == 0
                 // CGNAT 100.64.0.0/10.
                 || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+                // Benchmarking 198.18.0.0/15 and reserved 240.0.0.0/4.
+                || (v4.octets()[0] == 198 && (18..20).contains(&v4.octets()[1]))
+                || v4.octets()[0] >= 240
         }
         IpAddr::V6(v6) => {
             v6.is_loopback()
                 || v6.is_multicast()
                 || v6.is_unspecified()
-                // Unique-local fc00::/7 and link-local fe80::/10.
+                // Unique-local fc00::/7, link-local fe80::/10, and
+                // the deprecated site-local fec0::/10.
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (v6.segments()[0] & 0xffc0) == 0xfec0
+                // Documentation 2001:db8::/32 and discard 100::/64.
+                || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8)
+                || (v6.segments()[0] == 0x0100
+                    && v6.segments()[1] == 0
+                    && v6.segments()[2] == 0
+                    && v6.segments()[3] == 0)
         }
     }
 }
 
 /// The response head sent to the device: upstream status and the
-/// headers a player needs, nothing else forwarded.
-fn proxy_response_head(status: u16, headers: &HashMap<String, String>) -> String {
+/// headers a player needs, nothing else forwarded. Values that do
+/// not parse as what they claim are dropped rather than relayed,
+/// and a chunked upstream body is dechunked here, so its
+/// `Content-Length` (if any) no longer describes what is sent and
+/// is dropped for GET (HEAD keeps it: it describes the body a GET
+/// would have returned).
+fn proxy_response_head(status: u16, headers: &HashMap<String, String>, method: &str) -> String {
     let reason = match status {
         200 => "OK",
         206 => "Partial Content",
@@ -886,14 +997,21 @@ fn proxy_response_head(status: u16, headers: &HashMap<String, String>) -> String
             .map(String::as_str)
             .unwrap_or("video/mp4"),
     );
-    for (name, header) in [
-        ("Content-Length", "content-length"),
-        ("Content-Range", "content-range"),
-        ("Content-Encoding", "content-encoding"),
-    ] {
-        if let Some(value) = headers.get(header) {
-            push(name, value);
+    let chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    if let Some(value) = headers.get("content-length") {
+        if value.trim().parse::<u64>().is_ok() && !(chunked && method != "HEAD") {
+            push("Content-Length", value.trim());
         }
+    }
+    if let Some(value) = headers.get("content-range") {
+        if value.trim_start().starts_with("bytes ") {
+            push("Content-Range", value);
+        }
+    }
+    if let Some(value) = headers.get("content-encoding") {
+        push("Content-Encoding", value);
     }
     push(
         "Accept-Ranges",
@@ -934,22 +1052,66 @@ impl HttpResponse {
     }
 }
 
+/// `pinned`, when given, is the already-validated address list to
+/// connect to instead of resolving `url.host` again. Header names
+/// and values are validated before anything is sent: a value
+/// carrying CR/LF (a DLNA device can smuggle both into its service
+/// type through XML entities, and it lands in the SOAPACTION
+/// header) must never reach the wire as extra headers.
 fn open_http(
     url: &ParsedUrl,
     method: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
+    pinned: Option<&[SocketAddr]>,
 ) -> Result<HttpResponse, String> {
-    let addresses: Vec<_> = (url.host.as_str(), url.port)
-        .to_socket_addrs()
-        .map_err(|e| format!("cannot resolve {}: {e}", url.host))?
-        .collect();
+    let token = |text: &str| {
+        !text.is_empty()
+            && text.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            })
+    };
+    if !token(method)
+        || headers
+            .iter()
+            .any(|(name, value)| !token(name) || value.chars().any(|c| c.is_control() && c != '\t'))
+    {
+        return Err("invalid request header".to_string());
+    }
+    let resolved;
+    let addresses: &[SocketAddr] = match pinned {
+        Some(addresses) => addresses,
+        None => {
+            resolved = (url.host.as_str(), url.port)
+                .to_socket_addrs()
+                .map_err(|e| format!("cannot resolve {}: {e}", url.host))?
+                .collect::<Vec<_>>();
+            &resolved
+        }
+    };
     if addresses.is_empty() {
         return Err(format!("cannot resolve {}", url.host));
     }
     let mut last_error = String::new();
     let mut stream = None;
-    for address in &addresses {
+    for address in addresses {
         match TcpStream::connect_timeout(address, CONNECT_TIMEOUT) {
             Ok(connected) => {
                 stream = Some(connected);
@@ -1005,20 +1167,61 @@ fn open_http(
     })
 }
 
+/// A ureq resolver that only ever returns the addresses the caller
+/// already validated, so the TLS connect cannot be rebound to a
+/// different (private) address than the one that was checked. The
+/// URI host still drives SNI and certificate verification.
+#[derive(Debug)]
+struct PinnedResolver(Vec<SocketAddr>);
+
+impl ureq::unversioned::resolver::Resolver for PinnedResolver {
+    fn resolve(
+        &self,
+        _uri: &ureq::http::Uri,
+        _config: &ureq::config::Config,
+        _timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let mut result = self.empty();
+        for address in self.0.iter().take(16) {
+            result.push(*address);
+        }
+        if result.is_empty() {
+            Err(ureq::Error::HostNotFound)
+        } else {
+            Ok(result)
+        }
+    }
+}
+
 /// One HTTPS request via ureq/rustls, shaped like `open_http` so the
 /// download and proxy loops cannot tell the schemes apart. Redirects
 /// and error statuses come back as responses (the loop owns both),
 /// no proxy is read from the environment (like the plain client),
-/// and identity encoding keeps the content length exact.
-fn open_https(url: &ParsedUrl, method: &str, range: Option<&str>) -> Result<HttpResponse, String> {
+/// and identity encoding keeps the content length exact. `pinned`
+/// pins the connect to already-validated addresses, like
+/// `open_http`.
+fn open_https(
+    url: &ParsedUrl,
+    method: &str,
+    range: Option<&str>,
+    pinned: Option<Vec<SocketAddr>>,
+) -> Result<HttpResponse, String> {
     let config = ureq::Agent::config_builder()
         .max_redirects(0)
         .http_status_as_error(false)
         .proxy(None)
+        .timeout_resolve(Some(CONNECT_TIMEOUT))
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_per_read(Some(READ_TIMEOUT))
         .build();
-    let agent = ureq::Agent::new_with_config(config);
+    let agent = match pinned {
+        Some(addresses) => ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            PinnedResolver(addresses),
+        ),
+        None => ureq::Agent::new_with_config(config),
+    };
     let mut request = match method {
         "HEAD" => agent.head(url.render()),
         _ => agent.get(url.render()),
@@ -1056,10 +1259,13 @@ fn read_headers(reader: &mut impl BufRead) -> Result<(u16, HashMap<String, Strin
     let mut total = 0usize;
     let mut line = String::new();
     let read_line = |reader: &mut dyn BufRead, line: &mut String, total: &mut usize| {
-        line.clear();
-        let read = reader
-            .read_line(line)
-            .map_err(|e| format!("cannot read response: {e}"))?;
+        let read = read_line_bounded(
+            reader,
+            line,
+            MAX_HEADER_BYTES - (*total).min(MAX_HEADER_BYTES),
+            None,
+        )
+        .map_err(|e| format!("cannot read response: {e}"))?;
         *total += read;
         if *total > MAX_HEADER_BYTES {
             return Err("response headers are too large".to_string());
@@ -1108,17 +1314,28 @@ impl<R: BufRead> ChunkedReader<R> {
 
     fn read_chunk_size(&mut self) -> std::io::Result<()> {
         let mut line = String::new();
-        if self.inner.read_line(&mut line)? == 0 {
+        if read_line_bounded(&mut self.inner, &mut line, MAX_HEADER_BYTES, None)? == 0 {
             return Err(truncated());
         }
         let size = line.trim().split(';').next().unwrap_or("");
         self.remaining = u64::from_str_radix(size, 16).map_err(|_| truncated())?;
         if self.remaining == 0 {
-            // Trailers end at the first empty line.
+            // Trailers end at the first empty line; cap their total
+            // so a peer cannot stream them forever.
+            let mut trailer_bytes = 0usize;
             loop {
-                line.clear();
-                if self.inner.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
+                let read = read_line_bounded(
+                    &mut self.inner,
+                    &mut line,
+                    MAX_HEADER_BYTES - trailer_bytes.min(MAX_HEADER_BYTES),
+                    None,
+                )?;
+                trailer_bytes += read;
+                if read == 0 || line == "\r\n" || line == "\n" {
                     break;
+                }
+                if trailer_bytes > MAX_HEADER_BYTES {
+                    return Err(truncated());
                 }
             }
             self.finished = true;
@@ -1236,7 +1453,14 @@ pub fn parse_dlna_device(xml: &str, location: &str, sender_ip: &str) -> Option<D
     let (service_type, control_url) = tag_blocks(xml, "service").into_iter().find_map(|block| {
         let service_type = tag_text(block, "serviceType")?.trim().to_string();
         let control_url = tag_text(block, "controlURL")?.trim().to_string();
+        // The service type lands in the SOAPACTION header and the
+        // SOAP envelope, so it must be a plain URN: XML entities in
+        // the description could otherwise decode to CR/LF or a
+        // quote and inject headers or markup.
         (service_type.starts_with("urn:schemas-upnp-org:service:AVTransport:")
+            && service_type
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'<' | b'>' | b'&'))
             && !control_url.is_empty())
         .then_some((service_type, control_url))
     })?;
@@ -1770,7 +1994,7 @@ mod tests {
         headers.insert("content-length".to_string(), "10".to_string());
         headers.insert("content-range".to_string(), "bytes 0-9/100".to_string());
         headers.insert("set-cookie".to_string(), "secret=1".to_string());
-        let head = proxy_response_head(206, &headers);
+        let head = proxy_response_head(206, &headers, "GET");
         assert!(head.starts_with("HTTP/1.1 206 Partial Content\r\n"));
         assert!(head.contains("Content-Type: video/webm\r\n"));
         assert!(head.contains("Content-Length: 10\r\n"));
@@ -1778,8 +2002,23 @@ mod tests {
         assert!(head.contains("Accept-Ranges: bytes\r\n"));
         assert!(!head.contains("secret"));
         // No upstream type: the DLNA default, still well-formed.
-        let head = proxy_response_head(200, &HashMap::new());
+        let head = proxy_response_head(200, &HashMap::new(), "GET");
         assert!(head.contains("Content-Type: video/mp4\r\n"));
+        // A chunked body is dechunked here, so a GET must not relay
+        // the upstream length; a HEAD keeps it. Garbage values are
+        // dropped instead of relayed.
+        let mut headers = HashMap::new();
+        headers.insert("transfer-encoding".to_string(), "chunked".to_string());
+        headers.insert("content-length".to_string(), "10".to_string());
+        headers.insert("content-range".to_string(), "items 0-9/100".to_string());
+        let head = proxy_response_head(200, &headers, "GET");
+        assert!(!head.contains("Content-Length"), "{head}");
+        assert!(!head.contains("Content-Range"), "{head}");
+        let head = proxy_response_head(200, &headers, "HEAD");
+        assert!(head.contains("Content-Length: 10\r\n"), "{head}");
+        headers.insert("content-length".to_string(), "10; x".to_string());
+        let head = proxy_response_head(200, &headers, "HEAD");
+        assert!(!head.contains("Content-Length"), "{head}");
     }
 
     #[test]
@@ -1792,10 +2031,18 @@ mod tests {
             "169.254.1.1",
             "100.64.0.1",
             "0.0.0.0",
+            // 0.0.0.0/8 reaches loopback on Linux.
+            "0.0.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
             "::1",
             "fd00::1",
             "fe80::1",
+            "fec0::1",
+            "2001:db8::1",
+            "100::1",
             "::ffff:127.0.0.1",
+            "::ffff:0.0.0.1",
         ] {
             assert!(is_non_public(ip.parse().unwrap()), "{ip} allowed");
         }
@@ -1808,7 +2055,63 @@ mod tests {
             assert!(!is_non_public(ip.parse().unwrap()), "{ip} blocked");
         }
         let local = parse_http_url("http://127.0.0.1:9/v.mp4").unwrap();
-        assert!(check_public_upstream(&local).is_err());
+        assert!(resolve_upstream(&local, false).is_err());
+        // The pinned addresses are the validated ones, port included.
+        assert_eq!(
+            resolve_upstream(&local, true).unwrap(),
+            vec!["127.0.0.1:9".parse::<SocketAddr>().unwrap()]
+        );
+        let zero = parse_http_url("http://0.0.0.1:9/v.mp4").unwrap();
+        assert!(resolve_upstream(&zero, false).is_err());
+    }
+
+    #[test]
+    fn header_values_cannot_inject() {
+        // Rejected before connecting, so the dead port is never hit.
+        for headers in [
+            vec![("SOAPACTION", "\"urn:x\"\r\nInjected: 1")],
+            vec![("Bad Name", "x")],
+            vec![("X-Test", "a\nb")],
+        ] {
+            let error =
+                http_request("POST", "http://127.0.0.1:9/c", &headers, None, 64).unwrap_err();
+            assert!(error.contains("header"), "{error}");
+        }
+        // A device description smuggling CR/LF into the service
+        // type through XML entities is not a usable device.
+        let smuggled = DESCRIPTION.replace(
+            "AVTransport:1</serviceType>",
+            "AVTransport:1&#13;&#10;Injected: 1</serviceType>",
+        );
+        assert_eq!(
+            parse_dlna_device(&smuggled, "http://192.168.1.5:8080/desc.xml", "192.168.1.5"),
+            None
+        );
+    }
+
+    #[test]
+    fn lines_are_bounded() {
+        let mut reader = std::io::Cursor::new(vec![b'x'; MAX_HEADER_BYTES + 1]);
+        let mut line = String::new();
+        assert!(read_line_bounded(&mut reader, &mut line, MAX_HEADER_BYTES, None).is_err());
+        assert!(line.len() <= MAX_HEADER_BYTES);
+        // Response headers with one endless line fail the same way.
+        let mut reader = std::io::BufReader::new(std::io::Cursor::new(
+            format!(
+                "HTTP/1.1 200 OK\r\nX: {}\r\n\r\n",
+                "y".repeat(MAX_HEADER_BYTES)
+            )
+            .into_bytes(),
+        ));
+        assert!(read_headers(&mut reader).is_err());
+        // And a chunk-size line that never ends.
+        let mut chunked = ChunkedReader::new(std::io::BufReader::new(std::io::Cursor::new(vec![
+                b'f';
+                MAX_HEADER_BYTES
+                    + 1
+            ])));
+        let mut buffer = [0u8; 8];
+        assert!(chunked.read(&mut buffer).is_err());
     }
 
     /// One raw request to the proxy; returns the whole response.
@@ -1916,6 +2219,13 @@ mod tests {
             &format!("GET {path} HTTP/1.1\r\nHost: x\r\nRange: bytes=9-1\r\n\r\n"),
         );
         assert!(response.starts_with("HTTP/1.1 416"), "{response}");
+
+        // One endless request line is cut off, not buffered.
+        let response = raw_request(
+            port,
+            &format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(MAX_HEADER_BYTES)),
+        );
+        assert!(response.is_empty(), "{response:.80}");
 
         // After stop, the port refuses new connections.
         proxy.stop();

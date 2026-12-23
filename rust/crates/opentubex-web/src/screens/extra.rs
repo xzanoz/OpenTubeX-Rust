@@ -4535,7 +4535,7 @@ fn channel_community_view(
                         .into_any()
                 }
             }}
-            {(has_more && total > 0).then(|| {
+            {has_more.then(|| {
                 view! {
                     <button on:click=move |_| {
                         if let Some(on_fetch_more) = on_fetch_more {
@@ -5052,7 +5052,7 @@ fn channel_search_view(
                         .into_any()
                 }
             }}
-            {(has_more && total > 0).then(|| {
+            {has_more.then(|| {
                 view! {
                     <button on:click=move |_| {
                         if let Some(on_fetch_more) = on_fetch_more {

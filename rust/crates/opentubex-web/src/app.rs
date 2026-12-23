@@ -57,13 +57,13 @@ use crate::screens::extra::{
 };
 use crate::screens::home::{FeedStatus, Home, Subscriptions};
 use crate::screens::library::{History, SubscribedChannels, UserPlaylists};
-#[cfg(target_arch = "wasm32")]
-use crate::screens::misc::INVIDIOUS_INSTANCES_URL;
 use crate::screens::misc::{
     playlist_from_value, search_results_from_value, ChannelHeader, ChannelInfo,
     InvidiousInstancesState, PlaylistHeader, PlaylistList, SearchKind, SearchResults, SettingDef,
     Settings, VideoRow, WatchInfo, WatchShell,
 };
+#[cfg(target_arch = "wasm32")]
+use crate::screens::misc::{INVIDIOUS_INSTANCES_STATIC_PATH, INVIDIOUS_INSTANCES_URL};
 
 /// Top-level screens the shell can show, one per route kind plus
 /// the about screen `parse_route` folds into `RedirectRoot`.
@@ -386,8 +386,11 @@ fn begin_load_more(page: &mut RoutePage) -> Option<NextPage> {
 /// rows without duplicates and advances the marker: a fresh
 /// continuation token (a repeated token or a page with nothing
 /// new ends the list instead of looping), the next page number
-/// (an empty or all-duplicate page, or reaching `videoCount`,
-/// ends it). Failure, including an `error` field in the
+/// (only an empty page or reaching `videoCount` ends it: an
+/// all-duplicate page still advances, like `Hashtag.vue`'s
+/// `hasMoreVideos = fetchedVideos.length > 0`, since the page
+/// number itself cannot loop). Failure, including an `error`
+/// field in the
 /// document, records the message and keeps items and marker.
 fn apply_next_page(page: &mut RoutePage, route: &Route, result: Result<Value, String>) {
     page.loading_more = false;
@@ -403,6 +406,7 @@ fn apply_next_page(page: &mut RoutePage, route: &Route, result: Result<Value, St
         }
     };
     page.load_error = None;
+    let fetched = page_items(&doc).len();
     let added = merge_page_items(&mut page.items, page_items(&doc));
     page.next = match &page.next {
         Some(NextPage::Continuation(previous)) if added > 0 => continuation_from_document(&doc)
@@ -412,7 +416,7 @@ fn apply_next_page(page: &mut RoutePage, route: &Route, result: Result<Value, St
                         .is_some()
             })
             .map(NextPage::Continuation),
-        Some(NextPage::Page(number)) if added > 0 => {
+        Some(NextPage::Page(number)) if fetched > 0 => {
             let complete = matches!(route, Route::Playlist { .. })
                 && (playlist_complete(&doc, page.items.len())
                     || playlist_complete(&page.doc, page.items.len()));
@@ -579,16 +583,45 @@ fn load_invidious_instances(state: RwSignal<InvidiousInstancesState>) {
         return;
     }
     #[cfg(target_arch = "wasm32")]
-    fetch_json(
-        INVIDIOUS_INSTANCES_URL.to_owned(),
-        Box::new(move |result| {
-            state.set(InvidiousInstancesState::from_fetch_result(result));
-        }),
-    );
+    {
+        // Plain web fetches the instance directly, so only
+        // CORS-enabled instances are usable; the Tauri shell
+        // fetches through its allowlist and needs no CORS.
+        let require_cors = tauri_core().is_none();
+        // The JavaScript store gives the public directory 15
+        // seconds, then keeps the bundled list. Do the same: a
+        // timeout, failure, or empty usable list fetches
+        // `static/invidious-instances.json` before giving up.
+        fetch_json_timeout(
+            INVIDIOUS_INSTANCES_URL.to_owned(),
+            15_000,
+            Box::new(move |result| {
+                let primary = InvidiousInstancesState::from_fetch_result(result, require_cors);
+                if primary.needs_static_fallback() {
+                    fetch_json(
+                        INVIDIOUS_INSTANCES_STATIC_PATH.to_owned(),
+                        Box::new(move |result| {
+                            state.set(InvidiousInstancesState::from_static_fetch_result(
+                                result,
+                                require_cors,
+                                primary,
+                            ));
+                        }),
+                    );
+                } else {
+                    state.set(primary);
+                }
+            }),
+        );
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    state.set(InvidiousInstancesState::from_fetch_result(Err(
-        "Fetching needs the browser or the Tauri shell; this host build has neither.".to_owned(),
-    )));
+    state.set(InvidiousInstancesState::from_fetch_result(
+        Err(
+            "Fetching needs the browser or the Tauri shell; this host build has neither."
+                .to_owned(),
+        ),
+        true,
+    ));
 }
 
 type ChannelSearchCache = RwSignal<Option<(String, String, FetchState)>>;
@@ -1096,7 +1129,8 @@ mod promise {
 type BodyDone = Box<dyn FnOnce(Result<(i64, wasm_bindgen::JsValue), String>)>;
 
 #[cfg(target_arch = "wasm32")]
-fn fetch_body(url: String, method: &'static str, done: BodyDone) {
+fn fetch_body(url: String, method: &'static str, timeout_ms: Option<u32>, done: BodyDone) {
+    use leptos::web_sys::js_sys::{Object, Reflect};
     use wasm_bindgen::JsValue;
     let done = promise::share(done);
     let Some(window) = leptos::web_sys::window() else {
@@ -1104,7 +1138,26 @@ fn fetch_body(url: String, method: &'static str, done: BodyDone) {
         return;
     };
     let window: JsValue = window.into();
-    let fetch_promise = match promise::call(&window, "fetch", &[JsValue::from_str(&url)]) {
+    // `AbortSignal.timeout` where the browser has it (the
+    // JavaScript `fetchWithTimeout`); older WebViews without it
+    // simply fetch without a deadline instead of failing.
+    let init = timeout_ms.and_then(|ms| {
+        let abort_signal = promise::get(&window, "AbortSignal")?;
+        let signal = promise::call(
+            &abort_signal,
+            "timeout",
+            &[JsValue::from_f64(f64::from(ms))],
+        )
+        .ok()?;
+        let init = Object::new();
+        Reflect::set(&init, &JsValue::from_str("signal"), &signal).ok()?;
+        Some(JsValue::from(init))
+    });
+    let fetch_args: Vec<JsValue> = match init {
+        Some(init) => vec![JsValue::from_str(&url), init],
+        None => vec![JsValue::from_str(&url)],
+    };
+    let fetch_promise = match promise::call(&window, "fetch", &fetch_args) {
         Ok(promise) => promise,
         Err(message) => {
             promise::finish(&done, Err(message));
@@ -1159,9 +1212,17 @@ fn fetch_body(url: String, method: &'static str, done: BodyDone) {
 /// field turns the status itself into the error.
 #[cfg(target_arch = "wasm32")]
 fn fetch_json(url: String, done: promise::Done) {
+    fetch_json_timeout(url, 0, done);
+}
+
+/// [`fetch_json`] with an `AbortSignal.timeout` deadline;
+/// `timeout_ms` of 0 means no deadline.
+#[cfg(target_arch = "wasm32")]
+fn fetch_json_timeout(url: String, timeout_ms: u32, done: promise::Done) {
     fetch_body(
         url,
         "json",
+        (timeout_ms > 0).then_some(timeout_ms),
         Box::new(move |result| {
             done(result.and_then(|(status, json)| {
                 promise::to_json(&json).and_then(|doc| {
@@ -1183,6 +1244,7 @@ fn fetch_text(url: String, done: Box<dyn FnOnce(Result<String, String>)>) {
     fetch_body(
         url,
         "text",
+        None,
         Box::new(move |result| {
             done(result.and_then(|(status, body)| {
                 if (200..300).contains(&status) {
@@ -2607,6 +2669,25 @@ mod tests {
         apply_next_page(&mut page, &search, Ok(json!([])));
         assert_eq!(page.next, None);
         assert_eq!(page.items.len(), 2);
+    }
+
+    #[test]
+    fn hashtag_duplicate_page_still_advances() {
+        // New uploads shift hashtag pages, so a whole page can
+        // repeat; the JS view pages while a page is non-empty.
+        let hashtag = Route::Hashtag { tag: "x".into() };
+        let mut page = initial_page(&hashtag, json!({"results": [{"videoId": "v1"}]}));
+        assert_eq!(begin_load_more(&mut page), Some(NextPage::Page(2)));
+        apply_next_page(
+            &mut page,
+            &hashtag,
+            Ok(json!({"results": [{"videoId": "v1"}]})),
+        );
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.next, Some(NextPage::Page(3)));
+        begin_load_more(&mut page);
+        apply_next_page(&mut page, &hashtag, Ok(json!({"results": []})));
+        assert_eq!(page.next, None);
     }
 
     #[test]

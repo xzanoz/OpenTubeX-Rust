@@ -248,13 +248,60 @@ pub fn check_instance(instance: &str) -> Result<&str, String> {
         || authority.contains('@')
         || instance.contains(['?', '#', '\\'])
         || instance.chars().any(char::is_whitespace)
-        || path
-            .split('/')
-            .any(|segment| segment == ".." || segment.is_empty() && !path.is_empty())
+        || !valid_authority(authority)
+        || path.split('/').any(|segment| {
+            // Percent-encoded dot segments normalize to `.`/`..`
+            // in URL parsers, and an encoded slash splits a segment
+            // the same way, so both escape the path prefix.
+            let lower = segment.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
+            ) || lower.contains("%2f")
+                || lower.contains("%5c")
+                || (segment.is_empty() && !path.is_empty())
+        })
     {
         return Err(format!("invalid Invidious instance: {instance}"));
     }
     Ok(instance)
+}
+
+/// `host`, `host:port`, `[ipv6]`, or `[ipv6]:port` with a plain
+/// host name or address: no percent escapes or other characters a
+/// URL parser might reinterpret as a different host.
+fn valid_authority(authority: &str) -> bool {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((host, "")) => (host, None),
+            Some((host, tail)) => match tail.strip_prefix(':') {
+                Some(port) => (host, Some(port)),
+                None => return false,
+            },
+            None => return false,
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    let host_ok = if host.contains(':') {
+        host.chars()
+            .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+    } else {
+        !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
+    let port_ok = port.is_none_or(|port| {
+        !port.is_empty()
+            && port.len() <= 5
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|port| port != 0)
+    });
+    host_ok && port_ok
 }
 
 fn check_text(text: &str) -> Result<(), String> {
@@ -280,11 +327,18 @@ fn check_id(id: &str, max_len: usize) -> Result<String, String> {
 
 fn check_hashtag(tag: &str) -> Result<String, String> {
     let tag = decode(tag)?.trim().trim_start_matches('#').to_lowercase();
+    // The tag is interpolated into the request path unencoded, so
+    // `.`/`..` would traverse out of the hashtag route and
+    // `?`/`#`/`&`/`=`/`%` would break into the query or fragment.
     if tag.is_empty()
+        || tag == "."
+        || tag == ".."
         || tag.chars().count() > 100
-        || tag
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '\\')
+        || tag.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '/' | '\\' | '?' | '#' | '&' | '=' | '%')
+        })
     {
         return Err("invalid hashtag".to_string());
     }
@@ -611,6 +665,13 @@ mod tests {
             "channels/UCabc/videos?continuation=../x",
             "channels/UCabc/videos?sort_by=random",
             "playlists/PLabc?page=10000",
+            // The hashtag is interpolated into the path unencoded.
+            "hashtag/..",
+            "hashtag/.",
+            "hashtag/%2e%2e",
+            "hashtag/a%3fadmin%3d1",
+            "hashtag/a%23frag",
+            "hashtag/a%26b",
         ] {
             assert!(parse_route(Some(path), None).is_err(), "accepted {path:?}");
         }
@@ -638,7 +699,13 @@ mod tests {
             "https://invidious.example?x=1",
             "https://invidious.example#frag",
             "https://invidious.example/../etc",
+            "https://invidious.example/%2e%2e/etc",
+            "https://invidious.example/a%2fb",
             "https://invidious .example",
+            "https://invidious%2eexample",
+            "https://invidious.example:99999",
+            "https://invidious.example:0",
+            "https://[::1",
             "javascript:alert(1)",
         ] {
             assert!(check_instance(instance).is_err(), "accepted {instance:?}");

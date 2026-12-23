@@ -401,6 +401,7 @@ fn download_cancel(state: tauri::State<'_, AppState>, id: u64) -> Result<bool, S
 #[tauri::command]
 async fn cast_discover(state: tauri::State<'_, AppState>) -> Result<Vec<Value>, String> {
     let cast_devices = Arc::clone(&state.cast_devices);
+    let active_cast = Arc::clone(&state.active_cast);
     let devices = tauri::async_runtime::spawn_blocking(discover_dlna_devices)
         .await
         .map_err(|e| e.to_string())??;
@@ -414,9 +415,27 @@ async fn cast_discover(state: tauri::State<'_, AppState>) -> Result<Vec<Value>, 
             })
         })
         .collect();
+    // Replace, never accumulate: a device seen once keeps its
+    // address in the map otherwise, and after DHCP reassigns that
+    // address `cast_start` would trust (and the proxy would allow)
+    // whatever host now holds it. The active cast's device is kept
+    // even if it missed this discovery round, so `cast_stop` can
+    // still reach it.
+    let active_id = match active_cast.lock() {
+        Ok(active) => match &*active {
+            Some(CastSlot::Active { device_id, .. }) => Some(device_id.clone()),
+            _ => None,
+        },
+        Err(_) => None,
+    };
     let mut known = cast_devices.lock().map_err(|e| e.to_string())?;
-    for device in devices {
-        known.insert(device.id.clone(), device);
+    let active_device = active_id.and_then(|id| known.get(&id).cloned());
+    *known = devices
+        .into_iter()
+        .map(|device| (device.id.clone(), device))
+        .collect();
+    if let Some(device) = active_device {
+        known.entry(device.id.clone()).or_insert(device);
     }
     Ok(list)
 }
@@ -442,7 +461,12 @@ fn discover_dlna_devices() -> Result<Vec<DlnaDevice>, String> {
                 let message = String::from_utf8_lossy(&buffer[..read]);
                 let sender_ip = sender.ip().to_string();
                 if let Some(location) = native_media::parse_ssdp_location(&message, &sender_ip) {
-                    locations.entry(location).or_insert(sender_ip);
+                    // Each location costs a description fetch below,
+                    // so a LAN flood of replies must not queue an
+                    // unbounded number of them.
+                    if locations.len() < 32 {
+                        locations.entry(location).or_insert(sender_ip);
+                    }
                 }
             }
             // Read timeouts just mean no reply yet; other errors end

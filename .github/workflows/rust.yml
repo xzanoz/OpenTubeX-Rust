@@ -32,15 +32,58 @@ jobs:
       - run: cargo test
       - run: cargo check -p opentubex-web --target wasm32-unknown-unknown
 
+  # Real Trunk build of the Leptos renderer. The dist is uploaded so
+  # the shell matrix below embeds the actual frontend instead of a
+  # placeholder. This proves the web bundle builds; it does not
+  # replace the browser gate for the built page.
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: trunk-cache
+        with:
+          path: ~/.cargo/bin/trunk
+          key: trunk-0.22.3-${{ runner.os }}
+      - if: steps.trunk-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked trunk --version 0.22.3
+      - name: Build web dist with Trunk
+        working-directory: rust/crates/opentubex-web
+        # rust/rust-toolchain.toml pins 1.85 for the workspace job;
+        # this job installed the wasm target on stable, so name it.
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: trunk build --release
+      - name: Verify dist contents
+        shell: bash
+        run: |
+          dist=rust/crates/opentubex-web/dist
+          test -s "$dist/index.html"
+          test -s "$dist/player-bridge.js"
+          ls "$dist"/*.css >/dev/null
+          ls "$dist"/*_bg.wasm >/dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: opentubex-web-dist
+          path: rust/crates/opentubex-web/dist
+          if-no-files-found: error
+          retention-days: 1
+
   # The Tauri shell is excluded from the workspace above because it
   # needs the platform webview libraries; build it explicitly.
-  # frontendDist (rust/crates/opentubex-web/dist) is gitignored; a
-  # placeholder index.html lets generate_context! compile here.
+  # frontendDist (rust/crates/opentubex-web/dist) is gitignored, so
+  # the real dist built by the web job is downloaded here and
+  # generate_context! embeds it on each desktop OS.
   # Current Tauri dependencies need rustc > 1.85 (atk 0.19 needs
   # 1.92), so this job uses stable; the workspace crates above stay
-  # on the pinned 1.85. The
-  # real Trunk build is verified by the browser gate, not this job.
+  # on the pinned 1.85. Bundling installers and mobile targets are
+  # not covered: there is no release/signing setup or generated
+  # Android/iOS Tauri project yet.
   shell:
+    needs: web
     strategy:
       fail-fast: false
       matrix:
@@ -57,9 +100,9 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --manifest-path rust/shell/Cargo.toml --check
-      - name: Placeholder frontendDist for compile check
-        shell: bash
-        run: |
-          mkdir -p rust/crates/opentubex-web/dist
-          printf '<!DOCTYPE html><title>OpenTubeX</title>' > rust/crates/opentubex-web/dist/index.html
+      - name: Download real frontendDist from the web job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: opentubex-web-dist
+          path: rust/crates/opentubex-web/dist
       - run: cargo test --manifest-path rust/shell/Cargo.toml

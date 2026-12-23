@@ -354,15 +354,25 @@ pub fn invidious_instances_from_defs(
 /// Public instance list the picker offers, fetched by the shell.
 pub const INVIDIOUS_INSTANCES_URL: &str = "https://api.invidious.io/instances.json";
 
+/// Bundled instance list used when the public directory cannot
+/// be reached, mirroring `fetchInvidiousInstancesFromFile`.
+pub const INVIDIOUS_INSTANCES_STATIC_PATH: &str = "static/invidious-instances.json";
+
 /// Parses the api.invidious.io `instances.json` document:
 /// `[name, {uri, api, cors, type, ...}]` pairs, where `api`/`cors`
 /// may be `null` and `type` is `"https"`, `"onion"` or `"i2p"`.
 /// Only usable public API instances survive: `type` is `"https"`,
 /// `api` is `true`, and `uri` normalizes to an `https://` address.
+/// With `require_cors` (plain web, where the browser fetches the
+/// instance directly) entries without `cors: true` drop out too,
+/// like `fetchInvidiousInstances` in `store/modules/invidious.js`
+/// (`!process.env.IS_NATIVE && !instance[1].cors`); the Tauri
+/// shell fetches through its allowlist, so it passes `false`.
 /// Survivors are deduplicated and sorted by address. A document
 /// that is not a list is an error, not an empty list.
 pub fn public_invidious_instances_from_value(
     doc: &Value,
+    require_cors: bool,
 ) -> Result<Vec<InvidiousInstance>, String> {
     let Some(items) = doc.as_array() else {
         return Err("The public Invidious instance list was not a list.".to_owned());
@@ -376,7 +386,10 @@ pub fn public_invidious_instances_from_value(
         else {
             continue;
         };
-        if text(info, "type") != "https" || !flag(info, "api") {
+        if text(info, "type") != "https"
+            || !flag(info, "api")
+            || (require_cors && !flag(info, "cors"))
+        {
             continue;
         }
         if let Some(url) = normalize_invidious_instance(&text(info, "uri")) {
@@ -419,10 +432,42 @@ impl InvidiousInstancesState {
     /// malformed document becomes [`Self::Error`] with its
     /// message, a parsed document becomes [`Self::Ready`]
     /// (possibly empty, when nothing usable was listed).
-    pub fn from_fetch_result(result: Result<Value, String>) -> Self {
-        match result.and_then(|doc| public_invidious_instances_from_value(&doc)) {
+    pub fn from_fetch_result(result: Result<Value, String>, require_cors: bool) -> Self {
+        match result.and_then(|doc| public_invidious_instances_from_value(&doc, require_cors)) {
             Ok(instances) => Self::Ready(instances),
             Err(message) => Self::Error(message),
+        }
+    }
+
+    /// Whether the bundled list should be tried: the public
+    /// directory failed, or it listed nothing usable here. The
+    /// JavaScript store keeps its static list in both cases.
+    pub fn needs_static_fallback(&self) -> bool {
+        matches!(self, Self::Error(_))
+            || matches!(self, Self::Ready(instances) if instances.is_empty())
+    }
+
+    /// Folds the bundled-list fetch in. A usable bundled list
+    /// wins; otherwise the primary failure stays visible instead
+    /// of being replaced by a second, less useful error.
+    pub fn from_static_fetch_result(
+        result: Result<Value, String>,
+        require_cors: bool,
+        primary: Self,
+    ) -> Self {
+        let instances = result
+            .ok()
+            .map(|doc| invidious_instances_from_value(&doc, require_cors))
+            .unwrap_or_default();
+        if instances.is_empty() {
+            match primary {
+                Self::Error(_) => primary,
+                _ => Self::Error(
+                    "The public Invidious instance list had no usable instance.".to_owned(),
+                ),
+            }
+        } else {
+            Self::Ready(instances)
         }
     }
 
@@ -1673,7 +1718,7 @@ mod tests {
             ["broken"],
             "https://not-a-pair.example"
         ]);
-        let urls: Vec<String> = public_invidious_instances_from_value(&doc)
+        let urls: Vec<String> = public_invidious_instances_from_value(&doc, false)
             .unwrap()
             .into_iter()
             .map(|instance| instance.url)
@@ -1683,11 +1728,19 @@ mod tests {
             ["https://inv.alpha.example", "https://yt.zeta.example"]
         );
         // Not a list is an error; an empty list is just empty.
-        assert!(public_invidious_instances_from_value(&json!({"error": "x"})).is_err());
+        assert!(public_invidious_instances_from_value(&json!({"error": "x"}), false).is_err());
         assert_eq!(
-            public_invidious_instances_from_value(&json!([])).unwrap(),
+            public_invidious_instances_from_value(&json!([]), false).unwrap(),
             []
         );
+        // On the plain web only CORS-enabled instances survive:
+        // alpha (cors false) drops out, zeta (cors true) stays.
+        let urls: Vec<String> = public_invidious_instances_from_value(&doc, true)
+            .unwrap()
+            .into_iter()
+            .map(|instance| instance.url)
+            .collect();
+        assert_eq!(urls, ["https://yt.zeta.example"]);
     }
 
     #[test]
@@ -1700,9 +1753,10 @@ mod tests {
         assert_eq!(state, InvidiousInstancesState::Loading);
 
         // Fetch errors keep their message; retry is allowed.
-        let mut state = InvidiousInstancesState::from_fetch_result(Err(
-            "Could not reach the server".to_owned(),
-        ));
+        let mut state = InvidiousInstancesState::from_fetch_result(
+            Err("Could not reach the server".to_owned()),
+            true,
+        );
         assert_eq!(
             state,
             InvidiousInstancesState::Error("Could not reach the server".to_owned())
@@ -1711,15 +1765,50 @@ mod tests {
 
         // A malformed document is an error, not an empty list.
         assert!(matches!(
-            InvidiousInstancesState::from_fetch_result(Ok(json!(null))),
+            InvidiousInstancesState::from_fetch_result(Ok(json!(null)), true),
             InvidiousInstancesState::Error(_)
         ));
 
-        let state = InvidiousInstancesState::from_fetch_result(Ok(json!([
-            ["a.example", {"api": true, "type": "https",
-                           "uri": "https://a.example"}]
-        ])));
+        let state = InvidiousInstancesState::from_fetch_result(
+            Ok(json!([
+                ["a.example", {"api": true, "type": "https",
+                               "uri": "https://a.example"}]
+            ])),
+            false,
+        );
         assert_eq!(state.instances()[0].url, "https://a.example");
+        // The same entry without `cors` is unusable on the web.
+        let state = InvidiousInstancesState::from_fetch_result(
+            Ok(json!([
+                ["a.example", {"api": true, "type": "https",
+                               "uri": "https://a.example"}]
+            ])),
+            true,
+        );
+        assert!(state.instances().is_empty());
+        assert!(state.needs_static_fallback());
+
+        // The bundled list rescues a failed public fetch, with
+        // the same CORS rule; if it also has nothing usable, the
+        // public failure remains the visible error.
+        let primary = InvidiousInstancesState::Error("timed out".to_owned());
+        let state = InvidiousInstancesState::from_static_fetch_result(
+            Ok(json!([
+                {"url": "https://blocked.example", "cors": false},
+                {"url": "https://open.example", "cors": true}
+            ])),
+            true,
+            primary.clone(),
+        );
+        assert_eq!(state.instances()[0].url, "https://open.example");
+        assert_eq!(
+            InvidiousInstancesState::from_static_fetch_result(
+                Err("missing".to_owned()),
+                true,
+                primary.clone(),
+            ),
+            primary
+        );
     }
 
     #[test]
