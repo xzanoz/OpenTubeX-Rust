@@ -279,6 +279,7 @@ fn build_window(
                 if payload.event() == tauri::webview::PageLoadEvent::Finished
                     && RumbleChallenge::navigation_allowed(Some(payload.url().as_str()))
                 {
+                    let _ = window.eval(PROBE_SCRIPT);
                     std::thread::spawn(move || poll_probe(window));
                 }
             });

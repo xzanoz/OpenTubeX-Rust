@@ -357,6 +357,7 @@ impl ClientIdCache {
 
     /// Forgets the cached ID, like the JS
     /// `resetSoundCloudClientId` the tests used.
+    #[allow(dead_code)] // parity API, no caller yet
     pub fn reset(&self) {
         if let Ok(mut cached) = self.cached.lock() {
             *cached = None;
@@ -387,6 +388,7 @@ impl SoundCloudState {
     /// the ID in Rust (appending it to an api-v2 request itself)
     /// instead of handing it to the renderer.
     #[cfg(not(soundcloud_standalone))]
+    #[allow(dead_code)] // parity API, no caller yet
     pub fn client_id_blocking(&self, rejected: Option<&str>) -> Result<String, String> {
         self.cache
             .get_or_scrape(now_ms(), rejected, || scrape_client_id_with(fetch_text))
@@ -395,6 +397,7 @@ impl SoundCloudState {
     /// Blocking form of the resolve command, for a coordinator
     /// that routes in Rust instead of the renderer.
     #[cfg(not(soundcloud_standalone))]
+    #[allow(dead_code)] // parity API, no caller yet
     pub fn resolve_permalink_blocking(&self, input: &str) -> Result<ResolvedPermalink, String> {
         resolve_permalink_with(
             input,
