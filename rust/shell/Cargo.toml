@@ -30,8 +30,8 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # Already in the tree via opentubex-net, so this adds no new crates.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # Chromecast CASTv2 TLS (src/native_media.rs): rustls direct with
-# the aws_lc_rs provider ureq already pulls in; no new crates.
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# the ring provider ureq already pulls in; no new crates.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # System notifications (src/tray.rs). The coordinator registers
 # `tauri_plugin_notification::init()` on the builder; calling it
 # from Rust needs no capability entry, the JS guest bindings do
