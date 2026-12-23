@@ -1217,10 +1217,12 @@ test('loadSabr minimal parser + UMP hook: manifest, extraction, cache, honest er
     assert.deepEqual([...new Uint8Array(second.data)], [22])
     assert.equal(second.fromCache, true)
     assert.equal(umpRequests.length, hookCalls)
-    // Cleanup drops the sent-ahead cache.
+    // Cleanup unregisters and kills the captured plugin: its stale
+    // session must not serve segments after unload.
     await player.unload()
-    await plugin(references[1].getUris()[0], {}, 1).promise
-    assert.equal(umpRequests.length, hookCalls + 1)
+    await rejectsWithCode(plugin(references[1].getUris()[0], {}, 1).promise,
+      'player/operation-failed')
+    assert.equal(umpRequests.length, hookCalls)
     await player.destroy()
   }, {
     sabrUmpRequest: async request => {
@@ -1399,6 +1401,116 @@ test('loadSabr host injection: late setSabrUmpRequest, OpenTubeXHost, precedence
     setSabrUmpRequest(null)
     delete globalThis.OpenTubeXHost
   }
+})
+
+// SABR session/attestation events + cleanup abort, mock UMP only.
+// A status-2 (attestation pending) answer that still carries the
+// segment used to be dropped, so the host never knew to mint a fresh
+// PO token before media is withheld. Now it reaches onSabrEvent and
+// the player event stream, deduped by status change, with no URL or
+// token in the detail; cleanup aborts in-flight segment requests.
+test('loadSabr attestation events, dedupe, cleanup aborts in-flight', async () => {
+  const format = { itag: 248, lastModified: '1700000000000' }
+  const manifest = {
+    scheme: 'sabr0', duration: 12, segmentDurationSec: 6,
+    formats: [{
+      ...format, mimeType: 'video/webm; codecs="vp9"', bitrate: 2500000,
+      width: 1920, height: 1080, initRange: { start: 0, end: 3 },
+      indexRange: { start: 4, end: 5 }
+    }],
+    captions: []
+  }
+  const sabrData = {
+    scheme: 'sabr0', url: 'https://example.invalid/sabr?cpn=mock-cpn',
+    poToken: 'mock-token', ustreamerConfig: 'mock-ustreamer-config'
+  }
+  const uri = seq => `sabr0://video?formatId=248-1700000000000-&sq=${seq}` +
+    `&startTimeMs=${(seq - 1) * 6000}`
+  // STREAM_PROTECTION_STATUS part: field 1 status, field 2 maxRetries.
+  const protection = (status, maxRetries) => {
+    const payload = []
+    protoField(payload, 1, status)
+    protoField(payload, 2, maxRetries)
+    return umpPart(58, payload)
+  }
+  const statuses = [2, 2, 3, 1]
+  const sabrEvents = []
+  await withMockPlayer({}, async ({ player, calls, events }) => {
+    await player.loadSabr(manifest, { sabrData })
+    const plugin = calls.schemes.get('sabr0')
+    for (let seq = 1; seq <= 4; seq++) {
+      const response = await plugin(uri(seq), {}, 1).promise
+      assert.deepEqual([...new Uint8Array(response.data)], [seq])
+    }
+    // One event per status change (2, 3, 1), not per segment.
+    assert.deepEqual(sabrEvents.map(([type]) => type), [
+      'sabr:attestation-pending', 'sabr:attestation-required',
+      'sabr:stream-protection'
+    ])
+    assert.deepEqual(sabrEvents[0][1], {
+      scheme: 'sabr0', formatId: '248-1700000000000-', isInit: false,
+      sequenceNumber: 1, streamProtectionStatus: 2,
+      streamProtectionMaxRetries: 5, attestationPending: true,
+      attestationRequired: false
+    })
+    assert.equal(sabrEvents[1][1].attestationRequired, true)
+    assert.ok(!JSON.stringify(sabrEvents).includes('example.invalid'))
+    assert.ok(!JSON.stringify(sabrEvents).includes('mock-token'))
+    // The same events ride the player event stream Rust reads.
+    assert.deepEqual(
+      events.filter(([type]) => type.startsWith('sabr:')).map(([type]) => type),
+      sabrEvents.map(([type]) => type))
+    await player.destroy()
+  }, {
+    onSabrEvent: (type, detail) => sabrEvents.push([type, detail]),
+    sabrUmpRequest: async request => new Uint8Array([
+      ...protection(statuses[request.sequenceNumber - 1], 5),
+      ...umpSegment(1, format,
+        { sequence: request.sequenceNumber, data: [request.sequenceNumber] })
+    ])
+  })
+  assert.equal(parseSabrUmpResponse(new Uint8Array(protection(2, 7)))
+    .streamProtectionMaxRetries, 7)
+
+  // Redirect/reload/error/backoff with no segment: event first, then
+  // the honest operation-failed rejection.
+  const sessionEvents = []
+  const redirectOnly = createSabrSchemePlugin(sabrData, {
+    onSabrEvent: (type, detail) => sessionEvents.push([type, detail]),
+    umpRequest: async () => new Uint8Array(umpPart(43, [10, 3, 120, 121, 122]))
+  })
+  await rejectsWithCode(redirectOnly(uri(1), {}, 1).promise,
+    'player/operation-failed')
+  assert.deepEqual(sessionEvents.map(([type]) => type), ['sabr:redirect'])
+  assert.ok(!JSON.stringify(sessionEvents).includes('xyz'))
+
+  // Cleanup aborts an in-flight segment request: the host signal
+  // fires, the operation rejects, and the plugin stays dead.
+  let hostSignal
+  const hanging = createSabrSchemePlugin(sabrData, {
+    umpRequest: (_request, { signal }) => {
+      hostSignal = signal
+      return new Promise(() => {})
+    }
+  })
+  const pending = hanging(uri(1), {}, 1)
+  hanging.cleanup()
+  hanging.cleanup()
+  assert.equal(hostSignal.aborted, true)
+  await rejectsWithCode(pending.promise, 'player/operation-failed')
+  await rejectsWithCode(hanging(uri(1), {}, 1).promise,
+    'player/operation-failed')
+
+  // A throwing event sink never breaks segment delivery.
+  const noisy = createSabrSchemePlugin(sabrData, {
+    onSabrEvent: () => { throw new Error('sink gone') },
+    umpRequest: async () => new Uint8Array([
+      ...protection(2, 1),
+      ...umpSegment(1, format, { sequence: 1, data: [4] })
+    ])
+  })
+  assert.deepEqual(
+    [...new Uint8Array((await noisy(uri(1), {}, 1).promise).data)], [4])
 })
 
 test('emitEvent: type cannot be overridden by detail', () => {

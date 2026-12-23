@@ -11,6 +11,7 @@ pub mod invidious;
 pub mod rss;
 pub mod sabr;
 pub mod sponsorblock;
+pub mod ump;
 
 /// The real transport also serves the Invidious client: a non-2xx JSON
 /// body is handed back as an error carrying that JSON, exactly the

@@ -587,11 +587,15 @@ pub fn route_api_urls(instance: &str, route: &Route) -> Vec<String> {
         }
         Route::Watch { id } => vec![format!("{base}/videos/{}", percent_encode(id))],
         // `getInvidiousPopularFeed`: resource `popular`, no ID.
-        // Home/Subscriptions fetch per subscribed channel and
-        // Trending is local-only, so neither has one route URL;
-        // see `subscription_feed_urls` and
-        // `innertube_trending_request`.
+        // Home/Subscriptions fetch per subscribed channel, so
+        // they have no one route URL; see
+        // `subscription_feed_urls`. Trending's Invidious
+        // fallback is the gaming tab the local path opens with,
+        // at the instance's default region; a caller holding
+        // settings builds the regional URL with
+        // `invidious_trending_url` instead.
         Route::Popular => vec![format!("{base}/popular")],
+        Route::Trending => vec![invidious_trending_url(instance, "", "gaming")],
         Route::Playlist { id } => vec![format!("{base}/playlists/{}", percent_encode(id))],
         Route::Post { id } => vec![format!("{base}/post/{}", percent_encode(id))],
         Route::Hashtag { tag } => {
@@ -678,6 +682,9 @@ pub fn merge_route_documents(route: &Route, mut docs: Vec<Value>) -> Result<Valu
         // `popular_feed_document` directly for the JS
         // live-means-now timestamp.
         return popular_feed_document(&docs[0], 0);
+    }
+    if matches!(route, Route::Trending) {
+        return invidious_trending_document(&docs[0], 0);
     }
     if let Route::Hashtag { tag } = route {
         let mut doc = docs.remove(0);
@@ -1751,31 +1758,38 @@ pub fn innertube_context_from_settings(data: &AppData) -> Option<InnertubeContex
 /// browser, where a direct Innertube POST to youtube.com is
 /// cross-origin with custom headers and fails CORS, so the plan
 /// is Invidious only instead of paying that failure before (or
-/// after) the fallback. The feed routes plan by their JS
-/// source: Popular is Invidious-only, Trending is local-only
-/// (empty plan = the unsupported-backend error state, when the
-/// preference is Invidious without fallback or no shell
-/// transport exists), and Home/Subscriptions follow the
-/// preference order per channel, the second backend retrying
-/// only the channels that failed on the first. Every other
-/// route keeps the Invidious path, whatever the preference
-/// says.
+/// after) the fallback. The feed routes plan by their source:
+/// Popular is Invidious-only; Trending prefers the local tabs
+/// the JS uses and falls back to the Invidious trending list
+/// (`invidious_trending_url`), so a plain browser with no shell
+/// transport still fills it from a real source instead of the
+/// unsupported-backend state, and a local failure retries
+/// Invidious when `backendFallback` allows; Home/Subscriptions
+/// follow the preference order per channel, the second backend
+/// retrying only the channels that failed on the first. Every
+/// other route keeps the Invidious path, whatever the
+/// preference says.
 pub fn route_backend_plan(data: &AppData, route: &Route) -> Vec<Backend> {
     let shell_transport =
         valid_innertube_client_version(data.setting_str("innertubeClientVersion", "")).is_some();
     match route {
         Route::Popular => vec![Backend::Invidious],
         Route::Trending => {
-            let supported = shell_transport
-                && (data.setting_bool("backendFallback", false)
-                    || !matches!(
-                        data.setting_str("backendPreference", "local"),
-                        "invidious" | "yattee"
-                    ));
-            if supported {
-                vec![Backend::Local]
+            if !shell_transport {
+                vec![Backend::Invidious]
+            } else if matches!(
+                data.setting_str("backendPreference", "local"),
+                "invidious" | "yattee"
+            ) {
+                if data.setting_bool("backendFallback", false) {
+                    vec![Backend::Invidious, Backend::Local]
+                } else {
+                    vec![Backend::Invidious]
+                }
+            } else if data.setting_bool("backendFallback", false) {
+                vec![Backend::Local, Backend::Invidious]
             } else {
-                Vec::new()
+                vec![Backend::Local]
             }
         }
         Route::Home | Route::Subscriptions => api_order(data, shell_transport),
@@ -2222,9 +2236,11 @@ pub fn innertube_player_document(raw: &Value) -> Result<Value, String> {
 // ---- Home / Subscriptions / Trending / Popular feeds ----
 //
 // The fetch/parse layer the four feed screens share. Popular is
-// Invidious-only (`getInvidiousPopularFeed`); Trending is
-// local-only (`getLocalTrending`, one `/browse` per tab, music
-// through the charts playlist); Home and Subscriptions read the
+// Invidious-only (`getInvidiousPopularFeed`); Trending prefers
+// the local tabs (`getLocalTrending`, one `/browse` per tab,
+// music through the charts playlist) and falls back to the
+// Invidious trending list, so plain web fills it too; Home and
+// Subscriptions read the
 // same per-channel subscription feed (`refreshSubscription*-
 // FromRemote` in `helpers/subscriptions.js`: one channel-tab
 // request per subscribed channel on either backend, failures
@@ -2522,6 +2538,56 @@ pub fn innertube_trending_document(raw: &Value) -> Result<Value, String> {
         doc.insert("continuation".into(), Value::String(token));
     }
     Ok(Value::Object(doc))
+}
+
+/// The Invidious trending list (`GET /api/v1/trending`, the
+/// fallback backend for the Trending feed): `region` is the ISO
+/// country code from `trending_region` (empty leaves the
+/// instance default), and the tab maps to the endpoint's
+/// `type` values, which only know `gaming`, `livestreams`, and
+/// `default`; the music, sports, and podcasts tabs have no
+/// Invidious type, so they read the default list rather than
+/// failing the feed. An unknown tab also reads the default
+/// list here, unlike the local request, whose JS throws.
+pub fn invidious_trending_url(instance: &str, region: &str, tab: &str) -> String {
+    let kind = match tab {
+        "gaming" => "gaming",
+        "live" | "livestreams" => "livestreams",
+        _ => "default",
+    };
+    let mut url = format!("{instance}/api/v1/trending?type={kind}");
+    let region = region.trim();
+    if !region.is_empty() {
+        url.push_str("&region=");
+        url.push_str(&percent_encode(&region.to_ascii_uppercase()));
+    }
+    url
+}
+
+/// An Invidious trending answer (a bare video list) as the
+/// `{videos}` document the Trending screen reads, the same
+/// shape `innertube_trending_document` returns for the local
+/// backend: rows normalized like feed rows with `now_ms` as
+/// the live timestamp, deduplicated by video ID, answer order
+/// kept. An `{error}` payload or a non-list answer is the
+/// error state, never an empty feed.
+pub fn invidious_trending_document(doc: &Value, now_ms: i64) -> Result<Value, String> {
+    if let Some(error) = document_error(doc) {
+        return Err(error);
+    }
+    let Some(rows) = doc.as_array() else {
+        return Err("trending feed answer is not a list".to_owned());
+    };
+    let mut videos = Vec::new();
+    for row in rows {
+        if row.get("type").and_then(Value::as_str) != Some("video") {
+            continue;
+        }
+        let mut row = row.clone();
+        normalize_feed_row(&mut row, None, "videos", now_ms);
+        merge_page_items(&mut videos, &[row]);
+    }
+    Ok(serde_json::json!({ "videos": videos }))
 }
 
 /// Video rows of a raw Innertube browse answer, deduplicated,
@@ -2956,6 +3022,669 @@ fn channel_feed_rows(
         }
     }
     Ok(rows)
+}
+
+/// The outcome of one feed attempt, for the caller's backend
+/// fallback: a document whose channels all failed (or which
+/// has no channels at all) is an `Err` naming the first
+/// failure, so `requestWithFallback` retries the next backend
+/// instead of showing an empty feed; a document with any rows,
+/// or with channels that answered empty, stands. This is the
+/// check `subscription_feed_document`'s caller applies before
+/// accepting a Home/Subscriptions answer from one backend.
+pub fn feed_document_outcome(doc: Value) -> Result<Value, String> {
+    let videos = doc
+        .get("videos")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let failed = doc.get("failedCount").and_then(Value::as_u64).unwrap_or(0);
+    let channels = doc.get("channelCount").and_then(Value::as_u64).unwrap_or(0);
+    if videos == 0 && channels > 0 && failed >= channels {
+        let first = doc
+            .get("errors")
+            .and_then(Value::as_array)
+            .and_then(|errors| errors.first())
+            .and_then(|error| error.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("every channel failed");
+        return Err(format!("feed failed on every channel: {first}"));
+    }
+    Ok(doc)
+}
+
+/// Two feed documents from two backends merged into one: the
+/// fallback attempt's rows join the primary's, deduplicated by
+/// video ID (primary row wins), newest first like
+/// `subscription_feed_document`, with the error lists and
+/// counts summed. The caller retries only the failed channels
+/// on the second backend and merges that answer here, so a
+/// channel that answered on either backend keeps its rows.
+pub fn merge_feed_documents(primary: &Value, fallback: &Value) -> Value {
+    let rows = |doc: &Value| {
+        doc.get("videos")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut videos = Vec::new();
+    merge_page_items(&mut videos, &rows(primary));
+    merge_page_items(&mut videos, &rows(fallback));
+    videos.sort_by(|a, b| {
+        let published = |row: &Value| {
+            row.get("published")
+                .and_then(Value::as_f64)
+                .filter(|time| *time > 0.0)
+        };
+        match (published(a), published(b)) {
+            (Some(a), Some(b)) => b.total_cmp(&a),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+    });
+    let mut errors = primary
+        .get("errors")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(more) = fallback.get("errors").and_then(Value::as_array) {
+        errors.extend(more.iter().cloned());
+    }
+    let count = |doc: &Value, key: &str| doc.get(key).and_then(Value::as_u64).unwrap_or(0);
+    serde_json::json!({
+        "videos": videos,
+        "failedCount": errors.len(),
+        "channelCount": count(primary, "channelCount").max(count(fallback, "channelCount")),
+        "errors": errors,
+    })
+}
+
+// ---- external platforms and Twitch ----
+//
+// The model layer for `src/platforms/` (Bilibili, Dailymotion,
+// media.ccc, Odysee, PeerTube, Rumble, SoundCloud, Twitch):
+// the shapes of `types.js`, the route queries of
+// `routes.js` and the External*/TwitchPage views, and parsers
+// for the documents platform modules answer with, validated
+// the way `normalize.js` validates them (trimmed text, finite
+// non-negative counts, credential-free https addresses). The
+// platform scrapers themselves stay with the shell/bridge,
+// which hands their answers here as JSON; screens read these
+// models, and `ExternalItem::to_video_value` flattens an item
+// to the row shape list screens already consume. Twitch is
+// one platform among them (`platform: "twitch"`); its chat,
+// rewards, and account flows are not modeled here.
+
+/// What `routes.js` knows about one platform without its
+/// scraper module (core `find_platform_by_host`).
+pub use opentubex_core::find_platform_by_host::PlatformMetadata;
+
+/// Every platform, in the usual order (`PLATFORM_METADATA`).
+pub fn external_platforms() -> &'static [PlatformMetadata] {
+    &opentubex_core::find_platform_by_host::PLATFORM_METADATA
+}
+
+/// The metadata of the platform with this ID, or `None` for an
+/// unknown one (`findPlatformMetadata`).
+pub fn external_platform(id: &str) -> Option<&'static PlatformMetadata> {
+    opentubex_core::find_platform_by_host::find_platform_metadata(id)
+}
+
+/// The platform a web address belongs to, by host
+/// (`findPlatformByHost` over the address's hostname): Twitch,
+/// SoundCloud, and the other domained platforms classify;
+/// PeerTube has no fixed domain, so its addresses return
+/// `None` here and need the channel-path check the shell owns.
+pub fn external_platform_for_url(url: &str) -> Option<&'static PlatformMetadata> {
+    let rest = url.trim().split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, _) = split_authority(authority)?;
+    opentubex_core::find_platform_by_host::find_platform_by_host(&host.to_ascii_lowercase())
+}
+
+fn external_text(doc: &Value, key: &str) -> String {
+    opentubex_core::platform_normalize::text(doc.get(key).and_then(Value::as_str))
+}
+
+fn external_count(doc: &Value, key: &str) -> Option<f64> {
+    opentubex_core::platform_normalize::count(doc.get(key).and_then(Value::as_f64))
+}
+
+fn external_https(doc: &Value, key: &str) -> String {
+    opentubex_core::platform_normalize::https_url(doc.get(key).and_then(Value::as_str))
+}
+
+fn external_flag(doc: &Value, key: &str) -> bool {
+    doc.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// A known platform ID plus a non-empty ID, the pair every
+/// platform shape carries; `None` rejects the row whole, like
+/// the platform modules dropping answers they cannot name.
+fn external_identity(doc: &Value) -> Option<(String, String)> {
+    let platform = external_text(doc, "platform");
+    let id = external_text(doc, "id");
+    (external_platform(&platform).is_some() && !id.is_empty()).then_some((platform, id))
+}
+
+/// One platform channel (`PlatformChannel` in `types.js`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternalChannel {
+    pub platform: String,
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub avatar: String,
+    pub banner: String,
+    pub description: String,
+    pub follower_count: Option<f64>,
+}
+
+impl ExternalChannel {
+    /// Parses one channel document; `None` for an unknown
+    /// platform, an empty ID, or a page address that is not a
+    /// credential-free https URL.
+    pub fn from_value(doc: &Value) -> Option<Self> {
+        let (platform, id) = external_identity(doc)?;
+        let url = external_https(doc, "url");
+        if url.is_empty() {
+            return None;
+        }
+        Some(Self {
+            platform,
+            id,
+            name: external_text(doc, "name"),
+            url,
+            avatar: external_https(doc, "avatar"),
+            banner: external_https(doc, "banner"),
+            description: external_text(doc, "description"),
+            follower_count: external_count(doc, "followerCount"),
+        })
+    }
+
+    /// The followed-channel key (`getPlatformChannelKey`).
+    pub fn key(&self) -> String {
+        opentubex_core::find_platform_by_host::platform_channel_key(&self.platform, &self.id)
+    }
+
+    /// The in-app route of this channel's page.
+    pub fn route_path(&self) -> String {
+        ExternalTarget::Channel {
+            platform: self.platform.clone(),
+            id: self.id.clone(),
+            tab: None,
+        }
+        .to_path()
+    }
+}
+
+/// One platform item (`PlatformItem`): a video, track, clip,
+/// or live stream. `published_ms` is milliseconds since 1970,
+/// `duration_seconds` seconds; both `None` when the answer
+/// does not carry them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternalItem {
+    pub platform: String,
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub author: String,
+    pub channel_id: String,
+    pub author_avatar: String,
+    pub thumbnail: String,
+    pub published_ms: Option<i64>,
+    pub duration_seconds: Option<f64>,
+    pub view_count: Option<f64>,
+    pub is_live: bool,
+    pub is_upcoming: bool,
+    pub is_audio: bool,
+    pub is_new: bool,
+    pub category: String,
+    pub category_id: String,
+}
+
+impl ExternalItem {
+    /// Parses one item document. `published` accepts the
+    /// milliseconds number `types.js` specifies, epoch
+    /// seconds from a carrier that stored them raw, or an ISO
+    /// date string; anything else is undated, not an error.
+    pub fn from_value(doc: &Value) -> Option<Self> {
+        let (platform, id) = external_identity(doc)?;
+        let url = external_https(doc, "url");
+        if url.is_empty() {
+            return None;
+        }
+        let published_ms = match doc.get("published") {
+            Some(Value::Number(number)) => number.as_f64().filter(|n| *n > 0.0).map(|n| {
+                if n < 10_000_000_000.0 {
+                    (n * 1000.0) as i64
+                } else {
+                    n as i64
+                }
+            }),
+            Some(Value::String(text)) => {
+                opentubex_core::platform_normalize::date_timestamp(Some(text))
+            }
+            _ => None,
+        };
+        Some(Self {
+            platform,
+            id,
+            url,
+            title: external_text(doc, "title"),
+            author: external_text(doc, "author"),
+            channel_id: external_text(doc, "channelId"),
+            author_avatar: external_https(doc, "authorAvatar"),
+            thumbnail: external_https(doc, "thumbnail"),
+            published_ms,
+            duration_seconds: external_count(doc, "duration"),
+            view_count: external_count(doc, "viewCount"),
+            is_live: external_flag(doc, "isLive"),
+            is_upcoming: external_flag(doc, "isUpcoming"),
+            is_audio: external_flag(doc, "isAudio"),
+            is_new: external_flag(doc, "isNew"),
+            category: external_text(doc, "category"),
+            category_id: external_text(doc, "categoryId"),
+        })
+    }
+
+    /// The seen-mark key (`getPlatformItemKey`).
+    pub fn key(&self) -> String {
+        opentubex_core::find_platform_by_host::platform_item_key(
+            &self.platform,
+            &self.channel_id,
+            &self.id,
+        )
+    }
+
+    /// The in-app route that plays this item.
+    pub fn route_path(&self) -> String {
+        ExternalTarget::Media {
+            url: self.url.clone(),
+            timestamp_seconds: None,
+        }
+        .to_path()
+    }
+
+    /// This item as the video row list screens consume
+    /// (`VideoItem::from_value` fields), keeping `platform`
+    /// and `externalUrl` so the screen routes playback to the
+    /// external player instead of the YouTube watch page.
+    pub fn to_video_value(&self) -> Value {
+        serde_json::json!({
+            "type": "video",
+            "platform": self.platform,
+            "videoId": self.id,
+            "externalUrl": self.url,
+            "title": self.title,
+            "author": self.author,
+            "authorId": self.channel_id,
+            "authorThumbnailUrl": self.author_avatar,
+            "thumbnailUrl": self.thumbnail,
+            "published": self.published_ms,
+            "lengthSeconds": self.duration_seconds.map(|seconds| seconds as i64),
+            "viewCount": self.view_count.map(|count| count as i64),
+            "liveNow": self.is_live,
+            "isUpcoming": self.is_upcoming,
+            "isAudio": self.is_audio,
+            "isNew": self.is_new,
+        })
+    }
+}
+
+/// One platform playlist (`PlatformPlaylist`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternalPlaylist {
+    pub platform: String,
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub author: String,
+    pub channel_id: String,
+    pub author_avatar: String,
+    pub thumbnail: String,
+    pub item_count: Option<f64>,
+}
+
+impl ExternalPlaylist {
+    pub fn from_value(doc: &Value) -> Option<Self> {
+        let (platform, id) = external_identity(doc)?;
+        let url = external_https(doc, "url");
+        if url.is_empty() {
+            return None;
+        }
+        Some(Self {
+            platform,
+            id,
+            url,
+            title: external_text(doc, "title"),
+            author: external_text(doc, "author"),
+            channel_id: external_text(doc, "channelId"),
+            author_avatar: external_https(doc, "authorAvatar"),
+            thumbnail: external_https(doc, "thumbnail"),
+            item_count: external_count(doc, "itemCount"),
+        })
+    }
+
+    pub fn route_path(&self) -> String {
+        ExternalTarget::Playlist {
+            platform: self.platform.clone(),
+            id: self.id.clone(),
+        }
+        .to_path()
+    }
+}
+
+/// One platform category (`PlatformCategory`), a game or
+/// topic live streams belong to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternalCategory {
+    pub platform: String,
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub thumbnail: String,
+    pub viewer_count: Option<f64>,
+    pub follower_count: Option<f64>,
+    pub description: String,
+    pub tags: Vec<String>,
+}
+
+impl ExternalCategory {
+    pub fn from_value(doc: &Value) -> Option<Self> {
+        let (platform, id) = external_identity(doc)?;
+        let url = external_https(doc, "url");
+        if url.is_empty() {
+            return None;
+        }
+        Some(Self {
+            platform,
+            id,
+            name: external_text(doc, "name"),
+            url,
+            thumbnail: external_https(doc, "thumbnail"),
+            viewer_count: external_count(doc, "viewerCount"),
+            follower_count: external_count(doc, "followerCount"),
+            description: external_text(doc, "description"),
+            tags: doc
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|tags| {
+                    tags.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|tag| !tag.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+
+    pub fn route_path(&self) -> String {
+        ExternalTarget::Category {
+            platform: self.platform.clone(),
+            id: self.id.clone(),
+            tab: None,
+        }
+        .to_path()
+    }
+}
+
+/// One search/list result (`PlatformResult`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExternalResult {
+    Item(ExternalItem),
+    Channel(ExternalChannel),
+    Playlist(ExternalPlaylist),
+    Category(ExternalCategory),
+}
+
+impl ExternalResult {
+    /// Parses `{kind, item|channel|playlist|category}`; an
+    /// unknown kind or an invalid member drops the result.
+    pub fn from_value(doc: &Value) -> Option<Self> {
+        match doc.get("kind").and_then(Value::as_str)? {
+            "item" => ExternalItem::from_value(doc.get("item")?).map(Self::Item),
+            "channel" => ExternalChannel::from_value(doc.get("channel")?).map(Self::Channel),
+            "playlist" => ExternalPlaylist::from_value(doc.get("playlist")?).map(Self::Playlist),
+            "category" => ExternalCategory::from_value(doc.get("category")?).map(Self::Category),
+            _ => None,
+        }
+    }
+
+    /// The deduplication key: kind plus the member's own key,
+    /// so a channel and a playlist sharing an ID both stand.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Item(item) => format!("item:{}", item.key()),
+            Self::Channel(channel) => format!("channel:{}", channel.key()),
+            Self::Playlist(playlist) => {
+                format!("playlist:{}:{}", playlist.platform, playlist.id)
+            }
+            Self::Category(category) => {
+                format!("category:{}:{}", category.platform, category.id)
+            }
+        }
+    }
+}
+
+/// One page of platform results (`PlatformPage`):
+/// `continuation` loads the next page, `None` at the end.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExternalPage {
+    pub results: Vec<ExternalResult>,
+    pub continuation: Option<String>,
+}
+
+impl ExternalPage {
+    /// Parses `{results, continuation}`; invalid results drop
+    /// out and repeats within the page keep the first, since
+    /// later pages can repeat items that moved between
+    /// requests (`types.js`).
+    pub fn from_value(doc: &Value) -> Self {
+        let mut page = Self::default();
+        if let Some(results) = doc.get("results").and_then(Value::as_array) {
+            for result in results.iter().filter_map(ExternalResult::from_value) {
+                if !page.results.iter().any(|kept| kept.key() == result.key()) {
+                    page.results.push(result);
+                }
+            }
+        }
+        page.continuation = doc
+            .get("continuation")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned);
+        page
+    }
+
+    /// Appends the next page: new results join in order,
+    /// repeats of ones already shown drop, and the
+    /// continuation becomes the next page's. Returns how many
+    /// results were added.
+    pub fn merge_next(&mut self, next: ExternalPage) -> usize {
+        let mut added = 0;
+        for result in next.results {
+            if !self.results.iter().any(|kept| kept.key() == result.key()) {
+                self.results.push(result);
+                added += 1;
+            }
+        }
+        self.continuation = next.continuation;
+        added
+    }
+}
+
+/// Where an external route points, with the query values the
+/// views read (`route.query.platform`/`id`/`tab`/`url`/
+/// `timestamp`, and TwitchPage's `tab`/`query`), which
+/// [`Route`] itself does not carry.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExternalTarget {
+    Media {
+        url: String,
+        timestamp_seconds: Option<f64>,
+    },
+    Channel {
+        platform: String,
+        id: String,
+        tab: Option<String>,
+    },
+    Playlist {
+        platform: String,
+        id: String,
+    },
+    Category {
+        platform: String,
+        id: String,
+        tab: Option<String>,
+    },
+    Twitch {
+        tab: Option<String>,
+        query: String,
+    },
+}
+
+impl ExternalTarget {
+    /// The canonical hash path for this target, percent-encoding
+    /// query values so an ID or media address with `&`/`=`
+    /// survives the round trip through [`parse_external_target`].
+    pub fn to_path(&self) -> String {
+        let encode = percent_encode;
+        match self {
+            Self::Media {
+                url,
+                timestamp_seconds,
+            } => {
+                let mut path = format!("/external-media?url={}", encode(url));
+                if let Some(seconds) = timestamp_seconds.filter(|s| s.is_finite() && *s >= 0.0) {
+                    path.push_str(&format!("&timestamp={seconds}"));
+                }
+                path
+            }
+            Self::Channel { platform, id, tab } => {
+                let mut path = format!(
+                    "/external-channel?platform={}&id={}",
+                    encode(platform),
+                    encode(id)
+                );
+                if let Some(tab) = tab {
+                    path.push_str(&format!("&tab={}", encode(tab)));
+                }
+                path
+            }
+            Self::Playlist { platform, id } => format!(
+                "/external-playlist?platform={}&id={}",
+                encode(platform),
+                encode(id)
+            ),
+            Self::Category { platform, id, tab } => {
+                let mut path = format!(
+                    "/external-category?platform={}&id={}",
+                    encode(platform),
+                    encode(id)
+                );
+                if let Some(tab) = tab {
+                    path.push_str(&format!("&tab={}", encode(tab)));
+                }
+                path
+            }
+            Self::Twitch { tab, query } => {
+                let mut parts = Vec::new();
+                if let Some(tab) = tab {
+                    parts.push(format!("tab={}", encode(tab)));
+                }
+                if !query.is_empty() {
+                    parts.push(format!("query={}", encode(query)));
+                }
+                if parts.is_empty() {
+                    "/twitch".to_owned()
+                } else {
+                    format!("/twitch?{}", parts.join("&"))
+                }
+            }
+        }
+    }
+}
+
+/// Parses an external route path with its query
+/// (`#/external-channel?platform=twitch&id=name&tab=clips`)
+/// into the target its view loads. `None` for other routes,
+/// an unknown platform, a missing ID, or a media address that
+/// is not a credential-free http(s) URL. A tab the platform
+/// (or category/Twitch page) does not have falls back to
+/// `None`, the view's first tab, like the views' own checks.
+pub fn parse_external_target(path: &str) -> Option<ExternalTarget> {
+    let path = path.strip_prefix('#').unwrap_or(path);
+    let (route, query) = match path.split_once('?') {
+        Some((route, query)) => (route, query),
+        None => (path, ""),
+    };
+    let query = query.split('#').next().unwrap_or(query);
+    let param = |key: &str| -> Option<String> {
+        query.split('&').find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            (percent_decode(name) == key).then(|| percent_decode(&value.replace('+', " ")))
+        })
+    };
+    let platform_id = || -> Option<(String, String)> {
+        let platform = param("platform")?;
+        let id = param("id")?;
+        (external_platform(&platform).is_some() && !id.trim().is_empty()).then_some((platform, id))
+    };
+    match route.trim_end_matches('/').to_ascii_lowercase().as_str() {
+        "/external-media" => {
+            let url = param("url")?;
+            let url = url.trim();
+            let https = opentubex_core::platform_normalize::https_url(Some(url));
+            let url = if !https.is_empty() {
+                https
+            } else if let Some(rest) = url.strip_prefix("http://") {
+                // Plain http media keeps its scheme; the
+                // credential check still applies.
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+                if authority.contains('@') || authority.is_empty() {
+                    return None;
+                }
+                url.to_owned()
+            } else {
+                return None;
+            };
+            Some(ExternalTarget::Media {
+                url,
+                timestamp_seconds: param("timestamp")
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.0),
+            })
+        }
+        "/external-channel" => {
+            let (platform, id) = platform_id()?;
+            let tab = param("tab").filter(|tab| {
+                external_platform(&platform)
+                    .is_some_and(|meta| meta.channel_tabs.contains(&tab.as_str()))
+            });
+            Some(ExternalTarget::Channel { platform, id, tab })
+        }
+        "/external-playlist" => {
+            let (platform, id) = platform_id()?;
+            Some(ExternalTarget::Playlist { platform, id })
+        }
+        "/external-category" => {
+            let (platform, id) = platform_id()?;
+            let tab =
+                param("tab").filter(|tab| matches!(tab.as_str(), "live" | "videos" | "clips"));
+            Some(ExternalTarget::Category { platform, id, tab })
+        }
+        "/twitch" => Some(ExternalTarget::Twitch {
+            tab: param("tab")
+                .filter(|tab| matches!(tab.as_str(), "categories" | "channels" | "following")),
+            query: param("query").unwrap_or_default().trim().to_owned(),
+        }),
+        _ => None,
+    }
 }
 
 /// What the shell (Tauri commands or web fetch) supplies. Methods
@@ -4741,8 +5470,9 @@ mod tests {
     #[test]
     fn feed_backend_plans_mirror_the_js_sources() {
         let mut data = AppData::default();
-        // Plain browser: Popular and the subscription feed plan
-        // Invidious, Trending has no supported backend.
+        // Plain browser: Popular, the subscription feed, and
+        // Trending all plan Invidious, so Trending fills from
+        // the real trending list instead of an empty state.
         assert_eq!(
             route_backend_plan(&data, &Route::Popular),
             [Backend::Invidious]
@@ -4751,7 +5481,10 @@ mod tests {
             route_backend_plan(&data, &Route::Home),
             [Backend::Invidious]
         );
-        assert!(route_backend_plan(&data, &Route::Trending).is_empty());
+        assert_eq!(
+            route_backend_plan(&data, &Route::Trending),
+            [Backend::Invidious]
+        );
         data.settings
             .insert("innertubeClientVersion".into(), json!("2.20261223.01.00"));
         assert_eq!(
@@ -4762,15 +5495,19 @@ mod tests {
             route_backend_plan(&data, &Route::Subscriptions),
             [Backend::Local]
         );
-        // Invidious preference without fallback: Trending is the
-        // unsupported-backend state, Popular unchanged.
-        data.settings
-            .insert("backendPreference".into(), json!("invidious"));
-        assert!(route_backend_plan(&data, &Route::Trending).is_empty());
+        // Local preference with fallback retries Trending on
+        // Invidious; Invidious preference plans it first and
+        // only adds the local tabs as the fallback.
         data.settings.insert("backendFallback".into(), json!(true));
         assert_eq!(
             route_backend_plan(&data, &Route::Trending),
-            [Backend::Local]
+            [Backend::Local, Backend::Invidious]
+        );
+        data.settings
+            .insert("backendPreference".into(), json!("invidious"));
+        assert_eq!(
+            route_backend_plan(&data, &Route::Trending),
+            [Backend::Invidious, Backend::Local]
         );
         assert_eq!(
             route_backend_plan(&data, &Route::Home),
@@ -4779,6 +5516,179 @@ mod tests {
         assert_eq!(trending_region(&data), "US");
         data.settings.insert("region".into(), json!("my"));
         assert_eq!(trending_region(&data), "MY");
+    }
+
+    #[test]
+    fn invidious_trending_fallback_url_and_document() {
+        assert_eq!(
+            invidious_trending_url("https://inv.example", "my", "gaming"),
+            "https://inv.example/api/v1/trending?type=gaming&region=MY"
+        );
+        // Tabs Invidious has no type for read the default list;
+        // no region leaves the instance default.
+        assert_eq!(
+            invidious_trending_url("https://inv.example", "", "music"),
+            "https://inv.example/api/v1/trending?type=default"
+        );
+        assert_eq!(
+            route_api_urls("https://inv.example", &Route::Trending),
+            ["https://inv.example/api/v1/trending?type=gaming"]
+        );
+        let doc = merge_route_documents(
+            &Route::Trending,
+            vec![json!([
+                {"type": "video", "videoId": "a", "title": "A", "published": 1_700_000_000},
+                {"type": "video", "videoId": "a", "title": "dup"},
+                {"type": "channel", "authorId": "UC1"}
+            ])],
+        )
+        .unwrap();
+        assert_eq!(doc["videos"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["videos"][0]["published"], json!(1_700_000_000_000.0));
+        assert!(invidious_trending_document(&json!({"error": "down"}), 0).is_err());
+        assert!(invidious_trending_document(&json!({"videos": []}), 0).is_err());
+    }
+
+    #[test]
+    fn feed_outcome_and_merge_drive_backend_fallback() {
+        // Every channel failed: an error, so the caller retries
+        // the next backend; any row or an answered-empty feed
+        // stands.
+        let failed = json!({
+            "videos": [], "failedCount": 2, "channelCount": 2,
+            "errors": [{"channelId": "UC1", "error": "boom"}]
+        });
+        assert!(feed_document_outcome(failed).is_err());
+        let empty = json!({"videos": [], "failedCount": 0, "channelCount": 2, "errors": []});
+        assert!(feed_document_outcome(empty).is_ok());
+        let primary = json!({
+            "videos": [{"videoId": "a", "published": 1000.0}],
+            "failedCount": 1, "channelCount": 2,
+            "errors": [{"channelId": "UC2", "error": "boom"}]
+        });
+        let fallback = json!({
+            "videos": [
+                {"videoId": "a", "published": 1000.0, "title": "dup"},
+                {"videoId": "b", "published": 2000.0}
+            ],
+            "failedCount": 0, "channelCount": 1, "errors": []
+        });
+        let merged = merge_feed_documents(&primary, &fallback);
+        let ids: Vec<&str> = merged["videos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["videoId"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["b", "a"]);
+        assert_eq!(merged["channelCount"], json!(2));
+        assert_eq!(merged["failedCount"], json!(1));
+    }
+
+    #[test]
+    fn external_models_validate_like_normalize_js() {
+        let item = ExternalItem::from_value(&json!({
+            "platform": "twitch", "id": "123", "url": "https://www.twitch.tv/videos/123",
+            "title": "  Stream  ", "author": "Chan", "channelId": "chan",
+            "thumbnail": "https://img.example/t.jpg", "published": "2026-12-23T00:00:00Z",
+            "duration": 3600, "viewCount": -1, "isLive": true, "category": "Game"
+        }))
+        .unwrap();
+        assert_eq!(item.title, "Stream");
+        assert_eq!(item.view_count, None);
+        assert!(item.published_ms.is_some());
+        assert_eq!(item.key(), "twitch:chan\n123");
+        let row = item.to_video_value();
+        assert_eq!(row["externalUrl"], "https://www.twitch.tv/videos/123");
+        assert_eq!(row["liveNow"], json!(true));
+        assert_eq!(crate::model::VideoItem::from_value(&row).video_id, "123");
+        // Unknown platform, credentialed address, and empty ID
+        // reject the row whole.
+        assert!(ExternalItem::from_value(&json!({
+            "platform": "nope", "id": "1", "url": "https://x.example/v"
+        }))
+        .is_none());
+        assert!(ExternalChannel::from_value(&json!({
+            "platform": "twitch", "id": "chan",
+            "url": "https://user:pass@www.twitch.tv/chan"
+        }))
+        .is_none());
+        assert!(ExternalCategory::from_value(&json!({
+            "platform": "twitch", "id": "", "url": "https://www.twitch.tv/directory"
+        }))
+        .is_none());
+        assert_eq!(
+            external_platform_for_url("https://www.twitch.tv/chan").map(|meta| meta.id),
+            Some("twitch")
+        );
+        assert_eq!(external_platform_for_url("https://youtube.com/watch"), None);
+        assert_eq!(external_platforms().len(), 8);
+    }
+
+    #[test]
+    fn external_page_and_targets_round_trip() {
+        let page = ExternalPage::from_value(&json!({
+            "results": [
+                {"kind": "item", "item": {
+                    "platform": "odysee", "id": "a", "channelId": "c1",
+                    "url": "https://odysee.com/@c/a"
+                }},
+                {"kind": "item", "item": {
+                    "platform": "odysee", "id": "a", "channelId": "c1",
+                    "url": "https://odysee.com/@c/a"
+                }},
+                {"kind": "bogus", "item": {}}
+            ],
+            "continuation": " next "
+        }));
+        assert_eq!(page.results.len(), 1);
+        assert_eq!(page.continuation.as_deref(), Some("next"));
+        let mut page = page;
+        let added = page.merge_next(ExternalPage::from_value(&json!({
+            "results": [{"kind": "channel", "channel": {
+                "platform": "odysee", "id": "c1", "name": "C",
+                "url": "https://odysee.com/@c"
+            }}],
+            "continuation": null
+        })));
+        assert_eq!(added, 1);
+        assert_eq!(page.continuation, None);
+
+        let target =
+            parse_external_target("#/external-channel?platform=twitch&id=some%20chan&tab=clips")
+                .unwrap();
+        assert_eq!(
+            target,
+            ExternalTarget::Channel {
+                platform: "twitch".into(),
+                id: "some chan".into(),
+                tab: Some("clips".into()),
+            }
+        );
+        assert_eq!(parse_external_target(&target.to_path()), Some(target));
+        // A tab the platform does not have falls back to none;
+        // unknown platforms and credentialed media reject.
+        assert_eq!(
+            parse_external_target("/external-channel?platform=twitch&id=c&tab=tracks"),
+            Some(ExternalTarget::Channel {
+                platform: "twitch".into(),
+                id: "c".into(),
+                tab: None,
+            })
+        );
+        assert!(parse_external_target("/external-playlist?platform=nope&id=x").is_none());
+        assert!(
+            parse_external_target("/external-media?url=https%3A%2F%2Fu%3Ap%40x.example%2Fv")
+                .is_none()
+        );
+        assert_eq!(
+            parse_external_target("/twitch?tab=channels&query=hello+world"),
+            Some(ExternalTarget::Twitch {
+                tab: Some("channels".into()),
+                query: "hello world".into(),
+            })
+        );
+        assert!(parse_external_target("/home").is_none());
     }
 
     #[test]

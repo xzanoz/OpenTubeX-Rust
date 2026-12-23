@@ -346,7 +346,18 @@ jobs:
   # that is recorded here, not hidden: it has not been verified
   # green yet, and an iOS runner cancelled while queued must not
   # turn the whole run red for that known, tracked gap. Remove
-  # it once the job is green.
+  # it once the job is green. Its step summary repeats that it
+  # is a probe, not a gate, so a green workflow run is never
+  # read as "iOS builds".
+  #
+  # tvOS has no Tauri target: Tauri's platform list is Windows,
+  # macOS, Linux, iOS/iPadOS, and Android (checked against the
+  # Tauri README via Context7, 2026-12-23), and the CLI has no
+  # tvos subcommand. The tvos job at the end is therefore a
+  # documentation/check job only. It builds nothing and must
+  # not be renamed or described as tvOS coverage; the native
+  # Swift app in tvos/ stays the only tvOS build until Tauri
+  # ships a target or Zan decides tvOS is dropped.
   #
   # Release signing, when certificates exist:
   #   Android: a keystore plus gen/android/keystore.properties
@@ -437,8 +448,8 @@ jobs:
           test -n "${JAVA_HOME_17_X64:-}"
           test -x "$JAVA_HOME_17_X64/bin/java"
           llvm="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          test -x "$llvm/aarch64-linux-android24-clang"
-          test -x "$llvm/aarch64-linux-android24-clang++"
+          test -x "$llvm/aarch64-linux-android26-clang"
+          test -x "$llvm/aarch64-linux-android26-clang++"
           test -x "$llvm/llvm-ar"
           test -x "$llvm/llvm-ranlib"
           {
@@ -446,11 +457,11 @@ jobs:
             echo "ANDROID_NDK_HOME=$ndk"
             echo "ANDROID_NDK_ROOT=$ndk"
             echo "JAVA_HOME=$JAVA_HOME_17_X64"
-            echo "CC_aarch64_linux_android=$llvm/aarch64-linux-android24-clang"
-            echo "CXX_aarch64_linux_android=$llvm/aarch64-linux-android24-clang++"
+            echo "CC_aarch64_linux_android=$llvm/aarch64-linux-android26-clang"
+            echo "CXX_aarch64_linux_android=$llvm/aarch64-linux-android26-clang++"
             echo "AR_aarch64_linux_android=$llvm/llvm-ar"
             echo "RANLIB_aarch64_linux_android=$llvm/llvm-ranlib"
-            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$llvm/aarch64-linux-android24-clang"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$llvm/aarch64-linux-android26-clang"
           } >> "$GITHUB_ENV"
           grep -E '^Pkg.Revision' "$ndk/source.properties" || true
           # sdkmanager needs JDK 17+; the runner default
@@ -493,6 +504,16 @@ jobs:
           path: rust/shell/gen/android/app/build/outputs/apk/**/debug/*.apk
           if-no-files-found: error
           retention-days: 7
+      # State the limit in the run itself: a built debug APK is
+      # not an emulator/device test and not a signed release.
+      - name: Summarize Android coverage honestly
+        if: always()
+        run: |
+          {
+            echo "## Android (Tauri)"
+            echo "Hard gate: cargo check for aarch64-linux-android plus a debug APK build (aarch64, Gradle debug key)."
+            echo "Not covered: emulator or device run, other ABIs, signed release APK/AAB, Play upload."
+          } >> "$GITHUB_STEP_SUMMARY"
 
   ios:
     needs: web
@@ -553,6 +574,28 @@ jobs:
           if [ -n "$APPLE_DEVELOPMENT_TEAM" ]; then
             printf 'APPLE_DEVELOPMENT_TEAM=%s\n' "$APPLE_DEVELOPMENT_TEAM" >> "$GITHUB_ENV"
           fi
+      # A simulator build needs an installed iOS runtime, not
+      # just the iPhoneOS SDK; without one the Tauri CLI offers
+      # to download the platform interactively, which in CI
+      # would hang until the step timeout instead of failing
+      # with the actual reason. Fail fast and say what is
+      # missing. (Device builds would need only the SDK, but
+      # this job builds aarch64-sim.)
+      - name: Require an installed iOS simulator runtime
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          xcrun simctl list runtimes --json > /tmp/runtimes.json
+          python3 - <<'PY'
+          import json, sys
+          runtimes = json.load(open("/tmp/runtimes.json"))["runtimes"]
+          ios = [r for r in runtimes if r.get("name", "").startswith("iOS")]
+          for r in ios:
+              print("runtime:", r.get("name"), r.get("version"))
+          if not ios:
+              sys.exit("no iOS simulator runtime installed on this runner; "
+                       "tauri ios build --target aarch64-sim cannot run")
+          PY
       # init generates rust/shell/gen/apple in the checkout only
       # (installing xcodegen via Homebrew if the runner lacks
       # it). The simulator build is unsigned (--no-sign), so no
@@ -563,9 +606,55 @@ jobs:
         run: |
           cargo tauri ios init
           cargo tauri ios build --debug --target aarch64-sim --no-sign
+      # error, not warn: inside this probe a build that produced
+      # no .app must still fail the job, or the probe proves
+      # nothing even when it runs.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: opentubex-shell-ios-simulator
           path: rust/shell/gen/apple/build/**/*.app
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 7
+      - name: Summarize iOS coverage honestly
+        if: always()
+        run: |
+          {
+            echo "## iOS (Tauri)"
+            echo "Probe only: this job is continue-on-error and push-only, so a green workflow does not mean iOS builds."
+            echo "When it runs: cargo check for aarch64-apple-ios plus an unsigned simulator build (aarch64-sim, --no-sign)."
+            echo "Not covered: device build, signing, IPA, TestFlight/App Store, simulator or device run."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # tvOS: documentation/check only, no build (see the mobile
+  # comment above the android job). Tauri has no tvOS platform
+  # or CLI target, so there is nothing honest to compile here.
+  # This job keeps that fact visible in every run and fails if
+  # the facts it states stop being true: the native tvos/ app
+  # disappearing, or a tvOS claim appearing in tauri.conf.json
+  # without a real target behind it. It runs on Linux in
+  # seconds and never queues for a macOS runner.
+  tvos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: State tvOS status and check it stays true
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The native Swift app is the only tvOS build. If it is
+          # removed, this job must be revisited with that change,
+          # not silently keep claiming it exists.
+          test -d tvos
+          # No tvOS target may be claimed in the Tauri config
+          # while Tauri does not support the platform.
+          if grep -qiE 'tvos|appletv' rust/shell/tauri.conf.json; then
+            echo "tauri.conf.json mentions tvOS; Tauri has no tvOS target, remove the claim or add a real build" >&2
+            exit 1
+          fi
+          {
+            echo "## tvOS"
+            echo "Not built by Tauri: Tauri supports Windows, macOS, Linux, iOS/iPadOS, and Android only (no tvOS platform or CLI target)."
+            echo "The native Swift app in tvos/ remains the only tvOS build; its tests run in tvos.yml, not here."
+            echo "This job is a check that those facts stay true. It is not tvOS coverage."
+          } >> "$GITHUB_STEP_SUMMARY"

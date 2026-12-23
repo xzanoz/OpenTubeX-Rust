@@ -40,6 +40,9 @@ tauri-plugin-notification = "2"
 
 # Tray is desktop-only: the feature stays out of mobile builds,
 # where src/tray.rs compiles to the notification helper alone.
+# No `app.trayIcon` in tauri.conf.json on purpose: that config
+# makes Tauri create its own tray icon at startup, which would
+# duplicate the one src/tray.rs builds with its menu and events.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
 

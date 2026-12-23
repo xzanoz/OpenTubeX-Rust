@@ -27,6 +27,7 @@ use serde_json::Value;
 mod invidious_route;
 pub mod native_media;
 pub mod parity_audit;
+mod po_token;
 mod tray;
 mod ytdlp;
 use invidious_route::{check_instance, parse_route, Route, Tab};
@@ -178,13 +179,25 @@ async fn datastore_documents(
 /// an existing document's `has_children` flag and child rows are kept.
 #[tauri::command]
 async fn datastore_upsert(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     name: String,
     doc: Value,
 ) -> Result<Value, String> {
+    // A tray preference written to the settings datastore applies
+    // at once, like Electron's settings IPC calling
+    // `tray.configure` + `updateEnabled` on change. A non-boolean
+    // value is not a preference and changes nothing.
+    let tray_update = (name == "settings")
+        .then(|| {
+            let id = doc.get("_id")?.as_str()?;
+            let value = doc.get("value")?.as_bool()?;
+            tray_preference_update(id, Some(value))
+        })
+        .flatten();
     let data_dir = state.data_dir.clone();
     let opened = Arc::clone(&state.opened);
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         with_datastore(&data_dir, &opened, &name, |entry| {
             let object = doc
                 .as_object()
@@ -215,27 +228,45 @@ async fn datastore_upsert(
         })
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if result.is_ok() {
+        if let Some(update) = tray_update {
+            apply_tray_preferences(&app, update);
+        }
+    }
+    result
 }
 
 /// Removes one document and its child rows. Returns whether it existed.
-/// `id` is a string or a number; the two stay distinct.
+/// `id` is a string or a number; the two stay distinct. Removing a
+/// tray preference from the settings datastore restores its
+/// Electron default in the tray.
 #[tauri::command]
 async fn datastore_remove(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     name: String,
     id: Value,
 ) -> Result<bool, String> {
+    let tray_update = (name == "settings")
+        .then(|| tray_preference_update(id.as_str()?, None))
+        .flatten();
     let id = doc_id(&id)?;
     let data_dir = state.data_dir.clone();
     let opened = Arc::clone(&state.opened);
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         with_datastore(&data_dir, &opened, &name, |entry| {
             entry.store.remove(&id).map_err(|e| e.to_string())
         })
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if result == Ok(true) {
+        if let Some(update) = tray_update {
+            apply_tray_preferences(&app, update);
+        }
+    }
+    result
 }
 
 /// Read-only Invidious calls for the renderer, allowlisted by `path`:
@@ -1147,9 +1178,11 @@ fn avtransport(device: &DlnaDevice, action: &str, fields: &[(&str, &str)]) -> Re
 //   notification needs `tauri-plugin-notification` in
 //   `Cargo.toml`; the Electron shell records finished downloads
 //   in its notification history instead of only toasting.
-// - Tray (Show/Hide/Quit) is wired in `tray.rs`; closing the
-//   window still quits, matching the Electron default
-//   `hideToTrayOnClose = false`.
+// - Tray (Show/Hide/Quit) is wired in `tray.rs` from `setup`
+//   below; `useTrayIcon`/`hideToTrayOnClose`/
+//   `hideToTrayOnMinimize` are read from the settings datastore
+//   at startup and applied on every settings write, so closing
+//   hides only when the user chose it (Electron default false).
 
 /// Persisted main-window geometry, in physical pixels. The Electron
 /// shell stores DIP bounds; physical pixels keep the save/restore
@@ -1717,6 +1750,9 @@ fn open_app_window(app: &tauri::AppHandle, route: &str) -> Result<String, String
             .initialization_script(innertube_injection_script(version.as_deref()))
             .build()
             .map_err(|e| e.to_string())?;
+    // Hide-to-tray preferences follow every shell window, not
+    // just `main` (Electron's `attachWindow` per window).
+    tray::attach_window(app, &window);
     let _ = window.set_focus();
     Ok(label)
 }
@@ -1983,26 +2019,80 @@ fn bool_setting_value(doc_data: Option<&str>) -> Option<bool> {
         .as_bool()
 }
 
-/// Whether deep links open in a new window
-/// (`openDeepLinksInNewWindow`, default false), read from the
-/// settings datastore like Electron's `readSetting`. Any read
-/// failure is the default, never a launch failure.
+/// One boolean setting from the settings datastore, like
+/// Electron's `readSetting`. Any read failure is `None`, so the
+/// caller falls back to the Electron default; never a launch
+/// failure.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn open_deep_links_in_new_window(app: &tauri::AppHandle) -> bool {
+fn bool_setting(app: &tauri::AppHandle, key: &str) -> Option<bool> {
     use tauri::Manager;
-    let Some(state) = app.try_state::<AppState>() else {
-        return false;
-    };
+    let state = app.try_state::<AppState>()?;
     with_datastore(&state.data_dir, &state.opened, "settings", |entry| {
         Ok(entry
             .store
-            .get(&DocId::Text("openDeepLinksInNewWindow".to_string()))
+            .get(&DocId::Text(key.to_string()))
             .map_err(|e| e.to_string())?
             .and_then(|doc| bool_setting_value(Some(&doc.data))))
     })
     .ok()
     .flatten()
-    .unwrap_or(false)
+}
+
+/// Whether deep links open in a new window
+/// (`openDeepLinksInNewWindow`, default false).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn open_deep_links_in_new_window(app: &tauri::AppHandle) -> bool {
+    bool_setting(app, "openDeepLinksInNewWindow").unwrap_or(false)
+}
+
+/// The tray preference one settings document names, or `None`
+/// for any other setting. `value: None` (the document was
+/// removed) restores that preference's Electron default from
+/// `settingsDefaults.js`: tray on, hide-to-tray off.
+fn tray_preference_update(id: &str, value: Option<bool>) -> Option<tray::TrayPreferences> {
+    let update = tray::TrayPreferences::default();
+    match id {
+        "useTrayIcon" => Some(tray::TrayPreferences {
+            use_tray_icon: Some(value.unwrap_or(true)),
+            ..update
+        }),
+        "hideToTrayOnClose" => Some(tray::TrayPreferences {
+            hide_to_tray_on_close: Some(value.unwrap_or(false)),
+            ..update
+        }),
+        "hideToTrayOnMinimize" => Some(tray::TrayPreferences {
+            hide_to_tray_on_minimize: Some(value.unwrap_or(false)),
+            ..update
+        }),
+        _ => None,
+    }
+}
+
+/// The tray preferences stored at startup, Electron's
+/// `startupSetting` reads before `tray.configure`. An absent or
+/// unreadable setting stays `None`, which keeps the tray's
+/// Electron default for it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn startup_tray_preferences(app: &tauri::AppHandle) -> tray::TrayPreferences {
+    tray::TrayPreferences {
+        use_tray_icon: bool_setting(app, "useTrayIcon"),
+        hide_to_tray_on_close: bool_setting(app, "hideToTrayOnClose"),
+        hide_to_tray_on_minimize: bool_setting(app, "hideToTrayOnMinimize"),
+    }
+}
+
+/// Applies a tray preference change on the main thread, where
+/// tray and menu handles belong; the datastore commands that
+/// call this run off it. A no-op on mobile, where there is no
+/// tray.
+fn apply_tray_preferences(app: &tauri::AppHandle, update: tray::TrayPreferences) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || tray::configure(&handle, update));
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = (app, update);
 }
 
 /// Queues a normalized deep link for one window and emits it as
@@ -2154,6 +2244,7 @@ pub fn run() {
                     restore_window_state(&window, &data_dir);
                 }
             }
+            app.manage(po_token::PoTokenState::new());
             app.manage(AppState {
                 data_dir,
                 opened: Arc::new(Mutex::new(Vec::new())),
@@ -2179,6 +2270,11 @@ pub fn run() {
             }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             build_app_menu(app)?;
+            // Stored tray preferences land before the icon is
+            // built, so `useTrayIcon: false` never flashes one
+            // and hide-to-tray is in force from the first close.
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            tray::configure(app.handle(), startup_tray_preferences(app.handle()));
             tray::setup(app)?;
             Ok(())
         })
@@ -2212,7 +2308,10 @@ pub fn run() {
             ytdlp::ytdlp_download_list,
             ytdlp::ytdlp_download_cancel,
             ytdlp::ytdlp_download_pause,
-            ytdlp::ytdlp_download_resume
+            ytdlp::ytdlp_download_resume,
+            po_token::po_token_generate,
+            po_token::po_token_mint_from_attestation,
+            po_token::po_token_discard_attestation
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenTubeX shell");
@@ -2519,6 +2618,41 @@ mod tests {
         assert_eq!(bool_setting_value(Some(r#"{"value":"yes"}"#)), None);
         assert_eq!(bool_setting_value(Some("not json")), None);
         assert_eq!(bool_setting_value(None), None);
+    }
+
+    #[test]
+    fn tray_preference_update_maps_settings_and_defaults() {
+        // Each tray setting touches only its own preference.
+        assert_eq!(
+            tray_preference_update("hideToTrayOnClose", Some(true)),
+            Some(tray::TrayPreferences {
+                hide_to_tray_on_close: Some(true),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            tray_preference_update("useTrayIcon", Some(false)),
+            Some(tray::TrayPreferences {
+                use_tray_icon: Some(false),
+                ..Default::default()
+            })
+        );
+        // A removed setting restores the Electron default.
+        assert_eq!(
+            tray_preference_update("useTrayIcon", None).and_then(|update| update.use_tray_icon),
+            Some(true)
+        );
+        assert_eq!(
+            tray_preference_update("hideToTrayOnMinimize", None)
+                .and_then(|update| update.hide_to_tray_on_minimize),
+            Some(false)
+        );
+        // Other settings are not tray preferences.
+        assert_eq!(
+            tray_preference_update("openDeepLinksInNewWindow", Some(true)),
+            None
+        );
+        assert_eq!(tray_preference_update("", Some(true)), None);
     }
 
     #[test]

@@ -1,0 +1,839 @@
+//! UMP host injection: the Rust side of the bridge's
+//! `sabrUmpRequest` hook.
+//!
+//! The bridge (`rust/bridge/player-bridge.js`) cannot build a
+//! `VideoPlaybackAbrRequest` itself: it forwards each Shaka segment
+//! request as plain data to a host hook
+//! (`OpenTubeXBridge.setSabrUmpRequest(fn)` or
+//! `window.OpenTubeXHost.sabrUmpRequest`) and extracts the wanted
+//! init/media segment from the raw UMP response the hook returns.
+//! This module is that hook's Rust implementation: it parses the
+//! plain-data request, builds the protobuf request through
+//! [`crate::sabr`], POSTs it, applies the session answers a UMP
+//! response carries (redirect, playback cookie, context updates,
+//! backoff), retries the handshake answers, and returns the raw UMP
+//! bytes of the answer that carried the wanted segment.
+//!
+//! Source behavior this preserves:
+//! - Bridge request shape (`createSabrSchemePlugin` hostRequest):
+//!   `{ formatId, format: { itag, lastModified, xtags }, isInit,
+//!   streamKind, sequenceNumber, startTimeMs, resolution,
+//!   videoFormatId, url, headers, innertubeClientVersion,
+//!   clientInfo, poToken, ustreamerConfig, sabrData }`, where
+//!   `poToken`/`ustreamerConfig` are the base64 strings `sabrData`
+//!   carries and `videoFormatId` is the fake video format an
+//!   audio-only stream names to the server.
+//! - `SabrSchemePlugin.js` (`createSabrTransport`): token and
+//!   ustreamer config are `base64ToU8` of those strings, the request
+//!   names the selected audio+video pair, a media request lists the
+//!   formats whose init it already has as `initializationFormatIds`
+//!   (an init request lists none), `enabledTrackTypesBitfield` is 7
+//!   with captions, 1 audio-only, else 0, and the POST headers are
+//!   `content-type: application/x-protobuf`,
+//!   `accept-encoding: identity`, `accept: application/vnd.yt-ump`.
+//! - The proven harness loop (`rust/bridge/youtubei-harness.mjs`
+//!   `--sabr`, which fetched real init/media segments): at most 8
+//!   attempts, `rn` counting up per attempt, handshake answers
+//!   (redirect/policy/context) applied to the session and retried,
+//!   backoff waited out with a 30 s cap, `STREAM_PROTECTION_STATUS`
+//!   3 without media is a refused PO token, and the media request
+//!   reports the other kind's format fully buffered so only the
+//!   wanted segment is sent.
+//!
+//! Boundaries: the host must be constructed with the audio/video
+//! format pair the manifest selected, because a bridge segment
+//! request names only the wanted format (plus the audio-only fake
+//! video); without the pair this module errors instead of inventing
+//! a format. Player-buffer-accurate `bufferedRanges`, PO-token
+//! minting/refresh on attestation-pending (status 2), and reloading
+//! the player response stay with the caller: status 2 is reported
+//! in [`UmpHostResponse`], and `RELOAD_PLAYER_RESPONSE` is an error
+//! naming itself. Errors never carry the session URL or the token.
+
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::sabr::{
+    parse_ump_response, write_ump_varint, BufferedRange, BytesTransport, ClientInfo, Error,
+    FormatId, SabrSession, SegmentRequest, WantedSegment,
+};
+
+/// Attempts per segment request, handshake retries included (the
+/// harness cap; the real session answered on the third attempt).
+pub const MAX_UMP_ATTEMPTS: usize = 8;
+
+/// Longest `NEXT_REQUEST_POLICY` backoff waited out between
+/// attempts; a longer one is capped, not obeyed blindly.
+pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// `SABR_LIVE_HEAD_TIME_MS`: the live head is asked for with
+/// `Number.MAX_SAFE_INTEGER` player time in the source.
+const LIVE_HEAD_TIME_MS: i64 = 9_007_199_254_740_991;
+
+/// One bridge segment request, parsed and validated. Byte fields are
+/// already base64-decoded, as `base64ToU8` decodes them in the
+/// source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UmpHostRequest {
+    /// `serverAbrStreamingUrl` from `sabrData.url`.
+    pub url: String,
+    /// The format Shaka asked a segment of.
+    pub format: FormatId,
+    pub is_init: bool,
+    /// `audio`, `video`, or `live` (the segment URI's stream kind).
+    pub stream_kind: Option<String>,
+    pub sequence_number: Option<i32>,
+    pub start_time_ms: Option<i64>,
+    pub resolution: Option<i32>,
+    /// Fake video format an audio-only stream names to the server.
+    pub video_format: Option<FormatId>,
+    pub drc_enabled: bool,
+    pub enable_voice_boost: bool,
+    pub po_token: Vec<u8>,
+    pub ustreamer_config: Vec<u8>,
+    pub client_info: Option<ClientInfo>,
+}
+
+impl UmpHostRequest {
+    /// Parse the plain-data object the bridge passes to
+    /// `sabrUmpRequest`. Missing session inputs fall back to the
+    /// nested `sabrData` copy the bridge also forwards. Every
+    /// failure names the field, never its value.
+    pub fn from_bridge_json(request: &Value) -> Result<Self, Error> {
+        let sabr_data = request.get("sabrData");
+        let field = |name: &str| {
+            request
+                .get(name)
+                .filter(|value| !value.is_null())
+                .or_else(|| sabr_data.and_then(|data| data.get(name)))
+                .filter(|value| !value.is_null())
+        };
+        let url = field("url")
+            .and_then(Value::as_str)
+            .filter(|url| !url.trim().is_empty())
+            .ok_or_else(|| Error::Protocol("UMP host request has no url".into()))?
+            .to_owned();
+        let format = parse_format(request.get("format"), request.get("formatId"))
+            .ok_or_else(|| Error::Protocol("UMP host request has no format".into()))?;
+        let uri = request
+            .get("uri")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        Ok(Self {
+            url,
+            format,
+            is_init: request
+                .get("isInit")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            stream_kind: request
+                .get("streamKind")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            sequence_number: request
+                .get("sequenceNumber")
+                .and_then(Value::as_i64)
+                .and_then(|value| i32::try_from(value).ok()),
+            start_time_ms: request.get("startTimeMs").and_then(Value::as_i64),
+            resolution: request
+                .get("resolution")
+                .and_then(Value::as_i64)
+                .and_then(|value| i32::try_from(value).ok()),
+            video_format: request
+                .get("videoFormatId")
+                .and_then(Value::as_str)
+                .and_then(FormatId::parse),
+            // The manifest URI carries `&drc` / `&vb` for those audio
+            // formats; the bridge forwards the URI unchanged.
+            drc_enabled: uri.contains("&drc"),
+            enable_voice_boost: uri.contains("&vb"),
+            po_token: decode_base64_field(field("poToken"), "poToken")?,
+            ustreamer_config: decode_base64_field(field("ustreamerConfig"), "ustreamerConfig")?,
+            client_info: parse_client_info(request, field("clientInfo")),
+        })
+    }
+
+    fn is_audio(&self) -> bool {
+        self.stream_kind.as_deref() == Some("audio")
+    }
+
+    fn wanted(&self) -> WantedSegment {
+        WantedSegment {
+            format_id: self.format.clone(),
+            is_initialization: self.is_init,
+            sequence_number: if self.is_init {
+                None
+            } else {
+                self.sequence_number
+            },
+        }
+    }
+}
+
+/// `{ itag, lastModified, xtags }` (lastModified crosses JSON as a
+/// string, it exceeds f64 integer precision) or the
+/// `itag-lastModified-xtags` string form.
+fn parse_format(format: Option<&Value>, format_id: Option<&Value>) -> Option<FormatId> {
+    if let Some(format) = format.filter(|value| value.is_object()) {
+        let itag = format.get("itag").and_then(Value::as_i64)?;
+        let last_modified = match format.get("lastModified") {
+            Some(Value::String(text)) => text.parse().ok()?,
+            Some(value) => value.as_u64().unwrap_or_default(),
+            None => 0,
+        };
+        let xtags = format
+            .get("xtags")
+            .and_then(Value::as_str)
+            .filter(|xtags| !xtags.is_empty())
+            .map(str::to_owned);
+        return Some(FormatId {
+            itag: i32::try_from(itag).ok()?,
+            last_modified,
+            xtags,
+        });
+    }
+    format_id.and_then(Value::as_str).and_then(FormatId::parse)
+}
+
+fn parse_client_info(request: &Value, client_info: Option<&Value>) -> Option<ClientInfo> {
+    let text = |info: &Value, name: &str| {
+        info.get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let mut info = ClientInfo::default();
+    if let Some(source) = client_info.filter(|value| value.is_object()) {
+        info.hl = text(source, "hl");
+        info.device_make = text(source, "deviceMake");
+        info.device_model = text(source, "deviceModel");
+        info.client_version = text(source, "clientVersion");
+        info.os_name = text(source, "osName");
+        info.os_version = text(source, "osVersion");
+        info.client_name = match source.get("clientName") {
+            Some(Value::String(name)) => client_name_id(name),
+            Some(value) => value.as_i64().and_then(|value| i32::try_from(value).ok()),
+            None => None,
+        };
+    }
+    // The bridge injects the session client version beside the
+    // request; it fills clientInfo.clientVersion when the session
+    // data did not carry one.
+    if info.client_version.is_none() {
+        info.client_version = request
+            .get("innertubeClientVersion")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                request
+                    .get("headers")
+                    .and_then(|headers| headers.get("X-Youtube-Client-Version"))
+                    .and_then(Value::as_str)
+            })
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+    }
+    (info != ClientInfo::default()).then_some(info)
+}
+
+/// Innertube client-name ids the harness maps for `ClientInfo`.
+fn client_name_id(name: &str) -> Option<i32> {
+    Some(match name {
+        "WEB" => 1,
+        "MWEB" => 2,
+        "ANDROID" => 3,
+        "IOS" => 5,
+        "TVHTML5" => 7,
+        "WEB_EMBEDDED_PLAYER" => 56,
+        _ => return None,
+    })
+}
+
+fn decode_base64_field(value: Option<&Value>, name: &str) -> Result<Vec<u8>, Error> {
+    match value {
+        None => Ok(Vec::new()),
+        Some(Value::String(text)) => decode_base64(text)
+            .ok_or_else(|| Error::Protocol(format!("UMP host request {name} is not base64"))),
+        Some(_) => Err(Error::Protocol(format!(
+            "UMP host request {name} is not a base64 string"
+        ))),
+    }
+}
+
+/// `base64ToU8` parity: standard and URL-safe alphabets, padding
+/// optional, anything else rejected instead of silently skipped.
+pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let mut values = Vec::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte == b'=' {
+            break;
+        }
+        values.push(match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        });
+    }
+    // A lone trailing sextet cannot name a byte.
+    if values.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(values.len() * 3 / 4);
+    for chunk in values.chunks(4) {
+        let mut acc = 0u32;
+        for (index, value) in chunk.iter().enumerate() {
+            acc |= u32::from(*value) << (18 - 6 * index);
+        }
+        out.push((acc >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(acc as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Append one UMP part: varint type, varint size, payload. The
+/// framing every part of a UMP response uses; also how tests and
+/// fixtures build response bodies.
+pub fn encode_ump_part(out: &mut Vec<u8>, part_type: u64, payload: &[u8]) {
+    write_ump_varint(out, part_type);
+    write_ump_varint(out, payload.len() as u64);
+    out.extend_from_slice(payload);
+}
+
+/// The raw UMP answer that carried the wanted segment, ready to
+/// hand back to the bridge for extraction, plus what the session
+/// reported on the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UmpHostResponse {
+    pub ump: Vec<u8>,
+    /// POSTs made, handshake retries included.
+    pub attempts: usize,
+    /// Last `STREAM_PROTECTION_STATUS` seen (2 = attestation
+    /// pending: the caller should mint a fresh token for later
+    /// requests), `None` when the server sent none.
+    pub stream_protection_status: Option<i32>,
+}
+
+/// Sessionful UMP host for one SABR stream. Construct it with the
+/// audio/video pair the manifest selected; one host serves every
+/// segment request of that stream so redirect, cookie, context, and
+/// request-number state carries across requests, as
+/// `sabrStreamState` does in the source.
+#[derive(Debug, Clone)]
+pub struct UmpHost {
+    pub audio_format: Option<FormatId>,
+    pub video_format: Option<FormatId>,
+    pub caption_format: Option<FormatId>,
+    pub bandwidth_estimate: i64,
+    pub playback_rate: Option<f32>,
+    pub viewport_width: Option<i32>,
+    pub viewport_height: Option<i32>,
+    pub timeout: Option<Duration>,
+    pub max_attempts: usize,
+    /// Wait out `NEXT_REQUEST_POLICY` backoff between attempts.
+    /// Tests turn this off; production keeps it on.
+    pub honor_backoff: bool,
+    session: Option<SabrSession>,
+    session_source_url: Option<String>,
+}
+
+impl UmpHost {
+    pub fn new(audio_format: Option<FormatId>, video_format: Option<FormatId>) -> Self {
+        Self {
+            audio_format,
+            video_format,
+            caption_format: None,
+            bandwidth_estimate: 0,
+            playback_rate: Some(1.0),
+            viewport_width: None,
+            viewport_height: None,
+            timeout: None,
+            max_attempts: MAX_UMP_ATTEMPTS,
+            honor_backoff: true,
+            session: None,
+            session_source_url: None,
+        }
+    }
+
+    /// The live session, once a request has started one.
+    pub fn session(&self) -> Option<&SabrSession> {
+        self.session.as_ref()
+    }
+
+    /// Forget the session (new video, player reload); the next
+    /// request starts from its own `url` with `rn` back at 0.
+    pub fn reset_session(&mut self) {
+        self.session = None;
+        self.session_source_url = None;
+    }
+
+    /// The audio/video pair one request names to the server: the
+    /// wanted format fills its own side, the host's selected pair
+    /// (or the audio-only fake video) fills the other.
+    fn pair(&self, request: &UmpHostRequest) -> Result<(FormatId, Option<FormatId>), Error> {
+        if request.is_audio() {
+            let video = request
+                .video_format
+                .clone()
+                .or_else(|| self.video_format.clone());
+            Ok((request.format.clone(), video))
+        } else {
+            let audio = self.audio_format.clone().ok_or_else(|| {
+                Error::Protocol(
+                    "UMP host has no selected audio format to pair with the video request".into(),
+                )
+            })?;
+            Ok((audio, Some(request.format.clone())))
+        }
+    }
+
+    /// Build the protobuf segment request for one bridge request,
+    /// echoing the session state gathered so far. Advances the
+    /// session request number, as each POST consumes one.
+    pub fn segment_request(&mut self, request: &UmpHostRequest) -> Result<SegmentRequest, Error> {
+        let (audio_format, video_format) = self.pair(request)?;
+        if self.session_source_url.as_deref() != Some(request.url.as_str()) {
+            // A different stream URL is a different session; redirect
+            // targets keep the source URL they were reached from.
+            self.session = Some(SabrSession::new(request.url.clone()));
+            self.session_source_url = Some(request.url.clone());
+        }
+        let session = self.session.as_mut().expect("session just ensured");
+        let request_number = session.request_number;
+        session.request_number += 1;
+        let (sabr_contexts, unsent_sabr_context_types) = session.request_contexts();
+
+        let mut initialization_format_ids = Vec::new();
+        let mut buffered_ranges = Vec::new();
+        if !request.is_init {
+            initialization_format_ids.push(audio_format.clone());
+            if let Some(video) = &video_format {
+                initialization_format_ids.push(video.clone());
+            }
+            if let Some(caption) = &self.caption_format {
+                initialization_format_ids.push(caption.clone());
+            }
+            // Only the wanted segment is asked for: the other kind
+            // is reported fully buffered (the harness shape; the
+            // player-buffer-accurate ranges are the caller's).
+            let other = if request.is_audio() {
+                video_format.clone()
+            } else {
+                Some(audio_format.clone())
+            };
+            if let Some(other) = other {
+                buffered_ranges.push(BufferedRange::full(other));
+            }
+        }
+
+        Ok(SegmentRequest {
+            server_abr_url: session.url.clone(),
+            request_number,
+            audio_format,
+            video_format,
+            caption_format: self.caption_format.clone(),
+            initialization_format_ids,
+            buffered_ranges,
+            player_time_ms: if request.stream_kind.as_deref() == Some("live") {
+                LIVE_HEAD_TIME_MS
+            } else {
+                request.start_time_ms.unwrap_or_default()
+            },
+            bandwidth_estimate: self.bandwidth_estimate,
+            sticky_resolution: request.resolution,
+            playback_rate: self.playback_rate,
+            enabled_track_types_bitfield: if self.caption_format.is_some() {
+                7
+            } else if request.is_audio() {
+                1
+            } else {
+                0
+            },
+            drc_enabled: request.drc_enabled,
+            enable_voice_boost: request.enable_voice_boost,
+            viewport_width: self.viewport_width,
+            viewport_height: self.viewport_height.or(request.resolution),
+            po_token: request.po_token.clone(),
+            playback_cookie: session.playback_cookie.clone(),
+            client_info: request.client_info.clone(),
+            sabr_contexts,
+            unsent_sabr_context_types,
+            ustreamer_config: request.ustreamer_config.clone(),
+            timeout: self.timeout,
+        })
+    }
+
+    /// Serve one bridge `sabrUmpRequest` call: POST the built
+    /// request, apply and retry handshake answers, and return the
+    /// raw UMP bytes carrying the wanted segment for the bridge to
+    /// extract.
+    pub fn handle(
+        &mut self,
+        transport: &dyn BytesTransport,
+        request_json: &Value,
+    ) -> Result<UmpHostResponse, Error> {
+        let request = UmpHostRequest::from_bridge_json(request_json)?;
+        let wanted = request.wanted();
+        let mut protection_status = None;
+        let mut backoff = Duration::ZERO;
+        for attempt in 1..=self.max_attempts.max(1) {
+            if self.honor_backoff && !backoff.is_zero() {
+                std::thread::sleep(backoff);
+            }
+            backoff = Duration::ZERO;
+            let segment = self.segment_request(&request)?;
+            let response = transport.post_bytes(
+                &segment.url(),
+                &[
+                    ("content-type", "application/x-protobuf"),
+                    ("accept-encoding", "identity"),
+                    ("accept", "application/vnd.yt-ump"),
+                ],
+                &segment.encode(),
+                segment.timeout,
+            )?;
+            if !response.ok() {
+                return Err(Error::Http {
+                    status: response.status,
+                });
+            }
+            let parsed = parse_ump_response(&response.body, &wanted)?;
+            if let Some(session) = &mut self.session {
+                session.apply(&parsed);
+            }
+            if parsed.stream_protection_status.is_some() {
+                protection_status = parsed.stream_protection_status;
+            }
+            if parsed.media.is_some() {
+                return Ok(UmpHostResponse {
+                    ump: response.body,
+                    attempts: attempt,
+                    stream_protection_status: protection_status,
+                });
+            }
+            if parsed.reload_player {
+                return Err(Error::Protocol(
+                    "SABR answered RELOAD_PLAYER_RESPONSE; reload the player response".into(),
+                ));
+            }
+            if protection_status == Some(3) {
+                return Err(Error::InvalidPoToken);
+            }
+            // Handshake answer (redirect, policy, context update, or
+            // an empty segment): session state is applied above, so
+            // the next attempt echoes it.
+            if let Some(policy) = &parsed.next_request_policy {
+                backoff = backoff_wait(policy.backoff_time_ms);
+            }
+        }
+        Err(Error::Protocol(format!(
+            "SABR gave no complete {} segment for itag {} in {} attempts",
+            if request.is_init { "init" } else { "media" },
+            request.format.itag,
+            self.max_attempts.max(1)
+        )))
+    }
+}
+
+/// Backoff actually waited: the policy value, floored at zero and
+/// capped at [`MAX_BACKOFF`].
+fn backoff_wait(backoff_time_ms: i32) -> Duration {
+    Duration::from_millis(u64::try_from(backoff_time_ms).unwrap_or_default()).min(MAX_BACKOFF)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sabr::{part_id, BytesResponse};
+    use serde_json::json;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    // Minimal protobuf writers for response fixtures, mirroring the
+    // bridge test's umpSegment hand-built parts.
+    fn proto_varint(out: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    fn varint_field(out: &mut Vec<u8>, number: u32, value: u64) {
+        proto_varint(out, u64::from(number) << 3);
+        proto_varint(out, value);
+    }
+
+    fn bytes_field(out: &mut Vec<u8>, number: u32, value: &[u8]) {
+        proto_varint(out, (u64::from(number) << 3) | 2);
+        proto_varint(out, value.len() as u64);
+        out.extend_from_slice(value);
+    }
+
+    fn format_bytes(itag: i32, last_modified: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        varint_field(&mut out, 1, itag as i64 as u64);
+        if last_modified != 0 {
+            varint_field(&mut out, 2, last_modified);
+        }
+        out
+    }
+
+    fn segment_ump(
+        itag: i32,
+        last_modified: u64,
+        sequence: i32,
+        is_init: bool,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let mut header = Vec::new();
+        varint_field(&mut header, 1, 1);
+        varint_field(&mut header, 8, u64::from(is_init));
+        varint_field(&mut header, 9, sequence as i64 as u64);
+        varint_field(&mut header, 11, 0);
+        varint_field(&mut header, 12, 6_000);
+        bytes_field(&mut header, 13, &format_bytes(itag, last_modified));
+        varint_field(&mut header, 14, data.len() as u64);
+        let mut body = Vec::new();
+        encode_ump_part(&mut body, part_id::MEDIA_HEADER, &header);
+        let mut media = vec![1];
+        media.extend_from_slice(data);
+        encode_ump_part(&mut body, part_id::MEDIA, &media);
+        encode_ump_part(&mut body, part_id::MEDIA_END, &[1]);
+        body
+    }
+
+    struct QueueTransport {
+        responses: RefCell<VecDeque<BytesResponse>>,
+        seen: RefCell<Vec<(String, Vec<u8>)>>,
+    }
+
+    impl QueueTransport {
+        fn new(bodies: Vec<Vec<u8>>) -> Self {
+            Self {
+                responses: RefCell::new(
+                    bodies
+                        .into_iter()
+                        .map(|body| BytesResponse { status: 200, body })
+                        .collect(),
+                ),
+                seen: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl BytesTransport for QueueTransport {
+        fn post_bytes(
+            &self,
+            url: &str,
+            _headers: &[(&str, &str)],
+            body: &[u8],
+            _timeout: Option<Duration>,
+        ) -> Result<BytesResponse, Error> {
+            self.seen.borrow_mut().push((url.to_owned(), body.to_vec()));
+            self.responses
+                .borrow_mut()
+                .pop_front()
+                .ok_or_else(|| Error::Network("no queued response".into()))
+        }
+    }
+
+    /// The bridge test's manifest pair and sabrData, with real
+    /// base64 for the token/config strings.
+    fn bridge_request() -> Value {
+        json!({
+            "scheme": "sabr0",
+            "uri": "sabr0:video?formatId=248-1700000000000-&sq=1&startTimeMs=0&resolution=1080",
+            "formatId": "248-1700000000000-",
+            "format": { "itag": 248, "lastModified": "1700000000000", "xtags": "" },
+            "isInit": false,
+            "streamKind": "video",
+            "sequenceNumber": 1,
+            "startTimeMs": 0,
+            "resolution": 1080,
+            "videoFormatId": null,
+            "url": "https://example.invalid/sabr?cpn=mock-cpn",
+            "headers": { "X-Youtube-Client-Version": "2.20261223.00.00" },
+            "innertubeClientVersion": "2.20261223.00.00",
+            "clientInfo": { "hl": "en", "clientName": "WEB" },
+            "poToken": "dG9rZW4=",
+            "ustreamerConfig": "Y29uZmln",
+            "sabrData": {
+                "scheme": "sabr0",
+                "url": "https://example.invalid/sabr?cpn=mock-cpn",
+                "poToken": "dG9rZW4=",
+                "ustreamerConfig": "Y29uZmln"
+            }
+        })
+    }
+
+    fn host() -> UmpHost {
+        let mut host = UmpHost::new(
+            Some(FormatId {
+                itag: 140,
+                last_modified: 1_700_000_000_000,
+                xtags: None,
+            }),
+            Some(FormatId {
+                itag: 248,
+                last_modified: 1_700_000_000_000,
+                xtags: None,
+            }),
+        );
+        host.honor_backoff = false;
+        host
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    #[test]
+    fn parses_bridge_request_and_decodes_session_bytes() {
+        let request = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
+        assert_eq!(request.format.itag, 248);
+        assert_eq!(request.format.last_modified, 1_700_000_000_000);
+        assert_eq!(request.po_token, b"token");
+        assert_eq!(request.ustreamer_config, b"config");
+        let info = request.client_info.unwrap();
+        assert_eq!(info.client_name, Some(1));
+        assert_eq!(info.client_version.as_deref(), Some("2.20261223.00.00"));
+        assert_eq!(info.hl.as_deref(), Some("en"));
+
+        // URL-safe, unpadded base64 decodes; garbage is named, not
+        // echoed.
+        assert_eq!(decode_base64("-_8"), Some(vec![0xfb, 0xff]));
+        assert_eq!(decode_base64("dG9rZW4"), Some(b"token".to_vec()));
+        assert_eq!(decode_base64("not base64!"), None);
+        let mut bad = bridge_request();
+        bad["poToken"] = json!("!!secret!!");
+        let error = UmpHostRequest::from_bridge_json(&bad).unwrap_err();
+        assert!(error.to_string().contains("poToken"));
+        assert!(!error.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn handshake_redirect_retries_and_returns_raw_ump() {
+        let mut redirect = Vec::new();
+        bytes_field(&mut redirect, 1, b"https://rr.example/videoplayback?sabr=2");
+        let mut handshake = Vec::new();
+        encode_ump_part(&mut handshake, part_id::SABR_REDIRECT, &redirect);
+        let media = segment_ump(248, 1_700_000_000_000, 1, false, &[21]);
+        let transport = QueueTransport::new(vec![handshake, media.clone()]);
+
+        let mut host = host();
+        let response = host.handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.ump, media);
+        assert_eq!(response.attempts, 2);
+
+        let seen = transport.seen.borrow();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0.ends_with("cpn=mock-cpn&rn=0"), "{}", seen[0].0);
+        assert_eq!(seen[1].0, "https://rr.example/videoplayback?sabr=2&rn=1");
+        // Selected audio (16) and video (17), ustreamer config (5),
+        // initialization ids (2) and buffered ranges (3) ride the
+        // media request; the decoded token/config bytes are inside.
+        for tag in [[0x82, 0x01], [0x8a, 0x01]] {
+            assert!(contains(&seen[0].1, &tag), "missing field tag {tag:?}");
+        }
+        assert!(contains(&seen[0].1, b"config"));
+        assert!(contains(&seen[0].1, b"token"));
+        assert_eq!(host.session().unwrap().request_number, 2);
+    }
+
+    #[test]
+    fn init_request_lists_no_initialization_formats() {
+        let mut json = bridge_request();
+        json["isInit"] = json!(true);
+        json["sequenceNumber"] = Value::Null;
+        let request = UmpHostRequest::from_bridge_json(&json).unwrap();
+        let segment = host().segment_request(&request).unwrap();
+        assert!(segment.initialization_format_ids.is_empty());
+        assert!(segment.buffered_ranges.is_empty());
+        assert_eq!(segment.enabled_track_types_bitfield, 0);
+
+        let media = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
+        let segment = host().segment_request(&media).unwrap();
+        assert_eq!(segment.initialization_format_ids.len(), 2);
+        // The audio side is reported fully buffered on a video ask.
+        assert_eq!(segment.buffered_ranges.len(), 1);
+        assert_eq!(segment.buffered_ranges[0].format_id.itag, 140);
+        assert_eq!(segment.sticky_resolution, Some(1080));
+    }
+
+    #[test]
+    fn audio_request_pairs_fake_video_and_sets_track_bitfield() {
+        let mut json = bridge_request();
+        json["streamKind"] = json!("audio");
+        json["format"] = json!({ "itag": 140, "lastModified": "1700000000000", "xtags": "" });
+        json["formatId"] = json!("140-1700000000000-");
+        json["videoFormatId"] = json!("137-1700000000000-");
+        json["uri"] = json!("sabr0:audio?formatId=140-1700000000000-&sq=1&startTimeMs=0&drc");
+        let request = UmpHostRequest::from_bridge_json(&json).unwrap();
+        // No host video selected: the fake video from the URI pairs.
+        let mut host = UmpHost::new(None, None);
+        let segment = host.segment_request(&request).unwrap();
+        assert_eq!(segment.audio_format.itag, 140);
+        assert_eq!(segment.video_format.unwrap().itag, 137);
+        assert_eq!(segment.enabled_track_types_bitfield, 1);
+        assert!(segment.drc_enabled);
+        assert_eq!(segment.buffered_ranges[0].format_id.itag, 137);
+    }
+
+    #[test]
+    fn refused_token_reload_and_exhausted_attempts_are_honest_errors() {
+        let mut protection = Vec::new();
+        varint_field(&mut protection, 1, 3);
+        let mut body = Vec::new();
+        encode_ump_part(&mut body, part_id::STREAM_PROTECTION_STATUS, &protection);
+        let transport = QueueTransport::new(vec![body]);
+        assert_eq!(
+            host().handle(&transport, &bridge_request()),
+            Err(Error::InvalidPoToken)
+        );
+
+        let mut body = Vec::new();
+        encode_ump_part(&mut body, part_id::RELOAD_PLAYER_RESPONSE, &[]);
+        let transport = QueueTransport::new(vec![body]);
+        let error = host().handle(&transport, &bridge_request()).unwrap_err();
+        assert!(error.to_string().contains("RELOAD_PLAYER_RESPONSE"));
+        assert!(!error.to_string().contains("example.invalid"));
+
+        // Endless handshake answers stop at the attempt cap.
+        let mut redirect = Vec::new();
+        bytes_field(&mut redirect, 1, b"https://rr.example/videoplayback?sabr=2");
+        let mut handshake = Vec::new();
+        encode_ump_part(&mut handshake, part_id::SABR_REDIRECT, &redirect);
+        let transport = QueueTransport::new(vec![handshake; 3]);
+        let mut host = host();
+        host.max_attempts = 3;
+        let error = host.handle(&transport, &bridge_request()).unwrap_err();
+        assert!(error.to_string().contains("3 attempts"), "{error}");
+        assert_eq!(transport.seen.borrow().len(), 3);
+    }
+
+    #[test]
+    fn missing_audio_pair_and_backoff_cap() {
+        let request = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
+        let mut host = UmpHost::new(None, None);
+        let error = host.segment_request(&request).unwrap_err();
+        assert!(error.to_string().contains("audio"), "{error}");
+
+        assert_eq!(backoff_wait(-5), Duration::ZERO);
+        assert_eq!(backoff_wait(250), Duration::from_millis(250));
+        assert_eq!(backoff_wait(60_000), MAX_BACKOFF);
+    }
+}

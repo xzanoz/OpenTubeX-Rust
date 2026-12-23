@@ -18,25 +18,24 @@
 //!
 //! Preferences (`useTrayIcon`, `hideToTrayOnClose`,
 //! `hideToTrayOnMinimize`, defaults true/false/false from
-//! `src/settingsDefaults.js`) live here and are honored for the
-//! `main` window, which `setup` attaches: closing hides instead
-//! of quitting when chosen, minimizing hides when chosen, and
-//! disabling the tray restores hidden windows before the icon
-//! goes away, like Electron's `updateEnabled`. An explicit tray
-//! Close still closes (`closingWindowIds` in Electron), and a
-//! window hidden while maximized is maximized again when shown.
-//! What `lib.rs` still owes this module: reading the three
-//! settings and calling `configure` at startup and on change
-//! (Electron's `tray.configure` + `updateEnabled` sites in
-//! `src/main/index.js`), calling `attach_window` for tab-host
-//! windows it creates later, `set_background_refresh` while
+//! `src/settingsDefaults.js`) live here and are honored for
+//! every shell window: `setup` attaches `main`, `lib.rs`
+//! attaches tab-host windows it creates, reads the three
+//! settings at startup, and calls `configure` on every settings
+//! write (Electron's `tray.configure` + `updateEnabled` sites
+//! in `src/main/index.js`). Closing hides instead of quitting
+//! when chosen, minimizing hides when chosen, and disabling the
+//! tray restores hidden windows before the icon goes away, like
+//! Electron's `updateEnabled`. An explicit tray Close still
+//! closes (`closingWindowIds` in Electron), and a window hidden
+//! while maximized is maximized again when shown. What `lib.rs`
+//! still owes this module: `set_background_refresh` while
 //! subscriptions refresh without windows, and commands that
 //! forward the renderer's power-save requests to
 //! `power_save_start` / `power_save_stop` (sync commands, so
 //! they run on the main thread the Windows inhibitor needs).
-//! Until then the Electron defaults apply, so behavior is
-//! unchanged. `cancel_closing` is there for a close the
-//! renderer aborts, as Electron's `cancelClosing`.
+//! `cancel_closing` is there for a close the renderer aborts,
+//! as Electron's `cancelClosing`.
 //!
 //! The power save blocker is one OS inhibitor held while at
 //! least one window asks for it (Electron starts one
@@ -365,11 +364,9 @@ fn with_inner<T>(app: &tauri::AppHandle, fallback: T, f: impl FnOnce(&mut TrayIn
 
 /// Applies a preference update and the tray visibility that
 /// follows from it, Electron's `configure` + `updateEnabled`.
-/// The coordinator calls this with the startup settings and on
-/// every change; a no-op on mobile, where there is no tray.
-// The coordinator wiring is still owed (see the module docs);
-// without it this is unused, which is a wiring gap, not dead
-// logic.
+/// `lib.rs` calls this with the startup settings and on every
+/// settings write; a no-op on mobile, where there is no tray
+/// (and no caller, hence the allow).
 #[allow(dead_code)]
 pub fn configure(app: &tauri::AppHandle, update: TrayPreferences) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -537,10 +534,9 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
 }
 
 /// Follows one window for hide-on-close and hide-on-minimize,
-/// Electron's `attachWindow`. `setup` attaches `main`; the
-/// coordinator attaches tab-host windows it creates later.
+/// Electron's `attachWindow`. `setup` attaches `main`; `lib.rs`
+/// attaches tab-host windows it creates later.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-#[allow(dead_code)]
 pub fn attach_window(app: &tauri::AppHandle, window: &WebviewWindow) {
     ensure_state(app);
     let handle = app.clone();

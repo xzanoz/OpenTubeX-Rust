@@ -856,6 +856,7 @@ export class SabrManifestParser {
     this._hasInitIndexSource = hasInitIndexSource ??
       (requestInitIndex ? true : this._ownInitIndex.hasSource)
     this._config = null
+    this._stopped = false
   }
 
   configure(config) { this._config = config }
@@ -889,11 +890,18 @@ export class SabrManifestParser {
         ? { format, scheme: manifestData.scheme }
         : format,
       options)
+    if (this._stopped) {
+      throw bridgeFail('player/operation-failed', 'SABR manifest parser already stopped')
+    }
     if (this._parseManifest) {
-      return this._parseManifest(manifestData, {
+      const built = await this._parseManifest(manifestData, {
         uri, config: this._config, playerInterface,
         requestInitIndex, hasInitIndexSource: this._hasInitIndexSource
       })
+      if (this._stopped) {
+        throw bridgeFail('player/operation-failed', 'SABR manifest parser already stopped')
+      }
+      return built
     }
     const manifest = await buildMinimalSabrManifest(manifestData, {
       shaka: this._shaka ?? globalThis.shaka,
@@ -901,11 +909,15 @@ export class SabrManifestParser {
       requestInitIndex,
       hasInitIndexSource: this._hasInitIndexSource
     })
+    if (this._stopped) {
+      throw bridgeFail('player/operation-failed', 'SABR manifest parser already stopped')
+    }
     await playerInterface.filter?.(manifest)
     return manifest
   }
 
   stop() {
+    this._stopped = true
     this._config = null
     this._ownInitIndex?.dispose()
     return Promise.resolve()
@@ -996,7 +1008,8 @@ function* sabrProtoFields(bytes) {
 /**
  * Parses one raw UMP response into the segments it carries plus the
  * session signals in it. Returns { segments, partTypes, redirect,
- * reloadPlayer, sabrError, streamProtectionStatus, backoffTimeMs };
+ * reloadPlayer, sabrError, streamProtectionStatus,
+ * streamProtectionMaxRetries, backoffTimeMs };
  * each segment is { formatId, itag, lastModified, xtags,
  * isInitialization, sequenceNumber, startMs, durationMs,
  * expectedBytes, complete, data } with data the concatenated MEDIA
@@ -1016,7 +1029,8 @@ export function parseSabrUmpResponse(input) {
   }
   const parsed = {
     segments: [], partTypes: {}, redirect: false, reloadPlayer: false,
-    sabrError: null, streamProtectionStatus: null, backoffTimeMs: null
+    sabrError: null, streamProtectionStatus: null,
+    streamProtectionMaxRetries: null, backoffTimeMs: null
   }
   const byHeaderId = new Map()
   const fail = message => bridgeFail('player/operation-failed',
@@ -1103,6 +1117,7 @@ export function parseSabrUmpResponse(input) {
         case SABR_UMP_PART.STREAM_PROTECTION_STATUS:
           for (const [number, value] of sabrProtoFields(payload)) {
             if (number === 1) parsed.streamProtectionStatus = value
+            else if (number === 2) parsed.streamProtectionMaxRetries = value
           }
           break
         default: break // context updates and unknown parts: host session state
@@ -1137,6 +1152,10 @@ const sabrSegmentCacheKey = segment =>
  * client version: segmentRequest returns finished segment bytes, or
  * umpRequest returns the raw UMP response and the bridge extracts the
  * wanted init/media segment (caching complete segments sent ahead).
+ * UMP session signals are reported through onSabrEvent(type, detail)
+ * (sabr:attestation-pending/-required, sabr:stream-protection,
+ * sabr:redirect, sabr:reload-player, sabr:error, sabr:backoff) with
+ * plain detail and no URL/token, whether or not a segment arrived.
  * Without either hook each request rejects player/sabr-unsupported.
  * Returns a Shaka AbortableOperation when the shaka instance provides
  * one, else a plain { promise, abort }.
@@ -1144,10 +1163,12 @@ const sabrSegmentCacheKey = segment =>
 export function createSabrSchemePlugin(sabrData, {
   segmentRequest = null, umpRequest = null, innertubeClientVersion = null,
   shaka = null, initIndexRequest = null, initIndexDocuments = null,
-  requestInitIndex = null, manifestData = null, hasInitIndexSource = null
+  requestInitIndex = null, manifestData = null, hasInitIndexSource = null,
+  onSabrEvent = null
 } = {}) {
   requireFunction(segmentRequest, 'sabrSegmentRequest', 'player/invalid-argument')
   requireFunction(umpRequest, 'sabrUmpRequest', 'player/invalid-argument')
+  requireFunction(onSabrEvent, 'onSabrEvent', 'player/invalid-argument')
   const data = withClientVersion(sabrData, innertubeClientVersion)
   const ownInitIndex = requestInitIndex ? null : createSabrInitIndexResolver({
     documents: initIndexDocuments ?? data.initIndexDocuments ?? null,
@@ -1169,11 +1190,62 @@ export function createSabrSchemePlugin(sabrData, {
       segmentCache.delete(segmentCache.keys().next().value)
     }
   }
+  // Session signals in a UMP answer (attestation pending/required,
+  // redirect, reload, error, backoff) go to the host/Rust side as
+  // plain events, even when the wanted segment arrived with them:
+  // status 2 is the cue to mint a fresh PO token before YouTube
+  // withholds media after about a minute, and dropping it because a
+  // segment was present left the host blind. A repeated protection
+  // status is not re-emitted (every segment answer carries it);
+  // only a change is news. No URL or token ever rides an event.
+  let lastProtectionStatus = null
+  const emitSabrSession = (parsed, { formatId, isInit, sequenceNumber }) => {
+    if (!onSabrEvent) return
+    const base = { scheme: data.scheme, formatId, isInit, sequenceNumber }
+    const events = []
+    if (parsed.streamProtectionStatus != null &&
+        parsed.streamProtectionStatus !== lastProtectionStatus) {
+      lastProtectionStatus = parsed.streamProtectionStatus
+      const status = parsed.streamProtectionStatus
+      events.push([
+        status === 2 ? 'sabr:attestation-pending'
+          : status === 3 ? 'sabr:attestation-required'
+          : 'sabr:stream-protection',
+        { ...base, streamProtectionStatus: status,
+          streamProtectionMaxRetries: parsed.streamProtectionMaxRetries,
+          attestationPending: status === 2,
+          attestationRequired: status === 3 }])
+    }
+    if (parsed.redirect) events.push(['sabr:redirect', { ...base, redirect: true }])
+    if (parsed.reloadPlayer) {
+      events.push(['sabr:reload-player', { ...base, reloadPlayer: true }])
+    }
+    if (parsed.sabrError) {
+      events.push(['sabr:error', { ...base, sabrError: parsed.sabrError }])
+    }
+    if (parsed.backoffTimeMs != null) {
+      events.push(['sabr:backoff', { ...base, backoffTimeMs: parsed.backoffTimeMs }])
+    }
+    for (const [type, detail] of events) {
+      try { onSabrEvent(type, detail) } catch { /* host sink gone; segment still counts */ }
+    }
+  }
+  let cleanedUp = false
+  const inFlight = new Set()
   const plugin = (uri, request, requestType, progressUpdated) => {
     const controller = new AbortController()
     let rejectAbort
     const aborted = new Promise((_resolve, reject) => { rejectAbort = reject })
+    const abort = () => {
+      controller.abort()
+      rejectAbort(bridgeFail('player/operation-failed', 'SABR segment request aborted'))
+    }
+    inFlight.add(abort)
     const promise = (async () => {
+      if (cleanedUp) {
+        throw bridgeFail('player/operation-failed',
+          'SABR scheme plugin already cleaned up')
+      }
       const startedAt = Date.now()
       const {
         formatId, isInit, streamKind, sequenceNumber, startTimeMs,
@@ -1283,6 +1355,7 @@ export function createSabrSchemePlugin(sabrData, {
       const parsed = parseSabrUmpResponse(
         result.data instanceof ArrayBuffer || ArrayBuffer.isView(result.data)
           ? result.data : result)
+      emitSabrSession(parsed, { formatId, isInit, sequenceNumber })
       for (const segment of parsed.segments) cacheSegment(segment)
       const wanted = parsed.segments.filter(segment =>
         segment.formatId === formatId &&
@@ -1330,19 +1403,22 @@ export function createSabrSchemePlugin(sabrData, {
         fromCache: false
       }
     })()
-    const abort = () => {
-      controller.abort()
-      rejectAbort(bridgeFail('player/operation-failed', 'SABR segment request aborted'))
-    }
+    promise.then(() => inFlight.delete(abort), () => inFlight.delete(abort))
     const AbortableOperation = shaka?.util?.AbortableOperation
     return typeof AbortableOperation === 'function'
       ? new AbortableOperation(promise, abort)
       : { promise, abort }
   }
-  // Standalone cleanup: abort in-flight init/index requests and drop
-  // the document and sent-ahead segment caches (setupSabr's cleanup
-  // does this for the shared resolver it hosts).
+  // Cleanup: abort every in-flight segment/init request (the host
+  // hook sees its signal fire and the Shaka operation rejects), drop
+  // the caches, and refuse later requests on this captured plugin:
+  // its scheme is unregistered and its session inputs are stale.
+  // Idempotent; setupSabr's cleanup calls this too.
   plugin.cleanup = () => {
+    if (cleanedUp) return
+    cleanedUp = true
+    for (const abort of [...inFlight]) abort()
+    inFlight.clear()
     segmentCache.clear()
     ownInitIndex?.dispose()
   }
@@ -1370,13 +1446,13 @@ export function setupSabr(shaka, sabrData, options = {}) {
     segmentRequest = null, umpRequest = null, parseManifest = null,
     sabrManifestParser = null, sabrSchemePlugin = null, manifestData = null,
     innertubeClientVersion = null, initIndexRequest = null,
-    initIndexDocuments = null
+    initIndexDocuments = null, onSabrEvent = null
   } = options ?? {}
   for (const [value, name] of [
     [segmentRequest, 'sabrSegmentRequest'], [umpRequest, 'sabrUmpRequest'],
     [parseManifest, 'parseSabrManifest'],
     [sabrManifestParser, 'sabrManifestParser'], [sabrSchemePlugin, 'sabrSchemePlugin'],
-    [initIndexRequest, 'sabrInitIndexRequest']
+    [initIndexRequest, 'sabrInitIndexRequest'], [onSabrEvent, 'onSabrEvent']
   ]) {
     requireFunction(value, name, 'player/invalid-argument')
   }
@@ -1401,16 +1477,25 @@ export function setupSabr(shaka, sabrData, options = {}) {
     // No explicit hook: fall back to the host-injected one, resolved
     // per segment request so late injection still counts.
     segmentRequest, umpRequest: umpRequest ?? injectedSabrUmpRequest,
-    shaka, manifestData,
+    shaka, manifestData, onSabrEvent,
     requestInitIndex: initIndex.resolve,
     hasInitIndexSource: initIndex.hasSource
   })
-  registerParser.call(shaka.media.ManifestParser, SABR_MANIFEST_MIME_TYPE, parserFactory)
+  try {
+    registerParser.call(shaka.media.ManifestParser, SABR_MANIFEST_MIME_TYPE, parserFactory)
+  } catch (error) {
+    initIndex.dispose()
+    schemePlugin.cleanup?.()
+    throw bridgeFail('player/operation-failed', 'SABR parser registration failed', error)
+  }
   try {
     registerScheme.call(shaka.net.NetworkingEngine, data.scheme, schemePlugin)
   } catch (error) {
+    schemePlugin.cleanup?.()
     initIndex.dispose()
-    shaka.media.ManifestParser.unregisterParserByMime?.(SABR_MANIFEST_MIME_TYPE)
+    try {
+      shaka.media.ManifestParser.unregisterParserByMime?.(SABR_MANIFEST_MIME_TYPE)
+    } catch { /* gone */ }
     throw bridgeFail('player/operation-failed', 'SABR scheme registration failed', error)
   }
   let cleanedUp = false
@@ -1501,6 +1586,11 @@ export function setupSabr(shaka, sabrData, options = {}) {
  * @param {object|Array} [options.sabrInitIndexDocuments] raw
  *   init/index documents as plain data (base64 data), as Rust can
  *   also hand over per load in sabrData.initIndexDocuments.
+ * @param {Function} [options.onSabrEvent] hears SABR session events
+ *   (sabr:attestation-pending/-required, sabr:stream-protection,
+ *   sabr:redirect, sabr:reload-player, sabr:error, sabr:backoff)
+ *   with plain detail; they also go to options.onEvent. Status 2
+ *   (attestation pending) is the cue to mint a fresh PO token.
  * @param {string} [options.innertubeClientVersion] Innertube session
  *   client version from the bridge config; also read from
  *   options.config.innertubeClientVersion (stripped before Shaka
@@ -1534,7 +1624,7 @@ async function createPlayerOnce(options, forget) {
     shakaUrl, video, config, onEvent, requestFilter, responseFilter,
     sabrSetup, sabrSegmentRequest, sabrUmpRequest, parseSabrManifest,
     sabrManifestParser, sabrSchemePlugin, sabrInitIndexRequest, sabrInitIndexDocuments,
-    innertubeClientVersion, timeupdateIntervalMs = 250
+    onSabrEvent, innertubeClientVersion, timeupdateIntervalMs = 250
   } = options ?? {}
   // Bridge config carrier, not a Shaka configure key: keep it out of
   // player.configure() below.
@@ -1560,6 +1650,7 @@ async function createPlayerOnce(options, forget) {
   requireFunction(sabrManifestParser, 'sabrManifestParser', 'player/invalid-argument')
   requireFunction(sabrSchemePlugin, 'sabrSchemePlugin', 'player/invalid-argument')
   requireFunction(sabrInitIndexRequest, 'sabrInitIndexRequest', 'player/invalid-argument')
+  requireFunction(onSabrEvent, 'onSabrEvent', 'player/invalid-argument')
   if (typeof timeupdateIntervalMs !== 'number' ||
       !Number.isFinite(timeupdateIntervalMs) || timeupdateIntervalMs < 0) {
     throw invalidArgument('timeupdateIntervalMs must be a finite number >= 0',
@@ -1701,6 +1792,7 @@ async function createPlayerOnce(options, forget) {
       parseSabrManifest: loadParseManifest,
       sabrInitIndexRequest: loadInitIndexRequest,
       sabrInitIndexDocuments: loadInitIndexDocuments,
+      onSabrEvent: loadOnSabrEvent,
       innertubeClientVersion: loadClientVersion
     } = {}) {
       const bad = message => invalidArgument(message, 'player/invalid-argument')
@@ -1726,6 +1818,7 @@ async function createPlayerOnce(options, forget) {
       requireFunction(loadParseManifest, 'parseSabrManifest', 'player/invalid-argument')
       requireFunction(loadInitIndexRequest, 'sabrInitIndexRequest',
         'player/invalid-argument')
+      requireFunction(loadOnSabrEvent, 'onSabrEvent', 'player/invalid-argument')
       assertAlive()
       teardownSabr()
       if (sabrData != null) {
@@ -1741,7 +1834,11 @@ async function createPlayerOnce(options, forget) {
               // Resolved UMP hook for a legacy setup that registers
               // its own scheme plugin but still wants the host fetch.
               sabrUmpRequest: loadUmpRequest ?? sabrUmpRequest ??
-                injectedSabrUmpRequest
+                injectedSabrUmpRequest,
+              onSabrEvent: (type, detail) => {
+                emit(type, detail)
+                ;(loadOnSabrEvent ?? onSabrEvent)?.(type, detail)
+              }
             }) ?? null
             : setupSabr(shaka, sabrData, {
               segmentRequest: loadSegmentRequest ?? sabrSegmentRequest,
@@ -1751,6 +1848,13 @@ async function createPlayerOnce(options, forget) {
               sabrSchemePlugin,
               initIndexRequest: loadInitIndexRequest ?? sabrInitIndexRequest,
               initIndexDocuments: loadInitIndexDocuments ?? sabrInitIndexDocuments,
+              // Session/attestation events join the player event
+              // stream Rust already reads; an explicit onSabrEvent
+              // (per load, else createPlayer) hears them too.
+              onSabrEvent: (type, detail) => {
+                emit(type, detail)
+                ;(loadOnSabrEvent ?? onSabrEvent)?.(type, detail)
+              },
               manifestData: manifest,
               innertubeClientVersion: clientVersion
             })

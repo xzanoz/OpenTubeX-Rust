@@ -958,6 +958,264 @@ impl PlaybackSource {
     }
 }
 
+/// Pending-attestation mints allowed per SABR session before giving
+/// up (`MAX_PENDING_ATTESTATION_MINTS` in `SabrSchemePlugin.js`:
+/// BotGuard trusted only one in five to ten runs, and an unattested
+/// session still gets about a minute of media to try in).
+pub const SABR_MAX_PENDING_ATTESTATION_MINTS: u32 = 10;
+/// BotGuard returns a longer token when it does not trust the
+/// attestation (`MAX_ATTESTED_PO_TOKEN_LENGTH` in
+/// `src/main/attestedPoToken.js`).
+pub const SABR_MAX_ATTESTED_PO_TOKEN_LENGTH: usize = 120;
+/// Backoff rounds without media that mark media withheld, with the
+/// cumulative budget beside it (`BACKOFF_ROUNDS_WITHOUT_MEDIA` /
+/// `BACKOFF_WITHOUT_MEDIA_BUDGET_MS`).
+const SABR_BACKOFF_ROUNDS_WITHOUT_MEDIA: u32 = 6;
+const SABR_BACKOFF_WITHOUT_MEDIA_BUDGET_MS: u64 = 20_000;
+/// Buffered seconds below which withheld media needs a reload
+/// (`WITHHELD_MEDIA_RELOAD_BUFFER_SECONDS`).
+const SABR_WITHHELD_MEDIA_RELOAD_BUFFER_SECONDS: f64 = 10.0;
+/// Refresh the token this long before the attestation expires, so a
+/// long session re-mints while the old token still works instead of
+/// after media is already withheld.
+pub const SABR_TOKEN_REFRESH_LEAD_MS: u64 = 60_000;
+
+/// Why the host is being asked to mint another PO token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SabrMintReason {
+    /// `STREAM_PROTECTION_STATUS` 2: the session is pending
+    /// attestation; a newly minted token may be trusted.
+    AttestationPending,
+    /// The attestation behind the current token is about to expire
+    /// (long session); mint before it does.
+    Expiring,
+}
+
+/// What the host must do after a SABR session signal. Minting itself
+/// stays in the bridge/host (BotGuard); Rust owns the decision, the
+/// count, and the expiry, as `SabrSchemePlugin.js` does in JS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SabrSessionAction {
+    None,
+    MintPoToken {
+        reason: SabrMintReason,
+    },
+    /// The mint cap is spent and the session is still pending:
+    /// YouTube will withhold media after about a minute
+    /// (`onAttestationFailed` / `sabr-attestation-failed` in JS).
+    AttestationFailed,
+    /// `STREAM_PROTECTION_STATUS` 3: the token is invalid. JS throws
+    /// a critical network error when the response carried no media;
+    /// the caller, who knows that, decides.
+    InvalidPoToken,
+    /// Media is withheld and the buffer is nearly out: reload the
+    /// player (JS `reload` with `{ mediaWithheld: true }`).
+    Reload {
+        media_withheld: bool,
+    },
+}
+
+/// Long-session SABR state for one loaded stream: attestation
+/// status, token generation and expiry, pending-mint count, and
+/// withheld-media detection. Pure decisions with explicit `now_ms`
+/// (no clock, no I/O), mirroring `createSabrTransport`'s
+/// `sabrStreamState` plus its mint closure. The token itself is not
+/// kept here; `sabrData` already carries it to the bridge, and a
+/// generation number is enough to tell a status answer about the
+/// current token from one about a token minted since (the JS
+/// identity check on `poToken`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SabrSession {
+    pub scheme: String,
+    /// Bumped on every accepted mint; segment requests report the
+    /// generation they were sent with.
+    pub token_generation: u64,
+    /// Whether the current token looks attested (length heuristic).
+    pub token_attested: bool,
+    /// When the attestation behind the current token expires, when
+    /// the host reported a lifetime (`poTokenValidForSecs`).
+    pub attestation_expires_at_ms: Option<u64>,
+    /// Last `STREAM_PROTECTION_STATUS` seen (1 attested, 2 pending,
+    /// 3 required); `None` until the first segment answer.
+    pub stream_protection_status: Option<i64>,
+    pub attestation_pending: bool,
+    pub media_withheld: bool,
+    pub pending_attestation_mints: u32,
+    pub minting: bool,
+    pub attestation_failed: bool,
+    pub invalid_po_token: bool,
+    cleaned_up: bool,
+}
+
+impl SabrSession {
+    /// A session for a freshly built source. `now_ms` plus
+    /// `valid_for_secs` (the bridge's `poTokenValidForSecs`, when
+    /// the document/host carries it) set the attestation expiry.
+    pub fn from_source(source: &SabrSource, now_ms: u64, valid_for_secs: Option<f64>) -> Self {
+        let token_len = source
+            .sabr_data
+            .get("poToken")
+            .and_then(Value::as_str)
+            .map(str::len);
+        Self {
+            scheme: source.scheme.clone(),
+            token_generation: 0,
+            token_attested: token_len.is_some_and(|len| len <= SABR_MAX_ATTESTED_PO_TOKEN_LENGTH),
+            attestation_expires_at_ms: expiry_ms(now_ms, valid_for_secs),
+            stream_protection_status: None,
+            attestation_pending: false,
+            media_withheld: false,
+            pending_attestation_mints: 0,
+            minting: false,
+            attestation_failed: false,
+            invalid_po_token: false,
+            cleaned_up: false,
+        }
+    }
+
+    fn start_mint(&mut self, reason: SabrMintReason) -> SabrSessionAction {
+        if self.cleaned_up || self.minting || self.attestation_failed {
+            return SabrSessionAction::None;
+        }
+        if reason == SabrMintReason::AttestationPending
+            && self.pending_attestation_mints >= SABR_MAX_PENDING_ATTESTATION_MINTS
+        {
+            self.attestation_failed = true;
+            return SabrSessionAction::AttestationFailed;
+        }
+        self.minting = true;
+        if reason == SabrMintReason::AttestationPending {
+            self.pending_attestation_mints += 1;
+        }
+        SabrSessionAction::MintPoToken { reason }
+    }
+
+    /// One `STREAM_PROTECTION_STATUS` answer, for a request sent
+    /// with token `request_generation`. Status 2 mints a new token
+    /// only when the answer is about the current token (a request
+    /// sent before the last mint says nothing about its token);
+    /// status 3 marks the token invalid; any other status clears
+    /// pending, exactly as the JS part handler does.
+    pub fn on_stream_protection_status(
+        &mut self,
+        status: i64,
+        request_generation: u64,
+    ) -> SabrSessionAction {
+        self.stream_protection_status = Some(status);
+        self.attestation_pending = status == 2;
+        match status {
+            2 if request_generation == self.token_generation => {
+                self.start_mint(SabrMintReason::AttestationPending)
+            }
+            3 => {
+                self.invalid_po_token = true;
+                SabrSessionAction::InvalidPoToken
+            }
+            _ => SabrSessionAction::None,
+        }
+    }
+
+    /// A mint finished. An empty/absent token is ignored (JS keeps
+    /// the old token) but the mint slot frees either way. An
+    /// attested token releases withheld media without a reload.
+    pub fn on_token_minted(
+        &mut self,
+        token: Option<&str>,
+        now_ms: u64,
+        valid_for_secs: Option<f64>,
+    ) {
+        self.minting = false;
+        let Some(token) = token.filter(|token| !token.is_empty()) else {
+            return;
+        };
+        if self.cleaned_up {
+            return;
+        }
+        self.token_generation += 1;
+        self.token_attested = token.len() <= SABR_MAX_ATTESTED_PO_TOKEN_LENGTH;
+        self.invalid_po_token = false;
+        if let Some(expiry) = expiry_ms(now_ms, valid_for_secs) {
+            self.attestation_expires_at_ms = Some(expiry);
+        }
+        if self.token_attested {
+            self.media_withheld = false;
+        }
+    }
+
+    /// A mint failed; the attempt still counts against the cap
+    /// (JS increments before minting and only logs the failure).
+    pub fn on_mint_failed(&mut self) {
+        self.minting = false;
+    }
+
+    /// Long-session refresh: mint ahead of attestation expiry.
+    /// Unknown expiry never guesses; the status-2 path still
+    /// drives recovery then. Expiry refreshes do not spend the
+    /// pending-attestation cap, which counts distrust, not age.
+    pub fn refresh_due(&mut self, now_ms: u64) -> SabrSessionAction {
+        match self.attestation_expires_at_ms {
+            Some(expiry) if now_ms + SABR_TOKEN_REFRESH_LEAD_MS >= expiry => {
+                self.start_mint(SabrMintReason::Expiring)
+            }
+            _ => SabrSessionAction::None,
+        }
+    }
+
+    /// Backoff accounting after a waited backoff: a pending session
+    /// that already delivered media and keeps backing off past the
+    /// JS rounds/budget has its remaining media withheld. Returns
+    /// whether media is withheld now.
+    pub fn note_backoff(
+        &mut self,
+        rounds_without_media: u32,
+        cumulative_backoff_ms: u64,
+        delivered_media: bool,
+    ) -> bool {
+        let looped = rounds_without_media >= SABR_BACKOFF_ROUNDS_WITHOUT_MEDIA
+            || (rounds_without_media > 1
+                && cumulative_backoff_ms >= SABR_BACKOFF_WITHOUT_MEDIA_BUDGET_MS);
+        if looped && delivered_media && self.attestation_pending {
+            self.media_withheld = true;
+        }
+        self.media_withheld
+    }
+
+    /// Whether withheld media now needs a reload: only once the
+    /// buffer runs low, since a reload interrupts buffered
+    /// playback too and a paused video may never need more media.
+    pub fn reload_action(&self, buffered_ahead_seconds: f64) -> SabrSessionAction {
+        if self.media_withheld && buffered_ahead_seconds < SABR_WITHHELD_MEDIA_RELOAD_BUFFER_SECONDS
+        {
+            SabrSessionAction::Reload {
+                media_withheld: true,
+            }
+        } else {
+            SabrSessionAction::None
+        }
+    }
+
+    /// Records the attestation lifetime the host reported for the
+    /// current token (`poTokenValidForSecs` at `now_ms`), enabling
+    /// [`SabrSession::refresh_due`] for a long session.
+    pub fn note_attestation_lifetime(&mut self, now_ms: u64, valid_for_secs: Option<f64>) {
+        if let Some(expiry) = expiry_ms(now_ms, valid_for_secs) {
+            self.attestation_expires_at_ms = Some(expiry);
+        }
+    }
+
+    /// The stream is gone; no mint may start for it again.
+    pub fn cleanup(&mut self) {
+        self.cleaned_up = true;
+        self.minting = false;
+    }
+}
+
+fn expiry_ms(now_ms: u64, valid_for_secs: Option<f64>) -> Option<u64> {
+    valid_for_secs
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .map(|secs| now_ms + (secs * 1000.0) as u64)
+}
+
 fn innertube_list<'a>(
     doc: &'a Value,
     streaming: Option<&'a Value>,
@@ -1456,6 +1714,11 @@ pub struct Player {
     /// Source of the current load (SABR/direct/manifest), kept so
     /// the shell can tell a SABR session from a plain URL load.
     pub source: Option<PlaybackSource>,
+    /// SABR attestation/token-refresh state for the current load;
+    /// `Some` only while [`Player::source`] is SABR. The host feeds
+    /// it `STREAM_PROTECTION_STATUS` answers and mint results and
+    /// acts on [`SabrSessionAction`] (minting stays in the bridge).
+    pub sabr_session: Option<SabrSession>,
     pub current_time: f64,
     pub duration: f64,
     /// Buffered ranges from the last position detail or snapshot.
@@ -1509,6 +1772,7 @@ impl Default for Player {
             queue: Vec::new(),
             index: None,
             source: None,
+            sabr_session: None,
             current_time: 0.0,
             duration: 0.0,
             buffered: Vec::new(),
@@ -1615,6 +1879,10 @@ impl Player {
         // `None` for a load outside the queue, never a stale index.
         self.index = index;
         self.source = None;
+        if let Some(session) = &mut self.sabr_session {
+            session.cleanup();
+        }
+        self.sabr_session = None;
         self.state = PlayerState::Loading;
         // Updates still reporting the previous video are stale
         // against this start until `loaded` confirms the new media.
@@ -1658,6 +1926,10 @@ impl Player {
         let index = self.queue.iter().position(|item| item.video_id == video_id);
         let command = source.load_command(video_id, finite(start_time, 0.0).max(0.0), autoplay);
         self.load_at(video_id, index, source.manifest_src(), start_time, autoplay);
+        self.sabr_session = match &source {
+            PlaybackSource::Sabr(sabr) => Some(SabrSession::from_source(sabr, 0, None)),
+            _ => None,
+        };
         self.source = Some(source);
         vec![command]
     }
@@ -1678,6 +1950,7 @@ impl Player {
         if video_id.trim().is_empty() {
             let error = "no video id to load".to_owned();
             self.source = None;
+            self.sabr_session = None;
             self.state = PlayerState::Error(error.clone());
             return Err(error);
         }
@@ -1697,6 +1970,7 @@ impl Player {
             }
             Err(error) => {
                 self.source = None;
+                self.sabr_session = None;
                 self.state = PlayerState::Error(error.clone());
                 Err(error)
             }
@@ -1739,6 +2013,7 @@ impl Player {
     pub fn stop(&mut self) -> Vec<BridgeCommand> {
         self.state = PlayerState::Idle;
         self.source = None;
+        self.sabr_session = None;
         self.current_time = 0.0;
         self.buffered.clear();
         self.seek_range = None;
@@ -4185,6 +4460,122 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("video id"), "{error}");
         assert_eq!(player.state, PlayerState::Error(error));
+    }
+
+    #[test]
+    fn sabr_session_pending_mints_until_cap_then_fails() {
+        // Fixture parity with SabrSchemePlugin.js: status 2 mints,
+        // a stale-generation answer does not, status 3 is invalid,
+        // status 1 clears pending, cap 10 then attestation-failed.
+        let mut player = Player::new();
+        player
+            .load_from_innertube("v1", &sabr_document(), true, 0.0, true)
+            .unwrap();
+        let session = player.sabr_session.as_mut().unwrap();
+        assert!(session.token_attested); // "token-1" is short
+        assert_eq!(
+            session.on_stream_protection_status(2, 0),
+            SabrSessionAction::MintPoToken {
+                reason: SabrMintReason::AttestationPending
+            }
+        );
+        assert!(session.attestation_pending && session.minting);
+        // One mint at a time, however many segment answers arrive.
+        assert_eq!(
+            session.on_stream_protection_status(2, 0),
+            SabrSessionAction::None
+        );
+        // A long token is still distrusted; generation moves on.
+        session.on_token_minted(Some(&"x".repeat(121)), 1_000, Some(43_100.0));
+        assert!(!session.token_attested && !session.minting);
+        assert_eq!(session.token_generation, 1);
+        assert_eq!(session.attestation_expires_at_ms, Some(43_101_000));
+        // Answer about the previous token says nothing about this one.
+        assert_eq!(
+            session.on_stream_protection_status(2, 0),
+            SabrSessionAction::None
+        );
+        assert_eq!(
+            session.on_stream_protection_status(3, 1),
+            SabrSessionAction::InvalidPoToken
+        );
+        assert!(session.invalid_po_token && !session.attestation_pending);
+        assert_eq!(
+            session.on_stream_protection_status(1, 1),
+            SabrSessionAction::None
+        );
+
+        // Spend the rest of the cap: 9 more mints, then failure once.
+        for _ in 1..SABR_MAX_PENDING_ATTESTATION_MINTS {
+            let generation = session.token_generation;
+            assert!(matches!(
+                session.on_stream_protection_status(2, generation),
+                SabrSessionAction::MintPoToken { .. }
+            ));
+            session.on_mint_failed();
+        }
+        assert_eq!(
+            session.pending_attestation_mints,
+            SABR_MAX_PENDING_ATTESTATION_MINTS
+        );
+        let generation = session.token_generation;
+        assert_eq!(
+            session.on_stream_protection_status(2, generation),
+            SabrSessionAction::AttestationFailed
+        );
+        assert_eq!(
+            session.on_stream_protection_status(2, generation),
+            SabrSessionAction::None
+        );
+    }
+
+    #[test]
+    fn sabr_session_long_session_refresh_and_withheld_reload() {
+        let source = playback_source_from_innertube(&sabr_document(), true).unwrap();
+        let PlaybackSource::Sabr(sabr) = &source else {
+            panic!("expected SABR");
+        };
+        let mut session = SabrSession::from_source(sabr, 0, Some(43_100.0));
+        // Unknown/early: no refresh guess; inside the lead: mint,
+        // without spending the pending-attestation cap.
+        assert_eq!(session.refresh_due(0), SabrSessionAction::None);
+        assert_eq!(
+            session.refresh_due(43_100_000 - SABR_TOKEN_REFRESH_LEAD_MS),
+            SabrSessionAction::MintPoToken {
+                reason: SabrMintReason::Expiring
+            }
+        );
+        assert_eq!(session.pending_attestation_mints, 0);
+        // Empty mint keeps the old token and frees the slot.
+        session.on_token_minted(Some(""), 43_040_000, None);
+        assert_eq!(session.token_generation, 0);
+        assert!(!session.minting);
+
+        // Withheld only for a pending session that delivered media
+        // and looped on backoffs (JS rounds/budget thresholds).
+        session.on_stream_protection_status(2, 0);
+        session.on_mint_failed();
+        assert!(!session.note_backoff(6, 0, false));
+        assert!(!session.note_backoff(1, 60_000, true));
+        assert!(session.note_backoff(2, 20_000, true));
+        // Reload waits until the buffer is nearly out.
+        assert_eq!(session.reload_action(30.0), SabrSessionAction::None);
+        assert_eq!(
+            session.reload_action(9.0),
+            SabrSessionAction::Reload {
+                media_withheld: true
+            }
+        );
+        // An attested token releases withheld media, no reload.
+        session.on_token_minted(Some("short"), 50_000, Some(43_100.0));
+        assert!(!session.media_withheld);
+        assert_eq!(session.reload_action(0.0), SabrSessionAction::None);
+        // Cleanup blocks any further mint.
+        session.cleanup();
+        assert_eq!(
+            session.on_stream_protection_status(2, session.token_generation),
+            SabrSessionAction::None
+        );
     }
 
     #[test]

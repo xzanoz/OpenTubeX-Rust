@@ -97,6 +97,9 @@
 //! carrier (`homeVideos`, `subscriptionVideos`,
 //! `trendingVideos`, `popularVideos`, each a video array or
 //! a `{videos: [...]}` document), like `ytDlpDownloads`;
+//! Home recommendations likewise read `homeRecommendationVideos`.
+//! The trending carrier is the default (gaming) category; picking
+//! another tab fetches that category through the local API.
 //! absent carriers keep the screens' empty states.
 
 use leptos::prelude::*;
@@ -125,15 +128,19 @@ use crate::data::{
     page_items, paged_route_url, parse_route, route_backend_plan, AppData, Backend,
     InnertubeContext, Route,
 };
+use crate::screens::external::{
+    ExternalCategory, ExternalCategoryScreen, ExternalChannel, ExternalChannelScreen, ExternalItem,
+    ExternalMediaScreen, ExternalPlaylist, ExternalPlaylistScreen, TwitchScreen,
+};
 use crate::screens::extra::{
     cast_protocols, channel_search_results_from_value, community_page_from_value, date_key,
-    downloads_from_value, normalize_hashtag, normalize_timestamp_notes, select_dlna_source,
-    stats_from_value, videos_from_value, About, AboutInfo, CastFormat, CastMenu, CastOption,
-    CastProtocolState, ChannelCommunity, ChannelSearchPanel, ChannelSearchResult, Download,
-    Downloads, Hashtag, HashtagInfo, Popular, Post, PostInfo, PostStatus, RemovedVideos, Stats,
-    TimestampNotes, Trending,
+    downloads_from_value, normalize_hashtag, normalize_timestamp_notes, normalize_trending_tab,
+    select_dlna_source, stats_from_value, videos_from_value, About, AboutInfo, CastFormat,
+    CastMenu, CastOption, CastProtocolState, ChannelCommunity, ChannelSearchPanel,
+    ChannelSearchResult, Download, Downloads, Hashtag, HashtagInfo, Popular, Post, PostInfo,
+    PostStatus, RemovedVideos, Stats, TimestampNotes, Trending,
 };
-use crate::screens::home::{FeedStatus, Home, Subscriptions};
+use crate::screens::home::{FeedStatus, Home, HomeRecommendations, Subscriptions};
 use crate::screens::library::{History, HistoryEntry, SubscribedChannels, UserPlaylists};
 use crate::screens::misc::{
     playlist_from_value, search_results_from_value, ChannelHeader, ChannelInfo,
@@ -166,6 +173,7 @@ pub enum Screen {
     Hashtag,
     Post,
     RemovedVideos,
+    External,
     Unsupported,
 }
 
@@ -205,7 +213,7 @@ pub fn screen_for_route(route: &Route) -> Screen {
         | Route::ExternalChannel
         | Route::ExternalPlaylist
         | Route::ExternalCategory
-        | Route::Twitch => Screen::Unsupported,
+        | Route::Twitch => Screen::External,
     }
 }
 
@@ -1060,6 +1068,67 @@ fn feed_state(state: FetchState) -> (Vec<crate::model::VideoItem>, FeedStatus) {
 
 fn feed_videos(data: &AppData, key: &str) -> Vec<crate::model::VideoItem> {
     data.setting(key).map(videos_from_value).unwrap_or_default()
+}
+
+/// Home section layout entries (`homeSectionLayout`): stored as
+/// JSON text (settings defaults) or already an array when the
+/// shell supplied it parsed. Anything else is no layout.
+fn home_section_entries(data: &AppData) -> Vec<Value> {
+    match data.setting("homeSectionLayout") {
+        Some(Value::Array(entries)) => entries.clone(),
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text)
+            .ok()
+            .and_then(|value| value.as_array().cloned())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether one Home section shows (`visibleSections` in
+/// Home.vue): a section the layout never mentions, or mentions
+/// without `visible: false`, is shown.
+fn home_section_visible(data: &AppData, id: &str) -> bool {
+    !home_section_entries(data).iter().any(|entry| {
+        entry.get("id").and_then(Value::as_str) == Some(id)
+            && entry.get("visible").and_then(Value::as_bool) == Some(false)
+    })
+}
+
+/// The layout with one section's visibility set
+/// (`setSectionVisibility` in Home.vue), written back in the
+/// shape it was stored in. A layout without the section gains
+/// it, so hiding works before any customization was saved.
+fn home_section_layout_with_visibility(data: &AppData, id: &str, visible: bool) -> Value {
+    let mut entries = home_section_entries(data);
+    match entries
+        .iter_mut()
+        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id))
+    {
+        Some(entry) => {
+            if let Some(object) = entry.as_object_mut() {
+                object.insert("visible".to_owned(), json!(visible));
+            }
+        }
+        None => entries.push(json!({ "id": id, "visible": visible })),
+    }
+    match data.setting("homeSectionLayout") {
+        Some(Value::Array(_)) => Value::Array(entries),
+        _ => Value::String(Value::Array(entries).to_string()),
+    }
+}
+
+/// The Home recommendations prop: hidden only when the section
+/// layout hides it; otherwise the carrier cards (absent carrier
+/// is the settled empty state, since no candidate fetching runs
+/// in this shell yet), the enable setting, and whether watch
+/// history exists to learn from.
+fn home_recommendations(data: &AppData) -> Option<HomeRecommendations> {
+    home_section_visible(data, "recommendations").then(|| HomeRecommendations {
+        videos: feed_videos(data, "homeRecommendationVideos"),
+        status: FeedStatus::Ready,
+        enabled: data.setting_bool("enableHomeRecommendations", false),
+        have_history: !data.history.is_empty(),
+    })
 }
 
 /// Idle cast protocol states from the `castProtocols` setting
@@ -2145,9 +2214,27 @@ fn load_more_cache_key(instance: &str, plan: &[Backend], route: &Route) -> Strin
 /// caller, so completion re-renders the screen; a matching key
 /// (re-render, subscribe toggle, back navigation) never refetches.
 fn route_fetch(cache: RouteFetchCache, route: &Route, snapshot: &AppData) -> FetchState {
+    route_fetch_tab(cache, route, snapshot, None)
+}
+
+/// [`route_fetch`] for a tabbed route (Trending categories): the
+/// tab joins the cache key, so switching tabs fetches that
+/// category instead of serving the previous tab's document, and
+/// switching back refetches rather than reviving a stale entry
+/// another tab overwrote.
+fn route_fetch_tab(
+    cache: RouteFetchCache,
+    route: &Route,
+    snapshot: &AppData,
+    tab: Option<&str>,
+) -> FetchState {
     let instance = invidious_instance(snapshot);
     let plan = route_backend_plan(snapshot, route);
-    let base = route_cache_key(instance.as_deref().unwrap_or_default(), &plan, route);
+    let mut base = route_cache_key(instance.as_deref().unwrap_or_default(), &plan, route);
+    if let Some(tab) = tab {
+        base.push_str("|tab:");
+        base.push_str(tab);
+    }
     if let Some((cached_key, state)) = cache.get() {
         if fetch_key_matches(&cached_key, &base) {
             return state;
@@ -2170,6 +2257,7 @@ fn route_fetch(cache: RouteFetchCache, route: &Route, snapshot: &AppData) -> Fet
         plan,
         innertube_context_from_settings(snapshot),
         snapshot.clone(),
+        tab.unwrap_or_default().to_owned(),
         cache,
     );
     FetchState::Loading
@@ -2546,6 +2634,7 @@ fn fetch_feed_answers<T: 'static>(
 /// Runs the fetch and stores its outcome under `key`, unless the
 /// user has already moved to another route (its key wins).
 #[cfg(target_arch = "wasm32")]
+#[allow(clippy::too_many_arguments)]
 fn start_route_fetch(
     key: String,
     route: Route,
@@ -2553,6 +2642,7 @@ fn start_route_fetch(
     plan: Vec<Backend>,
     context: Option<InnertubeContext>,
     snapshot: AppData,
+    trending_tab: String,
     cache: RouteFetchCache,
 ) {
     let done_route = route.clone();
@@ -2576,6 +2666,7 @@ fn start_route_fetch(
         plan,
         context,
         snapshot,
+        trending_tab,
         promise::share(done),
     );
 }
@@ -2614,6 +2705,7 @@ fn attempt_route_fetch(
     mut plan: Vec<Backend>,
     context: Option<InnertubeContext>,
     snapshot: AppData,
+    trending_tab: String,
     done: promise::SharedDone<Result<Value, String>>,
 ) {
     if plan.is_empty() {
@@ -2627,6 +2719,7 @@ fn attempt_route_fetch(
         let plan = plan.clone();
         let context = context.clone();
         let snapshot = snapshot.clone();
+        let trending_tab = trending_tab.clone();
         let done = done.clone();
         std::rc::Rc::new(move |message: String| {
             if plan.is_empty() {
@@ -2639,6 +2732,7 @@ fn attempt_route_fetch(
                     plan.clone(),
                     context.clone(),
                     snapshot.clone(),
+                    trending_tab.clone(),
                     promise::share(Box::new(move |result| {
                         promise::finish(
                             &done,
@@ -2660,7 +2754,7 @@ fn attempt_route_fetch(
                 let request = match innertube_trending_request(
                     context,
                     &trending_region(&snapshot),
-                    "gaming",
+                    normalize_trending_tab(&trending_tab),
                 ) {
                     Ok(request) => request,
                     Err(message) => {
@@ -2823,6 +2917,7 @@ fn attempt_route_fetch(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn start_route_fetch(
     key: String,
     _route: Route,
@@ -2830,6 +2925,7 @@ fn start_route_fetch(
     _plan: Vec<Backend>,
     _context: Option<InnertubeContext>,
     _snapshot: AppData,
+    _trending_tab: String,
     cache: RouteFetchCache,
 ) {
     cache.set(Some((
@@ -3708,6 +3804,7 @@ fn render_destination(
     invidious_instances: RwSignal<InvidiousInstancesState>,
     applied_theme: RwSignal<Option<ThemeChange>>,
     pairing_state: RwSignal<PairingState>,
+    trending_tab: RwSignal<String>,
     incognito: bool,
 ) -> AnyView {
     let snapshot = data.get();
@@ -3830,13 +3927,38 @@ fn render_destination(
         Destination::Route(route) => match route {
             Route::Default | Route::Home => {
                 let carrier = feed_videos(&snapshot, "homeVideos");
-                if !carrier.is_empty() {
-                    view! { <Home videos=carrier/> }.into_any()
+                let (videos, status) = if carrier.is_empty() {
+                    feed_state(route_fetch(fetch_cache, &Route::Home, &snapshot))
                 } else {
-                    let (videos, status) =
-                        feed_state(route_fetch(fetch_cache, &Route::Home, &snapshot));
-                    view! { <Home videos=videos status=status/> }.into_any()
+                    (carrier, FeedStatus::Ready)
+                };
+                // Enable/hide write the same settings Home.vue
+                // writes; refresh stays unwired (no candidate
+                // fetching in this shell yet), so no dead button.
+                view! {
+                    <Home
+                        videos=videos
+                        status=status
+                        recommendations=home_recommendations(&snapshot)
+                        on_enable_recommendations=Callback::new(move |()| {
+                            data.update(|data| {
+                                data.settings
+                                    .insert("enableHomeRecommendations".into(), json!(true));
+                            });
+                        })
+                        on_hide_recommendations=Callback::new(move |()| {
+                            data.update(|data| {
+                                let layout = home_section_layout_with_visibility(
+                                    data,
+                                    "recommendations",
+                                    false,
+                                );
+                                data.settings.insert("homeSectionLayout".into(), layout);
+                            });
+                        })
+                    />
                 }
+                .into_any()
             }
             Route::Subscriptions => {
                 let carrier = feed_videos(&snapshot, "subscriptionVideos");
@@ -3870,13 +3992,26 @@ fn render_destination(
                 view! { <SubscribedChannels channels=snapshot.subscriptions()/> }.into_any()
             }
             Route::Trending => {
+                let tab = normalize_trending_tab(&trending_tab.get()).to_owned();
+                let on_tab = Callback::new(move |next: String| {
+                    trending_tab.set(normalize_trending_tab(&next).to_owned());
+                });
+                // The carrier holds one category only, the
+                // default; any other tab fetches its own.
                 let carrier = feed_videos(&snapshot, "trendingVideos");
-                if !carrier.is_empty() {
-                    view! { <Trending videos=carrier/> }.into_any()
+                if tab == "gaming" && !carrier.is_empty() {
+                    view! { <Trending videos=carrier tab=tab on_tab=on_tab/> }.into_any()
                 } else {
-                    let (videos, status) =
-                        feed_state(route_fetch(fetch_cache, &Route::Trending, &snapshot));
-                    view! { <Trending videos=videos status=status/> }.into_any()
+                    let (videos, status) = feed_state(route_fetch_tab(
+                        fetch_cache,
+                        &Route::Trending,
+                        &snapshot,
+                        Some(&tab),
+                    ));
+                    view! {
+                        <Trending videos=videos status=status tab=tab on_tab=on_tab/>
+                    }
+                    .into_any()
                 }
             }
             Route::Popular => {
@@ -4667,15 +4802,27 @@ fn render_destination(
                 }
             }
             Route::Post { .. } => view! { <Post status=PostStatus::Loading/> }.into_any(),
-            Route::ExternalMedia
-            | Route::ExternalChannel
-            | Route::ExternalPlaylist
-            | Route::ExternalCategory
-            | Route::Twitch => view! {
-                <section class="unsupported">
-                    <h2>"Unsupported page"</h2>
-                    <p role="status">"This page is not available in this shell yet."</p>
-                </section>
+            // External/Twitch screens render their empty state
+            // until the shell supplies platform documents; the
+            // route no longer claims to be unsupported.
+            Route::ExternalMedia => view! {
+                <ExternalMediaScreen item=ExternalItem::default() />
+            }
+            .into_any(),
+            Route::ExternalChannel => view! {
+                <ExternalChannelScreen channel=ExternalChannel::default() items=Vec::new() />
+            }
+            .into_any(),
+            Route::ExternalPlaylist => view! {
+                <ExternalPlaylistScreen playlist=ExternalPlaylist::default() items=Vec::new() />
+            }
+            .into_any(),
+            Route::ExternalCategory => view! {
+                <ExternalCategoryScreen category=ExternalCategory::default() items=Vec::new() />
+            }
+            .into_any(),
+            Route::Twitch => view! {
+                <TwitchScreen live=Vec::new() categories=Vec::new() />
             }
             .into_any(),
         },
@@ -4775,6 +4922,9 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     // Settings screen remounting.
     let applied_theme = RwSignal::new(None::<ThemeChange>);
     let pairing_state = RwSignal::new(PairingState::Idle);
+    // The selected Trending category, shell-owned so it survives
+    // the screen remounting on navigation and tab switches.
+    let trending_tab = RwSignal::new("gaming".to_owned());
     // Apply the stored theme at startup and whenever a theme
     // setting changes, however it changed (Settings select,
     // import, or a shell-supplied document).
@@ -5230,6 +5380,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         invidious_instances,
                         applied_theme,
                         pairing_state,
+                        trending_tab,
                         tabs.get()
                             .iter()
                             .find(|tab| tab.id == active_tab.get())
@@ -5402,6 +5553,47 @@ mod tests {
     }
 
     #[test]
+    fn home_recommendations_prop_follows_layout_setting_and_history() {
+        // No layout saved: section shown, disabled, no history.
+        let mut data = AppData::default();
+        let prop = home_recommendations(&data).expect("shown by default");
+        assert!(!prop.enabled);
+        assert!(!prop.have_history);
+        assert!(prop.videos.is_empty());
+
+        // Enabled with history and carrier cards.
+        data.settings
+            .insert("enableHomeRecommendations".into(), json!(true));
+        data.settings.insert(
+            "homeRecommendationVideos".into(),
+            json!([{ "videoId": "r1", "title": "Ranked" }]),
+        );
+        data.history.push(HistoryEntry {
+            video_id: "h1".into(),
+            ..Default::default()
+        });
+        let prop = home_recommendations(&data).expect("still shown");
+        assert!(prop.enabled);
+        assert!(prop.have_history);
+        assert_eq!(prop.videos[0].video_id, "r1");
+
+        // Hiding writes the layout (JSON text, the stored shape)
+        // and the prop disappears; other sections stay visible.
+        let layout = home_section_layout_with_visibility(&data, "recommendations", false);
+        data.settings.insert("homeSectionLayout".into(), layout);
+        assert!(home_recommendations(&data).is_none());
+        assert!(home_section_visible(&data, "playlists"));
+
+        // An array-shaped layout keeps its shape when rewritten.
+        data.settings.insert(
+            "homeSectionLayout".into(),
+            json!([{ "id": "recommendations", "visible": true }]),
+        );
+        let layout = home_section_layout_with_visibility(&data, "recommendations", false);
+        assert_eq!(layout[0]["visible"], json!(false));
+    }
+
+    #[test]
     fn nav_covers_the_main_screens_in_order() {
         let labels: Vec<&str> = NAV_ITEMS.iter().map(|(label, _)| *label).collect();
         assert_eq!(
@@ -5448,7 +5640,7 @@ mod tests {
             }),
             Screen::Channel
         );
-        assert_eq!(screen_for_route(&Route::Twitch), Screen::Unsupported);
+        assert_eq!(screen_for_route(&Route::Twitch), Screen::External);
         assert_eq!(
             screen_for_route(&Route::RemovedVideos),
             Screen::RemovedVideos
