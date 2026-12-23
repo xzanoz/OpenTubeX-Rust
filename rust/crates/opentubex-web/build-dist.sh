@@ -120,8 +120,16 @@ def check_ref(ref, where):
     ref = ref.split("?")[0].split("#")[0]
     if not ref or re.match(r"([a-z][a-z0-9+.-]*:|//|#)", ref):
         return
-    if not (dist / ref.removeprefix("./")).is_file():
-        problems.append(f"{where} references missing dist/{ref.removeprefix('./')}")
+    # Trunk emits root-absolute refs (/styles-<hash>.css); they are
+    # dist-relative once the leading slash is dropped.
+    rel = ref.removeprefix("./").lstrip("/")
+    # The wasm-bindgen glue's default new URL('opentubex-web_bg.wasm')
+    # is only a fallback: Trunk's init() passes the hashed wasm path
+    # explicitly, so the unhashed name need not exist beside it.
+    if rel == "opentubex-web_bg.wasm" and list(dist.glob("*_bg.wasm")):
+        return
+    if not (dist / rel).is_file():
+        problems.append(f"{where} references missing dist/{rel}")
 
 def meta(html, name):
     m = re.search(rf'<meta[^>]+(?:name|http-equiv)="{name}"[^>]+content="([^"]*)"', html)
