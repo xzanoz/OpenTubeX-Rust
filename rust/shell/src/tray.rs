@@ -730,6 +730,7 @@ pub fn set_background_refresh(app: &tauri::AppHandle, refreshing: bool) {
 /// persists them back to the settings datastore after a
 /// renderer-driven change.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[allow(dead_code)]
 pub fn preferences(app: &tauri::AppHandle) -> TrayPreferences {
     ensure_state(app);
     with_inner(app, TrayPreferences::default(), |inner| TrayPreferences {
