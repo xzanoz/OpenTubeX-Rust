@@ -1121,6 +1121,11 @@ pub enum BridgeCommand {
     MintPoToken {
         request: Box<PoTokenMintRequest>,
     },
+    /// Fresh PO token into the running SABR plugin, so the next
+    /// UMP POST carries it without a reload. Debug redacts it.
+    UpdateSabrData {
+        po_token: String,
+    },
     /// External media load: the host renders `url` as an embed
     /// iframe (`embed: true`, no media controls reach it) or plays
     /// it as a direct stream. `start_time`/`autoplay` are requests
@@ -1166,6 +1171,10 @@ impl std::fmt::Debug for BridgeCommand {
             Self::MintPoToken { request } => f
                 .debug_struct("MintPoToken")
                 .field("request", request)
+                .finish(),
+            Self::UpdateSabrData { .. } => f
+                .debug_struct("UpdateSabrData")
+                .field("po_token", &"<redacted>")
                 .finish(),
             Self::Load {
                 video_id,
@@ -1279,6 +1288,9 @@ impl BridgeCommand {
                 "ytConfig": request.yt_config,
                 "reason": request.reason.as_str(),
             }),
+            Self::UpdateSabrData { po_token } => json!({
+                "type": "updateSabrData", "poToken": po_token,
+            }),
             Self::LoadExternal {
                 video_id,
                 url,
@@ -1361,6 +1373,9 @@ impl BridgeCommand {
                         Some(reason) => SabrMintReason::from_wire(reason.as_str()?)?,
                     },
                 )?),
+            },
+            "updateSabrData" => Self::UpdateSabrData {
+                po_token: doc.get("poToken")?.as_str()?.to_owned(),
             },
             "loadExternal" => Self::LoadExternal {
                 video_id: text(doc, &["videoId"]),
@@ -1467,7 +1482,8 @@ impl BridgeHost {
             | SetCaption { .. }
             // Only the latest mint request can matter; a queued
             // one for a superseded video must not mint twice.
-            | MintPoToken { .. } => {
+            | MintPoToken { .. }
+            | UpdateSabrData { .. } => {
                 if let Some(slot) = self.queue.iter_mut().find(|queued| {
                     std::mem::discriminant(*queued) == std::mem::discriminant(&command)
                 }) {
@@ -3543,9 +3559,9 @@ impl Player {
         token: Option<&str>,
         now_ms: u64,
         valid_for_secs: Option<f64>,
-    ) {
+    ) -> Vec<BridgeCommand> {
         let Some(session) = &mut self.sabr_session else {
-            return;
+            return Vec::new();
         };
         let action = session.on_token_minted(token, now_ms, valid_for_secs);
         if let Some(token) = token.filter(|token| !token.is_empty()) {
@@ -3560,6 +3576,16 @@ impl Player {
             self.sabr_backoff_ms = 0;
         }
         self.sabr_action = (action != SabrSessionAction::None).then_some(action);
+        // Push the fresh token into the running plugin; without
+        // this it only reaches the next reload's load.
+        match token.filter(|token| !token.is_empty()) {
+            Some(token) if self.source.as_ref().is_some_and(|s| s.is_sabr()) => {
+                vec![BridgeCommand::UpdateSabrData {
+                    po_token: token.to_owned(),
+                }]
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// A mint the session asked for failed; the bounded re-mint

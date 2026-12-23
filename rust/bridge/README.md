@@ -471,8 +471,14 @@ runbook):
    instead proves nothing about the app. Its `passed` is also
    always `false`.
 4. Do every `manual-pending` item by hand (checklist below),
-   screenshot where it says screenshot, and record each outcome
-   with the two JSON blocks.
+   screenshot Home and Watch (and the external route), and record
+   each outcome with the two JSON blocks.
+5. Measure load against the old build with the script, never by
+   claim: `node rust/bridge/gate-measure.mjs --new <dist URL>
+   --old <old build URL> --runs 5 --out gate-load.json`. Its JSON
+   also always carries `"passed": false`: Node fetch (HTML +
+   same-origin assets, wasm included) is not a phone browser, and
+   different origins are flagged in the output.
 
 ### Checklist (what each item proves, and what it does not)
 
@@ -480,7 +486,7 @@ Run top to bottom on the harness page; the checklist at its top tracks
 each item as not run / manual-pending / pass / FAIL with the log as
 evidence. **Run automated gate checks** runs items 1-5 and 8 in
 order and judges item 9 last; items 6 and 7 are separate buttons;
-items 10-12 are human only and stay `manual-pending` in the JSON.
+items 10-13 are human only and stay `manual-pending` in the JSON.
 
 1. **Check phone viewport + overflow.** Reports inner size, pixel
    ratio, touch points, `navigator.language(s)`, and whether the page
@@ -569,7 +575,9 @@ items 10-12 are human only and stay `manual-pending` in the JSON.
    while the gate ran, the deliberate missing-Shaka import excluded
    by name.
 10. **Manual: dist app + console `browserGate`.** Open the dist app
-    at the same phone viewport, screenshot it, and check layout, tap
+    at the same phone viewport, screenshot Home and the Watch page
+    (`screenshot-home` / `screenshot-watch` in the JSON), and check
+    layout, tap
     targets, scrolling, locale rendering, and one real in-app fetch
     (search/feed) plus opening a video. On the watch page, tap
     play, then run
@@ -593,6 +601,11 @@ items 10-12 are human only and stay `manual-pending` in the JSON.
     `sabr:attestation-*` / `sabr:error` / player error event. These
     mirror the `manual:*` checks in the console `browserGate`
     report; the SABR mock proves none of them.
+13. **Manual: load comparison vs the old build**
+    (`load-comparison`). Run `gate-measure.mjs` (runbook step 5)
+    and keep its JSON with the evidence. Medians from that script
+    are the only load numbers the gate accepts; "feels faster" and
+    a Node fetch are neither a phone measurement nor a pass.
 
 Not covered by this gate at all: PO-token minting inside the app,
 the Tauri webview, and Android/iOS; proxy settings and proxied
@@ -832,6 +845,84 @@ Next steps, in order:
 2. Run the browser/phone gate above for the web build and record
    the manual items: Node success does not cover CORS, the eval CSP
    the decipher evaluator needs, Shaka playback, or a real phone.
+
+## Packaged desktop session (mint + SABR)
+
+The one-command session for the evidence the Node harness cannot
+give: a real PO-token mint from a Watch page and real SABR playback
+in the packaged Tauri shell, anonymous, no account. Preparing it
+proves nothing; only a recorded run does, and the script's verdict
+stays `manual-pending` until a human records the checklist outcome.
+
+```sh
+rust/bridge/desktop-session.sh            # release build, default video
+rust/bridge/desktop-session.sh VIDEO_ID   # a public video over 60 s
+rust/bridge/desktop-session.sh --debug-devtools   # debug build instead
+rust/bridge/desktop-session.sh --dry-run  # print the plan, build nothing
+```
+
+One run does, in order: build and verify the web dist
+(`build-dist.sh` + `--verify`), build the shell
+(`cargo tauri build --no-bundle` when the Tauri CLI is installed,
+otherwise a plain `cargo build --release` binary, which embeds the
+same dist but is not an installer bundle; the summary says which),
+generate a paste-ready `console.js` in the log directory, print the
+checklist, and launch the binary on a fresh anonymous profile (XDG
+data/config/cache under the log directory on Linux; on macOS and
+Windows use a throwaway OS user or clear the app data first, and say
+which). Do not sign in. Logs land in
+`${TMPDIR:-/tmp}/opentubex-desktop-session-<timestamp>/` (or
+`--log-dir`): `build.log`, `app.log`, `signals.txt` (app-log lines
+matching cors/mint/sabr/attestation/botguard/error; empty proves
+nothing either way), and `summary.txt` with the repo HEAD, mode, and
+the still-manual verdict.
+
+Human checklist, exactly as the script prints it:
+
+1. Open the Watch page for the video (search it in the app). That
+   is the mint trigger: the watch screen's SABR tick asks the shell
+   to mint (`po_token_generate` in the isolated window) once a SABR
+   session exists. There is no mint button.
+2. Record the mint result from the SABR status line in the player
+   controls (`data-sabr-status` in `sabr_status.rs`): `minting`,
+   then `attestation-accepted` (STREAM_PROTECTION_STATUS 1),
+   `attestation-pending` (2), or `attestation-required` (3) means
+   the mint answered; `attestation-failed` or
+   `mint-retries-exhausted` means it failed. Note the time of each
+   change. A token is never printed, by design.
+3. CORS: copy any console line naming CORS or a blocked
+   cross-origin request (BotGuard interpreter, bgutils-js dynamic
+   import from the mint window's data-page origin, the `/att/get`
+   refresh) verbatim into `cors.txt` in the log directory. "None
+   seen" is recorded as exactly that, never as a CORS pass: the
+   mint window is hidden and isolated, so its console is not
+   visible from the renderer, and page JavaScript cannot read CORS
+   refusals at all.
+4. Press play and let the video play at least 60 seconds without
+   seeking. Record every status-line change with times, including
+   `media-withheld` and any player error. Screenshot the player
+   with the status line visible.
+5. Close the app; the script finishes `signals.txt` and
+   `summary.txt`. Record OS, binary kind (Tauri bundle step skipped
+   vs plain cargo), video, and the checklist answers with the logs.
+
+Exact `sabr:attestation-*` / `sabr:error` events with their
+`streamProtectionStatus` need devtools, which the shell only enables
+in debug builds (`toggle-devtools` is `#[cfg(debug_assertions)]`).
+For that evidence run `--debug-devtools`, open devtools before
+Watch, and paste the generated `console.js`
+(`desktop-session-console.js` with the video id filled in): it wraps
+`OpenTubeXBridge.emitEvent`, polls the status line and the video
+clock, navigates to `#/watch/<id>` itself so the mint happens after
+the hooks are in, and after 65 s of actual playback (or 240 s wall)
+prints one JSON block (`passed: false`, `verdict: manual-pending`)
+to save as `console.json`. A debug run is event evidence, not
+packaged-release evidence; the release run above is still owed, and
+neither run counts as proven until its logs and checklist answers
+are recorded. Status 2 persisting past 60 s with media still
+flowing, status 1 arriving, and media being withheld are all
+recordable outcomes; none is rounded up to "attested playback
+works" beyond what was seen.
 
 ## Updating a vendored or pinned bundle (rescan required)
 

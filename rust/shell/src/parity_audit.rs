@@ -587,7 +587,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      soundcloud_client_id/bilibili_fetch commands \
                      with honest plain-web fallback; live proof \
                      in a desktop build is still missing. \
-                     Not wired: Twitch chat/rewards/account \
+                     Twitch anonymous chat read + rewards/account panels wired in renderer; not wired: Twitch sign-in/send/redeem/follow \
                      (categories are Twitch-only in the \
                      original too). Live playback on a desktop \
                      build is unproven.",

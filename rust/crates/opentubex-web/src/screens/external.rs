@@ -42,7 +42,13 @@
 //! rewards document of `src/twitchAccount.js`. Per-platform rules
 //! already ported in `opentubex-core` are called, not copied; this
 //! file adds the dispatch, the Odysee/PeerTube page shapes core
-//! leaves to its caller, and the reward document. Account, filters,
+//! leaves to its caller, and the reward document. A live Twitch
+//! stream also mounts its chat panel (read anonymously over the
+//! IRC WebSocket, as signed-out `TwitchChat.vue` does) and its
+//! channel-points rewards panel; the Twitch page mounts the
+//! account row. Sending, redeeming and sign-in itself are the
+//! account's: without the shell's callbacks those controls name
+//! the missing account or wiring instead of pretending. Filters,
 //! following lists and every fetch stay with the shell. Wiring
 //! (module registration, route parameters, fetching) is the
 //! coordinator's, not this file's.
@@ -1552,7 +1558,7 @@ mod shell_fetch {
     use serde_json::{json, Value};
     use wasm_bindgen::{JsCast, JsValue};
 
-    fn get(object: &JsValue, name: &str) -> Option<JsValue> {
+    pub(super) fn get(object: &JsValue, name: &str) -> Option<JsValue> {
         Reflect::get(object, &JsValue::from_str(name))
             .ok()
             .filter(|value| !value.is_undefined() && !value.is_null())
@@ -1573,7 +1579,7 @@ mod shell_fetch {
             .unwrap_or_else(|| "request failed".to_owned())
     }
 
-    fn call(object: &JsValue, name: &str, args: &[JsValue]) -> Result<JsValue, String> {
+    pub(super) fn call(object: &JsValue, name: &str, args: &[JsValue]) -> Result<JsValue, String> {
         let function = get(object, name)
             .and_then(|value| value.dyn_into::<Function>().ok())
             .ok_or_else(|| format!("{name} is not available"))?;
@@ -2898,6 +2904,13 @@ pub fn ExternalMediaScreen(
     // Shell teardown for that mount, once on unmount after the stop
     // command, with the same video id.
     #[prop(optional)] on_player_unmount: Option<Callback<String>>,
+    // Twitch account state for a live stream's chat and rewards;
+    // absent is signed out, which reads chat anonymously and
+    // names the account the rest needs.
+    #[prop(default = None)] twitch_account: Option<TwitchAccount>,
+    #[prop(default = None)] twitch_rewards: Option<TwitchChannelRewards>,
+    #[prop(default = None)] on_twitch_send: Option<Callback<String>>,
+    #[prop(default = None)] on_twitch_redeem: Option<Callback<String>>,
 ) -> impl IntoView {
     let (play_state, set_play_state) = signal(ExternalPlayState::Idle);
     let player = RwSignal::new(Player::new());
@@ -3190,14 +3203,27 @@ pub fn ExternalMediaScreen(
                 </div>
             })}
             {bottom_link}
+            {twitch_live_chat_login(&item).map(|login| view! {
+                <TwitchChatPanel
+                    login=login
+                    account_name=twitch_account.as_ref().map(|account| account.name.clone())
+                    on_send=on_twitch_send
+                />
+                <TwitchRewardsPanel
+                    rewards=twitch_rewards.clone()
+                    signed_in=twitch_account.is_some()
+                    on_redeem=on_twitch_redeem
+                />
+            })}
         </section>
     }
 }
 
-/// Twitch browse page: search hand-off, live streams and top
-/// categories in two tabs, each entry linking onward (stream to the
-/// external-media route, category to its category page). Following,
-/// filters and chat wait for their data and account wiring.
+/// Twitch browse page: the account row, search hand-off, live
+/// streams and top categories in two tabs, each entry linking
+/// onward (stream to the external-media route, where its live
+/// chat and rewards panels mount, category to its category page).
+/// Following and filters wait for their data wiring.
 #[component]
 pub fn TwitchScreen(
     live: Vec<ExternalItem>,
@@ -3205,6 +3231,11 @@ pub fn TwitchScreen(
     #[prop(default = FeedStatus::Ready)] status: FeedStatus,
     #[prop(optional)] on_search: Option<Callback<String>>,
     #[prop(optional)] on_retry: Option<Callback<()>>,
+    // Twitch account row; absent callbacks leave sign-in honestly
+    // unwired instead of opening a login this build cannot finish.
+    #[prop(default = None)] account: Option<TwitchAccount>,
+    #[prop(default = None)] on_sign_in: Option<Callback<()>>,
+    #[prop(default = None)] on_sign_out: Option<Callback<()>>,
 ) -> impl IntoView {
     let (tab, set_tab) = signal("live".to_owned());
     let (query, set_query) = signal(String::new());
@@ -3218,6 +3249,11 @@ pub fn TwitchScreen(
     view! {
         <section class="twitchPage" aria-busy=busy>
             <h2>{tr("Twitch Page.Title", "Twitch")}</h2>
+            <TwitchAccountPanel
+                account=account
+                on_sign_in=on_sign_in
+                on_sign_out=on_sign_out
+            />
             {on_search.is_some().then(|| view! {
                 <div class="twitchSearch">
                     <input
@@ -3316,6 +3352,579 @@ pub fn TwitchScreen(
                         &status,
                     )
                 }
+            }}
+        </section>
+    }
+}
+
+// ---------------------------------------------------------------- Twitch panels
+
+/// The signed-in Twitch account, as the core account models name
+/// it. The shell owns the token and hands this over; `None` is
+/// signed out, which still reads live chat anonymously.
+pub type TwitchAccount = opentubex_core::external_twitch_models::TwitchChannel;
+
+/// Rows a live chat keeps; older ones drop off the top, as the
+/// replay buffer keeps its last 500.
+pub const TWITCH_CHAT_MAX_ROWS: usize = 500;
+
+/// The login whose live chat an item carries, or `None` when the
+/// item is not a live Twitch stream page.
+pub fn twitch_live_chat_login(item: &ExternalItem) -> Option<String> {
+    if item.platform != "twitch" || !item.is_live {
+        return None;
+    }
+    match twitch_chat_target(&item.url, true) {
+        Some(TwitchChatTarget::Live(login)) => Some(login),
+        _ => None,
+    }
+}
+
+/// Appends one message, dropping the oldest past the row cap and
+/// a repeat of a message already shown (a reconnect replays).
+pub fn append_twitch_chat_message(
+    messages: &mut Vec<TwitchChatMessage>,
+    message: TwitchChatMessage,
+) {
+    if messages.iter().any(|shown| shown.id == message.id) {
+        return;
+    }
+    messages.push(message);
+    if messages.len() > TWITCH_CHAT_MAX_ROWS {
+        messages.drain(..messages.len() - TWITCH_CHAT_MAX_ROWS);
+    }
+}
+
+/// A typed chat message as IRC can carry it (`toChatMessage`):
+/// line breaks become spaces, 500 characters at most, `None`
+/// when nothing is left.
+pub fn twitch_chat_draft(text: &str) -> Option<String> {
+    let mut flattened = String::with_capacity(text.len());
+    let mut in_break = false;
+    for c in text.chars() {
+        if c == '\r' || c == '\n' {
+            if !in_break {
+                flattened.push(' ');
+            }
+            in_break = true;
+        } else {
+            flattened.push(c);
+            in_break = false;
+        }
+    }
+    let draft: String = flattened.trim().chars().take(500).collect();
+    (!draft.is_empty()).then_some(draft)
+}
+
+/// Why a reward cannot be redeemed right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwitchRewardBlock {
+    SignedOut,
+    Paused,
+    SoldOut,
+    Cooldown,
+    SubscribersOnly,
+    NotEnoughPoints,
+}
+
+/// The first reason a reward is out of reach, in the order the
+/// rewards list names them; `None` means it can be redeemed.
+pub fn twitch_reward_block(
+    reward: &TwitchReward,
+    balance: i64,
+    now_ms: i64,
+    signed_in: bool,
+) -> Option<TwitchRewardBlock> {
+    if !signed_in {
+        return Some(TwitchRewardBlock::SignedOut);
+    }
+    if reward.paused {
+        return Some(TwitchRewardBlock::Paused);
+    }
+    if reward.sold_out {
+        return Some(TwitchRewardBlock::SoldOut);
+    }
+    if reward.cooldown_until.is_some_and(|until| until > now_ms) {
+        return Some(TwitchRewardBlock::Cooldown);
+    }
+    if reward.sub_only {
+        return Some(TwitchRewardBlock::SubscribersOnly);
+    }
+    if balance < reward.cost {
+        return Some(TwitchRewardBlock::NotEnoughPoints);
+    }
+    None
+}
+
+fn now_ms() -> i64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        leptos::web_sys::js_sys::Date::now() as i64
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        0
+    }
+}
+
+/// Where the anonymous chat connection stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TwitchChatStatus {
+    Connecting,
+    Live,
+    Reconnecting,
+    Unavailable(String),
+}
+
+/// Live chat for one channel, read anonymously over Twitch's IRC
+/// WebSocket the way `TwitchChat.vue` reads it signed out: no
+/// account, messages as they arrive, reconnect after five
+/// seconds while the panel stays mounted. Sending is the
+/// account's: without `on_send` the composer says so and stays
+/// disabled instead of pretending an anonymous nick can write.
+#[component]
+pub fn TwitchChatPanel(
+    login: String,
+    #[prop(default = None)] account_name: Option<String>,
+    #[prop(default = None)] on_send: Option<Callback<String>>,
+) -> impl IntoView {
+    let messages = RwSignal::new(Vec::<TwitchChatMessage>::new());
+    let (status, set_status) = signal(TwitchChatStatus::Connecting);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let session = StoredValue::new_local(twitch_chat_socket::connect(
+            login.clone(),
+            messages,
+            set_status,
+        ));
+        on_cleanup(move || session.with_value(|session| session.close()));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = &login;
+        set_status.set(TwitchChatStatus::Unavailable(
+            "Live chat needs the browser or the Tauri shell; this host build has neither."
+                .to_owned(),
+        ));
+    }
+    let (draft, set_draft) = signal(String::new());
+    let send = Callback::new(move |()| {
+        if let (Some(on_send), Some(text)) = (on_send, twitch_chat_draft(&draft.get())) {
+            on_send.run(text);
+            set_draft.set(String::new());
+        }
+    });
+    let placeholder = match (&account_name, on_send.is_some()) {
+        (Some(name), true) => tr_format(
+            "Twitch Account.Send a Message",
+            "Send a message as {name}",
+            &[("name", name)],
+        ),
+        _ => opentubex_core::external_twitch_models::account_gate(
+            opentubex_core::external_twitch_models::TwitchAccountAction::SendChatMessage,
+            false,
+        )
+        .unwrap_err()
+        .to_owned(),
+    };
+    view! {
+        <section class="twitchChat" aria-label=tr("Video.Live Chat", "Live chat")>
+            <h3>{tr("Video.Live Chat", "Live chat")}</h3>
+            {move || match status.get() {
+                TwitchChatStatus::Connecting => view! {
+                    <p class="twitchChatStatus" role="status">
+                        {tr("Twitch Chat.Connecting", "Connecting to chat…")}
+                    </p>
+                }.into_any(),
+                TwitchChatStatus::Reconnecting => view! {
+                    <p class="twitchChatStatus" role="status">
+                        {tr("Twitch Chat.Reconnecting", "Chat disconnected. Reconnecting…")}
+                    </p>
+                }.into_any(),
+                TwitchChatStatus::Unavailable(message) => view! {
+                    <p class="twitchChatError" role="alert">{message}</p>
+                }.into_any(),
+                TwitchChatStatus::Live => ().into_any(),
+            }}
+            <ul class="twitchChatMessages">
+                {move || messages.get().into_iter().map(|message| {
+                    let name_style = if message.color.is_empty() {
+                        String::new()
+                    } else {
+                        format!("color:{}", message.color)
+                    };
+                    view! {
+                        <li class="twitchChatMessage">
+                            <span class="twitchChatName" style=name_style>{message.name}</span>
+                            {": "}
+                            <span class="twitchChatText">{message.text}</span>
+                        </li>
+                    }
+                }).collect_view()}
+            </ul>
+            <div class="twitchChatComposer">
+                <input
+                    type="text"
+                    maxlength="500"
+                    placeholder=placeholder
+                    aria-label=tr("Twitch Account.Send a Message", "Send a message")
+                    prop:value=move || draft.get()
+                    disabled=on_send.is_none()
+                    on:input=move |event| set_draft.set(event_target_value(&event))
+                    on:keydown=move |event: leptos::ev::KeyboardEvent| {
+                        if event.key() == "Enter" {
+                            send.run(());
+                        }
+                    }
+                />
+                <button type="button" disabled=on_send.is_none() on:click=move |_| send.run(())>
+                    {tr("Twitch Account.Send", "Send")}
+                </button>
+            </div>
+        </section>
+    }
+}
+
+/// The anonymous IRC connection: `window.WebSocket` through
+/// `Reflect` like the shell fetch, so no new dependency enters.
+/// Handlers live in the session and drop with it on unmount.
+#[cfg(target_arch = "wasm32")]
+mod twitch_chat_socket {
+    use super::shell_fetch::{call, get};
+    use super::{
+        append_twitch_chat_message, parse_twitch_chat_message, TwitchChatMessage, TwitchChatStatus,
+    };
+    use leptos::prelude::*;
+    use opentubex_core::external_twitch_models::{
+        anonymous_chat_join_lines, chat_pong_line, TWITCH_IRC_WS_URL,
+    };
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::{JsCast, JsValue};
+
+    pub struct Session {
+        login: String,
+        messages: RwSignal<Vec<TwitchChatMessage>>,
+        set_status: WriteSignal<TwitchChatStatus>,
+        socket: RefCell<Option<JsValue>>,
+        handlers: RefCell<Vec<Closure<dyn FnMut(JsValue)>>>,
+        timer: Cell<Option<f64>>,
+        alive: Cell<bool>,
+    }
+
+    pub fn connect(
+        login: String,
+        messages: RwSignal<Vec<TwitchChatMessage>>,
+        set_status: WriteSignal<TwitchChatStatus>,
+    ) -> Rc<Session> {
+        let session = Rc::new(Session {
+            login,
+            messages,
+            set_status,
+            socket: RefCell::new(None),
+            handlers: RefCell::new(Vec::new()),
+            timer: Cell::new(None),
+            alive: Cell::new(true),
+        });
+        session.open();
+        session
+    }
+
+    impl Session {
+        pub fn close(&self) {
+            self.alive.set(false);
+            if let (Some(window), Some(timer)) = (leptos::web_sys::window(), self.timer.take()) {
+                let window: JsValue = window.into();
+                let _ = call(&window, "clearTimeout", &[JsValue::from_f64(timer)]);
+            }
+            if let Some(socket) = self.socket.borrow_mut().take() {
+                let _ = call(&socket, "close", &[]);
+            }
+            self.handlers.borrow_mut().clear();
+        }
+
+        fn open(self: &Rc<Self>) {
+            let Some(window) = leptos::web_sys::window() else {
+                self.set_status.set(TwitchChatStatus::Unavailable(
+                    "Live chat is unavailable: no browser window.".to_owned(),
+                ));
+                return;
+            };
+            let window: JsValue = window.into();
+            let socket = get(&window, "WebSocket")
+                .and_then(|ctor| ctor.dyn_into::<leptos::web_sys::js_sys::Function>().ok())
+                .and_then(|ctor| {
+                    let args =
+                        leptos::web_sys::js_sys::Array::of1(&JsValue::from_str(TWITCH_IRC_WS_URL));
+                    leptos::web_sys::js_sys::Reflect::construct(&ctor, &args).ok()
+                });
+            let Some(socket) = socket else {
+                self.set_status.set(TwitchChatStatus::Unavailable(
+                    "Live chat is unavailable in this build.".to_owned(),
+                ));
+                return;
+            };
+            let mut handlers: Vec<Closure<dyn FnMut(JsValue)>> = Vec::new();
+            let on_open = {
+                let session = self.clone();
+                let socket = socket.clone();
+                Closure::wrap(Box::new(move |_: JsValue| {
+                    let suffix =
+                        10_000 + (leptos::web_sys::js_sys::Math::random() * 90_000.0) as u32;
+                    if let Some(lines) = anonymous_chat_join_lines(&session.login, suffix) {
+                        for line in lines {
+                            let _ = call(&socket, "send", &[JsValue::from_str(&line)]);
+                        }
+                        session.set_status.set(TwitchChatStatus::Live);
+                    }
+                }) as Box<dyn FnMut(JsValue)>)
+            };
+            let on_message = {
+                let session = self.clone();
+                let socket = socket.clone();
+                Closure::wrap(Box::new(move |event: JsValue| {
+                    let Some(data) = get(&event, "data").and_then(|data| data.as_string()) else {
+                        return;
+                    };
+                    for line in data.split("\r\n") {
+                        if let Some(pong) = chat_pong_line(line) {
+                            let _ = call(&socket, "send", &[JsValue::from_str(&pong)]);
+                            continue;
+                        }
+                        if let Some(message) = parse_twitch_chat_message(
+                            line,
+                            leptos::web_sys::js_sys::Date::now() as i64,
+                        ) {
+                            session
+                                .messages
+                                .update(|messages| append_twitch_chat_message(messages, message));
+                        }
+                    }
+                }) as Box<dyn FnMut(JsValue)>)
+            };
+            let on_close = {
+                let session = self.clone();
+                Closure::wrap(Box::new(move |_: JsValue| {
+                    if !session.alive.get() {
+                        return;
+                    }
+                    session.set_status.set(TwitchChatStatus::Reconnecting);
+                    let Some(window) = leptos::web_sys::window() else {
+                        return;
+                    };
+                    let window: JsValue = window.into();
+                    let retry = session.clone();
+                    let callback = Closure::once_into_js(move || {
+                        if retry.alive.get() {
+                            retry.open();
+                        }
+                    });
+                    if let Ok(timer) = call(
+                        &window,
+                        "setTimeout",
+                        &[callback, JsValue::from_f64(5000.0)],
+                    ) {
+                        session.timer.set(timer.as_f64());
+                    }
+                }) as Box<dyn FnMut(JsValue)>)
+            };
+            for (name, handler) in [
+                ("onopen", on_open),
+                ("onmessage", on_message),
+                ("onclose", on_close),
+            ] {
+                let _ = leptos::web_sys::js_sys::Reflect::set(
+                    &socket,
+                    &JsValue::from_str(name),
+                    handler.as_ref(),
+                );
+                handlers.push(handler);
+            }
+            *self.handlers.borrow_mut() = handlers;
+            *self.socket.borrow_mut() = Some(socket);
+        }
+    }
+}
+
+/// Channel-points rewards for the stream being watched. Balance
+/// and redeeming are the account's: signed out, or without a
+/// redeem callback, the panel names that instead of offering a
+/// button that cannot spend anything.
+#[component]
+pub fn TwitchRewardsPanel(
+    #[prop(default = None)] rewards: Option<TwitchChannelRewards>,
+    #[prop(default = false)] signed_in: bool,
+    #[prop(default = None)] on_redeem: Option<Callback<String>>,
+) -> impl IntoView {
+    let Some(rewards) = rewards else {
+        let message = if signed_in {
+            tr(
+                "Twitch Account.No Rewards",
+                "This channel offers no rewards for channel points right now.",
+            )
+        } else {
+            opentubex_core::external_twitch_models::account_gate(
+                opentubex_core::external_twitch_models::TwitchAccountAction::RedeemReward,
+                false,
+            )
+            .unwrap_err()
+            .to_owned()
+        };
+        return view! {
+            <section class="twitchRewards" aria-label=tr("Twitch Account.Channel Points", "Channel points")>
+                <h3>{tr("Twitch Account.Channel Points", "Channel points")}</h3>
+                <p class="twitchRewardsEmpty" role="status">{message}</p>
+            </section>
+        }
+        .into_any();
+    };
+    let balance = rewards.balance;
+    let points_name = if rewards.points_name.is_empty() {
+        tr("Twitch Account.Channel Points", "Channel points")
+    } else {
+        rewards.points_name.clone()
+    };
+    let balance_line = tr_format(
+        "Twitch Account.Points Balance",
+        "{name}: {points}",
+        &[("name", &points_name), ("points", &format_count(balance))],
+    );
+    let now = now_ms();
+    view! {
+        <section class="twitchRewards" aria-label=tr("Twitch Account.Channel Points", "Channel points")>
+            <h3>{tr("Twitch Account.Channel Points", "Channel points")}</h3>
+            <p class="twitchRewardsBalance">{balance_line}</p>
+            {if rewards.rewards.is_empty() {
+                view! {
+                    <p class="twitchRewardsEmpty" role="status">
+                        {tr("Twitch Account.No Rewards", "This channel offers no rewards for channel points right now.")}
+                    </p>
+                }.into_any()
+            } else {
+                view! {
+                    <ul class="twitchRewardsList">
+                        {rewards.rewards.into_iter().map(|reward| {
+                            let title = if reward.title.is_empty() {
+                                match reward.kind.as_str() {
+                                    "SEND_HIGHLIGHTED_MESSAGE" => tr("Twitch Account.Highlight My Message", "Highlight my message"),
+                                    "SINGLE_MESSAGE_BYPASS_SUB_MODE" => tr("Twitch Account.Send a Message in Sub-Only Mode", "Send a message in sub-only mode"),
+                                    "RANDOM_SUB_EMOTE_UNLOCK" => tr("Twitch Account.Unlock a Random Sub Emote", "Unlock a random sub emote"),
+                                    "CHOSEN_SUB_EMOTE_UNLOCK" => tr("Twitch Account.Choose an Emote to Unlock", "Choose an emote to unlock"),
+                                    _ => tr("Twitch Account.Modify a Single Emote", "Modify a single emote"),
+                                }
+                            } else {
+                                reward.title.clone()
+                            };
+                            let block = twitch_reward_block(&reward, balance, now, signed_in);
+                            let reason = block.map(|block| match block {
+                                TwitchRewardBlock::SignedOut => opentubex_core::external_twitch_models::account_gate(
+                                    opentubex_core::external_twitch_models::TwitchAccountAction::RedeemReward,
+                                    false,
+                                ).unwrap_err().to_owned(),
+                                TwitchRewardBlock::Paused => tr("Twitch Account.Reward Paused", "Paused"),
+                                TwitchRewardBlock::SoldOut => tr("Twitch Account.Reward Sold Out", "Sold out for this stream"),
+                                TwitchRewardBlock::Cooldown => tr("Twitch Account.Reward Cooldown", "On cooldown"),
+                                TwitchRewardBlock::SubscribersOnly => tr("Twitch Account.Reward Subscribers Only", "Subscribers only"),
+                                TwitchRewardBlock::NotEnoughPoints => tr("Twitch Account.Not Enough Points", "You don't have enough points for this reward."),
+                            });
+                            let redeem_label = tr_format(
+                                "Twitch Account.Redeem for",
+                                "Redeem for {points}",
+                                &[("points", &format_count(reward.cost))],
+                            );
+                            let reward_id = reward.id.clone();
+                            view! {
+                                <li class="twitchReward">
+                                    {reward.image.clone().map(|src| view! {
+                                        <img class="twitchRewardImage" src=src alt="" loading="lazy" />
+                                    })}
+                                    <span class="twitchRewardTitle">{title}</span>
+                                    {(!reward.prompt.is_empty()).then(|| view! {
+                                        <span class="twitchRewardPrompt">{reward.prompt.clone()}</span>
+                                    })}
+                                    <button
+                                        type="button"
+                                        disabled=block.is_some() || on_redeem.is_none()
+                                        on:click=move |_| {
+                                            if let Some(on_redeem) = on_redeem {
+                                                on_redeem.run(reward_id.clone());
+                                            }
+                                        }
+                                    >
+                                        {redeem_label}
+                                    </button>
+                                    {reason.map(|reason| view! {
+                                        <span class="twitchRewardReason">{reason}</span>
+                                    })}
+                                </li>
+                            }
+                        }).collect_view()}
+                    </ul>
+                }.into_any()
+            }}
+        </section>
+    }
+    .into_any()
+}
+
+/// The Twitch account row: who is signed in, or the sign-in the
+/// shell has not wired yet. Without `on_sign_in` the button is
+/// disabled and says so; it never opens a login this build
+/// cannot finish.
+#[component]
+pub fn TwitchAccountPanel(
+    #[prop(default = None)] account: Option<TwitchAccount>,
+    #[prop(default = None)] on_sign_in: Option<Callback<()>>,
+    #[prop(default = None)] on_sign_out: Option<Callback<()>>,
+) -> impl IntoView {
+    view! {
+        <section class="twitchAccount" aria-label=tr("Settings.Twitch Account Settings.Twitch Account Settings", "Twitch account")>
+            <h3>{tr("Settings.Twitch Account Settings.Twitch Account Settings", "Twitch account")}</h3>
+            {match account {
+                Some(account) => view! {
+                    <p class="twitchAccountName">
+                        {tr_format(
+                            "Settings.Twitch Account Settings.Signed In As",
+                            "Signed in to Twitch as {name}",
+                            &[("name", &account.name)],
+                        )}
+                    </p>
+                    {on_sign_out.map(|on_sign_out| view! {
+                        <button type="button" on:click=move |_| on_sign_out.run(())>
+                            {tr("Settings.Twitch Account Settings.Sign Out", "Sign out")}
+                        </button>
+                    })}
+                }.into_any(),
+                None => view! {
+                    <p class="twitchAccountSignedOut" role="status">
+                        {tr("Settings.Twitch Account Settings.Signed Out", "Signed out of Twitch")}
+                        {". "}
+                        {tr(
+                            "Twitch Account.Signed Out Note",
+                            "Live chat still reads anonymously. Sending messages, following channels and channel points need a Twitch account.",
+                        )}
+                    </p>
+                    <button
+                        type="button"
+                        disabled=on_sign_in.is_none()
+                        on:click=move |_| {
+                            if let Some(on_sign_in) = on_sign_in {
+                                on_sign_in.run(());
+                            }
+                        }
+                    >
+                        {tr("Settings.Twitch Account Settings.Sign In", "Sign in")}
+                    </button>
+                    {on_sign_in.is_none().then(|| view! {
+                        <p class="twitchAccountNotWired" role="status">
+                            {tr(
+                                "Twitch Account.Sign In Not Wired",
+                                "Twitch sign-in is not wired up in this build yet.",
+                            )}
+                        </p>
+                    })}
+                }.into_any(),
             }}
         </section>
     }
@@ -4394,5 +5003,77 @@ mod tests {
             url: "https://rumble.com/c/ExampleChannel".to_owned(),
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn twitch_panels_gate_on_live_and_account() {
+        let live = ExternalItem {
+            platform: "twitch".to_owned(),
+            url: "https://www.twitch.tv/Example_1".to_owned(),
+            is_live: true,
+            ..Default::default()
+        };
+        assert_eq!(twitch_live_chat_login(&live).as_deref(), Some("example_1"));
+        let vod = ExternalItem {
+            is_live: false,
+            ..live.clone()
+        };
+        assert_eq!(twitch_live_chat_login(&vod), None);
+        let other = ExternalItem {
+            platform: "rumble".to_owned(),
+            ..live
+        };
+        assert_eq!(twitch_live_chat_login(&other), None);
+
+        assert_eq!(
+            twitch_chat_draft("  hi\r\nthere  ").as_deref(),
+            Some("hi there")
+        );
+        assert_eq!(twitch_chat_draft(" \r\n "), None);
+        assert_eq!(twitch_chat_draft(&"x".repeat(600)).unwrap().len(), 500);
+
+        let mut messages = Vec::new();
+        let message = parse_twitch_chat_message(
+            "@display-name=Ann;id=m1 :ann!ann@ann.tmi.twitch.tv PRIVMSG #example_1 :hello",
+            99,
+        )
+        .unwrap();
+        append_twitch_chat_message(&mut messages, message.clone());
+        append_twitch_chat_message(&mut messages, message);
+        assert_eq!(messages.len(), 1);
+
+        let reward = TwitchReward {
+            kind: "custom".to_owned(),
+            id: "r1".to_owned(),
+            title: "Hydrate".to_owned(),
+            prompt: String::new(),
+            cost: 100,
+            needs_text: false,
+            needs_emote: false,
+            image: None,
+            color: None,
+            paused: false,
+            sold_out: false,
+            cooldown_until: None,
+            sub_only: false,
+        };
+        assert_eq!(
+            twitch_reward_block(&reward, 500, 0, false),
+            Some(TwitchRewardBlock::SignedOut)
+        );
+        assert_eq!(
+            twitch_reward_block(&reward, 50, 0, true),
+            Some(TwitchRewardBlock::NotEnoughPoints)
+        );
+        assert_eq!(twitch_reward_block(&reward, 500, 0, true), None);
+        let cooling = TwitchReward {
+            cooldown_until: Some(1_000),
+            ..reward
+        };
+        assert_eq!(
+            twitch_reward_block(&cooling, 500, 500, true),
+            Some(TwitchRewardBlock::Cooldown)
+        );
+        assert_eq!(twitch_reward_block(&cooling, 500, 1_500, true), None);
     }
 }

@@ -1914,6 +1914,58 @@ pub fn parse_chat_color_result(body: &JsonValue) -> Result<String, String> {
     Ok(updated.unwrap_or_default().to_string())
 }
 
+/// Twitch chat over a WebSocket, as `TwitchChat.vue` connects.
+pub const TWITCH_IRC_WS_URL: &str = "wss://irc-ws.chat.twitch.tv:443";
+
+/// The lines that join a live chat signed out: tags and commands
+/// (the commands say which messages moderators removed), an
+/// anonymous `justinfan` nick, then the channel. Reading needs no
+/// account; sending does. `nick_suffix` is the caller's random
+/// five digits, as the JavaScript rolls them.
+pub fn anonymous_chat_join_lines(login: &str, nick_suffix: u32) -> Option<[String; 3]> {
+    if !is_twitch_login(login) || !(10_000..=99_999).contains(&nick_suffix) {
+        return None;
+    }
+    Some([
+        "CAP REQ :twitch.tv/tags twitch.tv/commands\r\n".to_string(),
+        format!("NICK justinfan{nick_suffix}\r\n"),
+        format!("JOIN #{}\r\n", login.to_lowercase()),
+    ])
+}
+
+/// The answer a chat `PING` line wants, or `None` for any other
+/// line.
+pub fn chat_pong_line(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("PING ")?;
+    (!rest.is_empty()).then(|| format!("PONG {rest}\r\n"))
+}
+
+/// What only a signed-in Twitch account can do here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwitchAccountAction {
+    SendChatMessage,
+    RedeemReward,
+    FollowChannel,
+    EarnChannelPoints,
+}
+
+/// The honest refusal when an account action runs signed out, so
+/// the renderer names the missing account instead of failing
+/// inside a request Twitch would reject anyway.
+pub fn account_gate(action: TwitchAccountAction, signed_in: bool) -> Result<(), &'static str> {
+    if signed_in {
+        return Ok(());
+    }
+    Err(match action {
+        TwitchAccountAction::SendChatMessage => {
+            "Sign in to Twitch to send chat messages. Signed out, chat is read-only."
+        }
+        TwitchAccountAction::RedeemReward => "Sign in to Twitch to redeem channel points rewards.",
+        TwitchAccountAction::FollowChannel => "Sign in to Twitch to follow channels.",
+        TwitchAccountAction::EarnChannelPoints => "Sign in to Twitch to earn channel points.",
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3254,5 +3306,35 @@ mod tests {
             channel_batches(&valid_channel_ids(&["1".into(), "2".into(), "3".into()]), 2).len(),
             2
         );
+    }
+
+    #[test]
+    fn anonymous_chat_joins_read_only_and_answers_ping() {
+        let lines = anonymous_chat_join_lines("Example_1", 12345).unwrap();
+        assert_eq!(lines[0], "CAP REQ :twitch.tv/tags twitch.tv/commands\r\n");
+        assert_eq!(lines[1], "NICK justinfan12345\r\n");
+        assert_eq!(lines[2], "JOIN #example_1\r\n");
+        assert_eq!(anonymous_chat_join_lines("bad login!", 12345), None);
+        assert_eq!(anonymous_chat_join_lines("example_1", 999), None);
+        assert_eq!(
+            chat_pong_line("PING :tmi.twitch.tv").as_deref(),
+            Some("PONG :tmi.twitch.tv\r\n")
+        );
+        assert_eq!(chat_pong_line(":a!a@a PRIVMSG #x :PING"), None);
+    }
+
+    #[test]
+    fn account_actions_refuse_signed_out() {
+        for action in [
+            TwitchAccountAction::SendChatMessage,
+            TwitchAccountAction::RedeemReward,
+            TwitchAccountAction::FollowChannel,
+            TwitchAccountAction::EarnChannelPoints,
+        ] {
+            assert!(account_gate(action, false)
+                .unwrap_err()
+                .starts_with("Sign in to Twitch"));
+            assert_eq!(account_gate(action, true), Ok(()));
+        }
     }
 }

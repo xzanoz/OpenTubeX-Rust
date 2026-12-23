@@ -45,10 +45,16 @@
 //! parse adds a channel error above the list instead of failing
 //! the feed, like `SubscriptionChannelErrors`.
 //!
+//! Subscriptions paginates like `SubscriptionsTabUi`: the first
+//! [`SUBSCRIPTIONS_PAGE_SIZE`] videos render, "Load More Videos"
+//! reveals the next page, so a large cached feed does not mount
+//! every card at once. The limit is screen-local; Vue also keeps
+//! it in session storage, which the shell does not supply yet.
+//!
 //! Not ported: Home section layout/customizer and shelves,
 //! Subscriptions tabs (shorts/live/posts/new/feeds/platforms),
-//! subscription groups, sort/filter controls, mark-all-seen, refresh
-//! and pagination. Those need shell state this batch does not have.
+//! subscription groups, sort/filter controls, mark-all-seen and
+//! refresh. Those need shell state this batch does not have.
 
 use leptos::prelude::*;
 
@@ -312,6 +318,33 @@ pub fn group_by_channel(videos: Vec<VideoItem>) -> Vec<FeedGroup> {
     channels.into_iter().map(|(_, group)| group).collect()
 }
 
+/// Videos per Subscriptions page (`initialDataLimit` in
+/// `SubscriptionsTabUi.vue`); each "Load More Videos" click adds
+/// another page.
+pub const SUBSCRIPTIONS_PAGE_SIZE: usize = 100;
+
+/// The first `limit` videos of a grouped feed, group order and
+/// labels kept and groups emptied by the cut dropped, plus whether
+/// any video stays hidden behind the limit. Vue slices the flat
+/// list before rendering (`activeVideoList`); slicing the groups
+/// here keeps the day headings of the videos that do render.
+pub fn paginate_groups(groups: Vec<FeedGroup>, limit: usize) -> (Vec<FeedGroup>, bool) {
+    let total: usize = groups.iter().map(|group| group.videos.len()).sum();
+    let mut remaining = limit;
+    let page = groups
+        .into_iter()
+        .filter_map(|mut group| {
+            if remaining == 0 {
+                return None;
+            }
+            group.videos.truncate(remaining);
+            remaining -= group.videos.len();
+            Some(group)
+        })
+        .collect();
+    (page, total > limit)
+}
+
 /// Shared loading/error/empty/list body for both screens. The
 /// empty state shows whenever the feed is empty and settled,
 /// including under an error banner (`showsEmptyState` in
@@ -560,15 +593,35 @@ pub fn Subscriptions(
             ),
         )
     };
+    let (limit, set_limit) = signal(SUBSCRIPTIONS_PAGE_SIZE);
     view! {
         <div class="subscriptions" aria-busy=busy>
             <h2>{tr("Subscriptions.Subscriptions", "Subscriptions")}</h2>
-            <FeedBody
-                groups=group_by_day(videos, now_ms, utc_offset_minutes)
-                status=status
-                empty_message=empty_message
-                empty_description=empty_description
-            />
+            {move || {
+                let (groups, has_more) = paginate_groups(
+                    group_by_day(videos.clone(), now_ms, utc_offset_minutes),
+                    limit.get(),
+                );
+                view! {
+                    <FeedBody
+                        groups=groups
+                        status=status.clone()
+                        empty_message=empty_message.clone()
+                        empty_description=empty_description.clone()
+                    />
+                    {has_more.then(|| view! {
+                        <button
+                            type="button"
+                            class="feed-load-more"
+                            on:click=move |_| {
+                                set_limit.update(|limit| *limit += SUBSCRIPTIONS_PAGE_SIZE)
+                            }
+                        >
+                            {tr("Subscriptions.Load More Videos", "Load More Videos")}
+                        </button>
+                    })}
+                }
+            }}
         </div>
     }
 }
@@ -831,6 +884,47 @@ mod tests {
             status_with_rss_errors(FeedStatus::Ready, Vec::new()),
             FeedStatus::Ready
         );
+    }
+
+    #[test]
+    fn pagination_cuts_across_day_groups_at_the_page_size() {
+        // 150 videos over two days, as a large cached feed arrives.
+        let videos: Vec<VideoItem> = (0..150)
+            .map(|index| {
+                video(
+                    &format!("v{index}"),
+                    "A",
+                    "a",
+                    Some(NOW - i64::from(index / 80) * DAY_MS - i64::from(index)),
+                )
+            })
+            .collect();
+        let groups = group_by_day(videos, NOW, 0);
+        assert_eq!(groups.len(), 2);
+
+        let (page, has_more) = paginate_groups(groups.clone(), SUBSCRIPTIONS_PAGE_SIZE);
+        assert!(has_more);
+        assert_eq!(page[0].label, "Today");
+        assert_eq!(page[0].videos.len(), 80);
+        assert_eq!(page[1].label, "Yesterday");
+        assert_eq!(page[1].videos.len(), 20);
+
+        // The next page reveals the rest and the button goes away.
+        let (page, has_more) = paginate_groups(groups.clone(), 2 * SUBSCRIPTIONS_PAGE_SIZE);
+        assert!(!has_more);
+        assert_eq!(
+            page.iter().map(|group| group.videos.len()).sum::<usize>(),
+            150
+        );
+
+        // A limit inside the first group drops later groups whole.
+        let (page, has_more) = paginate_groups(groups, 10);
+        assert!(has_more);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].videos.len(), 10);
+
+        let (page, has_more) = paginate_groups(Vec::new(), SUBSCRIPTIONS_PAGE_SIZE);
+        assert!(page.is_empty() && !has_more);
     }
 
     #[test]

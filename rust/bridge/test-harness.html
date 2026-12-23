@@ -70,9 +70,15 @@
   <li>Do every <code>manual-pending</code> item in the checklist
     below by hand (dist-app screenshot, external route,
     <code>loadExternal</code>, and the six player items), screenshot
-    where it says screenshot, and record each outcome with the two
-    JSON blocks. Only that recorded human evidence can close the
-    gate; this page never does.</li>
+    Home and Watch (and the external route), and record each outcome
+    with the two JSON blocks. Only that recorded human evidence can
+    close the gate; this page never does.</li>
+  <li>Measure load against the old build with the script, never by
+    claim: <code>node rust/bridge/gate-measure.mjs --new
+    &lt;dist URL&gt; --old &lt;old build URL&gt; --runs 5 --out
+    gate-load.json</code>. Keep its JSON with the evidence; its
+    <code>passed</code> is also always <code>false</code> (Node fetch
+    is not the phone), and different origins are flagged in it.</li>
 </ol>
 
 <h2>Gate checklist</h2>
@@ -152,6 +158,17 @@
     <code>sabr:attestation-*</code>, <code>sabr:error</code>, or
     player error event; the SABR mock above does not prove this:
     <span id="check-manual:real-sabr-video" class="todo">manual-pending</span></li>
+  <li>Manual, human only: screenshot the dist app Home at phone
+    width, layout and tap targets readable, nothing overflowing:
+    <span id="check-screenshot-home" class="todo">manual-pending</span></li>
+  <li>Manual, human only: screenshot the dist app Watch page at
+    phone width while a video is loaded, controls reachable:
+    <span id="check-screenshot-watch" class="todo">manual-pending</span></li>
+  <li>Manual, human only: load comparison against the old build,
+    measured with <code>gate-measure.mjs</code> (see runbook), JSON
+    kept with the evidence; a claim without the script output does
+    not count:
+    <span id="check-load-comparison" class="todo">manual-pending</span></li>
   <li>Not covered by this gate at all: real YouTube/SABR playback,
     PO-token minting in the app, Tauri webview, Android/iOS. Proxy
     settings and proxied playback are likewise not part of this
@@ -179,7 +196,7 @@
 </p>
 <button id="run-all" type="button">Run automated gate checks</button>
 <p id="run-all-verdict" aria-live="polite">Not run yet.</p>
-<pre id="gate-json">{"schemaVersion":1,"passed":false,"verdict":"manual-pending","manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","manual:real-sabr-video"],"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"manual-pending"},"external-route":{"status":"manual-pending"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"},"manual-dist-app":{"status":"manual-pending"},"browser-gate-console":{"status":"manual-pending"},"manual:tap-play":{"status":"manual-pending"},"manual:seek":{"status":"manual-pending"},"manual:quality-caption":{"status":"manual-pending"},"manual:fullscreen-rotate":{"status":"manual-pending"},"manual:background-foreground":{"status":"manual-pending"},"manual:real-sabr-video":{"status":"manual-pending"}},"player":null,"sabr":null}</pre>
+<pre id="gate-json">{"schemaVersion":1,"passed":false,"verdict":"manual-pending","manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","manual:real-sabr-video","screenshot-home","screenshot-watch","load-comparison"],"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"manual-pending"},"external-route":{"status":"manual-pending"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"},"manual-dist-app":{"status":"manual-pending"},"browser-gate-console":{"status":"manual-pending"},"manual:tap-play":{"status":"manual-pending"},"manual:seek":{"status":"manual-pending"},"manual:quality-caption":{"status":"manual-pending"},"manual:fullscreen-rotate":{"status":"manual-pending"},"manual:background-foreground":{"status":"manual-pending"},"manual:real-sabr-video":{"status":"manual-pending"},"screenshot-home":{"status":"manual-pending"},"screenshot-watch":{"status":"manual-pending"},"load-comparison":{"status":"manual-pending"}},"player":null,"sabr":null}</pre>
 
 <h2>Environment</h2>
 <pre id="env">reading...</pre>
@@ -366,13 +383,15 @@ const MANUAL_IDS = ['load-external', 'external-route',
   'manual-dist-app', 'browser-gate-console', 'manual:tap-play',
   'manual:seek', 'manual:quality-caption',
   'manual:fullscreen-rotate', 'manual:background-foreground',
-  'manual:real-sabr-video']
+  'manual:real-sabr-video', 'screenshot-home', 'screenshot-watch',
+  'load-comparison']
 const CHECK_IDS = ['viewport', 'dist', 'locale', 'instance', 'clean',
   'fetch', 'shaka', 'sabr', 'load-external', 'external-route',
   'extractor', 'player-error', 'bgutils', 'manual-dist-app',
   'browser-gate-console', 'manual:tap-play', 'manual:seek',
   'manual:quality-caption', 'manual:fullscreen-rotate',
-  'manual:background-foreground', 'manual:real-sabr-video']
+  'manual:background-foreground', 'manual:real-sabr-video',
+  'screenshot-home', 'screenshot-watch', 'load-comparison']
 const gate = {
   schemaVersion: 1,
   passed: false,

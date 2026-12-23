@@ -47,8 +47,11 @@
 //! a format. Player-buffer-accurate `bufferedRanges`, PO-token
 //! minting/refresh on attestation-pending (status 2), and reloading
 //! the player response stay with the caller: status 2 is reported
-//! in [`UmpHostResponse`], and `RELOAD_PLAYER_RESPONSE` is an error
-//! naming itself. Errors never carry the session URL or the token.
+//! in [`UmpHostResponse`], and a `RELOAD_PLAYER_RESPONSE` answer is
+//! returned raw (flagged `reload_player`, session reset) instead of
+//! as an error, so the bridge still emits `sabr:reload-player` as
+//! the source emits `reload` before aborting the request. Errors
+//! never carry the session URL or the token.
 
 use std::fmt;
 use std::time::Duration;
@@ -356,9 +359,9 @@ pub fn encode_ump_part(out: &mut Vec<u8>, part_type: u64, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-/// The raw UMP answer that carried the wanted segment, ready to
-/// hand back to the bridge for extraction, plus what the session
-/// reported on the way.
+/// The raw UMP answer that carried the wanted segment (or a
+/// `RELOAD_PLAYER_RESPONSE`), ready to hand back to the bridge for
+/// extraction, plus what the session reported on the way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UmpHostResponse {
     pub ump: Vec<u8>,
@@ -368,6 +371,12 @@ pub struct UmpHostResponse {
     /// pending: the caller should mint a fresh token for later
     /// requests), `None` when the server sent none.
     pub stream_protection_status: Option<i32>,
+    /// The answer carried `RELOAD_PLAYER_RESPONSE`: the bridge
+    /// emits `sabr:reload-player` from the raw bytes and the
+    /// caller reloads the player response, as the source aborts
+    /// the request and emits `reload`. The session is already
+    /// reset, so the reloaded stream starts at `rn` 0.
+    pub reload_player: bool,
 }
 
 /// Sessionful UMP host for one SABR stream. Construct it with the
@@ -526,8 +535,8 @@ impl UmpHost {
 
     /// Serve one bridge `sabrUmpRequest` call: POST the built
     /// request, apply and retry handshake answers, and return the
-    /// raw UMP bytes carrying the wanted segment for the bridge to
-    /// extract.
+    /// raw UMP bytes carrying the wanted segment (or a
+    /// `RELOAD_PLAYER_RESPONSE`) for the bridge to extract.
     pub fn handle(
         &mut self,
         transport: &dyn BytesTransport,
@@ -563,17 +572,28 @@ impl UmpHost {
             if parsed.stream_protection_status.is_some() {
                 protection_status = parsed.stream_protection_status;
             }
+            if parsed.reload_player {
+                // Not an error: swallowing the answer here kept
+                // the bridge from ever emitting
+                // `sabr:reload-player`, so the shell path could
+                // not reload at all. Return it raw (a segment in
+                // the same answer still rides along) and forget
+                // the session the server just retired.
+                self.reset_session();
+                return Ok(UmpHostResponse {
+                    ump: response.body,
+                    attempts: attempt,
+                    stream_protection_status: protection_status,
+                    reload_player: true,
+                });
+            }
             if parsed.media.is_some() {
                 return Ok(UmpHostResponse {
                     ump: response.body,
                     attempts: attempt,
                     stream_protection_status: protection_status,
+                    reload_player: false,
                 });
-            }
-            if parsed.reload_player {
-                return Err(Error::Protocol(
-                    "SABR answered RELOAD_PLAYER_RESPONSE; reload the player response".into(),
-                ));
             }
             if protection_status == Some(3) {
                 return Err(Error::InvalidPoToken);
@@ -861,7 +881,47 @@ mod tests {
     }
 
     #[test]
-    fn refused_token_reload_and_exhausted_attempts_are_honest_errors() {
+    fn reload_player_response_reaches_bridge_and_resets_session() {
+        // Parity with SabrSchemePlugin.js: a RELOAD_PLAYER_RESPONSE
+        // answer aborts the request and emits `reload`; it is not
+        // retried and not a transport error. The raw answer must
+        // reach the bridge so it can emit `sabr:reload-player`.
+        let mut reload = Vec::new();
+        encode_ump_part(&mut reload, part_id::RELOAD_PLAYER_RESPONSE, &[8, 1]);
+        let media = segment_ump(248, 1_700_000_000_000, 1, false, &[21]);
+        let transport = QueueTransport::new(vec![reload.clone(), media.clone()]);
+        let mut host = host();
+        let response = host.handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.ump, reload);
+        assert!(response.reload_player);
+        assert_eq!(response.attempts, 1);
+        assert!(host.session().is_none());
+
+        // The reloaded stream starts a fresh session at rn 0, even
+        // on the same URL, instead of echoing the retired one.
+        let response = host.handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.ump, media);
+        assert!(!response.reload_player);
+        let seen = transport.seen.borrow();
+        assert!(seen[1].0.ends_with("cpn=mock-cpn&rn=0"), "{}", seen[1].0);
+        drop(seen);
+
+        // A segment in the same answer as the reload still rides
+        // along raw; the session is reset all the same. (Reload
+        // first: parts after MEDIA_END are ignored, as in the
+        // source, which aborts the response there.)
+        let mut both = Vec::new();
+        encode_ump_part(&mut both, part_id::RELOAD_PLAYER_RESPONSE, &[8, 1]);
+        both.extend_from_slice(&segment_ump(248, 1_700_000_000_000, 1, false, &[21]));
+        let transport = QueueTransport::new(vec![both.clone()]);
+        let response = host.handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.ump, both);
+        assert!(response.reload_player);
+        assert!(host.session().is_none());
+    }
+
+    #[test]
+    fn refused_token_and_exhausted_attempts_are_honest_errors() {
         let mut protection = Vec::new();
         varint_field(&mut protection, 1, 3);
         let mut body = Vec::new();
@@ -871,13 +931,6 @@ mod tests {
             host().handle(&transport, &bridge_request()),
             Err(Error::InvalidPoToken)
         );
-
-        let mut body = Vec::new();
-        encode_ump_part(&mut body, part_id::RELOAD_PLAYER_RESPONSE, &[]);
-        let transport = QueueTransport::new(vec![body]);
-        let error = host().handle(&transport, &bridge_request()).unwrap_err();
-        assert!(error.to_string().contains("RELOAD_PLAYER_RESPONSE"));
-        assert!(!error.to_string().contains("googlevideo.com"));
 
         // Endless handshake answers stop at the attempt cap.
         let mut redirect = Vec::new();

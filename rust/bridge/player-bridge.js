@@ -1340,7 +1340,8 @@ function* sabrProtoFields(bytes) {
  * Parses one raw UMP response into the segments it carries plus the
  * session signals in it. Returns { segments, partTypes, redirect,
  * reloadPlayer, sabrError, streamProtectionStatus,
- * streamProtectionMaxRetries, backoffTimeMs };
+ * streamProtectionMaxRetries, backoffTimeMs, nextRequestPolicy,
+ * contextUpdate };
  * each segment is { formatId, itag, lastModified, xtags,
  * isInitialization, sequenceNumber, startMs, durationMs,
  * expectedBytes, complete, data } with data the concatenated MEDIA
@@ -1361,7 +1362,8 @@ export function parseSabrUmpResponse(input) {
   const parsed = {
     segments: [], partTypes: {}, redirect: false, reloadPlayer: false,
     sabrError: null, streamProtectionStatus: null,
-    streamProtectionMaxRetries: null, backoffTimeMs: null
+    streamProtectionMaxRetries: null, backoffTimeMs: null,
+    nextRequestPolicy: false, contextUpdate: false
   }
   const byHeaderId = new Map()
   const fail = message => bridgeFail('player/operation-failed',
@@ -1426,9 +1428,15 @@ export function parseSabrUmpResponse(input) {
           break
         }
         case SABR_UMP_PART.NEXT_REQUEST_POLICY:
+          parsed.nextRequestPolicy = true
           for (const [number, value] of sabrProtoFields(payload)) {
             if (number === 4) parsed.backoffTimeMs = value
           }
+          break
+        case SABR_UMP_PART.SABR_CONTEXT_UPDATE:
+          // Presence only: the context bytes are host session state
+          // to echo on the next POST, never bridge data.
+          parsed.contextUpdate = true
           break
         case SABR_UMP_PART.SABR_REDIRECT: parsed.redirect = true; break
         case SABR_UMP_PART.SABR_ERROR: {
@@ -1487,6 +1495,24 @@ const sabrSegmentCacheKey = segment =>
  * (sabr:attestation-pending/-required, sabr:stream-protection,
  * sabr:redirect, sabr:reload-player, sabr:error, sabr:backoff) with
  * plain detail and no URL/token, whether or not a segment arrived.
+ * A segment-less redirect / next-request-policy (backoff) / context
+ * answer is retried inside the same Shaka operation, as the app's
+ * plugin does: Shaka's own segment retry budget is a couple of
+ * attempts a second apart, so surfacing a backoff to it exhausts
+ * playback before the backoff elapses. The host hook is re-called
+ * (its session state advanced on the previous POST: redirect target,
+ * playback cookie, contexts) after waiting the backoff out,
+ * bounded by sessionRetryLimit rounds and sessionRetryBudgetMs of
+ * cumulative waiting (the app's 6 rounds / 20 s without media);
+ * past either bound the honest rejection stands. A reload answer
+ * is never retried: it aborts the other in-flight requests and
+ * later requests fail fast without another host POST, until the
+ * host reloads (a fresh plugin) or cleans up.
+ * plugin.updateSabrData(patch) swaps session inputs in place
+ * (poToken above all: a token minted after status 2 must reach the
+ * next POST without tearing the stream down; also url,
+ * ustreamerConfig, clientInfo, innertubeClientVersion; scheme is
+ * immutable). It returns false once cleaned up.
  * Without either hook each request rejects player/sabr-unsupported.
  * Returns a Shaka AbortableOperation when the shaka instance provides
  * one, else a plain { promise, abort }.
@@ -1495,12 +1521,20 @@ export function createSabrSchemePlugin(sabrData, {
   segmentRequest = null, umpRequest = null, innertubeClientVersion = null,
   shaka = null, initIndexRequest = null, initIndexDocuments = null,
   requestInitIndex = null, manifestData = null, hasInitIndexSource = null,
-  onSabrEvent = null
+  onSabrEvent = null, sessionRetryLimit = 6, sessionRetryBudgetMs = 20_000
 } = {}) {
   requireFunction(segmentRequest, 'sabrSegmentRequest', 'player/invalid-argument')
   requireFunction(umpRequest, 'sabrUmpRequest', 'player/invalid-argument')
   requireFunction(onSabrEvent, 'onSabrEvent', 'player/invalid-argument')
-  const data = withClientVersion(sabrData, innertubeClientVersion)
+  for (const [value, name] of [
+    [sessionRetryLimit, 'sessionRetryLimit'],
+    [sessionRetryBudgetMs, 'sessionRetryBudgetMs']
+  ]) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      throw sabrInvalid(`${name} must be a finite number >= 0`)
+    }
+  }
+  let data = withClientVersion(sabrData, innertubeClientVersion)
   const ownInitIndex = requestInitIndex ? null : createSabrInitIndexResolver({
     documents: initIndexDocuments ?? data.initIndexDocuments ?? null,
     initIndexRequest, manifestData, sabrData: data
@@ -1526,18 +1560,23 @@ export function createSabrSchemePlugin(sabrData, {
   // plain events, even when the wanted segment arrived with them:
   // status 2 is the cue to mint a fresh PO token before YouTube
   // withholds media after about a minute, and dropping it because a
-  // segment was present left the host blind. A repeated protection
-  // status is not re-emitted (every segment answer carries it);
-  // only a change is news. No URL or token ever rides an event.
+  // segment was present left the host blind. Status 2/3 is emitted
+  // on every answer, never deduped: the app mints on each status-2
+  // answer about the current token (guarded by its minting flag and
+  // cap, as the host's is), and deduping by status stranded the
+  // session at 2 forever when the first minted token was still
+  // pending, because no later answer ever re-asked for a mint.
+  // Other statuses are news only on change. No URL or token ever
+  // rides an event.
   let lastProtectionStatus = null
   const emitSabrSession = (parsed, { formatId, isInit, sequenceNumber }) => {
     if (!onSabrEvent) return
     const base = { scheme: data.scheme, formatId, isInit, sequenceNumber }
     const events = []
-    if (parsed.streamProtectionStatus != null &&
-        parsed.streamProtectionStatus !== lastProtectionStatus) {
-      lastProtectionStatus = parsed.streamProtectionStatus
-      const status = parsed.streamProtectionStatus
+    const status = parsed.streamProtectionStatus
+    if (status != null &&
+        (status === 2 || status === 3 || status !== lastProtectionStatus)) {
+      lastProtectionStatus = status
       events.push([
         status === 2 ? 'sabr:attestation-pending'
           : status === 3 ? 'sabr:attestation-required'
@@ -1562,7 +1601,28 @@ export function createSabrSchemePlugin(sabrData, {
     }
   }
   let cleanedUp = false
+  // Set on RELOAD_PLAYER_RESPONSE: the session is done, other
+  // in-flight requests abort and later ones fail fast (the app's
+  // playerReloadRequested), instead of POSTing withheld media
+  // until Shaka's retry budget or the host reload lands.
+  let reloadRequested = false
   const inFlight = new Set()
+  // Backoff wait that cleanup/abort cancels outright, timer and
+  // all: a raced setTimeout would keep a Node host alive for the
+  // whole backoff after the operation already rejected.
+  const waitAbortable = (ms, signal) => new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(bridgeFail('player/operation-failed',
+        'SABR segment request aborted'))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    if (signal.aborted) onAbort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+  })
   const plugin = (uri, request, requestType, progressUpdated) => {
     const controller = new AbortController()
     let rejectAbort
@@ -1576,6 +1636,11 @@ export function createSabrSchemePlugin(sabrData, {
       if (cleanedUp) {
         throw bridgeFail('player/operation-failed',
           'SABR scheme plugin already cleaned up')
+      }
+      if (reloadRequested) {
+        throw bridgeFail('player/operation-failed',
+          'SABR reload already requested; the host must reload the ' +
+          'player response before more segment requests')
       }
       const startedAt = Date.now()
       const {
@@ -1629,87 +1694,141 @@ export function createSabrSchemePlugin(sabrData, {
           (isInit ? ', sabrData.initIndexDocuments or options.sabrInitIndexRequest' : '') +
           ' or options.sabrSetup)')
       }
-      const headers = { ...(request?.headers ?? {}) }
-      if (data.innertubeClientVersion) {
-        headers['X-Youtube-Client-Version'] = data.innertubeClientVersion
-      }
-      const hostRequest = {
-        scheme: data.scheme,
-        uri,
-        formatId,
-        format: parseSabrFormatId(formatId),
-        isInit,
-        streamKind,
-        sequenceNumber,
-        startTimeMs,
-        resolution,
-        videoFormatId,
-        url: data.url,
-        method: request?.method ?? 'GET',
-        headers,
-        body: request?.body ?? null,
-        requestType: requestType ?? null,
-        innertubeClientVersion: data.innertubeClientVersion ?? null,
-        clientInfo: data.clientInfo ?? null,
-        poToken: data.poToken ?? null,
-        ustreamerConfig: data.ustreamerConfig ?? null,
-        sabrData: data
-      }
-      let result
-      try {
-        result = await Promise.race([
-          (segmentRequest ?? umpRequest)(hostRequest,
-            { signal: controller.signal, progressUpdated }),
-          aborted
-        ])
-      } catch (error) {
-        if (error instanceof BridgeError) throw error
-        throw bridgeFail('player/operation-failed',
-          'SABR segment request failed', error)
-      }
-      if (result == null) {
-        throw sabrUnsupported(`SABR segment request for ${uri} returned nothing`)
-      }
-      // Cleanup can land after the host answered but before this
-      // continuation runs: the scheme is unregistered, so neither
-      // the segment nor its session events may still be delivered.
-      if (cleanedUp) {
-        throw bridgeFail('player/operation-failed',
-          'SABR scheme plugin already cleaned up')
-      }
-      if (segmentRequest) {
-        return {
-          uri: result.uri ?? uri,
-          originalUri: uri,
-          // arrayBuffer() can hang after the host answered; cleanup
-          // abort must still cancel the delivery.
-          data: await Promise.race([segmentDataBuffer(result, uri), aborted]),
-          headers: result.headers ?? {},
-          timeMs: result.timeMs ?? (Date.now() - startedAt),
-          fromCache: false
+      let waitedMs = 0
+      for (let attempt = 0; ; attempt++) {
+        // Rebuilt per attempt: an updateSabrData landing during a
+        // backoff wait (the fresh PO token) rides the retry POST.
+        const headers = { ...(request?.headers ?? {}) }
+        if (data.innertubeClientVersion) {
+          headers['X-Youtube-Client-Version'] = data.innertubeClientVersion
         }
-      }
-      // Raw UMP from the host hook: extract the wanted segment, cache
-      // the rest complete ones, and report session answers honestly
-      // (the host applies redirects/backoff and retries its POST).
-      const parsed = parseSabrUmpResponse(
-        result.data instanceof ArrayBuffer || ArrayBuffer.isView(result.data)
-          ? result.data : result)
-      emitSabrSession(parsed, { formatId, isInit, sequenceNumber })
-      for (const segment of parsed.segments) cacheSegment(segment)
-      const wanted = parsed.segments.filter(segment =>
-        segment.formatId === formatId &&
-        segment.isInitialization === isInit && segment.complete && segment.data)
-      const segment = wanted.find(candidate =>
-        isInit || sequenceNumber == null ||
-        candidate.sequenceNumber === sequenceNumber) ??
-        // Estimated references: accept the segment containing the
-        // requested time, as the server maps times to segments.
-        wanted.find(candidate => startTimeMs != null &&
-          candidate.startMs != null && candidate.durationMs != null &&
-          startTimeMs >= candidate.startMs &&
-          startTimeMs < candidate.startMs + candidate.durationMs)
-      if (!segment) {
+        const hostRequest = {
+          scheme: data.scheme,
+          uri,
+          formatId,
+          format: parseSabrFormatId(formatId),
+          isInit,
+          streamKind,
+          sequenceNumber,
+          startTimeMs,
+          resolution,
+          videoFormatId,
+          url: data.url,
+          method: request?.method ?? 'GET',
+          headers,
+          body: request?.body ?? null,
+          requestType: requestType ?? null,
+          // 0 for the first POST, then the session-retry round
+          // (redirect/backoff/context) this POST answers.
+          retryAttempt: attempt,
+          innertubeClientVersion: data.innertubeClientVersion ?? null,
+          clientInfo: data.clientInfo ?? null,
+          poToken: data.poToken ?? null,
+          ustreamerConfig: data.ustreamerConfig ?? null,
+          sabrData: data
+        }
+        let result
+        try {
+          result = await Promise.race([
+            (segmentRequest ?? umpRequest)(hostRequest,
+              { signal: controller.signal, progressUpdated }),
+            aborted
+          ])
+        } catch (error) {
+          if (error instanceof BridgeError) throw error
+          throw bridgeFail('player/operation-failed',
+            'SABR segment request failed', error)
+        }
+        if (result == null) {
+          throw sabrUnsupported(`SABR segment request for ${uri} returned nothing`)
+        }
+        // Cleanup can land after the host answered but before this
+        // continuation runs: the scheme is unregistered, so neither
+        // the segment nor its session events may still be delivered.
+        if (cleanedUp) {
+          throw bridgeFail('player/operation-failed',
+            'SABR scheme plugin already cleaned up')
+        }
+        if (segmentRequest) {
+          return {
+            uri: result.uri ?? uri,
+            originalUri: uri,
+            // arrayBuffer() can hang after the host answered; cleanup
+            // abort must still cancel the delivery.
+            data: await Promise.race([segmentDataBuffer(result, uri), aborted]),
+            headers: result.headers ?? {},
+            timeMs: result.timeMs ?? (Date.now() - startedAt),
+            fromCache: false
+          }
+        }
+        // Raw UMP from the host hook: extract the wanted segment,
+        // cache the rest complete ones, and report session answers.
+        const parsed = parseSabrUmpResponse(
+          result.data instanceof ArrayBuffer || ArrayBuffer.isView(result.data)
+            ? result.data : result)
+        emitSabrSession(parsed, { formatId, isInit, sequenceNumber })
+        if (parsed.reloadPlayer && !reloadRequested) {
+          reloadRequested = true
+          for (const other of [...inFlight]) {
+            if (other !== abort) other()
+          }
+        }
+        for (const segment of parsed.segments) cacheSegment(segment)
+        const wanted = parsed.segments.filter(segment =>
+          segment.formatId === formatId &&
+          segment.isInitialization === isInit && segment.complete && segment.data)
+        const segment = wanted.find(candidate =>
+          isInit || sequenceNumber == null ||
+          candidate.sequenceNumber === sequenceNumber) ??
+          // Estimated references: accept the segment containing the
+          // requested time, as the server maps times to segments.
+          wanted.find(candidate => startTimeMs != null &&
+            candidate.startMs != null && candidate.durationMs != null &&
+            startTimeMs >= candidate.startMs &&
+            startTimeMs < candidate.startMs + candidate.durationMs)
+        if (segment) {
+          if (segment.expectedBytes != null &&
+              segment.byteLength !== segment.expectedBytes) {
+            throw bridgeFail('player/operation-failed',
+              `SABR segment for ${formatId} is ${segment.byteLength} bytes, ` +
+              `MediaHeader promised ${segment.expectedBytes}`)
+          }
+          return {
+            uri: result.uri ?? uri,
+            originalUri: uri,
+            data: segment.data,
+            headers: result.headers ?? {},
+            timeMs: result.timeMs ?? (Date.now() - startedAt),
+            fromCache: false
+          }
+        }
+        // Segment-less session answer: retry inside this operation
+        // (see the factory doc), waiting the backoff out first so
+        // the next POST is not the hammering the policy forbids.
+        const retryable = !parsed.reloadPlayer && !parsed.sabrError &&
+          (parsed.redirect || parsed.contextUpdate || parsed.nextRequestPolicy)
+        const waitMs = Math.max(0, parsed.backoffTimeMs ?? 0)
+        if (retryable && attempt < sessionRetryLimit) {
+          if (waitedMs + waitMs <= sessionRetryBudgetMs) {
+            waitedMs += waitMs
+            if (waitMs > 0) await waitAbortable(waitMs, controller.signal)
+            if (cleanedUp) {
+              throw bridgeFail('player/operation-failed',
+                'SABR scheme plugin already cleaned up')
+            }
+            if (reloadRequested) {
+              throw bridgeFail('player/operation-failed',
+                'SABR reload already requested; the host must reload ' +
+                'the player response before more segment requests')
+            }
+            continue
+          }
+          // The backoff outlasts the wait budget (withheld media):
+          // spend the budget remainder before failing, so Shaka's
+          // own retry does not re-POST inside the backoff window.
+          const remainingMs = sessionRetryBudgetMs - waitedMs
+          if (remainingMs > 0) await waitAbortable(remainingMs, controller.signal)
+        }
         const received = parsed.segments
           .map(candidate => `${candidate.formatId ?? '?'}:` +
             (candidate.isInitialization ? 'init' : candidate.sequenceNumber))
@@ -1718,8 +1837,8 @@ export function createSabrSchemePlugin(sabrData, {
           ? `; SABR_ERROR ${parsed.sabrError.type || '(unnamed)'} ` +
             `code ${parsed.sabrError.code}`
           : parsed.reloadPlayer ? '; RELOAD_PLAYER_RESPONSE'
-          : parsed.redirect ? '; SABR_REDIRECT handshake (host must ' +
-            'apply it and retry the POST)'
+          : parsed.redirect ? '; SABR_REDIRECT handshake did not ' +
+            'yield the segment within the session retry budget'
           : parsed.backoffTimeMs != null
             ? `; backoff ${parsed.backoffTimeMs} ms` : ''
         throw bridgeFail('player/operation-failed',
@@ -1728,26 +1847,40 @@ export function createSabrSchemePlugin(sabrData, {
           (sequenceNumber != null && !isInit ? ` sequence ${sequenceNumber}` : '') +
           ` (received: ${received})${session}`)
       }
-      if (segment.expectedBytes != null &&
-          segment.byteLength !== segment.expectedBytes) {
-        throw bridgeFail('player/operation-failed',
-          `SABR segment for ${formatId} is ${segment.byteLength} bytes, ` +
-          `MediaHeader promised ${segment.expectedBytes}`)
-      }
-      return {
-        uri: result.uri ?? uri,
-        originalUri: uri,
-        data: segment.data,
-        headers: result.headers ?? {},
-        timeMs: result.timeMs ?? (Date.now() - startedAt),
-        fromCache: false
-      }
     })()
     promise.then(() => inFlight.delete(abort), () => inFlight.delete(abort))
     const AbortableOperation = shaka?.util?.AbortableOperation
     return typeof AbortableOperation === 'function'
       ? new AbortableOperation(promise, abort)
       : { promise, abort }
+  }
+  // In-place session update (see the factory doc): the next host
+  // POST, including a backoff retry already waiting, carries the
+  // new inputs. A changed poToken also resets the protection-status
+  // memory, so an answer about the new token is news again.
+  plugin.updateSabrData = patch => {
+    if (cleanedUp) return false
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw sabrInvalid('updateSabrData patch must be an object')
+    }
+    if (patch.scheme != null && patch.scheme !== data.scheme) {
+      throw sabrInvalid('updateSabrData cannot change the SABR scheme')
+    }
+    for (const name of ['poToken', 'url', 'ustreamerConfig']) {
+      if (patch[name] != null) {
+        requireNonEmptyString(patch[name], name, 'player/invalid-argument')
+      }
+    }
+    if (patch.clientInfo != null &&
+        (typeof patch.clientInfo !== 'object' || Array.isArray(patch.clientInfo))) {
+      throw sabrInvalid('clientInfo must be an object')
+    }
+    const { scheme: _scheme, ...rest } = patch
+    data = withClientVersion(
+      { ...data, ...rest },
+      patch.innertubeClientVersion ?? data.innertubeClientVersion)
+    if (patch.poToken != null) lastProtectionStatus = null
+    return true
   }
   // Cleanup: abort every in-flight segment/init request (the host
   // hook sees its signal fire and the Shaka operation rejects), drop
@@ -1880,6 +2013,11 @@ export function setupSabr(shaka, sabrData, options = {}) {
     sabrData: data,
     requestInitIndex,
     hasInitIndexSource,
+    // Fresh PO token (or url/ustreamerConfig) into the live scheme
+    // plugin without re-registering; false when the supplied plugin
+    // has no update path or this setup already cleaned up.
+    updateSabrData: patch =>
+      !cleanedUp && (schemePlugin.updateSabrData?.(patch) ?? false),
     cleanup() {
       if (cleanedUp) return
       cleanedUp = true
@@ -2233,6 +2371,9 @@ async function createPlayerOnce(options, forget) {
   let destroyPromise = null
   // Cleanup returned by the host sabrSetup for the current SABR stream.
   let sabrCleanup = null
+  // The same handle when it can take in-place session updates
+  // (setupSabr's updateSabrData); null for a legacy cleanup-only one.
+  let sabrHandle = null
   // The external source now loaded, as plain { kind, mimeType } for
   // getState(); the URL itself (often signed) is never kept or
   // reported. Cleared whenever another load, unload or destroy
@@ -2298,6 +2439,7 @@ async function createPlayerOnce(options, forget) {
     cancelAutoplayCountdown(reason)
     const cleanup = sabrCleanup
     sabrCleanup = null
+    sabrHandle = null
     externalSource = null
     runStreamCleanup(cleanup)
   }
@@ -2472,6 +2614,7 @@ async function createPlayerOnce(options, forget) {
             'SABR load superseded by a newer load, unload or destroy')
         }
         sabrCleanup = cleanup
+        sabrHandle = cleanup && typeof cleanup === 'object' ? cleanup : null
       }
       const uri = `data:${SABR_MANIFEST_MIME_TYPE},${encodeURIComponent(JSON.stringify(manifest))}`
       try {
@@ -2489,6 +2632,23 @@ async function createPlayerOnce(options, forget) {
         if (error instanceof BridgeError) throw error
         throw bridgeFail('player/operation-failed', 'Shaka SABR load failed', error)
       }
+    },
+    /**
+     * Swap SABR session inputs on the live stream (a PO token
+     * minted after attestation-pending, a refreshed url or
+     * ustreamerConfig) without reloading: the next segment POST,
+     * including a backoff retry already waiting, carries them.
+     * True when the current SABR setup accepted the patch, false
+     * when no SABR stream is loaded or its setup has no update
+     * path (legacy sabrSetup returning only a cleanup).
+     */
+    updateSabrData(patch) {
+      assertAlive()
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        throw invalidArgument('updateSabrData patch must be an object',
+          'player/invalid-argument')
+      }
+      return sabrHandle?.updateSabrData?.(patch) ?? false
     },
     async unload() {
       assertAlive()
@@ -4257,6 +4417,33 @@ export async function send(json) {
       })
       if (command.autoplay) await player.play()
       return loaded
+    }
+    case 'updateSabrData': {
+      // Rust minted a fresh PO token (or refreshed the session
+      // inputs) for the stream already playing: hand it to the
+      // live scheme plugin instead of forcing a reload. Plain data
+      // only, like loadSabr's sabrData.
+      const patch = {}
+      for (const name of ['poToken', 'url', 'ustreamerConfig',
+        'innertubeClientVersion']) {
+        if (command[name] != null) {
+          requireNonEmptyString(command[name], name, 'bridge/invalid-argument')
+          patch[name] = command[name]
+        }
+      }
+      if (command.clientInfo != null) {
+        if (typeof command.clientInfo !== 'object' ||
+            Array.isArray(command.clientInfo)) {
+          throw bridgeInvalid('clientInfo must be an object')
+        }
+        patch.clientInfo = command.clientInfo
+      }
+      if (Object.keys(patch).length === 0) {
+        throw bridgeInvalid(
+          'updateSabrData needs poToken, url, ustreamerConfig, ' +
+          'innertubeClientVersion or clientInfo')
+      }
+      return player.updateSabrData(patch)
     }
     case 'loadExternal': {
       // Rust BridgeCommand::LoadExternal: { url, embed, mimeType,

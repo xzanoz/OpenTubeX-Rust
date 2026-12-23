@@ -8,14 +8,31 @@
 //! file paths, including a legacy file that is a symbolic link), and
 //! the file names in `src/main/storage.js`.
 //!
+//! Opening a catalog datastore runs the source's desktop open
+//! sequence (`_open` in `src/datastores/sqlite.js` over
+//! `createNedbFileSource` in `src/datastores/sqliteNode.js`): a legacy
+//! NeDB file is imported on first open, an older version's later
+//! writes to it are applied (after a `VACUUM INTO` backup beside the
+//! database, named `<file>.backup-<milliseconds>` as the source names
+//! it) and the file is then retired and deleted, and the catalog's
+//! indexes and one-time `updates` are created and run. The legacy
+//! fingerprint is the source's JSON `[kind, size, mtimeMs]`, and
+//! document hashes are SHA-256 of the serialized document, base64, as
+//! the source computes them, so a database either app wrote opens in
+//! the other.
+//!
 //! Caller boundaries, where this port stops short of the source:
 //!
-//! - [`DocStore::open`] applies only the base schema. The catalog's
-//!   `child_field`, indexes, and one-time `updates` are data for the
-//!   caller to apply; nothing here creates those indexes or runs the
-//!   history description update, and no legacy `.db` file is imported,
-//!   retired, or deleted. [`OpenedDatastore::legacy_path`] only says
-//!   where that file would be, for the caller's migration.
+//! - A database this crate wrote before the open sequence existed
+//!   holds documents but no `state = ready` marker. The source would
+//!   wipe and import over it; here the legacy file's documents are
+//!   merged in instead (added only where the id is absent, as
+//!   applying an older version's changes does), so no written
+//!   document is lost. The `onLegacyImported` / `onLegacyChanges`
+//!   notices have no caller here and are not fired.
+//! - Legacy removal runs during open instead of unawaited after it,
+//!   and a failed apply or removal is reported on stderr and retried
+//!   on the next open, as the source logs and retries.
 //! - The data directory is the caller's: Electron's `userData` path on
 //!   desktop. It must already exist; opening does not create it.
 //! - This is the desktop set. On web/Android the source leaves
@@ -29,7 +46,9 @@
 //!   check (no unpaired surrogates) cannot fail here.
 
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::migrate::{LegacyChanges, LegacyFingerprint, MigrateError};
 use crate::{DocStore, StoreError};
 
 /// A one-time SQL update a datastore runs once, keyed in `meta` so it
@@ -309,6 +328,10 @@ pub fn profile_datastore_path(
 #[derive(Debug)]
 pub enum DatastoresError {
     Store(StoreError),
+    /// The legacy NeDB file could not be imported.
+    Migrate(MigrateError),
+    /// The legacy NeDB file could not be read.
+    Io(std::io::Error),
     /// The name is not in the catalog (or not a profile datastore).
     UnknownDatastore(String),
     /// The profile ID cannot name a separate profile's datastores.
@@ -319,6 +342,8 @@ impl std::fmt::Display for DatastoresError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DatastoresError::Store(error) => write!(f, "{error}"),
+            DatastoresError::Migrate(error) => write!(f, "{error}"),
+            DatastoresError::Io(error) => write!(f, "{error}"),
             DatastoresError::UnknownDatastore(name) => write!(f, "unknown datastore: {name}"),
             DatastoresError::InvalidProfileId => write!(f, "Invalid profile ID"),
         }
@@ -330,6 +355,18 @@ impl std::error::Error for DatastoresError {}
 impl From<StoreError> for DatastoresError {
     fn from(error: StoreError) -> Self {
         DatastoresError::Store(error)
+    }
+}
+
+impl From<MigrateError> for DatastoresError {
+    fn from(error: MigrateError) -> Self {
+        DatastoresError::Migrate(error)
+    }
+}
+
+impl From<std::io::Error> for DatastoresError {
+    fn from(error: std::io::Error) -> Self {
+        DatastoresError::Io(error)
     }
 }
 
@@ -349,7 +386,14 @@ pub fn open_datastore(directory: &Path, name: &str) -> Result<OpenedDatastore, D
     let spec = spec(name).ok_or_else(|| DatastoresError::UnknownDatastore(name.to_owned()))?;
     if spec.legacy {
         let paths = desktop_datastore_paths(directory, name);
-        let store = DocStore::open(&paths.filename)?;
+        let mut store = DocStore::open(&paths.filename)?;
+        prepare(
+            spec,
+            directory,
+            &paths.filename,
+            Some(&paths.legacy),
+            &mut store,
+        )?;
         Ok(OpenedDatastore {
             spec,
             path: paths.filename,
@@ -358,7 +402,8 @@ pub fn open_datastore(directory: &Path, name: &str) -> Result<OpenedDatastore, D
         })
     } else {
         let path = directory.join(format!("{name}.sqlite"));
-        let store = DocStore::open(&path)?;
+        let mut store = DocStore::open(&path)?;
+        prepare(spec, directory, &path, None, &mut store)?;
         Ok(OpenedDatastore {
             spec,
             path,
@@ -391,15 +436,403 @@ pub fn open_profile_datastores(
         .iter()
         .map(|kind| {
             let path = profile_datastore_path(directory, profile_id, kind)?;
-            let store = DocStore::open(&path)?;
+            let spec = spec(kind).expect("profile kinds are in the catalog");
+            let mut store = DocStore::open(&path)?;
+            prepare(spec, directory, &path, None, &mut store)?;
             Ok(OpenedDatastore {
-                spec: spec(kind).expect("profile kinds are in the catalog"),
+                spec,
                 path,
                 legacy_path: None,
                 store,
             })
         })
         .collect()
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// The legacy file to read: the datafile, or NeDB's temporary file
+/// when only it survives (`createNedbFileSource`'s `source`).
+fn legacy_source(legacy: &Path) -> Option<PathBuf> {
+    let temporary = appended(legacy, "~");
+    [legacy.to_path_buf(), temporary]
+        .into_iter()
+        .find(|path| path.exists())
+}
+
+fn appended(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// The source's fingerprint: size and modification time show when an
+/// older version has written to the legacy file since it was read.
+fn legacy_fingerprint(legacy: &Path) -> Option<String> {
+    let source = legacy_source(legacy)?;
+    let metadata = std::fs::metadata(&source).ok()?;
+    let modified_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    let kind = if source == legacy { "db" } else { "db~" };
+    Some(serde_json::json!([kind, metadata.len(), modified_ms]).to_string())
+}
+
+/// The legacy datafile's text, `None` when there is none. Invalid
+/// UTF-8 becomes replacement characters, as the source's UTF-8
+/// stream read does; the parser then skips those lines as corrupt.
+fn read_legacy(legacy: &Path) -> Result<Option<String>, DatastoresError> {
+    match legacy_source(legacy) {
+        Some(source) => Ok(Some(
+            String::from_utf8_lossy(&std::fs::read(source)?).into_owned(),
+        )),
+        None => Ok(None),
+    }
+}
+
+/// SHA-256 of the serialized document, base64: the desktop hash.
+fn legacy_hash(text: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let digest = sha256(text.as_bytes());
+    let mut encoded = String::with_capacity(44);
+    for chunk in digest.chunks(3) {
+        let bytes = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let value = u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]);
+        for shift in [18, 12, 6, 0] {
+            encoded.push(ALPHABET[(value >> shift) as usize & 63] as char);
+        }
+    }
+    encoded.truncate(43);
+    encoded.push('=');
+    encoded
+}
+
+/// SHA-256, as in `opentubex-core`'s `sha256_hex`; storage does not
+/// depend on core, and the digest is only a change fingerprint here.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_be_bytes());
+    for block in message.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes(word.try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choose = (e & f) ^ (!e & g);
+            let temp1 = h
+                .wrapping_add(sum1)
+                .wrapping_add(choose)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = sum0.wrapping_add(majority);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    let mut digest = [0u8; 32];
+    for (slot, word) in digest.chunks_exact_mut(4).zip(state) {
+        slot.copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+/// Applies an older version's legacy writes, backing the database up
+/// first. Returns the legacy index fields and whether documents
+/// changed (which reruns the one-time updates, as the source does).
+fn apply_legacy(
+    spec: &DatastoreSpec,
+    directory: &Path,
+    path: &Path,
+    legacy: &Path,
+    store: &mut DocStore,
+) -> Result<(Vec<String>, bool), DatastoresError> {
+    let fingerprint = legacy_fingerprint(legacy);
+    if fingerprint.as_deref() == store.get_meta("legacyFingerprint")?.as_deref() {
+        return Ok((Vec::new(), false));
+    }
+    let text = read_legacy(legacy)?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let backup_target = directory.join(format!("{file_name}.backup-{}", now_ms()));
+    let mut backup = || {
+        rusqlite::Connection::open(path)
+            .and_then(|conn| {
+                conn.execute("VACUUM INTO ?1", [backup_target.to_string_lossy().as_ref()])
+            })
+            .is_ok()
+    };
+    match store.apply_legacy_changes(
+        text.as_deref(),
+        fingerprint.as_deref(),
+        spec.child_field,
+        &legacy_hash,
+        &mut backup,
+    )? {
+        LegacyChanges::Applied {
+            changed, indexes, ..
+        } => Ok((indexes, changed > 0)),
+        LegacyChanges::Aborted { changed, deleted } => {
+            eprintln!(
+                "Unable to back up the {} library before applying changes from an older version ({changed} changed, {deleted} deleted)",
+                spec.name
+            );
+            Ok((Vec::new(), false))
+        }
+        LegacyChanges::Unchanged => Ok((Vec::new(), false)),
+    }
+}
+
+/// Retires and deletes the legacy file once its changes are applied,
+/// `_removeLegacy` with the retiring desktop source. A failure is
+/// logged and retried on the next open, as in the source.
+fn remove_legacy(spec: &DatastoreSpec, legacy: &Path, store: &mut DocStore) {
+    let fingerprint = legacy_fingerprint(legacy);
+    let due = store.legacy_removal_due(match fingerprint.as_deref() {
+        Some(value) => LegacyFingerprint::Present(value),
+        None => LegacyFingerprint::Missing,
+    });
+    let result = due.map_err(DatastoresError::from).and_then(|due| {
+        if !due {
+            return Ok(());
+        }
+        // The temporary file first, unless it is the one read: it
+        // holds an older state. A rename is one step, so the
+        // datafile is either complete or retired.
+        if let Some(source) = legacy_source(legacy) {
+            if source == legacy {
+                let _ = std::fs::remove_file(appended(legacy, "~"));
+            }
+            std::fs::rename(&source, appended(legacy, ".retired"))?;
+        }
+        store.finish_legacy_removal()?;
+        let _ = std::fs::remove_file(appended(legacy, ".retired"));
+        Ok(())
+    });
+    if let Err(error) = result {
+        eprintln!(
+            "Unable to delete the {} library copy of older versions: {error}",
+            spec.name
+        );
+    }
+}
+
+/// The source's `FIELD_NAME`: index fields the SQL can name directly.
+fn is_field_name(field: &str) -> bool {
+    let mut chars = field.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|char| char.is_ascii_alphanumeric() || char == '_')
+}
+
+/// Creates the catalog's (and the legacy file's) indexes and runs
+/// the one-time updates that have not run, in one commit, as the
+/// source's missing-index and update statements do. `force_updates`
+/// reruns every update after an older version's writes were applied.
+fn create_indexes_and_updates(
+    spec: &DatastoreSpec,
+    path: &Path,
+    store: &DocStore,
+    legacy_indexes: &[String],
+    force_updates: bool,
+) -> Result<(), DatastoresError> {
+    let mut fields: Vec<&str> = spec.indexes.to_vec();
+    for field in legacy_indexes {
+        if field != "_id" && is_field_name(field) && !fields.contains(&field.as_str()) {
+            fields.push(field);
+        }
+    }
+    let mut statements = Vec::new();
+    for field in fields {
+        statements.push(format!(
+            "CREATE INDEX IF NOT EXISTS \"docs_{field}\" ON docs (json_extract(data, '$.{field}'))"
+        ));
+        statements.push(format!(
+            "CREATE INDEX IF NOT EXISTS \"docs_{field}_arrays\" ON docs (json_type(data, '$.{field}')) WHERE json_type(data, '$.{field}') = 'array'"
+        ));
+    }
+    for field in spec.child_indexes {
+        statements.push(format!(
+            "CREATE INDEX IF NOT EXISTS \"docs_child_{field}\" ON children (parent, json_extract(data, '$.{field}'))"
+        ));
+    }
+    for composite in spec.composite_indexes {
+        let expressions = composite
+            .iter()
+            .map(|field| format!("json_extract(data, '$.{field}')"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        statements.push(format!(
+            "CREATE INDEX IF NOT EXISTS \"docs_{}\" ON docs ({expressions})",
+            composite.join("_")
+        ));
+    }
+    for update in spec.updates {
+        if force_updates || store.get_meta(&format!("update:{}", update.key))?.is_none() {
+            statements.push(update.sql.to_owned());
+            statements.push(format!(
+                "INSERT INTO meta (key, value) VALUES ('update:{}', {}) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                update.key,
+                now_ms()
+            ));
+        }
+    }
+    if statements.is_empty() {
+        return Ok(());
+    }
+    // DocStore keeps its connection private; a second connection to
+    // the same file runs the statements the source runs at open.
+    let conn = rusqlite::Connection::open(path).map_err(StoreError::from)?;
+    conn.execute_batch(&format!("BEGIN; {}; COMMIT;", statements.join("; ")))
+        .map_err(StoreError::from)?;
+    Ok(())
+}
+
+/// The desktop open sequence for one catalog datastore, `_open` in
+/// the source. `legacy` is `None` for datastores that never had a
+/// NeDB file, including every profile datastore.
+fn prepare(
+    spec: &DatastoreSpec,
+    directory: &Path,
+    path: &Path,
+    legacy: Option<&Path>,
+    store: &mut DocStore,
+) -> Result<(), DatastoresError> {
+    let mut legacy_indexes = Vec::new();
+    let mut force_updates = false;
+    match legacy {
+        Some(legacy) if store.legacy_ready()? => {
+            // A removal stopped after retiring the legacy datastore:
+            // the base describes that one, not one an older version
+            // created since.
+            if appended(legacy, ".retired").exists() {
+                store.finish_legacy_removal()?;
+                let _ = std::fs::remove_file(appended(legacy, ".retired"));
+            }
+            // Applying an older version's changes is optional: an
+            // unreadable legacy file must not lock the library, and
+            // the unchanged fingerprint makes the next start retry.
+            match apply_legacy(spec, directory, path, legacy, store) {
+                Ok((indexes, changed)) => {
+                    legacy_indexes = indexes;
+                    force_updates = changed;
+                }
+                Err(error) => eprintln!(
+                    "Unable to apply {} library changes from an older version: {error}",
+                    spec.name
+                ),
+            }
+            create_indexes_and_updates(spec, path, store, &legacy_indexes, force_updates)?;
+            remove_legacy(spec, legacy, store);
+        }
+        Some(legacy) if store.count()? == 0 => {
+            let text = read_legacy(legacy)?;
+            let fingerprint = legacy_fingerprint(legacy);
+            let imported = store.import_legacy(
+                text.as_deref(),
+                match fingerprint.as_deref() {
+                    Some(value) => LegacyFingerprint::Present(value),
+                    None => LegacyFingerprint::Missing,
+                },
+                spec.child_field,
+                Some(&legacy_hash),
+            )?;
+            legacy_indexes = imported.indexes;
+            create_indexes_and_updates(spec, path, store, &legacy_indexes, false)?;
+            // The legacy file is removed on a later start, once the
+            // import marker has been read back, as in the source.
+        }
+        Some(legacy) => {
+            // Documents without the ready marker: written by this
+            // crate before the open sequence existed. Merge the
+            // legacy file's documents in instead of wiping, then
+            // mark ready; removal waits for the next start.
+            match apply_legacy(spec, directory, path, legacy, store) {
+                Ok((indexes, changed)) => {
+                    legacy_indexes = indexes;
+                    force_updates = changed;
+                }
+                Err(error) => eprintln!(
+                    "Unable to apply {} library changes from an older version: {error}",
+                    spec.name
+                ),
+            }
+            store.set_meta("state", "ready")?;
+            create_indexes_and_updates(spec, path, store, &legacy_indexes, force_updates)?;
+        }
+        None => {
+            if !store.legacy_ready()? {
+                if store.count()? == 0 {
+                    store.import_legacy(
+                        None,
+                        LegacyFingerprint::Missing,
+                        spec.child_field,
+                        None,
+                    )?;
+                } else {
+                    store.set_meta("state", "ready")?;
+                }
+            }
+            create_indexes_and_updates(spec, path, store, &[], false)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -609,5 +1042,180 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&elsewhere);
+    }
+
+    fn index_names(path: &Path) -> Vec<String> {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name")
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<String>, _>>()
+            .unwrap()
+    }
+
+    fn doc_json(store: &DocStore, id: &str) -> serde_json::Value {
+        serde_json::from_str(&store.get(&id.into()).unwrap().unwrap().data).unwrap()
+    }
+
+    #[test]
+    fn legacy_hash_is_sha256_base64() {
+        // createHash('sha256').update('').digest('base64') in the source.
+        assert_eq!(
+            legacy_hash(""),
+            "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+        );
+    }
+
+    #[test]
+    fn first_open_imports_legacy_then_a_later_open_removes_it() {
+        let dir = temp_dir("legacy-import");
+        let description = "x".repeat(600);
+        std::fs::write(
+            dir.join("history.db"),
+            format!(
+                "{{\"_id\":\"v1\",\"videoId\":\"v1\",\"description\":\"{description}\"}}\n\
+                 {{\"_id\":\"v2\",\"videoId\":\"v2\"}}\n\
+                 {{\"$$indexCreated\":{{\"fieldName\":\"videoId\"}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        let opened = open_datastore(&dir, "history").unwrap();
+        assert_eq!(opened.store.count().unwrap(), 2);
+        // The one-time update shortened the description at import.
+        assert_eq!(
+            doc_json(&opened.store, "v1")["description"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            500
+        );
+        assert_eq!(
+            opened.store.get_meta("state").unwrap().as_deref(),
+            Some("ready")
+        );
+        assert!(opened
+            .store
+            .get_meta("update:historyDescriptions500")
+            .unwrap()
+            .is_some());
+        let indexes = index_names(&opened.path);
+        for expected in [
+            "docs_videoId",
+            "docs_videoId_arrays",
+            "docs_lastViewedPlaylistId",
+            "docs_timeWatched",
+        ] {
+            assert!(indexes.iter().any(|name| name == expected), "{indexes:?}");
+        }
+        // Removal waits for a later start, as in the source.
+        assert!(dir.join("history.db").exists());
+        drop(opened);
+
+        let opened = open_datastore(&dir, "history").unwrap();
+        assert_eq!(opened.store.count().unwrap(), 2);
+        assert!(!dir.join("history.db").exists());
+        assert!(!dir.join("history.db.retired").exists());
+        assert!(opened.store.get_meta("legacyRemoved").unwrap().is_some());
+        drop(opened);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_version_writes_are_applied_with_a_backup() {
+        let dir = temp_dir("legacy-changes");
+        std::fs::write(
+            dir.join("settings.db"),
+            "{\"_id\":\"a\",\"value\":1}\n{\"_id\":\"b\",\"value\":2}\n",
+        )
+        .unwrap();
+        drop(open_datastore(&dir, "settings").unwrap());
+
+        // An older version edits a, deletes b, and adds c.
+        std::fs::write(
+            dir.join("settings.db"),
+            "{\"_id\":\"a\",\"value\":10}\n{\"_id\":\"c\",\"value\":3}\n",
+        )
+        .unwrap();
+        let opened = open_datastore(&dir, "settings").unwrap();
+        assert_eq!(doc_json(&opened.store, "a")["value"], 10);
+        assert!(opened.store.get(&"b".into()).unwrap().is_none());
+        assert_eq!(doc_json(&opened.store, "c")["value"], 3);
+        // The pre-apply backup sits in the data directory, and the
+        // legacy file is gone now that its changes are applied.
+        let backups: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("settings.sqlite.backup-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "{backups:?}");
+        assert!(!dir.join("settings.db").exists());
+        drop(opened);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn documents_written_without_the_ready_marker_are_not_wiped() {
+        let dir = temp_dir("legacy-merge");
+        // Written by this crate before the open sequence existed:
+        // documents, but no state marker.
+        let store = DocStore::open(&dir.join("settings.sqlite")).unwrap();
+        store
+            .upsert(
+                &"mine".into(),
+                &Doc {
+                    data: "{\"_id\":\"mine\",\"value\":1}".to_owned(),
+                    has_children: false,
+                },
+            )
+            .unwrap();
+        drop(store);
+        std::fs::write(
+            dir.join("settings.db"),
+            "{\"_id\":\"mine\",\"value\":99}\n{\"_id\":\"legacy\",\"value\":2}\n",
+        )
+        .unwrap();
+
+        let opened = open_datastore(&dir, "settings").unwrap();
+        // The written document wins; the legacy-only one is merged in.
+        assert_eq!(doc_json(&opened.store, "mine")["value"], 1);
+        assert_eq!(doc_json(&opened.store, "legacy")["value"], 2);
+        assert_eq!(
+            opened.store.get_meta("state").unwrap().as_deref(),
+            Some("ready")
+        );
+        drop(opened);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_playlist_videos_become_child_rows_with_indexes() {
+        let dir = temp_dir("legacy-playlists");
+        std::fs::write(
+            dir.join("playlists.db"),
+            "{\"_id\":\"p1\",\"videos\":[{\"videoId\":\"x\",\"playlistItemId\":\"i1\"},{\"videoId\":\"y\",\"playlistItemId\":\"i2\"}]}\n",
+        )
+        .unwrap();
+
+        let opened = open_datastore(&dir, "playlists").unwrap();
+        assert_eq!(
+            doc_json(&opened.store, "p1")["videos"],
+            serde_json::json!([])
+        );
+        assert_eq!(opened.store.children(&"p1".into()).unwrap().len(), 2);
+        let indexes = index_names(&opened.path);
+        for expected in ["docs_child_videoId", "docs_child_playlistItemId"] {
+            assert!(indexes.iter().any(|name| name == expected), "{indexes:?}");
+        }
+        drop(opened);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

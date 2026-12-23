@@ -76,18 +76,48 @@
 //! `bgutils/utils.js`, and `bgutils/webpo.js`, so the defaults
 //! are the app-local asset URLs and no remote code loads at mint
 //! time; a renderer-supplied remote URL is refused outright.
-//! Whether the local assets' dynamic `import()`
-//! passes CORS from the data-page origin is unproven until run
-//! in the packaged app. Tauri exposes no session header
-//! rewrite, so the Electron referer/CORS injection, permission
-//! handlers, and spellchecker switch have no equivalent here;
-//! whether the bridge's fetches pass CORS from the data-page
-//! origin is a runtime question CI cannot answer, and live minting
-//! in this webview is unproven until run in the packaged app.
+//! The mint page itself is served from the app-local origin
+//! (`tauri://localhost`, `http://tauri.localhost` on
+//! Windows/Android): the window loads the dist `index.html`
+//! asset and `on_web_resource_request` swaps its body for a
+//! blank page and drops the app CSP before any app code runs,
+//! so the bgutils dynamic `import()` is same-origin instead of
+//! a cross-origin module load from the opaque (`null`) origin
+//! of a `data:` page. That removes the import half of the CORS
+//! question by construction; it does not remove the fetch
+//! half. Tauri exposes no session header rewrite, so the
+//! Electron referer/CORS injection, permission handlers, and
+//! spellchecker switch have no equivalent here, and whether
+//! YouTube/Google answer the bridge's fetches (att/get, the
+//! interpreter, GenerateIT) with CORS headers for the
+//! app-local origin is a runtime question CI cannot answer.
+//! So a mint that fails at the import or challenge stage
+//! (`po-token/library-missing`, `po-token/challenge-failed`)
+//! is retried exactly once on the old data page, whose `null`
+//! origin is the other spelling a CORS answer might accept,
+//! and a double failure says both origins were refused
+//! instead of reporting one opaque error. In dev the
+//! app-local page is skipped: `on_web_resource_request` does
+//! not run for the dev server, so `WebviewUrl::App` would load
+//! the real app into the mint window; dev mints on the data
+//! page only. Live minting in this webview is still unproven
+//! until run in the packaged app.
 //! `proxy_url` needs the `macos-proxy` Tauri feature to take
-//! effect on macOS (not enabled; `Cargo.toml` is the
-//! coordinator's), and `incognito` is unsupported on Android,
-//! where this module refuses instead of pretending. The main
+//! effect on macOS. The shell exposes it as an opt-in Cargo
+//! feature of the same name, off by default: wry's macOS proxy
+//! calls `nw_proxy_config_create_*` (macOS 14+) with no runtime
+//! version guard, and the bundle sets no macOS
+//! `minimumSystemVersion`, so enabling it by default could
+//! crash a pre-14 Mac that sets a proxy. Until the coordinator
+//! enables the feature together with a macOS 14 floor, a
+//! proxied mint on macOS is refused here instead of silently
+//! attesting the direct IP. `incognito` is unsupported on
+//! Android (and a second isolated window is not a Tauri
+//! mobile shape), so mobile generate refuses with
+//! `po-token/unsupported-platform` and mint-from-attestation
+//! resolves `null`: the renderer's fallback is to play
+//! without a PO token, never to mint in the main window's
+//! user session. The main
 //! session's user agent is not copied; BotGuard sees the webview's
 //! own. Deleting the Tauri globals in the initialization script is
 //! best-effort hardening, not a proven boundary.
@@ -391,6 +421,147 @@ fn navigation_allowed(url: &str) -> bool {
     url == "about:blank"
         || url == policy::VIEW_DATA_URL
         || tauri::Url::parse(policy::VIEW_DATA_URL).is_ok_and(|parsed| parsed.as_str() == url)
+        || MINT_PAGE_URLS.contains(&url)
+}
+
+/// The exact app-local URLs the mint window may load: the dist
+/// `index.html` asset in both origin spellings. Its body is
+/// swapped for [`MINT_PAGE_HTML`] by the resource handler, so
+/// this is a blank page at the app origin, never the app UI;
+/// any other app path (including `/` and the bgutils assets,
+/// which are fetched, not navigated to) stays denied.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+const MINT_PAGE_URLS: [&str; 2] = [
+    "tauri://localhost/index.html",
+    "http://tauri.localhost/index.html",
+];
+
+/// Blank mint page served at the app-local origin in place of
+/// the dist `index.html` body. No script of its own: the
+/// bridge arrives by initialization script and mint scripts by
+/// `eval`, exactly as on the data page.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+const MINT_PAGE_HTML: &str =
+    "<!DOCTYPE html><html lang=\"en\"><head><title></title></head><body></body></html>";
+
+/// Whether a `tauri`-protocol resource request is the mint
+/// page load whose body and CSP the handler replaces. Only
+/// the exact asset path qualifies; bgutils module loads and
+/// every other asset pass through untouched.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn is_mint_page_request(path: &str) -> bool {
+    path == "/index.html"
+}
+
+/// Which page a mint attempt runs on, in attempt order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+enum MintPage {
+    /// Blank page at the app-local origin: same-origin bgutils
+    /// import, app-origin fetches.
+    AppLocal,
+    /// The core `data:` page: opaque (`null`) origin, the
+    /// Electron-parity spelling.
+    Data,
+}
+
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+impl MintPage {
+    fn origin(self) -> &'static str {
+        match self {
+            MintPage::AppLocal => "the app-local origin",
+            MintPage::Data => "the data-page (null) origin",
+        }
+    }
+}
+
+/// Pages one attest tries, in order. Production tries the
+/// app-local page first and the data page once as the CORS
+/// fallback; dev tries the data page only, because the
+/// resource handler does not run for the dev server and the
+/// app-local URL would load the real app UI into the mint
+/// window.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn mint_page_attempts(dev: bool) -> &'static [MintPage] {
+    if dev {
+        &[MintPage::Data]
+    } else {
+        &[MintPage::AppLocal, MintPage::Data]
+    }
+}
+
+/// Whether a failed mint is worth the one fallback attempt on
+/// the other origin: it died loading bgutils or fetching the
+/// BotGuard challenge, the two stages CORS can refuse before
+/// any attestation exists. Later failures (a rejected token,
+/// a timeout) would fail the same way on either origin and
+/// are not retried, so the fallback never doubles a BotGuard
+/// run that already got past the network gates.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn cors_fallback_worthwhile(message: &str) -> bool {
+    message.starts_with("po-token/library-missing:")
+        || message.starts_with("po-token/challenge-failed:")
+}
+
+/// The error when both origins were refused: names both
+/// failures and the likely cause, so the caller can tell a
+/// CORS wall from a broken mint. Neither message can carry a
+/// URL or token (the bridge codes them, this module never
+/// echoes either), so both ride along verbatim.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn both_origins_refused(first: &str, second: &str) -> String {
+    format!(
+        "PO token minting was refused from both {} ({first}) and {} ({second}); the bridge's import/fetch is likely being rejected by CORS, and Tauri offers no session header rewrite to answer it",
+        MintPage::AppLocal.origin(),
+        MintPage::Data.origin(),
+    )
+}
+
+/// Why a proxied mint is refused on this platform, if it is.
+/// macOS without the opt-in `macos-proxy` feature would mint
+/// over the direct route while claiming the proxy's IP, so it
+/// refuses; every other platform applies `proxy_url` (or, on
+/// mobile, refuses minting outright before this matters).
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn proxy_refusal_for(macos_without_proxy_feature: bool, has_proxy: bool) -> Option<&'static str> {
+    (macos_without_proxy_feature && has_proxy).then_some(
+        "po-token/proxy-unsupported: a proxied PO token mint needs the shell's macos-proxy feature (macOS 14+) on macOS; refusing to attest the direct IP",
+    )
+}
+
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn proxy_refusal(has_proxy: bool) -> Option<&'static str> {
+    proxy_refusal_for(
+        cfg!(all(target_os = "macos", not(feature = "macos-proxy"))),
+        has_proxy,
+    )
+}
+
+/// Why mobile minting is refused, per platform. The renderer
+/// fallback this names is playing without a PO token
+/// (mint-from-attestation already resolves `null`); minting
+/// in the main window would run BotGuard in the user's
+/// session, which is the one thing this module exists to
+/// avoid, so it is never offered as the fallback.
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
+fn mobile_mint_refusal_for(os: &str) -> &'static str {
+    match os {
+        "android" => {
+            "po-token/unsupported-platform: Android WebView has no incognito mode, so no isolated mint session exists; play without a PO token"
+        }
+        _ => {
+            "po-token/unsupported-platform: no isolated mint window on this platform; play without a PO token"
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn mobile_mint_refusal() -> &'static str {
+    mobile_mint_refusal_for(if cfg!(target_os = "android") {
+        "android"
+    } else {
+        "ios"
+    })
 }
 
 /// Tauri's `proxy_url` accepts `http://` and `socks5://` only,
@@ -471,9 +642,16 @@ const BGUTILS_VERSION: &str = "4.0.3";
 const BGUTILS_KEYS: [&str; 3] = ["botguard", "utils", "webpo"];
 
 /// The shell's own bgutils-js URL for one module: the vendored
-/// bundle's app-local asset in the frontend dist.
+/// bundle's app-local asset in the frontend dist, spelled with
+/// this platform's app origin (`http://tauri.localhost` on
+/// Windows/Android) so the import from the app-local mint page
+/// is same-origin there too, not merely CORS-answered.
 fn default_bgutils_url(key: &str) -> String {
-    format!("tauri://localhost/bgutils/{key}.js")
+    if cfg!(any(windows, target_os = "android")) {
+        format!("http://tauri.localhost/bgutils/{key}.js")
+    } else {
+        format!("tauri://localhost/bgutils/{key}.js")
+    }
 }
 
 /// The canonical app-local asset URLs for one module, vendored
@@ -1023,9 +1201,42 @@ impl Host {
 
     /// Full BotGuard run in a fresh isolated window. The window is
     /// kept only while its attestation is live; a token pending
-    /// attestation discards it at once.
+    /// attestation discards it at once. A failure CORS can
+    /// explain (bgutils import or challenge fetch refused) is
+    /// retried exactly once on the other origin's page; see
+    /// [`mint_page_attempts`].
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn attest(&mut self, args: &GenerateArgs) -> Result<String, String> {
+        if let Some(refusal) = proxy_refusal(args.proxy_url.is_some()) {
+            return Err(refusal.to_string());
+        }
+        let attempts = mint_page_attempts(tauri::is_dev());
+        let mut first_failure: Option<String> = None;
+        for page in attempts {
+            match self.attest_on_page(args, *page) {
+                Ok(token) => return Ok(token),
+                Err(message) => {
+                    let fallback_left = first_failure.is_none() && attempts.len() > 1;
+                    if fallback_left && cors_fallback_worthwhile(&message) {
+                        first_failure = Some(message);
+                        continue;
+                    }
+                    return Err(match first_failure {
+                        Some(first) => both_origins_refused(&first, &message),
+                        None => message,
+                    });
+                }
+            }
+        }
+        // The attempt list is never empty and its last failure
+        // returns above; this is unreachable, not a silent mint.
+        Err("PO token minting did not run".to_string())
+    }
+
+    /// One attest attempt on one mint page, in a fresh isolated
+    /// window.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn attest_on_page(&mut self, args: &GenerateArgs, page: MintPage) -> Result<String, String> {
         let app_windows = usize::from(self.app_window_open());
         if !policy::can_attest(app_windows) {
             return Err("No app window needs a PO token".to_string());
@@ -1042,26 +1253,41 @@ impl Host {
         let data_dir = po_token_data_dir(&self.app)?;
         let _ = std::fs::remove_dir_all(&data_dir);
         std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
-        let url = tauri::Url::parse(policy::VIEW_DATA_URL).map_err(|e| e.to_string())?;
-        let mut builder = tauri::WebviewWindowBuilder::new(
-            &self.app,
-            WINDOW_LABEL,
-            tauri::WebviewUrl::External(url),
-        )
-        .title("")
-        .inner_size(
-            f64::from(policy::VIEW_WIDTH),
-            f64::from(policy::VIEW_HEIGHT),
-        )
-        .visible(false)
-        .focused(false)
-        .focusable(false)
-        .skip_taskbar(true)
-        .decorations(false)
-        .incognito(true)
-        .data_directory(data_dir)
-        .initialization_script(bridge_script())
-        .on_navigation(|url| navigation_allowed(url.as_str()));
+        let webview_url = match page {
+            MintPage::AppLocal => tauri::WebviewUrl::App("index.html".into()),
+            MintPage::Data => tauri::WebviewUrl::External(
+                tauri::Url::parse(policy::VIEW_DATA_URL).map_err(|e| e.to_string())?,
+            ),
+        };
+        let mut builder = tauri::WebviewWindowBuilder::new(&self.app, WINDOW_LABEL, webview_url)
+            .title("")
+            .inner_size(
+                f64::from(policy::VIEW_WIDTH),
+                f64::from(policy::VIEW_HEIGHT),
+            )
+            .visible(false)
+            .focused(false)
+            .focusable(false)
+            .skip_taskbar(true)
+            .decorations(false)
+            .incognito(true)
+            .data_directory(data_dir)
+            .initialization_script(bridge_script())
+            .on_navigation(|url| navigation_allowed(url.as_str()))
+            // App-local mint page: swap the dist index.html body
+            // for the blank mint page and drop the app CSP (the
+            // data page has none either; BotGuard's interpreter
+            // needs eval and https fetches the app CSP would
+            // shape differently) before any app code can run in
+            // this window. Every other asset, bgutils included,
+            // is served untouched. Only the tauri protocol
+            // reaches this handler, so the data page is unaffected.
+            .on_web_resource_request(|request, response| {
+                if is_mint_page_request(request.uri().path()) {
+                    *response.body_mut() = std::borrow::Cow::Borrowed(MINT_PAGE_HTML.as_bytes());
+                    response.headers_mut().remove("Content-Security-Policy");
+                }
+            });
         if let Some(proxy_url) = &args.proxy_url {
             let proxy = tauri::Url::parse(proxy_url).map_err(|e| e.to_string())?;
             builder = builder.proxy_url(proxy);
@@ -1121,7 +1347,7 @@ impl Host {
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn attest(&mut self, _args: &GenerateArgs) -> Result<String, String> {
-        Err("PO token minting needs the desktop isolated webview".to_string())
+        Err(mobile_mint_refusal().to_string())
     }
 
     /// Polls until the bridge initialization script has run in
@@ -1251,21 +1477,33 @@ pub async fn po_token_generate(
         bgutils_urls,
         proxy_url,
     )?;
-    let (reply, receiver) = std::sync::mpsc::channel();
-    state.enqueue(
-        &app,
-        Job::Generate {
-            args: Box::new(args),
-            reply,
-        },
-    )?;
-    tauri::async_runtime::spawn_blocking(move || {
-        receiver
-            .recv()
-            .map_err(|_| "PO token worker is gone".to_string())?
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    // No isolated mint session exists on mobile; refuse at
+    // once instead of queueing behind a worker that can only
+    // refuse too. The renderer's fallback is tokenless
+    // playback (see `mobile_mint_refusal_for`).
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (&app, &state, &args);
+        return Err(mobile_mint_refusal().to_string());
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let (reply, receiver) = std::sync::mpsc::channel();
+        state.enqueue(
+            &app,
+            Job::Generate {
+                args: Box::new(args),
+                reply,
+            },
+        )?;
+        tauri::async_runtime::spawn_blocking(move || {
+            receiver
+                .recv()
+                .map_err(|_| "PO token worker is gone".to_string())?
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
 }
 
 /// Mints from the current attestation without a BotGuard run;
@@ -1545,9 +1783,87 @@ mod tests {
         assert!(!navigation_allowed(
             "data:text/html,<script>evil()</script>"
         ));
+        // The app-local mint page is allowed in both origin
+        // spellings, exactly; no other app path is a navigation
+        // target, and lookalikes stay denied.
+        assert!(navigation_allowed("tauri://localhost/index.html"));
+        assert!(navigation_allowed("http://tauri.localhost/index.html"));
+        assert!(!navigation_allowed("tauri://localhost/"));
+        assert!(!navigation_allowed("tauri://localhost/bgutils/botguard.js"));
+        assert!(!navigation_allowed("tauri://localhost/index.html?x=1"));
+        assert!(!navigation_allowed("https://tauri.localhost/index.html"));
         assert!(!navigation_allowed("https://www.youtube.com/"));
         assert!(!navigation_allowed("https://example.invalid/"));
         assert!(!navigation_allowed("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn mint_page_fallback_is_one_bounded_retry() {
+        // Production: app-local first, data page once. Dev:
+        // data page only, so the dev server's real app UI can
+        // never load into the mint window.
+        assert_eq!(
+            mint_page_attempts(false),
+            &[MintPage::AppLocal, MintPage::Data]
+        );
+        assert_eq!(mint_page_attempts(true), &[MintPage::Data]);
+        // Only the stages CORS can refuse before an attestation
+        // exists earn the fallback; a later failure is not
+        // retried into a second BotGuard run.
+        assert!(cors_fallback_worthwhile(
+            "po-token/library-missing: Could not load bgutils-js"
+        ));
+        assert!(cors_fallback_worthwhile(
+            "po-token/challenge-failed: Failed to get BotGuard challenge"
+        ));
+        assert!(!cors_fallback_worthwhile(
+            "po-token/mint-failed: Could not get integrity token"
+        ));
+        assert!(!cors_fallback_worthwhile(
+            "PO token generation timed out after 30000ms"
+        ));
+        assert!(!cors_fallback_worthwhile("PO token queue is full"));
+        // A double refusal names both origins and keeps both
+        // coded causes, without inventing a URL or token.
+        let refused = both_origins_refused(
+            "po-token/library-missing: Could not load bgutils-js",
+            "po-token/challenge-failed: Failed to get BotGuard challenge",
+        );
+        assert!(refused.contains("app-local origin"), "{refused}");
+        assert!(refused.contains("data-page (null) origin"), "{refused}");
+        assert!(refused.contains("library-missing"), "{refused}");
+        assert!(refused.contains("challenge-failed"), "{refused}");
+        assert!(refused.contains("CORS"), "{refused}");
+        // The resource handler swaps only the exact mint page
+        // asset; bgutils loads pass through untouched, and the
+        // swapped-in page carries no script of its own.
+        assert!(is_mint_page_request("/index.html"));
+        assert!(!is_mint_page_request("/bgutils/botguard.js"));
+        assert!(!is_mint_page_request("/"));
+        assert!(!is_mint_page_request("/index.html/extra"));
+        assert!(!MINT_PAGE_HTML.contains("<script"));
+    }
+
+    #[test]
+    fn platform_refusals_are_honest_and_coded() {
+        // macOS without the opt-in feature refuses a proxied
+        // mint rather than attesting the direct IP; unproxied
+        // macOS and proxied elsewhere proceed.
+        assert!(proxy_refusal_for(true, true)
+            .expect("refused")
+            .starts_with("po-token/proxy-unsupported:"));
+        assert_eq!(proxy_refusal_for(true, false), None);
+        assert_eq!(proxy_refusal_for(false, true), None);
+        // Android names the missing incognito session and the
+        // tokenless fallback; neither mobile refusal offers
+        // minting in the main window.
+        let android = mobile_mint_refusal_for("android");
+        assert!(android.starts_with("po-token/unsupported-platform:"));
+        assert!(android.contains("incognito"), "{android}");
+        assert!(android.contains("without a PO token"), "{android}");
+        let ios = mobile_mint_refusal_for("ios");
+        assert!(ios.starts_with("po-token/unsupported-platform:"));
+        assert!(ios.contains("without a PO token"), "{ios}");
     }
 
     #[test]

@@ -9,7 +9,7 @@
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -1783,9 +1783,11 @@ test('loadSabr host injection: window.OpenTubeXHost distinct from globalThis', a
 // A status-2 (attestation pending) answer that still carries the
 // segment used to be dropped, so the host never knew to mint a fresh
 // PO token before media is withheld. Now it reaches onSabrEvent and
-// the player event stream, deduped by status change, with no URL or
-// token in the detail; cleanup aborts in-flight segment requests.
-test('loadSabr attestation events, dedupe, cleanup aborts in-flight', async () => {
+// the player event stream on every status-2/3 answer (deduping by
+// status stranded the session at 2 when the first minted token was
+// still pending), with no URL or token in the detail; cleanup
+// aborts in-flight segment requests.
+test('loadSabr attestation events, no dedupe at 2/3, cleanup aborts', async () => {
   const format = { itag: 248, lastModified: '1700000000000' }
   const manifest = {
     scheme: 'sabr0', duration: 12, segmentDurationSec: 6,
@@ -1818,10 +1820,11 @@ test('loadSabr attestation events, dedupe, cleanup aborts in-flight', async () =
       const response = await plugin(uri(seq), {}, 1).promise
       assert.deepEqual([...new Uint8Array(response.data)], [seq])
     }
-    // One event per status change (2, 3, 1), not per segment.
+    // Status 2 repeats per answer (each is a mint cue about the
+    // current token); 3 and the return to 1 follow.
     assert.deepEqual(sabrEvents.map(([type]) => type), [
-      'sabr:attestation-pending', 'sabr:attestation-required',
-      'sabr:stream-protection'
+      'sabr:attestation-pending', 'sabr:attestation-pending',
+      'sabr:attestation-required', 'sabr:stream-protection'
     ])
     assert.deepEqual(sabrEvents[0][1], {
       scheme: 'sabr0', formatId: '248-1700000000000-', isInit: false,
@@ -1829,7 +1832,7 @@ test('loadSabr attestation events, dedupe, cleanup aborts in-flight', async () =
       streamProtectionMaxRetries: 5, attestationPending: true,
       attestationRequired: false
     })
-    assert.equal(sabrEvents[1][1].attestationRequired, true)
+    assert.equal(sabrEvents[2][1].attestationRequired, true)
     assert.ok(!JSON.stringify(sabrEvents).includes('example.invalid'))
     assert.ok(!JSON.stringify(sabrEvents).includes('mock-token'))
     // The same events ride the player event stream Rust reads.
@@ -1848,16 +1851,23 @@ test('loadSabr attestation events, dedupe, cleanup aborts in-flight', async () =
   assert.equal(parseSabrUmpResponse(new Uint8Array(protection(2, 7)))
     .streamProtectionMaxRetries, 7)
 
-  // Redirect/reload/error/backoff with no segment: event first, then
-  // the honest operation-failed rejection.
+  // Redirect-only answers retry inside the operation (bounded):
+  // the host hook is re-called per round, each round emits, and
+  // only the exhausted budget rejects operation-failed.
   const sessionEvents = []
+  let redirectCalls = 0
   const redirectOnly = createSabrSchemePlugin(sabrData, {
     onSabrEvent: (type, detail) => sessionEvents.push([type, detail]),
-    umpRequest: async () => new Uint8Array(umpPart(43, [10, 3, 120, 121, 122]))
+    umpRequest: async () => {
+      redirectCalls++
+      return new Uint8Array(umpPart(43, [10, 3, 120, 121, 122]))
+    }
   })
   await rejectsWithCode(redirectOnly(uri(1), {}, 1).promise,
     'player/operation-failed')
-  assert.deepEqual(sessionEvents.map(([type]) => type), ['sabr:redirect'])
+  assert.equal(redirectCalls, 7) // first POST + 6 session retries
+  assert.deepEqual(sessionEvents.map(([type]) => type),
+    Array(7).fill('sabr:redirect'))
   assert.ok(!JSON.stringify(sessionEvents).includes('xyz'))
 
   // Cleanup aborts an in-flight segment request: the host signal
@@ -1913,6 +1923,163 @@ test('loadSabr attestation events, dedupe, cleanup aborts in-flight', async () =
   await new Promise(resolve => setTimeout(resolve, 10))
   buffering.cleanup()
   await rejectsWithCode(bufferingPending.promise, 'player/operation-failed')
+})
+
+
+// Attestation completion + session retries, mock UMP only: a token
+// minted after status 2 reaches the live plugin (updateSabrData /
+// send updateSabrData) without a reload, segment-less backoff /
+// redirect / context answers retry inside the operation after the
+// backoff elapses, a reload answer aborts peers and fails later
+// requests fast, and cleanup cancels a backoff wait. No real SABR
+// session or playback is proven.
+test('loadSabr session retry, token update, reload fail-fast, cleanup in backoff', async () => {
+  const format = { itag: 248, lastModified: '1700000000000' }
+  const manifest = {
+    scheme: 'sabr0', duration: 12, segmentDurationSec: 6,
+    formats: [{
+      ...format, mimeType: 'video/webm; codecs="vp9"', bitrate: 2500000,
+      width: 1920, height: 1080, initRange: { start: 0, end: 3 },
+      indexRange: { start: 4, end: 5 }
+    }],
+    captions: []
+  }
+  const sabrData = {
+    scheme: 'sabr0', url: 'https://example.invalid/sabr?cpn=mock-cpn',
+    poToken: 'old-token', ustreamerConfig: 'mock-ustreamer-config'
+  }
+  const uri = seq => `sabr0://video?formatId=248-1700000000000-&sq=${seq}` +
+    `&startTimeMs=${(seq - 1) * 6000}`
+  const protection = status => {
+    const payload = []
+    protoField(payload, 1, status)
+    protoField(payload, 2, 5)
+    return umpPart(58, payload)
+  }
+  const backoff = ms => {
+    const payload = []
+    protoField(payload, 4, ms)
+    return umpPart(35, payload)
+  }
+  const segment = (seq, byte) =>
+    umpSegment(1, format, { sequence: seq, data: [byte] })
+
+  // Backoff, then redirect, then context update, then the segment:
+  // one Shaka operation, four host POSTs, retryAttempt counting up,
+  // and the token updated during the backoff rides the retry.
+  const seen = []
+  const answers = [
+    () => new Uint8Array([...protection(2), ...backoff(15)]),
+    () => new Uint8Array(umpPart(43, [10, 3, 120, 121, 122])),
+    () => new Uint8Array(umpPart(57, [8, 1])),
+    request => new Uint8Array([
+      ...protection(1), ...segment(request.sequenceNumber, 9)])
+  ]
+  const sabrEvents = []
+  await withMockPlayer({}, async ({ player, calls }) => {
+    attachPlayer(player)
+    try {
+      await player.loadSabr(manifest, { sabrData })
+      const plugin = calls.schemes.get('sabr0')
+      const pending = plugin(uri(1), {}, 1).promise
+      // The mint lands while the backoff wait runs.
+      await new Promise(resolve => setTimeout(resolve, 5))
+      assert.equal(await send(JSON.stringify(
+        { type: 'updateSabrData', poToken: 'fresh-token' })), true)
+      const response = await pending
+      assert.deepEqual([...new Uint8Array(response.data)], [9])
+      assert.deepEqual(seen.map(r => r.retryAttempt), [0, 1, 2, 3])
+      assert.equal(seen[0].poToken, 'old-token')
+      assert.equal(seen[1].poToken, 'fresh-token')
+      assert.equal(seen[3].sabrData.poToken, 'fresh-token')
+      assert.deepEqual(sabrEvents.map(([type]) => type), [
+        'sabr:attestation-pending', 'sabr:backoff', 'sabr:redirect',
+        'sabr:stream-protection'
+      ])
+      // Validation: empty patch and bad types reject coded; a patch
+      // with no SABR stream loaded reports false, not success.
+      await rejectsWithCode(send('{"type":"updateSabrData"}'),
+        'bridge/invalid-argument')
+      await rejectsWithCode(
+        send('{"type":"updateSabrData","poToken":3}'),
+        'bridge/invalid-argument')
+      assert.throws(() => player.updateSabrData(null),
+        error => error.code === 'player/invalid-argument')
+      await player.unload()
+      assert.equal(player.updateSabrData({ poToken: 'late' }), false)
+      await player.destroy()
+    } finally {
+      attachPlayer(null)
+    }
+  }, {
+    onSabrEvent: (type, detail) => sabrEvents.push([type, detail]),
+    sabrUmpRequest: async request => {
+      seen.push(request)
+      return answers[seen.length - 1](request)
+    }
+  })
+
+  // Backoff past the wait budget: the budget remainder is spent,
+  // then the rejection stands without another POST inside the
+  // backoff window.
+  let budgetCalls = 0
+  const withheld = createSabrSchemePlugin(sabrData, {
+    sessionRetryBudgetMs: 20,
+    umpRequest: async () => {
+      budgetCalls++
+      return new Uint8Array([...protection(2), ...backoff(60_000)])
+    }
+  })
+  const started = Date.now()
+  await assert.rejects(withheld(uri(1), {}, 1).promise,
+    error => error.code === 'player/operation-failed' &&
+      error.message.includes('backoff 60000 ms'))
+  assert.equal(budgetCalls, 1)
+  assert.ok(Date.now() - started >= 15, 'waited the budget remainder')
+  assert.ok(Date.now() - started < 5000, 'did not wait the full backoff')
+
+  // Reload: peers abort, later requests fail fast with no host
+  // POST, and a token update does not revive the dead session.
+  let reloadCalls = 0
+  const reloading = createSabrSchemePlugin(sabrData, {
+    umpRequest: request => {
+      reloadCalls++
+      return request.sequenceNumber === 1
+        ? Promise.resolve(new Uint8Array(umpPart(46, [8, 1])))
+        : new Promise(() => {})
+    }
+  })
+  const peer = reloading(uri(2), {}, 1)
+  await assert.rejects(reloading(uri(1), {}, 1).promise,
+    error => error.code === 'player/operation-failed' &&
+      error.message.includes('RELOAD_PLAYER_RESPONSE'))
+  await rejectsWithCode(peer.promise, 'player/operation-failed')
+  assert.equal(reloading.updateSabrData({ poToken: 'fresh-token' }), true)
+  await assert.rejects(reloading(uri(3), {}, 1).promise,
+    error => error.message.includes('reload already requested'))
+  assert.equal(reloadCalls, 2)
+  reloading.cleanup()
+  assert.equal(reloading.updateSabrData({ poToken: 'x' }), false)
+  assert.throws(() => createSabrSchemePlugin(sabrData, {})
+    .updateSabrData({ scheme: 'other' }),
+  error => error.code === 'player/invalid-argument')
+
+  // Cleanup during a backoff wait cancels the operation at once.
+  const waiting = createSabrSchemePlugin(sabrData, {
+    umpRequest: async () => new Uint8Array(backoff(60_000)),
+    sessionRetryBudgetMs: 60_000
+  })
+  const waitingPending = waiting(uri(1), {}, 1)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  waiting.cleanup()
+  await rejectsWithCode(waitingPending.promise, 'player/operation-failed')
+
+  // Parsed session flags ride parseSabrUmpResponse plainly.
+  const parsed = parseSabrUmpResponse(new Uint8Array(
+    [...backoff(250), ...umpPart(57, [8, 1])]))
+  assert.equal(parsed.nextRequestPolicy, true)
+  assert.equal(parsed.backoffTimeMs, 250)
+  assert.equal(parsed.contextUpdate, true)
 })
 
 test('emitEvent: type cannot be overridden by detail', () => {
@@ -3416,4 +3583,32 @@ test('autoplay countdown: tick, complete, cancel paths, cleanup', async t => {
       t.mock.timers.reset()
     }
   })
+})
+
+// desktop-session.sh is the packaged-desktop mint + SABR session:
+// its --dry-run plan and the console snippet it generates are the
+// contract a human run follows. The plan must stay anonymous,
+// manual-pending, and build dist before shell; the snippet must
+// record sabr:* events with streamProtectionStatus and never claim
+// a pass. Neither proves a live session happened.
+test('desktop session: dry-run plan and console snippet stay honest', () => {
+  const dir = dirname(fileURLToPath(import.meta.url))
+  const run = spawnSync('sh', [join(dir, 'desktop-session.sh'), '--dry-run'], {
+    encoding: 'utf8'
+  })
+  assert.equal(run.status, 0, run.stderr)
+  assert.match(run.stdout, /anonymous, no sign-in/)
+  assert.match(run.stdout, /build-dist\.sh --verify/)
+  assert.match(run.stdout, /manual-pending/)
+  assert.ok(!/passed: true/.test(run.stdout))
+  const bad = spawnSync('sh', [join(dir, 'desktop-session.sh'), '--dry-run', 'nope'], {
+    encoding: 'utf8'
+  })
+  assert.equal(bad.status, 2)
+  const snippet = readFileSync(join(dir, 'desktop-session-console.js'), 'utf8')
+  assert.match(snippet, /sabr:/)
+  assert.match(snippet, /streamProtectionStatus/)
+  assert.match(snippet, /data-sabr-status/)
+  assert.match(snippet, /passed: false/)
+  assert.match(snippet, /__VIDEO_ID__/)
 })

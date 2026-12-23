@@ -20,6 +20,18 @@ description = "Tauri 2 shell for the OpenTubeX Rust migration"
 name = "opentubex_shell_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+# Opt-in, off by default: makes WebviewWindowBuilder::proxy_url
+# take effect on macOS (src/po_token.rs, and the main window in
+# src/lib.rs). wry's macOS proxy calls nw_proxy_config_create_*
+# (macOS 14+) with no runtime version guard, and tauri.conf.json
+# sets no macOS minimumSystemVersion, so enabling this by
+# default could crash a pre-14 Mac that sets a proxy. Enable it
+# only together with a macOS 14 bundle floor; until then
+# po_token.rs refuses a proxied mint on macOS instead of
+# attesting the direct IP.
+[features]
+macos-proxy = ["tauri/macos-proxy"]
+
 [dependencies]
 tauri = { version = "2", features = [] }
 opentubex-core = { path = "../crates/opentubex-core" }

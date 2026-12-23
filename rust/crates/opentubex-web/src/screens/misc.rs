@@ -4394,10 +4394,14 @@ pub fn WatchShell(
                     None,
                     Box::new(move |result| {
                         let now = leptos::web_sys::js_sys::Date::now().max(0.0) as u64;
+                        let mut commands = Vec::new();
                         player.update(|player| match &result {
-                            Ok(token) => player.sabr_mint_result(Some(token), now, None),
+                            Ok(token) => commands = player.sabr_mint_result(Some(token), now, None),
                             Err(_) => player.sabr_mint_failed(now),
                         });
+                        for command in &commands {
+                            crate::player::bridge::dispatch(command);
+                        }
                     }),
                 );
                 continue;

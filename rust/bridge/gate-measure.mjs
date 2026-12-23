@@ -1,0 +1,162 @@
+// Load comparison for the phone browser gate: new dist vs old build.
+//
+//   node rust/bridge/gate-measure.mjs \
+//     --new http://127.0.0.1:8765/rust/crates/opentubex-web/dist/ \
+//     --old https://yt.nazuaf.com/ [--runs 5] [--out gate-load.json]
+//
+// This measures, it does not judge: Node fetch from this machine is
+// not a phone browser (no rendering, no WASM compile, no radio), so
+// the JSON always carries "passed": false and a caveat. It exists so
+// the gate session records numbers from the same script and network
+// instead of a claim. For a fair pair serve both builds the same way
+// (same host/network); different origins are flagged, not hidden.
+// Exit code is nonzero when any fetch failed, so a dead build cannot
+// look fast by returning nothing.
+
+import { writeFile } from 'node:fs/promises'
+import { pathToFileURL } from 'node:url'
+
+const MAX_ASSETS = 200
+const CONCURRENCY = 6
+
+export function assetUrls(html, pageUrl) {
+  const urls = new Set()
+  // src/href on load tags, plus quoted relative .js/.css/.wasm/.json
+  // paths: the dist index boots via an inline module
+  // (import './opentubex-web.js'; init('./opentubex-web_bg.wasm')),
+  // and missing the wasm would understate the new build by ~5 MB.
+  const refs = [
+    ...html.matchAll(/<(?:script|link|img|source)\b[^>]*?(?:src|href)\s*=\s*["']([^"']+)["']/gi),
+    ...html.matchAll(/["'](\.\/[^"']+\.(?:js|css|wasm|json))["']/gi)
+  ]
+  for (const match of refs) {
+    let url
+    try { url = new URL(match[1], pageUrl) } catch { continue }
+    if (url.origin !== new URL(pageUrl).origin) continue
+    if (!/^https?:$/.test(url.protocol)) continue
+    url.hash = ''
+    urls.add(url.href)
+    if (urls.size >= MAX_ASSETS) break
+  }
+  return [...urls]
+}
+
+export function median(values) {
+  const sorted = [...values].sort((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+}
+
+async function fetchBytes(url, fetchImpl, keepBody = false) {
+  const start = performance.now()
+  const response = await fetchImpl(url, { cache: 'no-store' })
+  const headersMs = performance.now() - start
+  const body = await response.arrayBuffer()
+  return {
+    url, status: response.status, bytes: body.byteLength,
+    ...(keepBody ? { body } : {}),
+    headersMs: Math.round(headersMs),
+    totalMs: Math.round(performance.now() - start)
+  }
+}
+
+export async function measureOnce(pageUrl, fetchImpl = fetch) {
+  const start = performance.now()
+  const page = await fetchBytes(pageUrl, fetchImpl, true)
+  const failures = page.status === 200 ? [] : [page]
+  let assets = []
+  if (page.status === 200) {
+    const html = new TextDecoder().decode(page.body)
+    const queue = assetUrls(html, pageUrl).filter(url => url !== pageUrl)
+    const results = []
+    let next = 0
+    await Promise.all(Array.from(
+      { length: Math.min(CONCURRENCY, queue.length) }, async () => {
+        while (next < queue.length) results.push(await fetchBytes(queue[next++], fetchImpl))
+      }))
+    assets = results.sort((a, b) => a.url.localeCompare(b.url))
+    failures.push(...assets.filter(asset => asset.status !== 200))
+  }
+  return {
+    pageUrl,
+    totalMs: Math.round(performance.now() - start),
+    html: { status: page.status, bytes: page.bytes, headersMs: page.headersMs },
+    assetCount: assets.length,
+    assetBytes: assets.reduce((sum, asset) => sum + asset.bytes, 0),
+    totalBytes: page.bytes + assets.reduce((sum, asset) => sum + asset.bytes, 0),
+    failures: failures.map(({ url, status }) => ({ url, status }))
+  }
+}
+
+export async function compareLoads({ newUrl, oldUrl, runs = 5, fetchImpl = fetch }) {
+  if (!Number.isInteger(runs) || runs < 1 || runs > 20) {
+    throw new Error('--runs must be an integer 1..20')
+  }
+  const samples = { new: [], old: [] }
+  for (let run = 0; run < runs; run++) {
+    // Alternate order each run so a warming network/server does not
+    // systematically favour whichever build goes second.
+    const order = run % 2
+      ? [['old', oldUrl], ['new', newUrl]]
+      : [['new', newUrl], ['old', oldUrl]]
+    for (const [label, url] of order) samples[label].push(await measureOnce(url, fetchImpl))
+  }
+  const summarize = list => ({
+    runs: list,
+    medianTotalMs: median(list.map(run => run.totalMs)),
+    medianTotalBytes: median(list.map(run => run.totalBytes)),
+    failures: list.flatMap(run => run.failures)
+  })
+  const summary = { new: summarize(samples.new), old: summarize(samples.old) }
+  const sameOrigin = new URL(newUrl).origin === new URL(oldUrl).origin
+  return {
+    schemaVersion: 1,
+    kind: 'opentubex-gate-load-comparison',
+    generatedAt: new Date().toISOString(),
+    // A measurement is evidence for the gate, never the gate itself.
+    passed: false,
+    verdict: 'measured-manual-pending',
+    caveat: 'Node fetch from this machine: HTML + same-origin assets ' +
+      'only, no rendering/WASM compile/phone radio. Compare medians ' +
+      'only when both builds were served the same way; the phone ' +
+      'session still decides.',
+    sameOrigin,
+    ...(sameOrigin ? {} : {
+      warning: 'new and old are different origins: network/host ' +
+        'differences are inside these numbers'
+    }),
+    newUrl, oldUrl, runs,
+    ...summary,
+    deltaMedianTotalMs: summary.new.medianTotalMs - summary.old.medianTotalMs,
+    deltaMedianTotalBytes: summary.new.medianTotalBytes - summary.old.medianTotalBytes
+  }
+}
+
+function parseArgs(argv) {
+  const args = {}
+  for (let i = 0; i < argv.length; i += 2) {
+    if (!argv[i]?.startsWith('--') || argv[i + 1] === undefined) {
+      throw new Error('usage: gate-measure.mjs --new <url> --old <url> [--runs 5] [--out file.json]')
+    }
+    args[argv[i].slice(2)] = argv[i + 1]
+  }
+  if (!args.new || !args.old) throw new Error('--new and --old URLs are required')
+  return args
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    const args = parseArgs(process.argv.slice(2))
+    const report = await compareLoads({
+      newUrl: args.new, oldUrl: args.old,
+      runs: args.runs === undefined ? 5 : Number(args.runs)
+    })
+    const json = JSON.stringify(report, null, 2)
+    if (args.out) await writeFile(args.out, json + '\n')
+    console.log(json)
+    if (report.new.failures.length || report.old.failures.length) process.exitCode = 1
+  } catch (error) {
+    console.error(`gate-measure: ${error.message}`)
+    process.exitCode = 2
+  }
+}
