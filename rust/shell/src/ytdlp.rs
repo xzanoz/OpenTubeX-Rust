@@ -680,9 +680,7 @@ fn is_executable_file(path: &Path) -> bool {
         metadata.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
-    {
-        true
-    }
+    metadata.is_file()
 }
 
 /// Finds a bare binary name on `PATH`, like `execFile` does: the
