@@ -43,8 +43,10 @@
 //! the PO mint (`po_token_generate` in the shell, the bridge
 //! `mintPoToken` on the plain web) and `tray_cancel_closing`,
 //! so neither is a P0 any more. What remains, ranked P0-P3
-//! in `NEXT_GAPS`: the SABR mint has no shipped inputs (no
-//! bgutils-js source is injected or bundled, and nothing
+//! in `NEXT_GAPS`: the SABR mint still lacks shipped inputs
+//! (the scanned bgutils-js 4.0.3 bundle is vendored and the
+//! shell defaults to its app-local dist assets, but no
+//! bgutilsUrls source reaches the renderer, and nothing
 //! fetches the watch page's attestation data, so the
 //! `/att/get` fallback in the bridge is unreachable in a
 //! shipped build), the plain web has no `sabrUmpRequest`
@@ -484,14 +486,18 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      renderer_injection_script injects only \
                      the Innertube client version, \
                      sabrUmpRequest, and the context-menu \
-                     hook, dist bundles no bgutils-js (only \
-                     player-bridge.js and shaka-player.js), \
-                     and no settings screen writes the \
+                     hook and no settings screen writes the \
                      carrier, so BgutilsUrls::new fails and \
                      sabr_mint_request stays None unless a \
-                     build or user configures all three \
-                     https/app-local URLs by hand (validated \
-                     in po_token.rs and player.rs). (2) \
+                     build or user configures all three URLs \
+                     by hand (validated in po_token.rs and \
+                     player.rs). The bundle itself now ships: \
+                     scanned bgutils-js 4.0.3 is vendored at \
+                     rust/bridge/vendor/bgutils-js-4.0.3/, \
+                     build-dist.sh copies it to dist/bgutils/, \
+                     and po_token.rs defaults and restricts \
+                     the minting window to those app-local \
+                     assets (remote URLs refused). (2) \
                      Attestation /att/get: the bridge port \
                      keeps Electron's shape, requiring \
                      initialAttestationData.R and ytConfig \
@@ -539,9 +545,10 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      session, referer/CORS header rewrite, \
                      or copied user agent.",
         status: ParityStatus::Partial,
-        next_step: "P0: ship a bgutils-js source (bundle the \
-                    three subpath builds into dist and inject \
-                    window.OpenTubeXHost.bgutilsUrls from \
+        next_step: "P0: give the renderer the shipped \
+                    bgutils-js source (inject \
+                    window.OpenTubeXHost.bgutilsUrls with the \
+                    app-local dist/bgutils assets from \
                     lib.rs, or a settings screen for the \
                     carrier) and fetch the watch page's \
                     ytAtN/ytcfg so initialAttestationData \
@@ -670,7 +677,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// the mint is its missing inputs, named below.
 pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P0", "Innertube and SABR data path",
-     "bgutilsUrls has no shipped source: renderer_injection_script in rust/shell/src/lib.rs injects no window.OpenTubeXHost.bgutilsUrls, rust/crates/opentubex-web/dist bundles no bgutils-js, and no settings screen writes the carrier app.rs bgutils_urls_config reads, so sabr_mint_request stays None and no mint is requested in a shipped build."),
+     "bgutilsUrls reaches no renderer: the scanned bgutils-js 4.0.3 bundle ships in dist/bgutils/ and po_token.rs defaults the minting window to its app-local assets, but renderer_injection_script in rust/shell/src/lib.rs injects no window.OpenTubeXHost.bgutilsUrls and no settings screen writes the carrier app.rs bgutils_urls_config reads, so sabr_mint_request stays None and no mint is requested in a shipped build."),
     ("P0", "Innertube and SABR data path",
      "initialAttestationData/ytConfig have no fetcher: innertube_player_document in rust/crates/opentubex-web/src/data.rs only passes through raw-carried fields a bare /player answer lacks, so the bridge youtubei/v1/att/get fallback (rust/bridge/player-bridge.js mintPoToken) is unreachable and no attestation ever reaches the mint."),
     ("P0", "Innertube and SABR data path",

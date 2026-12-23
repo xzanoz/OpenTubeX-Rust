@@ -4232,10 +4232,17 @@ pub fn next_in_queue<'a>(queue: &'a [VideoRow], current_id: &str) -> Option<&'a 
 
 /// Builds the player for one watch page and the commands that start
 /// it: queue, load, then the per-video format/caption/segment lists
-/// (`load` clears them, so they are refilled after it).
+/// (`load` clears them, so they are refilled after it). `ump_host`
+/// is the probed `window.OpenTubeXHost.sabrUmpRequest` hook (the
+/// shell injects it before the page runs; the plain web has none):
+/// a SABR document only becomes a `loadSabr` when the hook can
+/// serve its segment requests, otherwise it falls back to a
+/// direct/manifest stream or an honest error state, never a SABR
+/// load doomed at its first segment.
 pub fn watch_player(
     info: &WatchInfo,
     queue: &[VideoRow],
+    ump_host: crate::player::SabrUmpHost,
 ) -> (crate::player::Player, Vec<crate::player::BridgeCommand>) {
     let mut player = crate::player::Player::new();
     player.set_queue(
@@ -4253,16 +4260,16 @@ pub fn watch_player(
         Vec::new()
     } else if let Some(doc) = &info.playback_doc {
         // SABR document: resolve it to a source (SABR manifest
-        // first, direct/manifest fallback inside) so the bridge
-        // receives `loadSabr` and the player holds the SABR
-        // session its tick/status read. The bridge itself
-        // registers the manifest parser + scheme plugin, so the
-        // host side counts as present; segment requests still
-        // reject honestly there when no UMP hook is injected.
-        // A document that resolves to nothing falls back to a
-        // plain manifest load when one exists, else the error
-        // state `load_from_innertube` set stands.
-        match player.load_from_innertube(&info.video_id, doc, true, 0.0, true) {
+        // first when the UMP hook is present, direct/manifest
+        // fallback inside) so the bridge receives `loadSabr` and
+        // the player holds the SABR session its tick/status read.
+        // On the plain web there is no hook, so SABR is not
+        // chosen at all: a playable fallback loads instead, and
+        // with none the error state `load_from_innertube` set
+        // (no host callback, nothing sent) stands. A document
+        // that resolves to nothing also falls back to a plain
+        // manifest load when one exists outside the document.
+        match player.load_from_innertube(&info.video_id, doc, ump_host, 0.0, true) {
             Ok(commands) => commands,
             Err(_) if info.manifest_src.is_some() => {
                 player.load(&info.video_id, info.manifest_src.clone(), 0.0, true)
@@ -4342,7 +4349,14 @@ pub fn WatchShell(
 ) -> impl IntoView {
     use crate::player::{BridgeCommand, PlayerState};
 
-    let (mut initial_player, initial_commands) = watch_player(&info, &queue);
+    // Probed fresh for this mount: the shell's initialization
+    // script injects the hook before the page runs, the plain
+    // web probes absent and gets the fallback/error path.
+    #[cfg(target_arch = "wasm32")]
+    let ump_host = crate::player::bridge::sabr_ump_host();
+    #[cfg(not(target_arch = "wasm32"))]
+    let ump_host = crate::player::SabrUmpHost::Absent;
+    let (mut initial_player, initial_commands) = watch_player(&info, &queue, ump_host);
     initial_player.autoplay_next = autoplay_next;
     initial_player.autoplay_interval_secs = autoplay_interval_secs;
     let player = RwSignal::new(initial_player);
@@ -5990,7 +6004,8 @@ mod tests {
         .iter()
         .map(VideoRow::from_value)
         .collect();
-        let (mut player, commands) = watch_player(&info, &queue);
+        let (mut player, commands) =
+            watch_player(&info, &queue, crate::player::SabrUmpHost::Absent);
         assert_eq!(
             commands,
             [BridgeCommand::Load {
@@ -6021,7 +6036,11 @@ mod tests {
         ));
 
         // No video id: nothing loads.
-        let (player, commands) = watch_player(&WatchInfo::default(), &[]);
+        let (player, commands) = watch_player(
+            &WatchInfo::default(),
+            &[],
+            crate::player::SabrUmpHost::Absent,
+        );
         assert_eq!(player.state, PlayerState::Idle);
         assert!(commands.is_empty());
     }
@@ -6056,7 +6075,7 @@ mod tests {
         }));
         assert!(info.manifest_src.is_none());
         assert!(info.playback_doc.is_some());
-        let (player, commands) = watch_player(&info, &[]);
+        let (player, commands) = watch_player(&info, &[], crate::player::SabrUmpHost::Present);
         assert_eq!(player.state, PlayerState::Loading);
         assert!(player.sabr_session.is_some());
         assert!(player.source.as_ref().is_some_and(|s| s.is_sabr()));
@@ -6086,7 +6105,7 @@ mod tests {
             "dashUrl": "https://example.com/manifest.mpd",
             "adaptiveFormats": [{ "itag": 140, "mimeType": "audio/mp4" }]
         }));
-        let (player, commands) = watch_player(&info, &[]);
+        let (player, commands) = watch_player(&info, &[], crate::player::SabrUmpHost::Present);
         assert_eq!(player.state, PlayerState::Loading);
         assert!(player.sabr_session.is_none());
         assert!(matches!(
@@ -6096,6 +6115,96 @@ mod tests {
                 ..
             }] if url == "https://example.com/manifest.mpd"
         ));
+    }
+
+    #[test]
+    fn watch_player_plain_web_without_ump_hook_falls_back_or_errors() {
+        use crate::player::{BridgeCommand, PlayerState, SabrUmpHost};
+        // A complete SABR document (the shape above) on the plain
+        // web: no shell injected the UMP hook, so no `loadSabr`
+        // may be issued for segment requests nobody can serve.
+        let sabr_doc = |extra: serde_json::Value| {
+            let mut doc = json!({
+                "videoId": "v1", "lengthSeconds": 100,
+                "serverAbrStreamingUrl": "https://rr.example/videoplayback?sabr=1",
+                "adaptiveFormats": [
+                    { "itag": 137, "mimeType": "video/mp4", "bitrate": 4000000,
+                      "height": 1080, "approxDurationMs": 100500,
+                      "lastModified": "1700000000000",
+                      "initRange": { "start": "0", "end": "740" },
+                      "indexRange": { "start": "741", "end": "2000" } },
+                    { "itag": 140, "mimeType": "audio/mp4", "bitrate": 128000,
+                      "approxDurationMs": 100000, "lastModified": "1700000000000",
+                      "initRange": { "start": "0", "end": "600" },
+                      "indexRange": { "start": "601", "end": "1500" } }
+                ]
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                doc[key] = value.clone();
+            }
+            WatchInfo::from_value(&doc)
+        };
+
+        // No fallback stream: honest error state up front, no
+        // command, no SABR session pretending to load.
+        let (player, commands) = watch_player(&sabr_doc(json!({})), &[], SabrUmpHost::Absent);
+        assert!(commands.is_empty(), "{commands:?}");
+        assert!(player.sabr_session.is_none());
+        assert!(player.source.is_none());
+        let PlayerState::Error(error) = &player.state else {
+            panic!("expected error state, got {:?}", player.state);
+        };
+        assert!(error.contains("no host callback"), "{error}");
+        assert!(error.contains("no segment request was sent"), "{error}");
+
+        // A broken injection is reported as such, not as the
+        // plain web.
+        let (player, commands) = watch_player(&sabr_doc(json!({})), &[], SabrUmpHost::NotAFunction);
+        assert!(commands.is_empty(), "{commands:?}");
+        assert!(
+            matches!(&player.state, PlayerState::Error(error) if error.contains("is not a function")),
+            "{:?}",
+            player.state
+        );
+
+        // A playable fallback in the same document loads instead
+        // of the doomed SABR source: DASH manifest, then a direct
+        // muxed stream when there is no manifest.
+        let info = sabr_doc(json!({ "dashUrl": "https://example.com/manifest.mpd" }));
+        let (player, commands) = watch_player(&info, &[], SabrUmpHost::Absent);
+        assert_eq!(player.state, PlayerState::Loading);
+        assert!(player.sabr_session.is_none());
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [BridgeCommand::Load { manifest_src: Some(url), .. }]
+                    if url == "https://example.com/manifest.mpd"
+            ),
+            "{commands:?}"
+        );
+
+        let info = sabr_doc(json!({
+            "formatStreams": [{ "itag": 18, "height": 360,
+                                "url": "https://rr.example/v18" }]
+        }));
+        let (player, commands) = watch_player(&info, &[], SabrUmpHost::Absent);
+        assert_eq!(player.state, PlayerState::Loading);
+        assert!(player.sabr_session.is_none());
+        assert!(
+            player.source.as_ref().is_some_and(
+                |source| source.manifest_src().as_deref() == Some("https://rr.example/v18")
+            ),
+            "{:?}",
+            player.source
+        );
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [BridgeCommand::Load { manifest_src: Some(url), .. }]
+                    if url == "https://rr.example/v18"
+            ),
+            "{commands:?}"
+        );
     }
 
     #[test]
@@ -6116,7 +6225,7 @@ mod tests {
             ]
         }));
         assert_eq!(info.chapters.len(), 2);
-        let (mut player, _) = watch_player(&info, &[]);
+        let (mut player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent);
         // Sorted by set_chapters, ends filled from the next start
         // and the duration.
         let titles: Vec<&str> = player
@@ -6161,13 +6270,13 @@ mod tests {
         }));
         assert_eq!(info.chapters.len(), 1);
         assert_eq!(info.chapters[0].title, "Community");
-        let (player, _) = watch_player(&info, &[]);
+        let (player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent);
         assert_eq!(player.chapters.len(), 1);
 
         // No chapters anywhere: none reach the player.
         let info = WatchInfo::from_value(&json!({"videoId": "v1"}));
         assert!(info.chapters.is_empty());
-        let (player, _) = watch_player(&info, &[]);
+        let (player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent);
         assert!(player.chapters.is_empty());
         assert_eq!(player.looped_chapter_index(), None);
     }
@@ -6215,7 +6324,7 @@ mod tests {
 
         // No SABR session: the interval tick decides nothing.
         let info = WatchInfo::from_value(&json!({ "videoId": "v1" }));
-        let (mut player, _) = watch_player(&info, &[]);
+        let (mut player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent);
         assert!(sabr_tick_commands(&mut player, 1_000, Some(&request)).is_empty());
 
         // Status 2 stores an immediate mint; a tick without a

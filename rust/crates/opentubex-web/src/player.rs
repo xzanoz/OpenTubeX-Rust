@@ -46,7 +46,7 @@
 //! `serverAbrStreamingUrl` plus adaptive formats with their segment
 //! ranges, a direct/manifest URL fallback when it does not, and an
 //! honest error when neither can play (no host in the SABR URL, no
-//! host `sabrSetup`, unplayable, or no streams at all). The chosen
+//! host UMP hook, unplayable, or no streams at all). The chosen
 //! source is kept on [`Player::source`]. External media enters the
 //! same machine through [`playback_source_from_external`]: an embed
 //! (iframe) source the host renders itself, whose media controls
@@ -2832,10 +2832,16 @@ fn sabr_captions(doc: &Value, live: bool) -> Value {
 
 /// Builds the SABR source from an Innertube document, strictly: any
 /// missing piece is an error naming it, never a manifest that
-/// pretends to play. `sabr_host` is whether the shell supplied the
-/// bridge's `sabrSetup` (the scheme plugin registration); without a
-/// host, SABR cannot start however complete the document is.
-pub fn sabr_source_from_innertube(doc: &Value, sabr_host: bool) -> Result<SabrSource, String> {
+/// pretends to play. `ump_host` is the probed
+/// `window.OpenTubeXHost.sabrUmpRequest` hook: the bridge registers
+/// the scheme plugin itself, but segment requests still need that
+/// host callback, so without it (the plain web) SABR cannot start
+/// however complete the document is, and the error says so instead
+/// of letting the first segment request fail in the bridge.
+pub fn sabr_source_from_innertube(
+    doc: &Value,
+    ump_host: SabrUmpHost,
+) -> Result<SabrSource, String> {
     let streaming = doc
         .get("streamingData")
         .or_else(|| doc.get("streaming_data"));
@@ -2846,8 +2852,8 @@ pub fn sabr_source_from_innertube(doc: &Value, sabr_host: bool) -> Result<SabrSo
     if url_host(&raw_url).is_none() {
         return Err(format!("SABR streaming URL has no host: {raw_url}"));
     }
-    if !sabr_host {
-        return Err("SABR stream needs a host sabrSetup to register the scheme plugin".to_owned());
+    if let Some(error) = ump_host.error() {
+        return Err(error);
     }
     let adaptive = innertube_list(doc, streaming, &["adaptiveFormats", "adaptive_formats"]);
     let formats: Vec<Value> = adaptive
@@ -2963,7 +2969,7 @@ pub fn sabr_source_from_innertube(doc: &Value, sabr_host: bool) -> Result<SabrSo
 /// playability reason when Innertube refused, else no streams.
 pub fn playback_source_from_innertube(
     doc: &Value,
-    sabr_host: bool,
+    ump_host: SabrUmpHost,
 ) -> Result<PlaybackSource, String> {
     let streaming = doc
         .get("streamingData")
@@ -2982,7 +2988,7 @@ pub fn playback_source_from_innertube(
             None => status,
         });
     }
-    let sabr_error = match sabr_source_from_innertube(doc, sabr_host) {
+    let sabr_error = match sabr_source_from_innertube(doc, ump_host) {
         Ok(sabr) => return Ok(PlaybackSource::Sabr(sabr)),
         Err(error) => error,
     };
@@ -3794,13 +3800,13 @@ impl Player {
     /// Resolves an Innertube document to a source and loads it,
     /// refilling the format list from its adaptive formats. On
     /// failure the player enters `Error` with the honest reason
-    /// (unplayable, SABR without host/host-setup, no streams) and
+    /// (unplayable, SABR without a host UMP hook, no streams) and
     /// no command is issued.
     pub fn load_from_innertube(
         &mut self,
         video_id: &str,
         doc: &Value,
-        sabr_host: bool,
+        ump_host: SabrUmpHost,
         start_time: f64,
         autoplay: bool,
     ) -> Result<Vec<BridgeCommand>, String> {
@@ -3812,7 +3818,7 @@ impl Player {
             self.sync_power_save();
             return Err(error);
         }
-        match playback_source_from_innertube(doc, sabr_host) {
+        match playback_source_from_innertube(doc, ump_host) {
             Ok(source) => {
                 let commands = self.load_source(video_id, source, start_time, autoplay);
                 let streaming = doc
@@ -7331,7 +7337,8 @@ mod tests {
 
     #[test]
     fn sabr_source_builds_manifest_and_load_command() {
-        let source = playback_source_from_innertube(&sabr_document(), true).unwrap();
+        let source =
+            playback_source_from_innertube(&sabr_document(), SabrUmpHost::Present).unwrap();
         let PlaybackSource::Sabr(sabr) = &source else {
             panic!("expected SABR, got {source:?}");
         };
@@ -7391,7 +7398,7 @@ mod tests {
               "url": "https://rr.example/v22" }
         ]);
         assert_eq!(
-            playback_source_from_innertube(&doc, true).unwrap(),
+            playback_source_from_innertube(&doc, SabrUmpHost::Present).unwrap(),
             PlaybackSource::Direct {
                 url: "https://rr.example/v22".into(),
                 mime_type: Some("video/mp4".into()),
@@ -7402,11 +7409,19 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("formats");
-        let error = playback_source_from_innertube(&doc, true).unwrap_err();
+        let error = playback_source_from_innertube(&doc, SabrUmpHost::Present).unwrap_err();
         assert!(error.contains("no host"), "{error}");
-        // Same for a complete SABR document with no host sabrSetup.
-        let error = playback_source_from_innertube(&sabr_document(), false).unwrap_err();
-        assert!(error.contains("sabrSetup"), "{error}");
+        // Same for a complete SABR document on the plain web (no
+        // host UMP hook): the error names the missing callback and
+        // that nothing was sent, and a broken injection is told
+        // apart from an absent one.
+        let error =
+            playback_source_from_innertube(&sabr_document(), SabrUmpHost::Absent).unwrap_err();
+        assert!(error.contains("no host callback"), "{error}");
+        assert!(error.contains("no segment request was sent"), "{error}");
+        let error = playback_source_from_innertube(&sabr_document(), SabrUmpHost::NotAFunction)
+            .unwrap_err();
+        assert!(error.contains("is not a function"), "{error}");
         // Adaptive formats stripped of segment ranges (the normalized
         // watch document) cannot pose as a SABR manifest.
         let mut stripped = sabr_document();
@@ -7417,7 +7432,7 @@ mod tests {
             format.as_object_mut().unwrap().remove("initRange");
             format.as_object_mut().unwrap().remove("indexRange");
         }
-        let error = playback_source_from_innertube(&stripped, true).unwrap_err();
+        let error = playback_source_from_innertube(&stripped, SabrUmpHost::Present).unwrap_err();
         assert!(error.contains("segment ranges"), "{error}");
     }
 
@@ -7428,7 +7443,7 @@ mod tests {
             "streamingData": { "hlsManifestUrl": "https://rr.example/live.m3u8" }
         });
         assert_eq!(
-            playback_source_from_innertube(&doc, true)
+            playback_source_from_innertube(&doc, SabrUmpHost::Present)
                 .unwrap()
                 .manifest_src(),
             Some("https://rr.example/live.m3u8".into())
@@ -7438,7 +7453,7 @@ mod tests {
             "streamingData": { "serverAbrStreamingUrl": "https://rr.example/videoplayback" }
         });
         assert_eq!(
-            playback_source_from_innertube(&doc, true).unwrap_err(),
+            playback_source_from_innertube(&doc, SabrUmpHost::Present).unwrap_err(),
             "LOGIN_REQUIRED: bot check"
         );
     }
@@ -7447,7 +7462,7 @@ mod tests {
     fn player_load_from_innertube_keeps_source_or_error() {
         let mut player = Player::new();
         let commands = player
-            .load_from_innertube("v1", &sabr_document(), true, 0.0, true)
+            .load_from_innertube("v1", &sabr_document(), SabrUmpHost::Present, 0.0, true)
             .unwrap();
         assert!(matches!(commands[0], BridgeCommand::LoadSabr { .. }));
         assert!(player.source.as_ref().is_some_and(PlaybackSource::is_sabr));
@@ -7457,7 +7472,7 @@ mod tests {
         let mut doc = sabr_document();
         doc["streamingData"]["serverAbrStreamingUrl"] = json!("videoplayback?sabr=1");
         let error = player
-            .load_from_innertube("v1", &doc, true, 0.0, true)
+            .load_from_innertube("v1", &doc, SabrUmpHost::Present, 0.0, true)
             .unwrap_err();
         assert!(error.contains("no host"), "{error}");
         assert_eq!(player.state, PlayerState::Error(error));
@@ -7490,7 +7505,7 @@ mod tests {
         });
         let mut player = Player::new();
         let commands = player
-            .load_from_innertube("v1", &doc, true, 0.0, true)
+            .load_from_innertube("v1", &doc, SabrUmpHost::Present, 0.0, true)
             .unwrap();
         assert_eq!(player.state, PlayerState::Loading);
         let wire = commands[0].to_json();
@@ -7535,7 +7550,7 @@ mod tests {
             doc["adaptiveFormats"].as_array_mut().unwrap().truncate(1);
             let mut player = Player::new();
             let error = player
-                .load_from_innertube("v1", &doc, true, 0.0, true)
+                .load_from_innertube("v1", &doc, SabrUmpHost::Present, 0.0, true)
                 .unwrap_err();
             assert!(error.contains("segment ranges"), "{error}");
             assert_eq!(player.state, PlayerState::Error(error));
@@ -7545,7 +7560,7 @@ mod tests {
         // No video id is an error, not a silent Ok with no command.
         let mut player = Player::new();
         let error = player
-            .load_from_innertube("", &doc, true, 0.0, true)
+            .load_from_innertube("", &doc, SabrUmpHost::Present, 0.0, true)
             .unwrap_err();
         assert!(error.contains("video id"), "{error}");
         assert_eq!(player.state, PlayerState::Error(error));
@@ -7560,7 +7575,7 @@ mod tests {
         // mints then attestation-failed.
         let mut player = Player::new();
         player
-            .load_from_innertube("v1", &sabr_document(), true, 0.0, true)
+            .load_from_innertube("v1", &sabr_document(), SabrUmpHost::Present, 0.0, true)
             .unwrap();
         let session = player.sabr_session.as_mut().unwrap();
         assert!(session.token_attested); // "token-1" is short
@@ -7652,7 +7667,8 @@ mod tests {
 
     #[test]
     fn sabr_session_long_session_refresh_and_withheld_reload() {
-        let source = playback_source_from_innertube(&sabr_document(), true).unwrap();
+        let source =
+            playback_source_from_innertube(&sabr_document(), SabrUmpHost::Present).unwrap();
         let PlaybackSource::Sabr(sabr) = &source else {
             panic!("expected SABR");
         };
@@ -7815,7 +7831,8 @@ mod tests {
         for secret in ["visitor-secret", "attestation-secret", "event-secret"] {
             assert!(!printed.contains(secret), "{printed}");
         }
-        let source = playback_source_from_innertube(&sabr_document(), true).unwrap();
+        let source =
+            playback_source_from_innertube(&sabr_document(), SabrUmpHost::Present).unwrap();
         let load = source.load_command("v1", 0.0, true);
         assert_eq!(load.to_json()["sabrData"]["poToken"], "token-1");
         assert!(!format!("{load:?}").contains("token-1"));
@@ -8117,7 +8134,8 @@ mod tests {
 
     #[test]
     fn sabr_remint_loop_backs_off_caps_and_resets_on_success() {
-        let source = playback_source_from_innertube(&sabr_document(), true).unwrap();
+        let source =
+            playback_source_from_innertube(&sabr_document(), SabrUmpHost::Present).unwrap();
         let PlaybackSource::Sabr(sabr) = &source else {
             panic!("expected SABR");
         };
@@ -8213,7 +8231,7 @@ mod tests {
     fn sabr_bridge_events_drive_mint_remint_and_withheld_reload() {
         let mut player = Player::new();
         let commands = player
-            .load_from_innertube("v1", &sabr_document(), true, 0.0, true)
+            .load_from_innertube("v1", &sabr_document(), SabrUmpHost::Present, 0.0, true)
             .unwrap();
         assert!(matches!(commands[0], BridgeCommand::LoadSabr { .. }));
         let scheme = player.sabr_session.as_ref().unwrap().scheme.clone();

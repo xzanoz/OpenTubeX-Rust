@@ -9,7 +9,12 @@ port keeps exactly one thin, documented JavaScript bridge containing only
 
 All logic around it is Rust: UI and controls, SponsorBlock, settings,
 quality/caption/audio policy, Innertube response parsing, network
-filters, error recovery policy, and playback state. This bridge is the
+filters, error recovery policy, and playback state. The first-party
+JavaScript that does live in the bridge is only what must run inside
+the page next to those libraries: the Shaka SABR manifest parser and
+segment scheme plugin (including UMP segment extraction and the
+init/index segment parse), the external-media element mount, and the
+plain-data translation layer described below. This bridge is the
 official end state, not an unfinished remainder. New logic goes in Rust
 by default; growing this surface needs a deliberate decision, recorded
 here.
@@ -25,11 +30,17 @@ the bridge is written against them and must be rechecked on upgrades
 (for shaka-player, also follow the upgrade checklist in
 `src/renderer/components/FtShakaVideoPlayer/README.md`):
 
-| Library | Version | Loaded from |
-| --- | --- | --- |
-| shaka-player | `^5.3.7` | `shakaUrl` |
-| youtubei.js | `^18.3.0` | `library` / `globalName` / `youtubeiUrl` / `window.OpenTubeXYoutubei` |
-| bgutils-js | `^4.0.3` | `bgutilsUrls.botguard` / `.utils` / `.webpo` |
+| Library | Version | Loaded from | Shipped how today |
+| --- | --- | --- | --- |
+| shaka-player | `^5.3.7` (locked 5.3.7, patched) | `shakaUrl` | Vendored into the web dist as `shaka-player.js` by `build-dist.sh` (see "Updating a vendored or pinned bundle") |
+| youtubei.js | `^18.3.0` (locked 18.3.0, patched) | `library` / `globalName` / `youtubeiUrl` / `window.OpenTubeXYoutubei` | Not bundled in the dist and not loaded by the Rust app yet; only the harnesses load it (CDN in `test-harness.html`, scratch install in `youtubei-harness.mjs`) |
+| bgutils-js | `^4.0.3` (locked 4.0.3) | `bgutilsUrls.botguard` / `.utils` / `.webpo` | Vendored at `vendor/bgutils-js-4.0.3/`; build-dist syncs it to `dist/bgutils/`, shell defaults to app-local assets and rejects remote URLs |
+
+So "the bridge bundles no library" is about `player-bridge.js`
+itself. Exactly one library build is vendored into the shipped dist
+today (Shaka); the other two are pinned but still arrive from outside
+the dist. Do not describe youtubei.js or bgutils-js as vendored until
+a scanned bundle actually lands in the dist.
 
 ## How Rust calls it
 
@@ -117,16 +128,20 @@ Mirrors what `FtShakaVideoPlayer.vue` uses. Resolves to a handle:
   the same way, naming the bad injection. `setSabrUmpRequest(fn)`
   wins over `window.OpenTubeXHost.sabrUmpRequest` when both exist.
 
-  VOD segment references are host-measured plain data, not parsed
-  here. The bridge parser is VOD-only (a live manifest rejects
-  `player/sabr-unsupported`) and never parses an MP4 `sidx` box or
-  WebM Cues out of the init/index document. Each format supplies
+  VOD segment references come from measured plain data or from the
+  init/index document. The bridge parser is VOD-only (a live manifest
+  rejects `player/sabr-unsupported`). When the host supplies the raw
+  init/index document (below), the bridge does parse it:
+  `parseSabrSegmentIndex` reads MP4 `sidx` references or WebM
+  CuePoints (with the init segment's Info for durations) into segment
+  sequence/start/end times, and rejects a malformed or unsupported
+  index instead of estimating. Each format otherwise supplies
   either measured `format.segments` (`[{ startTime, endTime,
   sequenceNumber?, startTimeMs? }]`, seconds) or a
   `segmentDurationSec`/`targetDurationSec` the bridge tiles into
   estimated references; with neither, the format rejects
   `player/sabr-unsupported` instead of inventing reference times.
-  The measured list is what Rust builds from the raw init response:
+  The measured list is the Rust-built equivalent of the same parse:
   `InitIndex` in `opentubex-net` slices `initRange`/`indexRange`
   (inclusive byte ranges) and parses the index, `sidx` references for
   MP4 and CuePoints for WebM, into segment sequence/start/end times
@@ -259,7 +274,7 @@ arguments (`extractor/invalid-argument`) and wrap failures as
 
 `player-bridge.test.mjs` covers this surface against mock youtubei.js,
 shaka-player and bgutils-js libraries plus a fake media element
-(`node --test rust/bridge/player-bridge.test.mjs`, 41 tests, including
+(`node --test rust/bridge/player-bridge.test.mjs`, including
 the harness `--json` mode below against a mock library in the pinned
 dist layout, and the PO-token `globalObject` fallback described
 below). The real youtubei.js/bgutils-js builds were exercised
@@ -284,7 +299,7 @@ explicit option wins, a missing key falls back to the host injection
 non-empty strings or the call rejects `po-token/invalid-argument`
 before any import. Who injects depends on the host. The Tauri shell
 injects a frozen `window.OpenTubeXHost.bgutilsUrls` (the pinned
-bgutils-js 4.0.3 esm.sh subpaths) only into its isolated minting
+bgutils-js 4.0.3 app-local assets) only into its isolated minting
 window, and the generate payload carries the same shell-validated
 URLs, so the injection is a fallback there, not a second source. The
 shell renderer gets no `bgutilsUrls` injection, and the plain web
@@ -292,9 +307,7 @@ dist bundles no bgutils-js build: on those surfaces the URLs must
 arrive on the watch document or through the settings carrier
 (`sabr_mint_request` in the web crate merges document, then settings,
 then any host injection per key), and with no source the mint request
-is not built at all rather than inventing a URL. No bgutils-js build
-is vendored in the repo yet, so the shell pin still loads remote code
-from esm.sh at mint time.
+is not built at all rather than inventing a URL. bgutils-js 4.0.3 is vendored at `vendor/bgutils-js-4.0.3/` and synced to `dist/bgutils/`; the shell defaults to those app-local assets and rejects remote URLs in the mint window.
 
 `initialAttestationData` is the raw watch-page attestation (the
 `window.ytAtN(...)` object a shell/bridge merge lifted; a bare
@@ -321,6 +334,15 @@ instead of reaching the mint.
   without a new BotGuard run; `null` when there is none.
 - `poTokenValidForSecs()`: attestation lifetime from the last run.
 - `discardAttestation()`: drop it (e.g. after a proxy/IP change).
+- `schedulePoTokenRemint({ videoId, onToken, onError?, mint?,
+  intervalMs?, delayMs?, validForSecs?, leadSecs? })` /
+  `cancelPoTokenRemint()`: one re-mint timer at a time (scheduling
+  again replaces it; cancelling during an in-flight mint drops that
+  token). The token goes only to the host's `onToken` callback, never
+  to a log, event, or error. No Rust caller uses this yet: the Tauri
+  shell runs its own host timer in `rust/shell/src/po_token.rs`, so
+  which timer is authoritative is still the host's decision, not the
+  bridge's.
 
 `BotGuardClient.create` gets as `globalObject` whichever object
 actually holds the interpreter VM under the challenge's `globalName`:
@@ -336,9 +358,10 @@ running without a `window`). `mintFromAttestation` validates its
 `videoId` the same way and still resolves `null` when there is no
 attestation; it never starts a mint on its own.
 
-Not in the bridge: session isolation, queueing, expiry timers, proxy
-routing, and deciding when a token is needed. The host (Rust/Tauri)
-owns those, as the Electron main process did.
+Not in the bridge: session isolation, queueing, proxy routing, and
+deciding when a token is needed or which re-mint timer runs. The host
+(Rust/Tauri) owns those, as the Electron main process did; the bridge
+only offers the timer above when a host asks for it.
 
 ### Rust command channel: `attachPlayer(player | null)`, `onEvent(handler | null)`, `emitEvent(type, detail)`, `send(json)`
 
@@ -366,6 +389,16 @@ mock labeled `countsAsLivePlayback: false`, and its six
 `manual:*` checks (tap play, seek, quality/captions,
 fullscreen/rotate, background/foreground, a real SABR video watched
 at least 60 seconds) are listed in `manualPending` for a human.
+
+External media is the one place the bridge touches DOM beyond the
+caller's `<video>`: `mountExternalMedia({ container, url, ... })`
+creates the `<video>` (played through `createPlayer`/`loadExternal`)
+or, for an embed, an `<iframe>` inside the container Rust hands it,
+and `unmountExternalMedia()` / `getExternalMount()` tear it down and
+report `{ kind, mimeType }`. Rust still owns the route, the
+classification policy inputs, and when to mount or unmount; the
+bridge only builds and removes the element it was asked for, and
+external URLs never appear in its state or events.
 
 ## Browser gate harness (`test-harness.html`)
 
@@ -495,9 +528,9 @@ items 10-12 are human only and stay `manual-pending` in the JSON.
    pass. The session summary, raw payload summary, or the error
    exactly as returned appear on the page and in the console.
 7. **Check bgutils loads (no mint)** (separate button). Imports the
-   three bgutils-js `4.0.3` subpaths `mintPoToken` expects
-   (`https://esm.sh/bgutils-js@4.0.3/botguard`, `.../utils`,
-   `.../webpo`) and reports whether `BotGuardClient`, `buildURL` /
+   three vendored bgutils-js `4.0.3` modules `mintPoToken` expects
+   (`./vendor/bgutils-js-4.0.3/botguard.js`, `.../utils.js`,
+   `.../webpo.js`) and reports whether `BotGuardClient`, `buildURL` /
    `GOOG_API_KEY`, and `WebPoMinter` are present. It does not run
    BotGuard or mint a token; minting needs the isolated session
    described above, which this page is not.
@@ -763,6 +796,78 @@ Next steps, in order:
    the manual items: Node success does not cover CORS, the eval CSP
    the decipher evaluator needs, Shaka playback, or a real phone.
 
+## Updating a vendored or pinned bundle (rescan required)
+
+Every library the bridge loads is third-party code running with the
+app's privileges (Shaka in the renderer, bgutils-js plus the BotGuard
+interpreter in the minting session, youtubei.js wherever it lands).
+Updating one is never a version-string edit alone. The rule, with no
+exception for a patch release or a CDN-only change:
+
+1. **Scan before it is used.** Before installing, vendoring, or
+   pointing a pin at a new build, scan that exact build first
+   (Zan's standing rule for other people's repos/packages: scan
+   before use, even when nobody asked for a scan). Verify scanner
+   findings in context before rejecting or accepting; a scanner score
+   alone decides nothing. No automated scanner for these bundles is
+   wired into this repo's CI today, so this is a manual step the
+   person updating must run and record, not something to claim CI
+   did. Dependabot proposing a version is not a scan.
+2. **Check integrity against the lockfile.** The build must match
+   `pnpm-lock.yaml` (version, patch hash, integrity). A tarball or
+   bundle whose hash differs from the lockfile entry is not shipped,
+   however it was obtained.
+3. **Diff what changed.** Read the upstream changelog and diff the
+   shipped file(s) for new network hosts, `eval`/`Function` use,
+   storage/cookie access, and credential handling. New behavior in
+   any of those is called out in the commit/PR, not waved through.
+4. **Record it.** The commit/PR names the old and new version, the
+   hash checked, what was scanned, and the scan outcome. If the scan
+   cannot run or fails unexplained, the old pin stays; do not ship
+   the new bundle and scan later.
+
+Per library, the moving parts that must change together:
+
+- **shaka-player (vendored in the dist).** Bump `package.json` and
+  `pnpm-lock.yaml`, rebase/rename `patches/shaka-player@<version>.patch`,
+  and update `SHAKA_VERSION` + `SHAKA_SHA512` in
+  `rust/crates/opentubex-web/build-dist.sh` together (the script
+  prefers the patched `node_modules` build; without it, it fetches
+  the pinned npm tarball, checks its sha512, and applies the patch's
+  dist hunk, so both paths ship the identical patched
+  `shaka-player.ui-es2021.js` as `dist/shaka-player.js`). Follow the
+  upgrade checklist in
+  `src/renderer/components/FtShakaVideoPlayer/README.md`, then run
+  `./build-dist.sh --shaka-only` and `./build-dist.sh --verify` in
+  `rust/crates/opentubex-web`, the bridge tests, and the browser gate
+  above before calling it done.
+- **youtubei.js (pinned, not vendored).** Bump `package.json` and
+  `pnpm-lock.yaml` and rebase/rename
+  `patches/youtubei.js@<version>.patch`; update the pinned CDN URLs
+  in `test-harness.html` to the same version, then re-run the bridge
+  tests and `youtubei-harness.mjs` against the real build. If it is
+  ever vendored into the dist, it goes through the same scan,
+  integrity, and `build-dist.sh --verify` treatment as Shaka first.
+- **bgutils-js (vendored).** Bump `package.json` /
+  `pnpm-lock.yaml` and `BGUTILS_VERSION` in
+  `rust/shell/src/po_token.rs` together; the renderer never chooses
+  these URLs, and the shell accepts only the canonical app-local
+  `bgutils/botguard.js`,
+  `bgutils/utils.js`, `bgutils/webpo.js` assets. Vendoring it means
+  placing those three scanned files at
+  `rust/bridge/vendor/bgutils-js-<version>/` (see its README for
+  origin and checksums): `build-dist.sh` (full rebuild and
+  `--shaka-only`) syncs that tree, minus its README, into
+  `dist/bgutils/`, and `--verify` fails on a partial, stale,
+  orphaned, or referenced-but-absent copy. The shell defaults are
+  the app-local URLs and remote URLs are refused, so no mint loads
+  remote code.
+- **The bridge itself.** Edit only `rust/bridge/player-bridge.js`;
+  never hand-edit the dist copy. Resync with
+  `./build-dist.sh --shaka-only` (or a full rebuild);
+  `./build-dist.sh --verify` requires `dist/player-bridge.js` to
+  byte-match the source and fails on a stale copy.
+
 ## What must not enter the bridge
 
 - UI, controls, overlays, or any DOM beyond the `<video>` element the
@@ -772,8 +877,11 @@ Next steps, in order:
 - Policy: which quality, caption, audio track, client, or fallback to
   pick; when to retry, refresh a token, or give up.
 - Network filter implementations, proxy handling, or credentials.
-- Bundled copies of shaka-player, youtubei.js, or bgutils-js; the
-  caller supplies them as a host object, a page global, or a URL.
+- Bundled copies of shaka-player, youtubei.js, or bgutils-js inside
+  `player-bridge.js`; the caller supplies them as a host object, a
+  page global, or a URL. Vendoring a build beside the bridge in the
+  dist (Shaka today) is a host decision that follows the rescan
+  procedure above, not something the bridge file absorbs.
 
 If a change seems to need one of these in JS, it belongs in Rust, with
 at most a new plain-data call or event added here and documented above.

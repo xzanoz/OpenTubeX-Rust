@@ -17,8 +17,9 @@
 //! as `window.OpenTubeXHost.bgutilsUrls` by the initialization
 //! script and filled in here when the renderer omits them; a
 //! renderer-supplied URL is accepted only when it is exactly the
-//! pinned build or the canonical app-local asset for that module
-//! (see `validate_bgutils_urls`). No
+//! canonical app-local asset for that module, the vendored
+//! bgutils-js build shipped in the frontend dist (see
+//! `validate_bgutils_urls`). No
 //! capability entry is wanted for the `po-token` window: it must
 //! keep no core permissions, and results come back by polling
 //! `eval_with_callback`, never by IPC from that window. The
@@ -68,17 +69,14 @@
 //! discard. The queue is bounded; a full queue is an error, not
 //! unbounded waiting.
 //!
-//! Honest limits, not hidden: no bgutils-js bundle is vendored
-//! in this repo yet (only the `bgutils-js` dependency declaration
-//! and its lockfile integrity), so the pinned URLs still load
-//! the exact 4.0.3 build from esm.sh at mint time; that is a
-//! remote-code dependency the pin only narrows, not removes.
-//! Once a scanned 4.0.3 build is vendored into the frontend dist
-//! as `bgutils/botguard.js`, `bgutils/utils.js`, and
-//! `bgutils/webpo.js` (the trunk copy-file route the bridge and
-//! Shaka already take), the defaults switch to the app-local
-//! asset URLs `validate_bgutils_urls` already accepts, with no
-//! renderer change. Whether either source's dynamic `import()`
+//! Honest limits, not hidden: the scanned bgutils-js 4.0.3 build
+//! is vendored at `rust/bridge/vendor/bgutils-js-4.0.3/` (origin
+//! and SHA-256 checksums in its README) and `build-dist.sh`
+//! copies it into the frontend dist as `bgutils/botguard.js`,
+//! `bgutils/utils.js`, and `bgutils/webpo.js`, so the defaults
+//! are the app-local asset URLs and no remote code loads at mint
+//! time; a renderer-supplied remote URL is refused outright.
+//! Whether the local assets' dynamic `import()`
 //! passes CORS from the data-page origin is unproven until run
 //! in the packaged app. Tauri exposes no session header
 //! rewrite, so the Electron referer/CORS injection, permission
@@ -298,7 +296,9 @@ fn arm_remint(attestation: &Attestation, now_ms: i64) -> Option<Remint> {
 /// then `None` (give up until the next generate). Never an
 /// unbounded background retry against BotGuard.
 fn remint_retry(failures: u32, now_ms: i64) -> Option<Remint> {
-    (failures < REMINT_MAX_FAILURES).then_some(Remint {
+    // Lazy `then`: `then_some` would evaluate the shift even
+    // past the cap, where a large failure count overflows it.
+    (failures < REMINT_MAX_FAILURES).then(|| Remint {
         due_at_ms: now_ms + 30_000 * (1_i64 << failures),
         failures: failures + 1,
     })
@@ -459,30 +459,30 @@ fn validate_generate(
 }
 
 /// The bgutils-js build this shell pins: the version
-/// `package.json` declares and `pnpm-lock.yaml` locks, the same
-/// build the bridge harness loads. Bumping it is a deliberate
-/// shell change (with the vendored bundle, once there is one),
-/// never a renderer choice.
+/// `package.json` declares and `pnpm-lock.yaml` locks, vendored
+/// scanned at `rust/bridge/vendor/bgutils-js-4.0.3/` and shipped
+/// in the frontend dist as `bgutils/<key>.js`. Bumping it is a
+/// deliberate shell change (scan, vendor, and this constant
+/// together), never a renderer choice.
 const BGUTILS_VERSION: &str = "4.0.3";
 /// The three bgutils-js subpath modules, in bridge order.
 const BGUTILS_KEYS: [&str; 3] = ["botguard", "utils", "webpo"];
 
-/// The shell's own bgutils-js URLs for one module: the pinned
-/// CDN build until a scanned bundle is vendored into the
-/// frontend dist, then the app-local asset below.
-fn pinned_bgutils_url(key: &str) -> String {
-    format!("https://esm.sh/bgutils-js@{BGUTILS_VERSION}/{key}")
+/// The shell's own bgutils-js URL for one module: the vendored
+/// bundle's app-local asset in the frontend dist.
+fn default_bgutils_url(key: &str) -> String {
+    format!("tauri://localhost/bgutils/{key}.js")
 }
 
-/// The canonical app-local asset URLs for one module, once the
-/// bundle is vendored as `bgutils/<key>.js` in the frontend
-/// dist: `tauri://localhost` serves the embedded assets, and
+/// The canonical app-local asset URLs for one module, vendored
+/// as `bgutils/<key>.js` in the frontend dist:
+/// `tauri://localhost` serves the embedded assets, and
 /// `http://tauri.localhost` is its Windows/Android spelling.
 /// (`asset://` is not one: the shell does not enable Tauri's
 /// `protocol-asset` feature, so it would load nothing.)
 fn local_bgutils_urls(key: &str) -> [String; 2] {
     [
-        format!("tauri://localhost/bgutils/{key}.js"),
+        default_bgutils_url(key),
         format!("http://tauri.localhost/bgutils/{key}.js"),
     ]
 }
@@ -490,23 +490,23 @@ fn local_bgutils_urls(key: &str) -> [String; 2] {
 /// The bgutils-js module URLs, settled before they reach the
 /// bridge's dynamic `import()` in the isolated window. The
 /// renderer does not pick code for that window: a missing or
-/// `null` key takes the shell's pinned URL, and a supplied one
-/// is accepted only as exactly that pinned URL or the canonical
-/// app-local asset for the same module. Any other host, version,
-/// path, query, fragment, credential, or scheme (`data:`,
-/// `blob:`, `file:`, plain `http://` elsewhere) is refused, so
-/// a compromised renderer cannot run arbitrary or swapped code
-/// in the minting session. Returns a fresh object with exactly
-/// the three keys, so nothing extra is forwarded.
+/// `null` key takes the shell's vendored app-local asset, and a
+/// supplied one is accepted only as exactly that asset (either
+/// canonical spelling) for the same module. Any remote URL, and
+/// any other host, path, query, fragment, credential, or scheme
+/// (`data:`, `blob:`, `file:`, plain `http://` elsewhere), is
+/// refused, so a compromised renderer cannot run arbitrary,
+/// swapped, or remote code in the minting session. Returns a
+/// fresh object with exactly the three keys, so nothing extra
+/// is forwarded.
 fn validate_bgutils_urls(urls: &Value) -> Result<Value, String> {
     if !urls.is_object() && !urls.is_null() {
         return Err("bgutilsUrls must be an object".to_string());
     }
     let mut validated = serde_json::Map::new();
     for key in BGUTILS_KEYS {
-        let pinned = pinned_bgutils_url(key);
         let url = match urls.get(key) {
-            None | Some(Value::Null) => pinned,
+            None | Some(Value::Null) => default_bgutils_url(key),
             Some(value) => {
                 let raw = value
                     .as_str()
@@ -522,10 +522,10 @@ fn validate_bgutils_urls(urls: &Value) -> Result<Value, String> {
                 let parsed = tauri::Url::parse(raw)
                     .map_err(|_| format!("bgutilsUrls.{key} must be a valid URL"))?;
                 let canonical = parsed.to_string();
-                if canonical != pinned && !local_bgutils_urls(key).contains(&canonical) {
+                if !local_bgutils_urls(key).contains(&canonical) {
                     return Err(format!(
-                        "bgutilsUrls.{key} must be the pinned bgutils-js \
-                         {BGUTILS_VERSION} build or its app-local asset"
+                        "bgutilsUrls.{key} must be the app-local bgutils-js \
+                         {BGUTILS_VERSION} asset"
                     ));
                 }
                 canonical
@@ -586,7 +586,7 @@ fn bridge_script() -> String {
     let urls = serde_json::Value::Object(
         BGUTILS_KEYS
             .iter()
-            .map(|key| (key.to_string(), pinned_bgutils_url(key).into()))
+            .map(|key| (key.to_string(), default_bgutils_url(key).into()))
             .collect(),
     );
     format!(
@@ -1342,9 +1342,9 @@ mod tests {
             serde_json::json!({"R": {"bgChallenge": {}}}),
             serde_json::json!({"EVENT_ID": "x"}),
             serde_json::json!({
-                "botguard": "https://esm.sh/bgutils-js@4.0.3/botguard",
-                "utils": "https://esm.sh/bgutils-js@4.0.3/utils",
-                "webpo": "https://esm.sh/bgutils-js@4.0.3/webpo",
+                "botguard": "tauri://localhost/bgutils/botguard.js",
+                "utils": "tauri://localhost/bgutils/utils.js",
+                "webpo": "tauri://localhost/bgutils/webpo.js",
             }),
             None,
         )
@@ -1403,6 +1403,17 @@ mod tests {
         );
         assert_eq!(wake_delay_ms(None, Some(&remint), 1_000), Some(200));
         assert_eq!(wake_delay_ms(None, Some(&remint), 1_300), Some(0));
+        // Expiry earlier than the re-mint wakes first, so a
+        // re-mint armed past expiry cannot keep the attestation
+        // (and its window) alive until its own due moment.
+        let late = Remint {
+            due_at_ms: 2_000,
+            failures: 0,
+        };
+        assert_eq!(
+            wake_delay_ms(Some(&attestation(None, 1_500)), Some(&late), 1_000),
+            Some(500)
+        );
     }
 
     #[test]
@@ -1421,7 +1432,32 @@ mod tests {
             arm_remint(&attestation(None, 600_000), 0).map(|r| r.due_at_ms),
             Some(540_000)
         );
-        // Too short, or arming after the due moment, arms nothing.
+        // The margin floor is 5s: a 40s lifetime re-mints 5s
+        // early, not a tenth (4s) early.
+        assert_eq!(
+            arm_remint(&attestation(None, 40_000), 0).map(|r| r.due_at_ms),
+            Some(35_000)
+        );
+        // Lifetime is measured from the start, not from zero.
+        let shifted = Attestation {
+            proxy_url: None,
+            started_at_ms: 100_000,
+            expires_at_ms: 700_000,
+        };
+        assert_eq!(
+            arm_remint(&shifted, 100_000).map(|r| r.due_at_ms),
+            Some(640_000)
+        );
+        // Exactly the minimum lifetime arms; below it, or arming
+        // after the due moment, arms nothing.
+        assert_eq!(
+            arm_remint(&attestation(None, REMINT_MIN_LIFETIME_MS), 0).map(|r| r.due_at_ms),
+            Some(25_000)
+        );
+        assert_eq!(
+            arm_remint(&attestation(None, REMINT_MIN_LIFETIME_MS - 1), 0),
+            None
+        );
         assert_eq!(arm_remint(&attestation(None, 20_000), 0), None);
         assert_eq!(arm_remint(&hour, 3_480_000), None);
         // Backoff doubles from 30s and stops after three retries.
@@ -1435,6 +1471,11 @@ mod tests {
         assert_eq!(remint_retry(1, 0).map(|r| r.due_at_ms), Some(60_000));
         assert_eq!(remint_retry(2, 0).map(|r| r.due_at_ms), Some(120_000));
         assert_eq!(remint_retry(3, 0), None);
+        // Past the cap the answer stays `None` however large the
+        // count; computing the backoff shift anyway would
+        // overflow it.
+        assert_eq!(remint_retry(64, 0), None);
+        assert_eq!(remint_retry(u32::MAX, 0), None);
     }
 
     #[test]
@@ -1471,6 +1512,16 @@ mod tests {
         assert_eq!(wake_action(None, Some(&retry), 1_200), WakeAction::Remint);
         assert_eq!(
             wake_action(Some(&live), None, 1_500),
+            WakeAction::DiscardExpired
+        );
+        // Expired with a re-mint not yet due still discards at
+        // expiry instead of waiting for the timer.
+        let late = Remint {
+            due_at_ms: 2_000,
+            failures: 0,
+        };
+        assert_eq!(
+            wake_action(Some(&live), Some(&late), 1_500),
             WakeAction::DiscardExpired
         );
         assert_eq!(wake_action(None, None, 1_500), WakeAction::Wait);
@@ -1558,9 +1609,9 @@ mod tests {
             )
         };
         let urls = serde_json::json!({
-            "botguard": "https://esm.sh/bgutils-js@4.0.3/botguard",
-            "utils": "https://esm.sh/bgutils-js@4.0.3/utils",
-            "webpo": "https://esm.sh/bgutils-js@4.0.3/webpo",
+            "botguard": "tauri://localhost/bgutils/botguard.js",
+            "utils": "tauri://localhost/bgutils/utils.js",
+            "webpo": "tauri://localhost/bgutils/webpo.js",
         });
         let initial = serde_json::json!({"R": {}});
         assert!(bad("", serde_json::json!({}), initial.clone(), urls.clone()).is_err());
@@ -1572,7 +1623,7 @@ mod tests {
             urls.clone()
         )
         .is_err());
-        // A missing module takes the shell's pinned URL; the
+        // A missing module takes the shell's vendored asset; the
         // renderer never has to (or gets to) choose the code.
         let defaulted = bad(
             "v",
@@ -1580,44 +1631,96 @@ mod tests {
             initial,
             serde_json::json!({"botguard": "tauri://localhost/bgutils/botguard.js"}),
         )
-        .expect("missing keys default to the pin");
+        .expect("missing keys default to the vendored asset");
         assert_eq!(
             defaulted.bgutils_urls["botguard"],
             "tauri://localhost/bgutils/botguard.js"
         );
         assert_eq!(
             defaulted.bgutils_urls["webpo"],
-            "https://esm.sh/bgutils-js@4.0.3/webpo"
+            "tauri://localhost/bgutils/webpo.js"
         );
     }
 
     #[test]
-    fn bgutils_urls_are_the_shells_pin_or_its_local_asset() {
+    fn bgutils_urls_are_the_shells_vendored_local_asset() {
         let urls = |botguard: &str| {
             serde_json::json!({
                 "botguard": botguard,
-                "utils": "https://esm.sh/bgutils-js@4.0.3/utils",
-                "webpo": "https://esm.sh/bgutils-js@4.0.3/webpo",
+                "utils": "tauri://localhost/bgutils/utils.js",
+                "webpo": "tauri://localhost/bgutils/webpo.js",
                 "extra": "https://example.invalid/extra.js",
             })
         };
-        // The pinned build and the canonical app-local asset
-        // pass, trimmed, with extra keys dropped, not forwarded.
-        let ok = validate_bgutils_urls(&urls(" https://esm.sh/bgutils-js@4.0.3/botguard "))
-            .expect("pinned");
-        assert_eq!(ok["botguard"], "https://esm.sh/bgutils-js@4.0.3/botguard");
+        // The canonical app-local asset passes in either
+        // spelling, trimmed, with extra keys dropped, not
+        // forwarded.
+        let ok = validate_bgutils_urls(&urls(" tauri://localhost/bgutils/botguard.js "))
+            .expect("vendored asset");
+        assert_eq!(ok["botguard"], "tauri://localhost/bgutils/botguard.js");
         assert!(ok.get("extra").is_none());
-        assert!(validate_bgutils_urls(&urls("tauri://localhost/bgutils/botguard.js")).is_ok());
         assert!(validate_bgutils_urls(&urls("http://tauri.localhost/bgutils/botguard.js")).is_ok());
-        // Omitted entirely, the shell injects its own pin.
+        // Spellings that canonicalize to exactly the app-local
+        // asset (scheme/host case, the default port, dot
+        // segments, backslashes on the special http scheme)
+        // fetch that same asset, so they pass and are stored as
+        // the canonical asset itself, never as supplied.
+        for spelling in [
+            "HTTP://TAURI.LOCALHOST/bgutils/botguard.js",
+            "http://tauri.localhost:80/bgutils/botguard.js",
+            "http://tauri.localhost/bgutils/./botguard.js",
+            "http://tauri.localhost/bgutils/x/../botguard.js",
+            "http:\\\\tauri.localhost\\bgutils\\botguard.js",
+        ] {
+            let ok = validate_bgutils_urls(&urls(spelling)).expect(spelling);
+            assert_eq!(
+                ok["botguard"], "http://tauri.localhost/bgutils/botguard.js",
+                "{spelling}"
+            );
+        }
+        // Omitted entirely, the shell injects its vendored
+        // asset; an
+        // empty object and per-key `null` default the same way,
+        // for every module, not just the first.
         let defaulted = validate_bgutils_urls(&Value::Null).expect("null defaults");
-        assert_eq!(defaulted["utils"], "https://esm.sh/bgutils-js@4.0.3/utils");
-        // Anything else would run other code in the isolated
-        // session and is refused before enqueueing: another
-        // host, another version, a swapped module, a query or
-        // credential riding the pinned host, a lookalike local
-        // asset, or a scheme that loads inline or local files.
+        assert_eq!(defaulted["utils"], "tauri://localhost/bgutils/utils.js");
+        for omitted in [
+            serde_json::json!({}),
+            serde_json::json!({"botguard": null, "utils": null, "webpo": null}),
+        ] {
+            let defaulted = validate_bgutils_urls(&omitted).expect("omitted defaults");
+            for key in BGUTILS_KEYS {
+                assert_eq!(defaulted[key], default_bgutils_url(key), "{key}");
+            }
+        }
+        // Every key is checked against its own module: a swapped
+        // or foreign utils/webpo is refused even with a valid
+        // botguard beside it.
+        for swapped in [
+            serde_json::json!({
+                "botguard": "tauri://localhost/bgutils/botguard.js",
+                "utils": "tauri://localhost/bgutils/webpo.js",
+                "webpo": "tauri://localhost/bgutils/webpo.js",
+            }),
+            serde_json::json!({
+                "botguard": "tauri://localhost/bgutils/botguard.js",
+                "utils": "tauri://localhost/bgutils/utils.js",
+                "webpo": "tauri://localhost/bgutils/utils.js",
+            }),
+            serde_json::json!({"utils": "   "}),
+            serde_json::json!({"webpo": true}),
+            serde_json::json!({"webpo": ["tauri://localhost/bgutils/webpo.js"]}),
+        ] {
+            assert!(validate_bgutils_urls(&swapped).is_err(), "{swapped}");
+        }
+        // Anything else would run other or remote code in the
+        // isolated session and is refused before enqueueing:
+        // the former CDN pin itself, another host or version, a
+        // swapped module, a query or credential riding a remote
+        // host, a lookalike local asset, or a scheme that loads
+        // inline or local files.
         for bad in [
+            "https://esm.sh/bgutils-js@4.0.3/botguard",
             "https://example.invalid/botguard.js",
             "https://esm.sh/bgutils-js@4.0.2/botguard",
             "https://esm.sh/bgutils-js/botguard",
@@ -1635,8 +1738,22 @@ mod tests {
             "file:///etc/passwd",
             "javascript:evil()",
             "http://example.invalid/botguard.js",
+            // Near-misses of the local asset: a
+            // percent-encoded or doubled path segment, a
+            // trailing slash, a lookalike host, and spellings
+            // whose canonical form is not the accepted one.
+            "https://esm.sh/bgutils-js@4.0.3/%62otguard",
+            "https://esm.sh//bgutils-js@4.0.3/botguard",
+            "https://esm.sh/bgutils-js@4.0.3/botguard/",
+            "https://esm.sh.evil.invalid/bgutils-js@4.0.3/botguard",
+            "tauri://localhost/bgutils/%62otguard.js",
+            "tauri://LOCALHOST/bgutils/botguard.js",
+            "tauri://localhost:443/bgutils/botguard.js",
+            "https://tauri.localhost/bgutils/botguard.js",
+            "http://tauri.localhost./bgutils/botguard.js",
             "not a url",
             "",
+            "   ",
         ] {
             assert!(validate_bgutils_urls(&urls(bad)).is_err(), "{bad}");
         }
@@ -1646,11 +1763,13 @@ mod tests {
         let error = validate_bgutils_urls(&urls("https://user:secret@esm.sh/b.js"))
             .expect_err("credential URL refused");
         assert!(!error.contains("secret"), "{error}");
-        // The initialization script injects the same pin as the
-        // bridge's host fallback, frozen against repointing.
+        // The initialization script injects the same vendored
+        // asset as the bridge's host fallback, frozen against
+        // repointing, with no remote URL anywhere in it.
         let script = bridge_script();
         assert!(script.contains("window.OpenTubeXHost=Object.freeze({bgutilsUrls:Object.freeze("));
-        assert!(script.contains("\"botguard\":\"https://esm.sh/bgutils-js@4.0.3/botguard\""));
+        assert!(script.contains("\"botguard\":\"tauri://localhost/bgutils/botguard.js\""));
+        assert!(!script.contains("esm.sh"));
     }
 
     #[test]
@@ -1791,8 +1910,8 @@ mod tests {
     }
 
     #[test]
-    fn queue_is_bounded() {
-        let (sender, _receiver) = std::sync::mpsc::sync_channel::<Job>(1);
+    fn queue_is_bounded_and_serial() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(1);
         let job = || {
             let (reply, _receiver) = std::sync::mpsc::channel();
             Job::Discard { reply }
@@ -1802,5 +1921,77 @@ mod tests {
             try_enqueue(&sender, job()),
             Err("PO token queue is full".to_string())
         );
+        // A refused job neither displaces the queued one nor
+        // wedges the queue: once the worker takes the queued
+        // job, the next enqueue succeeds.
+        assert!(matches!(receiver.recv(), Ok(Job::Discard { .. })));
+        assert!(try_enqueue(&sender, job()).is_ok());
+        assert!(matches!(receiver.recv(), Ok(Job::Discard { .. })));
+        // A gone worker is its own error, not a full queue.
+        drop(receiver);
+        assert_eq!(
+            try_enqueue(&sender, job()),
+            Err("PO token worker is gone".to_string())
+        );
+
+        // Jobs reach the one worker in enqueue order, whatever
+        // their kind, so a discard queued after a generate can
+        // never overtake it and a mint never runs ahead of the
+        // attestation it depends on.
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(QUEUE_CAPACITY);
+        let (reply, _receiver) = std::sync::mpsc::channel();
+        let mut args = valid_args();
+        args.video_id = "first".to_string();
+        assert!(try_enqueue(
+            &sender,
+            Job::Generate {
+                args: Box::new(args),
+                reply,
+            }
+        )
+        .is_ok());
+        let (reply, _receiver) = std::sync::mpsc::channel();
+        assert!(try_enqueue(
+            &sender,
+            Job::MintFromAttestation {
+                video_id: "second".to_string(),
+                proxy_url: None,
+                reply,
+            }
+        )
+        .is_ok());
+        let (reply, _receiver) = std::sync::mpsc::channel();
+        assert!(try_enqueue(&sender, Job::Discard { reply }).is_ok());
+        match receiver.recv() {
+            Ok(Job::Generate { args, .. }) => assert_eq!(args.video_id, "first"),
+            _ => panic!("generate must come first"),
+        }
+        match receiver.recv() {
+            Ok(Job::MintFromAttestation { video_id, .. }) => assert_eq!(video_id, "second"),
+            _ => panic!("mint must come second"),
+        }
+        assert!(matches!(receiver.recv(), Ok(Job::Discard { .. })));
+
+        // The reply clone kept outside a job answers its caller
+        // with the panic error for every job kind, so no caller
+        // waits on a reply a panicking job never sends.
+        let (reply, answer) = std::sync::mpsc::channel();
+        job_reply(&Job::Discard { reply }).send_error("boom".to_string());
+        assert_eq!(answer.recv(), Ok(Err("boom".to_string())));
+        let (reply, answer) = std::sync::mpsc::channel();
+        job_reply(&Job::MintFromAttestation {
+            video_id: "v".to_string(),
+            proxy_url: None,
+            reply,
+        })
+        .send_error("boom".to_string());
+        assert_eq!(answer.recv(), Ok(Err("boom".to_string())));
+        let (reply, answer) = std::sync::mpsc::channel();
+        job_reply(&Job::Generate {
+            args: Box::new(valid_args()),
+            reply,
+        })
+        .send_error("boom".to_string());
+        assert_eq!(answer.recv(), Ok(Err("boom".to_string())));
     }
 }

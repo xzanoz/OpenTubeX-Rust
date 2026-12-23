@@ -12,10 +12,19 @@
 # rust/bridge/ (the CI web job runs it after the Trunk build, whose
 # index.html copies the bridge but not Shaka; locally it is also
 # the cheap resync after a bridge edit, no full rebuild needed).
+# Both paths also sync the vendored bgutils-js bundle at
+# rust/bridge/vendor/bgutils-js-<version>/ into dist/bgutils/
+# (minus its README; the app-local asset layout the shell
+# defaults to). If that folder is ever removed they copy nothing
+# and drop a dist/bgutils/ left behind as an orphan. A partial
+# vendor directory refuses the sync instead of shipping half a
+# bundle.
 # `./build-dist.sh --verify` only checks an existing dist/ (either
 # build path) and fails hard on any missing file or reference, or
 # a player-bridge.js that differs from rust/bridge/player-bridge.js
-# (a stale copy from before the last bridge edit); the
+# (a stale copy from before the last bridge edit), or a bgutils
+# copy that is partial, stale, orphaned, or referenced but absent;
+# the
 # normal and --shaka-only paths run the same check before returning,
 # so a broken dist cannot pass silently. Run --verify again right
 # before the real-browser gate if dist/ may have been touched since.
@@ -47,6 +56,9 @@ cd "$(dirname "$0")"
 # both paths ship the identical patched build. Bump version,
 # sha512, and patch file name together on a shaka-player upgrade.
 SHAKA_VERSION=5.3.7
+# Vendored bgutils-js: bump with rust/bridge/vendor/bgutils-js-*/
+# and BGUTILS_VERSION in rust/shell/src/po_token.rs together.
+BGUTILS_VERSION=4.0.3
 SHAKA_SHA512=aaa68210b3afa4dbf4795f5614188c854232de51df51b9af481c5ffe47b83eec064526a4e40be28a74589062ab4dfd4eb40ae5e02a2efae733ae7820f8927fea
 copy_shaka() {
   dest=${1:-dist}
@@ -101,6 +113,38 @@ copy_bridge() {
   mv "$dest/.player-bridge.js.tmp.$$" "$dest/player-bridge.js"
 }
 
+# Mirror the vendored bgutils-js bundle, when one exists, into
+# dist/bgutils/ minus its README (see the header and the vendor
+# folder's README). The whole tree ships: the three shims import
+# core/ and utils/ beside them. A partial vendor directory fails
+# before dist/ is touched, and no vendor directory drops a stale
+# dist copy, so the dist never ships a bundle the repo no longer
+# carries. The mirror is built beside the live copy and swapped
+# by rename, so an interrupted sync cannot leave half a bundle
+# where the browser gate is serving.
+copy_bgutils() {
+  dest=${1:-dist}
+  src=../../bridge/vendor/bgutils-js-$BGUTILS_VERSION
+  if [ ! -d "$src" ]; then
+    rm -rf "$dest/bgutils"
+    return 0
+  fi
+  for rel in botguard.js utils.js webpo.js LICENSE \
+      core/BotGuardClient.js core/ChallengeFetcher.js \
+      core/WebPoMinter.js utils/EventEmitterLike.js \
+      utils/constants.js utils/helpers.js utils/types.js; do
+    if [ ! -s "$src/$rel" ]; then
+      echo "build-dist.sh: vendored bgutils incomplete: $src/$rel missing or empty" >&2
+      exit 1
+    fi
+  done
+  rm -rf "$dest/.bgutils.tmp.$$"
+  cp -R "$src" "$dest/.bgutils.tmp.$$"
+  rm -f "$dest/.bgutils.tmp.$$/README.md"
+  rm -rf "$dest/bgutils"
+  mv "$dest/.bgutils.tmp.$$" "$dest/bgutils"
+}
+
 # One mutating run at a time, and undo a mid-swap kill first.
 # The lock is this script file: no lock file to gitignore, and
 # it is released by the kernel if the run dies. Without flock
@@ -137,7 +181,8 @@ begin_mutation() {
 # source), so the heredoc below cannot drift from the Trunk source
 # and a jointly weakened CSP cannot pass on substrings alone.
 verify_dist() {
-  DIST_DIR=${1:-dist} SHAKA_VERSION=$SHAKA_VERSION python3 - <<'PY'
+  DIST_DIR=${1:-dist} SHAKA_VERSION=$SHAKA_VERSION \
+    BGUTILS_VERSION=$BGUTILS_VERSION python3 - <<'PY'
 import json, os, re, sys
 from pathlib import Path
 
@@ -200,6 +245,46 @@ if bridge.is_file():
         problems.append("dist/player-bridge.js drifts from "
                         "rust/bridge/player-bridge.js (stale copy; "
                         "run ./build-dist.sh --shaka-only or rebuild)")
+# Vendored bgutils-js: all-or-nothing once either side exists.
+# A vendor directory without a matching dist copy, a dist copy
+# with no vendor source behind it, a partial set on either side,
+# or a stale byte all fail, so the mint never loads half a bundle
+# or yesterday's. The dist tree must mirror the vendor tree
+# exactly (minus its README): unexpected files fail too, they are
+# not the scanned bundle and nothing reviewed them.
+bg_keys = ("botguard", "utils", "webpo")
+vendor = Path("../../bridge/vendor/bgutils-js-"
+              + os.environ.get("BGUTILS_VERSION", ""))
+dist_bg = dist / "bgutils"
+if vendor.is_dir() or dist_bg.exists():
+    if not vendor.is_dir():
+        problems.append(f"dist/bgutils/ has no {vendor} "
+                        "source (orphan copy; run ./build-dist.sh "
+                        "--shaka-only or rebuild)")
+    for key in bg_keys:
+        src = vendor / f"{key}.js"
+        if vendor.is_dir() and (not src.is_file() or src.stat().st_size == 0):
+            problems.append(f"{vendor}/{key}.js "
+                            "missing or empty (partial vendor bundle)")
+    shipped_rels = set()
+    if vendor.is_dir():
+        for src in sorted(vendor.rglob("*")):
+            if not src.is_file() or src.name == "README.md":
+                continue
+            rel = src.relative_to(vendor).as_posix()
+            shipped_rels.add(rel)
+            shipped = need(f"bgutils/{rel}")
+            if shipped and shipped.read_bytes() != src.read_bytes():
+                problems.append(f"dist/bgutils/{rel} drifts from "
+                                f"{vendor}/{rel} "
+                                "(stale copy; run ./build-dist.sh "
+                                "--shaka-only or rebuild)")
+    if dist_bg.is_dir():
+        for extra in sorted(dist_bg.rglob("*")):
+            if extra.is_file() and extra.relative_to(
+                    dist_bg).as_posix() not in shipped_rels:
+                problems.append("unexpected file in dist/bgutils/: "
+                                f"{extra.relative_to(dist_bg).as_posix()}")
 shaka = dist / "shaka-player.js"
 if shaka.is_file():
     data = shaka.read_bytes()
@@ -478,6 +563,31 @@ for js in sorted(dist.rglob("*.js")):
         check_ref(ref, f"dist/{js.relative_to(dist)}",
                   "" if base == "." else base)
 
+# A local bgutils reference is a load the generic scans above can
+# miss: bgutilsUrls values are plain strings handed to the bridge,
+# not import/fetch calls. Any bgutils/<name>.js named in shipped
+# HTML/CSS/JS (the vendored bundle itself and Shaka excluded, as
+# above) must be one of the three modules and exist in dist/, so
+# wiring the app-local URLs without the bundle fails here instead
+# of at mint time. The old CDN spelling (bgutils-js@4.0.3/botguard)
+# does not match; the shell refuses remote URLs outright.
+for shipped in sorted(dist.rglob("*")):
+    if (not shipped.is_file() or shipped.suffix not in (".html", ".css", ".js")
+            or shipped.name == "shaka-player.js"
+            or dist_bg in shipped.parents):
+        continue
+    for name in re.findall(r"bgutils/([\w-]+)\.js",
+                           shipped.read_text(errors="replace")):
+        rel = f"bgutils/{name}.js"
+        if name not in bg_keys:
+            problems.append(f"dist/{shipped.relative_to(dist)} references "
+                            f"unknown bgutils module {rel}")
+        elif not (dist / rel).is_file():
+            msg = (f"dist/{shipped.relative_to(dist)} references "
+                   f"missing dist/{rel}")
+            if msg not in problems:
+                problems.append(msg)
+
 if problems:
     print("dist verification FAILED:", file=sys.stderr)
     for problem in problems:
@@ -502,6 +612,8 @@ case "${1:-}" in
   --shaka-only)
     begin_mutation
     mkdir -p dist
+    # First: a partial vendor bundle refuses before dist/ changes.
+    copy_bgutils
     copy_bridge
     copy_shaka
     verify_dist
@@ -528,6 +640,7 @@ wasm-bindgen --target web --out-dir dist.new --out-name opentubex-web \
   ../../target/wasm32-unknown-unknown/release/opentubex-web.wasm
 cp styles.css dist.new/
 copy_bridge dist.new
+copy_bgutils dist.new
 copy_shaka dist.new
 cp -R ../../../static dist.new/static
 cat > dist.new/index.html <<'HTML'

@@ -275,9 +275,11 @@
 
 <h2>PO token / bgutils (load check only, no minting)</h2>
 <p>
-  Checks that the three bgutils-js <code>4.0.3</code> subpath builds the
-  bridge expects (<code>botguard</code>, <code>utils</code>, <code>webpo</code>)
-  load from esm.sh and expose the names <code>mintPoToken</code> imports.
+  Checks that the three vendored bgutils-js <code>4.0.3</code> subpath
+  builds the bridge expects (<code>botguard</code>, <code>utils</code>,
+  <code>webpo</code>) load from
+  <code>vendor/bgutils-js-4.0.3/</code> and expose the names
+  <code>mintPoToken</code> imports.
   It does <strong>not</strong> run BotGuard and does <strong>not</strong> mint
   a token: minting must run in an isolated webview/session with no user
   data (see README.md), which this page is not.
@@ -1038,10 +1040,12 @@ document.getElementById('player').addEventListener('click', async (event) => {
   }
 })
 
+// The vendored bundle beside this page (the same files
+// build-dist.sh copies into dist/bgutils/), not a CDN build.
 const BGUTILS_URLS = {
-  botguard: 'https://esm.sh/bgutils-js@4.0.3/botguard',
-  utils: 'https://esm.sh/bgutils-js@4.0.3/utils',
-  webpo: 'https://esm.sh/bgutils-js@4.0.3/webpo'
+  botguard: './vendor/bgutils-js-4.0.3/botguard.js',
+  utils: './vendor/bgutils-js-4.0.3/utils.js',
+  webpo: './vendor/bgutils-js-4.0.3/webpo.js'
 }
 // Names player-bridge.js mintPoToken destructures from each subpath.
 // GOOG_API_KEY is only checked for presence; its value is never printed.

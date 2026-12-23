@@ -1019,6 +1019,15 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                             // The declared length is server input:
                             // reject a negative or over-budget one
                             // before any media is buffered for it.
+                            // A negative start or duration is the
+                            // same class: no timeline can place it.
+                            if candidate.start_ms < 0
+                                || candidate.duration_ms.is_some_and(|ms| ms < 0)
+                            {
+                                return Err(Error::Protocol(
+                                    "segment start or duration is negative".into(),
+                                ));
+                            }
                             match candidate.segment_length_bytes {
                                 Some(expected) if expected < 0 => {
                                     return Err(Error::Protocol(
@@ -1335,18 +1344,21 @@ impl SabrFormat {
 
     /// Segment references for a presentation of `duration_ms`:
     /// the measured [`segments`](Self::segments) when present
-    /// (invalid or non-increasing entries yield `None`, never a
-    /// silent fallback), else references tiled every
+    /// (invalid, overlapping, or non-consecutively numbered
+    /// entries yield `None`, never a silent fallback; the
+    /// manifest's `$Number$` counts up from the first sequence
+    /// number, so a gap in numbering would request the wrong
+    /// `sq`), else references tiled every
     /// `segment_duration_sec` with the last one clipped to the
     /// duration, as the player bridge tiles them. `None` when
     /// neither source can pace the presentation.
     pub fn segment_references(&self, duration_ms: u64) -> Option<Vec<ManifestSegment>> {
         if !self.segments.is_empty() {
             let valid = self.segments.iter().all(ManifestSegment::is_valid)
-                && self
-                    .segments
-                    .windows(2)
-                    .all(|pair| pair[1].start_ms >= pair[0].end_ms);
+                && self.segments.windows(2).all(|pair| {
+                    pair[1].start_ms >= pair[0].end_ms
+                        && pair[0].sequence_number.checked_add(1) == Some(pair[1].sequence_number)
+                });
             return valid.then(|| self.segments.clone());
         }
         let step_ms = (self.segment_duration_sec? * 1000.0).round();
@@ -1367,7 +1379,9 @@ impl SabrFormat {
                 start_ms,
                 end_ms: start_ms.saturating_add(step_ms).min(duration_ms),
             });
-            start_ms += step_ms;
+            // Saturating: a huge step beside a huge duration must
+            // end the tiling, not overflow the start.
+            start_ms = start_ms.saturating_add(step_ms);
         }
         Some(references)
     }
@@ -1697,12 +1711,21 @@ fn parse_sidx(box_bytes: &[u8], sidx_offset: u64) -> Result<Sidx, Error> {
             .checked_add(reference_size - 1)
             .ok_or_else(|| Error::Protocol("sidx reference range overflow".into()))?;
         let unscaled_end = unscaled_start + u128::from(duration);
+        let (start_ms, end_ms) = (to_ms(unscaled_start), to_ms(unscaled_end));
+        // A zero or sub-millisecond duration rounds to a
+        // zero-length timeline entry (`d="0"` in the manifest);
+        // refuse it like the zero reference size above.
+        if end_ms <= start_ms {
+            return Err(Error::Protocol(
+                "sidx reference duration rounds to zero milliseconds".into(),
+            ));
+        }
         references.push(SidxReference {
             sequence_number: u32::from(index) + 1,
             start_byte,
             end_byte,
-            start_ms: to_ms(unscaled_start),
-            end_ms: to_ms(unscaled_end),
+            start_ms,
+            end_ms,
         });
         unscaled_start = unscaled_end;
         start_byte = end_byte + 1;
@@ -2008,12 +2031,19 @@ fn parse_webm_cues(
             ),
             None => (duration_ticks, u64::MAX),
         };
+        let (start_ms, end_ms) = (to_ms(ticks as f64), to_ms(end_ticks));
+        // Duplicate or backwards cue times, and a last cue at or
+        // past the container duration, name a zero or negative
+        // segment; refuse them like backwards cluster positions.
+        if end_ms <= start_ms {
+            return Err(Error::Protocol("WebM cue times do not increase".into()));
+        }
         references.push(SidxReference {
             sequence_number: index as u32 + 1,
             start_byte,
             end_byte,
-            start_ms: to_ms(ticks as f64),
-            end_ms: to_ms(end_ticks),
+            start_ms,
+            end_ms,
         });
     }
     Ok(WebmCues {
@@ -3821,5 +3851,196 @@ mod tests {
             parse_init_index(&raw),
             Err(Error::Protocol(message)) if message.contains("backwards")
         ));
+    }
+
+    fn timeline_format(segment_duration_sec: Option<f64>) -> SabrFormat {
+        SabrFormat {
+            format_id: FormatId::new(140),
+            mime_type: "audio/mp4".to_owned(),
+            bitrate: None,
+            width: None,
+            height: None,
+            fps: None,
+            init_range: None,
+            index_range: None,
+            segment_duration_sec,
+            segments: Vec::new(),
+        }
+    }
+
+    fn measured(sequence_number: u32, start_ms: u64, end_ms: u64) -> ManifestSegment {
+        ManifestSegment {
+            sequence_number,
+            start_ms,
+            end_ms,
+        }
+    }
+
+    #[test]
+    fn segment_timeline_tiling_edge_cases() {
+        // An exact multiple leaves no trailing zero-length segment,
+        // and a presentation shorter than one segment is one
+        // clipped reference, as the bridge tiles them.
+        let format = timeline_format(Some(5.0));
+        assert_eq!(
+            format.segment_references(10_000),
+            Some(vec![measured(1, 0, 5_000), measured(2, 5_000, 10_000)])
+        );
+        assert_eq!(
+            format.segment_references(3_000),
+            Some(vec![measured(1, 0, 3_000)])
+        );
+
+        // Non-finite, negative, and sub-millisecond durations pace
+        // nothing; a half millisecond rounds up, as Math.round does.
+        for sec in [f64::NAN, f64::INFINITY, -5.0, 0.0004] {
+            assert_eq!(timeline_format(Some(sec)).segment_references(10_000), None);
+        }
+        assert_eq!(
+            timeline_format(Some(0.0015)).segment_references(5),
+            Some(vec![
+                measured(1, 0, 2),
+                measured(2, 2, 4),
+                measured(3, 4, 5)
+            ])
+        );
+
+        // The reference cap is exact: 100_000 one-millisecond
+        // references tile, one more millisecond refuses.
+        let format = timeline_format(Some(0.001));
+        assert_eq!(format.segment_references(100_000).unwrap().len(), 100_000);
+        assert_eq!(format.segment_references(100_001), None);
+
+        // A huge step beside a huge duration ends instead of
+        // overflowing the next start.
+        let references = timeline_format(Some(1e16))
+            .segment_references(u64::MAX)
+            .unwrap();
+        assert_eq!(references.len(), 2);
+        assert_eq!(references[1].end_ms, u64::MAX);
+    }
+
+    #[test]
+    fn segment_timeline_measured_edge_cases() {
+        // A nonzero first start and a time gap are a legal
+        // timeline; the measured end may also run past the
+        // nominal presentation duration.
+        let mut format = timeline_format(Some(5.0));
+        format.segments = vec![measured(3, 1_000, 5_000), measured(4, 6_000, 12_000)];
+        assert_eq!(format.segment_references(10_000).unwrap().len(), 2);
+
+        // Overlapping entries, a numbering gap, and a repeated
+        // number all refuse: $Number$ counts up from the first
+        // sequence number, so only consecutive numbering names
+        // the segments the server numbered.
+        format.segments = vec![measured(3, 0, 5_000), measured(4, 4_999, 9_000)];
+        assert_eq!(format.segment_references(10_000), None);
+        format.segments = vec![measured(3, 0, 5_000), measured(5, 5_000, 9_000)];
+        assert_eq!(format.segment_references(10_000), None);
+        format.segments = vec![measured(3, 0, 5_000), measured(3, 5_000, 9_000)];
+        assert_eq!(format.segment_references(10_000), None);
+
+        // Equal durations across a gap must not repeat-compress
+        // (the repeat would move the second segment earlier);
+        // three contiguous equal durations compress to r="2".
+        let mut format = timeline_format(None);
+        format.segments = vec![measured(1, 0, 4_000), measured(2, 5_000, 9_000)];
+        let manifest = dash_manifest(
+            &[format.clone()],
+            "https://rr1---sn-abc.googlevideo.com/x",
+            &ManifestOptions {
+                duration_ms: 9_000,
+                ..ManifestOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(manifest.mpd.contains("<S t=\"0\" d=\"4000\"/>"));
+        assert!(manifest.mpd.contains("<S t=\"5000\" d=\"4000\"/>"));
+        assert!(!manifest.mpd.contains("d=\"4000\" r=\""));
+
+        format.segments = vec![
+            measured(1, 0, 4_000),
+            measured(2, 4_000, 8_000),
+            measured(3, 8_000, 12_000),
+        ];
+        let manifest = dash_manifest(
+            &[format],
+            "https://rr1---sn-abc.googlevideo.com/x",
+            &ManifestOptions {
+                duration_ms: 12_000,
+                ..ManifestOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(manifest.mpd.contains("<S t=\"0\" d=\"4000\" r=\"2\"/>"));
+    }
+
+    #[test]
+    fn segment_timeline_index_and_ump_edge_cases() {
+        // sidx times round from the cumulative unscaled time, as
+        // the source's Math.round(nativeTime * 1000) does, so
+        // 1001/30000 s references stay contiguous in milliseconds.
+        let moov = mp4_box(b"moov", &[0u8; 8]);
+        let mut raw = moov.clone();
+        raw.extend(sidx_box(
+            0,
+            30_000,
+            0,
+            0,
+            &[(10, 1001), (10, 1001), (10, 1001)],
+        ));
+        let index = parse_init_index(&raw).unwrap();
+        let times: Vec<(u64, u64)> = index
+            .references
+            .iter()
+            .map(|reference| (reference.start_ms, reference.end_ms))
+            .collect();
+        assert_eq!(times, vec![(0, 33), (33, 67), (67, 100)]);
+
+        // A zero sidx duration, and one too short to reach a
+        // millisecond, are refused instead of naming d="0".
+        for (timescale, duration) in [(1000, 0), (90_000, 1)] {
+            let mut raw = moov.clone();
+            raw.extend(sidx_box(0, timescale, 0, 0, &[(10, duration)]));
+            assert!(matches!(
+                parse_init_index(&raw),
+                Err(Error::Protocol(message)) if message.contains("zero milliseconds")
+            ));
+        }
+
+        // Duplicate cue times and a last cue at the container
+        // duration name zero-length WebM segments; refused.
+        let info = ebml(&[0x44, 0x89], &10_000f64.to_be_bytes());
+        let mut duplicate = cue_point(0, Some(100));
+        duplicate.extend(cue_point(0, Some(600)));
+        let (raw, _, _) = webm_raw(&info, &duplicate);
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("do not increase")
+        ));
+        let (raw, _, _) = webm_raw(&info, &cue_point(10_000, Some(100)));
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("do not increase")
+        ));
+
+        // A UMP MediaHeader with a negative start or duration
+        // (int64 fields 11/12) cannot be placed on a timeline.
+        for (field, value) in [(11, -1i64), (12, -5)] {
+            let mut payload = Vec::new();
+            put_varint_field(&mut payload, 1, 2);
+            put_varint_field(&mut payload, 9, 2);
+            put_varint_field(&mut payload, 11, 10_000);
+            put_varint_field(&mut payload, 12, 5_000);
+            put_varint_field(&mut payload, field, value as u64);
+            put_bytes_field(&mut payload, 13, &wanted().format_id.encode());
+            let mut body = part(part_id::MEDIA_HEADER, &payload);
+            body.extend(media_part(part_id::MEDIA, 2, b"audio"));
+            body.extend(media_part(part_id::MEDIA_END, 2, b""));
+            assert!(matches!(
+                parse_ump_response(&body, &wanted()),
+                Err(Error::Protocol(message)) if message.contains("negative")
+            ));
+        }
     }
 }

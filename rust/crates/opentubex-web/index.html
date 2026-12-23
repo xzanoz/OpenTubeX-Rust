@@ -24,10 +24,13 @@
        runtime, and Trunk copy-file cannot rename the patched
        shaka-player.ui-es2021.js to the ./shaka-player.js the app
        loads. After a Trunk build run `./build-dist.sh --shaka-only`
-       (CI does), then `./build-dist.sh --verify` before the browser
-       gate; verify fails hard if bridge (byte-identical to
+       (CI does; it also syncs a vendored
+       rust/bridge/vendor/bgutils-js-4.0.3/ bundle into
+       dist/bgutils/), then `./build-dist.sh --verify` before the
+       browser gate; verify fails hard if bridge (byte-identical to
        rust/bridge/player-bridge.js), Shaka, locales, the bundled
-       instance list, or any index/CSS/JS reference is missing. -->
+       instance list, a partial/stale/orphan bgutils copy, or any
+       index/CSS/JS reference is missing. -->
   <link data-trunk rel="rust" data-wasm-opt="z">
 </head>
 <body></body>

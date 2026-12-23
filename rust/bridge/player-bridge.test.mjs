@@ -2027,6 +2027,142 @@ test('po-token: host bgutilsUrls, coded challenge errors, empty token', async ()
   }
 })
 
+// Live-mint branches the tests above do not reach: fetching the
+// challenge via att/get when the watch page carried no interpreter
+// URL (protocol-relative URL normalized), reusing the attestation
+// for later videos, and the remaining coded failures (library
+// missing/invalid, interpreter load, no integrity token, plain
+// BotGuard/minter throws wrapped). Mock fetch + data: URLs only.
+test('po-token: att/get challenge fetch, attestation reuse, remaining failures', async () => {
+  const dataUrl = source => `data:text/javascript,${encodeURIComponent(source)}`
+  const bgutilsUrls = {
+    botguard: dataUrl(`
+      export const BotGuardClient = {
+        async create() {
+          if (globalThis.__poBgFail) throw new Error('botguard create down')
+          return { async snapshot({ webPoSignalOutput }) {
+            webPoSignalOutput.push('signal')
+            return 'botguard-response'
+          } }
+        }
+      }`),
+    utils: dataUrl(`
+      export const GOOG_API_KEY = 'mock-key'
+      export const buildURL = () => 'https://example.invalid/GenerateIT'`),
+    webpo: dataUrl(`
+      export const WebPoMinter = {
+        async create() {
+          return { mintAsWebsafeString: async videoId => {
+            if (globalThis.__poMint === 'throw') throw new Error('minter down')
+            if (globalThis.__poMint === 'empty') return ''
+            return \`token-for-\${videoId}\`
+          } }
+        }
+      }`)
+  }
+  const context = { client: { visitorData: 'visitor-1', clientVersion: 'mock' } }
+  const base = { bgutilsUrls, videoId: 'vid1', context, ytConfig: {} }
+  const withInterpreter = url => ({
+    R: { bgChallenge: { program: 'p', globalName: 'MockBgVm',
+      interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue: url } } }
+  })
+  const realFetch = globalThis.fetch
+  globalThis.window = {}
+  try {
+    // No interpreterUrl: att/get is POSTed with the session headers
+    // and eacrToken, its protocol-relative interpreter URL is
+    // normalized to https, and a lifetime already past clamps to 0.
+    const fetches = []
+    globalThis.fetch = async (url, init) => {
+      fetches.push([url, init])
+      if (url.includes('att/get')) {
+        return { ok: true, status: 200, json: async () => ({ bgChallenge: {
+          program: 'p', globalName: 'MockBgVm',
+          interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
+            '//example.invalid/interpreter.js' }
+        } }) }
+      }
+      if (url.includes('interpreter')) {
+        return { text: async () => 'window.MockBgVm = {}' }
+      }
+      return { json: async () => ['integrity-token', 50, 100] }
+    }
+    assert.equal(await mintPoToken({
+      ...base,
+      initialAttestationData: {
+        R: { bgChallenge: { program: 'p', globalName: 'MockBgVm' } },
+        T: 'eacr-token'
+      }
+    }), 'token-for-vid1')
+    assert.equal(poTokenValidForSecs(), 0)
+    assert.match(fetches[0][0], /youtubei\/v1\/att\/get/)
+    assert.equal(fetches[0][1].method, 'POST')
+    assert.equal(fetches[0][1].headers['X-Goog-Visitor-Id'], 'visitor-1')
+    assert.equal(fetches[0][1].headers['X-Youtube-Client-Version'], 'mock')
+    assert.deepEqual(JSON.parse(fetches[0][1].body), {
+      engagementType: 'ENGAGEMENT_TYPE_UNBOUND', eacrToken: 'eacr-token', context
+    })
+    assert.equal(fetches[1][0], 'https://example.invalid/interpreter.js')
+
+    // Attestation reuse: later videos mint with no new fetch, and a
+    // throwing/empty minter is coded mint-failed, not a raw error or
+    // an empty token; the attestation survives both.
+    const fetchCount = fetches.length
+    assert.equal(await mintFromAttestation('vid2'), 'token-for-vid2')
+    assert.equal(fetches.length, fetchCount)
+    globalThis.__poMint = 'throw'
+    await rejectsWithCode(mintFromAttestation('vid2'), 'po-token/mint-failed')
+    globalThis.__poMint = 'empty'
+    await rejectsWithCode(mintFromAttestation('vid2'), 'po-token/mint-failed')
+    delete globalThis.__poMint
+    assert.equal(await mintFromAttestation('vid2'), 'token-for-vid2')
+    discardAttestation()
+
+    // Remaining coded failures, still no network.
+    const challenge = withInterpreter('https://example.invalid/interpreter.js')
+    await rejectsWithCode(mintPoToken({
+      ...base, initialAttestationData: { R: {} }
+    }), 'po-token/challenge-failed')
+    await rejectsWithCode(mintPoToken({
+      ...base, initialAttestationData: withInterpreter(123)
+    }), 'po-token/challenge-failed')
+    await rejectsWithCode(mintPoToken({
+      ...base,
+      bgutilsUrls: { botguard: 'node:nope-a', utils: 'node:nope-b', webpo: 'node:nope-c' },
+      initialAttestationData: challenge
+    }), 'po-token/library-missing')
+    const emptyModule = dataUrl('export const nothing = true')
+    await rejectsWithCode(mintPoToken({
+      ...base,
+      bgutilsUrls: { botguard: emptyModule, utils: emptyModule, webpo: emptyModule },
+      initialAttestationData: challenge
+    }), 'po-token/library-invalid')
+    globalThis.fetch = async () => { throw new Error('connection refused') }
+    await rejectsWithCode(mintPoToken({ ...base, initialAttestationData: challenge }),
+      'po-token/challenge-failed')
+    globalThis.fetch = async () => ({ text: async () => '' })
+    await rejectsWithCode(mintPoToken({ ...base, initialAttestationData: challenge }),
+      'po-token/challenge-failed')
+    // Interpreter loads but GenerateIT returns no integrity token.
+    globalThis.fetch = async url => url.includes('interpreter')
+      ? { text: async () => 'window.MockBgVm = {}' }
+      : { json: async () => [null, 3700, 100] }
+    await rejectsWithCode(mintPoToken({ ...base, initialAttestationData: challenge }),
+      'po-token/mint-failed')
+    assert.equal(await mintFromAttestation('vid1'), null)
+    // Plain BotGuard throw is wrapped, never leaked raw.
+    globalThis.__poBgFail = true
+    await rejectsWithCode(mintPoToken({ ...base, initialAttestationData: challenge }),
+      'po-token/mint-failed')
+  } finally {
+    globalThis.fetch = realFetch
+    delete globalThis.window
+    delete globalThis.__poBgFail
+    delete globalThis.__poMint
+    discardAttestation()
+  }
+})
+
 // youtubei-harness.mjs --json is the structured mode a Rust consumer
 // parses: one line, versioned, with a derived verdict. Exercised here
 // against a mock library in the pinned dist layout (no network, no
@@ -2220,6 +2356,124 @@ test('po-token remint timer: repeats, replaces, cancels, coded failures', async 
     retrying.cancel()
     assert.equal(emptyErrors.length, 1)
     assert.equal(emptyErrors[0].code, 'po-token/mint-failed')
+  } finally {
+    cancelPoTokenRemint()
+    discardAttestation()
+  }
+})
+
+// Remint paths the timer test above does not reach: the default mint
+// (mintFromAttestation on a live attestation), the delay derived
+// from the attestation lifetime instead of an interval, and host
+// callbacks that throw. Mock bgutils/fetch only, no network.
+test('po-token remint: default mint, derived delay, throwing callbacks', async () => {
+  const waitFor = async (cond, ms = 3000) => {
+    const deadline = Date.now() + ms
+    while (!cond() && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 2))
+    }
+    assert.ok(cond(), 'condition not met in time')
+  }
+  const throwsCode = fn => assert.throws(fn,
+    error => error instanceof BridgeError && error.code === 'po-token/invalid-argument')
+  for (const bad of [
+    { mint: 'nope' }, { onError: 'nope' }, { delayMs: Infinity },
+    { leadSecs: -1 }, { validForSecs: NaN }
+  ]) {
+    throwsCode(() => schedulePoTokenRemint(
+      { videoId: 'vid1', onToken: () => {}, intervalMs: 5, ...bad }))
+  }
+
+  try {
+    // Derived delay: lifetime 61s with the default 60s lead fires
+    // after ~1s (the clamp floor), not immediately.
+    const derived = []
+    const derivedHandle = schedulePoTokenRemint({
+      videoId: 'vid1', validForSecs: 61,
+      mint: async () => 'derived-token',
+      onToken: token => derived.push(token)
+    })
+    await new Promise(resolve => setTimeout(resolve, 100))
+    assert.deepEqual(derived, [], 'derived delay is not immediate')
+    await waitFor(() => derived.length >= 1)
+    derivedHandle.cancel()
+    assert.deepEqual(derived, ['derived-token'])
+
+    // Default mint from a live attestation: after a real (mocked)
+    // mint, scheduling with no interval/delay is allowed because the
+    // lifetime is known, and with an interval the attestation minter
+    // delivers without any custom mint function.
+    const dataUrl = source => `data:text/javascript,${encodeURIComponent(source)}`
+    const realFetch = globalThis.fetch
+    globalThis.window = {}
+    globalThis.fetch = async url => url.includes('interpreter')
+      ? { text: async () => 'window.MockBgVm = {}' }
+      : { json: async () => ['integrity-token', 3700, 100] }
+    try {
+      assert.equal(await mintPoToken({
+        bgutilsUrls: {
+          botguard: dataUrl(`export const BotGuardClient = { async create() {
+            return { async snapshot() { return 'botguard-response' } } } }`),
+          utils: dataUrl(`export const GOOG_API_KEY = 'mock-key'
+            export const buildURL = () => 'https://example.invalid/GenerateIT'`),
+          webpo: dataUrl(`export const WebPoMinter = { async create() {
+            return { mintAsWebsafeString: async videoId => \`token-for-\${videoId}\` } } }`)
+        },
+        videoId: 'vid1',
+        context: { client: { visitorData: 'visitor-1', clientVersion: 'mock' } },
+        initialAttestationData: { R: { bgChallenge: {
+          program: 'p', globalName: 'MockBgVm',
+          interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
+            'https://example.invalid/interpreter.js' }
+        } } },
+        ytConfig: {}
+      }), 'token-for-vid1')
+    } finally {
+      globalThis.fetch = realFetch
+      delete globalThis.window
+    }
+    assert.equal(poTokenValidForSecs(), 3600)
+    const scheduled = []
+    schedulePoTokenRemint({ videoId: 'vid1', onToken: token => scheduled.push(token) })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.deepEqual(scheduled, [], 'known lifetime schedules, does not fire at once')
+    const delivered = []
+    schedulePoTokenRemint({
+      videoId: 'vid1', intervalMs: 5, onToken: token => delivered.push(token)
+    })
+    await waitFor(() => delivered.length >= 2)
+    cancelPoTokenRemint()
+    assert.ok(delivered.every(token => token === 'token-for-vid1'))
+    discardAttestation()
+
+    // onToken throwing is a coded failure that retries on the
+    // interval; onError throwing does not kill the timer either.
+    const errors = []
+    const recovered = []
+    let deliveries = 0
+    const retrying = schedulePoTokenRemint({
+      videoId: 'vid1', intervalMs: 5,
+      mint: async () => 'fresh-token',
+      onToken: token => {
+        if (++deliveries === 1) throw new Error('host sink down')
+        recovered.push(token)
+      },
+      onError: error => { errors.push(error); throw new Error('error sink down') }
+    })
+    await waitFor(() => recovered.length >= 1)
+    retrying.cancel()
+    assert.equal(errors.length, 1)
+    assert.ok(errors[0] instanceof BridgeError)
+    assert.equal(errors[0].code, 'po-token/mint-failed')
+    let attempts = 0
+    const failing = schedulePoTokenRemint({
+      videoId: 'vid1', intervalMs: 5,
+      mint: async () => { attempts++; throw new Error('botguard down') },
+      onToken: () => assert.fail('no token on failure'),
+      onError: () => { throw new Error('error sink down') }
+    })
+    await waitFor(() => attempts >= 3)
+    failing.cancel()
   } finally {
     cancelPoTokenRemint()
     discardAttestation()

@@ -104,6 +104,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Fixture test, no cargo/network: bridge + vendored-bgutils
+      # sync into dist and --verify rejecting missing references.
+      - name: Test build-dist sync and verify
+        working-directory: rust/crates/opentubex-web
+        timeout-minutes: 5
+        run: ./build-dist.test.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -143,7 +149,8 @@ jobs:
       # that cannot start. build-dist.sh owns the pinned version,
       # checksum, and repo patch, so CI reuses it instead of
       # duplicating them here. --shaka-only also refreshes the
-      # bridge copy, and --verify byte-checks it against
+      # bridge copy (and a vendored bgutils bundle, when one
+      # exists), and --verify byte-checks it against
       # rust/bridge/player-bridge.js, so a stale bridge cannot ship.
       - name: Add Shaka Player to dist
         working-directory: rust/crates/opentubex-web
