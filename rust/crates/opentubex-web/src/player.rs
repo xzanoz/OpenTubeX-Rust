@@ -9,7 +9,8 @@
 //! whole-video loop, the autoplay-next countdown (`autoplayCountdown`
 //! in Watch.js: ended arms it for `defaultInterval` seconds instead
 //! of advancing at once, cancel/play-now/toggle-autoplay act on it,
-//! and the host ticks it), and the presentation layout (theatre,
+//! interaction with the overlay pauses it, and the host ticks it),
+//! and the presentation layout (theatre,
 //! full-window, fullscreen, picture-in-picture, scroll miniplayer,
 //! plus the `defaultViewingMode` first-load/route-change arming). The last three need no new bridge command: they
 //! decide the same `seek`/`play` commands the bridge already knows,
@@ -321,11 +322,16 @@ pub enum AbRepeatValidation {
 /// ticked `remaining_secs` down to zero, unless cancelled first.
 /// The overlay shows [`AutoplayCountdown::seconds`], the whole
 /// seconds left, as `FtShakaVideoPlayer.vue` computes from `endsAt`.
+/// While the viewer interacts with the overlay (hover/focus, the
+/// SponsorBlock toast countdown's `countdownPaused` pattern) the
+/// host pauses it: ticks then leave `remaining_secs` untouched
+/// until it resumes, so reading the card never runs the clock out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AutoplayCountdown {
     pub video_id: String,
     pub title: String,
     pub remaining_secs: f64,
+    pub paused: bool,
 }
 
 impl AutoplayCountdown {
@@ -600,6 +606,13 @@ pub enum BridgeCommand {
         autoplay: bool,
     },
     Stop,
+    /// Host countdown timer for the armed autoplay-next overlay;
+    /// the bridge ticks and reports `autoplay:tick`/`complete`.
+    StartAutoplayCountdown {
+        video_id: String,
+        duration_secs: f64,
+    },
+    CancelAutoplayCountdown,
 }
 
 impl std::fmt::Debug for BridgeCommand {
@@ -677,6 +690,15 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("autoplay", autoplay)
                 .finish(),
             Self::Stop => write!(f, "Stop"),
+            Self::StartAutoplayCountdown {
+                video_id,
+                duration_secs,
+            } => f
+                .debug_struct("StartAutoplayCountdown")
+                .field("video_id", video_id)
+                .field("duration_secs", duration_secs)
+                .finish(),
+            Self::CancelAutoplayCountdown => write!(f, "CancelAutoplayCountdown"),
         }
     }
 }
@@ -742,6 +764,16 @@ impl BridgeCommand {
                 "startTime": start_time, "autoplay": autoplay,
             }),
             Self::Stop => json!({ "type": "stop" }),
+            Self::StartAutoplayCountdown {
+                video_id,
+                duration_secs,
+            } => json!({
+                "type": "startAutoplayCountdown", "videoId": video_id,
+                "durationMs": duration_secs * 1000.0,
+            }),
+            Self::CancelAutoplayCountdown => {
+                json!({ "type": "cancelAutoplayCountdown" })
+            }
         }
     }
 
@@ -814,6 +846,11 @@ impl BridgeCommand {
                 autoplay: flag(doc, "autoplay"),
             },
             "stop" => Self::Stop,
+            "startAutoplayCountdown" => Self::StartAutoplayCountdown {
+                video_id: text(doc, &["videoId"]),
+                duration_secs: number(doc, "durationMs")? / 1000.0,
+            },
+            "cancelAutoplayCountdown" => Self::CancelAutoplayCountdown,
             _ => return None,
         })
     }
@@ -885,7 +922,15 @@ impl BridgeHost {
     fn enqueue(&mut self, command: BridgeCommand) {
         use BridgeCommand::*;
         match &command {
-            Load { .. } | LoadSabr { .. } | LoadExternal { .. } | Stop => self.queue.clear(),
+            Load { .. } | LoadSabr { .. } | LoadExternal { .. } | Stop | CancelAutoplayCountdown => {
+                self.queue.retain(|queued| !matches!(queued, StartAutoplayCountdown { .. }));
+                if matches!(command, Load { .. } | LoadSabr { .. } | LoadExternal { .. } | Stop) {
+                    self.queue.clear();
+                }
+            }
+            StartAutoplayCountdown { .. } => {
+                self.queue.retain(|queued| !matches!(queued, StartAutoplayCountdown { .. }));
+            }
             Play | Pause => self.queue.retain(|queued| !matches!(queued, Play | Pause)),
             Seek { .. }
             | SetRate { .. }
@@ -1099,10 +1144,22 @@ pub enum BridgeEvent {
     AutoplayCancel,
     /// Overlay Play Now (`autoplay-play-now`): advance at once.
     AutoplayPlayNow,
+    /// Viewer interacting with the countdown overlay (hover/focus
+    /// in): hold the countdown until [`Self::AutoplayResume`].
+    AutoplayPause,
+    /// Interaction with the countdown overlay ended (hover/focus
+    /// out): the countdown runs again from where it held.
+    AutoplayResume,
     /// Autoplay switch (`toggle-autoplay`): flipping it off while
     /// a countdown runs aborts that countdown (Watch.js
     /// `toggleAutoplay`).
     ToggleAutoplay,
+    /// Bridge countdown tick (`autoplay:tick`).
+    AutoplayTick {
+        remaining_secs: f64,
+    },
+    /// Bridge countdown finished (`autoplay:complete`).
+    AutoplayComplete,
     /// Native fullscreen entered/left (`fullscreenchange`); the
     /// host reports the element state, Esc included, so the
     /// presentation cannot claim fullscreen the browser left.
@@ -1157,7 +1214,13 @@ impl BridgeEvent {
             Self::SkipToPrev => json!({ "type": "skipToPrev" }),
             Self::AutoplayCancel => json!({ "type": "autoplayCancel" }),
             Self::AutoplayPlayNow => json!({ "type": "autoplayPlayNow" }),
+            Self::AutoplayPause => json!({ "type": "autoplayPause" }),
+            Self::AutoplayResume => json!({ "type": "autoplayResume" }),
             Self::ToggleAutoplay => json!({ "type": "toggleAutoplay" }),
+            Self::AutoplayTick { remaining_secs } => json!({
+                "type": "autoplay:tick", "remainingMs": remaining_secs * 1000.0,
+            }),
+            Self::AutoplayComplete => json!({ "type": "autoplay:complete" }),
             Self::FullscreenChanged { fullscreen } => {
                 json!({ "type": "fullscreenChanged", "fullscreen": fullscreen })
             }
@@ -1274,7 +1337,13 @@ impl BridgeEvent {
             "skip-to-prev" | "skipToPrev" => Self::SkipToPrev,
             "autoplay-cancel" | "autoplayCancel" => Self::AutoplayCancel,
             "autoplay-play-now" | "autoplayPlayNow" => Self::AutoplayPlayNow,
+            "autoplay-pause" | "autoplayPause" => Self::AutoplayPause,
+            "autoplay-resume" | "autoplayResume" => Self::AutoplayResume,
             "toggle-autoplay" | "toggleAutoplay" => Self::ToggleAutoplay,
+            "autoplay:tick" => Self::AutoplayTick {
+                remaining_secs: number_or_value(doc, "remainingMs")? / 1000.0,
+            },
+            "autoplay:complete" => Self::AutoplayComplete,
             "fullscreenChanged" | "fullscreenchange" | "video:fullscreenchange" => {
                 Self::FullscreenChanged {
                     fullscreen: doc
@@ -2729,12 +2798,15 @@ impl Player {
         self.queue = queue;
         // Up Next filters/hiding changed under a running countdown:
         // Watch.js counts down to the next row still allowed, with
-        // a fresh interval, or cancels when none is left.
-        if self.autoplay_countdown.is_some() {
+        // a fresh interval, or cancels when none is left. A viewer
+        // still interacting with the overlay keeps it held.
+        if let Some(countdown) = &self.autoplay_countdown {
+            let paused = countdown.paused;
             self.autoplay_countdown = self.next_playable_item().map(|item| AutoplayCountdown {
                 video_id: item.video_id.clone(),
                 title: item.title.clone(),
                 remaining_secs: self.autoplay_interval_secs,
+                paused,
             });
         }
     }
@@ -2773,16 +2845,55 @@ impl Player {
         }
     }
 
+    /// Interaction with the overlay began (hover/focus in): hold
+    /// the countdown where it is, like the SponsorBlock toast's
+    /// `pauseSponsorBlockToastCountdown`. Idempotent; returns
+    /// whether this call held a running countdown.
+    pub fn pause_autoplay_countdown(&mut self) -> bool {
+        match &mut self.autoplay_countdown {
+            Some(countdown) if !countdown.paused => {
+                countdown.paused = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Interaction with the overlay ended (hover/focus out): the
+    /// countdown runs again from the held remainder, like
+    /// `resumeSponsorBlockToastCountdown`. Idempotent; returns
+    /// whether this call released a held countdown.
+    pub fn resume_autoplay_countdown(&mut self) -> bool {
+        match &mut self.autoplay_countdown {
+            Some(countdown) if countdown.paused => {
+                countdown.paused = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Host clock tick for the countdown (the Vue overlay ticks
     /// every 250 ms); returns the advance commands at expiry.
-    /// Non-positive/non-finite elapsed time never expires it.
+    /// Non-positive/non-finite elapsed time never expires it, a
+    /// held (interacted-with) countdown does not move, and one
+    /// whose autoplay was switched off or whose video now repeats
+    /// (loop/A-B turned on meanwhile) aborts instead of advancing:
+    /// only an explicit Play Now may still advance then.
     pub fn tick_autoplay_countdown(&mut self, elapsed_secs: f64) -> Vec<BridgeCommand> {
         if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
             return Vec::new();
         }
+        if self.autoplay_countdown.is_none() {
+            return Vec::new();
+        }
+        if !self.autoplay_next || self.is_repeating() {
+            self.autoplay_countdown = None;
+            return Vec::new();
+        }
         match &mut self.autoplay_countdown {
-            Some(countdown) => countdown.remaining_secs -= elapsed_secs,
-            None => return Vec::new(),
+            Some(countdown) if !countdown.paused => countdown.remaining_secs -= elapsed_secs,
+            _ => return Vec::new(),
         }
         if self
             .autoplay_countdown
@@ -3655,6 +3766,11 @@ impl Player {
         if loop_video {
             self.ab_repeat_enabled = false;
         }
+        // Looping the ended video replaces advancing from it, so a
+        // countdown armed before the switch drops at once.
+        if self.loop_video {
+            self.autoplay_countdown = None;
+        }
     }
 
     /// Whether playback starts over instead of ending, by looping or
@@ -4264,6 +4380,10 @@ impl Player {
                 self.state = PlayerState::Ended;
                 self.seek_pending = None;
                 self.stale_ticks = 0;
+                // A fresh end replaces any countdown an earlier end
+                // armed (Watch.js clears `playNextTimeout` first);
+                // the branches below re-arm, repeat, or stay ended.
+                self.autoplay_countdown = None;
                 if self.duration > 0.0 {
                     self.current_time = self.duration;
                 }
@@ -4289,13 +4409,17 @@ impl Player {
                     // timer); zero advances at once, no overlay.
                     let interval = self.autoplay_interval_secs;
                     if interval.is_finite() && interval > 0.0 {
-                        if let Some(item) = self.next_playable_item() {
+                        if let Some(item) = self.next_playable_item().cloned() {
                             self.autoplay_countdown = Some(AutoplayCountdown {
                                 video_id: item.video_id.clone(),
                                 title: item.title.clone(),
                                 remaining_secs: interval,
+                                paused: false,
                             });
-                            return Vec::new();
+                            return vec![BridgeCommand::StartAutoplayCountdown {
+                                video_id: item.video_id.clone(),
+                                duration_secs: interval,
+                            }];
                         }
                     } else {
                         let commands = self.next();
@@ -4309,6 +4433,8 @@ impl Player {
             }
             BridgeEvent::Error { message } => {
                 self.state = PlayerState::Error(message);
+                // Nothing autoplays past an error screen.
+                self.autoplay_countdown = None;
                 Vec::new()
             }
             BridgeEvent::Seeking => {
@@ -4380,9 +4506,32 @@ impl Player {
                 Vec::new()
             }
             BridgeEvent::AutoplayPlayNow => self.play_autoplay_now(),
+            BridgeEvent::AutoplayPause => {
+                self.pause_autoplay_countdown();
+                Vec::new()
+            }
+            BridgeEvent::AutoplayResume => {
+                self.resume_autoplay_countdown();
+                Vec::new()
+            }
             BridgeEvent::ToggleAutoplay => {
                 self.toggle_autoplay();
                 Vec::new()
+            }
+            BridgeEvent::AutoplayTick { remaining_secs } => {
+                if let Some(countdown) = &mut self.autoplay_countdown {
+                    if !countdown.paused && remaining_secs.is_finite() {
+                        countdown.remaining_secs = remaining_secs.max(0.0);
+                    }
+                }
+                Vec::new()
+            }
+            BridgeEvent::AutoplayComplete => {
+                let remaining = self
+                    .autoplay_countdown
+                    .as_ref()
+                    .map_or(0.0, |countdown| countdown.remaining_secs);
+                self.tick_autoplay_countdown(remaining)
             }
             // The browser is the truth for native layouts: Esc or
             // a swipe leaving fullscreen/PiP returns to the inline
@@ -4928,7 +5077,11 @@ mod tests {
     fn ended_arms_autoplay_countdown_instead_of_advancing() {
         let mut player = playing_player(); // a, gone, b, c
         player.autoplay_interval_secs = 5.0; // defaultInterval setting
-        assert!(player.apply_event(BridgeEvent::Ended).is_empty());
+        let commands = player.apply_event(BridgeEvent::Ended);
+        assert!(matches!(
+            commands[0],
+            BridgeCommand::StartAutoplayCountdown { .. }
+        ));
         assert_eq!(player.state, PlayerState::Ended);
         assert_eq!(player.current().unwrap().video_id, "a");
         let countdown = player.autoplay_countdown.as_ref().unwrap();
@@ -5019,6 +5172,144 @@ mod tests {
         assert!(player.autoplay_countdown.is_some());
         player.load("b", None, 0.0, true);
         assert!(player.autoplay_countdown.is_none());
+    }
+
+    #[test]
+    fn autoplay_countdown_pauses_on_interaction_and_resumes() {
+        let mut player = playing_player();
+        player.autoplay_interval_secs = 5.0;
+        // Nothing to hold or release before a countdown arms.
+        assert!(!player.pause_autoplay_countdown());
+        assert!(!player.resume_autoplay_countdown());
+
+        player.apply_event(BridgeEvent::Ended);
+        assert!(player.tick_autoplay_countdown(2.0).is_empty());
+        // Hover/focus in holds it, via the host event too; held
+        // ticks never move or expire it, however long they claim.
+        let event = BridgeEvent::from_json(&json!({ "type": "autoplay-pause" })).unwrap();
+        assert_eq!(event, BridgeEvent::AutoplayPause);
+        assert!(player.apply_event(event).is_empty());
+        assert!(player.autoplay_countdown.as_ref().unwrap().paused);
+        assert!(!player.pause_autoplay_countdown()); // idempotent
+        assert!(player.tick_autoplay_countdown(99.0).is_empty());
+        let countdown = player.autoplay_countdown.as_ref().unwrap();
+        assert_eq!(countdown.remaining_secs, 3.0);
+        assert_eq!(countdown.seconds(), 3);
+        assert_eq!(player.current().unwrap().video_id, "a");
+
+        // A queue retarget under the interaction stays held, with
+        // the fresh interval Watch.js re-arms.
+        player.set_queue(queue(&["a", "c"]), "a");
+        let countdown = player.autoplay_countdown.as_ref().unwrap();
+        assert_eq!(countdown.video_id, "c");
+        assert_eq!(countdown.remaining_secs, 5.0);
+        assert!(countdown.paused);
+        assert!(player.tick_autoplay_countdown(99.0).is_empty());
+
+        // Hover/focus out releases it from the held remainder.
+        let event = BridgeEvent::from_json(&json!({ "type": "autoplayResume" })).unwrap();
+        assert_eq!(event, BridgeEvent::AutoplayResume);
+        assert!(player.apply_event(event).is_empty());
+        assert!(!player.resume_autoplay_countdown()); // idempotent
+        assert!(player.tick_autoplay_countdown(4.9).is_empty());
+        let commands = player.tick_autoplay_countdown(0.2);
+        assert!(matches!(commands[0], BridgeCommand::Load { .. }));
+        assert_eq!(player.current().unwrap().video_id, "c");
+
+        // Play Now and Cancel still act while held: they are the
+        // interaction's own buttons.
+        player.apply_event(BridgeEvent::Loaded { duration: 10.0 });
+        player.apply_event(BridgeEvent::Playing);
+        player.set_queue(queue(&["a", "b"]), "a");
+        player.apply_event(BridgeEvent::Ended);
+        assert!(player.pause_autoplay_countdown());
+        let commands = player.play_autoplay_now();
+        assert!(matches!(commands[0], BridgeCommand::Load { .. }));
+        assert_eq!(player.current().unwrap().video_id, "b");
+        player.apply_event(BridgeEvent::Loaded { duration: 10.0 });
+        player.apply_event(BridgeEvent::Playing);
+        player.set_queue(queue(&["b", "c"]), "b");
+        player.apply_event(BridgeEvent::Ended);
+        assert!(player.pause_autoplay_countdown());
+        assert!(player.cancel_autoplay_countdown());
+        assert_eq!(player.state, PlayerState::Ended);
+    }
+
+    #[test]
+    fn autoplay_countdown_never_fires_when_setting_off_or_looping() {
+        // Setting off from the start: ended arms and advances
+        // nothing, whatever the interval.
+        let mut player = playing_player();
+        player.autoplay_next = false;
+        player.autoplay_interval_secs = 5.0;
+        assert!(player.apply_event(BridgeEvent::Ended).is_empty());
+        assert!(player.autoplay_countdown.is_none());
+        assert_eq!(player.state, PlayerState::Ended);
+        assert_eq!(player.current().unwrap().video_id, "a");
+
+        // Loop on before the end: replay wins, no countdown arms.
+        let mut player = playing_player();
+        player.autoplay_interval_secs = 5.0;
+        player.set_loop_video(true);
+        assert_eq!(
+            player.apply_event(BridgeEvent::Ended),
+            [BridgeCommand::Seek { seconds: 0.0 }, BridgeCommand::Play]
+        );
+        assert!(player.autoplay_countdown.is_none());
+        assert_eq!(player.current().unwrap().video_id, "a");
+
+        // Loop switched on under a running countdown drops it.
+        let mut player = playing_player();
+        player.autoplay_interval_secs = 5.0;
+        player.apply_event(BridgeEvent::Ended);
+        assert!(player.autoplay_countdown.is_some());
+        player.set_loop_video(true);
+        assert!(player.autoplay_countdown.is_none());
+        assert!(player.tick_autoplay_countdown(99.0).is_empty());
+        assert_eq!(player.current().unwrap().video_id, "a");
+
+        // Autoplay switched off under a running countdown (the
+        // host writing the setting, not the toggle) aborts on the
+        // next tick instead of advancing; so does A-B repeat
+        // turned on meanwhile.
+        let mut player = playing_player();
+        player.autoplay_interval_secs = 5.0;
+        player.apply_event(BridgeEvent::Ended);
+        player.autoplay_next = false;
+        assert!(player.tick_autoplay_countdown(99.0).is_empty());
+        assert!(player.autoplay_countdown.is_none());
+        assert_eq!(player.state, PlayerState::Ended);
+        assert_eq!(player.current().unwrap().video_id, "a");
+
+        let mut player = playing_player();
+        player.autoplay_interval_secs = 5.0;
+        player.apply_event(BridgeEvent::Ended);
+        assert!(player.set_ab_repeat(10.0, 20.0));
+        assert!(player.tick_autoplay_countdown(99.0).is_empty());
+        assert!(player.autoplay_countdown.is_none());
+        assert_eq!(player.current().unwrap().video_id, "a");
+    }
+
+    #[test]
+    fn autoplay_countdown_interval_is_fixed_at_arm_and_rearm_replaces() {
+        // Watch.js fixes `endsAt` when the countdown arms: changing
+        // `defaultInterval` mid-countdown does not retime it, and a
+        // second `ended` replaces it with a fresh full interval
+        // instead of stacking timers.
+        let mut player = playing_player();
+        player.autoplay_interval_secs = 5.0;
+        player.apply_event(BridgeEvent::Ended);
+        assert!(player.tick_autoplay_countdown(4.0).is_empty());
+        player.autoplay_interval_secs = 30.0;
+        assert!(player.tick_autoplay_countdown(0.5).is_empty());
+        assert_eq!(
+            player.autoplay_countdown.as_ref().unwrap().remaining_secs,
+            0.5
+        );
+        player.apply_event(BridgeEvent::Ended);
+        let countdown = player.autoplay_countdown.as_ref().unwrap();
+        assert_eq!(countdown.remaining_secs, 30.0);
+        assert!(!countdown.paused);
     }
 
     #[test]

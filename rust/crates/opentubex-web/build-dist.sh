@@ -17,9 +17,16 @@
 # before the real-browser gate if dist/ may have been touched since.
 # The full rebuild is quiet (cargo -q, one job by default) and
 # atomic: it builds and verifies dist.new/ beside dist/ and swaps
-# it in only on success, so a failed or interrupted rebuild leaves
-# the last good dist/ serving the browser gate. Unknown arguments
-# are rejected instead of falling through to a full rebuild.
+# it in by rename only on success (dist/ -> dist.old/, then
+# dist.new/ -> dist/, then dist.old/ is dropped), so a failed or
+# interrupted rebuild leaves the last good dist/ serving the
+# browser gate; a run killed mid-swap leaves dist.old/ behind and
+# the next mutating run restores it before doing anything else.
+# Mutating runs (--shaka-only and the full rebuild) take a
+# non-blocking flock on this script file itself where flock
+# exists, so two rebuilds cannot share dist.new/ or race the
+# swap; --verify is read-only and takes no lock. Unknown
+# arguments are rejected instead of falling through to a rebuild.
 # Serve for the browser gate (from the repository root):
 #   python3 -m http.server 8765 --bind 127.0.0.1
 #   http://127.0.0.1:8765/rust/crates/opentubex-web/dist/
@@ -40,10 +47,8 @@ SHAKA_SHA512=aaa68210b3afa4dbf4795f5614188c854232de51df51b9af481c5ffe47b83eec064
 copy_shaka() {
   dest=${1:-dist}
   src=../../../node_modules/shaka-player/dist/shaka-player.ui-es2021.js
-  if [ -f "$src" ]; then
-    cp "$src" "$dest/shaka-player.js"
-    return
-  fi
+  tmp=
+  if [ ! -f "$src" ]; then
   patch="$PWD/../../../patches/shaka-player@$SHAKA_VERSION.patch"
   tmp=$(mktemp -d)
   # Bounded: without timeouts a stalled registry hangs the CI
@@ -65,12 +70,46 @@ copy_shaka() {
     --include='dist/shaka-player.ui-es2021.js' "$patch") || {
     rm -rf "$tmp"; exit 1
   }
-  cp "$tmp/package/dist/shaka-player.ui-es2021.js" "$dest/shaka-player.js"
-  rm -rf "$tmp"
+  src="$tmp/package/dist/shaka-player.ui-es2021.js"
+  fi
+  # Refuse a stub before it lands: verify runs after install,
+  # so a bad source checked only there would stay in dist/.
+  if [ "$(wc -c < "$src")" -lt 100000 ]; then
+    echo "build-dist.sh: shaka-player source suspiciously small: $src" >&2
+    if [ -n "$tmp" ]; then rm -rf "$tmp"; fi
+    exit 1
+  fi
+  # Rename into place, never truncate in place: an interrupted
+  # --shaka-only must not leave a half-written shaka-player.js
+  # in the live dist/ the browser gate is serving.
+  cp "$src" "$dest/.shaka-player.js.tmp.$$"
+  mv "$dest/.shaka-player.js.tmp.$$" "$dest/shaka-player.js"
+  if [ -n "$tmp" ]; then rm -rf "$tmp"; fi
+}
+
+# One mutating run at a time, and undo a mid-swap kill first.
+# The lock is this script file: no lock file to gitignore, and
+# it is released by the kernel if the run dies. Without flock
+# (not on the VM or CI) the run proceeds unlocked, as before.
+begin_mutation() {
+  if command -v flock >/dev/null 2>&1; then
+    # Not "$0": the cd at the top already moved beside this
+    # script, so a repo-root-relative $0 no longer resolves.
+    exec 9<./build-dist.sh
+    if ! flock -n 9; then
+      echo "build-dist.sh: another mutating run holds the lock" >&2
+      exit 1
+    fi
+  fi
+  if [ ! -e dist ] && [ ! -L dist ] && [ -e dist.old ]; then
+    echo "build-dist.sh: restoring dist/ from interrupted swap" >&2
+    mv dist.old dist
+  fi
 }
 # Hard-fail dist check for the browser gate. Covers both build paths:
 # fixed names the app hardcodes (./player-bridge.js, ./shaka-player.js,
-# static/locales/<code>.yaml, static/invidious-instances.json) plus
+# static/locales/<code>.yaml, static/invidious-instances.json,
+# static/external-player-map.json) plus
 # every local reference in dist/index.html, dist/*.css, and the
 # wasm-bindgen glue (hashed names under Trunk, fixed names here).
 # There is no static #player-bridge to check: WatchShell creates it
@@ -102,16 +141,41 @@ def need(rel):
 
 for rel in ("index.html", "player-bridge.js", "shaka-player.js",
             "static/invidious-instances.json",
+            # External-player definitions shipped with static/;
+            # the autoplay countdown is pure Rust logic and has
+            # no asset to embed or check.
+            "static/external-player-map.json",
             "static/locales/en-US.yaml",
             "static/locales/activeLocales.json"):
     need(rel)
 
+# Presence is not enough for the JSON the app parses at startup:
+# a truncated or emptied list must fail here, not in the gate.
+for rel in ("static/invidious-instances.json",
+            "static/external-player-map.json"):
+    path = dist / rel
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text())
+            if not isinstance(data, list) or not data:
+                problems.append(f"dist/{rel} is not a non-empty JSON list")
+        except Exception as e:
+            problems.append(f"dist/{rel} unreadable: {e}")
+
 bridge = dist / "player-bridge.js"
-if bridge.is_file() and b"OpenTubeXBridge" not in bridge.read_bytes():
-    problems.append("dist/player-bridge.js does not define OpenTubeXBridge")
+if bridge.is_file():
+    if bridge.stat().st_size < 10_000:
+        problems.append("dist/player-bridge.js suspiciously small: "
+                        f"{bridge.stat().st_size} bytes")
+    if b"OpenTubeXBridge" not in bridge.read_bytes():
+        problems.append("dist/player-bridge.js does not define OpenTubeXBridge")
 shaka = dist / "shaka-player.js"
 if shaka.is_file():
     data = shaka.read_bytes()
+    # Header + version strings survive in a stub; the real
+    # patched UI build is about a megabyte.
+    if len(data) < 100_000:
+        problems.append(f"dist/shaka-player.js suspiciously small: {len(data)} bytes")
     if b"Shaka Player" not in data[:4096]:
         problems.append("dist/shaka-player.js is not a Shaka Player build")
     # The node_modules path trusts pnpm's patched install; a stale
@@ -124,8 +188,23 @@ if shaka.is_file():
 active = dist / "static/locales/activeLocales.json"
 if active.is_file():
     try:
-        for code in json.loads(active.read_text()):
-            need(f"static/locales/{code}.yaml")
+        codes = json.loads(active.read_text())
+        if not isinstance(codes, list) or not codes:
+            problems.append("static/locales/activeLocales.json "
+                            "is not a non-empty JSON list")
+            codes = []
+        # en-US is the hardcoded fallback locale; a list without
+        # it breaks every unlisted language, not just its own.
+        if "en-US" not in codes:
+            problems.append("static/locales/activeLocales.json lacks en-US")
+        for code in codes:
+            # A code is a file name, never a path: "../" in it
+            # would make need() check some other file entirely.
+            if not isinstance(code, str) or not re.fullmatch(
+                    r"[A-Za-z]{2,3}(-[A-Za-z0-9]+)*", code):
+                problems.append(f"activeLocales.json bad locale code: {code!r}")
+            else:
+                need(f"static/locales/{code}.yaml")
     except Exception as e:
         problems.append(f"static/locales/activeLocales.json unreadable: {e}")
 
@@ -148,7 +227,16 @@ if not [p for p in dist.glob("*.js")
 
 def check_ref(ref, where):
     ref = ref.split("?")[0].split("#")[0]
-    if not ref or re.match(r"([a-z][a-z0-9+.-]*:|//|#)", ref):
+    if not ref:
+        return
+    if re.match(r"([a-z][a-z0-9+.-]*:|//)", ref, re.I):
+        # External images/media are the app's business, but code
+        # and styles must ship in dist/: a CDN script/style/wasm
+        # reference passes a missing-file check while the CSP
+        # (script-src/style-src 'self') blocks it in the gate.
+        if ref.lower().startswith("javascript:") or re.search(
+                r"\.(js|mjs|css|wasm|woff2?|ttf|otf)$", ref, re.I):
+            problems.append(f"{where} references external code/style: {ref}")
         return
     # Browsers treat "\" as "/" in URLs; a backslash ref can point
     # somewhere the filesystem check below would not look.
@@ -232,13 +320,18 @@ if index.is_file():
         problems.append(f"dist/index.html has {len(csps)} CSP metas, want 1")
     viewport = viewports[0] if viewports else None
     csp = csps[0] if csps else None
-    vp = dict(part.strip().split("=", 1)
-              for part in (viewport or "").split(",") if "=" in part)
+    vp_parts = [part.strip().split("=", 1)
+                for part in (viewport or "").split(",") if "=" in part]
+    vp = dict(vp_parts)
+    if len(vp) != len(vp_parts):
+        problems.append("dist/index.html viewport has duplicate keys")
     if (vp.get("width") != "device-width"
             or vp.get("initial-scale") not in ("1", "1.0")
             or vp.get("viewport-fit") != "cover"):
         problems.append("dist/index.html viewport lacks width=device-width, "
                         "initial-scale=1, or viewport-fit=cover")
+    if vp.get("user-scalable") in ("no", "0"):
+        problems.append("dist/index.html viewport disables user scaling")
     # Parse directives, not substrings: "default-src 'self'" inside
     # another directive, or both files drifting to a wildcard
     # script-src together, must not pass.
@@ -246,21 +339,37 @@ if index.is_file():
     for part in (csp or "").split(";"):
         tokens = part.split()
         if tokens:
-            directives[tokens[0]] = tokens[1:]
+            name = tokens[0].lower()
+            # Browsers honor the first duplicate directive and
+            # ignore the rest, so a weakened first copy followed
+            # by a strict one must not pass on the strict copy.
+            if name in directives:
+                problems.append(f"dist/index.html CSP repeats {name}")
+            else:
+                directives[name] = tokens[1:]
     for directive, want in (("default-src", ["'self'"]),
                             ("object-src", ["'none'"]),
                             ("base-uri", ["'self'"])):
         if directives.get(directive) != want:
             problems.append(f"dist/index.html CSP {directive} is not {' '.join(want)}")
     script = directives.get("script-src", [])
+    # Allowlist, not denylist: any new script source (a host, a
+    # scheme, a wildcard spelling) is a conscious policy change
+    # that must be added here as well as to both CSP copies.
     if ("'self'" not in script or "'wasm-unsafe-eval'" not in script
-            or any(s in script for s in ("*", "http:", "https:"))):
+            or not set(script) <= {"'self'", "'wasm-unsafe-eval'",
+                                   "'unsafe-eval'", "'unsafe-inline'"}):
         problems.append("dist/index.html CSP script-src lacks 'self' / "
-                        "'wasm-unsafe-eval' or allows a wildcard/scheme source")
-    for directive in ("style-src", "font-src", "worker-src",
-                      "frame-src", "manifest-src", "form-action"):
-        if "*" in directives.get(directive, []):
-            problems.append(f"dist/index.html CSP {directive} allows *")
+                        "'wasm-unsafe-eval' or allows an unlisted source")
+    # No wildcard source in any directive, in any spelling
+    # (*, *.host, https://*, host:*), except the local dev
+    # servers img/media/connect already allow by port wildcard.
+    for directive, sources in directives.items():
+        for source in sources:
+            if "*" in source and not re.fullmatch(
+                    r"https?://(localhost|127\.0\.0\.1):\*", source):
+                problems.append(f"dist/index.html CSP {directive} "
+                                f"allows wildcard {source}")
     source = Path("index.html")
     if not source.is_file():
         problems.append("index.html beside build-dist.sh missing; "
@@ -314,6 +423,7 @@ case "${1:-}" in
     exit 0
     ;;
   --shaka-only)
+    begin_mutation
     mkdir -p dist
     copy_shaka
     verify_dist
@@ -327,6 +437,7 @@ case "${1:-}" in
     ;;
 esac
 
+begin_mutation
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 
@@ -360,5 +471,17 @@ cat > dist.new/index.html <<'HTML'
 </html>
 HTML
 verify_dist dist.new
-rm -rf dist
-mv dist.new dist
+# Swap by rename only: deleting dist/ first would leave the
+# browser gate with no dist at all for the whole rm -rf, and a
+# kill in that window would lose the last good build. The old
+# tree stays in dist.old/ until the new one is in place (and
+# begin_mutation restores it if this run dies mid-swap).
+rm -rf dist.old
+if [ -e dist ] || [ -L dist ]; then
+  mv dist dist.old
+fi
+if ! mv dist.new dist; then
+  if [ -e dist.old ]; then mv dist.old dist; fi
+  exit 1
+fi
+rm -rf dist.old

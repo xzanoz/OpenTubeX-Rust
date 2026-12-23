@@ -2568,3 +2568,107 @@ test('mountExternalMedia: unmount during load wins, mount rejects', async () => 
     delete globalThis.shaka
   }
 })
+
+// Autoplay countdown host timer, Node mock timers only: Rust picks
+// the next video and duration, the bridge ticks and reports
+// tick/cancel/complete, and pause/seek/interaction take it back.
+test('autoplay countdown: tick, complete, cancel paths, cleanup', async t => {
+  await withMockPlayer({}, async ({ player, video, events }) => {
+    t.mock.timers.enable({ apis: ['setInterval', 'Date'] })
+    try {
+      const autoplay = () => events.filter(([type]) => type.startsWith('autoplay:'))
+      // Start: first tick immediate, then every 250 ms, seconds ceil.
+      const first = player.startAutoplayCountdown({ seconds: 2, videoId: 'next-1' })
+      assert.deepEqual(first, {
+        videoId: 'next-1', durationMs: 2000, remainingMs: 2000,
+        seconds: 2, endsAt: first.endsAt
+      })
+      assert.deepEqual(autoplay().at(-1), ['autoplay:tick', first])
+      assert.deepEqual(player.getState().autoplayCountdown, first)
+      t.mock.timers.tick(250)
+      assert.equal(autoplay().at(-1)[1].remainingMs, 1750)
+      assert.equal(autoplay().at(-1)[1].seconds, 2)
+      t.mock.timers.tick(1750)
+      assert.deepEqual(autoplay().at(-1)[0], 'autoplay:complete')
+      assert.equal(autoplay().at(-1)[1].remainingMs, 0)
+      assert.equal(autoplay().at(-1)[1].seconds, 0)
+      assert.equal(player.getAutoplayCountdown(), null)
+      const settled = autoplay().length
+      t.mock.timers.tick(5000)
+      assert.equal(autoplay().length, settled)
+
+      // Each take-back path cancels exactly once, with its reason,
+      // and no complete ever follows.
+      const paths = [
+        ['pause', () => video.dispatchEvent(new Event('pause'))],
+        ['seek', () => video.dispatchEvent(new Event('seeking'))],
+        ['interaction', () => video.dispatchEvent(new Event('pointerdown'))],
+        ['interaction', () => video.dispatchEvent(new Event('keydown'))],
+        ['play', () => video.dispatchEvent(new Event('play'))],
+        ['pause', () => player.pause()],
+        ['seek', () => player.seek(3)],
+        ['cancelled', () => assert.equal(player.cancelAutoplayCountdown(), true)]
+      ]
+      for (const [reason, act] of paths) {
+        player.startAutoplayCountdown({ durationMs: 1000, videoId: 'next-2' })
+        act()
+        assert.equal(autoplay().at(-1)[0], 'autoplay:cancel')
+        assert.equal(autoplay().at(-1)[1].reason, reason)
+        assert.equal(autoplay().at(-1)[1].videoId, 'next-2')
+        assert.equal(player.getAutoplayCountdown(), null)
+      }
+      assert.equal(player.cancelAutoplayCountdown(), false)
+      t.mock.timers.tick(5000)
+      assert.equal(autoplay().filter(([type]) => type === 'autoplay:complete').length, 1)
+
+      // Replacing start cancels the old one; only the new completes.
+      player.startAutoplayCountdown({ durationMs: 1000, videoId: 'old' })
+      player.startAutoplayCountdown({ durationMs: 500, videoId: 'new' })
+      assert.deepEqual(
+        autoplay().filter(([type]) => type === 'autoplay:cancel').at(-1)[1].reason,
+        'replaced')
+      t.mock.timers.tick(500)
+      assert.equal(autoplay().at(-1)[0], 'autoplay:complete')
+      assert.equal(autoplay().at(-1)[1].videoId, 'new')
+
+      // send() commands, validation, and unload/load cleanup.
+      attachPlayer(player)
+      try {
+        const view = await send(JSON.stringify({
+          type: 'startAutoplayCountdown', seconds: 3, videoId: 'next-3'
+        }))
+        assert.equal(view.remainingMs, 3000)
+        assert.equal(await send('{"type":"cancelAutoplayCountdown","reason":"toggle-off"}'), true)
+        assert.equal(autoplay().at(-1)[1].reason, 'toggle-off')
+        await rejectsWithCode(
+          send('{"type":"startAutoplayCountdown","seconds":"3"}'),
+          'bridge/invalid-argument')
+        await rejectsWithCode(
+          send('{"type":"startAutoplayCountdown"}'), 'player/invalid-argument')
+      } finally {
+        attachPlayer(null)
+      }
+      assert.throws(() => player.startAutoplayCountdown({ durationMs: 0 }),
+        error => error.code === 'player/invalid-argument')
+      assert.throws(
+        () => player.startAutoplayCountdown({ durationMs: 100, tickMs: 200 }),
+        error => error.code === 'player/invalid-argument')
+      player.startAutoplayCountdown({ durationMs: 1000 })
+      await player.unload()
+      assert.equal(autoplay().at(-1)[1].reason, 'unload')
+      player.startAutoplayCountdown({ durationMs: 1000 })
+      await player.load('https://example.invalid/m.mpd')
+      assert.equal(autoplay().at(-1)[1].reason, 'load')
+      // Destroy clears the timer silently: no cancel, no complete.
+      player.startAutoplayCountdown({ durationMs: 1000 })
+      const beforeDestroy = autoplay().length
+      await player.destroy()
+      t.mock.timers.tick(5000)
+      assert.equal(autoplay().length, beforeDestroy)
+      assert.throws(() => player.startAutoplayCountdown({ durationMs: 1000 }),
+        error => error.code === 'player/destroyed')
+    } finally {
+      t.mock.timers.reset()
+    }
+  })
+})

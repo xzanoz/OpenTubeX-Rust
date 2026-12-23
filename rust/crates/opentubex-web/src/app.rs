@@ -72,7 +72,17 @@
 //! say they are unavailable in this shell. Watch also mounts the
 //! JS player bridge into `#player-bridge` (see
 //! `mount_player_bridge`); commands sent before the player attaches
-//! queue and flush in order. The tab bar holds every open tab
+//! queue and flush in order. External media is one UI, not two:
+//! `ExternalMediaScreen` alone renders the route, and its
+//! `loadExternal` command is translated here to the bridge's
+//! `mountExternal` host command (embed iframe or direct stream in
+//! the same `#player-bridge` container), so no second embed player
+//! renders beside it. Watch autoplay-next settings reach the host
+//! as [`autoplay_host_config`] (`playNextVideo` / `defaultInterval`);
+//! `WatchShell` has no countdown props at this HEAD, so the values
+//! ride on the watch wrapper as data attributes until it grows
+//! `autoplay_next` / `autoplay_interval_secs` props (the `Player`
+//! field names) for the coordinator to forward them into. The tab bar holds every open tab
 //! in renderer state (add, close, and switch from the bar or
 //! the `app-menu` new/close/next/previous/reopen ids); in the
 //! Tauri shell that state is also persisted as the tab session
@@ -169,8 +179,8 @@ use crate::screens::extra::{
     downloads_from_value, normalize_hashtag, normalize_timestamp_notes, normalize_trending_tab,
     select_dlna_source, stats_from_value, videos_from_value, About, AboutInfo, CastFormat,
     CastMenu, CastOption, CastProtocolState, ChannelCommunity, ChannelSearchPanel,
-    ChannelSearchResult, Download, Downloads, ExternalPlayer, Hashtag, HashtagInfo, Popular, Post,
-    PostInfo, PostStatus, RemovedVideos, Stats, TimestampNotes, Trending,
+    ChannelSearchResult, Download, Downloads, Hashtag, HashtagInfo, Popular, Post, PostInfo,
+    PostStatus, RemovedVideos, Stats, TimestampNotes, Trending,
 };
 use crate::screens::home::{FeedStatus, Home, HomeRecommendations, Subscriptions};
 use crate::screens::library::{History, HistoryEntry, SubscribedChannels, UserPlaylists};
@@ -2278,15 +2288,108 @@ fn player_bridge_callback() -> Callback<String> {
     Callback::new(mount_player_bridge)
 }
 
-fn unmount_player_bridge(video_id: String) {
-    #[cfg(target_arch = "wasm32")]
-    bridge_mount::unmount(video_id);
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = video_id;
+/// Autoplay-next host settings for the watch countdown, from
+/// `playNextVideo` (default off, `settingsDefaults.js`) and
+/// `defaultInterval` (default 5 seconds, the Settings range
+/// 0..=60). The names match the `Player` fields the countdown
+/// host sets (`autoplay_next` / `autoplay_interval_secs`); an
+/// absent or unreadable interval keeps the Vue default instead
+/// of silently disabling the countdown, and a stored interval
+/// outside the Settings range clamps to it. Interval `0` means
+/// advance at once with no countdown, as in Watch.js.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutoplayHostConfig {
+    pub autoplay_next: bool,
+    pub interval_secs: f64,
 }
 
-fn player_unmount_callback() -> Callback<String> {
-    Callback::new(unmount_player_bridge)
+pub fn autoplay_host_config(data: &AppData) -> AutoplayHostConfig {
+    let interval_secs = data
+        .setting("defaultInterval")
+        .and_then(|value| {
+            value
+                .as_f64()
+                .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        })
+        .filter(|seconds| seconds.is_finite())
+        .unwrap_or(5.0)
+        .clamp(0.0, 60.0);
+    AutoplayHostConfig {
+        autoplay_next: data.setting_bool("playNextVideo", false),
+        interval_secs,
+    }
+}
+
+/// One external-screen bridge command as the bridge host takes
+/// it. `loadExternal` becomes `mountExternal` against the
+/// screen's own `#player-bridge` container: the bridge host
+/// iframes an embed (which `loadExternal` itself rejects, since
+/// no Shaka player can drive another player's page) and creates
+/// plus attaches a player for a direct stream, so the single
+/// external UI plays both kinds. `Stop` (route leave) becomes
+/// `unmountExternal`, which also tears an embed down where no
+/// player ever attached. Everything else (play/pause toggle for
+/// a direct stream) passes through unchanged; for an embed the
+/// bridge honestly rejects it as no-player.
+pub fn external_host_command(command: &crate::player::BridgeCommand) -> Value {
+    use crate::player::BridgeCommand;
+    match command {
+        BridgeCommand::LoadExternal {
+            url,
+            embed,
+            mime_type,
+            start_time,
+            autoplay,
+            ..
+        } => json!({
+            "type": "mountExternal",
+            "containerId": "player-bridge",
+            "url": url,
+            "embed": embed,
+            "mimeType": mime_type,
+            "startTime": start_time,
+            "autoplay": autoplay,
+        }),
+        BridgeCommand::Stop => json!({ "type": "unmountExternal" }),
+        other => other.to_json(),
+    }
+}
+
+/// Sends one external command through [`external_host_command`];
+/// before the bridge module loads this lands on the stub
+/// `bridge_mount` installs and queues for the flush, like watch
+/// commands.
+fn dispatch_external_command(command: &crate::player::BridgeCommand) {
+    #[cfg(target_arch = "wasm32")]
+    bridge_mount::send_json(&external_host_command(command).to_string());
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = command;
+}
+
+/// External route mount: load the bridge module (no watch
+/// player; `mountExternal` creates what it needs) so the
+/// screen's queued commands flush to the real bridge.
+fn mount_external_bridge(_video_id: String) {
+    #[cfg(target_arch = "wasm32")]
+    bridge_mount::mount_external();
+}
+
+fn external_bridge_callback() -> Callback<String> {
+    Callback::new(mount_external_bridge)
+}
+
+/// External route teardown: unmount the bridge host's embed or
+/// direct player. The screen already dispatched `Stop` (the
+/// same unmount) before this callback; the bridge's unmount is
+/// idempotent, and this also covers a mount the screen never
+/// requested play for.
+fn unmount_external_bridge(_video_id: String) {
+    #[cfg(target_arch = "wasm32")]
+    bridge_mount::unmount_external();
+}
+
+fn external_unmount_callback() -> Callback<String> {
+    Callback::new(unmount_external_bridge)
 }
 
 /// WASM side of [`mount_player_bridge`]; see its doc. All DOM and
@@ -2341,19 +2444,59 @@ mod bridge_mount {
         .into_js_value()
     }
 
-    pub fn mount(video_id: String) {
-        let Some(window) = window() else { return };
-        if let Some(bridge) = promise::get(&window, "OpenTubeXBridge")
+    /// The real bridge module, when it has replaced the stub.
+    fn real_bridge(window: &JsValue) -> Option<JsValue> {
+        promise::get(window, "OpenTubeXBridge")
             .filter(|bridge| promise::get(bridge, "createPlayer").is_some())
-        {
-            start_player(window, bridge, video_id);
+    }
+
+    /// Sends one command JSON to the bridge, or queues it on the
+    /// stub until the module loads and the mount flushes it.
+    pub fn send_json(json: &str) {
+        match window().and_then(|window| promise::get(&window, "OpenTubeXBridge")) {
+            Some(bridge) => {
+                let _ = promise::call(&bridge, "send", &[JsValue::from_str(json)]);
+            }
+            None => QUEUE.with(|queue| queue.borrow_mut().push(json.to_owned())),
+        }
+    }
+
+    fn flush_queue(bridge: &JsValue) {
+        for json in QUEUE.with(|queue| std::mem::take(&mut *queue.borrow_mut())) {
+            let _ = promise::call(bridge, "send", &[JsValue::from_str(&json)]);
+        }
+    }
+
+    pub fn mount(video_id: String) {
+        ensure_loaded(Box::new(move |window, bridge| {
+            start_player(window, bridge, video_id)
+        }));
+    }
+
+    /// External route: the bridge module only, no watch player.
+    /// Queued `mountExternal` commands flush once it loads; the
+    /// bridge host then iframes the embed or creates and attaches
+    /// its own player for a direct stream.
+    pub fn mount_external() {
+        ensure_loaded(Box::new(|_window, bridge| flush_queue(&bridge)));
+    }
+
+    /// Loads `player-bridge.js` beside the page when absent
+    /// (stubbing `send`/`onEvent` so registrations queue), then
+    /// hands the real bridge to `ready`. A load already in
+    /// flight keeps the first caller's `ready`; its flush still
+    /// sends every queued command in order.
+    fn ensure_loaded(ready: Box<dyn FnOnce(JsValue, JsValue)>) {
+        let Some(window) = window() else { return };
+        if let Some(bridge) = real_bridge(&window) {
+            ready(window, bridge);
             return;
         }
         if MOUNTING.with(Cell::get) {
             return;
         }
         MOUNTING.with(|mounting| mounting.set(true));
-        // Stub so WatchShell's send/onEvent registrations land
+        // Stub so the screens' send/onEvent registrations land
         // somewhere until the real module replaces it.
         let stub = Object::new();
         let _ = Reflect::set(&stub, &JsValue::from_str("send"), &queue_send());
@@ -2395,14 +2538,12 @@ mod bridge_mount {
             &imported,
             Box::new(move |_module| {
                 MOUNTING.with(|mounting| mounting.set(false));
-                match promise::get(&window_ok, "OpenTubeXBridge")
-                    .filter(|bridge| promise::get(bridge, "createPlayer").is_some())
-                {
+                match real_bridge(&window_ok) {
                     Some(bridge) => {
                         if let Some(handler) = HANDLER.with(|slot| slot.borrow_mut().take()) {
                             let _ = promise::call(&bridge, "onEvent", &[handler]);
                         }
-                        start_player(window_ok, bridge, video_id);
+                        ready(window_ok, bridge);
                     }
                     None => set_status(&window_ok, "Player bridge could not be loaded."),
                 }
@@ -2422,16 +2563,19 @@ mod bridge_mount {
         );
     }
 
-    pub fn unmount(_video_id: String) {
-        if let Some(previous) = PLAYER.with(|slot| slot.borrow_mut().take()) {
-            let _ = promise::call(&previous, "destroy", &[]);
-        }
+    /// External teardown: queued commands and the stub handler
+    /// drop, and a loaded bridge unmounts its embed/direct host
+    /// (idempotent there, so the screen's `Stop` plus this is
+    /// one effective teardown).
+    pub fn unmount_external() {
         QUEUE.with(|queue| queue.borrow_mut().clear());
         HANDLER.with(|slot| *slot.borrow_mut() = None);
-        if let Some(window) = window() {
-            if let Some(container) = container(&window) {
-                let _ = promise::call(&container, "replaceChildren", &[]);
-            }
+        if let Some(bridge) = window().and_then(|window| real_bridge(&window)) {
+            let _ = promise::call(
+                &bridge,
+                "send",
+                &[JsValue::from_str(r#"{"type":"unmountExternal"}"#)],
+            );
         }
     }
 
@@ -3265,8 +3409,10 @@ fn start_external_fetch(
     )));
 }
 
-/// One external/Twitch route: media renders from its URL (the
-/// shell owns playback), the rest fetch through
+/// One external/Twitch route: media renders from its URL in the
+/// single `ExternalMediaScreen` UI (its play command mounts the
+/// embed/direct host through [`external_host_command`]), the rest
+/// fetch through
 /// [`external_fetch`] and render Loading, Error with Retry, or
 /// the loaded document. Twitch search navigates to the search
 /// target, which fetches its own results.
@@ -3289,27 +3435,16 @@ fn external_view(
             };
             let start_seconds = timestamp_ms.map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
             view! {
-                <div>
-                    <ExternalMediaScreen
-                        item=item
-                        start_seconds=start_seconds
-                        parent_host=window_hostname()
-                        on_player_bridge=player_bridge_callback()
-                        on_player_unmount=player_unmount_callback()
-                        on_play=Callback::new(|command: crate::player::BridgeCommand| {
-                            #[cfg(target_arch = "wasm32")]
-                            crate::player::bridge::dispatch(&command);
-                            #[cfg(not(target_arch = "wasm32"))]
-                            let _ = &command;
-                        })
-                    />
-                    <ExternalPlayer
-                        platform=platform
-                        url=url.clone()
-                        parent_host=window_hostname()
-                        start_seconds=start_seconds
-                    />
-                </div>
+                <ExternalMediaScreen
+                    item=item
+                    start_seconds=start_seconds
+                    parent_host=window_hostname()
+                    on_player_bridge=external_bridge_callback()
+                    on_player_unmount=external_unmount_callback()
+                    on_play=Callback::new(|command: crate::player::BridgeCommand| {
+                        dispatch_external_command(&command);
+                    })
+                />
             }
             .into_any()
         }
@@ -5902,11 +6037,14 @@ fn render_destination(
                                     }),
                                 );
                             });
+                        let autoplay = autoplay_host_config(&snapshot);
                         view! {
                             <div>
                                 <WatchShell
                                     info=info
                                     queue=queue
+                                    autoplay_next=autoplay.autoplay_next
+                                    autoplay_interval_secs=autoplay.interval_secs
                                     on_player_bridge=player_bridge_callback()
                                     on_queue_open=Callback::new(move |item: VideoRow| {
                                         go.run(Route::Watch { id: item.video_id });
@@ -6587,6 +6725,86 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autoplay_host_config_defaults_clamps_and_reads_settings() {
+        // Vue defaults: playNextVideo off, defaultInterval 5.
+        assert_eq!(
+            autoplay_host_config(&AppData::default()),
+            AutoplayHostConfig {
+                autoplay_next: false,
+                interval_secs: 5.0,
+            }
+        );
+        let mut data = AppData::default();
+        data.settings.insert("playNextVideo".into(), json!(true));
+        data.settings.insert("defaultInterval".into(), json!(0));
+        assert_eq!(
+            autoplay_host_config(&data),
+            AutoplayHostConfig {
+                autoplay_next: true,
+                interval_secs: 0.0,
+            }
+        );
+        // Numeric text reads; out-of-range clamps to the Settings
+        // range; junk keeps the default instead of disabling.
+        data.settings
+            .insert("defaultInterval".into(), json!(" 12.5 "));
+        assert_eq!(autoplay_host_config(&data).interval_secs, 12.5);
+        data.settings.insert("defaultInterval".into(), json!(999));
+        assert_eq!(autoplay_host_config(&data).interval_secs, 60.0);
+        data.settings.insert("defaultInterval".into(), json!(-3));
+        assert_eq!(autoplay_host_config(&data).interval_secs, 0.0);
+        data.settings
+            .insert("defaultInterval".into(), json!("soon"));
+        assert_eq!(autoplay_host_config(&data).interval_secs, 5.0);
+    }
+
+    #[test]
+    fn external_commands_mount_single_host_and_unmount_on_stop() {
+        use crate::player::BridgeCommand;
+        let embed = BridgeCommand::LoadExternal {
+            video_id: "ext1".into(),
+            url: "https://player.example.test/embed/ext1".into(),
+            embed: true,
+            mime_type: None,
+            start_time: 30.0,
+            autoplay: true,
+        };
+        assert_eq!(
+            external_host_command(&embed),
+            json!({
+                "type": "mountExternal",
+                "containerId": "player-bridge",
+                "url": "https://player.example.test/embed/ext1",
+                "embed": true,
+                "mimeType": null,
+                "startTime": 30.0,
+                "autoplay": true,
+            })
+        );
+        let direct = BridgeCommand::LoadExternal {
+            video_id: "ext2".into(),
+            url: "https://cdn.example.test/movie.mp4".into(),
+            embed: false,
+            mime_type: Some("video/mp4".into()),
+            start_time: 0.0,
+            autoplay: true,
+        };
+        let mounted = external_host_command(&direct);
+        assert_eq!(mounted["type"], "mountExternal");
+        assert_eq!(mounted["embed"], false);
+        assert_eq!(mounted["mimeType"], "video/mp4");
+        assert_eq!(
+            external_host_command(&BridgeCommand::Stop),
+            json!({ "type": "unmountExternal" })
+        );
+        // Direct-stream toggles pass through to the attached player.
+        assert_eq!(
+            external_host_command(&BridgeCommand::Pause),
+            json!({ "type": "pause" })
+        );
+    }
 
     #[test]
     fn watching_records_history_once_newest_first_capped() {

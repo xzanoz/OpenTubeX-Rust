@@ -3815,10 +3815,14 @@ pub fn WatchShell(
     queue: Vec<VideoRow>,
     #[prop(optional)] on_player_bridge: Option<Callback<String>>,
     #[prop(optional)] on_queue_open: Option<Callback<VideoRow>>,
+    #[prop(optional)] autoplay_next: bool,
+    #[prop(optional)] autoplay_interval_secs: f64,
 ) -> impl IntoView {
     use crate::player::{BridgeCommand, PlayerState};
 
-    let (initial_player, initial_commands) = watch_player(&info, &queue);
+    let (mut initial_player, initial_commands) = watch_player(&info, &queue);
+    initial_player.autoplay_next = autoplay_next;
+    initial_player.autoplay_interval_secs = autoplay_interval_secs;
     let player = RwSignal::new(initial_player);
     let show_original_title = RwSignal::new(false);
     let current_id = info.video_id.clone();
@@ -3880,6 +3884,30 @@ pub fn WatchShell(
     view! {
         <section class="watch">
             <div id="player-bridge" class="player-bridge" data-video-id=info.video_id.clone()></div>
+            {move || player.get().autoplay_countdown.clone().map(|countdown| {
+                let seconds = countdown.remaining_secs.ceil() as i64;
+                view! {
+                    <div
+                        class="autoplay-countdown"
+                        role="status"
+                        on:mouseenter=move |_| player.update(|p| { p.pause_autoplay_countdown(); })
+                        on:mouseleave=move |_| player.update(|p| { p.resume_autoplay_countdown(); })
+                        on:focusin=move |_| player.update(|p| { p.pause_autoplay_countdown(); })
+                        on:focusout=move |_| player.update(|p| { p.resume_autoplay_countdown(); })
+                    >
+                        <span>{format!("Up next in {seconds}s: {}", countdown.title)}</span>
+                        <button type="button" on:click=move |_| {
+                            let mut commands = Vec::new();
+                            player.update(|p| commands = p.play_autoplay_now());
+                            act.run(commands);
+                        }>{tr("Player.Play Now", "Play Now")}</button>
+                        <button type="button" on:click=move |_| {
+                            player.update(|p| { p.cancel_autoplay_countdown(); });
+                            act.run(vec![BridgeCommand::CancelAutoplayCountdown]);
+                        }>{tr("Global.Cancel", "Cancel")}</button>
+                    </div>
+                }
+            })}
             {move || {
                 let state = player.get();
                 let playing = matches!(

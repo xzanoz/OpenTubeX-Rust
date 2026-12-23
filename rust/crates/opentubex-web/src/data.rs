@@ -3963,20 +3963,31 @@ fn peertube_split(id: &str, media: bool) -> Option<(String, String)> {
 
 /// The requests that load one external target, in answer order
 /// for [`external_document`]. Media needs none: its page renders
-/// from the URL until the shell supplies playback. Platforms
-/// whose scrapers need the shell session (SoundCloud, Rumble,
-/// Bilibili) answer an honest error instead of an empty page
-/// pretending to have loaded, as do the Odysee shapes whose
-/// second request depends on the first answer (a channel named
-/// by reference, a playlist's items): this plan is one parallel
-/// round, like the other platforms here.
+/// from the URL until the shell supplies playback. Shapes whose
+/// second request depends on the first answer (an Odysee channel
+/// named by reference, a SoundCloud channel named by permalink,
+/// a Bilibili series) answer an honest error instead of an empty
+/// page pretending to have loaded: this plan is one parallel
+/// round, like the other platforms here. SoundCloud's api-v2
+/// also requires the web app's `client_id`, which the JS scraper
+/// reads from its scripts before calling; the plan names the
+/// api-v2 addresses and the shell/transport must append that ID
+/// (no account token), or SoundCloud answers HTTP 401. Rumble
+/// has no public API: its plan is the channel page itself, whose
+/// HTML the shell must hand over as text (see
+/// [`external_document`]); a JSON-only fetch cannot read it, and
+/// its Cloudflare front may ask for the browser check the JS
+/// module surfaces.
 pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRequest>, String> {
     use opentubex_core::dailymotion as dm;
     let get = |url: String| ExternalRequest::Get(url);
     match target {
         ExternalTarget::Media { .. } => Ok(Vec::new()),
         ExternalTarget::Channel { platform, id, tab } => {
-            let tab = tab.as_deref().unwrap_or("videos");
+            let tab = tab.as_deref().unwrap_or(match platform.as_str() {
+                "soundcloud" => "tracks",
+                _ => "videos",
+            });
             match platform.as_str() {
                 "mediaccc" => crate::screens::external::mediaccc_conference_url(id)
                     .map(|url| vec![get(url)])
@@ -4077,6 +4088,81 @@ pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRe
                         odysee_rpc_request("claim_search", page),
                     ])
                 }
+                "soundcloud" => {
+                    use opentubex_core::soundcloud_path as sc;
+                    // `getChannelWithPage` in soundcloud.js: a user
+                    // ID loads its page alongside the channel; a
+                    // permalink must resolve to that ID first,
+                    // which one parallel round cannot do.
+                    let path = sc::channel_tab_path(tab, id)
+                        .ok_or_else(|| format!("SoundCloud channels have no {tab} tab"))?;
+                    match sc::channel_lookup(id) {
+                        sc::ChannelLookup::ById(user) => Ok(vec![
+                            get(format!("{}{user}", sc::API_ORIGIN)),
+                            get(format!(
+                                "{}{path}?limit={}&linked_partitioning=1",
+                                sc::API_ORIGIN,
+                                sc::PAGE_SIZE
+                            )),
+                        ]),
+                        sc::ChannelLookup::ByPermalink(_) => {
+                            Err("SoundCloud channels by permalink are not wired in this \
+                             build yet; the permalink must resolve to a user ID \
+                             before its tracks can load."
+                                .to_owned())
+                        }
+                        sc::ChannelLookup::Invalid => {
+                            Err(format!("\"{id}\" is not a SoundCloud channel."))
+                        }
+                    }
+                }
+                "rumble" => {
+                    // `getChannelWithPage` in rumble.js: the channel
+                    // page carries the header and its first videos.
+                    if tab != "videos" {
+                        return Err(format!("Rumble channels have no {tab} tab"));
+                    }
+                    if !opentubex_core::rumble_parse_helpers::is_channel_id(id) {
+                        return Err(format!("\"{id}\" is not a Rumble channel."));
+                    }
+                    Ok(vec![get(format!(
+                        "{}/{id}",
+                        opentubex_core::rumble_parse_helpers::ORIGIN
+                    ))])
+                }
+                "bilibili" => {
+                    use opentubex_core::bilibili as bili;
+                    if !bili::is_mid(id) {
+                        return Err(format!("\"{id}\" is not a Bilibili channel."));
+                    }
+                    // `getChannelWithPage` in bilibili.js: the app
+                    // API's space answer carries the card and the
+                    // first uploads; the playlists tab and the live
+                    // room load alongside it.
+                    let space = get(bilibili_space_url(id));
+                    match tab {
+                        "playlists" => Ok(vec![
+                            space,
+                            get(bili::api_url(
+                                bili::WEB_API_URL,
+                                "/x/polymer/web-space/seasons_series_list",
+                                &[
+                                    ("mid", id),
+                                    ("page_num", "1"),
+                                    ("page_size", &bili::PAGE_SIZE.to_string()),
+                                ],
+                            )),
+                        ]),
+                        "videos" => Ok(vec![
+                            space,
+                            get(format!(
+                                "{}/room/v1/Room/get_status_info_by_uids?uids%5B%5D={id}",
+                                bili::LIVE_API_URL
+                            )),
+                        ]),
+                        _ => Err(format!("Bilibili channels have no {tab} tab")),
+                    }
+                }
                 other => Err(not_wired(other, "channels")),
             }
         }
@@ -4097,7 +4183,51 @@ pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRe
                     get(format!("{base}/videos?start=0&count=20")),
                 ])
             }
-            "twitch" | "mediaccc" => Err(format!(
+            "soundcloud" => {
+                use opentubex_core::soundcloud_path as sc;
+                // `getPlaylist` in soundcloud.js, first page: the
+                // set answer carries its first tracks in full and
+                // the rest as bare IDs, whose lookup is a second
+                // round this plan cannot do.
+                if sc::is_id(id) {
+                    Ok(vec![get(format!("{}/playlists/{id}", sc::API_ORIGIN))])
+                } else if sc::is_playlist_path(&id.to_ascii_lowercase()) {
+                    let path = id
+                        .to_ascii_lowercase()
+                        .split('/')
+                        .map(percent_encode)
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    Ok(vec![get(format!(
+                        "{}/resolve?url={}",
+                        sc::API_ORIGIN,
+                        percent_encode(&format!("{}/{path}", sc::WEB_URL))
+                    ))])
+                } else {
+                    Err(format!("\"{id}\" is not a SoundCloud playlist."))
+                }
+            }
+            "bilibili" => {
+                use opentubex_core::bilibili as bili;
+                // `getPlaylist` in bilibili.js: a collection lists
+                // its videos at once; a series names its channel
+                // only in its own answer, so its videos and the
+                // channel card are a dependent second round.
+                match bili::parse_playlist_id(id) {
+                    Some((bili::PlaylistKind::Season, season_id)) => Ok(vec![get(bili::api_url(
+                        bili::WEB_API_URL,
+                        "/x/space/fav/season/list",
+                        &[("season_id", season_id)],
+                    ))]),
+                    Some((bili::PlaylistKind::Series, _)) => {
+                        Err("Bilibili series are not wired in this build yet; the \
+                         series must load before its videos can."
+                            .to_owned())
+                    }
+                    None => Err(format!("\"{id}\" is not a Bilibili playlist.")),
+                }
+            }
+            "twitch" | "mediaccc" | "rumble" => Err(format!(
                 "{} has no playlists.",
                 platform_display_name(platform)
             )),
@@ -5032,6 +5162,873 @@ fn odysee_playlist_value(claim: &Value) -> Option<Value> {
     ]))
 }
 
+/// SoundCloud api-v2 answers (`parseUser`/`parseTrack`/
+/// `parsePlaylist` in soundcloud.js). IDs are numbers in its
+/// JSON; page addresses must be SoundCloud's own.
+fn soundcloud_id(value: Option<&Value>) -> String {
+    use opentubex_core::soundcloud_path as sc;
+    match value {
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .map_or_else(String::new, sc::id_string_number),
+        Some(Value::String(text)) => sc::id_string(text).to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn soundcloud_url(doc: &Value, key: &str) -> String {
+    let url = external_https(doc, key);
+    if url == "https://soundcloud.com" || url.starts_with("https://soundcloud.com/") {
+        url
+    } else {
+        String::new()
+    }
+}
+
+fn soundcloud_image(doc: &Value, key: &str) -> String {
+    opentubex_core::soundcloud_path::image(&external_https(doc, key))
+}
+
+fn soundcloud_private(doc: &Value) -> bool {
+    opentubex_core::soundcloud_path::is_private(
+        doc.get("public").and_then(Value::as_bool),
+        doc.get("sharing").and_then(Value::as_str),
+    )
+}
+
+fn soundcloud_user(doc: &Value) -> Option<Value> {
+    let id = soundcloud_id(doc.get("id"));
+    let url = soundcloud_url(doc, "permalink_url");
+    if external_text(doc, "kind") != "user" || id.is_empty() || url.is_empty() {
+        return None;
+    }
+    let banner = doc
+        .get("visuals")
+        .and_then(|visuals| visuals.get("visuals"))
+        .and_then(Value::as_array)
+        .and_then(|visuals| visuals.first())
+        .map(|visual| external_https(visual, "visual_url"))
+        .unwrap_or_default();
+    let name = {
+        let name = external_text(doc, "username");
+        if name.is_empty() {
+            let permalink = external_text(doc, "permalink");
+            if permalink.is_empty() {
+                id.clone()
+            } else {
+                permalink
+            }
+        } else {
+            name
+        }
+    };
+    Some(ext_value(vec![
+        ("platform", Value::String("soundcloud".into())),
+        ("id", Value::String(id)),
+        ("name", Value::String(name)),
+        ("url", Value::String(url)),
+        ("avatar", Value::String(soundcloud_image(doc, "avatar_url"))),
+        ("banner", Value::String(banner)),
+        (
+            "description",
+            Value::String(external_text(doc, "description")),
+        ),
+        (
+            "followerCount",
+            opt_count(external_count(doc, "followers_count")),
+        ),
+    ]))
+}
+
+fn soundcloud_track(doc: &Value) -> Option<Value> {
+    let id = soundcloud_id(doc.get("id"));
+    let url = soundcloud_url(doc, "permalink_url");
+    if external_text(doc, "kind") != "track"
+        || id.is_empty()
+        || url.is_empty()
+        || soundcloud_private(doc)
+    {
+        return None;
+    }
+    let user = doc.get("user").cloned().unwrap_or(Value::Null);
+    let author = external_text(&user, "username");
+    let avatar = soundcloud_image(&user, "avatar_url");
+    let thumbnail = {
+        let artwork = soundcloud_image(doc, "artwork_url");
+        if artwork.is_empty() {
+            avatar.clone()
+        } else {
+            artwork
+        }
+    };
+    let published = ["display_date", "created_at"].iter().find_map(|key| {
+        opentubex_core::platform_normalize::date_timestamp(doc.get(key).and_then(Value::as_str))
+    });
+    Some(ext_value(vec![
+        ("platform", Value::String("soundcloud".into())),
+        ("id", Value::String(id)),
+        ("url", Value::String(url)),
+        (
+            "title",
+            Value::String({
+                let title = external_text(doc, "title");
+                if title.is_empty() {
+                    author.clone()
+                } else {
+                    title
+                }
+            }),
+        ),
+        ("author", Value::String(author)),
+        (
+            "channelId",
+            Value::String({
+                let channel = soundcloud_id(user.get("id"));
+                if channel.is_empty() {
+                    soundcloud_id(doc.get("user_id"))
+                } else {
+                    channel
+                }
+            }),
+        ),
+        ("authorAvatar", Value::String(avatar)),
+        ("thumbnail", Value::String(thumbnail)),
+        (
+            "published",
+            published.map_or(Value::Null, |ms| serde_json::json!(ms)),
+        ),
+        (
+            "duration",
+            opt_count(external_count(doc, "duration").map(|ms| (ms / 1000.0).round())),
+        ),
+        (
+            "viewCount",
+            opt_count(external_count(doc, "playback_count")),
+        ),
+        ("isAudio", Value::Bool(true)),
+    ]))
+}
+
+fn soundcloud_playlist(doc: &Value) -> Option<Value> {
+    let id = soundcloud_id(doc.get("id"));
+    let url = soundcloud_url(doc, "permalink_url");
+    if external_text(doc, "kind") != "playlist"
+        || id.is_empty()
+        || url.is_empty()
+        || soundcloud_private(doc)
+    {
+        return None;
+    }
+    let user = doc.get("user").cloned().unwrap_or(Value::Null);
+    let avatar = soundcloud_image(&user, "avatar_url");
+    let thumbnail = {
+        let artwork = soundcloud_image(doc, "artwork_url");
+        if !artwork.is_empty() {
+            artwork
+        } else {
+            // Like SoundCloud, sets without artwork show the
+            // artwork of their first track that has one.
+            let track_artwork = doc
+                .get("tracks")
+                .and_then(Value::as_array)
+                .and_then(|tracks| {
+                    tracks
+                        .iter()
+                        .map(|track| soundcloud_image(track, "artwork_url"))
+                        .find(|artwork| !artwork.is_empty())
+                })
+                .unwrap_or_default();
+            if track_artwork.is_empty() {
+                avatar.clone()
+            } else {
+                track_artwork
+            }
+        }
+    };
+    Some(ext_value(vec![
+        ("platform", Value::String("soundcloud".into())),
+        ("id", Value::String(id.clone())),
+        ("url", Value::String(url)),
+        (
+            "title",
+            Value::String({
+                let title = external_text(doc, "title");
+                if title.is_empty() {
+                    let permalink = external_text(doc, "permalink");
+                    if permalink.is_empty() {
+                        id
+                    } else {
+                        permalink
+                    }
+                } else {
+                    title
+                }
+            }),
+        ),
+        ("author", Value::String(external_text(&user, "username"))),
+        (
+            "channelId",
+            Value::String({
+                let channel = soundcloud_id(user.get("id"));
+                if channel.is_empty() {
+                    soundcloud_id(doc.get("user_id"))
+                } else {
+                    channel
+                }
+            }),
+        ),
+        ("authorAvatar", Value::String(avatar)),
+        ("thumbnail", Value::String(thumbnail)),
+        ("itemCount", opt_count(external_count(doc, "track_count"))),
+    ]))
+}
+
+/// One page of a SoundCloud list (`listPage`'s collection):
+/// tracks as items, playlists flattened to the row shape the
+/// channel screen lists, like Dailymotion's.
+fn soundcloud_collection(doc: &Value) -> Vec<Value> {
+    doc.get("collection")
+        .and_then(Value::as_array)
+        .map(|collection| {
+            collection
+                .iter()
+                .filter_map(|entry| match external_text(entry, "kind").as_str() {
+                    "track" => soundcloud_track(entry),
+                    "playlist" => soundcloud_playlist(entry).map(|playlist| {
+                        ext_value(vec![
+                            ("platform", Value::String("soundcloud".into())),
+                            ("id", playlist["id"].clone()),
+                            ("url", playlist["url"].clone()),
+                            ("title", playlist["title"].clone()),
+                            ("author", playlist["author"].clone()),
+                            ("channelId", playlist["channelId"].clone()),
+                            ("thumbnail", playlist["thumbnail"].clone()),
+                        ])
+                    }),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Rumble channel pages (`parseChannelPage`/`parseChannelVideos`
+/// in rumble.js): the header is HTML, the video list is JSON in
+/// `rum-videos-grid` scripts. The page arrives as a JSON string
+/// document, which is how a shell text fetch hands it over.
+fn rumble_attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(found) = lower[search_from..].find(name) {
+        let at = search_from + found;
+        search_from = at + name.len();
+        if at == 0 || !tag.as_bytes()[at - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let rest = tag[at + name.len()..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let value = if let Some(stripped) = rest.strip_prefix('"') {
+            stripped.split('"').next().unwrap_or("")
+        } else if let Some(stripped) = rest.strip_prefix('\'') {
+            stripped.split('\'').next().unwrap_or("")
+        } else {
+            rest.split(|ch: char| ch.is_whitespace() || "\"'=<>`".contains(ch))
+                .next()
+                .unwrap_or("")
+        };
+        return Some(opentubex_core::platform_normalize::decode_entities(value));
+    }
+    None
+}
+
+/// The opening tags of one element kind in a fragment, in order.
+fn rumble_tags<'a>(html: &'a str, tag_name: &str) -> Vec<&'a str> {
+    let lower = html.to_ascii_lowercase();
+    let needle = format!("<{tag_name}");
+    let mut tags = Vec::new();
+    let mut search_from = 0;
+    while let Some(found) = lower[search_from..].find(&needle) {
+        let at = search_from + found;
+        let after = at + needle.len();
+        search_from = after;
+        if html[after..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        if let Some(end) = html[at..].find('>') {
+            tags.push(&html[at..at + end + 1]);
+            search_from = at + end + 1;
+        }
+    }
+    tags
+}
+
+fn rumble_class_tag<'a>(html: &'a str, tag_name: &str, class: &str) -> Option<&'a str> {
+    rumble_tags(html, tag_name).into_iter().find(|tag| {
+        opentubex_core::rumble_parse_helpers::has_class(rumble_attr(tag, "class").as_deref(), class)
+    })
+}
+
+/// The text of an HTML fragment: icons and scripts go first,
+/// since their titles aren't part of names (`text` in rumble.js).
+fn rumble_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut kept = String::new();
+    let mut rest = html;
+    let mut rest_lower = lower.as_str();
+    loop {
+        let skip = ["<svg", "<script", "<style"]
+            .iter()
+            .filter_map(|open| rest_lower.find(open).map(|at| (at, &open[1..])))
+            .min_by_key(|(at, _)| *at);
+        let Some((at, name)) = skip else {
+            kept.push_str(rest);
+            break;
+        };
+        kept.push_str(&rest[..at]);
+        let close = format!("</{name}");
+        match rest_lower[at..].find(&close) {
+            Some(end) => {
+                let after = at + end + close.len();
+                let after = rest[after..]
+                    .find('>')
+                    .map_or(rest.len(), |gt| after + gt + 1);
+                rest = &rest[after..];
+                rest_lower = &rest_lower[after..];
+            }
+            None => break,
+        }
+    }
+    let mut text = String::new();
+    let mut in_tag = false;
+    for ch in kept.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                text.push(' ');
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => text.push(ch),
+            _ => {}
+        }
+    }
+    opentubex_core::platform_normalize::decode_entities(&text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn rumble_image(value: Option<&str>) -> String {
+    let url = opentubex_core::platform_normalize::https_url(value);
+    let host = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .unwrap_or("");
+    if opentubex_core::rumble_parse_helpers::is_image_host(host) {
+        url
+    } else {
+        String::new()
+    }
+}
+
+/// One listed video (`parseListedVideo` in rumble.js).
+fn rumble_listed_video(
+    video: &Value,
+    channel_id: &str,
+    channel_name: &str,
+    now_ms: i64,
+) -> Option<Value> {
+    use opentubex_core::rumble_parse_helpers as rum;
+    if video
+        .get("object_type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind != "video")
+    {
+        return None;
+    }
+    let (id, url) = rum::parse_video_link(video.get("url").and_then(Value::as_str))
+        .or_else(|| rum::parse_video_link(video.get("relative_url").and_then(Value::as_str)))?;
+    let by = video.get("by").cloned().unwrap_or(Value::Null);
+    let by_id = rum::channel_id_from_link(
+        rum::non_empty(by.get("url").and_then(Value::as_str))
+            .or_else(|| rum::non_empty(by.get("relative_url").and_then(Value::as_str))),
+    );
+    let own = by_id
+        .as_deref()
+        .is_none_or(|by_id| by_id.eq_ignore_ascii_case(channel_id));
+    let status = video.get("livestream_status").and_then(Value::as_i64);
+    let is_live = status == Some(rum::LIVE_STATUS_LIVE);
+    let scheduled = ["live_datetime", "upload_date"].iter().find_map(|key| {
+        opentubex_core::platform_normalize::date_timestamp(video.get(key).and_then(Value::as_str))
+    });
+    let is_upcoming = !is_live
+        && status == Some(rum::LIVE_STATUS_UPCOMING)
+        && scheduled.is_some_and(|at| at > now_ms);
+    let published = if is_upcoming {
+        scheduled
+    } else {
+        opentubex_core::platform_normalize::date_timestamp(
+            video.get("upload_date").and_then(Value::as_str),
+        )
+    };
+    let by_name = rum::non_empty(by.get("name").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned();
+    Some(ext_value(vec![
+        ("platform", Value::String("rumble".into())),
+        ("id", Value::String(id.clone())),
+        ("url", Value::String(url)),
+        (
+            "title",
+            Value::String(
+                rum::non_empty(video.get("title").and_then(Value::as_str))
+                    .map_or(id, str::to_owned),
+            ),
+        ),
+        (
+            "author",
+            Value::String(if own && !channel_name.is_empty() {
+                channel_name.to_owned()
+            } else {
+                by_name
+            }),
+        ),
+        (
+            "channelId",
+            Value::String(if own {
+                channel_id.to_owned()
+            } else {
+                by_id.unwrap_or_default()
+            }),
+        ),
+        (
+            "thumbnail",
+            Value::String(rumble_image(video.get("thumb").and_then(Value::as_str))),
+        ),
+        (
+            "published",
+            published.map_or(Value::Null, |ms| serde_json::json!(ms)),
+        ),
+        (
+            "duration",
+            if is_live || is_upcoming {
+                Value::Null
+            } else {
+                opt_count(external_count(video, "duration").filter(|seconds| *seconds > 0.0))
+            },
+        ),
+        (
+            "viewCount",
+            opt_count(external_count(
+                video,
+                if is_live { "watching_now" } else { "views" },
+            )),
+        ),
+        (
+            "isLive",
+            if is_live {
+                Value::Bool(true)
+            } else {
+                Value::Null
+            },
+        ),
+        (
+            "isUpcoming",
+            if is_upcoming {
+                Value::Bool(true)
+            } else {
+                Value::Null
+            },
+        ),
+    ]))
+}
+
+fn rumble_channel_document(html: &str, id: &str, now_ms: i64) -> Result<Value, String> {
+    use opentubex_core::rumble_parse_helpers as rum;
+    // Rumble redirects channel addresses in other letter case to
+    // the canonical one, so the ID takes its case.
+    let canonical = rumble_tags(html, "link")
+        .into_iter()
+        .find(|tag| {
+            rumble_attr(tag, "rel").is_some_and(|rel| rel.eq_ignore_ascii_case("canonical"))
+        })
+        .and_then(|tag| rum::channel_id_from_link(rumble_attr(tag, "href").as_deref()));
+    let channel_id = match canonical {
+        Some(canonical) if canonical.eq_ignore_ascii_case(id) => canonical,
+        _ => id.to_owned(),
+    };
+    let lower = html.to_ascii_lowercase();
+    let header = match lower.find("channel-header--container") {
+        Some(at) => {
+            let start = html[..at].rfind('<').unwrap_or(at);
+            let end = lower[start..]
+                .find("<section")
+                .map_or(html.len().min(start + 30_000), |end| start + end);
+            &html[start..end]
+        }
+        None => "",
+    };
+    let name = {
+        let heading = rumble_tags(header, "h1").first().and_then(|tag| {
+            let start = header.find(tag)? + tag.len();
+            let end = header[start..].to_ascii_lowercase().find("</h1")? + start;
+            Some(rumble_text(&header[start..end]))
+        });
+        match heading {
+            Some(name) if !name.is_empty() => name,
+            _ => channel_id
+                .split('/')
+                .nth(1)
+                .unwrap_or(&channel_id)
+                .to_owned(),
+        }
+    };
+    let avatar = rumble_class_tag(header, "img", "channel-header--img")
+        .and_then(|tag| rumble_attr(tag, "src"))
+        .map(|src| rumble_image(Some(&src)))
+        .unwrap_or_default();
+    let banner = rumble_class_tag(header, "img", "channel-header--backsplash-img")
+        .and_then(|tag| rumble_attr(tag, "src"))
+        .map(|src| rumble_image(Some(&src)))
+        .unwrap_or_default();
+    let follower_count = {
+        let text = rumble_text(header).to_ascii_lowercase();
+        text.find("follower").and_then(|at| {
+            text[..at]
+                .split_whitespace()
+                .next_back()
+                .and_then(|count| rum::parse_count(Some(count)))
+        })
+    };
+    let channel = ext_value(vec![
+        ("platform", Value::String("rumble".into())),
+        ("id", Value::String(channel_id.clone())),
+        ("name", Value::String(name.clone())),
+        (
+            "url",
+            Value::String(format!("{}/{channel_id}", rum::ORIGIN)),
+        ),
+        ("avatar", Value::String(avatar)),
+        ("banner", Value::String(banner)),
+        (
+            "followerCount",
+            follower_count.map_or(Value::Null, |count| serde_json::json!(count)),
+        ),
+    ]);
+
+    // The videos are in JSON for the page's video grids; a page
+    // without a readable grid is an error, unless it shows an
+    // empty channel, so a changed page doesn't empty channels.
+    let mut items: Vec<Value> = Vec::new();
+    let mut read_grids = 0;
+    let mut search_from = 0;
+    while let Some(found) = lower[search_from..].find("<rum-videos-grid") {
+        let at = search_from + found;
+        search_from = at + 1;
+        // The grid's JSON script follows its opening tag, as in
+        // the JS module's pattern; other scripts aren't grids.
+        let Some(tag_end) = html[at..].find('>') else {
+            break;
+        };
+        let script = at + tag_end + 1;
+        let script = script + (html[script..].len() - html[script..].trim_start().len());
+        if !lower[script..].starts_with("<script") {
+            continue;
+        }
+        let Some(open_end) = html[script..].find('>') else {
+            break;
+        };
+        let start = script + open_end + 1;
+        let Some(end) = lower[start..].find("</script") else {
+            break;
+        };
+        search_from = start + end;
+        let Ok(grid) = serde_json::from_str::<Value>(html[start..start + end].trim()) else {
+            continue;
+        };
+        let Some(videos) = grid.get("items").and_then(Value::as_array) else {
+            continue;
+        };
+        read_grids += 1;
+        for video in videos {
+            if let Some(item) = rumble_listed_video(video, &channel_id, &name, now_ms) {
+                if !items.iter().any(|kept| kept["id"] == item["id"]) {
+                    items.push(item);
+                }
+            }
+        }
+    }
+    if read_grids == 0 {
+        let empty = lower
+            .find("channel-listing__container")
+            .and_then(|at| {
+                let start = html[at..].find('>')? + at + 1;
+                let end = lower[start..].find("</section")? + start;
+                Some(rumble_text(&html[start..end]))
+            })
+            .is_some_and(|notice| {
+                matches!(
+                    notice.as_str(),
+                    "No videos found"
+                        | "Keine Videos gefunden"
+                        | "No se han encontrado vídeos"
+                        | "Aucune vidéo trouvée"
+                        | "Nenhum vídeo encontrado"
+                )
+            });
+        if !empty {
+            return Err("The Rumble channel page has no videos it can read".to_owned());
+        }
+    }
+    Ok(serde_json::json!({ "channel": channel, "items": items }))
+}
+
+/// MD5 hex digest, for Bilibili's app API signing (`appUrl` in
+/// bilibili.js signs with the app's public key and secret; no
+/// account token). The plan has no clock, so `ts` is fixed: the
+/// app API accepts old timestamps (verified live 23 Dec 2026
+/// with this value), and a rejection would surface as its error
+/// code instead of an empty page.
+fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let mut message = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_le_bytes());
+    let (mut a0, mut b0, mut c0, mut d0) =
+        (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    for chunk in message.chunks_exact(64) {
+        let word = |index: usize| {
+            u32::from_le_bytes([
+                chunk[index * 4],
+                chunk[index * 4 + 1],
+                chunk[index * 4 + 2],
+                chunk[index * 4 + 3],
+            ])
+        };
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(word(g));
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    [a0, b0, c0, d0]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .fold(String::new(), |mut hex, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+fn bilibili_space_url(id: &str) -> String {
+    // Sorted parameters, signed with the app secret, exactly as
+    // `appUrl('/x/v2/space', ...)` in bilibili.js builds them.
+    let query = format!(
+        "appkey=1d8b6e7d45233436&build=7000000&mobi_app=android&platform=android&ps={}&ts=1700000000&vmid={id}",
+        opentubex_core::bilibili::PAGE_SIZE
+    );
+    let sign = md5_hex(format!("{query}560c52ccd288fed045859ed18bffd973").as_bytes());
+    format!(
+        "{}/x/v2/space?{query}&sign={sign}",
+        opentubex_core::bilibili::APP_API_URL
+    )
+}
+
+/// The `data` of a Bilibili answer (`request` in bilibili.js,
+/// without its retries): not-found codes are `None`, risk
+/// control and other codes are errors, never an empty page.
+fn bilibili_data(doc: &Value) -> Result<Option<Value>, String> {
+    let Some(code) = doc.get("code").and_then(Value::as_i64) else {
+        return Ok(None);
+    };
+    match code {
+        0 => Ok(doc.get("data").filter(|data| !data.is_null()).cloned()),
+        -404 | 147002 => Ok(None),
+        -352 | -412 => Err("Bilibili's risk control rejected the request".to_owned()),
+        other => Err(format!("Bilibili returned code {other}")),
+    }
+}
+
+fn bilibili_mid(value: Option<&Value>) -> String {
+    use opentubex_core::bilibili as bili;
+    match value {
+        Some(Value::Number(number)) => bili::mid_from_number(number.as_f64()),
+        Some(Value::String(text)) => bili::mid_from_str(Some(text)).to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// A channel from the app API's space answer (`parseSpace`).
+fn bilibili_channel(data: &Value, id: &str) -> Option<Value> {
+    use opentubex_core::bilibili as bili;
+    let card = data.get("card")?;
+    if bilibili_mid(card.get("mid")) != id {
+        return None;
+    }
+    let name = external_text(card, "name");
+    Some(ext_value(vec![
+        ("platform", Value::String("bilibili".into())),
+        ("id", Value::String(id.to_owned())),
+        (
+            "name",
+            Value::String(if name.is_empty() { id.to_owned() } else { name }),
+        ),
+        ("url", Value::String(bili::channel_url(id))),
+        (
+            "avatar",
+            Value::String(bili::image_url(
+                card.get("face").and_then(Value::as_str),
+                bili::AVATAR_SIZE,
+            )),
+        ),
+        ("description", Value::String(external_text(card, "sign"))),
+        ("followerCount", opt_count(external_count(card, "fans"))),
+    ]))
+}
+
+fn bilibili_video_value(item: opentubex_core::bilibili::VideoItem) -> Value {
+    ext_value(vec![
+        ("platform", Value::String("bilibili".into())),
+        ("id", Value::String(item.id)),
+        ("url", Value::String(item.url)),
+        ("title", Value::String(item.title)),
+        ("author", Value::String(item.author)),
+        ("channelId", Value::String(item.channel_id)),
+        ("authorAvatar", opt_text(item.author_avatar)),
+        ("thumbnail", Value::String(item.thumbnail)),
+        ("published", opt_count(item.published_ms)),
+        ("duration", opt_count(item.duration_seconds)),
+        ("viewCount", opt_count(item.view_count)),
+    ])
+}
+
+/// The live stream in a live-status answer, while it is live
+/// (`liveItem` in bilibili.js). A failed lookup is no stream,
+/// like `channelLive`, and doesn't fail the channel page.
+fn bilibili_live(doc: &Value, id: &str) -> Option<Value> {
+    use opentubex_core::bilibili as bili;
+    let data = bilibili_data(doc).ok()??;
+    let room = data
+        .as_object()?
+        .values()
+        .find(|room| bilibili_mid(room.get("uid")) == id)?;
+    let item = bili::live_item(&bili::LiveFields {
+        live_status: room.get("live_status").and_then(Value::as_f64),
+        room_id: room.get("room_id").and_then(Value::as_f64),
+        uid_text: room.get("uid").and_then(Value::as_str),
+        uid_number: room.get("uid").and_then(Value::as_f64),
+        uname: room.get("uname").and_then(Value::as_str),
+        title: room.get("title").and_then(Value::as_str),
+        live_time: room.get("live_time").and_then(Value::as_f64),
+        cover_from_user: room.get("cover_from_user").and_then(Value::as_str),
+        keyframe: room.get("keyframe").and_then(Value::as_str),
+        face: room.get("face").and_then(Value::as_str),
+        area_name: room.get("area_v2_name").and_then(Value::as_str),
+    })?;
+    Some(ext_value(vec![
+        ("platform", Value::String("bilibili".into())),
+        ("id", Value::String(item.id)),
+        ("url", Value::String(item.url)),
+        ("title", Value::String(item.title)),
+        ("author", Value::String(item.author)),
+        ("channelId", Value::String(item.channel_id)),
+        ("authorAvatar", opt_text(item.author_avatar)),
+        ("thumbnail", Value::String(item.thumbnail)),
+        ("published", opt_count(item.published_ms)),
+        ("isLive", Value::Bool(true)),
+        ("category", opt_text(item.category)),
+    ]))
+}
+
+/// One collection or series in a channel's list (`playlistResult`
+/// in bilibili.js), flattened to the row shape like Dailymotion's.
+fn bilibili_playlist_row(
+    meta: &Value,
+    kind: &str,
+    channel: &Value,
+    cover: Option<&str>,
+) -> Option<Value> {
+    use opentubex_core::bilibili as bili;
+    let id = bilibili_mid(meta.get(if kind == "season" {
+        "season_id"
+    } else {
+        "series_id"
+    }));
+    if id.is_empty() {
+        return None;
+    }
+    let channel_id = external_text(channel, "id");
+    let title = {
+        let title = external_text(meta, "title");
+        if title.is_empty() {
+            external_text(meta, "name")
+        } else {
+            title
+        }
+    };
+    Some(ext_value(vec![
+        ("platform", Value::String("bilibili".into())),
+        ("id", Value::String(format!("{kind}:{id}"))),
+        (
+            "url",
+            Value::String(format!(
+                "{}/{channel_id}/lists/{id}?type={kind}",
+                bili::SPACE_URL
+            )),
+        ),
+        ("title", Value::String(title)),
+        ("author", Value::String(external_text(channel, "name"))),
+        ("channelId", Value::String(channel_id)),
+        (
+            "thumbnail",
+            Value::String(bili::image_url(
+                meta.get("cover").and_then(Value::as_str).or(cover),
+                bili::THUMBNAIL_SIZE,
+            )),
+        ),
+    ]))
+}
+
 /// Folds the answers of [`external_fetch_requests`] into one
 /// platform document (`{channel|playlist|category, items,
 /// categories}`) the external screens render. A missing channel,
@@ -5047,7 +6044,10 @@ pub fn external_document(
     match target {
         ExternalTarget::Media { .. } => Ok(serde_json::json!({ "items": [] })),
         ExternalTarget::Channel { platform, id, tab } => {
-            let tab = tab.as_deref().unwrap_or("videos");
+            let tab = tab.as_deref().unwrap_or(match platform.as_str() {
+                "soundcloud" => "tracks",
+                _ => "videos",
+            });
             match platform.as_str() {
                 "mediaccc" => {
                     let (channel, items) =
@@ -5242,6 +6242,112 @@ pub fn external_document(
                         .collect();
                     Ok(serde_json::json!({ "channel": channel, "items": items }))
                 }
+                "soundcloud" => {
+                    let channel = soundcloud_user(&doc(0))
+                        .ok_or_else(|| format!("SoundCloud returned no user \"{id}\"."))?;
+                    if doc(1).get("collection").and_then(Value::as_array).is_none() {
+                        return Err(format!("SoundCloud returned no {tab}"));
+                    }
+                    Ok(serde_json::json!({
+                        "channel": channel,
+                        "items": soundcloud_collection(&doc(1)),
+                    }))
+                }
+                "rumble" => {
+                    let html = doc(0);
+                    let html = html
+                        .as_str()
+                        .ok_or_else(|| "Rumble returned no channel page it can read".to_owned())?;
+                    rumble_channel_document(html, id, now_ms)
+                }
+                "bilibili" => {
+                    use opentubex_core::bilibili as bili;
+                    let data = bilibili_data(&doc(0))?
+                        .ok_or_else(|| format!("Bilibili returned no user \"{id}\"."))?;
+                    let channel = bilibili_channel(&data, id)
+                        .ok_or_else(|| format!("Bilibili returned no user \"{id}\"."))?;
+                    let items: Vec<Value> = if tab == "playlists" {
+                        let lists = bilibili_data(&doc(1))?
+                            .and_then(|data| data.get("items_lists").cloned())
+                            .ok_or_else(|| "Bilibili returned no playlists".to_owned())?;
+                        let seasons = lists
+                            .get("seasons_list")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let series = lists
+                            .get("series_list")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        seasons
+                            .iter()
+                            .filter_map(|entry| {
+                                bilibili_playlist_row(entry.get("meta")?, "season", &channel, None)
+                            })
+                            .chain(series.iter().filter_map(|entry| {
+                                let cover = entry
+                                    .get("archives")
+                                    .and_then(Value::as_array)
+                                    .and_then(|archives| archives.first())
+                                    .and_then(|archive| archive.get("pic"))
+                                    .and_then(Value::as_str);
+                                bilibili_playlist_row(entry.get("meta")?, "series", &channel, cover)
+                            }))
+                            .collect()
+                    } else {
+                        let author = external_text(&channel, "name");
+                        let avatar = external_text(&channel, "avatar");
+                        let mut items = Vec::new();
+                        if let Some(live) = bilibili_live(&doc(1), id) {
+                            items.push(live);
+                        }
+                        items.extend(
+                            data.get("archive")
+                                .and_then(|archive| archive.get("item"))
+                                .and_then(Value::as_array)
+                                .map(|entries| {
+                                    entries
+                                        .iter()
+                                        .filter(|entry| {
+                                            bili::is_upload_entry(
+                                                entry.get("goto").and_then(Value::as_str),
+                                                entry
+                                                    .get("is_ugcpay")
+                                                    .and_then(Value::as_bool)
+                                                    .unwrap_or(false),
+                                                entry.get("ugc_pay").and_then(Value::as_f64),
+                                            )
+                                        })
+                                        .filter_map(|entry| {
+                                            bili::video_item(&bili::VideoFields {
+                                                bvid: entry.get("bvid").and_then(Value::as_str),
+                                                title: entry.get("title").and_then(Value::as_str),
+                                                cover: entry.get("cover").and_then(Value::as_str),
+                                                published: entry
+                                                    .get("ctime")
+                                                    .and_then(Value::as_f64),
+                                                duration_text: entry
+                                                    .get("duration")
+                                                    .and_then(Value::as_str),
+                                                duration_number: entry
+                                                    .get("duration")
+                                                    .and_then(Value::as_f64),
+                                                views: entry.get("play").and_then(Value::as_f64),
+                                                author: &author,
+                                                channel_id: id,
+                                                author_avatar: Some(&avatar),
+                                            })
+                                            .map(bilibili_video_value)
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default(),
+                        );
+                        items
+                    };
+                    Ok(serde_json::json!({ "channel": channel, "items": items }))
+                }
                 other => Err(not_wired(other, "channels")),
             }
         }
@@ -5268,6 +6374,110 @@ pub fn external_document(
                             .and_then(|video| peertube_item(video, &host))
                     })
                     .collect();
+                Ok(serde_json::json!({ "playlist": playlist, "items": items }))
+            }
+            "soundcloud" => {
+                let answer = doc(0);
+                let playlist = soundcloud_playlist(&answer)
+                    .ok_or_else(|| format!("SoundCloud returned no playlist \"{id}\"."))?;
+                // Bare-ID tracks need the dependent lookup; the
+                // full ones the answer carries stand on their own.
+                let items: Vec<Value> = answer
+                    .get("tracks")
+                    .and_then(Value::as_array)
+                    .map(|tracks| tracks.iter().filter_map(soundcloud_track).collect())
+                    .unwrap_or_default();
+                Ok(serde_json::json!({ "playlist": playlist, "items": items }))
+            }
+            "bilibili" => {
+                use opentubex_core::bilibili as bili;
+                // `loadSeason` in bilibili.js.
+                let (kind, season_id) = bili::parse_playlist_id(id)
+                    .ok_or_else(|| format!("\"{id}\" is not a Bilibili playlist."))?;
+                if kind != bili::PlaylistKind::Season {
+                    return Err("Bilibili series are not wired in this build yet; the \
+                         series must load before its videos can."
+                        .to_owned());
+                }
+                let data = bilibili_data(&doc(0))?
+                    .ok_or_else(|| format!("Bilibili returned no playlist \"{id}\"."))?;
+                let info = data
+                    .get("info")
+                    .cloned()
+                    .ok_or_else(|| format!("Bilibili returned no playlist \"{id}\"."))?;
+                let upper = info.get("upper").cloned().unwrap_or(Value::Null);
+                let channel_id = bilibili_mid(upper.get("mid"));
+                if channel_id.is_empty() {
+                    return Err(format!("Bilibili returned no playlist \"{id}\"."));
+                }
+                let author = external_text(&upper, "name");
+                let playlist = ext_value(vec![
+                    ("platform", Value::String("bilibili".into())),
+                    ("id", Value::String(format!("season:{season_id}"))),
+                    (
+                        "url",
+                        Value::String(format!(
+                            "{}/{channel_id}/lists/{season_id}?type=season",
+                            bili::SPACE_URL
+                        )),
+                    ),
+                    ("title", Value::String(external_text(&info, "title"))),
+                    ("author", Value::String(author.clone())),
+                    ("channelId", Value::String(channel_id.clone())),
+                    (
+                        "thumbnail",
+                        Value::String(bili::image_url(
+                            info.get("cover").and_then(Value::as_str),
+                            bili::THUMBNAIL_SIZE,
+                        )),
+                    ),
+                    ("itemCount", opt_count(external_count(&info, "media_count"))),
+                ]);
+                let items: Vec<Value> = data
+                    .get("medias")
+                    .and_then(Value::as_array)
+                    .map(|medias| {
+                        medias
+                            .iter()
+                            .filter_map(|media| {
+                                let media_upper =
+                                    media.get("upper").cloned().unwrap_or(Value::Null);
+                                let media_author = {
+                                    let name = external_text(&media_upper, "name");
+                                    if name.is_empty() {
+                                        author.clone()
+                                    } else {
+                                        name
+                                    }
+                                };
+                                let media_channel = {
+                                    let mid = bilibili_mid(media_upper.get("mid"));
+                                    if mid.is_empty() {
+                                        channel_id.clone()
+                                    } else {
+                                        mid
+                                    }
+                                };
+                                bili::video_item(&bili::VideoFields {
+                                    bvid: media.get("bvid").and_then(Value::as_str),
+                                    title: media.get("title").and_then(Value::as_str),
+                                    cover: media.get("cover").and_then(Value::as_str),
+                                    published: media.get("pubtime").and_then(Value::as_f64),
+                                    duration_text: media.get("duration").and_then(Value::as_str),
+                                    duration_number: media.get("duration").and_then(Value::as_f64),
+                                    views: media
+                                        .get("cnt_info")
+                                        .and_then(|cnt| cnt.get("play"))
+                                        .and_then(Value::as_f64),
+                                    author: &media_author,
+                                    channel_id: &media_channel,
+                                    author_avatar: None,
+                                })
+                                .map(bilibili_video_value)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 Ok(serde_json::json!({ "playlist": playlist, "items": items }))
             }
             other => Err(not_wired(other, "playlists")),
@@ -8095,6 +9305,303 @@ mod tests {
         )
         .unwrap_err()
         .contains("returned no channel"));
+    }
+
+    #[test]
+    fn external_soundcloud_rumble_bilibili_plans_and_documents() {
+        // SoundCloud by user ID: channel and tracks alongside,
+        // private and off-site tracks dropped.
+        let target = parse_external_target("/external-channel?platform=soundcloud&id=183").unwrap();
+        assert_eq!(
+            external_fetch_requests(&target).unwrap(),
+            vec![
+                ExternalRequest::Get("https://api-v2.soundcloud.com/users/183".into()),
+                ExternalRequest::Get(
+                    "https://api-v2.soundcloud.com/users/183/tracks?limit=20&linked_partitioning=1"
+                        .into()
+                ),
+            ]
+        );
+        let user = json!({
+            "kind": "user", "id": 183, "username": "Artist", "permalink": "artist",
+            "permalink_url": "https://soundcloud.com/artist",
+            "avatar_url": "https://i1.sndcdn.com/avatars-183-large.jpg",
+            "description": " About ", "followers_count": 1200,
+            "visuals": { "visuals": [{ "visual_url": "https://i1.sndcdn.com/visuals-183-original.jpg" }] }
+        });
+        let track = |id: u32, extra: Value| {
+            let mut track = json!({
+                "kind": "track", "id": id, "title": format!("Track {id}"),
+                "permalink_url": format!("https://soundcloud.com/artist/track-{id}"),
+                "artwork_url": format!("https://i1.sndcdn.com/artworks-{id}-large.jpg"),
+                "duration": 185400, "playback_count": 12,
+                "display_date": "2026-01-02T10:00:00Z", "sharing": "public", "public": true,
+                "user": { "kind": "user", "id": 183, "username": "Artist",
+                          "avatar_url": "https://i1.sndcdn.com/avatars-183-large.jpg" }
+            });
+            for (key, field) in extra.as_object().unwrap() {
+                track[key] = field.clone();
+            }
+            track
+        };
+        let document = external_document(
+            &target,
+            &[
+                user.clone(),
+                json!({ "collection": [
+                    track(1, json!({ "artwork_url": null })),
+                    track(2, json!({ "sharing": "private" })),
+                    track(3, json!({ "permalink_url": "https://example.test/track-3" }))
+                ], "next_href": null }),
+            ],
+            0,
+        )
+        .unwrap();
+        assert_eq!(document["channel"]["name"], "Artist");
+        assert_eq!(
+            document["channel"]["avatar"],
+            "https://i1.sndcdn.com/avatars-183-t500x500.jpg"
+        );
+        assert_eq!(document["channel"]["followerCount"], 1200.0);
+        assert_eq!(document["items"].as_array().unwrap().len(), 1);
+        assert_eq!(document["items"][0]["duration"], 185.0);
+        assert_eq!(document["items"][0]["isAudio"], true);
+        assert_eq!(
+            document["items"][0]["thumbnail"],
+            "https://i1.sndcdn.com/avatars-183-t500x500.jpg"
+        );
+        // A permalink must resolve first; a set resolves in one.
+        let target =
+            parse_external_target("/external-channel?platform=soundcloud&id=artist").unwrap();
+        assert!(external_fetch_requests(&target)
+            .unwrap_err()
+            .contains("permalink"));
+        let target = parse_external_target(
+            "/external-playlist?platform=soundcloud&id=artist%2Fsets%2Fnight-mix",
+        )
+        .unwrap();
+        match &external_fetch_requests(&target).unwrap()[0] {
+            ExternalRequest::Get(url) => assert_eq!(
+                url,
+                "https://api-v2.soundcloud.com/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fartist%2Fsets%2Fnight-mix"
+            ),
+            other => panic!("expected GET, got {other:?}"),
+        }
+        let document = external_document(
+            &target,
+            &[json!({
+                "kind": "playlist", "id": 777, "title": "Night Mix",
+                "permalink_url": "https://soundcloud.com/artist/sets/night-mix",
+                "artwork_url": null, "track_count": 3, "sharing": "public",
+                "user": { "id": 183, "username": "Artist" },
+                "tracks": [track(1, json!({})), { "kind": "track", "id": 2 }]
+            })],
+            0,
+        )
+        .unwrap();
+        assert_eq!(document["playlist"]["id"], "777");
+        assert_eq!(
+            document["playlist"]["thumbnail"],
+            "https://i1.sndcdn.com/artworks-1-t500x500.jpg"
+        );
+        assert_eq!(document["items"].as_array().unwrap().len(), 1);
+
+        // Rumble: the channel page itself, header plus grid JSON.
+        let target =
+            parse_external_target("/external-channel?platform=rumble&id=c%2FExampleChannel")
+                .unwrap();
+        assert_eq!(
+            external_fetch_requests(&target).unwrap(),
+            vec![ExternalRequest::Get(
+                "https://rumble.com/c/ExampleChannel".into()
+            )]
+        );
+        let listed = |extra: Value| {
+            let mut video = json!({
+                "object_type": "video",
+                "url": "https://rumble.com/v1abc11-example-video.html",
+                "by": { "url": "https://rumble.com/c/ExampleChannel", "name": "Example Channel" },
+                "title": "Example video", "duration": 486,
+                "thumb": "https://cdn.rumble.cloud/video.jpg",
+                "upload_date": "2026-11-12T00:30:00+00:00",
+                "livestream_status": null, "views": 2997
+            });
+            for (key, field) in extra.as_object().unwrap() {
+                video[key] = field.clone();
+            }
+            video
+        };
+        let grid = json!({ "items": [
+            listed(json!({
+                "url": "https://rumble.com/v1live1-example-radio.html?e9s=x",
+                "title": "Example radio", "duration": 0, "livestream_status": 2,
+                "watching_now": 40
+            })),
+            listed(json!({})),
+            listed(json!({
+                "url": "https://rumble.com/v1repo1-example-repost.html",
+                "title": "Example repost",
+                "by": { "url": "https://rumble.com/user/OtherUser", "name": "Other User" }
+            })),
+            { "object_type": "ad", "url": "https://ads.example.test/" }
+        ]});
+        let page = format!(
+            "<html><head><link rel=canonical href=https://rumble.com/c/ExampleChannel></head>\
+             <body><div class=\"channel-header--container\">\
+             <img class=\"channel-header--backsplash-img\" src=\"https://cdn.rumble.cloud/banner.jpeg\">\
+             <img class=\"channel-header--img\" src=\"https://cdn.rumble.cloud/avatar.jpeg\">\
+             <h1>Example &amp; Friends</h1><span>1.2K Followers</span></div>\
+             <section class=\"channel-listing__container\">\
+             <rum-videos-grid><script type=\"application/json\">{grid}</script></rum-videos-grid>\
+             </section></body></html>"
+        );
+        let document = external_document(&target, &[Value::String(page)], 0).unwrap();
+        assert_eq!(document["channel"]["name"], "Example & Friends");
+        assert_eq!(document["channel"]["followerCount"], 1200);
+        assert_eq!(
+            document["channel"]["avatar"],
+            "https://cdn.rumble.cloud/avatar.jpeg"
+        );
+        let ids: Vec<&str> = document["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["v1live1", "v1abc11", "v1repo1"]);
+        assert_eq!(document["items"][0]["isLive"], true);
+        assert_eq!(document["items"][0]["viewCount"], 40.0);
+        assert!(document["items"][0].get("duration").is_none());
+        assert_eq!(document["items"][2]["channelId"], "user/OtherUser");
+        assert!(
+            external_document(&target, &[Value::String("<html></html>".into())], 0)
+                .unwrap_err()
+                .contains("no videos it can read")
+        );
+        let target = parse_external_target("/external-playlist?platform=rumble&id=x").unwrap();
+        assert!(external_fetch_requests(&target)
+            .unwrap_err()
+            .contains("no playlists"));
+
+        // Bilibili: signed app space plus live room; the sign is
+        // the JS fixture's for this channel.
+        let target =
+            parse_external_target("/external-channel?platform=bilibili&id=123456").unwrap();
+        let requests = external_fetch_requests(&target).unwrap();
+        match &requests[0] {
+            ExternalRequest::Get(url) => assert_eq!(
+                url,
+                "https://app.bilibili.com/x/v2/space?appkey=1d8b6e7d45233436&build=7000000&mobi_app=android&platform=android&ps=20&ts=1700000000&vmid=123456&sign=34a1449d82583465d7403d0bd2ef7873"
+            ),
+            other => panic!("expected GET, got {other:?}"),
+        }
+        let upload = |index: u32, extra: Value| {
+            let mut entry = json!({
+                "goto": "av", "param": (1000 + index).to_string(),
+                "bvid": format!("BV1xx411c{}", ["AAA", "AAB", "AAC"][index as usize]),
+                "title": format!(" Video {index} "),
+                "cover": format!("http://i0.hdslb.com/bfs/archive/{index}.jpg"),
+                "ctime": 1700000000 + index, "duration": 60 + index, "play": 10 * index
+            });
+            for (key, field) in extra.as_object().unwrap() {
+                entry[key] = field.clone();
+            }
+            entry
+        };
+        let space = json!({ "code": 0, "data": {
+            "card": { "mid": "123456", "name": "Example User",
+                      "face": "http://i0.hdslb.com/bfs/face/a.jpg",
+                      "sign": "About", "fans": 42 },
+            "archive": { "count": 30, "item": [
+                upload(0, json!({})),
+                upload(1, json!({ "goto": "cheese", "bvid": "" })),
+                upload(2, json!({ "title": "<em class=\"keyword\">A</em> &amp; B" }))
+            ]}
+        }});
+        let live = json!({ "code": 0, "data": { "123456": {
+            "uid": 123456, "room_id": 1000, "live_status": 1,
+            "live_time": 1700000500, "title": "Live now", "uname": "Example User",
+            "face": "https://i0.hdslb.com/bfs/face/a.jpg",
+            "cover_from_user": "https://i0.hdslb.com/bfs/live/cover.jpg?v=1",
+            "area_v2_name": "Music"
+        }}});
+        let document = external_document(&target, &[space.clone(), live], 0).unwrap();
+        assert_eq!(document["channel"]["name"], "Example User");
+        assert_eq!(document["channel"]["followerCount"], 42.0);
+        let ids: Vec<&str> = document["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["live1000_1700000500000", "BV1xx411cAAA", "BV1xx411cAAC"]
+        );
+        assert_eq!(document["items"][2]["title"], "A & B");
+        assert_eq!(
+            document["items"][1]["thumbnail"],
+            "https://i0.hdslb.com/bfs/archive/0.jpg@480w_270h_1c.webp"
+        );
+        // Risk control is an error, not an empty channel.
+        assert!(external_document(
+            &target,
+            &[json!({ "code": -352, "message": "Risk control" })],
+            0
+        )
+        .unwrap_err()
+        .contains("risk control"));
+
+        // Playlists tab and a collection; a series stays honest.
+        let target =
+            parse_external_target("/external-channel?platform=bilibili&id=123456&tab=playlists")
+                .unwrap();
+        let document = external_document(
+            &target,
+            &[
+                space,
+                json!({ "code": 0, "data": { "items_lists": {
+                    "page": { "total": 2 },
+                    "seasons_list": [{ "meta": { "season_id": 11, "name": "Collection",
+                        "cover": "https://i0.hdslb.com/bfs/archive/s.jpg", "total": 60 } }],
+                    "series_list": [{ "meta": { "series_id": 22, "name": "Series", "total": 3 },
+                        "archives": [{ "pic": "http://i0.hdslb.com/bfs/archive/r.jpg" }] }]
+                }}}),
+            ],
+            0,
+        )
+        .unwrap();
+        assert_eq!(document["items"][0]["id"], "season:11");
+        assert_eq!(document["items"][1]["id"], "series:22");
+        assert_eq!(
+            document["items"][1]["thumbnail"],
+            "https://i0.hdslb.com/bfs/archive/r.jpg@480w_270h_1c.webp"
+        );
+        let target =
+            parse_external_target("/external-playlist?platform=bilibili&id=season%3A11").unwrap();
+        let document = external_document(
+            &target,
+            &[json!({ "code": 0, "data": {
+                "info": { "title": "Collection",
+                          "cover": "https://i0.hdslb.com/bfs/archive/s.jpg",
+                          "media_count": 1,
+                          "upper": { "mid": 123456, "name": "Example User" } },
+                "medias": [{ "bvid": "BV1xx411cAAA", "title": "Video 0",
+                             "cover": "https://i0.hdslb.com/bfs/archive/0.jpg",
+                             "duration": 10, "pubtime": 1700000000,
+                             "upper": { "mid": 123456, "name": "Example User" },
+                             "cnt_info": { "play": 1 } }]
+            }})],
+            0,
+        )
+        .unwrap();
+        assert_eq!(document["playlist"]["id"], "season:11");
+        assert_eq!(document["items"][0]["viewCount"], 1.0);
+        let target =
+            parse_external_target("/external-playlist?platform=bilibili&id=series%3A22").unwrap();
+        assert!(external_fetch_requests(&target)
+            .unwrap_err()
+            .contains("series"));
     }
 
     fn cached_feed() -> FeedCache {

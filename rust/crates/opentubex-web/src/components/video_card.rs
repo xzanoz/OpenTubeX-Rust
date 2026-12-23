@@ -19,7 +19,7 @@
 
 use leptos::prelude::*;
 
-use crate::data::Route;
+use crate::data::{external_platform, ExternalItem, ExternalTarget, Route};
 use crate::i18n::{tr, tr_count};
 use crate::model::VideoItem;
 
@@ -383,6 +383,292 @@ pub fn VideoCard(
     }
 }
 
+/// Hash-route href that plays an external item
+/// (`#/external-media?url=...`, the route `FtListFeedItem.vue`
+/// links to), or `None` for an address the route parser would
+/// reject anyway: not http(s), credentialed, or hostless. The
+/// item model already validates, but its fields are public, so
+/// the card does not trust them into an anchor unchecked.
+pub fn external_media_href(url: &str) -> Option<String> {
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains('@')
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(format!(
+        "#{}",
+        Route::External(ExternalTarget::Media {
+            url: url.to_owned(),
+            timestamp_ms: None,
+        })
+        .to_path()
+    ))
+}
+
+/// Hash-route href for an external channel page, or `None`
+/// without a known platform and a channel id: the route parser
+/// rejects unknown platforms, so linking one would go nowhere.
+pub fn external_channel_href(platform: &str, channel_id: &str) -> Option<String> {
+    let (platform, channel_id) = (platform.trim(), channel_id.trim());
+    (external_platform(platform).is_some() && !channel_id.is_empty()).then(|| {
+        format!(
+            "#{}",
+            Route::External(ExternalTarget::Channel {
+                platform: platform.to_owned(),
+                id: channel_id.to_owned(),
+                tab: None,
+            })
+            .to_path()
+        )
+    })
+}
+
+/// Hash-route href for an external category page (the game/topic
+/// a live stream belongs to), same gating as the channel href.
+pub fn external_category_href(platform: &str, category_id: &str) -> Option<String> {
+    let (platform, category_id) = (platform.trim(), category_id.trim());
+    (external_platform(platform).is_some() && !category_id.is_empty()).then(|| {
+        format!(
+            "#{}",
+            Route::External(ExternalTarget::Category {
+                platform: platform.to_owned(),
+                id: category_id.to_owned(),
+                tab: None,
+            })
+            .to_path()
+        )
+    })
+}
+
+/// Platform badge text: the display name for a known platform,
+/// the raw id for one this build does not know yet (it still
+/// names its source), nothing without a platform. This is the
+/// text form of the platform icon `FtListFeedItem.vue` puts on
+/// the channel line with the platform name as its title.
+pub fn platform_badge_label(platform: &str) -> Option<String> {
+    let platform = platform.trim();
+    (!platform.is_empty()).then(|| {
+        external_platform(platform)
+            .map_or(platform, |meta| meta.name)
+            .to_owned()
+    })
+}
+
+/// Published line for an external item, like [`published_label`]:
+/// live cards hide it (the watching count speaks instead), the
+/// rest show the UTC ISO date of `published_ms`. The model
+/// carries no relative text, so there is nothing to prefer.
+pub fn external_published_label(item: &ExternalItem) -> Option<String> {
+    if item.is_live {
+        return None;
+    }
+    item.published_ms
+        .filter(|ms| *ms > 0)
+        .map(|ms| iso_date(ms.div_euclid(86_400_000)))
+}
+
+/// Thumbnail overlay for an external item, like
+/// [`duration_overlay`]: live/upcoming badge swaps the duration
+/// out, a sub-second or unknown duration shows nothing.
+pub fn external_duration_overlay(item: &ExternalItem) -> Option<(String, &'static str)> {
+    if item.is_live {
+        let badge = VideoBadge::Live;
+        Some((badge.label(), badge.class()))
+    } else if item.is_upcoming {
+        let badge = VideoBadge::Upcoming;
+        Some((badge.label(), badge.class()))
+    } else {
+        item.duration_seconds
+            .filter(|seconds| seconds.is_finite() && *seconds >= 1.0)
+            .map(|seconds| (format_duration(seconds as i64), "videoDuration"))
+    }
+}
+
+/// View-count line for an external item, like
+/// [`view_count_label`]: watching while live, nothing upcoming
+/// or unknown.
+pub fn external_view_count_label(item: &ExternalItem) -> Option<String> {
+    let raw = item
+        .view_count
+        .filter(|count| count.is_finite() && *count >= 0.0)? as i64;
+    let count = format_view_count(raw);
+    if item.is_live {
+        Some(tr_count(
+            "Global.Counts.Watching Count",
+            "{count} watching",
+            raw,
+            &count,
+        ))
+    } else if item.is_upcoming {
+        None
+    } else {
+        Some(tr_count(
+            "Global.Counts.View Count",
+            "{count} views",
+            raw,
+            &count,
+        ))
+    }
+}
+
+/// One external-platform item as a card, the single counterpart
+/// of [`VideoCard`] for `FtListFeedItem.vue` items: same
+/// thumbnail/title anchor, channel line with avatar, view and
+/// published lines, and lazy images, plus the platform badge on
+/// the channel line where Vue puts the platform icon. The main
+/// anchor goes to the external-media route and names the
+/// platform in its accessible label; the channel anchor goes to
+/// the external-channel route when the platform is known. A
+/// live item also shows its category, linked when possible,
+/// like Vue's stream category. Without a playable URL the card
+/// renders inert. No thumbnail is synthesized: an external id
+/// is not a YouTube id, so a missing thumbnail stays missing
+/// (Vue shows the platform icon placeholder; the badge already
+/// names the platform here). `on_open`, when given, fires with
+/// the item URL on click, like [`VideoCard`]'s.
+#[component]
+pub fn ExternalVideoCard(
+    item: ExternalItem,
+    #[prop(optional)] on_open: Option<Callback<String>>,
+) -> impl IntoView {
+    let href = external_media_href(&item.url);
+    let channel = external_channel_href(&item.platform, &item.channel_id);
+    let badge = platform_badge_label(&item.platform);
+    let overlay = external_duration_overlay(&item);
+    let views = external_view_count_label(&item);
+    let published = external_published_label(&item);
+    // An empty title would leave the link without an accessible
+    // name; the id is real data and identifies the target.
+    let title = if !item.title.trim().is_empty() {
+        item.title.clone()
+    } else if !item.id.trim().is_empty() {
+        item.id.clone()
+    } else {
+        tr("Global.Untitled", "Untitled")
+    };
+    let link_label = match &badge {
+        Some(platform) => format!("{title} ({platform})"),
+        None => title.clone(),
+    };
+    // Vue names an authorless platform item "Anonymous" so the
+    // channel line (and its platform icon) still stands.
+    let author = if !item.author.trim().is_empty() {
+        item.author.clone()
+    } else if badge.is_some() {
+        tr("Platforms.Anonymous", "Anonymous")
+    } else {
+        item.channel_id.clone()
+    };
+    let thumbnail = (!item.thumbnail.trim().is_empty()).then(|| {
+        view! {
+            <img
+                class="thumbnailImage"
+                src=item.thumbnail.trim().to_owned()
+                alt=""
+                loading="lazy"
+                decoding="async"
+            />
+        }
+    });
+    let avatar = (!item.author_avatar.trim().is_empty()).then(|| {
+        view! {
+            <img
+                class="channelAvatar"
+                src=item.author_avatar.trim().to_owned()
+                alt=""
+                loading="lazy"
+                decoding="async"
+            />
+        }
+    });
+    let head = view! {
+        <div class="videoThumbnail">
+            {thumbnail}
+            {overlay.map(|(text, class)| view! {
+                <div class=class>{text}</div>
+            })}
+        </div>
+        <div class="info">
+            <h3 class="h3Title" dir="auto">{title}</h3>
+        </div>
+    };
+    let head = match href {
+        Some(href) => {
+            let url = item.url.trim().to_owned();
+            view! {
+                <a
+                    class="ft-list-video ft-list-item"
+                    href=href
+                    aria-label=link_label
+                    on:click=move |_| {
+                        if let Some(on_open) = on_open {
+                            on_open.run(url.clone());
+                        }
+                    }
+                >
+                    {head}
+                </a>
+            }
+            .into_any()
+        }
+        None => view! { <div class="ft-list-video ft-list-item">{head}</div> }.into_any(),
+    };
+    let badge_view = badge.map(|platform| {
+        let title = platform.clone();
+        view! { <span class="platformBadge" title=title>{platform}</span> }
+    });
+    let channel_line = (!author.trim().is_empty()).then(|| match channel {
+        Some(href) => view! {
+            <a class="channelName" dir="auto" href=href>{avatar}{author}{badge_view}</a>
+        }
+        .into_any(),
+        None => {
+            view! { <p class="channelName" dir="auto">{avatar}{author}{badge_view}</p> }.into_any()
+        }
+    });
+    // Vue shows the category only on live streams.
+    let category = (item.is_live && !item.category.trim().is_empty()).then(|| {
+        let name = item.category.trim().to_owned();
+        match external_category_href(&item.platform, &item.category_id) {
+            Some(href) => view! {
+                <p class="videoInfo">
+                    <span class="streamCategory">
+                        <a class="streamCategoryLink" dir="auto" href=href>{name}</a>
+                    </span>
+                </p>
+            }
+            .into_any(),
+            None => view! {
+                <p class="videoInfo">
+                    <span class="streamCategory" dir="auto">{name}</span>
+                </p>
+            }
+            .into_any(),
+        }
+    });
+    view! {
+        <article>
+            {head}
+            <div class="info">
+                {channel_line}
+                {views.map(|text| view! {
+                    <p class="videoInfo"><span class="viewCount">{text}</span></p>
+                })}
+                {published.map(|text| view! {
+                    <p class="videoInfo"><span class="uploadedTime">{text}</span></p>
+                })}
+                {category}
+            </div>
+        </article>
+    }
+}
+
 #[component]
 pub fn VideoList(
     videos: Vec<VideoItem>,
@@ -570,6 +856,111 @@ mod tests {
             duration_overlay(&item),
             Some(("SHORT".to_owned(), "videoDuration short"))
         );
+    }
+
+    fn external() -> ExternalItem {
+        ExternalItem {
+            platform: "twitch".to_owned(),
+            id: "123".to_owned(),
+            url: "https://www.twitch.tv/videos/123".to_owned(),
+            title: "Stream".to_owned(),
+            author: "Streamer".to_owned(),
+            channel_id: "streamer".to_owned(),
+            author_avatar: "https://example.test/avatar.png".to_owned(),
+            thumbnail: "https://example.test/thumb.jpg".to_owned(),
+            published_ms: Some(1_700_000_000_000),
+            duration_seconds: Some(754.0),
+            view_count: Some(14_000.0),
+            is_live: false,
+            is_upcoming: false,
+            is_audio: false,
+            is_new: false,
+            category: String::new(),
+            category_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn external_hrefs_are_real_hash_routes_and_reject_bad_urls() {
+        assert_eq!(
+            external_media_href("https://www.twitch.tv/videos/123?a=1&b=2").as_deref(),
+            Some("#/external-media?url=https%3A%2F%2Fwww.twitch.tv%2Fvideos%2F123%3Fa%3D1%26b%3D2")
+        );
+        assert_eq!(
+            external_channel_href("twitch", "streamer").as_deref(),
+            Some("#/external-channel?platform=twitch&id=streamer")
+        );
+        assert_eq!(
+            external_category_href("twitch", "509658").as_deref(),
+            Some("#/external-category?platform=twitch&id=509658")
+        );
+        // Nothing the route parser would reject becomes an anchor.
+        assert_eq!(external_media_href(""), None);
+        assert_eq!(external_media_href("javascript:alert(1)"), None);
+        assert_eq!(external_media_href("https://user:pw@example.test/v"), None);
+        assert_eq!(external_media_href("https:///v"), None);
+        assert_eq!(external_channel_href("unknown-platform", "x"), None);
+        assert_eq!(external_channel_href("twitch", " "), None);
+        assert_eq!(external_category_href("", "1"), None);
+    }
+
+    #[test]
+    fn platform_badge_names_known_and_unknown_platforms() {
+        assert_eq!(platform_badge_label("twitch").as_deref(), Some("Twitch"));
+        assert_eq!(
+            platform_badge_label("mediaccc").as_deref(),
+            Some("media.ccc.de")
+        );
+        assert_eq!(
+            platform_badge_label("newplatform").as_deref(),
+            Some("newplatform")
+        );
+        assert_eq!(platform_badge_label(" "), None);
+    }
+
+    #[test]
+    fn external_labels_follow_live_and_upcoming_state() {
+        let mut item = external();
+        assert_eq!(
+            external_published_label(&item).as_deref(),
+            Some("2023-11-14")
+        );
+        assert_eq!(
+            external_duration_overlay(&item),
+            Some(("12:34".to_owned(), "videoDuration"))
+        );
+        assert_eq!(
+            external_view_count_label(&item).as_deref(),
+            Some("14K views")
+        );
+        item.is_live = true;
+        assert_eq!(external_published_label(&item), None);
+        assert_eq!(
+            external_duration_overlay(&item),
+            Some(("LIVE".to_owned(), "videoDuration live"))
+        );
+        assert_eq!(
+            external_view_count_label(&item).as_deref(),
+            Some("14K watching")
+        );
+        item.is_live = false;
+        item.is_upcoming = true;
+        assert_eq!(
+            external_published_label(&item).as_deref(),
+            Some("2023-11-14")
+        );
+        assert_eq!(
+            external_duration_overlay(&item),
+            Some(("UPCOMING".to_owned(), "videoDuration upcoming"))
+        );
+        assert_eq!(external_view_count_label(&item), None);
+        item.is_upcoming = false;
+        item.duration_seconds = Some(0.5);
+        item.view_count = None;
+        item.published_ms = None;
+        assert_eq!(external_duration_overlay(&item), None);
+        assert_eq!(external_view_count_label(&item), None);
+        assert_eq!(external_published_label(&item), None);
     }
 
     #[test]

@@ -5,33 +5,40 @@
 //! power save), `2a1bb36` (external routes, PO remint timers,
 //! RSS ETag validators, presentation state, and registration of
 //! the power-save/background-refresh/cancel-closing commands),
-//! and `84bf502` (renderer power-save calls, deep-link plugin,
+//! `84bf502` (renderer power-save calls, deep-link plugin,
 //! proxy startup, native context menu, external media load,
-//! presentation host, per-window tray submenus).
+//! presentation host, per-window tray submenus), and `ab8ee9d`
+//! (`main` built in `setup` so the stored proxy reaches it,
+//! external bridge host).
 //!
 //! This module is documentation plus the pure decisions the wiring
-//! uses (`menu_spec`, `tauri_accelerator`, `classify_launch_args`).
-//! Nothing here calls Tauri, the OS, or the network.
+//! uses (`menu_spec`, `menu_item_visible`, `tauri_accelerator`,
+//! `classify_launch_args`). Nothing here calls Tauri, the OS, or
+//! the network.
 //!
-//! Headline finding, refreshed at `84bf502`: the shell wires the
+//! Headline finding, refreshed at `ab8ee9d`: the shell wires the
 //! application menu, multi-window tab hosts with per-window
 //! tab-session persistence, the tray with per-window submenus
 //! (rebuilt on signature change; Tauri replaces a tray menu on
 //! Linux too, only removal is unsupported) and its preferences,
 //! system notifications, classified deep links with the
-//! deep-link plugin initialized (macOS open-url handled), a
-//! native context menu, external media load, a presentation
-//! host, proxy settings read at startup for new windows, and
-//! renderer power-save calls on play/pause. What remains,
-//! ranked in `NEXT_GAPS`: the renderer never calls
-//! tray_set_background_refresh/tray_cancel_closing, tray media
-//! items/new-window/selectable icons, the config-created
-//! `main` window cannot take the stored proxy, RSS validators
-//! have no caller, and live-desktop proof (deep-link delivery,
-//! SABR mint/playback, presentation transitions) is missing.
-//! SABR ranges/segments and the data shell landed in the
-//! web/net crates and shell commands; their shell-side limits
-//! are audited below, playback itself is not shell parity.
+//! deep-link plugin initialized (macOS open-url handled) and
+//! the scheme claimed in `tauri.conf.json`, a native context
+//! menu covering link/image/edit/search items, external media
+//! load, a presentation host, the stored proxy applied at
+//! creation to `main` and later windows (not macOS, not
+//! retroactively), and renderer power-save calls on play/pause.
+//! What remains, ranked P0-P3 in `NEXT_GAPS`: the renderer
+//! never calls tray_set_background_refresh/tray_cancel_closing,
+//! tray media items/new-window/selectable icons/quit
+//! confirmation, menu locale/shortcut overrides/blocked-window
+//! rule, session user-agent/webRequest/spellchecker, cast
+//! power-save hold, RSS validators have no caller, and
+//! live-desktop proof (deep-link delivery, SABR mint/playback,
+//! presentation transitions) is missing. SABR ranges/segments
+//! and the data shell landed in the web/net crates and shell
+//! commands; their shell-side limits are audited below,
+//! playback itself is not shell parity.
 //!
 //! Tauri facts checked against Context7 (`/tauri-apps/tauri`,
 //! 2026-12-23): menus are built in `setup` (`MenuBuilder`,
@@ -46,7 +53,12 @@
 //! Accelerator strings follow muda's parser (the menu backend):
 //! `CmdOrCtrl`, `Cmd`, `Ctrl`, `Alt`, `Shift` modifiers and named
 //! keys such as `Tab`, `Enter`, `Left`, `F11`, `Comma`, or a literal
-//! `+` for the plus key.
+//! `+` for the plus key. Tray icon replacement is
+//! `TrayIcon::set_icon` / `set_icon_templated` (the latter sets
+//! the icon and draws it as a macOS template in one call;
+//! `set_icon_as_template` is deprecated since Tauri 2.13 in its
+//! favor, checked against Context7 `/tauri-apps/tauri`
+//! 2026-12-23).
 
 use opentubex_core::deep_links::get_link_url;
 use opentubex_core::keyboard_shortcuts::get_electron_accelerator;
@@ -128,13 +140,20 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      default accelerators; window actions run in \
                      the shell, tab/navigation actions emit \
                      `app-menu` to the focused window. Labels are \
-                     English, user shortcut overrides are not read, \
-                     and there is no macOS app menu or \
-                     shortcut-blocked-window rule.",
+                     English (last locale-key segment), user \
+                     shortcut overrides are not read, Trending \
+                     and Most Popular always show, and there is \
+                     no macOS app menu or shortcut-blocked-window \
+                     rule (Electron's TABS_SET_SHORTCUTS_BLOCKED \
+                     set). menu_item_visible() below is the pure \
+                     Trending/Popular decision; lib.rs does not \
+                     call it yet.",
         status: ParityStatus::Partial,
-        next_step: "Read locale + keyboardShortcuts setting for \
-                    labels/accelerators; add the blocked-window \
-                    set and conditional Trending/Popular entries.",
+        next_step: "P2: read locale + keyboardShortcuts + \
+                    backendPreference/backendFallback settings, \
+                    filter menu_spec() through menu_item_visible, \
+                    rebuild on setting change, and add the \
+                    blocked-window set.",
     },
     ParityItem {
         area: "Context menu",
@@ -142,19 +161,30 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    incognito/window for in-app links, save/copy image, \
                    external search, and shareable-URL rewriting \
                    (src/main/contextMenu.js, 946 lines).",
-        shell_rust: "Native context menu in lib.rs: an injected \
-                     contextmenu hook hands parameters to \
-                     context_menu_open, which pops a native menu; \
-                     tab actions emit `context-menu` to the \
-                     renderer, window/download/clipboard items run \
-                     in the shell. Coverage against the 946-line \
-                     Electron menu (save/copy image, external \
-                     search, shareable-URL rewriting) is not \
-                     item-for-item proven.",
+        shell_rust: "Native context menu in lib.rs \
+                     (context_menu_spec): open in-app link in \
+                     tab/incognito tab/window, select-all/cut/\
+                     copy/paste when the edit flags allow, save/\
+                     copy image and copy image address, copy \
+                     YouTube link for shareable routes \
+                     (youtube_link_for_route) or copy external \
+                     http(s) link, search selection in tab/window \
+                     with Electron's 100-char limit. Tab actions \
+                     emit `context-menu` to the renderer; window/\
+                     download/clipboard items run in the shell. \
+                     Not ported: tab-strip items (pin/move/group/\
+                     close, need the renderer tab model), external \
+                     search engines, Invidious copy link (needs \
+                     the backend preference), translated labels. \
+                     Lossy: unavailable edit items are omitted \
+                     where Electron disables them (Tauri predefined \
+                     items cannot be disabled), and the selection \
+                     label truncates by chars, not graphemes.",
         status: ParityStatus::Partial,
-        next_step: "Audit the native menu item by item against \
-                    contextMenu.js on a desktop build; exact \
-                    parity is a checklist, not a mechanism gap.",
+        next_step: "P2: tab-strip items, external search, and \
+                    Invidious copy link once the renderer hands \
+                    the shell its tab model and backend \
+                    preference; prove the menu on a desktop build.",
     },
     ParityItem {
         area: "Tray, dock, and taskbar media controls",
@@ -253,8 +283,12 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      prevent-app-suspension hold, and the \
                      inhibitor is unproven on a real desktop.",
         status: ParityStatus::Partial,
-        next_step: "Prove the inhibitor on Linux/Windows/macOS \
-                    desktops; add the cast hold separately.",
+        next_step: "P1: prove the inhibitor on Linux/Windows/\
+                    macOS desktops. P2: add the cast \
+                    prevent-app-suspension hold (DLNA in \
+                    castIpc.js; Chromecast/FCast managers also \
+                    receive powerSaveBlocker in index.js) as a \
+                    second holder kind, not a window label.",
     },
     ParityItem {
         area: "Custom protocol handlers",
@@ -292,15 +326,19 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      dependency and lib.rs handles macOS/mobile \
                      on_open_url and get_current through the same \
                      classify/deliver path; Windows/Linux arrive \
-                     as second-instance arguments. The renderer \
+                     as second-instance arguments. The scheme is \
+                     claimed in tauri.conf.json plugins.deep-link \
+                     (desktop schemes + mobile custom scheme), \
+                     with no portable-build skip like Electron's \
+                     registerProtocolClient. The renderer \
                      listens for `deep-link` and calls \
                      deep_link_take on startup; OS delivery is \
                      not yet proven on a packaged desktop.",
         status: ParityStatus::Partial,
-        next_step: "Verify an OS-delivered link reaches \
+        next_step: "P1: verify an OS-delivered link reaches \
                     deep_link_take on packaged Linux/Windows/\
-                    macOS builds; scheme claiming is packaging \
-                    work until then.",
+                    macOS builds, and decide the portable-build \
+                    claim skip before packaging ships it.",
     },
     ParityItem {
         area: "Session, permissions, proxy, and request hooks",
@@ -312,31 +350,43 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    (src/main/index.js, poTokenGenerator.js).",
         shell_rust: "Permission handler wired (tray.rs \
                      permission_handler via Builder::\
-                     on_permission_request); proxy settings, \
+                     on_permission_request; lossy, Tauri gives no \
+                     origin or directory flag). Proxy settings, \
                      validation, and proxy_enable/disable/state \
-                     in tray.rs, registered in lib.rs, which \
-                     reads the stored proxy settings at startup \
-                     (configure_proxy) and passes \
-                     session_proxy_url to new windows \
-                     (open_app_window). `main` is still created \
-                     from tauri.conf.json before setup, so the \
-                     stored proxy never reaches it. No fixed \
-                     user agent, request hooks, or spellchecker \
-                     switch; the isolated po-token window exists, \
-                     without Electron's partition session. \
-                     main_window_proxy_plan() below is the pure \
-                     startup decision for applying it to `main`.",
-        status: ParityStatus::Blocked,
-        next_step: "P1 proxy: lib.rs must build `main` itself in \
-                    setup with WebviewWindowBuilder::proxy_url \
-                    per main_window_proxy_plan (removing the \
-                    tauri.conf.json window); new windows already \
-                    get session_proxy_url. Tauri \
-                    takes the proxy only at window creation, so \
-                    unlike Electron's session.setProxy a change \
+                     in tray.rs, registered in lib.rs. Since \
+                     ab8ee9d lib.rs builds desktop `main` itself \
+                     in setup (build_main_window, config entry's \
+                     create flag flipped off, hidden until \
+                     geometry restores) and passes the validated \
+                     stored proxy to WebviewWindowBuilder::\
+                     proxy_url, same as open_app_window for later \
+                     windows; an invalid setting is logged and \
+                     the shell starts direct. Mobile keeps the \
+                     config-created window and no session proxy. \
+                     No fixed user agent, CONSENT/SOCS cookies, \
+                     webRequest header/CORS/error hooks, or \
+                     spellchecker switch; the isolated po-token \
+                     window exists, without Electron's partition \
+                     session. main_window_proxy_plan() below is \
+                     the pure startup decision; lib.rs does not \
+                     call it and re-validates in \
+                     validated_proxy_url (which also accepts a \
+                     known-default port where validate_proxy_url \
+                     demands an explicit one).",
+        status: ParityStatus::Partial,
+        next_step: "P1 proxy: macOS still starts direct with a \
+                    log line (macos-proxy feature not enabled in \
+                    Cargo.toml, macOS 14+); enabling it is a \
+                    Cargo.toml + desktop-proof step. Tauri takes \
+                    the proxy only at window creation, so unlike \
+                    Electron's session.setProxy + \
+                    closeAllConnections, proxy_enable/disable \
                     never retargets open windows, there is no \
-                    bypass list, and macOS needs the macos-proxy \
-                    feature. The rest stays per-item; do not \
+                    bypass list, https/socks4 settings are \
+                    refused, and userinfo credentials are \
+                    unverified per platform webview. P2: fixed \
+                    user agent, request hooks, spellchecker. \
+                    P3: dedupe the two proxy validators. Do not \
                     claim Electron's permission model carries over.",
     },
     ParityItem {
@@ -442,31 +492,45 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     },
 ];
 
-/// The biggest remaining gaps at HEAD `84bf502`, ranked. Each
-/// entry is (priority, area in `PARITY_AUDIT`, file evidence).
-/// Closed since `2a1bb36` and therefore absent: renderer
-/// power-save calls (opentubex-web player.rs), deep-link
-/// plugin dependency and macOS open-url (lib.rs), proxy
-/// startup read and new-window proxy_url (lib.rs), native
-/// context menu (lib.rs context_menu_open), external media
-/// load (app.rs external_view), presentation host (lib.rs
-/// presentation_apply), and per-window tray submenus with
-/// conditional Show/Hide All (tray.rs build_tray_menu).
+/// The remaining gaps at HEAD `ab8ee9d`, ranked P0 (wired shell
+/// behavior the renderer never triggers) through P3 (polish and
+/// dedupe). Each entry is (priority, area in `PARITY_AUDIT`,
+/// file evidence), in priority order. Closed since `84bf502`
+/// and therefore absent: the stored proxy reaching `main`
+/// (lib.rs build_main_window, config create flag off).
 pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P0", "Tray, dock, and taskbar media controls",
-     "tray_set_background_refresh/tray_cancel_closing registered in rust/shell/src/lib.rs but no invoke in rust/crates/opentubex-web/src; media items, new-window item, and SET_TRAY_ICON selectable icons absent from rust/shell/src/tray.rs."),
+     "tray_set_background_refresh/tray_cancel_closing registered in rust/shell/src/lib.rs generate_handler but no invoke in rust/crates/opentubex-web/src, so background-refresh tray retention and cancel-closing never fire."),
     ("P1", "Session, permissions, proxy, and request hooks",
-     "Stored proxy reaches new windows (lib.rs configure_proxy/session_proxy_url) but `main` comes from rust/shell/tauri.conf.json, so it never gets proxy_url; main_window_proxy_plan in parity_audit.rs is the startup decision lib.rs must wire."),
-    ("P1", "RSS conditional refresh",
-     "refresh_rss_feed in rust/crates/opentubex-net/src/rss.rs has no caller in opentubex-web or the shell."),
-    ("P1", "Context menu",
-     "Native menu in rust/shell/src/lib.rs (context_menu_open) is not item-for-item audited against Electron src/main/contextMenu.js (946 lines)."),
+     "macOS proxy starts direct with a log line: macos-proxy feature absent from rust/shell/Cargo.toml (lib.rs build_main_window cfg branch); proxy_enable/disable cannot retarget open windows (creation-time proxy_url only)."),
     ("P1", "Deep links (opentubex://)",
-     "Plugin initialized and macOS on_open_url handled in rust/shell/src/lib.rs, but OS delivery to deep_link_take is unproven on packaged builds."),
+     "Plugin initialized, scheme claimed in rust/shell/tauri.conf.json, macOS on_open_url handled in rust/shell/src/lib.rs, but OS delivery to deep_link_take is unproven on packaged builds and there is no portable-build claim skip."),
+    ("P1", "Power save blocker",
+     "Renderer play/pause calls wired (opentubex-web player.rs), but the inhibitor in rust/shell/src/tray.rs is unproven on a real Linux/Windows/macOS desktop."),
+    ("P1", "RSS conditional refresh",
+     "refresh_rss_feed in rust/crates/opentubex-net/src/rss.rs has no caller in opentubex-web or the shell outside its own tests."),
     ("P1", "Innertube and SABR data path",
      "Remint timers in rust/shell/src/po_token.rs, but no proven real mint or SABR playback in a desktop build."),
-    ("P1", "Tabs and windows",
+    ("P2", "Tray, dock, and taskbar media controls",
+     "Media items, new-window item, SET_TRAY_ICON selectable/monochrome icons, dock/thumbnail-toolbar buttons, and quit confirmation absent from rust/shell/src/tray.rs; labels English only."),
+    ("P2", "Application menu",
+     "Labels English, keyboardShortcuts overrides unread, Trending/Most Popular always shown (menu_item_visible in parity_audit.rs not called by lib.rs build_app_menu), no shortcut-blocked-window set, no macOS app menu."),
+    ("P2", "Context menu",
+     "Tab-strip items, external search engines, and Invidious copy link absent from context_menu_spec in rust/shell/src/lib.rs; labels English."),
+    ("P2", "Session, permissions, proxy, and request hooks",
+     "No fixed user agent, CONSENT/SOCS cookies, webRequest header/CORS/error hooks, or spellchecker switch in rust/shell/src; permission mapping has no origin/directory flag."),
+    ("P2", "Power save blocker",
+     "No cast prevent-app-suspension hold (Electron src/main/castIpc.js); shell cast commands in rust/shell/src/lib.rs take no inhibitor."),
+    ("P2", "Tabs and windows",
      "No incognito window, closed-window restore, previews, multi-select, or tab sync in rust/shell/src."),
+    ("P3", "Session, permissions, proxy, and request hooks",
+     "Two proxy validators disagree on an explicit port: validate_proxy_url in parity_audit.rs requires one, validated_proxy_url in rust/shell/src/lib.rs accepts a known-default port; main_window_proxy_plan has no caller."),
+    ("P3", "Tray, dock, and taskbar media controls",
+     "Window titles reach the tray menu only at the next refresh (right click/focus/hide/show/open/close); Tauri has no title-changed event (rust/shell/src/tray.rs header)."),
+    ("P3", "Context menu",
+     "Selection label truncates by chars not graphemes and unavailable edit items are omitted where Electron disables them (context_menu_spec in rust/shell/src/lib.rs)."),
+    ("P3", "Custom protocol handlers",
+     "downloadmedia:// and imagecache:// unregistered; only needed if the renderer starts requesting those URLs (custom_scheme in parity_audit.rs classifies them)."),
 ];
 
 /// What a launch or second-instance handoff should do, mirroring the
@@ -782,6 +846,25 @@ pub fn menu_spec() -> &'static [MenuItemSpec] {
     ]
 }
 
+/// Whether a `menu_spec` entry shows for the stored backend
+/// settings, mirroring `setMenu` in `src/main/index.js`:
+/// Trending needs the local backend or fallback, Most Popular
+/// needs an Invidious-API backend (`invidious`/`yattee`, per
+/// `usesInvidiousApi` in `src/apiBackends.js`) or fallback,
+/// and every other entry always shows. Unknown ids show too;
+/// visibility is not an allowlist (`handle_menu_event` in
+/// lib.rs already rejects foreign ids). The shell menu builder
+/// does not call this yet, so both entries always show today.
+pub fn menu_item_visible(id: &str, backend_preference: &str, backend_fallback: bool) -> bool {
+    match id {
+        "navigate-trending" => backend_fallback || backend_preference == "local",
+        "navigate-popular" => {
+            backend_fallback || matches!(backend_preference, "invidious" | "yattee")
+        }
+        _ => true,
+    }
+}
+
 /// The tab index a Next/Previous Tab menu action activates, wrapping
 /// at both ends like the Electron menu handlers. `None` when there is
 /// nothing to switch to (fewer than two tabs, or a stale active index).
@@ -1058,24 +1141,74 @@ mod tests {
 
     #[test]
     fn next_gaps_rank_real_areas_and_closed_work_is_gone() {
+        let rank = |priority: &str| match priority {
+            "P0" => 0,
+            "P1" => 1,
+            "P2" => 2,
+            "P3" => 3,
+            other => panic!("unknown priority {other}"),
+        };
         for (priority, area, evidence) in NEXT_GAPS {
-            assert!(matches!(*priority, "P0" | "P1"), "{area} priority");
             assert!(
                 PARITY_AUDIT.iter().any(|item| item.area == *area),
                 "NEXT_GAPS area {area} not audited"
             );
             assert!(!evidence.is_empty(), "{area} needs file evidence");
+            let _ = rank(priority);
         }
+        // Ranked P0 first, never out of order, every level used.
         assert_eq!(NEXT_GAPS[0].0, "P0");
-        // Registration landed at 2a1bb36; the audit must not still
-        // claim the commands are unregistered.
+        assert!(
+            NEXT_GAPS
+                .windows(2)
+                .all(|pair| rank(pair[0].0) <= rank(pair[1].0)),
+            "NEXT_GAPS must stay in priority order"
+        );
+        for priority in ["P0", "P1", "P2", "P3"] {
+            assert!(
+                NEXT_GAPS.iter().any(|gap| gap.0 == priority),
+                "no {priority} gap listed"
+            );
+        }
+        // Registration landed at 2a1bb36 and the main-window
+        // proxy at ab8ee9d; the audit must not still claim
+        // either is missing.
         for item in PARITY_AUDIT {
             assert!(
                 !item.shell_rust.contains("not yet registered")
-                    && !item.shell_rust.contains("not yet in lib.rs"),
-                "{} still claims unregistered commands",
+                    && !item.shell_rust.contains("not yet in lib.rs")
+                    && !item.shell_rust.contains("never reaches it"),
+                "{} still claims closed work is missing",
                 item.area
             );
+        }
+        let session = PARITY_AUDIT
+            .iter()
+            .find(|item| item.area == "Session, permissions, proxy, and request hooks")
+            .expect("session audited");
+        assert_eq!(session.status, ParityStatus::Partial);
+    }
+
+    #[test]
+    fn menu_visibility_mirrors_backend_conditions() {
+        // Trending: local backend or fallback (setMenu).
+        assert!(menu_item_visible("navigate-trending", "local", false));
+        assert!(!menu_item_visible("navigate-trending", "invidious", false));
+        assert!(menu_item_visible("navigate-trending", "invidious", true));
+        // Most Popular: Invidious-API backend or fallback.
+        assert!(menu_item_visible("navigate-popular", "invidious", false));
+        assert!(menu_item_visible("navigate-popular", "yattee", false));
+        assert!(!menu_item_visible("navigate-popular", "local", false));
+        assert!(menu_item_visible("navigate-popular", "local", true));
+        // Everything else in the spec always shows, any backend.
+        for item in menu_spec() {
+            if !matches!(item.id, "navigate-trending" | "navigate-popular") {
+                assert!(
+                    menu_item_visible(item.id, "local", false),
+                    "{} must always show",
+                    item.id
+                );
+            }
         }
     }
 

@@ -1668,6 +1668,17 @@ function resolveExternalSource(url, { kind, embed, mimeType }) {
  * `video:timeupdate` is throttled to one event per
  * timeupdateIntervalMs (first one immediate); seeked and ended always
  * fire at once with the final position and restart the throttle clock.
+ * The autoplay countdown (startAutoplayCountdown) is a host timer
+ * only: Rust decides the next video and the duration, the bridge
+ * ticks `autoplay:tick` every 250 ms (first tick immediate, like the
+ * player's own countdown heading), then `autoplay:complete` once.
+ * Pause, play, seeking or a pointer/key interaction on the video
+ * element cancels it (`autoplay:cancel` with the reason), as do a
+ * replacing start, load/loadSabr/loadExternal and unload; destroy
+ * clears the timer silently, since no event fires after destroy.
+ * Detail is plain data: { videoId, durationMs, remainingMs, seconds,
+ * endsAt } plus `reason` on cancel. getState() carries the same
+ * snapshot under `autoplayCountdown`, or null.
  * @param {object} options
  * @param {string} options.shakaUrl URL of the shaka-player build the app
  *   ships (ESM default export, or UMD landing on the `shaka` global)
@@ -1878,7 +1889,45 @@ async function createPlayerOnce(options, forget) {
   // next load/loadSabr/loadExternal, on unload, on destroy, and
   // when a SABR load fails. Shaka's own unload/destroy (and the
   // next player.load) drops the media itself.
-  const teardownCurrentStream = () => {
+  // Autoplay countdown host timer (see createPlayer doc). One at a
+  // time; the interval is the only state, Rust owns the policy.
+  let autoplayCountdown = null
+  const autoplayView = (countdown, now = Date.now()) => {
+    const remainingMs = Math.max(0, countdown.endsAt - now)
+    return {
+      videoId: countdown.videoId,
+      durationMs: countdown.durationMs,
+      remainingMs,
+      seconds: Math.ceil(remainingMs / 1000),
+      endsAt: countdown.endsAt
+    }
+  }
+  const stopAutoplayCountdown = () => {
+    if (!autoplayCountdown) return null
+    const countdown = autoplayCountdown
+    autoplayCountdown = null
+    clearInterval(countdown.timer)
+    return countdown
+  }
+  const cancelAutoplayCountdown = reason => {
+    const countdown = stopAutoplayCountdown()
+    if (!countdown) return false
+    emit('autoplay:cancel', { ...autoplayView(countdown), reason })
+    return true
+  }
+  // The user taking the video back cancels the countdown: pause,
+  // replay, seeking, or touching/typing on the element itself.
+  // (Clicks on Rust's own overlay never reach the video element.)
+  for (const [type, reason] of [
+    ['pause', 'pause'], ['play', 'play'], ['seeking', 'seek'],
+    ['pointerdown', 'interaction'], ['keydown', 'interaction']
+  ]) {
+    const handler = () => cancelAutoplayCountdown(reason)
+    video.addEventListener(type, handler)
+    disposers.push(() => video.removeEventListener(type, handler))
+  }
+  const teardownCurrentStream = (reason = 'load') => {
+    cancelAutoplayCountdown(reason)
     const cleanup = sabrCleanup
     sabrCleanup = null
     externalSource = null
@@ -2053,7 +2102,7 @@ async function createPlayerOnce(options, forget) {
     },
     async unload() {
       assertAlive()
-      teardownCurrentStream()
+      teardownCurrentStream('unload')
       try {
         return await player.unload()
       } catch (error) {
@@ -2066,7 +2115,7 @@ async function createPlayerOnce(options, forget) {
       destroyPromise ??= (async () => {
         destroyed = true
         forget()
-        teardownCurrentStream()
+        teardownCurrentStream('destroy')
         if (attachedPlayer === api) attachedPlayer = null
         disposers.forEach(dispose => { try { dispose() } catch { /* keep tearing down */ } })
         try {
@@ -2078,9 +2127,76 @@ async function createPlayerOnce(options, forget) {
       return destroyPromise
     },
 
-    play: () => { assertAlive(); return video.play() },
-    pause: () => { assertAlive(); return video.pause() },
-    seek: seconds => { assertAlive(); video.currentTime = seconds },
+    /**
+     * Starts (or replaces) the autoplay countdown. Options:
+     * { durationMs } or { seconds }, optional videoId (plain data,
+     * echoed in every event so Rust can match it), tickMs (default
+     * 250, the player's own countdown cadence). Resolves to the
+     * first tick's snapshot; completion is the autoplay:complete
+     * event, never a promise, so a cancel cannot leave Rust
+     * awaiting a timer that will not fire.
+     */
+    startAutoplayCountdown(options = {}) {
+      assertAlive()
+      const { videoId = null, tickMs = 250 } = options ?? {}
+      const durationMs = options?.durationMs ??
+        (options?.seconds != null ? options.seconds * 1000 : null)
+      if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) ||
+          durationMs <= 0 || durationMs > 3_600_000) {
+        throw invalidArgument(
+          'autoplay countdown needs durationMs (or seconds) in (0, 3600000]',
+          'player/invalid-argument')
+      }
+      if (typeof tickMs !== 'number' || !Number.isFinite(tickMs) ||
+          tickMs <= 0 || tickMs > durationMs) {
+        throw invalidArgument('tickMs must be in (0, durationMs]',
+          'player/invalid-argument')
+      }
+      if (videoId != null && typeof videoId !== 'string') {
+        throw invalidArgument('videoId must be a string',
+          'player/invalid-argument')
+      }
+      cancelAutoplayCountdown('replaced')
+      const countdown = {
+        videoId, durationMs, endsAt: Date.now() + durationMs, timer: null
+      }
+      const tick = () => {
+        if (autoplayCountdown !== countdown) return
+        const view = autoplayView(countdown)
+        if (view.remainingMs <= 0) {
+          stopAutoplayCountdown()
+          emit('autoplay:complete', view)
+        } else {
+          emit('autoplay:tick', view)
+        }
+      }
+      countdown.timer = setInterval(tick, tickMs)
+      // A countdown must not keep a Node host process alive on its own.
+      countdown.timer?.unref?.()
+      autoplayCountdown = countdown
+      const view = autoplayView(countdown)
+      emit('autoplay:tick', view)
+      return view
+    },
+    /** Cancels the countdown, if any; true when one was running. */
+    cancelAutoplayCountdown(reason = 'cancelled') {
+      return cancelAutoplayCountdown(
+        typeof reason === 'string' && reason ? reason : 'cancelled')
+    },
+    /** Current countdown snapshot, or null. Same shape as the events. */
+    getAutoplayCountdown() {
+      return autoplayCountdown ? autoplayView(autoplayCountdown) : null
+    },
+
+    play: () => {
+      assertAlive(); cancelAutoplayCountdown('play'); return video.play()
+    },
+    pause: () => {
+      assertAlive(); cancelAutoplayCountdown('pause'); return video.pause()
+    },
+    seek: seconds => {
+      assertAlive(); cancelAutoplayCountdown('seek'); video.currentTime = seconds
+    },
     setVolume: volume => { video.volume = volume },
     setMuted: muted => { video.muted = muted },
     setPlaybackRate: rate => { video.playbackRate = rate },
@@ -2170,6 +2286,7 @@ async function createPlayerOnce(options, forget) {
         // loaded, null for YouTube/SABR/plain loads and after
         // unload/destroy. No URL: external URLs are often signed.
         external: externalSource ? { ...externalSource } : null,
+        autoplayCountdown: api.getAutoplayCountdown(),
         loadMode: api.getLoadMode(),
         isEnded: api.isEnded(),
         bufferedInfo: api.getBufferedInfo(),
@@ -3696,6 +3813,29 @@ export async function send(json) {
       })
       if (command.autoplay) await player.play()
       return loaded
+    }
+    case 'startAutoplayCountdown': {
+      // Rust owns the next video and the interval; the bridge only
+      // runs the timer and reports tick/cancel/complete as events.
+      if (command.durationMs != null) requireFinite(command.durationMs, 'durationMs')
+      if (command.seconds != null) requireFinite(command.seconds, 'seconds')
+      if (command.tickMs != null) requireFinite(command.tickMs, 'tickMs')
+      if (command.videoId != null &&
+          typeof command.videoId !== 'string') {
+        throw bridgeInvalid('videoId must be a string')
+      }
+      return player.startAutoplayCountdown({
+        durationMs: command.durationMs ?? undefined,
+        seconds: command.seconds ?? undefined,
+        tickMs: command.tickMs ?? undefined,
+        videoId: command.videoId ?? undefined
+      })
+    }
+    case 'cancelAutoplayCountdown': {
+      if (command.reason != null && typeof command.reason !== 'string') {
+        throw bridgeInvalid('reason must be a string')
+      }
+      return player.cancelAutoplayCountdown(command.reason ?? undefined)
     }
     case 'play': return player.play()
     case 'pause': return player.pause()

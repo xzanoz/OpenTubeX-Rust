@@ -1725,8 +1725,161 @@ pub fn external_cleanup_commands(requested: bool) -> Vec<BridgeCommand> {
     }
 }
 
-/// External media page shell: what is about to play, the bridge host
-/// it plays in, and the original page. Like `WatchShell`, the screen
+/// Embed hosts each platform's player may load from. PeerTube is
+/// absent: its embed must stay on the item page's own instance host.
+const EMBED_HOSTS: &[(&str, &[&str])] = &[
+    ("twitch", &["player.twitch.tv", "clips.twitch.tv"]),
+    ("soundcloud", &["w.soundcloud.com"]),
+    ("odysee", &["odysee.com"]),
+    ("rumble", &["rumble.com"]),
+    ("dailymotion", &["www.dailymotion.com"]),
+    ("bilibili", &["player.bilibili.com"]),
+];
+
+/// Whether an embed address may load in an iframe for this item:
+/// https, no credentials or port, and a host on the platform's
+/// allowlist (the union of platform hosts when the platform is
+/// unknown, the item's own host for PeerTube). The derivation in
+/// `extra` already builds only such addresses; this is the check
+/// at the iframe boundary, so a future derivation change cannot
+/// quietly frame an arbitrary host.
+pub fn embed_src_allowed(platform: &str, item_url: &str, src: &str) -> bool {
+    if !src.starts_with("https://") {
+        return false;
+    }
+    let Some(page) = site_page(src, false, |_| true) else {
+        return false;
+    };
+    if platform == "peertube" {
+        return site_page(item_url, false, |_| true).is_some_and(|item| item.host == page.host);
+    }
+    EMBED_HOSTS
+        .iter()
+        .filter(|(id, _)| platform.is_empty() || !is_known_platform(platform) || *id == platform)
+        .any(|(_, hosts)| hosts.contains(&page.host.as_str()))
+}
+
+/// How one item plays in the embed UI: the derived embed or native
+/// source, with an embed that fails [`embed_src_allowed`] demoted
+/// to unsupported rather than framed.
+pub fn external_embed_plan(
+    platform: &str,
+    url: &str,
+    parent_host: &str,
+    start_seconds: f64,
+) -> ExternalPlayback {
+    match external_playback(platform, url, "", parent_host, false, start_seconds) {
+        ExternalPlayback::Embed { src } if !embed_src_allowed(platform, url, &src) => {
+            ExternalPlayback::Unsupported
+        }
+        playback => playback,
+    }
+}
+
+/// The single external embed/player: the platform's embed iframe
+/// or a native media element, whichever the item data names, with
+/// the original page linked under every outcome. Unsupported items
+/// say so and link out instead of showing an empty player. The
+/// iframe is sandboxed without top navigation, so an embed cannot
+/// navigate the app away.
+#[component]
+pub fn ExternalEmbed(
+    item: ExternalItem,
+    // This build's hostname, which Twitch embeds require.
+    #[prop(default = String::new())] parent_host: String,
+    #[prop(default = 0.0)] start_seconds: f64,
+) -> impl IntoView {
+    let playback = external_embed_plan(&item.platform, &item.url, &parent_host, start_seconds);
+    let (failed, set_failed) = signal(false);
+    let label = if item.title.trim().is_empty() {
+        tr_format(
+            "External.Media player on platform",
+            "Media player on {platform}",
+            &[("platform", platform_name(&item.platform))],
+        )
+    } else {
+        item.title.clone()
+    };
+    let poster = item.thumbnail.clone();
+    view! {
+        <div class="externalEmbed">
+            {match playback {
+                ExternalPlayback::Embed { src } => view! {
+                    <iframe
+                        class="externalEmbedFrame"
+                        src=src
+                        title=label.clone()
+                        aria-label=label
+                        style="aspect-ratio:16/9;width:100%;border:0"
+                        referrerpolicy="strict-origin-when-cross-origin"
+                        sandbox="allow-scripts allow-same-origin allow-popups allow-presentation"
+                        allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+                        allowfullscreen=true
+                    ></iframe>
+                }
+                    .into_any(),
+                ExternalPlayback::Native { src, audio } => view! {
+                    <div>
+                        {move || {
+                            failed.get().then(|| view! {
+                                <p class="externalEmbedError" role="alert">
+                                    {tr(
+                                        "External.Stream could not be loaded",
+                                        "The stream could not be loaded here.",
+                                    )}
+                                </p>
+                            })
+                        }}
+                        {if audio {
+                            view! {
+                                <audio
+                                    class="externalEmbedAudio"
+                                    src=src
+                                    aria-label=label.clone()
+                                    style="width:100%"
+                                    controls=true
+                                    preload="metadata"
+                                    on:error=move |_| set_failed.set(true)
+                                ></audio>
+                            }
+                                .into_any()
+                        } else {
+                            view! {
+                                <video
+                                    class="externalEmbedVideo"
+                                    src=src
+                                    poster=(!poster.trim().is_empty()).then(|| poster.clone())
+                                    aria-label=label.clone()
+                                    style="aspect-ratio:16/9;width:100%;background:#000"
+                                    controls=true
+                                    playsinline=true
+                                    preload="metadata"
+                                    on:error=move |_| set_failed.set(true)
+                                ></video>
+                            }
+                                .into_any()
+                        }}
+                    </div>
+                }
+                    .into_any(),
+                ExternalPlayback::Unsupported => view! {
+                    <p class="externalEmbedUnavailable" role="status">
+                        {tr(
+                            "External.Playback unavailable",
+                            "This media cannot be played in this build yet.",
+                        )}
+                    </p>
+                }
+                    .into_any(),
+            }}
+            {original_link(&item.url, &item.platform)}
+        </div>
+    }
+}
+
+/// External media page shell: what is about to play, the embed it
+/// plays in when the item data names one (the bridge host below
+/// otherwise), and the original page. Like `WatchShell`, the screen
 /// renders the `#player-bridge` container and owns the Rust player
 /// state; the shell only mounts the JS player into the container
 /// (`on_player_bridge`, called once on the first play, with the video
@@ -1791,6 +1944,14 @@ pub fn ExternalMediaScreen(
     // player it no longer owns.
     let alive = StoredValue::new(true);
     let play_item = item.clone();
+    // The embed replaces the thumbnail placeholder and play button
+    // whenever the item data names a playable source; the bridge
+    // below stays for pages no embed can be derived from.
+    let embed_playable =
+        external_embed_plan(&item.platform, &item.url, &parent_host, start_seconds)
+            != ExternalPlayback::Unsupported;
+    let embed_item = item.clone();
+    let embed_parent_host = parent_host.clone();
     let mount_video_id = video_id.clone();
     let play = move |_| match external_player_load(&play_item, &parent_host, start_seconds) {
         Ok((loaded, command)) => {
@@ -1867,11 +2028,17 @@ pub fn ExternalMediaScreen(
         }
         parts.join(" · ")
     };
+    // The embed carries its own original-page link.
+    let bottom_link = if embed_playable {
+        None
+    } else {
+        original_link(&item.url, &item.platform)
+    };
     view! {
         <section class="externalMediaPage" aria-busy=busy>
             <h2>{heading.clone()}</h2>
             <p class="externalPlatform">{platform_name(&item.platform).to_owned()}</p>
-            {(!item.thumbnail.is_empty()).then(|| view! {
+            {(!embed_playable && !item.thumbnail.is_empty()).then(|| view! {
                 <img class="externalThumb" src=item.thumbnail.clone() alt="" loading="lazy" />
             })}
             {(!item.author.is_empty()).then(|| {
@@ -1897,7 +2064,14 @@ pub fn ExternalMediaScreen(
             {(status == FeedStatus::Ready && item.url.is_empty()).then(|| view! {
                 <p class="externalEmpty" role="status">{empty_text()}</p>
             })}
-            {(status == FeedStatus::Ready && !item.url.is_empty()).then(|| view! {
+            {(status == FeedStatus::Ready && !item.url.is_empty() && embed_playable).then(|| view! {
+                <ExternalEmbed
+                    item=embed_item.clone()
+                    parent_host=embed_parent_host.clone()
+                    start_seconds=start_seconds
+                />
+            })}
+            {(status == FeedStatus::Ready && !item.url.is_empty() && !embed_playable).then(|| view! {
                 <div class="externalPlay">
                     // The bridge host, the same container WatchShell
                     // renders; the shell mounts the JS player here.
@@ -1975,7 +2149,7 @@ pub fn ExternalMediaScreen(
                     }}
                 </div>
             })}
-            {original_link(&item.url, &item.platform)}
+            {bottom_link}
         </section>
     }
 }
@@ -2207,6 +2381,68 @@ mod tests {
         .is_err());
         assert!(external_load_command(&item("twitch", "1", ""), "example.org", 0.0).is_err());
         assert_eq!(ExternalPlayState::default(), ExternalPlayState::Idle);
+    }
+
+    #[test]
+    fn embed_plan_frames_only_allowlisted_platform_hosts() {
+        // A derivable platform embed and a direct file play; a page
+        // naming neither stays unsupported with its fallback link.
+        assert_eq!(
+            external_embed_plan(
+                "dailymotion",
+                "https://www.dailymotion.com/video/x123abc",
+                "example.org",
+                0.0,
+            ),
+            ExternalPlayback::Embed {
+                src: "https://www.dailymotion.com/embed/video/x123abc".to_owned()
+            }
+        );
+        assert!(matches!(
+            external_embed_plan("", "https://example.com/movie.mp4", "", 0.0),
+            ExternalPlayback::Native { audio: false, .. }
+        ));
+        assert_eq!(
+            external_embed_plan("mediaccc", "https://media.ccc.de/v/talk-1", "", 0.0),
+            ExternalPlayback::Unsupported
+        );
+        // The iframe boundary itself: only the platform's own embed
+        // hosts over https, PeerTube only on the item's instance.
+        assert!(embed_src_allowed(
+            "twitch",
+            "https://www.twitch.tv/streamer",
+            "https://player.twitch.tv/?channel=streamer&parent=example.org"
+        ));
+        assert!(!embed_src_allowed(
+            "twitch",
+            "https://www.twitch.tv/streamer",
+            "https://www.dailymotion.com/embed/video/x123abc"
+        ));
+        assert!(!embed_src_allowed(
+            "",
+            "https://example.com/watch",
+            "https://evil.example/embed"
+        ));
+        assert!(!embed_src_allowed(
+            "dailymotion",
+            "https://www.dailymotion.com/video/x123abc",
+            "http://www.dailymotion.com/embed/video/x123abc"
+        ));
+        assert!(!embed_src_allowed(
+            "dailymotion",
+            "https://www.dailymotion.com/video/x123abc",
+            "https://user@www.dailymotion.com/embed/video/x123abc"
+        ));
+        assert!(embed_src_allowed(
+            "peertube",
+            "https://videos.example.org/w/12345678-1234-1234-1234-123456789abc",
+            "https://videos.example.org/videos/embed/12345678-1234-1234-1234-123456789abc"
+        ));
+        assert!(!embed_src_allowed(
+            "peertube",
+            "https://videos.example.org/w/12345678-1234-1234-1234-123456789abc",
+            "https://other.example.org/videos/embed/12345678-1234-1234-1234-123456789abc"
+        ));
     }
 
     #[test]
