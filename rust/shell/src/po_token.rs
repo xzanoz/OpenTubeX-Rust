@@ -665,7 +665,7 @@ fn default_bgutils_url(key: &str) -> String {
 /// `protocol-asset` feature, so it would load nothing.)
 fn local_bgutils_urls(key: &str) -> [String; 2] {
     [
-        default_bgutils_url(key),
+        format!("tauri://localhost/bgutils/{key}.js"),
         format!("http://tauri.localhost/bgutils/{key}.js"),
     ]
 }
