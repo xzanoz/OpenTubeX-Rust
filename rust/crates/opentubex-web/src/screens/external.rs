@@ -1316,7 +1316,7 @@ fn status_view(
             let message = if message.is_empty() {
                 tr_format(
                     "Platforms.Load Error",
-                    "Could not load from {platform}.",
+                    "This page could not be loaded from {platform}.",
                     &[("platform", platform_name(platform))],
                 )
             } else {
@@ -1370,6 +1370,7 @@ pub fn ExternalItemCard(item: ExternalItem) -> impl IntoView {
     } else {
         item.title.clone()
     };
+    let thumb_label = title.clone();
     view! {
         <article class="externalItemCard">
             {(!item.thumbnail.is_empty()).then(|| {
@@ -1377,7 +1378,9 @@ pub fn ExternalItemCard(item: ExternalItem) -> impl IntoView {
                     <img class="externalThumb" src=item.thumbnail.clone() alt="" loading="lazy" />
                 };
                 match play.clone() {
-                    Some(href) => view! { <a href=href>{thumb}</a> }.into_any(),
+                    Some(href) => view! {
+                        <a href=href aria-label=thumb_label.clone()>{thumb}</a>
+                    }.into_any(),
                     None => thumb.into_any(),
                 }
             })}
@@ -1410,19 +1413,46 @@ pub fn ExternalItemCard(item: ExternalItem) -> impl IntoView {
     }
 }
 
-fn item_list(items: Vec<ExternalItem>, empty: String) -> AnyView {
+/// The list, or the empty state once settled. While loading or
+/// after an error with nothing loaded, `status_view` alone speaks:
+/// "nothing here yet" would claim an answer nobody gave. Entries
+/// already loaded stay visible under either status, as in Vue.
+fn item_list(items: Vec<ExternalItem>, empty: String, status: &FeedStatus) -> AnyView {
     if items.is_empty() {
-        view! { <p class="externalEmpty">{empty}</p> }.into_any()
+        if *status == FeedStatus::Ready {
+            view! { <p class="externalEmpty" role="status">{empty}</p> }.into_any()
+        } else {
+            ().into_any()
+        }
     } else {
         view! {
-            <div class="externalItemList">
+            <ul class="externalItemList">
                 {items.into_iter().map(|item| view! {
-                    <ExternalItemCard item=item />
+                    <li><ExternalItemCard item=item /></li>
                 }).collect_view()}
-            </div>
+            </ul>
         }
         .into_any()
     }
+}
+
+/// "Open on {platform}" (`Platforms.Open Website`), the original
+/// page one anchor away; nothing without a URL.
+fn original_link(url: &str, platform: &str) -> Option<impl IntoView> {
+    (!url.is_empty()).then(|| {
+        let label = tr_format(
+            "Platforms.Open Website",
+            "Open on {platform}",
+            &[("platform", platform_name(platform))],
+        );
+        view! {
+            <p><a href=url.to_owned() target="_blank" rel="noreferrer">{label}</a></p>
+        }
+    })
+}
+
+fn empty_text() -> String {
+    tr("Platforms.Empty Tab", "There is nothing here yet.")
 }
 
 /// External channel page: header, description, its items. Tabs and
@@ -1433,15 +1463,27 @@ pub fn ExternalChannelScreen(
     items: Vec<ExternalItem>,
     #[prop(default = FeedStatus::Ready)] status: FeedStatus,
     #[prop(optional)] on_retry: Option<Callback<()>>,
+    // Tab the shell loaded `items` for; None means the first tab.
+    #[prop(optional)] active_tab: Option<String>,
+    // Present only when the shell can load another tab; without it
+    // no tab bar renders, rather than tabs that do nothing.
+    #[prop(optional)] on_tab: Option<Callback<String>>,
 ) -> impl IntoView {
     let heading = if channel.name.is_empty() {
         platform_name(&channel.platform).to_owned()
     } else {
         channel.name.clone()
     };
+    let tabs: Vec<&'static str> = platform_meta(&channel.platform)
+        .map_or(&[][..], |meta| meta.channel_tabs)
+        .to_vec();
+    let active = active_tab
+        .filter(|tab| tabs.contains(&tab.as_str()))
+        .unwrap_or_else(|| tabs.first().copied().unwrap_or_default().to_owned());
+    let busy = (status == FeedStatus::Loading).to_string();
     view! {
-        <section class="externalChannelPage">
-            <h2>{heading}</h2>
+        <section class="externalChannelPage" aria-busy=busy>
+            <h2>{heading.clone()}</h2>
             <p class="externalPlatform">{platform_name(&channel.platform).to_owned()}</p>
             {(!channel.avatar.is_empty()).then(|| view! {
                 <img class="externalAvatar" src=channel.avatar.clone() alt="" loading="lazy" />
@@ -1454,13 +1496,36 @@ pub fn ExternalChannelScreen(
             {(!channel.description.is_empty()).then(|| view! {
                 <p class="externalDescription">{channel.description.clone()}</p>
             })}
-            {(!channel.url.is_empty()).then(|| view! {
-                <p><a href=channel.url.clone() target="_blank" rel="noreferrer">
-                    {tr("Platforms.Open Original", "Open original page")}
-                </a></p>
+            {original_link(&channel.url, &channel.platform)}
+            {(tabs.len() > 1 && on_tab.is_some()).then(|| {
+                let on_tab = on_tab.unwrap();
+                view! {
+                    <div role="tablist" aria-label=heading.clone()>
+                        {tabs.iter().map(|tab| {
+                            let label = match *tab {
+                                "videos" => tr("Global.Videos", "Videos"),
+                                "tracks" => tr("Platforms.Tracks", "Tracks"),
+                                "clips" => tr("Subscriptions.Platforms.Clips", "Clips"),
+                                "playlists" => tr("Platforms.Playlists", "Playlists"),
+                                other => other.to_owned(),
+                            };
+                            let tab = (*tab).to_owned();
+                            let selected = (tab == active).to_string();
+                            view! {
+                                <button
+                                    role="tab"
+                                    aria-selected=selected
+                                    on:click=move |_| on_tab.run(tab.clone())
+                                >
+                                    {label}
+                                </button>
+                            }
+                        }).collect_view()}
+                    </div>
+                }
             })}
             {status_view(&status, &channel.platform, on_retry)}
-            {item_list(items, tr("Platforms.No Items", "Nothing here yet."))}
+            {item_list(items, empty_text(), &status)}
         </section>
     }
 }
@@ -1478,9 +1543,10 @@ pub fn ExternalPlaylistScreen(
     } else {
         playlist.title.clone()
     };
+    let busy = (status == FeedStatus::Loading).to_string();
     view! {
-        <section class="externalPlaylistPage">
-            <h2>{heading}</h2>
+        <section class="externalPlaylistPage" aria-busy=busy>
+            <h2>{heading.clone()}</h2>
             <p class="externalPlatform">{platform_name(&playlist.platform).to_owned()}</p>
             {(!playlist.thumbnail.is_empty()).then(|| view! {
                 <img class="externalThumb" src=playlist.thumbnail.clone() alt="" loading="lazy" />
@@ -1499,8 +1565,9 @@ pub fn ExternalPlaylistScreen(
                     {format!("{} {}", format_count(count), tr("Global.Videos", "videos"))}
                 </p>
             })}
+            {original_link(&playlist.url, &playlist.platform)}
             {status_view(&status, &playlist.platform, on_retry)}
-            {item_list(items, tr("Platforms.No Items", "Nothing here yet."))}
+            {item_list(items, empty_text(), &status)}
         </section>
     }
 }
@@ -1518,9 +1585,10 @@ pub fn ExternalCategoryScreen(
     } else {
         category.name.clone()
     };
+    let busy = (status == FeedStatus::Loading).to_string();
     view! {
-        <section class="externalCategoryPage">
-            <h2>{heading}</h2>
+        <section class="externalCategoryPage" aria-busy=busy>
+            <h2>{heading.clone()}</h2>
             <p class="externalPlatform">{platform_name(&category.platform).to_owned()}</p>
             {(!category.thumbnail.is_empty()).then(|| view! {
                 <img class="externalThumb" src=category.thumbnail.clone() alt="" loading="lazy" />
@@ -1533,8 +1601,9 @@ pub fn ExternalCategoryScreen(
             {(!category.description.is_empty()).then(|| view! {
                 <p class="externalDescription">{category.description.clone()}</p>
             })}
+            {original_link(&category.url, &category.platform)}
             {status_view(&status, &category.platform, on_retry)}
-            {item_list(items, tr("Platforms.No Items", "Nothing here yet."))}
+            {item_list(items, empty_text(), &status)}
         </section>
     }
 }
@@ -1554,9 +1623,27 @@ pub fn ExternalMediaScreen(
     } else {
         item.title.clone()
     };
+    let busy = (status == FeedStatus::Loading).to_string();
+    let meta = {
+        let mut parts = Vec::new();
+        if item.is_live {
+            parts.push(tr("Global.Live", "Live"));
+        }
+        if let Some(views) = item.view_count {
+            parts.push(format!(
+                "{} {}",
+                format_count(views),
+                tr("Global.Views", "views")
+            ));
+        }
+        if let Some(duration) = item.duration.filter(|_| !item.is_live) {
+            parts.push(format_duration(duration));
+        }
+        parts.join(" · ")
+    };
     view! {
-        <section class="externalMediaPage">
-            <h2>{heading}</h2>
+        <section class="externalMediaPage" aria-busy=busy>
+            <h2>{heading.clone()}</h2>
             <p class="externalPlatform">{platform_name(&item.platform).to_owned()}</p>
             {(!item.thumbnail.is_empty()).then(|| view! {
                 <img class="externalThumb" src=item.thumbnail.clone() alt="" loading="lazy" />
@@ -1570,12 +1657,21 @@ pub fn ExternalMediaScreen(
                     None => view! { <p class="externalItemAuthor">{author}</p> }.into_any(),
                 }
             })}
-            {status_view(&status, &item.platform, on_retry)}
-            {(!item.url.is_empty()).then(|| view! {
-                <p><a href=item.url.clone() target="_blank" rel="noreferrer">
-                    {tr("Platforms.Open Original", "Open original page")}
-                </a></p>
+            {(!meta.is_empty()).then(|| view! { <p class="externalItemMeta">{meta}</p> })}
+            {(!item.category.is_empty()).then(|| {
+                let name = item.category.clone();
+                match external_category_href(&item.platform, &item.category_id) {
+                    Some(href) => view! {
+                        <p class="externalItemCategory"><a href=href>{name}</a></p>
+                    }.into_any(),
+                    None => view! { <p class="externalItemCategory">{name}</p> }.into_any(),
+                }
             })}
+            {status_view(&status, &item.platform, on_retry)}
+            {(status == FeedStatus::Ready && item.url.is_empty()).then(|| view! {
+                <p class="externalEmpty" role="status">{empty_text()}</p>
+            })}
+            {original_link(&item.url, &item.platform)}
         </section>
     }
 }
@@ -1599,8 +1695,10 @@ pub fn TwitchScreen(
             search.run(query.get());
         }
     };
+    let busy = (status == FeedStatus::Loading).to_string();
+    let settled = status == FeedStatus::Ready;
     view! {
-        <section class="twitchPage">
+        <section class="twitchPage" aria-busy=busy>
             <h2>{tr("Twitch Page.Title", "Twitch")}</h2>
             {on_search.is_some().then(|| view! {
                 <div class="twitchSearch">
@@ -1642,14 +1740,16 @@ pub fn TwitchScreen(
             {move || {
                 if tab.get() == "categories" {
                     if categories.is_empty() {
-                        view! {
-                            <p class="externalEmpty">
-                                {tr("Platforms.No Items", "Nothing here yet.")}
-                            </p>
-                        }.into_any()
+                        if settled {
+                            view! {
+                                <p class="externalEmpty" role="status">{empty_text()}</p>
+                            }.into_any()
+                        } else {
+                            ().into_any()
+                        }
                     } else {
                         view! {
-                            <div class="externalItemList">
+                            <ul class="externalItemList">
                                 {categories.clone().into_iter().map(|category| {
                                     let name = category.name.clone();
                                     let href = external_category_href(
@@ -1657,7 +1757,7 @@ pub fn TwitchScreen(
                                         &category.id,
                                     );
                                     view! {
-                                        <article class="externalItemCard">
+                                        <li><article class="externalItemCard">
                                             {(!category.thumbnail.is_empty()).then(|| view! {
                                                 <img
                                                     class="externalThumb"
@@ -1685,16 +1785,17 @@ pub fn TwitchScreen(
                                                     )}
                                                 </p>
                                             })}
-                                        </article>
+                                        </article></li>
                                     }
                                 }).collect_view()}
-                            </div>
+                            </ul>
                         }.into_any()
                     }
                 } else {
                     item_list(
                         live.clone(),
                         tr("Twitch Page.No Live Streams", "No live streams right now."),
+                        &status,
                     )
                 }
             }}

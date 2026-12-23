@@ -140,10 +140,12 @@ pub fn parse_background_rss_feed(
 
 /// Validators a caller kept from a feed response, for a conditional
 /// refresh. The JS source sends none (it refetches in full and pauses
-/// on 429/outage instead), and `crate::http::Response` carries no
-/// headers yet, so these only travel where the caller has headers:
-/// a bridge/fetch response in, `crate::http::Request` headers out.
-/// Blank values are dropped rather than sent; nothing is invented.
+/// on 429/outage instead); this is the Rust-side addition, carried
+/// end to end by [`refresh_rss_feed`]: `ETag`/`Last-Modified` in
+/// from [`crate::http::Transport::send_with_headers`],
+/// `If-None-Match`/`If-Modified-Since` out on the next request, and
+/// the updated pair handed back to the caller to cache. Blank
+/// values are dropped rather than sent; nothing is invented.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FeedValidators {
     pub etag: Option<String>,
@@ -165,6 +167,23 @@ impl FeedValidators {
         Self {
             etag: pick("etag"),
             last_modified: pick("last-modified"),
+        }
+    }
+
+    /// Validators from a headed response, replacing any older pair:
+    /// they describe the body that response carried.
+    pub fn from_response(response: &crate::http::ResponseWithHeaders) -> Self {
+        Self::from_response_headers(&response.headers)
+    }
+
+    /// Fold a 304's headers into the pair that was sent: a field
+    /// the 304 repeats replaces the sent one, a field it omits
+    /// keeps the sent value, since the cached body is unchanged.
+    pub fn updated_from_headers(&self, headers: &[(String, String)]) -> Self {
+        let fresh = Self::from_response_headers(headers);
+        Self {
+            etag: fresh.etag.or_else(|| self.etag.clone()),
+            last_modified: fresh.last_modified.or_else(|| self.last_modified.clone()),
         }
     }
 
@@ -208,6 +227,9 @@ pub enum RssRefresh {
 pub enum RssRefreshError {
     Http(u16),
     Parse(RssError),
+    /// No usable response at all; distinct from an HTTP status,
+    /// as in `crate::http`.
+    Transport(crate::http::Error),
 }
 
 impl fmt::Display for RssRefreshError {
@@ -215,6 +237,7 @@ impl fmt::Display for RssRefreshError {
         match self {
             RssRefreshError::Http(status) => write!(f, "RSS feed answered HTTP {status}"),
             RssRefreshError::Parse(error) => write!(f, "{error}"),
+            RssRefreshError::Transport(error) => write!(f, "{error}"),
         }
     }
 }
@@ -237,6 +260,52 @@ pub fn classify_rss_refresh(
             .map_err(RssRefreshError::Parse),
         status => Err(RssRefreshError::Http(status)),
     }
+}
+
+/// One conditional refresh and the validators to cache for the
+/// next one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RssRefreshOutcome {
+    pub refresh: RssRefresh,
+    pub validators: FeedValidators,
+}
+
+/// Refresh one feed end to end: send `validators` as
+/// `If-None-Match`/`If-Modified-Since`, classify the response, and
+/// hand back the validators describing the body now held. A 2xx
+/// replaces the pair wholesale (a server that stops sending them
+/// clears them, rather than leaving a stale `ETag` on a new body);
+/// a 304 folds its headers into the sent pair. On error nothing is
+/// handed back and the caller keeps the pair it already has, as it
+/// keeps its cached entries.
+pub fn refresh_rss_feed(
+    transport: &dyn crate::http::Transport,
+    url: &str,
+    validators: &FeedValidators,
+    channel_id: &str,
+    feed_type: &str,
+    timeout: Option<std::time::Duration>,
+) -> Result<RssRefreshOutcome, RssRefreshError> {
+    let mut request = crate::http::Request::get(url);
+    request.headers = validators.conditional_headers();
+    request.timeout = timeout;
+    let headed = transport
+        .send_with_headers(&request)
+        .map_err(RssRefreshError::Transport)?;
+    let refresh = classify_rss_refresh(
+        headed.response.status,
+        &headed.response.body,
+        channel_id,
+        feed_type,
+    )?;
+    let validators = match refresh {
+        RssRefresh::NotModified => validators.updated_from_headers(&headed.headers),
+        RssRefresh::Updated(_) => FeedValidators::from_response(&headed),
+    };
+    Ok(RssRefreshOutcome {
+        refresh,
+        validators,
+    })
 }
 
 /// Merge a refreshed feed into the entries already held: one entry
@@ -1449,5 +1518,138 @@ mod tests {
         assert_eq!(merged[1].view_count, Some(5));
         assert_eq!(merged[2].view_count, Some(9));
         assert!(merge_rss_videos(Vec::new(), Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn conditional_refresh_carries_validators_end_to_end() {
+        use crate::http::{Error, Request, Response, ResponseWithHeaders, Transport};
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        struct FakeFeed {
+            responses: Mutex<VecDeque<Result<ResponseWithHeaders, Error>>>,
+            requests: Mutex<Vec<Request>>,
+        }
+        impl Transport for FakeFeed {
+            fn send(&self, _request: &Request) -> Result<Response, Error> {
+                panic!("refresh must ask for headers")
+            }
+            fn send_with_headers(&self, request: &Request) -> Result<ResponseWithHeaders, Error> {
+                self.requests.lock().unwrap().push(request.clone());
+                self.responses.lock().unwrap().pop_front().unwrap()
+            }
+        }
+        let headed = |status: u16, headers: &[(&str, &str)], body: &str| {
+            Ok(ResponseWithHeaders {
+                response: Response {
+                    status,
+                    body: body.to_owned(),
+                },
+                headers: headers
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            })
+        };
+        let fake = FakeFeed {
+            responses: Mutex::new(
+                vec![
+                    headed(
+                        200,
+                        &[
+                            ("ETag", "\"v1\""),
+                            ("Last-Modified", "Wed, 23 Dec 2026 00:00:00 GMT"),
+                        ],
+                        FEED,
+                    ),
+                    // 304 repeats only Last-Modified, with a new value.
+                    headed(
+                        304,
+                        &[("Last-Modified", "Thu, 24 Dec 2026 00:00:00 GMT")],
+                        "",
+                    ),
+                    // A later 200 without validators clears the pair.
+                    headed(200, &[], FEED),
+                    headed(429, &[], "slow down"),
+                    Err(Error::Network("connection refused".into())),
+                ]
+                .into(),
+            ),
+            requests: Mutex::new(Vec::new()),
+        };
+        let url = "https://www.youtube.com/feeds/videos.xml?channel_id=UCtest";
+
+        // First refresh: nothing to send, validators come back.
+        let outcome = refresh_rss_feed(
+            &fake,
+            url,
+            &FeedValidators::default(),
+            "UCtest",
+            "videos",
+            None,
+        )
+        .unwrap();
+        assert!(matches!(outcome.refresh, RssRefresh::Updated(ref v) if v.len() == 1));
+        assert_eq!(outcome.validators.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(
+            outcome.validators.last_modified.as_deref(),
+            Some("Wed, 23 Dec 2026 00:00:00 GMT")
+        );
+
+        // Second: both validators go out, 304 keeps the cached
+        // entries, the repeated field updates, the omitted one stays.
+        let outcome =
+            refresh_rss_feed(&fake, url, &outcome.validators, "UCtest", "videos", None).unwrap();
+        assert_eq!(outcome.refresh, RssRefresh::NotModified);
+        assert_eq!(outcome.validators.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(
+            outcome.validators.last_modified.as_deref(),
+            Some("Thu, 24 Dec 2026 00:00:00 GMT")
+        );
+
+        // Third: a 200 with no validators clears the cached pair.
+        let outcome =
+            refresh_rss_feed(&fake, url, &outcome.validators, "UCtest", "videos", None).unwrap();
+        assert_eq!(outcome.validators, FeedValidators::default());
+
+        // Errors hand nothing back; the caller keeps its pair.
+        assert_eq!(
+            refresh_rss_feed(
+                &fake,
+                url,
+                &FeedValidators::default(),
+                "UCtest",
+                "videos",
+                None
+            ),
+            Err(RssRefreshError::Http(429))
+        );
+        assert_eq!(
+            refresh_rss_feed(
+                &fake,
+                url,
+                &FeedValidators::default(),
+                "UCtest",
+                "videos",
+                None
+            ),
+            Err(RssRefreshError::Transport(Error::Network(
+                "connection refused".into()
+            )))
+        );
+
+        let requests = fake.requests.lock().unwrap();
+        assert!(requests[0].headers.is_empty());
+        assert_eq!(
+            requests[1].headers,
+            [
+                ("If-None-Match".to_string(), "\"v1\"".to_string()),
+                (
+                    "If-Modified-Since".to_string(),
+                    "Wed, 23 Dec 2026 00:00:00 GMT".to_string()
+                ),
+            ]
+        );
+        assert!(requests.iter().all(|r| r.url == url));
     }
 }

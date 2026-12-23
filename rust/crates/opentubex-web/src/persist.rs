@@ -1,12 +1,24 @@
 //! Web persistence: settings, subscriptions (inside profiles),
-//! watch history, user playlists, and the multi-tab session
+//! watch history, user playlists, the feed cache, and the
+//! multi-tab session
 //! survive a reload through `localStorage`.
 //!
 //! One JSON document under [`STORAGE_KEY`], shaped like the storage
 //! documents [`AppData::from_values`] already reads:
 //! `{"version":2,"activeProfileId":…,"profiles":[…],"settings":{…},
-//! "history":[…],"playlists":[…],"tabSession":{"tabs":[…],
-//! "activeTabId":…}}`. The tab session mirrors the shell's
+//! "history":[…],"playlists":[…],"feedCache":[…],
+//! "tabSession":{"tabs":[…],"activeTabId":…}}`. Fields this layer
+//! does not model (a history record's `watchProgress`,
+//! `description`, `lengthSeconds`; a playlist's `description`,
+//! `customThumbnail`) ride along verbatim from the loaded
+//! document, like playlist items, so a save never strips what
+//! the summaries cannot hold; modeled fields always win. The
+//! feed cache mirrors the original `feedCache` datastore: one
+//! document per followed feed (`rss:<feedUrl>` or
+//! `platform:<…>`, see `src/feedCache.js`) with its last items
+//! and seen IDs, plus the response validators (`etag`,
+//! `lastModified`) for a conditional refresh, which the JS
+//! source never stored. The tab session mirrors the shell's
 //! `tab_session_save` shape (one `url` route per tab) and its
 //! sanitizer: at most [`MAX_TABS`] tabs, duplicate ids keep the
 //! first, a stale `activeTabId` falls back to the first tab, and
@@ -38,16 +50,25 @@ pub const STORAGE_KEY: &str = "opentubex-web-state";
 /// Where a corrupt document is preserved before defaults replace it.
 pub const CORRUPT_KEY: &str = "opentubex-web-state.corrupt";
 /// Current schema version. Version 0 is the same document without
-/// the `version` field and version 1 has no `tabSession`; both
-/// load as-is (tabs start empty) and the next save rewrites the
-/// document as the current version. The bump matters: a version 1
-/// build meeting a version 2 document sees [`LoadOutcome::Future`]
-/// and leaves it alone instead of saving over tabs it cannot read.
-pub const SCHEMA_VERSION: u64 = 2;
+/// the `version` field, version 1 has no `tabSession`, and
+/// version 2 has no `feedCache`; all load as-is (the missing
+/// slice starts empty) and the next save rewrites the document
+/// as the current version. The bump matters: an older build
+/// meeting a newer document sees [`LoadOutcome::Future`] and
+/// leaves it alone instead of saving over a slice it cannot read.
+pub const SCHEMA_VERSION: u64 = 3;
 /// History entries kept when a full save hits the storage quota.
 pub const HISTORY_QUOTA_KEEP: usize = 200;
 /// Tabs kept in the persisted session, matching the shell's cap.
 pub const MAX_TABS: usize = 200;
+/// Feed-cache documents kept, one per followed feed. The
+/// original datastore is unbounded; this only bounds a corrupt
+/// or runaway document, far above any real subscription count.
+pub const MAX_FEED_CACHE: usize = 5_000;
+/// Seen item IDs kept per feed. The original keeps at least
+/// 500 (`MAX_SEEN_HISTORY_PER_FEED` in `rssFeeds.js`), more
+/// while a feed itself holds more seen items.
+pub const MAX_FEED_SEEN: usize = 1_000;
 
 /// One tab in the persisted session: its route (`url`, a hash route
 /// like `#/watch/…` in this shell), title, and pinned flag.
@@ -148,6 +169,108 @@ fn tab_session_value() -> Value {
     })
 }
 
+/// One feed-cache document: a followed feed's last items and
+/// seen item IDs, as the original `feedCache` datastore holds
+/// them (`{items, seen}` under `rss:<feedUrl>` /
+/// `platform:<…>`), plus the last response's validators for a
+/// conditional refresh (`If-None-Match` / `If-Modified-Since`).
+/// Items stay verbatim documents; screens parse them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FeedCacheEntry {
+    /// `rss:<feedUrl>` or `platform:<…>`; anything else is not
+    /// a feed-cache document (`isFeedCacheId` in `feedCache.js`).
+    pub id: String,
+    pub items: Vec<Value>,
+    pub seen: Vec<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+thread_local! {
+    /// Feed cache from the last decoded document, replaced by
+    /// [`set_feed_cache`] as feeds refresh. [`AppData`] holds no
+    /// feed cache, so like the tab session it rides along here
+    /// between load and save.
+    static FEED_CACHE: std::cell::RefCell<Vec<FeedCacheEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The feed cache to restore at startup: what the last
+/// [`decode`] read, or what [`set_feed_cache`] last stored.
+pub fn feed_cache() -> Vec<FeedCacheEntry> {
+    FEED_CACHE.with(|cache| cache.borrow().clone())
+}
+
+/// Records the current feed cache for the next save, sanitized
+/// like the load path: non-feed ids and duplicate ids (first
+/// wins) drop out, seen IDs dedupe and cap, and blank or
+/// control-character validators drop rather than being sent.
+pub fn set_feed_cache(entries: Vec<FeedCacheEntry>) {
+    FEED_CACHE.with(|slot| *slot.borrow_mut() = sanitize_feed_cache(entries));
+}
+
+fn sanitize_validator(value: Option<String>) -> Option<String> {
+    let value = value?;
+    let value = value.trim();
+    (!value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control))
+        .then(|| value.to_owned())
+}
+
+fn sanitize_feed_cache(entries: Vec<FeedCacheEntry>) -> Vec<FeedCacheEntry> {
+    let mut kept: Vec<FeedCacheEntry> = Vec::new();
+    for mut entry in entries {
+        if kept.len() >= MAX_FEED_CACHE {
+            break;
+        }
+        let valid_id = ["rss:", "platform:"]
+            .iter()
+            .any(|prefix| entry.id.starts_with(prefix) && entry.id.len() > prefix.len())
+            && entry.id.len() <= 4096
+            && !entry.id.chars().any(char::is_control);
+        if !valid_id || kept.iter().any(|seen| seen.id == entry.id) {
+            continue;
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for id in entry.seen.drain(..) {
+            if seen.len() >= MAX_FEED_SEEN {
+                break;
+            }
+            if !id.is_empty() && id.len() <= 512 && !seen.contains(&id) {
+                seen.push(id);
+            }
+        }
+        entry.seen = seen;
+        entry.etag = sanitize_validator(entry.etag);
+        entry.last_modified = sanitize_validator(entry.last_modified);
+        kept.push(entry);
+    }
+    kept
+}
+
+fn feed_cache_values(trim_items: bool) -> Vec<Value> {
+    feed_cache()
+        .iter()
+        .map(|entry| {
+            let mut doc = json!({
+                "_id": entry.id,
+                // On a quota retry the items go first: they are
+                // refetchable, while the seen IDs and validators
+                // are what keep the next refresh cheap and its
+                // new-item detection honest.
+                "items": if trim_items { Vec::new() } else { entry.items.clone() },
+                "seen": entry.seen,
+            });
+            if let Some(etag) = &entry.etag {
+                doc["etag"] = json!(etag);
+            }
+            if let Some(last_modified) = &entry.last_modified {
+                doc["lastModified"] = json!(last_modified);
+            }
+            doc
+        })
+        .collect()
+}
+
 /// What a stored document turned out to be.
 #[derive(Debug, PartialEq)]
 pub enum LoadOutcome {
@@ -175,6 +298,10 @@ pub fn encode_trimmed(data: &AppData) -> String {
     document(data, Some(HISTORY_QUOTA_KEEP))
 }
 
+/// History extras by video ID: the loaded `timeWatched` and
+/// the unmodeled fields that belong to that viewing.
+type HistoryExtras = std::collections::HashMap<String, (i64, serde_json::Map<String, Value>)>;
+
 thread_local! {
     /// Playlist `videos` items from the last decoded document, by
     /// playlist ID. The summaries in [`AppData`] cannot hold them,
@@ -182,20 +309,55 @@ thread_local! {
     /// module docs for when they are written back.
     static PLAYLIST_VIDEOS: std::cell::RefCell<std::collections::HashMap<String, Vec<Value>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Unmodeled fields of each loaded playlist document, by ID,
+    /// and of each loaded history document, by video ID with the
+    /// `timeWatched` they were loaded with. Written back under
+    /// the modeled fields; history extras only while the entry
+    /// is still that same viewing, so rewatching (which moves
+    /// `timeWatched`) never resurrects a stale `watchProgress`.
+    static PLAYLIST_EXTRAS: std::cell::RefCell<
+        std::collections::HashMap<String, serde_json::Map<String, Value>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    static HISTORY_EXTRAS: std::cell::RefCell<HistoryExtras> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The fields of `doc` outside `modeled`, verbatim.
+fn extras_of(doc: &Value, modeled: &[&str]) -> serde_json::Map<String, Value> {
+    doc.as_object()
+        .map(|object| {
+            object
+                .iter()
+                .filter(|(key, _)| !modeled.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn playlist_values(data: &AppData) -> Vec<Value> {
     PLAYLIST_VIDEOS.with(|stash| {
         let stash = stash.borrow();
+        let extras = PLAYLIST_EXTRAS.with(|extras| extras.borrow().clone());
         data.playlists
             .iter()
             .map(|playlist| {
-                let mut doc = json!({
-                    "_id": playlist.id,
-                    "playlistName": playlist.name,
-                    "protected": playlist.protected,
-                    "videoCount": playlist.video_count,
-                });
+                let mut doc = Value::Object(extras.get(&playlist.id).cloned().unwrap_or_default());
+                doc["_id"] = json!(playlist.id);
+                doc["playlistName"] = json!(playlist.name);
+                doc["protected"] = json!(playlist.protected);
+                doc["videoCount"] = json!(playlist.video_count);
+                // Modeled dates the summary does hold; omitting
+                // them reset every playlist's sort dates on save.
+                for (key, ms) in [
+                    ("createdAt", playlist.created_ms),
+                    ("lastUpdatedAt", playlist.last_updated_ms),
+                    ("lastPlayedAt", playlist.last_played_ms),
+                ] {
+                    if let Some(ms) = ms {
+                        doc[key] = json!(ms);
+                    }
+                }
                 // Only attach items that still match the count:
                 // `PlaylistSummary::from_value` reads the count
                 // from `videos` when present, so an empty or stale
@@ -205,6 +367,30 @@ fn playlist_values(data: &AppData) -> Vec<Value> {
                         doc["videos"] = Value::Array(videos.clone());
                     }
                 }
+                doc
+            })
+            .collect()
+    })
+}
+
+fn history_values(history: &[&crate::screens::library::HistoryEntry]) -> Vec<Value> {
+    HISTORY_EXTRAS.with(|stash| {
+        let stash = stash.borrow();
+        history
+            .iter()
+            .map(|entry| {
+                let mut doc = match stash.get(&entry.video_id) {
+                    Some((time_watched, extras)) if *time_watched == entry.time_watched_ms => {
+                        Value::Object(extras.clone())
+                    }
+                    _ => json!({}),
+                };
+                doc["videoId"] = json!(entry.video_id);
+                doc["title"] = json!(entry.title);
+                doc["author"] = json!(entry.author);
+                doc["authorId"] = json!(entry.author_id);
+                doc["timeWatched"] = json!(entry.time_watched_ms);
+                doc["isWatched"] = json!(entry.is_watched);
                 doc
             })
             .collect()
@@ -224,15 +410,9 @@ fn document(data: &AppData, history_keep: Option<usize>) -> String {
         "activeProfileId": data.active_profile_id,
         "profiles": data.profiles_to_values(),
         "settings": Value::Object(data.settings.clone()),
-        "history": history.iter().map(|entry| json!({
-            "videoId": entry.video_id,
-            "title": entry.title,
-            "author": entry.author,
-            "authorId": entry.author_id,
-            "timeWatched": entry.time_watched_ms,
-            "isWatched": entry.is_watched,
-        })).collect::<Vec<_>>(),
+        "history": history_values(&history),
         "playlists": playlist_values(data),
+        "feedCache": feed_cache_values(history_keep.is_some()),
         // Written even when empty, so "all tabs closed" is a
         // recorded state, not a legacy document missing the field.
         // Never trimmed on quota retry, like settings.
@@ -249,6 +429,10 @@ pub fn decode(raw: &str) -> LoadOutcome {
     // A failed decode must not leave a previous session behind
     // for the defaults' first save to write back.
     TAB_STATE.with(|slot| *slot.borrow_mut() = PersistedTabState::default());
+    FEED_CACHE.with(|slot| slot.borrow_mut().clear());
+    PLAYLIST_VIDEOS.with(|slot| slot.borrow_mut().clear());
+    PLAYLIST_EXTRAS.with(|slot| slot.borrow_mut().clear());
+    HISTORY_EXTRAS.with(|slot| slot.borrow_mut().clear());
     let Ok(doc) = serde_json::from_str::<Value>(raw) else {
         return LoadOutcome::Corrupt;
     };
@@ -268,9 +452,12 @@ pub fn decode(raw: &str) -> LoadOutcome {
         Some(Value::Array(items)) => Some(items.clone()),
         Some(_) => None,
     };
-    let (Some(profiles), Some(history), Some(playlists)) =
-        (array("profiles"), array("history"), array("playlists"))
-    else {
+    let (Some(profiles), Some(history), Some(playlists), Some(feed_cache_docs)) = (
+        array("profiles"),
+        array("history"),
+        array("playlists"),
+        array("feedCache"),
+    ) else {
         return LoadOutcome::Corrupt;
     };
     let settings = match doc.get("settings") {
@@ -345,6 +532,102 @@ pub fn decode(raw: &str) -> LoadOutcome {
                 if !id.is_empty() {
                     stash.entry(id.to_owned()).or_insert_with(|| videos.clone());
                 }
+            }
+        }
+    });
+    // Feed cache: absent before version 3. Entries sanitize
+    // individually, like tabs, so one malformed document drops
+    // without losing the rest; validators ride along per feed.
+    FEED_CACHE.with(|slot| {
+        *slot.borrow_mut() = sanitize_feed_cache(
+            feed_cache_docs
+                .iter()
+                .filter_map(|doc| {
+                    Some(FeedCacheEntry {
+                        id: doc.get("_id")?.as_str()?.to_owned(),
+                        items: doc
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default(),
+                        seen: doc
+                            .get("seen")
+                            .and_then(Value::as_array)
+                            .map(|ids| {
+                                ids.iter()
+                                    .filter_map(|id| id.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        etag: doc.get("etag").and_then(Value::as_str).map(str::to_owned),
+                        last_modified: doc
+                            .get("lastModified")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    })
+                })
+                .collect(),
+        );
+    });
+    // Unmodeled playlist/history fields for the next save.
+    // First document per ID wins, matching the summary parsers.
+    PLAYLIST_EXTRAS.with(|stash| {
+        let mut stash = stash.borrow_mut();
+        for playlist in &playlists {
+            let id = playlist
+                .get("_id")
+                .or_else(|| playlist.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !id.is_empty() {
+                stash.entry(id.to_owned()).or_insert_with(|| {
+                    extras_of(
+                        playlist,
+                        &[
+                            "_id",
+                            "id",
+                            "playlistName",
+                            "name",
+                            "title",
+                            "protected",
+                            "videoCount",
+                            "videos",
+                            "createdAt",
+                            "lastUpdatedAt",
+                            "lastPlayedAt",
+                        ],
+                    )
+                });
+            }
+        }
+    });
+    HISTORY_EXTRAS.with(|stash| {
+        let mut stash = stash.borrow_mut();
+        for entry in &history {
+            let id = entry
+                .get("videoId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !id.is_empty() {
+                stash.entry(id.to_owned()).or_insert_with(|| {
+                    (
+                        entry
+                            .get("timeWatched")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0),
+                        extras_of(
+                            entry,
+                            &[
+                                "videoId",
+                                "title",
+                                "author",
+                                "authorId",
+                                "timeWatched",
+                                "isWatched",
+                            ],
+                        ),
+                    )
+                });
             }
         }
     });
@@ -455,7 +738,8 @@ mod tests {
                 "subscriptions": [{"id": "UC1", "name": "Chan", "thumbnail": "t.png"}],
             })],
             "allChannels",
-            json!({"currentLocale": "id-ID", "autoplay": true, "volume": 80}),
+            json!({"currentLocale": "id-ID", "autoplay": true, "volume": 80,
+                   "timestampNotes": [{"videoId": "v1", "seconds": 42, "text": "note"}]}),
             &[json!({
                 "videoId": "v1", "title": "Title", "author": "Chan",
                 "authorId": "UC1", "timeWatched": 1_700_000_000_000_i64,
@@ -525,6 +809,7 @@ mod tests {
             r#"{"tabSession":[]}"#,
             r#"{"tabSession":{"tabs":"oops"}}"#,
             r#"{"tabSession":{"tabs":[],"activeTabId":7}}"#,
+            r#"{"feedCache":{}}"#,
         ] {
             assert_eq!(decode(raw), LoadOutcome::Corrupt, "{raw}");
         }
@@ -750,5 +1035,109 @@ mod tests {
         assert_eq!(loaded.setting("volume"), Some(&json!(80)));
         // Tabs are not trimmed either.
         assert_eq!(tab_state().active_tab_id.as_deref(), Some("a"));
+    }
+    #[test]
+    fn unmodeled_history_and_playlist_fields_survive_a_resave() {
+        let raw = json!({
+            "version": SCHEMA_VERSION,
+            "history": [{
+                "videoId": "v1", "title": "T", "author": "Chan", "authorId": "UC1",
+                "timeWatched": 1_700_000_000_000_i64, "isWatched": false,
+                "watchProgress": 123, "lengthSeconds": 600,
+                "description": "d", "lastViewedPlaylistId": "p1",
+            }],
+            "playlists": [{
+                "_id": "p1", "playlistName": "Favorites", "protected": false,
+                "description": "mine", "customThumbnail": "c.png",
+                "createdAt": 100, "lastUpdatedAt": 200, "lastPlayedAt": 300,
+                "videos": [{"videoId": "v1"}],
+            }],
+        })
+        .to_string();
+        let LoadOutcome::Loaded(loaded) = decode(&raw) else {
+            panic!("own document must decode");
+        };
+        let saved: Value = serde_json::from_str(&encode(&loaded)).unwrap();
+        assert_eq!(saved["history"][0]["watchProgress"], json!(123));
+        assert_eq!(saved["history"][0]["lastViewedPlaylistId"], json!("p1"));
+        assert_eq!(saved["playlists"][0]["description"], json!("mine"));
+        assert_eq!(saved["playlists"][0]["customThumbnail"], json!("c.png"));
+        // Modeled playlist dates are written, not reset.
+        assert_eq!(saved["playlists"][0]["createdAt"], json!(100));
+        assert_eq!(saved["playlists"][0]["lastPlayedAt"], json!(300));
+        // Rewatching moves timeWatched: stale progress must not
+        // resurrect onto the new viewing.
+        let mut rewatched = (*loaded).clone();
+        rewatched.history[0].time_watched_ms += 1;
+        let saved: Value = serde_json::from_str(&encode(&rewatched)).unwrap();
+        assert!(saved["history"][0].get("watchProgress").is_none());
+    }
+
+    #[test]
+    fn feed_cache_round_trips_items_seen_and_validators() {
+        set_feed_cache(vec![
+            FeedCacheEntry {
+                id: "rss:https://example.com/feed.xml".into(),
+                items: vec![json!({"id": "a", "feedUrl": "https://example.com/feed.xml"})],
+                seen: vec!["a".into(), "a".into(), "b".into()],
+                etag: Some("  \"abc\" ".into()),
+                last_modified: Some("Wed, 23 Dec 2026 00:00:00 GMT".into()),
+            },
+            // Not a feed-cache id, a duplicate, and a blank
+            // validator: dropped or cleaned, never stored raw.
+            FeedCacheEntry {
+                id: "other:x".into(),
+                ..Default::default()
+            },
+            FeedCacheEntry {
+                id: "rss:https://example.com/feed.xml".into(),
+                etag: Some("  ".into()),
+                ..Default::default()
+            },
+            FeedCacheEntry {
+                id: "platform:twitch:chan".into(),
+                etag: Some("bad\u{7}etag".into()),
+                ..Default::default()
+            },
+        ]);
+        let encoded = encode(&sample());
+        let LoadOutcome::Loaded(loaded) = decode(&encoded) else {
+            panic!("own document must decode");
+        };
+        let cache = feed_cache();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache[0].seen, vec!["a", "b"]);
+        assert_eq!(cache[0].etag.as_deref(), Some("\"abc\""));
+        assert_eq!(
+            cache[0].last_modified.as_deref(),
+            Some("Wed, 23 Dec 2026 00:00:00 GMT")
+        );
+        assert_eq!(cache[0].items[0]["id"], json!("a"));
+        assert_eq!(cache[1].etag, None);
+        // Quota retry drops refetchable items, keeps seen and
+        // validators so the next refresh stays conditional.
+        let trimmed: Value = serde_json::from_str(&encode_trimmed(&loaded)).unwrap();
+        assert_eq!(trimmed["feedCache"][0]["items"], json!([]));
+        assert_eq!(trimmed["feedCache"][0]["seen"], json!(["a", "b"]));
+        assert_eq!(trimmed["feedCache"][0]["etag"], json!("\"abc\""));
+    }
+
+    #[test]
+    fn version_2_document_migrates_with_empty_feed_cache() {
+        let raw = json!({"version": 2, "settings": {"volume": 42}}).to_string();
+        let LoadOutcome::Loaded(loaded) = decode(&raw) else {
+            panic!("version 2 document must decode");
+        };
+        assert!(feed_cache().is_empty());
+        let rewritten: Value = serde_json::from_str(&encode(&loaded)).unwrap();
+        assert_eq!(rewritten["version"], json!(SCHEMA_VERSION));
+        assert_eq!(rewritten["feedCache"], json!([]));
+        // A corrupt document clears every stash, not just tabs.
+        set_feed_cache(vec![FeedCacheEntry {
+            id: "rss:https://example.com/f".into(),
+            ..Default::default()
+        }]);
+        assert_eq!(decode("not json"), LoadOutcome::Corrupt);
+        assert!(feed_cache().is_empty());
     }
 }

@@ -121,6 +121,8 @@ use serde_json::{json, Value};
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::data::comments_first_page_url;
 #[cfg(target_arch = "wasm32")]
+use crate::data::external_document;
+#[cfg(target_arch = "wasm32")]
 use crate::data::innertube_document_for_route;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::data::innertube_request_for_route;
@@ -137,13 +139,14 @@ use crate::data::{
 };
 use crate::data::{
     channel_search_url, comments_next_page_url, continuation_from_document,
-    innertube_context_from_settings, invidious_instance, merge_page_items, next_page_url,
-    page_items, paged_route_url, parse_route, route_backend_plan, AppData, Backend,
-    InnertubeContext, Route,
+    external_fetch_requests, innertube_context_from_settings, invidious_instance, merge_page_items,
+    next_page_url, page_items, paged_route_url, parse_route, route_backend_plan, AppData, Backend,
+    ExternalRequest, ExternalTarget, InnertubeContext, Route,
 };
 use crate::screens::external::{
-    ExternalCategory, ExternalCategoryScreen, ExternalChannel, ExternalChannelScreen, ExternalItem,
-    ExternalMediaScreen, ExternalPlaylist, ExternalPlaylistScreen, TwitchScreen,
+    categories_from_value, items_from_value, ExternalCategory, ExternalCategoryScreen,
+    ExternalChannel, ExternalChannelScreen, ExternalItem, ExternalMediaScreen, ExternalPlaylist,
+    ExternalPlaylistScreen, TwitchScreen,
 };
 use crate::screens::extra::{
     cast_protocols, channel_search_results_from_value, community_page_from_value, date_key,
@@ -222,11 +225,7 @@ pub fn screen_for_route(route: &Route) -> Screen {
         Route::Hashtag { .. } => Screen::Hashtag,
         Route::Post { .. } => Screen::Post,
         Route::RemovedVideos => Screen::RemovedVideos,
-        Route::ExternalMedia
-        | Route::ExternalChannel
-        | Route::ExternalPlaylist
-        | Route::ExternalCategory
-        | Route::Twitch => Screen::External,
+        Route::External(_) => Screen::External,
     }
 }
 
@@ -2627,6 +2626,274 @@ fn load_more_channel_search(
                 }
             }
         });
+    }
+}
+
+/// Fetch state for one external/Twitch target, same cache and
+/// no-refetch rule as [`route_fetch`]: the target path is the
+/// key, a plan the data layer cannot serve (unwired platform,
+/// playlist-less platform, bad ID) is the error shown, and the
+/// answers fold through [`external_document`].
+fn external_fetch(cache: RouteFetchCache, target: &ExternalTarget) -> FetchState {
+    let base = format!("external|{}", target.to_path());
+    if let Some((cached_key, state)) = cache.get() {
+        if fetch_key_matches(&cached_key, &base) {
+            return state;
+        }
+    }
+    let key = stamped_fetch_key(&base);
+    let requests = match external_fetch_requests(target) {
+        Ok(requests) => requests,
+        Err(message) => {
+            let state = FetchState::Error(message);
+            cache.set(Some((key, state.clone())));
+            return state;
+        }
+    };
+    cache.set(Some((key.clone(), FetchState::Loading)));
+    start_external_fetch(key, target.clone(), requests, cache);
+    FetchState::Loading
+}
+
+#[cfg(target_arch = "wasm32")]
+fn start_external_fetch(
+    key: String,
+    target: ExternalTarget,
+    requests: Vec<ExternalRequest>,
+    cache: RouteFetchCache,
+) {
+    // Plain web fetch: public platform APIs answer CORS-enabled
+    // or the failure is the error shown, like the Invidious path.
+    // In the Tauri shell these hosts are outside the Invidious
+    // allowlist, so the webview fetch is still the transport.
+    fetch_all(
+        requests,
+        std::rc::Rc::new(|request, done| match request {
+            ExternalRequest::Get(url) => fetch_json(url, done),
+            ExternalRequest::Post(request) => fetch_post_json(request, done),
+        }),
+        Box::new(move |result| {
+            if cache
+                .get_untracked()
+                .is_some_and(|(cached_key, _)| cached_key == key)
+            {
+                cache.set(Some((
+                    key,
+                    match result.and_then(|docs| external_document(&target, &docs, now_ms())) {
+                        Ok(doc) => FetchState::Ready(RoutePage {
+                            doc,
+                            items: Vec::new(),
+                            next: None,
+                            loading_more: false,
+                            load_error: None,
+                        }),
+                        Err(message) => FetchState::Error(message),
+                    },
+                )));
+            }
+        }),
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn start_external_fetch(
+    key: String,
+    _target: ExternalTarget,
+    _requests: Vec<ExternalRequest>,
+    cache: RouteFetchCache,
+) {
+    cache.set(Some((
+        key,
+        FetchState::Error(
+            "Fetching needs the browser or the Tauri shell; this host build has neither."
+                .to_owned(),
+        ),
+    )));
+}
+
+/// One external/Twitch route: media renders from its URL (the
+/// shell owns playback), the rest fetch through
+/// [`external_fetch`] and render Loading, Error with Retry, or
+/// the loaded document. Twitch search navigates to the search
+/// target, which fetches its own results.
+fn external_view(
+    target: ExternalTarget,
+    fetch_cache: RouteFetchCache,
+    go: Callback<Route>,
+) -> AnyView {
+    let retry = Callback::new(move |()| fetch_cache.set(None));
+    match &target {
+        ExternalTarget::Media { url, .. } => {
+            let platform = crate::data::external_platform_for_url(url)
+                .map(|meta| meta.id.to_owned())
+                .unwrap_or_default();
+            let item = ExternalItem {
+                platform,
+                id: url.clone(),
+                url: url.clone(),
+                ..Default::default()
+            };
+            view! {
+                <div>
+                    <ExternalMediaScreen item=item />
+                    <p class="route-error" role="status">
+                        "Playback of external media is not wired in this build yet; \
+                         open the original page to watch it."
+                    </p>
+                </div>
+            }
+            .into_any()
+        }
+        ExternalTarget::Channel { platform, id, .. } => {
+            let placeholder = ExternalChannel {
+                platform: platform.clone(),
+                id: id.clone(),
+                ..Default::default()
+            };
+            match external_fetch(fetch_cache, &target) {
+                FetchState::Loading => view! {
+                    <ExternalChannelScreen
+                        channel=placeholder
+                        items=Vec::new()
+                        status=FeedStatus::Loading
+                    />
+                }
+                .into_any(),
+                FetchState::Error(message) => view! {
+                    <ExternalChannelScreen
+                        channel=placeholder
+                        items=Vec::new()
+                        status=FeedStatus::Error(message)
+                        on_retry=retry
+                    />
+                }
+                .into_any(),
+                FetchState::Ready(page) => view! {
+                    <ExternalChannelScreen
+                        channel=ExternalChannel::from_value(
+                            page.doc.get("channel").unwrap_or(&Value::Null),
+                        )
+                        items=items_from_value(
+                            page.doc.get("items").unwrap_or(&Value::Null),
+                        )
+                    />
+                }
+                .into_any(),
+            }
+        }
+        ExternalTarget::Playlist { platform, id } => {
+            let placeholder = ExternalPlaylist {
+                platform: platform.clone(),
+                id: id.clone(),
+                ..Default::default()
+            };
+            match external_fetch(fetch_cache, &target) {
+                FetchState::Loading => view! {
+                    <ExternalPlaylistScreen
+                        playlist=placeholder
+                        items=Vec::new()
+                        status=FeedStatus::Loading
+                    />
+                }
+                .into_any(),
+                FetchState::Error(message) => view! {
+                    <ExternalPlaylistScreen
+                        playlist=placeholder
+                        items=Vec::new()
+                        status=FeedStatus::Error(message)
+                        on_retry=retry
+                    />
+                }
+                .into_any(),
+                FetchState::Ready(page) => view! {
+                    <ExternalPlaylistScreen
+                        playlist=ExternalPlaylist::from_value(
+                            page.doc.get("playlist").unwrap_or(&Value::Null),
+                        )
+                        items=items_from_value(
+                            page.doc.get("items").unwrap_or(&Value::Null),
+                        )
+                    />
+                }
+                .into_any(),
+            }
+        }
+        ExternalTarget::Category { platform, id, .. } => {
+            let placeholder = ExternalCategory {
+                platform: platform.clone(),
+                id: id.clone(),
+                ..Default::default()
+            };
+            match external_fetch(fetch_cache, &target) {
+                FetchState::Loading => view! {
+                    <ExternalCategoryScreen
+                        category=placeholder
+                        items=Vec::new()
+                        status=FeedStatus::Loading
+                    />
+                }
+                .into_any(),
+                FetchState::Error(message) => view! {
+                    <ExternalCategoryScreen
+                        category=placeholder
+                        items=Vec::new()
+                        status=FeedStatus::Error(message)
+                        on_retry=retry
+                    />
+                }
+                .into_any(),
+                FetchState::Ready(page) => view! {
+                    <ExternalCategoryScreen
+                        category=ExternalCategory::from_value(
+                            page.doc.get("category").unwrap_or(&Value::Null),
+                        )
+                        items=items_from_value(
+                            page.doc.get("items").unwrap_or(&Value::Null),
+                        )
+                    />
+                }
+                .into_any(),
+            }
+        }
+        ExternalTarget::Twitch { .. } => {
+            let on_search = Callback::new(move |query: String| {
+                go.run(Route::External(ExternalTarget::Twitch {
+                    tab: None,
+                    query: query.trim().to_owned(),
+                }));
+            });
+            match external_fetch(fetch_cache, &target) {
+                FetchState::Loading => view! {
+                    <TwitchScreen
+                        live=Vec::new()
+                        categories=Vec::new()
+                        status=FeedStatus::Loading
+                        on_search=on_search
+                    />
+                }
+                .into_any(),
+                FetchState::Error(message) => view! {
+                    <TwitchScreen
+                        live=Vec::new()
+                        categories=Vec::new()
+                        status=FeedStatus::Error(message)
+                        on_search=on_search
+                        on_retry=retry
+                    />
+                }
+                .into_any(),
+                FetchState::Ready(page) => view! {
+                    <TwitchScreen
+                        live=items_from_value(page.doc.get("items").unwrap_or(&Value::Null))
+                        categories=categories_from_value(
+                            page.doc.get("categories").unwrap_or(&Value::Null),
+                        )
+                        on_search=on_search
+                    />
+                }
+                .into_any(),
+            }
+        }
     }
 }
 
@@ -5057,29 +5324,7 @@ fn render_destination(
                 }
             }
             Route::Post { .. } => view! { <Post status=PostStatus::Loading/> }.into_any(),
-            // External/Twitch screens render their empty state
-            // until the shell supplies platform documents; the
-            // route no longer claims to be unsupported.
-            Route::ExternalMedia => view! {
-                <ExternalMediaScreen item=ExternalItem::default() />
-            }
-            .into_any(),
-            Route::ExternalChannel => view! {
-                <ExternalChannelScreen channel=ExternalChannel::default() items=Vec::new() />
-            }
-            .into_any(),
-            Route::ExternalPlaylist => view! {
-                <ExternalPlaylistScreen playlist=ExternalPlaylist::default() items=Vec::new() />
-            }
-            .into_any(),
-            Route::ExternalCategory => view! {
-                <ExternalCategoryScreen category=ExternalCategory::default() items=Vec::new() />
-            }
-            .into_any(),
-            Route::Twitch => view! {
-                <TwitchScreen live=Vec::new() categories=Vec::new() />
-            }
-            .into_any(),
+            Route::External(target) => external_view(target, fetch_cache, go),
         },
     }
 }
@@ -5968,7 +6213,21 @@ mod tests {
             }),
             Screen::Channel
         );
-        assert_eq!(screen_for_route(&Route::Twitch), Screen::External);
+        assert_eq!(
+            screen_for_route(&Route::External(ExternalTarget::Twitch {
+                tab: None,
+                query: String::new()
+            })),
+            Screen::External
+        );
+        assert_eq!(
+            destination_from_hash("#/external-channel?platform=mediaccc&id=38c3"),
+            Destination::Route(Route::External(ExternalTarget::Channel {
+                platform: "mediaccc".into(),
+                id: "38c3".into(),
+                tab: None
+            }))
+        );
         assert_eq!(
             screen_for_route(&Route::RemovedVideos),
             Screen::RemovedVideos

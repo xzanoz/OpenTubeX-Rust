@@ -46,16 +46,25 @@ copy_shaka() {
   fi
   patch="$PWD/../../../patches/shaka-player@$SHAKA_VERSION.patch"
   tmp=$(mktemp -d)
-  curl -fsSL -o "$tmp/shaka.tgz" \
-    "https://registry.npmjs.org/shaka-player/-/shaka-player-$SHAKA_VERSION.tgz"
+  # Bounded: without timeouts a stalled registry hangs the CI
+  # step (and a local rebuild) until the job timeout kills it.
+  curl -fsSL --connect-timeout 15 --max-time 90 \
+    --retry 2 --retry-delay 5 -o "$tmp/shaka.tgz" \
+    "https://registry.npmjs.org/shaka-player/-/shaka-player-$SHAKA_VERSION.tgz" || {
+      rm -rf "$tmp"; exit 1
+    }
   python3 -c 'import hashlib,sys; sys.exit(hashlib.sha512(open(sys.argv[1],"rb").read()).hexdigest() != sys.argv[2])' \
     "$tmp/shaka.tgz" "$SHAKA_SHA512" || {
       echo "shaka-player $SHAKA_VERSION tarball sha512 mismatch" >&2
       rm -rf "$tmp"; exit 1
     }
-  tar -xzf "$tmp/shaka.tgz" -C "$tmp" package/dist/shaka-player.ui-es2021.js
+  tar -xzf "$tmp/shaka.tgz" -C "$tmp" package/dist/shaka-player.ui-es2021.js || {
+    rm -rf "$tmp"; exit 1
+  }
   (cd "$tmp/package" && git apply \
-    --include='dist/shaka-player.ui-es2021.js' "$patch")
+    --include='dist/shaka-player.ui-es2021.js' "$patch") || {
+    rm -rf "$tmp"; exit 1
+  }
   cp "$tmp/package/dist/shaka-player.ui-es2021.js" "$dest/shaka-player.js"
   rm -rf "$tmp"
 }
@@ -155,10 +164,22 @@ def meta(html, name):
 index = dist / "index.html"
 if index.is_file():
     html = index.read_text()
-    for ref in re.findall(r'(?:src|href)="([^"]+)"', html):
+    refs = re.findall(r'(?:src|href)="([^"]+)"', html)
+    refs += re.findall(r"(?:from|import|init\()\s*['\"]([^'\"]+)['\"]", html)
+    for ref in refs:
         check_ref(ref, "dist/index.html")
-    for ref in re.findall(r"(?:from|import|init\()\s*['\"]([^'\"]+)['\"]", html):
-        check_ref(ref, "dist/index.html")
+    # Presence in dist/ is not enough: an index that stopped
+    # referencing its stylesheet or JS loader (dropped Trunk
+    # link, broken heredoc) would pass every check above and
+    # still serve a blank page to the browser gate. Both build
+    # paths reference a .css and a .js from index.html; the
+    # bridge/Shaka files are loaded dynamically by the app, so
+    # they are checked for presence above, not referenced here.
+    clean = [r.split("?")[0].split("#")[0] for r in refs]
+    if not any(r.endswith(".css") for r in clean):
+        problems.append("dist/index.html references no stylesheet")
+    if not any(r.endswith(".js") for r in clean):
+        problems.append("dist/index.html references no JS loader")
     viewport, csp = meta(html, "viewport"), meta(html, "Content-Security-Policy")
     if not viewport or "width=device-width" not in viewport:
         problems.append("dist/index.html viewport lacks width=device-width")

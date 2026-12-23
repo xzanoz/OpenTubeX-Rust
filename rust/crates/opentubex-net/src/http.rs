@@ -23,6 +23,11 @@
 //! - Nothing retries at this layer. `fallback.js` retries a failed
 //!   request once on the other API, which is the caller's decision,
 //!   and a cancelled request never falls back.
+//! - Response headers travel only when asked for
+//!   ([`Transport::send_with_headers`]): the JS source reads none,
+//!   but a conditional RSS refresh needs `ETag`/`Last-Modified` in
+//!   and a 304 back (see `crate::rss`). A 304 is a response here,
+//!   not an error, and its body is empty.
 
 use std::fmt;
 use std::time::Duration;
@@ -119,6 +124,26 @@ impl Response {
     }
 }
 
+/// A [`Response`] plus its headers, in wire order, names as sent.
+/// Separate from `Response` so existing constructions and callers
+/// that never read headers stay untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseWithHeaders {
+    pub response: Response,
+    pub headers: Vec<(String, String)>,
+}
+
+impl ResponseWithHeaders {
+    /// First value of `name`, matched case-insensitively, as
+    /// `fetch`'s `headers.get` reads a single-valued header.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// Non-JSON body on a non-2xx status; `status` is what the
@@ -167,6 +192,19 @@ pub trait Transport {
     /// Send one request. Any HTTP status is a response, not an
     /// error, matching `fetch`; only transport failures error.
     fn send(&self, request: &Request) -> Result<Response, Error>;
+
+    /// Send one request and keep the response headers, for callers
+    /// doing conditional requests (`If-None-Match` out, `ETag` and
+    /// 304 in). The default drops headers a transport does not
+    /// surface; [`UreqTransport`] overrides it with the real ones,
+    /// so a fake that only implements `send` reports none rather
+    /// than inventing any.
+    fn send_with_headers(&self, request: &Request) -> Result<ResponseWithHeaders, Error> {
+        Ok(ResponseWithHeaders {
+            response: self.send(request)?,
+            headers: Vec::new(),
+        })
+    }
 
     fn get_json(
         &self,
@@ -331,8 +369,8 @@ impl Default for UreqTransport {
     }
 }
 
-impl Transport for UreqTransport {
-    fn send(&self, request: &Request) -> Result<Response, Error> {
+impl UreqTransport {
+    fn exchange(&self, request: &Request) -> Result<ResponseWithHeaders, Error> {
         let result = match request.method {
             Method::Get => {
                 let mut builder = self.agent.get(&request.url);
@@ -359,11 +397,37 @@ impl Transport for UreqTransport {
         };
         let mut response = result.map_err(map_ureq_error)?;
         let status = response.status().as_u16();
+        // Header values are bytes on the wire; validators are
+        // ASCII, and anything else is kept lossily rather than
+        // dropped silently.
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
         let body = response
             .body_mut()
             .read_to_string()
             .map_err(map_ureq_error)?;
-        Ok(Response { status, body })
+        Ok(ResponseWithHeaders {
+            response: Response { status, body },
+            headers,
+        })
+    }
+}
+
+impl Transport for UreqTransport {
+    fn send(&self, request: &Request) -> Result<Response, Error> {
+        Ok(self.exchange(request)?.response)
+    }
+
+    fn send_with_headers(&self, request: &Request) -> Result<ResponseWithHeaders, Error> {
+        self.exchange(request)
     }
 }
 
@@ -528,10 +592,18 @@ mod tests {
     /// One-shot HTTP server on loopback; returns the base URL and a
     /// handle yielding the raw request it received.
     fn serve_once(status_line: &str, body: &str) -> (String, thread::JoinHandle<String>) {
+        serve_once_headed(status_line, "", body)
+    }
+
+    fn serve_once_headed(
+        status_line: &str,
+        extra_headers: &str,
+        body: &str,
+    ) -> (String, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let reply = format!(
-            "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status_line}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let handle = thread::spawn(move || {
@@ -633,6 +705,59 @@ mod tests {
             }
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn ureq_conditional_request_round_trips_validators_and_304() {
+        // First fetch: validators come back with the body.
+        let (url, server) = serve_once_headed(
+            "200 OK",
+            "ETag: \"abc\"\r\nLast-Modified: Wed, 23 Dec 2026 00:00:00 GMT\r\n",
+            "<feed/>",
+        );
+        let transport = UreqTransport::new();
+        let headed = transport
+            .send_with_headers(&Request::get(format!("{url}/feeds/videos.xml")))
+            .unwrap();
+        assert_eq!(headed.response.status, 200);
+        assert_eq!(headed.response.body, "<feed/>");
+        assert_eq!(headed.header("etag"), Some("\"abc\""));
+        assert_eq!(
+            headed.header("LAST-MODIFIED"),
+            Some("Wed, 23 Dec 2026 00:00:00 GMT")
+        );
+        assert_eq!(headed.header("x-absent"), None);
+        server.join().unwrap();
+
+        // Conditional refresh: validators go out, 304 is a response
+        // with an empty body, not an error.
+        let (url, server) = serve_once_headed("304 Not Modified", "ETag: \"abc\"\r\n", "");
+        let request = Request::get(format!("{url}/feeds/videos.xml"))
+            .header("If-None-Match", "\"abc\"")
+            .header("If-Modified-Since", "Wed, 23 Dec 2026 00:00:00 GMT");
+        let headed = transport.send_with_headers(&request).unwrap();
+        assert_eq!(headed.response.status, 304);
+        assert!(!headed.response.ok());
+        assert_eq!(headed.response.body, "");
+        assert_eq!(headed.header("ETag"), Some("\"abc\""));
+        let raw = server.join().unwrap().to_ascii_lowercase();
+        assert!(raw.contains("if-none-match: \"abc\""), "{raw}");
+        assert!(
+            raw.contains("if-modified-since: wed, 23 dec 2026 00:00:00 gmt"),
+            "{raw}"
+        );
+    }
+
+    #[test]
+    fn send_with_headers_defaults_to_no_headers() {
+        // A transport that only implements `send` surfaces none.
+        let fake = FakeTransport::with(vec![response(200, "ok")]);
+        let headed = fake
+            .send_with_headers(&Request::get("https://i.example/feed"))
+            .unwrap();
+        assert_eq!(headed.response.body, "ok");
+        assert!(headed.headers.is_empty());
+        assert_eq!(headed.header("etag"), None);
     }
 
     #[test]

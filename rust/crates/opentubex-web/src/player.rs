@@ -5,8 +5,10 @@
 //! without a DOM lives here as pure logic: playback state, the
 //! next/previous queue, quality and caption choice from the format and
 //! caption lists, SponsorBlock auto-skip, chapters (current chapter,
-//! next/previous/restart navigation, chapter loop), A-B repeat, and
-//! whole-video loop. The last three need no new bridge command: they
+//! next/previous/restart navigation, chapter loop), A-B repeat,
+//! whole-video loop, and the presentation layout (theatre,
+//! full-window, fullscreen, picture-in-picture, scroll miniplayer,
+//! plus the `defaultViewingMode` first-load/route-change arming). The last three need no new bridge command: they
 //! decide the same `seek`/`play` commands the bridge already knows,
 //! where the JS player sets `video.loop` and schedules a boundary
 //! timer. The surface mirrors
@@ -300,6 +302,86 @@ pub enum ChapterNav {
 pub enum AbRepeatValidation {
     EndNotAfterStart,
     OutsideDuration,
+}
+
+/// How the player is presented, the mutually exclusive layouts
+/// `Watch.js` and `FtShakaVideoPlayer.vue` switch between: the
+/// inline default, theatre (`useTheatreMode`), full-window
+/// (`fullWindowEnabled`), native fullscreen, picture-in-picture,
+/// and the scroll miniplayer. The host renders the layout and
+/// performs the native fullscreen/PiP requests; this state only
+/// decides which one is active, so entering one always leaves the
+/// others instead of stacking flags the way the Vue refs can.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PresentationMode {
+    #[default]
+    Default,
+    Theatre,
+    FullWindow,
+    Fullscreen,
+    PictureInPicture,
+    MiniPlayer,
+}
+
+/// The `defaultViewingMode` setting, verbatim from Watch.js
+/// `setViewingModeOnFirstLoad`/`setViewingModeOnRouteChange`.
+/// The `*_always_on` variants re-arm on every route change; the
+/// plain ones only arm the first video.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DefaultViewingMode {
+    #[default]
+    Default,
+    Theatre,
+    Fullscreen,
+    FullscreenAlwaysOn,
+    FullWindow,
+    FullWindowAlwaysOn,
+    PictureInPicture,
+}
+
+impl DefaultViewingMode {
+    /// Unknown or empty settings are the inline default, never an
+    /// error the watch page has to handle.
+    pub fn from_setting(setting: &str) -> Self {
+        match setting.trim() {
+            "theatre" => Self::Theatre,
+            "fullscreen" => Self::Fullscreen,
+            "fullscreen_always_on" => Self::FullscreenAlwaysOn,
+            "fullwindow" => Self::FullWindow,
+            "fullwindow_always_on" => Self::FullWindowAlwaysOn,
+            "pip" => Self::PictureInPicture,
+            _ => Self::Default,
+        }
+    }
+
+    /// The mode this platform actually offers (`defaultViewingMode`
+    /// in Watch.js): the TV layout always plays full-window, iOS
+    /// Capacitor only offers theatre, Android Capacitor theatre
+    /// plus its rotation fullscreen, desktop/web everything.
+    pub fn resolved(self, platform: ViewingPlatform) -> Self {
+        match platform {
+            ViewingPlatform::Tv => Self::FullWindowAlwaysOn,
+            ViewingPlatform::CapacitorIos => match self {
+                Self::Theatre => self,
+                _ => Self::Default,
+            },
+            ViewingPlatform::CapacitorAndroid => match self {
+                Self::Theatre | Self::Fullscreen | Self::FullscreenAlwaysOn => self,
+                _ => Self::Default,
+            },
+            ViewingPlatform::DesktopWeb => self,
+        }
+    }
+}
+
+/// Which shell the player runs in, for [`DefaultViewingMode::resolved`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewingPlatform {
+    #[default]
+    DesktopWeb,
+    CapacitorIos,
+    CapacitorAndroid,
+    Tv,
 }
 
 // ------------------------------------------------------- bridge vocabulary
@@ -930,6 +1012,17 @@ pub enum BridgeEvent {
     },
     SkipToNext,
     SkipToPrev,
+    /// Native fullscreen entered/left (`fullscreenchange`); the
+    /// host reports the element state, Esc included, so the
+    /// presentation cannot claim fullscreen the browser left.
+    FullscreenChanged {
+        fullscreen: bool,
+    },
+    /// Picture-in-picture entered/left
+    /// (`enterpictureinpicture`/`leavepictureinpicture`).
+    PictureInPictureChanged {
+        in_picture_in_picture: bool,
+    },
     /// A `getState()` snapshot (or bare position detail) to merge;
     /// see [`Player::merge_get_state`].
     Snapshot(PlayerSnapshot),
@@ -971,6 +1064,15 @@ impl BridgeEvent {
             }
             Self::SkipToNext => json!({ "type": "skipToNext" }),
             Self::SkipToPrev => json!({ "type": "skipToPrev" }),
+            Self::FullscreenChanged { fullscreen } => {
+                json!({ "type": "fullscreenChanged", "fullscreen": fullscreen })
+            }
+            Self::PictureInPictureChanged {
+                in_picture_in_picture,
+            } => json!({
+                "type": "pictureInPictureChanged",
+                "inPictureInPicture": in_picture_in_picture,
+            }),
             Self::Snapshot(snapshot) => snapshot.to_json(),
         }
     }
@@ -1076,6 +1178,28 @@ impl BridgeEvent {
             }
             "skip-to-next" | "skipToNext" => Self::SkipToNext,
             "skip-to-prev" | "skipToPrev" => Self::SkipToPrev,
+            "fullscreenChanged" | "fullscreenchange" | "video:fullscreenchange" => {
+                Self::FullscreenChanged {
+                    fullscreen: doc
+                        .get("fullscreen")
+                        .and_then(Value::as_bool)
+                        .or_else(|| doc.get("value").and_then(Value::as_bool))
+                        .unwrap_or(false),
+                }
+            }
+            "pictureInPictureChanged" | "enterpictureinpicture" | "video:enterpictureinpicture" => {
+                Self::PictureInPictureChanged {
+                    in_picture_in_picture: doc
+                        .get("inPictureInPicture")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                }
+            }
+            "leavepictureinpicture" | "video:leavepictureinpicture" => {
+                Self::PictureInPictureChanged {
+                    in_picture_in_picture: false,
+                }
+            }
             _ => return None,
         })
     }
@@ -2193,6 +2317,29 @@ pub struct Player {
     /// plays again instead of autoplaying the next queue row. Kept
     /// across loads, like the attribute on the persistent element.
     pub loop_video: bool,
+    /// Active layout; see [`PresentationMode`]. Kept across loads
+    /// (theatre/fullscreen/miniplayer survive the next video, as
+    /// in Watch.js), reset by [`Player::stop`].
+    pub presentation: PresentationMode,
+    /// Layout to return to when fullscreen/PiP/miniplayer leaves:
+    /// the inline mode (default or theatre) it was entered from.
+    presentation_return: PresentationMode,
+    /// Resolved `defaultViewingMode` setting for this platform.
+    pub default_viewing_mode: DefaultViewingMode,
+    /// Whether the layout currently offers theatre
+    /// (`theatreTogglePossible`: layout available and sidebar
+    /// content present), reported by the host.
+    pub theatre_possible: bool,
+    /// The viewer toggled theatre by hand; the default-theatre
+    /// watcher then stops forcing it (`theatreModeToggledManually`).
+    theatre_toggled_manually: bool,
+    /// Default theatre was armed before the sidebar was known;
+    /// applied when loading finishes
+    /// (`applyDefaultTheatreModeAfterLoad`).
+    apply_default_theatre_after_load: bool,
+    /// Armed `startNextVideoInFullscreen`/`InFullwindow`/`InPip`:
+    /// consumed by the next load, which starts in that layout.
+    start_next_in: Option<PresentationMode>,
 }
 
 impl Default for Player {
@@ -2228,6 +2375,13 @@ impl Default for Player {
             ab_repeat_enabled: false,
             ab_repeat_disabled: false,
             loop_video: false,
+            presentation: PresentationMode::Default,
+            presentation_return: PresentationMode::Default,
+            default_viewing_mode: DefaultViewingMode::Default,
+            theatre_possible: false,
+            theatre_toggled_manually: false,
+            apply_default_theatre_after_load: false,
+            start_next_in: None,
         }
     }
 }
@@ -2357,6 +2511,14 @@ impl Player {
         self.segments.clear();
         self.chapters.clear();
         self.clear_ab_repeat();
+        // An armed start-next layout (default viewing mode, or the
+        // fullscreen/PiP handoff Watch.js carries across videos)
+        // is consumed by this load; an unarmed load keeps the
+        // current layout, so theatre/fullscreen/miniplayer
+        // survive autoplay-next.
+        if let Some(mode) = self.start_next_in.take() {
+            self.enter_presentation(mode);
+        }
         vec![BridgeCommand::Load {
             video_id: video_id.to_owned(),
             manifest_src,
@@ -2476,6 +2638,11 @@ impl Player {
         self.seek_pending = None;
         self.stale_ticks = 0;
         self.seeking = false;
+        // Unmount leaves every layout, as the Vue player does.
+        self.presentation = PresentationMode::Default;
+        self.presentation_return = PresentationMode::Default;
+        self.start_next_in = None;
+        self.apply_default_theatre_after_load = false;
         vec![BridgeCommand::Stop]
     }
 
@@ -3014,6 +3181,252 @@ impl Player {
         self.loop_video || (self.ab_repeat_enabled && self.ab_repeat_available())
     }
 
+    // ------------------------------------------------- presentation mode
+
+    /// Enters `mode`, remembering the inline layout to return to
+    /// when a transient layout (fullscreen/PiP/miniplayer) leaves.
+    /// Theatre/default are themselves return layouts. Returns
+    /// whether the layout changed, so the host only re-renders
+    /// (and only issues native requests) on a real change.
+    fn enter_presentation(&mut self, mode: PresentationMode) -> bool {
+        if self.presentation == mode {
+            return false;
+        }
+        match mode {
+            PresentationMode::Default | PresentationMode::Theatre => {
+                self.presentation_return = mode;
+            }
+            _ => {
+                if matches!(
+                    self.presentation,
+                    PresentationMode::Default | PresentationMode::Theatre
+                ) {
+                    self.presentation_return = self.presentation;
+                }
+            }
+        }
+        self.presentation = mode;
+        true
+    }
+
+    /// Leaves a transient layout back to the inline one it came
+    /// from; leaving an inline layout is a no-op.
+    fn leave_presentation(&mut self) -> bool {
+        if matches!(
+            self.presentation,
+            PresentationMode::Default | PresentationMode::Theatre
+        ) {
+            return false;
+        }
+        self.presentation = self.presentation_return;
+        true
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.presentation == PresentationMode::Fullscreen
+    }
+
+    pub fn is_in_picture_in_picture(&self) -> bool {
+        self.presentation == PresentationMode::PictureInPicture
+    }
+
+    /// Stores the `defaultViewingMode` setting resolved for this
+    /// platform; call before [`Player::apply_default_viewing_mode`].
+    pub fn set_default_viewing_mode(&mut self, setting: &str, platform: ViewingPlatform) {
+        self.default_viewing_mode = DefaultViewingMode::from_setting(setting).resolved(platform);
+    }
+
+    /// `setViewingModeOnFirstLoad`: theatre applies now when the
+    /// layout offers it, else after load; fullscreen/full-window/
+    /// PiP arm the first load instead of forcing a layout with no
+    /// media (and no user gesture) behind it.
+    pub fn apply_default_viewing_mode(&mut self, theatre_possible: bool) {
+        self.theatre_possible = theatre_possible;
+        match self.default_viewing_mode {
+            DefaultViewingMode::Default => {}
+            DefaultViewingMode::Theatre => {
+                if theatre_possible {
+                    self.enter_presentation(PresentationMode::Theatre);
+                } else {
+                    self.apply_default_theatre_after_load = true;
+                }
+            }
+            DefaultViewingMode::Fullscreen | DefaultViewingMode::FullscreenAlwaysOn => {
+                self.start_next_in = Some(PresentationMode::Fullscreen);
+            }
+            DefaultViewingMode::FullWindow | DefaultViewingMode::FullWindowAlwaysOn => {
+                self.start_next_in = Some(PresentationMode::FullWindow);
+            }
+            DefaultViewingMode::PictureInPicture => {
+                self.start_next_in = Some(PresentationMode::PictureInPicture);
+            }
+        }
+    }
+
+    /// `setViewingModeOnRouteChange`: only the `*_always_on`
+    /// defaults re-arm for the next video; plain fullscreen/
+    /// full-window/PiP/theatre defaults were first-load only.
+    pub fn apply_default_viewing_mode_on_route_change(&mut self) {
+        match self.default_viewing_mode {
+            DefaultViewingMode::FullscreenAlwaysOn => {
+                self.start_next_in = Some(PresentationMode::Fullscreen);
+            }
+            DefaultViewingMode::FullWindowAlwaysOn => {
+                self.start_next_in = Some(PresentationMode::FullWindow);
+            }
+            _ => {}
+        }
+    }
+
+    /// Loading finished: a deferred default-theatre applies only
+    /// if the layout turned out to offer it
+    /// (`applyDefaultTheatreModeAfterLoad` in the `isLoading`
+    /// watcher), and never over a transient layout already up.
+    pub fn finish_loading_presentation(&mut self, theatre_possible: bool) {
+        self.theatre_possible = theatre_possible;
+        if self.apply_default_theatre_after_load {
+            self.apply_default_theatre_after_load = false;
+            if theatre_possible
+                && matches!(
+                    self.presentation,
+                    PresentationMode::Default | PresentationMode::Theatre
+                )
+            {
+                self.enter_presentation(PresentationMode::Theatre);
+            }
+        }
+    }
+
+    /// The host reports whether theatre became possible
+    /// (`theatreTogglePossible` watcher): with theatre as the
+    /// default, it switches on when it first becomes possible
+    /// after load, unless the viewer chose a layout by hand.
+    /// Losing the layout drops theatre back to default rather
+    /// than leaving a wide player with nowhere to put the sidebar.
+    pub fn set_theatre_possible(&mut self, possible: bool, loading: bool) {
+        let was_possible = self.theatre_possible;
+        self.theatre_possible = possible;
+        if possible
+            && !was_possible
+            && !loading
+            && !self.theatre_toggled_manually
+            && self.default_viewing_mode == DefaultViewingMode::Theatre
+            && self.presentation == PresentationMode::Default
+        {
+            self.enter_presentation(PresentationMode::Theatre);
+        } else if !possible && self.presentation == PresentationMode::Theatre {
+            self.enter_presentation(PresentationMode::Default);
+        }
+    }
+
+    /// `toggleTheatreMode`: a manual choice the default-theatre
+    /// watcher must not override. No-op when the layout does not
+    /// offer theatre, or a transient layout is up (the control is
+    /// not reachable there in the Vue player either).
+    pub fn toggle_theatre(&mut self) -> bool {
+        if !self.theatre_possible
+            || !matches!(
+                self.presentation,
+                PresentationMode::Default | PresentationMode::Theatre
+            )
+        {
+            return false;
+        }
+        self.theatre_toggled_manually = true;
+        self.apply_default_theatre_after_load = false;
+        let target = if self.presentation == PresentationMode::Theatre {
+            PresentationMode::Default
+        } else {
+            PresentationMode::Theatre
+        };
+        self.enter_presentation(target)
+    }
+
+    /// Full-window toggle (the `fullWindow` control): enters from
+    /// any inline layout, leaves back to it. From fullscreen/PiP/
+    /// miniplayer it switches straight over, keeping the same
+    /// inline return layout.
+    pub fn toggle_full_window(&mut self) -> bool {
+        if self.presentation == PresentationMode::FullWindow {
+            self.leave_presentation()
+        } else {
+            self.enter_presentation(PresentationMode::FullWindow)
+        }
+    }
+
+    /// The fullscreen control: the host issues the native request
+    /// when this returns true entering, and exits when it returns
+    /// true leaving; the confirming `fullscreenchange` then
+    /// arrives as [`BridgeEvent::FullscreenChanged`] and is a
+    /// no-op if it agrees. Entering is refused with nothing
+    /// loaded, matching a control that only exists on a player.
+    pub fn toggle_fullscreen(&mut self) -> bool {
+        if self.presentation == PresentationMode::Fullscreen {
+            self.leave_presentation()
+        } else if self.state == PlayerState::Idle {
+            false
+        } else {
+            self.enter_presentation(PresentationMode::Fullscreen)
+        }
+    }
+
+    /// The PiP control, same contract as [`Player::toggle_fullscreen`].
+    pub fn toggle_picture_in_picture(&mut self) -> bool {
+        if self.presentation == PresentationMode::PictureInPicture {
+            self.leave_presentation()
+        } else if self.state == PlayerState::Idle {
+            false
+        } else {
+            self.enter_presentation(PresentationMode::PictureInPicture)
+        }
+    }
+
+    /// Scroll miniplayer on/off. It only docks over the inline
+    /// layouts; fullscreen/PiP/full-window already present the
+    /// video, so entering from them is refused instead of
+    /// shrinking a fullscreen player into a corner.
+    pub fn set_mini_player(&mut self, active: bool) -> bool {
+        if active {
+            if matches!(
+                self.presentation,
+                PresentationMode::Default | PresentationMode::Theatre
+            ) {
+                self.enter_presentation(PresentationMode::MiniPlayer)
+            } else {
+                false
+            }
+        } else if self.presentation == PresentationMode::MiniPlayer {
+            self.leave_presentation()
+        } else {
+            false
+        }
+    }
+
+    /// Arms the next load to start in `mode`
+    /// (`startNextVideoInFullscreen` and friends, including the
+    /// auto-PiP handoff). Only transient layouts arm; theatre is
+    /// a standing layout, not a per-video handoff.
+    pub fn arm_start_next_in(&mut self, mode: PresentationMode) -> bool {
+        match mode {
+            PresentationMode::Fullscreen
+            | PresentationMode::FullWindow
+            | PresentationMode::PictureInPicture => {
+                self.start_next_in = Some(mode);
+                true
+            }
+            PresentationMode::Default
+            | PresentationMode::Theatre
+            | PresentationMode::MiniPlayer => false,
+        }
+    }
+
+    /// The armed start-next layout, if any, for the host to show
+    /// or carry into a recreated watch page (the `uiState`
+    /// handoff in Watch.js).
+    pub fn start_next_in(&self) -> Option<PresentationMode> {
+        self.start_next_in
+    }
+
     /// The range chapter `index` loops over (`getChapterLoopRange`):
     /// its end, else the next start, else the duration, clamped to
     /// a known duration. `None` without a known duration, since
@@ -3448,6 +3861,28 @@ impl Player {
             }
             BridgeEvent::SkipToNext => self.next(),
             BridgeEvent::SkipToPrev => self.previous(),
+            // The browser is the truth for native layouts: Esc or
+            // a swipe leaving fullscreen/PiP returns to the inline
+            // layout even though no control was pressed, and an
+            // entry the host did not toggle through us still lands.
+            BridgeEvent::FullscreenChanged { fullscreen } => {
+                if fullscreen {
+                    self.enter_presentation(PresentationMode::Fullscreen);
+                } else if self.presentation == PresentationMode::Fullscreen {
+                    self.leave_presentation();
+                }
+                Vec::new()
+            }
+            BridgeEvent::PictureInPictureChanged {
+                in_picture_in_picture,
+            } => {
+                if in_picture_in_picture {
+                    self.enter_presentation(PresentationMode::PictureInPicture);
+                } else if self.presentation == PresentationMode::PictureInPicture {
+                    self.leave_presentation();
+                }
+                Vec::new()
+            }
             BridgeEvent::Snapshot(snapshot) => self.merge_snapshot(snapshot),
         }
     }
@@ -5660,5 +6095,196 @@ mod tests {
         });
         assert!(!player.ab_repeat_enabled);
         assert_eq!(player.looped_chapter_index(), Some(None));
+    }
+
+    #[test]
+    fn presentation_default_viewing_mode_resolves_per_platform() {
+        use DefaultViewingMode as Mode;
+        use ViewingPlatform as Platform;
+        assert_eq!(Mode::from_setting("theatre"), Mode::Theatre);
+        assert_eq!(Mode::from_setting("pip"), Mode::PictureInPicture);
+        assert_eq!(Mode::from_setting("bogus"), Mode::Default);
+        assert_eq!(Mode::from_setting(""), Mode::Default);
+        // TV always full-window; iOS only theatre; Android theatre
+        // plus rotation fullscreen; desktop keeps the setting.
+        assert_eq!(
+            Mode::Theatre.resolved(Platform::Tv),
+            Mode::FullWindowAlwaysOn
+        );
+        assert_eq!(
+            Mode::Fullscreen.resolved(Platform::CapacitorIos),
+            Mode::Default
+        );
+        assert_eq!(
+            Mode::Theatre.resolved(Platform::CapacitorIos),
+            Mode::Theatre
+        );
+        assert_eq!(
+            Mode::FullscreenAlwaysOn.resolved(Platform::CapacitorAndroid),
+            Mode::FullscreenAlwaysOn
+        );
+        assert_eq!(
+            Mode::FullWindow.resolved(Platform::CapacitorAndroid),
+            Mode::Default
+        );
+        assert_eq!(
+            Mode::PictureInPicture.resolved(Platform::DesktopWeb),
+            Mode::PictureInPicture
+        );
+    }
+
+    #[test]
+    fn presentation_first_load_arms_and_route_change_rearms_always_on() {
+        // Plain fullscreen arms only the first load, consumed by it.
+        let mut player = Player::new();
+        player.set_default_viewing_mode("fullscreen", ViewingPlatform::DesktopWeb);
+        player.apply_default_viewing_mode(false);
+        assert_eq!(player.presentation, PresentationMode::Default);
+        assert_eq!(player.start_next_in(), Some(PresentationMode::Fullscreen));
+        player.load("a", None, 0.0, true);
+        assert_eq!(player.presentation, PresentationMode::Fullscreen);
+        assert_eq!(player.start_next_in(), None);
+        // Route change does not re-arm a plain default, and the
+        // layout itself survives the next load unarmed.
+        player.apply_default_viewing_mode_on_route_change();
+        assert_eq!(player.start_next_in(), None);
+        player.load("b", None, 0.0, true);
+        assert_eq!(player.presentation, PresentationMode::Fullscreen);
+
+        // Always-on re-arms every route change.
+        let mut player = Player::new();
+        player.set_default_viewing_mode("fullwindow_always_on", ViewingPlatform::DesktopWeb);
+        player.apply_default_viewing_mode(false);
+        player.load("a", None, 0.0, true);
+        assert_eq!(player.presentation, PresentationMode::FullWindow);
+        assert!(player.toggle_full_window());
+        assert_eq!(player.presentation, PresentationMode::Default);
+        player.apply_default_viewing_mode_on_route_change();
+        player.load("b", None, 0.0, true);
+        assert_eq!(player.presentation, PresentationMode::FullWindow);
+
+        // PiP default arms the first load the same way.
+        let mut player = Player::new();
+        player.set_default_viewing_mode("pip", ViewingPlatform::DesktopWeb);
+        player.apply_default_viewing_mode(false);
+        player.load("a", None, 0.0, true);
+        assert!(player.is_in_picture_in_picture());
+    }
+
+    #[test]
+    fn presentation_default_theatre_waits_for_layout_and_manual_choice_wins() {
+        // Theatre possible at first load: on at once.
+        let mut player = Player::new();
+        player.set_default_viewing_mode("theatre", ViewingPlatform::DesktopWeb);
+        player.apply_default_viewing_mode(true);
+        assert_eq!(player.presentation, PresentationMode::Theatre);
+
+        // Not possible yet: deferred until loading finishes, and
+        // only if the layout then offers it.
+        let mut player = Player::new();
+        player.set_default_viewing_mode("theatre", ViewingPlatform::DesktopWeb);
+        player.apply_default_viewing_mode(false);
+        assert_eq!(player.presentation, PresentationMode::Default);
+        player.finish_loading_presentation(false);
+        assert_eq!(player.presentation, PresentationMode::Default);
+        // Becoming possible after load switches it on (watcher).
+        player.set_theatre_possible(true, false);
+        assert_eq!(player.presentation, PresentationMode::Theatre);
+        // Losing the layout drops back to default.
+        player.set_theatre_possible(false, false);
+        assert_eq!(player.presentation, PresentationMode::Default);
+
+        // A manual toggle stops the watcher forcing theatre again.
+        let mut player = Player::new();
+        player.set_default_viewing_mode("theatre", ViewingPlatform::DesktopWeb);
+        player.apply_default_viewing_mode(true);
+        assert!(player.toggle_theatre());
+        assert_eq!(player.presentation, PresentationMode::Default);
+        player.set_theatre_possible(false, false);
+        player.set_theatre_possible(true, false);
+        assert_eq!(player.presentation, PresentationMode::Default);
+        // Manual toggle still works, and is refused without layout.
+        assert!(player.toggle_theatre());
+        assert_eq!(player.presentation, PresentationMode::Theatre);
+        player.set_theatre_possible(false, false);
+        assert!(!player.toggle_theatre());
+    }
+
+    #[test]
+    fn presentation_transient_layouts_return_to_inline_and_exclude_each_other() {
+        let mut player = Player::new();
+        // Nothing loaded: no fullscreen/PiP control to press.
+        assert!(!player.toggle_fullscreen());
+        assert!(!player.toggle_picture_in_picture());
+        player.set_default_viewing_mode("theatre", ViewingPlatform::DesktopWeb);
+        player.apply_default_viewing_mode(true);
+        player.load("a", None, 0.0, true);
+
+        // Fullscreen from theatre returns to theatre, including
+        // when the browser leaves it by Esc (event, no toggle).
+        assert!(player.toggle_fullscreen());
+        assert!(player.is_fullscreen());
+        // Miniplayer cannot shrink a fullscreen player.
+        assert!(!player.set_mini_player(true));
+        player.apply_event(BridgeEvent::FullscreenChanged { fullscreen: false });
+        assert_eq!(player.presentation, PresentationMode::Theatre);
+
+        // PiP entered by the browser, left by event.
+        player.apply_event(BridgeEvent::PictureInPictureChanged {
+            in_picture_in_picture: true,
+        });
+        assert!(player.is_in_picture_in_picture());
+        player.apply_event(BridgeEvent::PictureInPictureChanged {
+            in_picture_in_picture: false,
+        });
+        assert_eq!(player.presentation, PresentationMode::Theatre);
+
+        // Switching PiP -> fullscreen keeps the theatre return.
+        assert!(player.toggle_picture_in_picture());
+        assert!(player.toggle_fullscreen());
+        assert!(player.is_fullscreen());
+        assert!(player.toggle_fullscreen());
+        assert_eq!(player.presentation, PresentationMode::Theatre);
+
+        // Miniplayer docks over theatre and returns to it; it
+        // survives the next load like the other layouts.
+        assert!(player.set_mini_player(true));
+        assert_eq!(player.presentation, PresentationMode::MiniPlayer);
+        player.load("b", None, 0.0, true);
+        assert_eq!(player.presentation, PresentationMode::MiniPlayer);
+        assert!(player.set_mini_player(false));
+        assert_eq!(player.presentation, PresentationMode::Theatre);
+
+        // Stop unmounts every layout and disarms start-next.
+        assert!(player.arm_start_next_in(PresentationMode::Fullscreen));
+        assert!(!player.arm_start_next_in(PresentationMode::Theatre));
+        player.stop();
+        assert_eq!(player.presentation, PresentationMode::Default);
+        assert_eq!(player.start_next_in(), None);
+    }
+
+    #[test]
+    fn presentation_events_round_trip_through_json() {
+        for (doc, event) in [
+            (
+                json!({ "type": "fullscreenChanged", "fullscreen": true }),
+                BridgeEvent::FullscreenChanged { fullscreen: true },
+            ),
+            (
+                json!({ "type": "video:enterpictureinpicture" }),
+                BridgeEvent::PictureInPictureChanged {
+                    in_picture_in_picture: true,
+                },
+            ),
+            (
+                json!({ "type": "leavepictureinpicture" }),
+                BridgeEvent::PictureInPictureChanged {
+                    in_picture_in_picture: false,
+                },
+            ),
+        ] {
+            assert_eq!(BridgeEvent::from_json(&doc), Some(event.clone()));
+            assert_eq!(BridgeEvent::from_json(&event.to_json()), Some(event));
+        }
     }
 }

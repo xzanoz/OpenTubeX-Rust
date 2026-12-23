@@ -2577,6 +2577,118 @@ export function discardAttestation() {
   poValidForSecs = 0
 }
 
+// Bridge-side re-mint timer, only when the host asks for it: nothing
+// here starts on its own. One timer at a time; scheduling again
+// replaces the previous one. The token goes only to the host's
+// onToken callback: it is never logged, put in an event, or named
+// in an error.
+let poRemintCancel = null
+
+/** Cancels the scheduled re-mint timer, if any. Safe to call twice. */
+export function cancelPoTokenRemint() {
+  poRemintCancel?.()
+}
+
+/**
+ * Schedules repeated PO-token re-mints for one video.
+ * @param {object} options
+ * @param {string} options.videoId
+ * @param {(token: string, info: {videoId: string, mintedAt: number}) => void}
+ *   options.onToken receives each fresh token; the only place it goes
+ * @param {(error: BridgeError) => void} [options.onError] coded failure
+ *   sink; without it a failure just stops (or, with intervalMs, retries)
+ * @param {() => Promise<string|null>} [options.mint] custom mint, e.g. a
+ *   full mintPoToken run; defaults to mintFromAttestation(videoId)
+ * @param {number} [options.intervalMs] fixed repeat interval; also the
+ *   retry cadence after a failure. Without it the delay is derived
+ *   from the attestation lifetime and a failure stops the timer
+ * @param {number} [options.delayMs] first-fire delay, overriding the above
+ * @param {number} [options.validForSecs] attestation lifetime to derive
+ *   the delay from; defaults to poTokenValidForSecs()
+ * @param {number} [options.leadSecs=60] re-mint this long before expiry
+ * @returns {{cancel: () => void}} idempotent cancel handle; cancelling
+ *   during an in-flight mint drops that token instead of delivering it
+ */
+export function schedulePoTokenRemint(options = {}) {
+  const invalid = message => invalidArgument(message, 'po-token/invalid-argument')
+  const { videoId, onToken, onError, mint, intervalMs, delayMs, leadSecs = 60 } =
+    options ?? {}
+  requireNonEmptyString(videoId, 'videoId', 'po-token/invalid-argument')
+  if (typeof onToken !== 'function') throw invalid('onToken must be a function')
+  if (onError != null && typeof onError !== 'function') {
+    throw invalid('onError must be a function')
+  }
+  if (mint != null && typeof mint !== 'function') throw invalid('mint must be a function')
+  for (const [name, value] of [['intervalMs', intervalMs], ['delayMs', delayMs]]) {
+    if (value != null && (!Number.isFinite(value) || value < 0)) {
+      throw invalid(`${name} must be a finite number >= 0`)
+    }
+  }
+  if (!Number.isFinite(leadSecs) || leadSecs < 0) {
+    throw invalid('leadSecs must be a finite number >= 0')
+  }
+  const validForSecs = options?.validForSecs ?? poValidForSecs
+  if (!Number.isFinite(validForSecs) || validForSecs < 0) {
+    throw invalid('validForSecs must be a finite number >= 0')
+  }
+  // Derived delay, clamped so a nearly-expired attestation re-mints
+  // soon instead of spinning. No lifetime and no interval means the
+  // host has not actually said when to re-mint: refuse, do not guess.
+  const derivedMs = () => Math.max(1000, (validForSecs - leadSecs) * 1000)
+  if (intervalMs == null && delayMs == null && validForSecs <= 0) {
+    throw invalid('no attestation lifetime known: mint first, or pass ' +
+      'intervalMs, delayMs, or validForSecs')
+  }
+
+  cancelPoTokenRemint()
+  let timer = null
+  let stopped = false
+  const cancel = () => {
+    stopped = true
+    if (timer != null) clearTimeout(timer)
+    timer = null
+    if (poRemintCancel === cancel) poRemintCancel = null
+  }
+  const arm = ms => {
+    timer = setTimeout(fire, ms)
+    timer?.unref?.() // Node: never hold the process open for a re-mint
+  }
+  const fail = error => {
+    const coded = error instanceof BridgeError
+      ? error
+      : bridgeFail('po-token/mint-failed', 'PO-token re-mint failed', error)
+    try { onError?.(coded) } catch { /* host sink must not kill the timer */ }
+    if (!stopped && intervalMs != null) arm(intervalMs)
+    else cancel()
+  }
+  async function fire() {
+    timer = null
+    let token
+    try {
+      token = mint ? await mint() : await mintFromAttestation(videoId)
+    } catch (error) {
+      if (!stopped) fail(error)
+      return
+    }
+    if (stopped) return // cancelled mid-mint: drop the token
+    if (typeof token !== 'string' || !token) {
+      fail(bridgeFail('po-token/mint-failed',
+        'PO-token re-mint returned no token (attestation gone?)'))
+      return
+    }
+    try {
+      onToken(token, { videoId, mintedAt: Date.now() })
+    } catch (error) {
+      fail(error)
+      return
+    }
+    if (!stopped) arm(intervalMs ?? derivedMs())
+  }
+  poRemintCancel = cancel
+  arm(delayMs ?? intervalMs ?? derivedMs())
+  return { cancel }
+}
+
 // Rust-side contract (opentubex-web player.rs): commands arrive as one
 // JSON string, events leave as one JSON string. attachPlayer binds the
 // player createPlayer returned; send routes each command to it.
@@ -2696,6 +2808,7 @@ export const OpenTubeXBridge = {
   setupSabr, setSabrUmpRequest,
   createPlayer, createExtractor,
   mintPoToken, mintFromAttestation, poTokenValidForSecs, discardAttestation,
+  schedulePoTokenRemint, cancelPoTokenRemint,
   attachPlayer, onEvent, emitEvent, send
 }
 

@@ -8,8 +8,9 @@
 //!   `MEDIA_HEADER` selects which `MEDIA` payloads belong to the
 //!   segment, `MEDIA_END` completes it, and the other parts carry the
 //!   session state the next request must echo (playback cookie from
-//!   `NEXT_REQUEST_POLICY`, `SABR_CONTEXT_UPDATE`s, a `SABR_REDIRECT`
-//!   URL). Headers are `content-type: application/x-protobuf`,
+//!   `NEXT_REQUEST_POLICY`, `SABR_CONTEXT_UPDATE`s and
+//!   `SABR_CONTEXT_SENDING_POLICY` start/stop/discard lists applied
+//!   in part order, a `SABR_REDIRECT` URL). Headers are `content-type: application/x-protobuf`,
 //!   `accept-encoding: identity`, `accept: application/vnd.yt-ump`.
 //!   Those three are the whole header allowlist ([`SABR_HEADERS`]),
 //!   the POST target must pass [`validate_sabr_url`] (https
@@ -96,6 +97,7 @@ pub mod part_id {
     pub const RELOAD_PLAYER_RESPONSE: u64 = 46;
     pub const SABR_CONTEXT_UPDATE: u64 = 57;
     pub const STREAM_PROTECTION_STATUS: u64 = 58;
+    pub const SABR_CONTEXT_SENDING_POLICY: u64 = 59;
     pub const CUEPOINT_LIST: u64 = 69;
 }
 
@@ -479,6 +481,27 @@ pub struct SabrContextUpdate {
     pub keep_existing: bool,
 }
 
+/// One `SABR_CONTEXT_SENDING_POLICY` part: context types the
+/// session starts sending, stops sending, or discards outright.
+/// Without it a long session echoes contexts the server retired
+/// and never activates the ones it asked to start.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SabrContextSendingPolicy {
+    pub start: Vec<i32>,
+    pub stop: Vec<i32>,
+    pub discard: Vec<i32>,
+}
+
+/// A context part in response order. Update and sending-policy
+/// parts interleave, and order decides the outcome (a discard
+/// after an update removes it; before, the update stands), so
+/// they share one list instead of two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SabrContextEvent {
+    Update(SabrContextUpdate),
+    SendingPolicy(SabrContextSendingPolicy),
+}
+
 /// Everything one UMP response said. `media` is `None` for the
 /// handshake answers (redirect, policy, context update) the caller
 /// retries after applying them to the session.
@@ -491,7 +514,7 @@ pub struct ParsedResponse {
     /// (this token is refused; [`fetch_segment`] maps it to
     /// [`Error::InvalidPoToken`] when no media came with it).
     pub stream_protection_status: Option<i32>,
-    pub context_updates: Vec<SabrContextUpdate>,
+    pub context_events: Vec<SabrContextEvent>,
     pub reload_player: bool,
     /// Raw `CUEPOINT_LIST` payloads; ad-break parsing is the
     /// caller's (`parseSabrCuepoints` in the source).
@@ -542,16 +565,39 @@ impl SabrSession {
         {
             self.playback_cookie = Some(cookie);
         }
-        for update in &response.context_updates {
-            if update.value.is_empty() {
-                continue;
-            }
-            if !(update.keep_existing && self.contexts.contains_key(&update.context_type)) {
-                self.contexts
-                    .insert(update.context_type, update.value.clone());
-            }
-            if update.send_by_default && !self.active_context_types.contains(&update.context_type) {
-                self.active_context_types.push(update.context_type);
+        for event in &response.context_events {
+            match event {
+                SabrContextEvent::Update(update) => {
+                    if update.value.is_empty() {
+                        continue;
+                    }
+                    if !(update.keep_existing && self.contexts.contains_key(&update.context_type)) {
+                        self.contexts
+                            .insert(update.context_type, update.value.clone());
+                    }
+                    // Activation applies even when KEEP_EXISTING
+                    // retains the value, as in the source.
+                    if update.send_by_default
+                        && !self.active_context_types.contains(&update.context_type)
+                    {
+                        self.active_context_types.push(update.context_type);
+                    }
+                }
+                SabrContextEvent::SendingPolicy(policy) => {
+                    for context_type in &policy.start {
+                        if !self.active_context_types.contains(context_type) {
+                            self.active_context_types.push(*context_type);
+                        }
+                    }
+                    self.active_context_types
+                        .retain(|context_type| !policy.stop.contains(context_type));
+                    for context_type in &policy.discard {
+                        // The source discards only the value; the
+                        // type stays active, so a later update for
+                        // it is sent without send_by_default.
+                        self.contexts.remove(context_type);
+                    }
+                }
             }
         }
     }
@@ -884,8 +930,13 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
             }
             part_id::SABR_CONTEXT_UPDATE => {
                 if let Some(update) = SabrContextUpdate::decode(payload) {
-                    parsed.context_updates.push(update);
+                    parsed.context_events.push(SabrContextEvent::Update(update));
                 }
+            }
+            part_id::SABR_CONTEXT_SENDING_POLICY => {
+                parsed.context_events.push(SabrContextEvent::SendingPolicy(
+                    SabrContextSendingPolicy::decode(payload),
+                ));
             }
             part_id::RELOAD_PLAYER_RESPONSE => parsed.reload_player = true,
             part_id::CUEPOINT_LIST => parsed.cuepoint_lists.push(payload.to_vec()),
@@ -959,6 +1010,34 @@ impl NextRequestPolicy {
             backoff_time_ms: proto_varint_field(bytes, 4).unwrap_or_default() as i32,
             playback_cookie: proto_bytes_field(bytes, 7).map(<[u8]>::to_vec),
         }
+    }
+}
+
+impl SabrContextSendingPolicy {
+    fn decode(bytes: &[u8]) -> Self {
+        let mut policy = Self::default();
+        for field in ProtoFields::new(bytes) {
+            let Ok((number, value)) = field else { break };
+            let list = match number {
+                1 => &mut policy.start,
+                2 => &mut policy.stop,
+                3 => &mut policy.discard,
+                _ => continue,
+            };
+            match value {
+                // proto2 repeated int32: unpacked varints, but a
+                // packed length-delimited run means the same list.
+                ProtoValue::Varint(v) => list.push(v as i32),
+                ProtoValue::Bytes(packed) => {
+                    let mut rest = ProtoFields { rest: packed };
+                    while let Some(v) = rest.take_varint() {
+                        list.push(v as i32);
+                    }
+                }
+                _ => {}
+            }
+        }
+        policy
     }
 }
 
@@ -1981,6 +2060,67 @@ mod tests {
             }]
         );
         assert!(unsent.is_empty());
+    }
+
+    #[test]
+    fn context_sending_policy_starts_stops_and_discards_in_part_order() {
+        fn update(context_type: i64, value: &[u8], send_by_default: bool) -> Vec<u8> {
+            let mut payload = Vec::new();
+            put_varint_field(&mut payload, 1, context_type as u64);
+            put_bytes_field(&mut payload, 3, value);
+            put_varint_field(&mut payload, 4, u64::from(send_by_default));
+            part(part_id::SABR_CONTEXT_UPDATE, &payload)
+        }
+
+        let mut body = Vec::new();
+        body.extend(update(5, b"five", false));
+        body.extend(update(6, b"six", true));
+        body.extend(update(7, b"seven-old", true));
+        body.extend(update(9, b"nine", true));
+        // start 5 (twice), stop 6 and an unknown type, discard 7
+        // and 9. Start is packed, stop/discard unpacked: both
+        // encodings of the repeated int32 lists must read alike.
+        let mut policy = Vec::new();
+        put_bytes_field(&mut policy, 1, &[5, 5]);
+        put_varint_field(&mut policy, 2, 6);
+        put_varint_field(&mut policy, 2, 42);
+        put_varint_field(&mut policy, 3, 7);
+        put_varint_field(&mut policy, 3, 9);
+        body.extend(part(part_id::SABR_CONTEXT_SENDING_POLICY, &policy));
+        // Discard kept type 7 active, so its next update is sent
+        // even without send_by_default. Type 9 was discarded after
+        // its update in the same response, so it is gone entirely.
+        body.extend(update(7, b"seven-new", false));
+
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert!(parsed.other_part_types.is_empty());
+        assert_eq!(
+            parsed.context_events[4],
+            SabrContextEvent::SendingPolicy(SabrContextSendingPolicy {
+                start: vec![5, 5],
+                stop: vec![6, 42],
+                discard: vec![7, 9],
+            })
+        );
+
+        let mut session =
+            SabrSession::new("https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=1");
+        session.apply(&parsed);
+        let (send, unsent) = session.request_contexts();
+        assert_eq!(
+            send,
+            vec![
+                SabrContext {
+                    context_type: 5,
+                    value: b"five".to_vec()
+                },
+                SabrContext {
+                    context_type: 7,
+                    value: b"seven-new".to_vec()
+                },
+            ]
+        );
+        assert_eq!(unsent, vec![6]);
     }
 
     #[test]

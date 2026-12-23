@@ -17,8 +17,9 @@ import {
   BridgeError, OpenTubeXBridge, SABR_MANIFEST_MIME_TYPE, SabrManifestParser,
   attachPlayer, createExtractor, createPlayer, createSabrInitIndexResolver,
   createSabrSchemePlugin, parseSabrUmpResponse,
-  discardAttestation, emitEvent, mintFromAttestation, mintPoToken, onEvent,
-  poTokenValidForSecs, send, setSabrUmpRequest, setupSabr
+  cancelPoTokenRemint, discardAttestation, emitEvent, mintFromAttestation,
+  mintPoToken, onEvent, poTokenValidForSecs, schedulePoTokenRemint, send,
+  setSabrUmpRequest, setupSabr
 } from './player-bridge.js'
 
 function mockLibrary({ poHook, createError, basicInfoError } = {}) {
@@ -1862,4 +1863,119 @@ test('harness --json: unloadable library still emits structured JSON, exit 2', (
   assert.equal(summary.verdict.formatsWithUrl, null)
   assert.deepEqual(summary.verdict.poToken,
     { attempted: false, ok: null, windowStub: null })
+})
+
+// Bridge-side re-mint timer: host-requested only, token goes solely to
+// onToken, failures are coded and never carry a token.
+test('po-token remint timer: repeats, replaces, cancels, coded failures', async () => {
+  assert.equal(OpenTubeXBridge.schedulePoTokenRemint, schedulePoTokenRemint)
+  assert.equal(OpenTubeXBridge.cancelPoTokenRemint, cancelPoTokenRemint)
+  const waitFor = async (cond, ms = 2000) => {
+    const deadline = Date.now() + ms
+    while (!cond() && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 2))
+    }
+    assert.ok(cond(), 'condition not met in time')
+  }
+  const throwsCode = (fn, code) => assert.throws(fn,
+    error => error instanceof BridgeError && error.code === code)
+
+  // Validation: no videoId/onToken, or no lifetime and no interval,
+  // refuses instead of guessing a cadence.
+  discardAttestation()
+  throwsCode(() => schedulePoTokenRemint({ onToken: () => {} }),
+    'po-token/invalid-argument')
+  throwsCode(() => schedulePoTokenRemint({ videoId: 'vid1', intervalMs: 5 }),
+    'po-token/invalid-argument')
+  throwsCode(() => schedulePoTokenRemint({ videoId: 'vid1', onToken: () => {} }),
+    'po-token/invalid-argument')
+  throwsCode(() => schedulePoTokenRemint(
+    { videoId: 'vid1', onToken: () => {}, intervalMs: -1 }),
+    'po-token/invalid-argument')
+
+  try {
+    // Repeats on the host interval; token only via onToken.
+    const tokens = []
+    let mints = 0
+    const handle = schedulePoTokenRemint({
+      videoId: 'vid1', intervalMs: 5,
+      mint: async () => `fresh-${++mints}`,
+      onToken: (token, info) => {
+        assert.equal(info.videoId, 'vid1')
+        assert.equal(typeof info.mintedAt, 'number')
+        tokens.push(token)
+      }
+    })
+    await waitFor(() => tokens.length >= 3)
+    handle.cancel()
+    handle.cancel() // idempotent
+    const delivered = tokens.length
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(tokens.length, delivered, 'no delivery after cancel')
+
+    // Scheduling again replaces the previous timer.
+    const first = []
+    const second = []
+    schedulePoTokenRemint({
+      videoId: 'vid1', intervalMs: 5, delayMs: 50,
+      mint: async () => 'first-token', onToken: token => first.push(token)
+    })
+    schedulePoTokenRemint({
+      videoId: 'vid1', intervalMs: 5,
+      mint: async () => 'second-token', onToken: token => second.push(token)
+    })
+    await waitFor(() => second.length >= 2)
+    cancelPoTokenRemint()
+    assert.deepEqual(first, [], 'replaced timer never fires')
+
+    // Cancel during an in-flight mint drops the token.
+    const dropped = []
+    let release
+    const slow = schedulePoTokenRemint({
+      videoId: 'vid1', delayMs: 1, validForSecs: 3600,
+      mint: () => new Promise(resolve => { release = () => resolve('late-token') }),
+      onToken: token => dropped.push(token)
+    })
+    await waitFor(() => release !== undefined)
+    slow.cancel()
+    release()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.deepEqual(dropped, [])
+
+    // Failure without intervalMs: coded onError, timer stops, and the
+    // error never contains a token value.
+    const errors = []
+    let attempts = 0
+    schedulePoTokenRemint({
+      videoId: 'vid1', delayMs: 1, validForSecs: 3600,
+      mint: async () => { attempts++; throw new Error('botguard down') },
+      onToken: () => assert.fail('no token on failure'),
+      onError: error => errors.push(error)
+    })
+    await waitFor(() => errors.length === 1)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(attempts, 1, 'no retry without an interval')
+    assert.ok(errors[0] instanceof BridgeError)
+    assert.equal(errors[0].code, 'po-token/mint-failed')
+    assert.ok(!JSON.stringify(errors[0]).includes('token-for'))
+
+    // Empty mint (attestation gone) is a coded failure, not a token;
+    // with intervalMs it retries and can recover.
+    const recovered = []
+    const emptyErrors = []
+    let calls = 0
+    const retrying = schedulePoTokenRemint({
+      videoId: 'vid1', intervalMs: 5,
+      mint: async () => (++calls === 1 ? null : 'recovered-token'),
+      onToken: token => recovered.push(token),
+      onError: error => emptyErrors.push(error)
+    })
+    await waitFor(() => recovered.length >= 1)
+    retrying.cancel()
+    assert.equal(emptyErrors.length, 1)
+    assert.equal(emptyErrors[0].code, 'po-token/mint-failed')
+  } finally {
+    cancelPoTokenRemint()
+    discardAttestation()
+  }
 })

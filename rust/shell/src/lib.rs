@@ -2503,6 +2503,10 @@ pub fn run() {
             tray::tray_state,
             tray::tray_set_visible,
             tray::tray_toggle,
+            tray::power_save_blocker_start,
+            tray::power_save_blocker_stop,
+            tray::tray_set_background_refresh,
+            tray::tray_cancel_closing,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenTubeX shell");

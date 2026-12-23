@@ -28,16 +28,14 @@
 //! tray restores hidden windows before the icon goes away, like
 //! Electron's `updateEnabled`. An explicit tray Close still
 //! closes (`closingWindowIds` in Electron), and a window hidden
-//! while maximized is maximized again when shown. What `lib.rs`
-//! still owes this module: `set_background_refresh` while
-//! subscriptions refresh without windows, registering the
-//! renderer tray commands (`tray_state`, `tray_set_visible`,
-//! `tray_toggle`) in `generate_handler!`, and commands that
-//! forward the renderer's power-save requests to
-//! `power_save_start` / `power_save_stop` (sync commands, so
-//! they run on the main thread the Windows inhibitor needs).
-//! `cancel_closing` is there for a close the renderer aborts,
-//! as Electron's `cancelClosing`.
+//! while maximized is maximized again when shown. The renderer
+//! tray commands (`tray_state`, `tray_set_visible`,
+//! `tray_toggle`) are registered in `lib.rs`;
+//! `power_save_blocker_start` / `power_save_blocker_stop`,
+//! `tray_set_background_refresh`, and `tray_cancel_closing`
+//! below still need the same four `generate_handler!` lines
+//! before a renderer can reach them (sync commands, so they
+//! run on the main thread the Windows inhibitor needs).
 //!
 //! The power save blocker is one OS inhibitor held while at
 //! least one window asks for it (Electron starts one
@@ -305,6 +303,30 @@ fn renderer_window(label: &str) -> bool {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Which window a tray toggle acts on, Electron's
+/// `toggleWindow`: the main window, else the first tab host
+/// (lowest `window-<n>`), never an isolated window such as
+/// `po-token`. `None` when no shell window exists; Electron
+/// creates one there, which needs `lib.rs` window creation.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn toggle_target<'a>(labels: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut first_host: Option<(u64, &str)> = None;
+    for label in labels {
+        if label == "main" {
+            return Some(label);
+        }
+        if let Some(number) = label
+            .strip_prefix("window-")
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            if first_host.is_none_or(|(best, _)| number < best) {
+                first_host = Some((number, label));
+            }
+        }
+    }
+    first_host.map(|(_, label)| label)
+}
+
 /// The tray state the renderer reads back: the preferences in
 /// force plus whether the icon should be showing. `enabled`
 /// can stay true with `useTrayIcon` false while subscriptions
@@ -513,6 +535,69 @@ pub fn tray_toggle(
     window: tauri::WebviewWindow,
 ) -> Result<serde_json::Value, String> {
     set_visible(&app, &window, None)
+}
+
+/// Starts holding the display awake for the calling window,
+/// Electron's `start-power-save-blocker` IPC. The window label
+/// is the holder key, so one window cannot release another's
+/// hold, and repeats do nothing.
+#[tauri::command]
+pub fn power_save_blocker_start(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<(), String> {
+    if !renderer_window(window.label()) {
+        return Err(format!("unknown window label {:?}", window.label()));
+    }
+    power_save_start(&app, window.label())
+}
+
+/// Releases the calling window's power-save hold, Electron's
+/// `stop-power-save-blocker` IPC; the OS inhibitor goes with
+/// the last holder. A destroyed window releases its hold in
+/// `attach_window` even if the renderer never sends this.
+#[tauri::command]
+pub fn power_save_blocker_stop(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<(), String> {
+    if !renderer_window(window.label()) {
+        return Err(format!("unknown window label {:?}", window.label()));
+    }
+    power_save_stop(&app, window.label())
+}
+
+/// Tells the tray subscriptions keep refreshing without
+/// windows, so the icon stays as the way back in (Electron's
+/// `keepRefreshingInBackground`, set by the renderer's
+/// background-subscription configure). Returns the tray state
+/// in force, like `tray_set_visible`.
+#[tauri::command]
+pub fn tray_set_background_refresh(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    refreshing: bool,
+) -> Result<serde_json::Value, String> {
+    if !renderer_window(window.label()) {
+        return Err(format!("unknown window label {:?}", window.label()));
+    }
+    set_background_refresh(&app, refreshing);
+    tray_state(app, window)
+}
+
+/// Forgets a tray Close the calling window's renderer aborted,
+/// so its next close is judged on the preferences again
+/// (Electron's `cancelClosing`).
+#[tauri::command]
+pub fn tray_cancel_closing(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<(), String> {
+    if !renderer_window(window.label()) {
+        return Err(format!("unknown window label {:?}", window.label()));
+    }
+    cancel_closing(&app, window.label());
+    Ok(())
 }
 
 fn set_visible(
@@ -743,6 +828,9 @@ fn all_window_states(app: &tauri::AppHandle) -> Vec<(bool, bool, bool)> {
     let hidden: HashSet<String> = with_inner(app, HashSet::new(), |inner| inner.hidden.clone());
     app.webview_windows()
         .values()
+        // Electron iterates TabManager windows only; the
+        // isolated `po-token` window is not shown or hidden.
+        .filter(|window| renderer_window(window.label()))
         .map(|window| {
             (
                 window.is_visible().unwrap_or(false),
@@ -826,7 +914,11 @@ fn apply(app: &tauri::AppHandle, action: TrayAction) {
     // ones already in the target state.
     if matches!(action, TrayAction::ShowAll | TrayAction::HideAll) {
         let hidden: HashSet<String> = with_inner(app, HashSet::new(), |inner| inner.hidden.clone());
-        for window in app.webview_windows().values() {
+        for window in app
+            .webview_windows()
+            .values()
+            .filter(|window| renderer_window(window.label()))
+        {
             let shown = is_shown(
                 window.is_visible().unwrap_or(false),
                 window.is_minimized().unwrap_or(false),
@@ -841,14 +933,23 @@ fn apply(app: &tauri::AppHandle, action: TrayAction) {
         refresh(app);
         return;
     }
-    let Some(window) = app.get_webview_window("main") else {
+    // Close acts on `main` (its submenu); Toggle falls back to
+    // the first tab host when `main` is gone, like Electron.
+    let labels: Vec<String> = app.webview_windows().keys().cloned().collect();
+    let target = if action == TrayAction::Toggle {
+        toggle_target(labels.iter().map(String::as_str))
+    } else {
+        Some("main")
+    };
+    let Some(window) = target.and_then(|label| app.get_webview_window(label)) else {
         return;
     };
     let action = if action == TrayAction::Toggle {
+        let label = window.label().to_string();
         resolve_toggle(
             window.is_visible().unwrap_or(false),
             window.is_minimized().unwrap_or(false),
-            with_inner(app, false, |inner| inner.hidden.contains("main")),
+            with_inner(app, false, |inner| inner.hidden.contains(&label)),
         )
     } else {
         action
@@ -1247,6 +1348,22 @@ mod tests {
         assert!(!renderer_window("window-"));
         assert!(!renderer_window("window-x"));
         assert!(!renderer_window(""));
+    }
+
+    #[test]
+    fn toggle_targets_main_then_first_tab_host_never_isolated() {
+        assert_eq!(
+            toggle_target(["window-2", "main"].into_iter()),
+            Some("main")
+        );
+        // Main closed: the lowest tab host toggles, like
+        // Electron's first TabManager window.
+        assert_eq!(
+            toggle_target(["window-10", "po-token", "window-2"].into_iter()),
+            Some("window-2")
+        );
+        assert_eq!(toggle_target(["po-token"].into_iter()), None);
+        assert_eq!(toggle_target([].into_iter()), None);
     }
 
     #[test]

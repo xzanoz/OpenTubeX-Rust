@@ -26,6 +26,16 @@
 //! attestation first. A failed first mint propagates, as in
 //! Electron; there is no unbounded shell-side retry.
 //!
+//! On top of that, the host timer re-mints before the attestation
+//! expires (the source only discarded at expiry), so the next
+//! video does not pay a BotGuard run. The timer reuses the last
+//! successful generate arguments, drops the token it mints
+//! without printing or storing it, and only refreshes the
+//! attestation. A failed timer re-mint retries on a bounded
+//! backoff (30s, 60s, 120s, then gives up until the next
+//! generate); an explicit discard cancels the timer, and a
+//! generate the caller saw fail arms no hidden retry.
+//!
 //! Isolation, mirroring the Electron partition: a hidden,
 //! unfocusable window on the core data URL, `incognito(true)`, a
 //! dedicated data directory under the app cache (never the user
@@ -69,6 +79,13 @@ pub const WINDOW_LABEL: &str = "po-token";
 pub const QUEUE_CAPACITY: usize = 8;
 /// How often the worker polls the webview for a mint result.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Shortest attestation lifetime worth a timer re-mint; below
+/// this the expiry discard plus the next generate is cheaper
+/// than background BotGuard churn.
+const REMINT_MIN_LIFETIME_MS: i64 = 30_000;
+/// Timer re-mint failures retried before giving up until the
+/// next generate arms the timer again.
+const REMINT_MAX_FAILURES: u32 = 3;
 /// How long a fresh minting window gets to load the bridge
 /// initialization script before the mint script is evaluated.
 /// Evaluating first would throw on the missing `__poBridge`
@@ -171,7 +188,16 @@ struct GenerateArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Attestation {
     proxy_url: Option<String>,
+    started_at_ms: i64,
     expires_at_ms: i64,
+}
+
+/// One armed host-timer re-mint. `failures` counts timer re-mints
+/// that already failed; zero means the first, pre-expiry firing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Remint {
+    due_at_ms: i64,
+    failures: u32,
 }
 
 /// What a mint-from-attestation request does, decided purely.
@@ -208,11 +234,85 @@ fn mint_plan(
     }
 }
 
-/// Delay until the worker must wake to release an expired
-/// attestation even if no other video needs a token (the source's
-/// expiry timer). `None` waits for the next job instead.
-fn wake_delay_ms(attestation: Option<&Attestation>, now_ms: i64) -> Option<i64> {
-    attestation.map(|attestation| policy::expiry_delay_ms(attestation.expires_at_ms, now_ms).max(0))
+/// When the timer re-mints for this attestation: a tenth of its
+/// lifetime before expiry, clamped to 5-120 seconds of margin.
+/// `None` for a lifetime too short to bother, or when that moment
+/// is already past (arming late would fire a BotGuard run at
+/// once; the expiry discard and next generate handle it).
+fn arm_remint(attestation: &Attestation, now_ms: i64) -> Option<Remint> {
+    let lifetime_ms = attestation.expires_at_ms - attestation.started_at_ms;
+    if lifetime_ms < REMINT_MIN_LIFETIME_MS {
+        return None;
+    }
+    let margin_ms = (lifetime_ms / 10).clamp(5_000, 120_000);
+    let due_at_ms = attestation.expires_at_ms - margin_ms;
+    (due_at_ms > now_ms).then_some(Remint {
+        due_at_ms,
+        failures: 0,
+    })
+}
+
+/// Bounded backoff after a failed timer re-mint: 30s, 60s, 120s,
+/// then `None` (give up until the next generate). Never an
+/// unbounded background retry against BotGuard.
+fn remint_retry(failures: u32, now_ms: i64) -> Option<Remint> {
+    (failures < REMINT_MAX_FAILURES).then_some(Remint {
+        due_at_ms: now_ms + 30_000 * (1_i64 << failures),
+        failures: failures + 1,
+    })
+}
+
+/// Delay until the worker must wake on its own: whichever comes
+/// first, the timer re-mint or releasing an expired attestation
+/// even if no other video needs a token (the source's expiry
+/// timer). `None` waits for the next job instead.
+fn wake_delay_ms(
+    attestation: Option<&Attestation>,
+    remint: Option<&Remint>,
+    now_ms: i64,
+) -> Option<i64> {
+    let expiry = attestation
+        .map(|attestation| policy::expiry_delay_ms(attestation.expires_at_ms, now_ms).max(0));
+    let remint = remint.map(|remint| (remint.due_at_ms - now_ms).max(0));
+    match (expiry, remint) {
+        (Some(expiry), Some(remint)) => Some(expiry.min(remint)),
+        (Some(expiry), None) => Some(expiry),
+        (None, Some(remint)) => Some(remint),
+        (None, None) => None,
+    }
+}
+
+/// What a timer wake does, decided purely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeAction {
+    /// Nothing due yet (the clock moved, or a job raced the wake).
+    Wait,
+    /// Run the timer re-mint now.
+    Remint,
+    /// Release the expired attestation; a first firing missed
+    /// past expiry is dropped with it instead of re-minting from
+    /// stale arguments, while a backoff retry stays armed.
+    DiscardExpired,
+}
+
+fn wake_action(
+    attestation: Option<&Attestation>,
+    remint: Option<&Remint>,
+    now_ms: i64,
+) -> WakeAction {
+    let expired = attestation.is_some_and(|attestation| now_ms >= attestation.expires_at_ms);
+    if let Some(remint) = remint.filter(|remint| now_ms >= remint.due_at_ms) {
+        // A backoff retry fires even after expiry; the first
+        // firing only while its attestation is still live.
+        if remint.failures > 0 || !expired {
+            return WakeAction::Remint;
+        }
+    }
+    if expired {
+        WakeAction::DiscardExpired
+    } else {
+        WakeAction::Wait
+    }
 }
 
 fn now_ms() -> i64 {
@@ -468,18 +568,26 @@ fn worker(app: tauri::AppHandle, receiver: Receiver<Job>, attested: Arc<AtomicBo
         attested,
         first_time: true,
         attestation: None,
+        last_args: None,
+        remint: None,
     };
     loop {
-        let job = match wake_delay_ms(host.attestation.as_ref(), now_ms()) {
+        let job = match wake_delay_ms(host.attestation.as_ref(), host.remint.as_ref(), now_ms()) {
             Some(delay) => match receiver.recv_timeout(Duration::from_millis(delay as u64)) {
                 Ok(job) => job,
                 Err(RecvTimeoutError::Timeout) => {
-                    if host
-                        .attestation
-                        .as_ref()
-                        .is_some_and(|attestation| now_ms() >= attestation.expires_at_ms)
-                    {
-                        host.discard();
+                    match wake_action(host.attestation.as_ref(), host.remint.as_ref(), now_ms()) {
+                        WakeAction::Remint => host.timer_remint(),
+                        WakeAction::DiscardExpired => {
+                            // A missed first firing dies with its
+                            // attestation; a backoff retry survives.
+                            if host.remint.is_some_and(|remint| remint.failures == 0) {
+                                host.remint = None;
+                                host.last_args = None;
+                            }
+                            host.discard();
+                        }
+                        WakeAction::Wait => {}
                     }
                     continue;
                 }
@@ -504,6 +612,10 @@ fn worker(app: tauri::AppHandle, receiver: Receiver<Job>, attested: Arc<AtomicBo
                 ));
             }
             Job::Discard { reply } => {
+                // An explicit discard (proxy/IP change) also
+                // cancels the timer: its arguments are stale.
+                host.remint = None;
+                host.last_args = None;
                 host.discard();
                 let _ = reply.send(Ok(()));
             }
@@ -516,6 +628,10 @@ struct Host {
     attested: Arc<AtomicBool>,
     first_time: bool,
     attestation: Option<Attestation>,
+    /// Arguments of the last successful generate, kept only so
+    /// the timer can re-attest; cleared with the timer.
+    last_args: Option<GenerateArgs>,
+    remint: Option<Remint>,
 }
 
 impl Host {
@@ -524,7 +640,76 @@ impl Host {
     /// BotGuard when it cannot.
     fn generate(&mut self, args: &GenerateArgs) -> Result<String, String> {
         self.first_time = false;
-        mint_attested_po_token(|| self.mint_once(args))
+        let result = mint_attested_po_token(|| self.mint_once(args));
+        match &result {
+            // Arm the timer for the attestation now held, with
+            // the newest arguments. No live attestation (a token
+            // pending attestation discarded it) arms nothing.
+            Ok(_) => match &self.attestation {
+                Some(attestation) => {
+                    self.remint = arm_remint(attestation, now_ms());
+                    self.last_args = self.remint.map(|_| args.clone());
+                }
+                None => {
+                    self.remint = None;
+                    self.last_args = None;
+                }
+            },
+            // The caller saw this failure; no hidden retry.
+            Err(_) => {
+                self.remint = None;
+                self.last_args = None;
+            }
+        }
+        result
+    }
+
+    /// Host-timer re-mint: a fresh BotGuard run from the last
+    /// generate arguments, refreshing the attestation before it
+    /// expires. The minted token is dropped, never printed or
+    /// stored; only the attestation is the point. Failure
+    /// retries on the bounded backoff, then gives up.
+    fn timer_remint(&mut self) {
+        let Some(remint) = self.remint.take() else {
+            return;
+        };
+        let Some(args) = self.last_args.clone() else {
+            return;
+        };
+        if !self.app_window_open() {
+            // Nobody needs a token; do not burn BotGuard runs
+            // (or backoff attempts) for a closed app.
+            self.last_args = None;
+            return;
+        }
+        // The error is dropped with the token: nothing from a
+        // background run is printed, and the next generate
+        // reports its own failure to its caller.
+        match self.attest(&args) {
+            Ok(_token) => match &self.attestation {
+                Some(attestation) => {
+                    self.remint = arm_remint(attestation, now_ms());
+                    if self.remint.is_none() {
+                        self.last_args = None;
+                    }
+                }
+                None => self.last_args = None,
+            },
+            Err(_) => {
+                self.remint = remint_retry(remint.failures, now_ms());
+                if self.remint.is_none() {
+                    self.last_args = None;
+                }
+            }
+        }
+    }
+
+    fn app_window_open(&self) -> bool {
+        use tauri::Manager;
+        self.app
+            .webview_windows()
+            .keys()
+            .any(|label| label.as_str() != WINDOW_LABEL)
     }
 
     fn mint_once(&mut self, args: &GenerateArgs) -> Result<String, String> {
@@ -602,13 +787,7 @@ impl Host {
     /// attestation discards it at once.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn attest(&mut self, args: &GenerateArgs) -> Result<String, String> {
-        use tauri::Manager;
-        let app_windows = self
-            .app
-            .webview_windows()
-            .keys()
-            .filter(|label| label.as_str() != WINDOW_LABEL)
-            .count();
+        let app_windows = usize::from(self.app_window_open());
         if !policy::can_attest(app_windows) {
             return Err("No app window needs a PO token".to_string());
         }
@@ -669,6 +848,7 @@ impl Host {
                 if policy::keep_attestation(expires_at, now_ms()) {
                     self.attestation = Some(Attestation {
                         proxy_url: args.proxy_url.clone(),
+                        started_at_ms: started_at,
                         expires_at_ms: expires_at,
                     });
                     self.attested.store(true, Ordering::Relaxed);
@@ -906,6 +1086,7 @@ mod tests {
     fn attestation(proxy_url: Option<&str>, expires_at_ms: i64) -> Attestation {
         Attestation {
             proxy_url: proxy_url.map(str::to_string),
+            started_at_ms: 0,
             expires_at_ms,
         }
     }
@@ -956,13 +1137,99 @@ mod tests {
 
     #[test]
     fn wake_delay_releases_at_expiry() {
-        assert_eq!(wake_delay_ms(None, 0), None);
+        assert_eq!(wake_delay_ms(None, None, 0), None);
         assert_eq!(
-            wake_delay_ms(Some(&attestation(None, 1_500)), 1_000),
+            wake_delay_ms(Some(&attestation(None, 1_500)), None, 1_000),
             Some(500)
         );
         // Already expired wakes immediately, never negative.
-        assert_eq!(wake_delay_ms(Some(&attestation(None, 900)), 1_000), Some(0));
+        assert_eq!(
+            wake_delay_ms(Some(&attestation(None, 900)), None, 1_000),
+            Some(0)
+        );
+        // The timer re-mint wakes the worker before expiry, and
+        // a backoff retry wakes it with no attestation at all.
+        let remint = Remint {
+            due_at_ms: 1_200,
+            failures: 0,
+        };
+        assert_eq!(
+            wake_delay_ms(Some(&attestation(None, 1_500)), Some(&remint), 1_000),
+            Some(200)
+        );
+        assert_eq!(wake_delay_ms(None, Some(&remint), 1_000), Some(200));
+        assert_eq!(wake_delay_ms(None, Some(&remint), 1_300), Some(0));
+    }
+
+    #[test]
+    fn remint_arms_before_expiry_with_bounded_backoff() {
+        // One hour attested at t=0: margin clamps to 120s.
+        let hour = attestation(None, 3_600_000);
+        assert_eq!(
+            arm_remint(&hour, 0),
+            Some(Remint {
+                due_at_ms: 3_480_000,
+                failures: 0,
+            })
+        );
+        // Ten minutes: a tenth of the lifetime, 60s.
+        assert_eq!(
+            arm_remint(&attestation(None, 600_000), 0).map(|r| r.due_at_ms),
+            Some(540_000)
+        );
+        // Too short, or arming after the due moment, arms nothing.
+        assert_eq!(arm_remint(&attestation(None, 20_000), 0), None);
+        assert_eq!(arm_remint(&hour, 3_480_000), None);
+        // Backoff doubles from 30s and stops after three retries.
+        assert_eq!(
+            remint_retry(0, 1_000),
+            Some(Remint {
+                due_at_ms: 31_000,
+                failures: 1,
+            })
+        );
+        assert_eq!(remint_retry(1, 0).map(|r| r.due_at_ms), Some(60_000));
+        assert_eq!(remint_retry(2, 0).map(|r| r.due_at_ms), Some(120_000));
+        assert_eq!(remint_retry(3, 0), None);
+    }
+
+    #[test]
+    fn wake_action_fires_remint_then_expiry() {
+        let live = attestation(None, 1_500);
+        let first = Remint {
+            due_at_ms: 1_200,
+            failures: 0,
+        };
+        let retry = Remint {
+            due_at_ms: 1_200,
+            failures: 1,
+        };
+        assert_eq!(
+            wake_action(Some(&live), Some(&first), 1_100),
+            WakeAction::Wait
+        );
+        assert_eq!(
+            wake_action(Some(&live), Some(&first), 1_200),
+            WakeAction::Remint
+        );
+        // A first firing missed past expiry discards instead of
+        // re-minting from stale arguments.
+        assert_eq!(
+            wake_action(Some(&live), Some(&first), 1_500),
+            WakeAction::DiscardExpired
+        );
+        // A backoff retry still fires after expiry, and with the
+        // attestation already gone.
+        assert_eq!(
+            wake_action(Some(&live), Some(&retry), 1_500),
+            WakeAction::Remint
+        );
+        assert_eq!(wake_action(None, Some(&retry), 1_200), WakeAction::Remint);
+        assert_eq!(
+            wake_action(Some(&live), None, 1_500),
+            WakeAction::DiscardExpired
+        );
+        assert_eq!(wake_action(None, None, 1_500), WakeAction::Wait);
     }
 
     #[test]

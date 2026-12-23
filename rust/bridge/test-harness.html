@@ -43,6 +43,13 @@
     <span id="check-dist" class="todo">not run</span></li>
   <li>Locale files fetch and parse as text (en-US, id):
     <span id="check-locale" class="todo">not run</span></li>
+  <li>Bundled Invidious instance list fetches (no 404), parses, and
+    holds CORS https entries:
+    <span id="check-instance" class="todo">not run</span></li>
+  <li>Clean load: no CSP violations and no same-origin resource
+    answering 4xx/5xx while the gate ran (the deliberate
+    missing-Shaka import below is excluded by name):
+    <span id="check-clean" class="todo">not run</span></li>
   <li>Real network fetch: one Invidious search on a CORS instance
     from the bundled list:
     <span id="check-fetch" class="todo">not run</span></li>
@@ -66,9 +73,13 @@
 
 <h2>Run the automated gate</h2>
 <p>
-  One tap runs, in order: phone viewport, dist + locales, real
-  Invidious fetch, public Shaka stream, SABR mock, and the player
-  error surface. The extractor and bgutils checks stay manual below
+  One tap runs, in order: phone viewport, dist + locales + instance
+  list, real Invidious fetch, public Shaka stream, SABR mock, the
+  player error surface, and finally the clean-load verdict (CSP /
+  same-origin 404s observed along the way). Every check reports
+  <code>not-run</code>, <code>pass</code>, or <code>fail</code> in the
+  gate JSON; nothing is a pass until it ran. The extractor and
+  bgutils checks stay manual below
   (CDN + real Innertube), and the manual dist-app screenshot item
   above can never be run by this page. Every result lands in the
   checklist, the log, and the machine-readable summary under it
@@ -77,7 +88,7 @@
 </p>
 <button id="run-all" type="button">Run automated gate checks</button>
 <p id="run-all-verdict" aria-live="polite">Not run yet.</p>
-<pre id="gate-json">{"schemaVersion":1,"checks":{},"player":null,"sabr":null}</pre>
+<pre id="gate-json">{"schemaVersion":1,"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"}},"player":null,"sabr":null}</pre>
 
 <h2>Environment</h2>
 <pre id="env">reading...</pre>
@@ -239,14 +250,30 @@ log(`bridge module loaded: createExtractor is ${typeof createExtractor}, ` +
   `window.OpenTubeXBridge is ${typeof window.OpenTubeXBridge}`)
 
 // Machine-readable gate result: the checklist for humans, this for
-// whoever (or whatever) records the run. Starts empty = not run;
-// only a check that actually ran writes an entry.
-const gate = { schemaVersion: 1, checks: {}, player: null, sabr: null }
+// whoever (or whatever) records the run. Every check starts as
+// status "not-run" and only a check that actually ran may change it
+// to "pass" or "fail"; there is no other way to earn a pass here.
+const CHECK_IDS = ['viewport', 'dist', 'locale', 'instance', 'clean',
+  'fetch', 'shaka', 'sabr', 'extractor', 'player-error', 'bgutils']
+const gate = {
+  schemaVersion: 1,
+  checks: Object.fromEntries(CHECK_IDS.map(id => [id, { status: 'not-run' }])),
+  player: null,
+  sabr: null,
+  loadProblems: []
+}
 window.__bridgeGate = gate
 
 function publishGate () {
   gate.updatedAt = new Date().toISOString()
   gate.viewport = { innerWidth, innerHeight, devicePixelRatio }
+  const statuses = CHECK_IDS.map(id => gate.checks[id].status)
+  gate.summary = {
+    pass: statuses.filter(s => s === 'pass').length,
+    fail: statuses.filter(s => s === 'fail').length,
+    notRun: statuses.filter(s => s === 'not-run').length,
+    total: CHECK_IDS.length
+  }
   document.getElementById('gate-json').textContent =
     JSON.stringify(gate, null, 2)
 }
@@ -255,8 +282,56 @@ function setCheck (id, ok, text) {
   const el = document.getElementById(`check-${id}`)
   el.textContent = text ?? (ok ? 'pass (see log)' : 'FAIL (see log)')
   el.className = ok ? 'pass' : 'fail'
-  gate.checks[id] = { ok, detail: el.textContent }
+  gate.checks[id] = {
+    status: ok ? 'pass' : 'fail',
+    ok,
+    detail: el.textContent,
+    at: new Date().toISOString()
+  }
   publishGate()
+}
+
+// Clean-load evidence, collected from page load on: CSP violations,
+// failed resource loads, and same-origin resources answering 4xx/5xx.
+// The player-error check imports ./missing-shaka-player.js on
+// purpose; that one name is excluded, everything else counts.
+const EXPECTED_404 = 'missing-shaka-player.js'
+function noteLoadProblem (kind, detail) {
+  if (detail.includes(EXPECTED_404)) return
+  gate.loadProblems.push({ kind, detail, at: new Date().toISOString() })
+  log(`load problem (${kind}): ${detail}`)
+  publishGate()
+}
+addEventListener('securitypolicyviolation', event => {
+  noteLoadProblem('csp',
+    `${event.violatedDirective} blocked ${event.blockedURI || '(inline)'}`)
+})
+addEventListener('error', event => {
+  const target = event.target
+  if (target && target !== window && target.tagName) {
+    noteLoadProblem('resource-error',
+      `${target.tagName} ${target.src ?? target.href ?? '(no url)'}`)
+  }
+}, true)
+try {
+  new PerformanceObserver(list => {
+    for (const entry of list.getEntries()) {
+      if (entry.responseStatus >= 400 &&
+          entry.name.startsWith(location.origin)) {
+        noteLoadProblem('http-status', `${entry.responseStatus} ${entry.name}`)
+      }
+    }
+  }).observe({ type: 'resource', buffered: true })
+} catch (error) {
+  log(`resource status observer unavailable: ${error.message}; ` +
+    'the clean check then rests on CSP + resource errors only')
+}
+function evaluateClean () {
+  const ok = gate.loadProblems.length === 0
+  setCheck('clean', ok,
+    ok ? 'pass: no CSP violations, no same-origin 4xx/5xx observed'
+       : `FAIL: ${gate.loadProblems.length} load problem(s), see gate JSON`)
+  return ok
 }
 publishGate()
 
@@ -286,7 +361,8 @@ document.getElementById('env-check').addEventListener('click', () => {
   const ok = phoneWidth && noOverflow
   log(`viewport check: phoneWidth(<=480)=${phoneWidth} noOverflow=${noOverflow}`)
   setCheck('viewport', ok,
-    ok ? `pass at ${innerWidth}x${innerHeight}, no horizontal overflow`
+    ok ? `pass at ${innerWidth}x${innerHeight}, no horizontal overflow, ` +
+         `maxTouchPoints=${navigator.maxTouchPoints}`
        : `FAIL: width=${innerWidth} scrollWidth=${document.documentElement.scrollWidth}` +
          ' (run at a phone viewport, e.g. 360x740)')
 })
@@ -339,7 +415,27 @@ document.getElementById('dist').addEventListener('click', async (event) => {
     }
   }
   setCheck('locale', localesOk)
-  const ok = assetsOk && localesOk
+  let instanceOk = false
+  try {
+    const res = await fetchWithTimeout(`${DIST}static/invidious-instances.json`)
+    const list = await res.json()
+    const cors = (Array.isArray(list) ? list : []).filter(entry =>
+      Array.isArray(entry)
+        ? entry[1]?.cors && entry[1]?.api &&
+          typeof entry[1]?.uri === 'string' && entry[1].uri.startsWith('https://')
+        : entry?.cors && typeof entry?.url === 'string' &&
+          entry.url.startsWith('https://')).length
+    log(`instance list: HTTP ${res.status}, ${Array.isArray(list) ? list.length : 'not an array'} ` +
+      `entries, ${cors} CORS https`)
+    instanceOk = res.ok && Array.isArray(list) && list.length > 0 && cors > 0
+    setCheck('instance', instanceOk,
+      instanceOk ? `pass: HTTP ${res.status}, ${list.length} entries, ${cors} CORS https`
+                 : `FAIL: HTTP ${res.status}, CORS https entries=${cors} (see log)`)
+  } catch (error) {
+    logError('instance list', error)
+    setCheck('instance', false)
+  }
+  const ok = assetsOk && localesOk && instanceOk
   verdict.textContent = ok
     ? 'dist + locales: all assets reachable, both locale files fetched. ' +
       'This does not prove the app renders; open the dist app itself.'
@@ -444,6 +540,10 @@ document.getElementById('public-player').addEventListener('click', async (event)
         }
       }
     })
+    // createPlayer resolving means the shipped shaka-player.js
+    // actually loaded and constructed through the bridge.
+    gate.shakaLoaded = true
+    log(`public player: shaka loaded from ${DIST}shaka-player.js`)
     showPlayerStatus('created', {})
     const manifest = 'https://storage.googleapis.com/shaka-demo-assets/angel-one/dash.mpd'
     log(`public player load ${manifest} via ${DIST}shaka-player.js ...`)
@@ -736,31 +836,41 @@ document.getElementById('bgutils').addEventListener('click', async (event) => {
 document.getElementById('run-all').addEventListener('click', async (event) => {
   const button = event.currentTarget
   const verdict = document.getElementById('run-all-verdict')
+  // Each step lists every check its button writes: the dist button
+  // writes dist, then locale, then instance, and run-all must wait
+  // for all three before starting the next step.
   const steps = [
-    ['env-check', 'viewport', 5000],
-    ['dist', 'dist', 60000],
-    ['fetch', 'fetch', 30000],
-    ['public-player', 'shaka', 60000],
-    ['sabr', 'sabr', 15000],
-    ['player', 'player-error', 15000]
+    ['env-check', ['viewport'], 5000],
+    ['dist', ['dist', 'locale', 'instance'], 60000],
+    ['fetch', ['fetch'], 30000],
+    ['public-player', ['shaka'], 60000],
+    ['sabr', ['sabr'], 15000],
+    ['player', ['player-error'], 15000]
   ]
   button.disabled = true
   verdict.textContent = 'Running automated gate checks...'
   verdict.className = ''
   log('run-all: starting automated gate checks')
-  for (const [buttonId, checkId, timeoutMs] of steps) {
-    const before = gate.checks[checkId]
+  for (const [buttonId, checkIds, timeoutMs] of steps) {
+    const before = checkIds.map(id => gate.checks[id])
     document.getElementById(buttonId).click()
     const deadline = Date.now() + timeoutMs
-    while (gate.checks[checkId] === before && Date.now() < deadline) {
+    const pending = () => checkIds.filter((id, i) => gate.checks[id] === before[i])
+    while (pending().length && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 200))
     }
-    if (gate.checks[checkId] === before) {
-      setCheck(checkId, false, `FAIL: no result within ${timeoutMs / 1000}s (run-all)`)
+    for (const id of pending()) {
+      setCheck(id, false, `FAIL: no result within ${timeoutMs / 1000}s (run-all)`)
     }
-    log(`run-all: ${checkId} -> ${gate.checks[checkId].ok ? 'pass' : 'FAIL'}`)
+    for (const id of checkIds) {
+      log(`run-all: ${id} -> ${gate.checks[id].status}`)
+    }
   }
-  const ids = ['viewport', 'dist', 'locale', 'fetch', 'shaka', 'sabr', 'player-error']
+  // Clean-load is judged last, over everything the gate just loaded.
+  evaluateClean()
+  log(`run-all: clean -> ${gate.checks.clean.status}`)
+  const ids = ['viewport', 'dist', 'locale', 'instance', 'clean',
+    'fetch', 'shaka', 'sabr', 'player-error']
   const passed = ids.filter(id => gate.checks[id]?.ok).length
   const ok = passed === ids.length
   verdict.textContent = `automated gate: ${passed}/${ids.length} checks passed. ` +

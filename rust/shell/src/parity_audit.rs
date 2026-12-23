@@ -1,6 +1,8 @@
 //! Desktop-shell parity audit: Electron `src/main` versus this Tauri
 //! shell, first audited at HEAD `67ad864`, refreshed at `b363f29`
-//! (web tabs, SABR ranges/segments, data shell).
+//! (web tabs, SABR ranges/segments, data shell) and `94ccaa8`
+//! (tray preferences, context menu, session/permission/proxy,
+//! power save).
 //!
 //! This module is documentation plus the pure decisions the wiring
 //! uses (`menu_spec`, `tauri_accelerator`, `classify_launch_args`).
@@ -8,12 +10,16 @@
 //!
 //! Headline finding, refreshed: the shell now wires the application
 //! menu, multi-window tab hosts with per-window tab-session
-//! persistence, the tray, system notifications, and classified
+//! persistence, the tray with its preferences (settings read at
+//! startup and on every write, hide-on-close/minimize honored,
+//! `tray_state`/`tray_set_visible`/`tray_toggle` registered),
+//! system notifications, and classified
 //! deep links (first launch and second instance, honoring
 //! `openDeepLinksInNewWindow`). What remains is the long tail:
 //! claiming the `opentubex://` scheme with the OS (packaging),
-//! the context menu, tray preferences and media controls, the
-//! power-save blocker, custom schemes, and the session /
+//! the context menu, tray media controls and selectable icons,
+//! registering the power-save/background-refresh commands that
+//! now exist in `tray.rs`, custom schemes, and the session /
 //! permission / proxy surface. The renderer listens for
 //! `app-menu` and `deep-link`, calls `deep_link_take` on
 //! startup, and persists tab sessions, so a delivered link
@@ -127,38 +133,47 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    incognito/window for in-app links, save/copy image, \
                    external search, and shareable-URL rewriting \
                    (src/main/contextMenu.js, 946 lines).",
-        shell_rust: "No context-menu handling; the webview's native \
-                     menu shows uncustomized.",
+        shell_rust: "No desktop context-menu handling in the shell; \
+                     the webview's native menu shows uncustomized. \
+                     The renderer only handles the mobile link \
+                     context menu (App.vue).",
         status: ParityStatus::Missing,
         next_step: "Tauri has no Electron-style context-menu hook for \
                     arbitrary page content; parity means a renderer-\
                     drawn menu (core context_menu modules) plus \
                     suppressing the native one where the platform \
-                    allows. Exact native parity is not reachable.",
+                    allows. That is renderer work, not tray.rs; \
+                    exact native parity is not reachable.",
     },
     ParityItem {
         area: "Tray, dock, and taskbar media controls",
         electron: "Tray icon/menu with hide-to-tray, dock and Windows \
                    thumbnail-toolbar media buttons (src/main/tray.js, \
                    dockMedia.js).",
-        shell_rust: "Tray icon with tooltip, left-click toggle of \
-                     `main`, and a context menu (main-window submenu \
-                     with Show/Hide and Close, Show/Hide All Windows \
-                     acting on every window, Quit) wired in tray.rs; \
-                     labels are English only. No per-window submenus \
-                     for tab hosts, new-window item, \
-                     hide-on-close/minimize preferences, selectable \
-                     icons, media items, dock, or thumbnail toolbar.",
+        shell_rust: "Tray icon with tooltip, left-click toggle \
+                     (main, else first tab host), and a context menu \
+                     (main-window submenu with Show/Hide and Close, \
+                     Show/Hide All Windows over shell windows only, \
+                     Quit) wired in tray.rs. Preferences are wired: \
+                     useTrayIcon/hideToTrayOnClose/Minimize read at \
+                     startup and on every settings write, hide-on-\
+                     close/minimize honored per window, disabling \
+                     restores hidden windows, and tray_state/\
+                     tray_set_visible/tray_toggle are registered. \
+                     Labels are English only. No per-window submenus \
+                     for tab hosts, new-window item, selectable/\
+                     monochrome icons (SET_TRAY_ICON), media items, \
+                     dock, thumbnail toolbar, or quit confirmation; \
+                     background-refresh and cancel-closing commands \
+                     exist in tray.rs but are not yet registered.",
         status: ParityStatus::Partial,
-        next_step: "Biggest remaining tray gap: hide-to-tray \
-                    preferences (useTrayIcon, hideToTrayOnClose/\
-                    Minimize) read from settings and honored in \
-                    lib.rs on_window_event, plus not creating the \
-                    tray when disabled; that is lib.rs work, tray.rs \
-                    alone cannot intercept close. Per-window \
-                    submenus need menu rebuilds Linux tray cannot \
-                    replace; media/dock/thumbnail need the \
-                    media-session state the renderer owns.",
+        next_step: "Register tray_set_background_refresh and \
+                    tray_cancel_closing in lib.rs and call them \
+                    from the renderer. Per-window submenus need \
+                    menu rebuilds Linux tray cannot replace; \
+                    media/dock/thumbnail need the media-session \
+                    state the renderer owns; selectable icons need \
+                    the SET_TRAY_ICON command plus icon cache.",
     },
     ParityItem {
         area: "System notifications",
@@ -206,14 +221,21 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    blocker per window during playback; DLNA cast \
                    holds prevent-app-suspension (powerSaveBlockerIpc.js, \
                    castIpc.js).",
-        shell_rust: "No command and no OS inhibitor; core \
-                     power_save_blocker_ipc ports the per-window \
-                     state machine, unused by the shell.",
-        status: ParityStatus::Blocked,
-        next_step: "Needs a platform inhibitor per OS (the core state \
-                    machine decides start/stop; something must own \
-                    the actual wake lock). Pick the mechanism before \
-                    wiring; do not fake it with a no-op command.",
+        shell_rust: "One shared OS inhibitor in tray.rs (Linux \
+                     systemd-inhibit, Windows SetThreadExecutionState, \
+                     macOS IOKit assertion; other platforms error), \
+                     held per window label and released when a \
+                     window is destroyed. The renderer commands \
+                     power_save_blocker_start/stop exist in tray.rs \
+                     but are not yet in lib.rs generate_handler!, \
+                     so playback cannot reach them; no cast \
+                     prevent-app-suspension hold.",
+        status: ParityStatus::Partial,
+        next_step: "Register the two commands in lib.rs (sync, main \
+                    thread) and call them from the renderer's \
+                    media coordinator; add the cast hold separately. \
+                    Until registration this is not wired, however \
+                    complete the inhibitor is.",
     },
     ParityItem {
         area: "Custom protocol handlers",
@@ -265,14 +287,24 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    webRequest header/CORS/error hooks, spellchecker \
                    disabled, and an isolated potoken partition \
                    (src/main/index.js, poTokenGenerator.js).",
-        shell_rust: "None of it; the webview runs with platform \
-                     defaults and the CSP from tauri.conf.json.",
+        shell_rust: "None of it at HEAD 94ccaa8: no permission \
+                     handler, no proxy setting applied to the \
+                     webview or shell requests, no fixed user agent, \
+                     no request hooks, no spellchecker switch; the \
+                     webview runs with platform defaults and the \
+                     CSP from tauri.conf.json. The isolated po-token \
+                     window exists, without Electron's partition \
+                     session.",
         status: ParityStatus::Blocked,
         next_step: "Tauri exposes only part of this surface; each hook \
                     needs checking against what the platform webview \
-                    allows. Treat as per-item decisions, not one \
-                    wiring batch, and do not claim Electron's \
-                    permission model carries over.",
+                    allows, and all of it is lib.rs/webview-builder \
+                    work, not tray.rs. Treat as per-item decisions, \
+                    not one wiring batch, and do not claim Electron's \
+                    permission model carries over. Proxy is the \
+                    user-visible one: settings exist in Electron \
+                    (useProxy/proxyHostname/proxyPort) and nothing \
+                    in the shell reads them.",
     },
     ParityItem {
         area: "Datastore and settings data",

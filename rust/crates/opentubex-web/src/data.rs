@@ -54,11 +54,9 @@ pub enum Route {
     Watch {
         id: String,
     },
-    ExternalMedia,
-    ExternalChannel,
-    ExternalPlaylist,
-    ExternalCategory,
-    Twitch,
+    /// External/Twitch page with its query target
+    /// ([`ExternalTarget`]); the query is the route.
+    External(ExternalTarget),
     Hashtag {
         tag: String,
     },
@@ -79,7 +77,26 @@ pub enum Route {
 /// missing parameters, empty segments, and extra segments, where
 /// Vue would match nothing.
 pub fn parse_route(path: &str) -> Option<Route> {
-    let path = path.strip_prefix('#').unwrap_or(path);
+    // External/Twitch routes carry their target in the query
+    // (`?platform=…&id=…`, `?url=…`), so they parse whole.
+    let bare = path.strip_prefix('#').unwrap_or(path);
+    let head = bare
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(bare)
+        .trim_matches('/')
+        .to_ascii_lowercase();
+    if matches!(
+        head.as_str(),
+        "external-media"
+            | "external-channel"
+            | "external-playlist"
+            | "external-category"
+            | "twitch"
+    ) {
+        return parse_external_target(path).map(Route::External);
+    }
+    let path = bare;
     let path = path.split(['?', '#']).next().unwrap_or(path);
     if path.contains("//") {
         return None;
@@ -110,11 +127,6 @@ pub fn parse_route(path: &str) -> Option<Route> {
         (Some("removed-videos"), 1) => Route::RemovedVideos,
         (Some("settings"), 1) | (Some("downloads"), 1) | (Some("about"), 1) => Route::RedirectRoot,
         (Some("settings"), 2) if segments[1].eq_ignore_ascii_case("profile") => Route::RedirectRoot,
-        (Some("external-media"), 1) => Route::ExternalMedia,
-        (Some("external-channel"), 1) => Route::ExternalChannel,
-        (Some("external-playlist"), 1) => Route::ExternalPlaylist,
-        (Some("external-category"), 1) => Route::ExternalCategory,
-        (Some("twitch"), 1) => Route::Twitch,
         (Some("search"), 2) => Route::Search { query: param(1) },
         (Some("playlist"), 2) => Route::Playlist { id: param(1) },
         (Some("channel"), 2) => Route::Channel {
@@ -149,11 +161,7 @@ impl Route {
             Route::Stats => "/stats".to_owned(),
             Route::Notes => "/notes".to_owned(),
             Route::RemovedVideos => "/removed-videos".to_owned(),
-            Route::ExternalMedia => "/external-media".to_owned(),
-            Route::ExternalChannel => "/external-channel".to_owned(),
-            Route::ExternalPlaylist => "/external-playlist".to_owned(),
-            Route::ExternalCategory => "/external-category".to_owned(),
-            Route::Twitch => "/twitch".to_owned(),
+            Route::External(target) => target.to_path(),
             Route::Search { query } => format!("/search/{}", encode(query)),
             Route::Playlist { id } => format!("/playlist/{}", encode(id)),
             Route::Channel { id, tab: None } => format!("/channel/{}", encode(id)),
@@ -3499,7 +3507,7 @@ impl ExternalItem {
     pub fn route_path(&self) -> String {
         ExternalTarget::Media {
             url: self.url.clone(),
-            timestamp_seconds: None,
+            timestamp_ms: None,
         }
         .to_path()
     }
@@ -3719,11 +3727,13 @@ impl ExternalPage {
 /// views read (`route.query.platform`/`id`/`tab`/`url`/
 /// `timestamp`, and TwitchPage's `tab`/`query`), which
 /// [`Route`] itself does not carry.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExternalTarget {
     Media {
         url: String,
-        timestamp_seconds: Option<f64>,
+        /// Start position in milliseconds (`timestamp` query, in
+        /// seconds in the URL); integral so routes stay `Eq`.
+        timestamp_ms: Option<u64>,
     },
     Channel {
         platform: String,
@@ -3752,13 +3762,10 @@ impl ExternalTarget {
     pub fn to_path(&self) -> String {
         let encode = percent_encode;
         match self {
-            Self::Media {
-                url,
-                timestamp_seconds,
-            } => {
+            Self::Media { url, timestamp_ms } => {
                 let mut path = format!("/external-media?url={}", encode(url));
-                if let Some(seconds) = timestamp_seconds.filter(|s| s.is_finite() && *s >= 0.0) {
-                    path.push_str(&format!("&timestamp={seconds}"));
+                if let Some(ms) = timestamp_ms {
+                    path.push_str(&format!("&timestamp={}", *ms as f64 / 1000.0));
                 }
                 path
             }
@@ -3852,9 +3859,10 @@ pub fn parse_external_target(path: &str) -> Option<ExternalTarget> {
             };
             Some(ExternalTarget::Media {
                 url,
-                timestamp_seconds: param("timestamp")
+                timestamp_ms: param("timestamp")
                     .and_then(|value| value.parse::<f64>().ok())
-                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.0),
+                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+                    .map(|seconds| (seconds * 1000.0).round() as u64),
             })
         }
         "/external-channel" => {
@@ -3881,6 +3889,1134 @@ pub fn parse_external_target(path: &str) -> Option<ExternalTarget> {
             query: param("query").unwrap_or_default().trim().to_owned(),
         }),
         _ => None,
+    }
+}
+
+/// One request an external route needs: a plain GET of a public
+/// platform API, or a POST spec (Twitch GraphQL, reusing the
+/// Innertube request shape: URL, headers, JSON body).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExternalRequest {
+    Get(String),
+    Post(InnertubeRequest),
+}
+
+fn platform_display_name(id: &str) -> &str {
+    external_platform(id).map_or(id, |meta| meta.name)
+}
+
+fn not_wired(platform: &str, what: &str) -> String {
+    format!(
+        "{} {what} are not wired in this build yet; the platform \
+         scraper still lives with the shell.",
+        platform_display_name(platform)
+    )
+}
+
+/// Twitch GraphQL POST (`twitchGql` in `src/twitchGql.js`): the
+/// website client reads signed-out data, the TV client the lists
+/// that need no integrity token. No account token here.
+fn twitch_gql_request(query: &str, variables: Value, tv_client: bool) -> ExternalRequest {
+    ExternalRequest::Post(InnertubeRequest {
+        url: "https://gql.twitch.tv/gql".to_owned(),
+        headers: vec![
+            (
+                "Client-ID".to_owned(),
+                if tv_client {
+                    "ue6666qo983tsx6so1t0vnawi233wa"
+                } else {
+                    "kimne78kx3ncx6brgo4mv6wki5h1ko"
+                }
+                .to_owned(),
+            ),
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+        ],
+        body: serde_json::json!({ "query": query, "variables": variables }),
+    })
+}
+
+const TWITCH_CHANNEL_FIELDS: &str =
+    "id login displayName profileImageURL(width: 300) bannerImageURL description followers { totalCount }";
+const TWITCH_VIDEO_FIELDS: &str = "id title publishedAt createdAt lengthSeconds viewCount previewThumbnailURL(width: 640, height: 360) game { displayName slug }";
+const TWITCH_CLIP_FIELDS: &str = "slug title createdAt durationSeconds viewCount thumbnailURL(width: 480, height: 272) game { displayName slug }";
+const TWITCH_STREAM_FIELDS: &str = "id title createdAt viewersCount previewImageURL(width: 640, height: 360) game { displayName slug } archiveVideo { id }";
+const TWITCH_CATEGORY_FIELDS: &str =
+    "slug displayName viewersCount boxArtURL(width: 285, height: 380)";
+
+/// PeerTube `name@host` split, other platforms' hosts excluded
+/// like `peerTubeHost` in peertube.js.
+fn peertube_split(id: &str, media: bool) -> Option<(String, String)> {
+    let hosts: Vec<&str> = external_platforms()
+        .iter()
+        .flat_map(|meta| meta.domains.iter().copied())
+        .collect();
+    opentubex_core::peertube::split_id(
+        id,
+        if media {
+            opentubex_core::peertube::is_media_id
+        } else {
+            opentubex_core::peertube::is_name
+        },
+        &hosts,
+    )
+}
+
+/// The requests that load one external target, in answer order
+/// for [`external_document`]. Media needs none: its page renders
+/// from the URL until the shell supplies playback. Platforms
+/// whose scrapers need the shell session (SoundCloud, Odysee,
+/// Rumble, Bilibili) answer an honest error instead of an empty
+/// page pretending to have loaded.
+pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRequest>, String> {
+    use opentubex_core::dailymotion as dm;
+    let get = |url: String| ExternalRequest::Get(url);
+    match target {
+        ExternalTarget::Media { .. } => Ok(Vec::new()),
+        ExternalTarget::Channel { platform, id, tab } => {
+            let tab = tab.as_deref().unwrap_or("videos");
+            match platform.as_str() {
+                "mediaccc" => crate::screens::external::mediaccc_conference_url(id)
+                    .map(|url| vec![get(url)])
+                    .ok_or_else(|| format!("\"{id}\" is not a media.ccc.de conference.")),
+                "dailymotion" => {
+                    let channel = dm::channel_request(id);
+                    let page = dm::user_page_request(id, tab, None);
+                    match (channel, page) {
+                        (Some(channel), Some(page)) => {
+                            Ok(vec![get(channel.url()), get(page.url())])
+                        }
+                        _ => Err(format!("\"{id}\" is not a Dailymotion user.")),
+                    }
+                }
+                "peertube" => {
+                    let (name, host) = peertube_split(id, false)
+                        .ok_or_else(|| format!("\"{id}\" is not a PeerTube channel."))?;
+                    let base = format!(
+                        "https://{host}/api/v1/video-channels/{}",
+                        percent_encode(&name)
+                    );
+                    let page = match tab {
+                        "playlists" => format!("{base}/video-playlists?start=0&count=20"),
+                        _ => format!("{base}/videos?start=0&count=20&sort=-publishedAt"),
+                    };
+                    Ok(vec![get(base), get(page)])
+                }
+                "twitch" => {
+                    // `userVariables` in twitch.js: numeric IDs by
+                    // id, `@login`/logins by login.
+                    let variables = if !id.starts_with('@')
+                        && !id.is_empty()
+                        && id.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        serde_json::json!({ "id": id })
+                    } else if let Some(login) = crate::screens::external::twitch_channel_login(id) {
+                        serde_json::json!({ "login": login })
+                    } else {
+                        return Err(format!("\"{id}\" is not a Twitch channel."));
+                    };
+                    let fields = if tab == "clips" {
+                        format!(
+                            "clips(first: 30, criteria: {{ period: ALL_TIME, sort: VIEWS_DESC }}) \
+                             {{ edges {{ node {{ {TWITCH_CLIP_FIELDS} }} }} }}"
+                        )
+                    } else {
+                        format!(
+                            "stream {{ {TWITCH_STREAM_FIELDS} }} \
+                             videos(first: 30, sort: TIME) \
+                             {{ edges {{ node {{ {TWITCH_VIDEO_FIELDS} }} }} }}"
+                        )
+                    };
+                    Ok(vec![twitch_gql_request(
+                        &format!(
+                            "query($id: ID, $login: String) {{ user(id: $id, login: $login) \
+                             {{ {TWITCH_CHANNEL_FIELDS} {fields} }} }}"
+                        ),
+                        variables,
+                        true,
+                    )])
+                }
+                other => Err(not_wired(other, "channels")),
+            }
+        }
+        ExternalTarget::Playlist { platform, id } => match platform.as_str() {
+            "dailymotion" => dm::playlist_requests(id, None)
+                .and_then(|(playlist, page)| page.map(|page| (playlist, page)))
+                .map(|(playlist, page)| vec![get(playlist.url()), get(page.url())])
+                .ok_or_else(|| format!("\"{id}\" is not a Dailymotion playlist.")),
+            "peertube" => {
+                let (key, host) = peertube_split(id, true)
+                    .ok_or_else(|| format!("\"{id}\" is not a PeerTube playlist."))?;
+                let base = format!(
+                    "https://{host}/api/v1/video-playlists/{}",
+                    percent_encode(&key)
+                );
+                Ok(vec![
+                    get(base.clone()),
+                    get(format!("{base}/videos?start=0&count=20")),
+                ])
+            }
+            "twitch" | "mediaccc" => Err(format!(
+                "{} has no playlists.",
+                platform_display_name(platform)
+            )),
+            other => Err(not_wired(other, "playlists")),
+        },
+        ExternalTarget::Category { platform, id, tab } => {
+            if platform != "twitch" {
+                return Err(not_wired(platform, "categories"));
+            }
+            let tab = tab.as_deref().unwrap_or("live");
+            let list = match tab {
+                "videos" => format!(
+                    "videos(first: 30, sort: TIME) {{ edges {{ node \
+                     {{ {TWITCH_VIDEO_FIELDS} owner {{ id login displayName profileImageURL(width: 70) }} }} }} }}"
+                ),
+                "clips" => format!(
+                    "clips(first: 30, criteria: {{ period: ALL_TIME, sort: VIEWS_DESC }}) \
+                     {{ edges {{ node {{ {TWITCH_CLIP_FIELDS} \
+                     broadcaster {{ id login displayName profileImageURL(width: 70) }} }} }} }}"
+                ),
+                _ => format!(
+                    "streams(first: 30) {{ edges {{ node {{ {TWITCH_STREAM_FIELDS} \
+                     broadcaster {{ id login displayName profileImageURL(width: 70) }} }} }} }}"
+                ),
+            };
+            Ok(vec![twitch_gql_request(
+                &format!(
+                    "query($slug: String!) {{ game(slug: $slug) \
+                     {{ {TWITCH_CATEGORY_FIELDS} description followersCount {list} }} }}"
+                ),
+                serde_json::json!({ "slug": id }),
+                true,
+            )])
+        }
+        ExternalTarget::Twitch { query, .. } => {
+            if query.trim().is_empty() {
+                Ok(vec![
+                    twitch_gql_request(
+                        &format!(
+                            "query {{ streams(first: 30) {{ edges {{ node \
+                             {{ {TWITCH_STREAM_FIELDS} broadcaster \
+                             {{ id login displayName profileImageURL(width: 70) }} }} }} }} }}"
+                        ),
+                        serde_json::json!({}),
+                        true,
+                    ),
+                    twitch_gql_request(
+                        &format!(
+                            "query {{ games(first: 100) {{ edges {{ node \
+                             {{ {TWITCH_CATEGORY_FIELDS} }} }} }} }}"
+                        ),
+                        serde_json::json!({}),
+                        false,
+                    ),
+                ])
+            } else {
+                Ok(vec![twitch_gql_request(
+                    &format!(
+                        "query($query: String!) {{ searchFor(userQuery: $query, \
+                         platform: \"web\", target: {{ index: VOD, limit: 20 }}) \
+                         {{ videos {{ items {{ {TWITCH_VIDEO_FIELDS} \
+                         owner {{ id login displayName profileImageURL(width: 70) }} }} }} }} }}"
+                    ),
+                    serde_json::json!({ "query": query.trim() }),
+                    true,
+                )])
+            }
+        }
+    }
+}
+
+fn ext_value(pairs: Vec<(&str, Value)>) -> Value {
+    Value::Object(
+        pairs
+            .into_iter()
+            .filter(|(_, value)| !value.is_null())
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    )
+}
+
+fn opt_text(value: Option<String>) -> Value {
+    value.map_or(Value::Null, Value::String)
+}
+
+fn opt_count(value: Option<f64>) -> Value {
+    value.map_or(Value::Null, |n| serde_json::json!(n))
+}
+
+/// Dailymotion answers through the core parsers, flattened to
+/// the platform document shape the screens read.
+fn dailymotion_owner(doc: &Value) -> opentubex_core::dailymotion::OwnerData<'_> {
+    opentubex_core::dailymotion::OwnerData {
+        owner: doc.get("owner").and_then(Value::as_str),
+        screenname: doc.get("owner.screenname").and_then(Value::as_str),
+        username: doc.get("owner.username").and_then(Value::as_str),
+        avatar_80_url: doc.get("owner.avatar_80_url").and_then(Value::as_str),
+    }
+}
+
+fn dailymotion_item(doc: &Value, now_ms: i64) -> Option<Value> {
+    use opentubex_core::dailymotion as dm;
+    let item = dm::parse_video(
+        Some(&dm::VideoData {
+            id: doc.get("id").and_then(Value::as_str),
+            title: doc.get("title").and_then(Value::as_str),
+            owner: dailymotion_owner(doc),
+            thumbnail_360_url: doc.get("thumbnail_360_url").and_then(Value::as_str),
+            created_time: doc.get("created_time").and_then(Value::as_f64),
+            start_time: doc.get("start_time").and_then(Value::as_f64),
+            duration: doc.get("duration").and_then(Value::as_f64),
+            views_total: doc.get("views_total").and_then(Value::as_f64),
+            mode: doc.get("mode").and_then(Value::as_str),
+            onair: doc.get("onair").and_then(Value::as_bool),
+            private: doc.get("private").and_then(Value::as_bool),
+            published: doc.get("published").and_then(Value::as_bool),
+        }),
+        now_ms as f64,
+    )?;
+    Some(ext_value(vec![
+        ("platform", Value::String("dailymotion".into())),
+        ("id", Value::String(item.id)),
+        ("url", Value::String(item.url)),
+        ("title", Value::String(item.title)),
+        ("author", Value::String(item.author)),
+        ("channelId", Value::String(item.channel_id)),
+        ("authorAvatar", opt_text(item.author_avatar)),
+        ("thumbnail", Value::String(item.thumbnail)),
+        ("published", opt_count(item.published)),
+        ("duration", opt_count(item.duration)),
+        ("viewCount", opt_count(item.view_count)),
+        ("isLive", Value::Bool(item.is_live)),
+    ]))
+}
+
+fn dailymotion_playlist_item(doc: &Value) -> Option<Value> {
+    let playlist = dailymotion_playlist(doc)?;
+    Some(ext_value(vec![
+        ("platform", Value::String("dailymotion".into())),
+        ("id", playlist.get("id").cloned().unwrap_or(Value::Null)),
+        ("url", playlist.get("url").cloned().unwrap_or(Value::Null)),
+        (
+            "title",
+            playlist.get("title").cloned().unwrap_or(Value::Null),
+        ),
+        (
+            "author",
+            playlist.get("author").cloned().unwrap_or(Value::Null),
+        ),
+        (
+            "channelId",
+            playlist.get("channelId").cloned().unwrap_or(Value::Null),
+        ),
+        (
+            "thumbnail",
+            playlist.get("thumbnail").cloned().unwrap_or(Value::Null),
+        ),
+    ]))
+}
+
+fn dailymotion_playlist(doc: &Value) -> Option<Value> {
+    use opentubex_core::dailymotion as dm;
+    let playlist = dm::parse_playlist(Some(&dm::PlaylistData {
+        id: doc.get("id").and_then(Value::as_str),
+        name: doc.get("name").and_then(Value::as_str),
+        owner: dailymotion_owner(doc),
+        thumbnail_360_url: doc.get("thumbnail_360_url").and_then(Value::as_str),
+        videos_total: doc.get("videos_total").and_then(Value::as_f64),
+        private: doc.get("private").and_then(Value::as_bool),
+    }))?;
+    Some(ext_value(vec![
+        ("platform", Value::String("dailymotion".into())),
+        ("id", Value::String(playlist.id)),
+        ("url", Value::String(playlist.url)),
+        ("title", Value::String(playlist.title)),
+        ("author", Value::String(playlist.author)),
+        ("channelId", Value::String(playlist.channel_id)),
+        ("authorAvatar", opt_text(playlist.author_avatar)),
+        ("thumbnail", Value::String(playlist.thumbnail)),
+        ("itemCount", opt_count(playlist.item_count)),
+    ]))
+}
+
+fn dailymotion_list(doc: &Value) -> Vec<Value> {
+    doc.get("list")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// PeerTube answers (`parseChannel`/`parseVideo`/`parsePlaylist`
+/// in peertube.js, reduced to the fields the screens show).
+fn peertube_image(doc: &Value, host: &str) -> String {
+    let pick = |value: Option<&Value>| -> String {
+        let Some(value) = value else {
+            return String::new();
+        };
+        for key in ["fileUrl", "url"] {
+            let url = external_https(value, key);
+            if !url.is_empty() {
+                return url;
+            }
+        }
+        match value.get("path").and_then(Value::as_str) {
+            Some(path) if path.starts_with('/') => format!("https://{host}{path}"),
+            _ => String::new(),
+        }
+    };
+    for key in ["avatars", "banners", "thumbnails"] {
+        if let Some(first) = doc
+            .get(key)
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+        {
+            let url = pick(Some(first));
+            if !url.is_empty() {
+                return url;
+            }
+        }
+    }
+    for key in ["avatar", "banner", "previewUrl", "thumbnailUrl"] {
+        let url = external_https(doc, key);
+        if !url.is_empty() {
+            return url;
+        }
+        if let Some(path) = doc
+            .get(format!("{}Path", key.trim_end_matches("Url")))
+            .and_then(Value::as_str)
+            .filter(|path| path.starts_with('/'))
+        {
+            return format!("https://{host}{path}");
+        }
+    }
+    String::new()
+}
+
+fn peertube_channel_id(doc: &Value) -> String {
+    match (
+        doc.get("name").and_then(Value::as_str),
+        doc.get("host").and_then(Value::as_str),
+    ) {
+        (Some(name), Some(host)) => peertube_split(&format!("{name}@{host}"), false)
+            .map(|(name, host)| format!("{name}@{host}"))
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn peertube_item(doc: &Value, host: &str) -> Option<Value> {
+    if doc
+        .get("privacy")
+        .and_then(|privacy| privacy.get("id"))
+        .and_then(Value::as_i64)
+        .is_some_and(|id| id != 1)
+    {
+        return None;
+    }
+    let uuid = external_text(doc, "uuid");
+    let short = external_text(doc, "shortUUID");
+    let id = if opentubex_core::peertube::is_uuid(&uuid) {
+        uuid.clone()
+    } else if opentubex_core::peertube::is_short_uuid(&short) {
+        short.clone()
+    } else {
+        return None;
+    };
+    let channel = doc.get("channel").cloned().unwrap_or(Value::Null);
+    let author = {
+        let name = external_text(&channel, "displayName");
+        if name.is_empty() {
+            doc.get("account")
+                .map(|account| external_text(account, "displayName"))
+                .unwrap_or_default()
+        } else {
+            name
+        }
+    };
+    let url = {
+        let url = external_https(doc, "url");
+        if url.is_empty() {
+            format!(
+                "https://{host}/w/{}",
+                if short.is_empty() { &uuid } else { &short }
+            )
+        } else {
+            url
+        }
+    };
+    let published = ["originallyPublishedAt", "publishedAt"]
+        .iter()
+        .find_map(|key| {
+            opentubex_core::platform_normalize::date_timestamp(doc.get(key).and_then(Value::as_str))
+        });
+    Some(ext_value(vec![
+        ("platform", Value::String("peertube".into())),
+        ("id", Value::String(id)),
+        ("url", Value::String(url)),
+        (
+            "title",
+            Value::String({
+                let title = external_text(doc, "name");
+                if title.is_empty() {
+                    author.clone()
+                } else {
+                    title
+                }
+            }),
+        ),
+        ("author", Value::String(author)),
+        ("channelId", Value::String(peertube_channel_id(&channel))),
+        ("thumbnail", Value::String(peertube_image(doc, host))),
+        (
+            "published",
+            published.map_or(Value::Null, |ms| serde_json::json!(ms)),
+        ),
+        (
+            "duration",
+            if external_flag(doc, "isLive") {
+                Value::Null
+            } else {
+                opt_count(external_count(doc, "duration"))
+            },
+        ),
+        ("viewCount", opt_count(external_count(doc, "views"))),
+        ("isLive", Value::Bool(external_flag(doc, "isLive"))),
+    ]))
+}
+
+fn peertube_playlist_value(doc: &Value, host: &str, opened_id: &str) -> Option<Value> {
+    let uuid = external_text(doc, "uuid");
+    let short = external_text(doc, "shortUUID");
+    if !opentubex_core::peertube::is_uuid(&uuid) && !opentubex_core::peertube::is_short_uuid(&short)
+    {
+        return None;
+    }
+    let channel = doc.get("videoChannel").cloned().unwrap_or(Value::Null);
+    let author = {
+        let name = external_text(&channel, "displayName");
+        if name.is_empty() {
+            doc.get("ownerAccount")
+                .map(|account| external_text(account, "displayName"))
+                .unwrap_or_default()
+        } else {
+            name
+        }
+    };
+    let url = {
+        let url = external_https(doc, "url");
+        if url.is_empty() {
+            format!(
+                "https://{host}/w/p/{}",
+                if short.is_empty() { &uuid } else { &short }
+            )
+        } else {
+            url
+        }
+    };
+    Some(ext_value(vec![
+        ("platform", Value::String("peertube".into())),
+        ("id", Value::String(opened_id.to_owned())),
+        ("url", Value::String(url)),
+        ("title", Value::String(external_text(doc, "displayName"))),
+        ("author", Value::String(author)),
+        ("channelId", Value::String(peertube_channel_id(&channel))),
+        ("thumbnail", Value::String(peertube_image(doc, host))),
+        ("itemCount", opt_count(external_count(doc, "videosLength"))),
+    ]))
+}
+
+fn peertube_list(doc: &Value) -> Vec<Value> {
+    doc.get("data")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Twitch GraphQL answers (`toPlatformChannel`/`parseTwitchUser`
+/// and friends in twitch.js/twitchFollows.js).
+fn twitch_data(doc: &Value) -> Result<&Value, String> {
+    if let Some(data) = doc.get("data").filter(|data| !data.is_null()) {
+        return Ok(data);
+    }
+    let message = doc
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(|errors| errors.first())
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("Twitch returned no data");
+    Err(message.to_owned())
+}
+
+fn twitch_login(user: &Value) -> Option<String> {
+    let login = external_text(user, "login").to_ascii_lowercase();
+    (!login.is_empty()
+        && login.len() <= 25
+        && login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    .then_some(login)
+}
+
+fn twitch_channel_value(user: &Value) -> Option<Value> {
+    let id = external_text(user, "id");
+    let login = twitch_login(user)?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let name = {
+        let name = external_text(user, "displayName");
+        if name.is_empty() {
+            login.clone()
+        } else {
+            name
+        }
+    };
+    Some(ext_value(vec![
+        ("platform", Value::String("twitch".into())),
+        ("id", Value::String(id)),
+        ("name", Value::String(name)),
+        (
+            "url",
+            Value::String(format!("https://www.twitch.tv/{login}")),
+        ),
+        (
+            "avatar",
+            Value::String(external_https(user, "profileImageURL")),
+        ),
+        (
+            "banner",
+            Value::String(external_https(user, "bannerImageURL")),
+        ),
+        (
+            "description",
+            Value::String(external_text(user, "description")),
+        ),
+        (
+            "followerCount",
+            opt_count(
+                user.get("followers")
+                    .and_then(|followers| followers.get("totalCount"))
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite() && *n >= 0.0),
+            ),
+        ),
+    ]))
+}
+
+fn twitch_game(doc: &Value) -> (String, String) {
+    match doc.get("game") {
+        Some(game) => (
+            external_text(game, "displayName"),
+            external_text(game, "slug"),
+        ),
+        None => (String::new(), String::new()),
+    }
+}
+
+fn twitch_date(doc: &Value, keys: &[&str]) -> Value {
+    keys.iter()
+        .find_map(|key| {
+            opentubex_core::platform_normalize::date_timestamp(doc.get(key).and_then(Value::as_str))
+        })
+        .map_or(Value::Null, |ms| serde_json::json!(ms))
+}
+
+fn twitch_stream_item(node: &Value, channel: &Value) -> Option<Value> {
+    let login = twitch_login(channel)?;
+    let (category, category_id) = twitch_game(node);
+    Some(ext_value(vec![
+        ("platform", Value::String("twitch".into())),
+        ("id", Value::String(external_text(node, "id"))),
+        (
+            "url",
+            Value::String(format!("https://www.twitch.tv/{login}")),
+        ),
+        (
+            "title",
+            Value::String({
+                let title = external_text(node, "title");
+                if title.is_empty() {
+                    external_text(channel, "displayName")
+                } else {
+                    title
+                }
+            }),
+        ),
+        (
+            "author",
+            Value::String(external_text(channel, "displayName")),
+        ),
+        ("channelId", Value::String(external_text(channel, "id"))),
+        (
+            "authorAvatar",
+            Value::String(external_https(channel, "profileImageURL")),
+        ),
+        (
+            "thumbnail",
+            Value::String(external_https(node, "previewImageURL")),
+        ),
+        ("published", twitch_date(node, &["createdAt"])),
+        ("viewCount", opt_count(external_count(node, "viewersCount"))),
+        ("isLive", Value::Bool(true)),
+        ("category", Value::String(category)),
+        ("categoryId", Value::String(category_id)),
+    ]))
+}
+
+fn twitch_video_item(node: &Value, channel: &Value) -> Option<Value> {
+    let id = external_text(node, "id");
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (category, category_id) = twitch_game(node);
+    Some(ext_value(vec![
+        ("platform", Value::String("twitch".into())),
+        ("id", Value::String(id.clone())),
+        (
+            "url",
+            Value::String(format!("https://www.twitch.tv/videos/{id}")),
+        ),
+        (
+            "title",
+            Value::String({
+                let title = external_text(node, "title");
+                if title.is_empty() {
+                    external_text(channel, "displayName")
+                } else {
+                    title
+                }
+            }),
+        ),
+        (
+            "author",
+            Value::String(external_text(channel, "displayName")),
+        ),
+        ("channelId", Value::String(external_text(channel, "id"))),
+        (
+            "authorAvatar",
+            Value::String(external_https(channel, "profileImageURL")),
+        ),
+        (
+            "thumbnail",
+            Value::String(external_https(node, "previewThumbnailURL")),
+        ),
+        (
+            "published",
+            twitch_date(node, &["publishedAt", "createdAt"]),
+        ),
+        ("duration", opt_count(external_count(node, "lengthSeconds"))),
+        ("viewCount", opt_count(external_count(node, "viewCount"))),
+        ("category", Value::String(category)),
+        ("categoryId", Value::String(category_id)),
+    ]))
+}
+
+fn twitch_clip_item(node: &Value, channel: &Value) -> Option<Value> {
+    let slug = external_text(node, "slug");
+    let login = twitch_login(channel)?;
+    if slug.is_empty() {
+        return None;
+    }
+    let (category, category_id) = twitch_game(node);
+    Some(ext_value(vec![
+        ("platform", Value::String("twitch".into())),
+        ("id", Value::String(slug.clone())),
+        (
+            "url",
+            Value::String(format!("https://www.twitch.tv/{login}/clip/{slug}")),
+        ),
+        (
+            "title",
+            Value::String({
+                let title = external_text(node, "title");
+                if title.is_empty() {
+                    external_text(channel, "displayName")
+                } else {
+                    title
+                }
+            }),
+        ),
+        (
+            "author",
+            Value::String(external_text(channel, "displayName")),
+        ),
+        ("channelId", Value::String(external_text(channel, "id"))),
+        (
+            "authorAvatar",
+            Value::String(external_https(channel, "profileImageURL")),
+        ),
+        (
+            "thumbnail",
+            Value::String(external_https(node, "thumbnailURL")),
+        ),
+        ("published", twitch_date(node, &["createdAt"])),
+        (
+            "duration",
+            opt_count(external_count(node, "durationSeconds")),
+        ),
+        ("viewCount", opt_count(external_count(node, "viewCount"))),
+        ("category", Value::String(category)),
+        ("categoryId", Value::String(category_id)),
+    ]))
+}
+
+fn twitch_category_value(game: &Value) -> Option<Value> {
+    let slug = external_text(game, "slug");
+    if slug.is_empty() {
+        return None;
+    }
+    Some(ext_value(vec![
+        ("platform", Value::String("twitch".into())),
+        ("id", Value::String(slug.clone())),
+        (
+            "name",
+            Value::String({
+                let name = external_text(game, "displayName");
+                if name.is_empty() {
+                    slug.clone()
+                } else {
+                    name
+                }
+            }),
+        ),
+        (
+            "url",
+            Value::String(format!("https://www.twitch.tv/directory/category/{slug}")),
+        ),
+        (
+            "thumbnail",
+            Value::String(external_https(game, "boxArtURL")),
+        ),
+        (
+            "viewerCount",
+            opt_count(external_count(game, "viewersCount")),
+        ),
+        (
+            "followerCount",
+            opt_count(external_count(game, "followersCount")),
+        ),
+        (
+            "description",
+            Value::String(external_text(game, "description")),
+        ),
+    ]))
+}
+
+fn gql_nodes(connection: Option<&Value>) -> Vec<Value> {
+    connection
+        .and_then(|connection| connection.get("edges"))
+        .and_then(Value::as_array)
+        .map(|edges| {
+            edges
+                .iter()
+                .filter_map(|edge| edge.get("node").cloned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Folds the answers of [`external_fetch_requests`] into one
+/// platform document (`{channel|playlist|category, items,
+/// categories}`) the external screens render. A missing channel,
+/// playlist, or category is an error naming it, never an empty
+/// page; a list that failed inside Twitch's answer errors too,
+/// like twitch.js, so Retry can load it again.
+pub fn external_document(
+    target: &ExternalTarget,
+    docs: &[Value],
+    now_ms: i64,
+) -> Result<Value, String> {
+    let doc = |index: usize| docs.get(index).cloned().unwrap_or(Value::Null);
+    match target {
+        ExternalTarget::Media { .. } => Ok(serde_json::json!({ "items": [] })),
+        ExternalTarget::Channel { platform, id, tab } => {
+            let tab = tab.as_deref().unwrap_or("videos");
+            match platform.as_str() {
+                "mediaccc" => {
+                    let (channel, items) =
+                        crate::screens::external::mediaccc_conference_from_value(&doc(0))
+                            .ok_or_else(|| {
+                                format!("media.ccc.de returned no conference \"{id}\".")
+                            })?;
+                    Ok(serde_json::json!({
+                        "channel": {
+                            "platform": channel.platform, "id": channel.id,
+                            "name": channel.name, "url": channel.url,
+                            "avatar": channel.avatar,
+                            "description": channel.description,
+                        },
+                        "items": items.iter().map(|item| serde_json::json!({
+                            "platform": item.platform, "id": item.id, "url": item.url,
+                            "title": item.title, "author": item.author,
+                            "channelId": item.channel_id, "thumbnail": item.thumbnail,
+                            "published": item.published, "duration": item.duration,
+                            "viewCount": item.view_count, "isLive": item.is_live,
+                        })).collect::<Vec<_>>(),
+                    }))
+                }
+                "dailymotion" => {
+                    use opentubex_core::dailymotion as dm;
+                    let user = doc(0);
+                    let channel = dm::parse_user(Some(&dm::UserData {
+                        id: user.get("id").and_then(Value::as_str),
+                        username: user.get("username").and_then(Value::as_str),
+                        screenname: user.get("screenname").and_then(Value::as_str),
+                        avatar_360_url: user.get("avatar_360_url").and_then(Value::as_str),
+                        cover_url: user.get("cover_url").and_then(Value::as_str),
+                        description: user.get("description").and_then(Value::as_str),
+                        followers_total: user.get("followers_total").and_then(Value::as_f64),
+                        status: match user.get("status") {
+                            None => None,
+                            Some(value) => Some(value.as_str().unwrap_or("")),
+                        },
+                    }))
+                    .ok_or_else(|| format!("Dailymotion returned no user \"{id}\"."))?;
+                    let items: Vec<Value> = dailymotion_list(&doc(1))
+                        .iter()
+                        .filter_map(|entry| {
+                            if tab == "playlists" {
+                                dailymotion_playlist_item(entry)
+                            } else {
+                                dailymotion_item(entry, now_ms)
+                            }
+                        })
+                        .collect();
+                    Ok(serde_json::json!({
+                        "channel": ext_value(vec![
+                            ("platform", Value::String("dailymotion".into())),
+                            ("id", Value::String(channel.id)),
+                            ("name", Value::String(channel.name)),
+                            ("url", Value::String(channel.url)),
+                            ("avatar", opt_text(channel.avatar)),
+                            ("banner", opt_text(channel.banner)),
+                            ("description", opt_text(channel.description)),
+                            ("followerCount", opt_count(channel.follower_count)),
+                        ]),
+                        "items": items,
+                    }))
+                }
+                "peertube" => {
+                    let (name, host) = peertube_split(id, false)
+                        .ok_or_else(|| format!("\"{id}\" is not a PeerTube channel."))?;
+                    let channel_doc = doc(0);
+                    if !channel_doc.is_object() {
+                        return Err(format!("PeerTube returned no channel \"{id}\"."));
+                    }
+                    let channel = ext_value(vec![
+                        ("platform", Value::String("peertube".into())),
+                        ("id", Value::String(id.clone())),
+                        (
+                            "name",
+                            Value::String({
+                                let name_text = external_text(&channel_doc, "displayName");
+                                if name_text.is_empty() {
+                                    name
+                                } else {
+                                    name_text
+                                }
+                            }),
+                        ),
+                        (
+                            "url",
+                            Value::String({
+                                let url = external_https(&channel_doc, "url");
+                                if url.is_empty() {
+                                    format!(
+                                        "https://{host}/c/{}",
+                                        percent_encode(id.split('@').next().unwrap_or(id))
+                                    )
+                                } else {
+                                    url
+                                }
+                            }),
+                        ),
+                        ("avatar", Value::String(peertube_image(&channel_doc, &host))),
+                        (
+                            "description",
+                            Value::String(external_text(&channel_doc, "description")),
+                        ),
+                        (
+                            "followerCount",
+                            opt_count(external_count(&channel_doc, "followersCount")),
+                        ),
+                    ]);
+                    let items: Vec<Value> = peertube_list(&doc(1))
+                        .iter()
+                        .filter_map(|entry| {
+                            if tab == "playlists" {
+                                let opened =
+                                    format!("{}@{host}", external_text(entry, "shortUUID"));
+                                peertube_playlist_value(entry, &host, &opened).map(|playlist| {
+                                    ext_value(vec![
+                                        ("platform", Value::String("peertube".into())),
+                                        ("id", playlist["id"].clone()),
+                                        ("url", playlist["url"].clone()),
+                                        ("title", playlist["title"].clone()),
+                                        ("author", playlist["author"].clone()),
+                                        ("channelId", playlist["channelId"].clone()),
+                                        ("thumbnail", playlist["thumbnail"].clone()),
+                                    ])
+                                })
+                            } else {
+                                peertube_item(entry, &host)
+                            }
+                        })
+                        .collect();
+                    Ok(serde_json::json!({ "channel": channel, "items": items }))
+                }
+                "twitch" => {
+                    let data = twitch_data(&doc(0))?.clone();
+                    let user = data.get("user").cloned().unwrap_or(Value::Null);
+                    let channel = twitch_channel_value(&user)
+                        .ok_or_else(|| format!("Twitch returned no channel \"{id}\"."))?;
+                    let field = if tab == "clips" { "clips" } else { "videos" };
+                    if user.get(field).and_then(|list| list.get("edges")).is_none() {
+                        return Err(format!("Twitch returned no {field}"));
+                    }
+                    let mut items = Vec::new();
+                    if tab != "clips" {
+                        if let Some(stream) = user.get("stream").filter(|s| !s.is_null()) {
+                            let archive = stream
+                                .get("archiveVideo")
+                                .and_then(|video| video.get("id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            if let Some(item) = twitch_stream_item(stream, &user) {
+                                items.push(item);
+                            }
+                            items.extend(
+                                gql_nodes(user.get("videos"))
+                                    .iter()
+                                    .filter(|node| external_text(node, "id") != archive)
+                                    .filter_map(|node| twitch_video_item(node, &user)),
+                            );
+                        } else {
+                            items.extend(
+                                gql_nodes(user.get("videos"))
+                                    .iter()
+                                    .filter_map(|node| twitch_video_item(node, &user)),
+                            );
+                        }
+                    } else {
+                        items.extend(
+                            gql_nodes(user.get("clips"))
+                                .iter()
+                                .filter_map(|node| twitch_clip_item(node, &user)),
+                        );
+                    }
+                    Ok(serde_json::json!({ "channel": channel, "items": items }))
+                }
+                other => Err(not_wired(other, "channels")),
+            }
+        }
+        ExternalTarget::Playlist { platform, id } => match platform.as_str() {
+            "dailymotion" => {
+                let playlist = dailymotion_playlist(&doc(0))
+                    .ok_or_else(|| format!("Dailymotion returned no playlist \"{id}\"."))?;
+                let items: Vec<Value> = dailymotion_list(&doc(1))
+                    .iter()
+                    .filter_map(|entry| dailymotion_item(entry, now_ms))
+                    .collect();
+                Ok(serde_json::json!({ "playlist": playlist, "items": items }))
+            }
+            "peertube" => {
+                let (_, host) = peertube_split(id, true)
+                    .ok_or_else(|| format!("\"{id}\" is not a PeerTube playlist."))?;
+                let playlist = peertube_playlist_value(&doc(0), &host, id)
+                    .ok_or_else(|| format!("PeerTube returned no playlist \"{id}\"."))?;
+                let items: Vec<Value> = peertube_list(&doc(1))
+                    .iter()
+                    .filter_map(|entry| {
+                        entry
+                            .get("video")
+                            .and_then(|video| peertube_item(video, &host))
+                    })
+                    .collect();
+                Ok(serde_json::json!({ "playlist": playlist, "items": items }))
+            }
+            other => Err(not_wired(other, "playlists")),
+        },
+        ExternalTarget::Category { platform, id, tab } => {
+            if platform != "twitch" {
+                return Err(not_wired(platform, "categories"));
+            }
+            let data = twitch_data(&doc(0))?.clone();
+            let game = data.get("game").cloned().unwrap_or(Value::Null);
+            let category = twitch_category_value(&game)
+                .ok_or_else(|| format!("Twitch returned no category \"{id}\"."))?;
+            let tab = tab.as_deref().unwrap_or("live");
+            let (field, owner_key) = match tab {
+                "videos" => ("videos", "owner"),
+                "clips" => ("clips", "broadcaster"),
+                _ => ("streams", "broadcaster"),
+            };
+            if game.get(field).and_then(|list| list.get("edges")).is_none() {
+                return Err(format!("Twitch returned no {field}"));
+            }
+            let items: Vec<Value> = gql_nodes(game.get(field))
+                .iter()
+                .filter_map(|node| {
+                    let owner = node.get(owner_key).cloned().unwrap_or(Value::Null);
+                    match tab {
+                        "videos" => twitch_video_item(node, &owner),
+                        "clips" => twitch_clip_item(node, &owner),
+                        _ => twitch_stream_item(node, &owner),
+                    }
+                })
+                .collect();
+            Ok(serde_json::json!({ "category": category, "items": items }))
+        }
+        ExternalTarget::Twitch { query, .. } => {
+            if query.trim().is_empty() {
+                let streams = twitch_data(&doc(0))?.clone();
+                if streams
+                    .get("streams")
+                    .and_then(|list| list.get("edges"))
+                    .is_none()
+                {
+                    return Err("Twitch returned no streams".to_owned());
+                }
+                let items: Vec<Value> = gql_nodes(streams.get("streams"))
+                    .iter()
+                    .filter_map(|node| {
+                        let owner = node.get("broadcaster").cloned().unwrap_or(Value::Null);
+                        twitch_stream_item(node, &owner)
+                    })
+                    .collect();
+                let games = twitch_data(&doc(1))?.clone();
+                if games
+                    .get("games")
+                    .and_then(|list| list.get("edges"))
+                    .is_none()
+                {
+                    return Err("Twitch returned no categories".to_owned());
+                }
+                let categories: Vec<Value> = gql_nodes(games.get("games"))
+                    .iter()
+                    .filter_map(twitch_category_value)
+                    .collect();
+                Ok(serde_json::json!({ "items": items, "categories": categories }))
+            } else {
+                let data = twitch_data(&doc(0))?.clone();
+                let found = data
+                    .get("searchFor")
+                    .and_then(|search| search.get("videos"))
+                    .and_then(|videos| videos.get("items"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .ok_or_else(|| "Twitch returned no search results".to_owned())?;
+                let items: Vec<Value> = found
+                    .iter()
+                    .filter_map(|node| {
+                        let owner = node.get("owner").cloned().unwrap_or(Value::Null);
+                        twitch_video_item(node, &owner)
+                    })
+                    .collect();
+                Ok(serde_json::json!({ "items": items, "categories": [] }))
+            }
+        }
     }
 }
 
@@ -3927,7 +5063,14 @@ mod tests {
         assert_eq!(parse_route("/history"), Some(Route::History));
         assert_eq!(parse_route("/stats"), Some(Route::Stats));
         assert_eq!(parse_route("/notes"), Some(Route::Notes));
-        assert_eq!(parse_route("/twitch"), Some(Route::Twitch));
+        assert_eq!(
+            parse_route("/twitch?query=hi"),
+            Some(Route::External(ExternalTarget::Twitch {
+                tab: None,
+                query: "hi".into()
+            }))
+        );
+        assert_eq!(parse_route("/external-channel"), None);
         assert_eq!(parse_route("/settings"), Some(Route::RedirectRoot));
         assert_eq!(parse_route("/settings/profile"), Some(Route::RedirectRoot));
         assert_eq!(parse_route("/about"), Some(Route::RedirectRoot));
@@ -6052,6 +7195,90 @@ mod tests {
             })
         );
         assert!(parse_external_target("/home").is_none());
+    }
+
+    #[test]
+    fn external_fetch_plan_and_document() {
+        // media.ccc.de channel: one conference document.
+        let target = parse_external_target("/external-channel?platform=mediaccc&id=38c3").unwrap();
+        let requests = external_fetch_requests(&target).unwrap();
+        assert_eq!(
+            requests,
+            vec![ExternalRequest::Get(
+                "https://api.media.ccc.de/public/conferences/38c3".into()
+            )]
+        );
+        let document = external_document(
+            &target,
+            &[json!({
+                "acronym": "38c3", "title": "38C3",
+                "events": [{
+                    "guid": "g1", "title": "Talk",
+                    "frontend_link": "https://media.ccc.de/v/talk-1",
+                    "release_date": "2024-12-27", "length": 3600
+                }]
+            })],
+            0,
+        )
+        .unwrap();
+        assert_eq!(document["channel"]["name"], "38C3");
+        assert_eq!(document["items"][0]["title"], "Talk");
+
+        // Twitch page: streams + categories POSTs; a failed list
+        // is an error, not an empty page.
+        let target = parse_external_target("/twitch").unwrap();
+        let requests = external_fetch_requests(&target).unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(matches!(requests[0], ExternalRequest::Post(_)));
+        let document = external_document(
+            &target,
+            &[
+                json!({"data": {"streams": {"edges": [{"node": {
+                    "id": "1", "title": "Live", "viewersCount": 5,
+                    "previewImageURL": "https://img.example/x.jpg",
+                    "game": {"displayName": "Chess", "slug": "chess"},
+                    "broadcaster": {"id": "9", "login": "chan", "displayName": "Chan"}
+                }}]}}}),
+                json!({"data": {"games": {"edges": [{"node": {
+                    "slug": "chess", "displayName": "Chess", "viewersCount": 7
+                }}]}}}),
+            ],
+            0,
+        )
+        .unwrap();
+        assert_eq!(document["items"][0]["author"], "Chan");
+        assert_eq!(document["items"][0]["isLive"], true);
+        assert_eq!(document["categories"][0]["id"], "chess");
+        assert!(external_document(&target, &[json!({"data": {"streams": null}})], 0).is_err());
+
+        // Dailymotion playlist and PeerTube channel plans.
+        let target =
+            parse_external_target("/external-playlist?platform=dailymotion&id=x123").unwrap();
+        assert_eq!(external_fetch_requests(&target).unwrap().len(), 2);
+        let target =
+            parse_external_target("/external-channel?platform=peertube&id=chan@videos.example")
+                .unwrap();
+        match &external_fetch_requests(&target).unwrap()[0] {
+            ExternalRequest::Get(url) => {
+                assert_eq!(url, "https://videos.example/api/v1/video-channels/chan")
+            }
+            other => panic!("expected GET, got {other:?}"),
+        }
+
+        // Unwired platforms and playlist-less ones say so.
+        let target = parse_external_target("/external-channel?platform=rumble&id=chan").unwrap();
+        assert!(external_fetch_requests(&target)
+            .unwrap_err()
+            .contains("Rumble"));
+        let target = parse_external_target("/external-playlist?platform=twitch&id=x").unwrap();
+        assert!(external_fetch_requests(&target)
+            .unwrap_err()
+            .contains("no playlists"));
+        // Media needs no fetch.
+        let target =
+            parse_external_target("/external-media?url=https%3A%2F%2Fwww.twitch.tv%2Fchan")
+                .unwrap();
+        assert!(external_fetch_requests(&target).unwrap().is_empty());
     }
 
     #[test]
