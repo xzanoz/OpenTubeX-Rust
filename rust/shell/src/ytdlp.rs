@@ -647,6 +647,7 @@ pub fn resolve_binary(
 /// FFprobe beside the resolved FFmpeg, as in
 /// `resolveFfprobeExecutable`: they share one source setting
 /// because yt-dlp accepts a single `--ffmpeg-location`.
+#[allow(dead_code)] // parity API, wired by a later settings command
 pub fn resolve_ffprobe(
     source: BinarySource,
     custom_ffmpeg_path: Option<&str>,
@@ -709,6 +710,7 @@ pub fn find_on_path(binary_name: &str, path_var: Option<&std::ffi::OsStr>) -> Op
 /// The `--version` a binary reports, or `None` when it does not
 /// run. PyInstaller builds extract on first launch, so the source
 /// allows a minute.
+#[allow(dead_code)] // parity API, wired by a later settings command
 pub fn binary_version(executable: &Path) -> Option<String> {
     let mut child = spawn(executable, &["--version".to_string()]).ok()?;
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -951,6 +953,7 @@ pub fn parse_finished_file(line: &str, line_token: &str) -> Option<String> {
 /// is no libc dependency in the shell, so the system `kill` sends
 /// the signal. Windows has no process groups, so `taskkill /T`
 /// walks the tree, as in `src/main/processTree.js`.
+#[allow(dead_code)] // parity API, wired by a later settings command
 pub fn cancel_command(pid: u32, force: bool) -> (String, Vec<String>) {
     signal_command(pid, if force { "KILL" } else { "TERM" })
 }
