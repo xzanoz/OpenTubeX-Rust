@@ -461,7 +461,10 @@ fn validate_innertube_url(url: &str) -> Result<(), String> {
         return Err(format!("Innertube host not allowed: {authority:?}"));
     }
     let path = path.split(['?', '#']).next().unwrap_or_default();
-    if matches!(path, "youtubei/v1/player" | "youtubei/v1/search" | "youtubei/v1/browse") {
+    if matches!(
+        path,
+        "youtubei/v1/player" | "youtubei/v1/search" | "youtubei/v1/browse"
+    ) {
         Ok(())
     } else {
         Err(format!("Innertube path not allowed: {path:?}"))
