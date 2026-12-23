@@ -336,6 +336,7 @@ impl PowerSaveStatus {
     }
 
     /// The renderer wire form, camelCase like the tray state.
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_value(&self) -> serde_json::Value {
         serde_json::json!({
             "supported": self.supported,
@@ -725,6 +726,7 @@ impl TrayPresentation {
 
     /// The renderer wire form, unchanged from the JSON the
     /// tray commands have always returned.
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_value(&self) -> serde_json::Value {
         serde_json::json!({
             "supported": self.supported,

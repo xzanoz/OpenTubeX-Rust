@@ -2408,34 +2408,14 @@ fn presentation_apply(
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = &state;
-        match mode {
-            PresentationMode::Fullscreen => window
-                .set_fullscreen(true)
-                .map_err(|e| format!("presentation fullscreen enter failed: {e}"))?,
-            PresentationMode::Default | PresentationMode::Theatre => {
-                window
-                    .set_fullscreen(false)
-                    .map_err(|e| format!("presentation fullscreen exit failed: {e}"))?
-            }
-            other => {
-                return Err(format!(
-                    "presentation mode {} needs desktop window state; \
-                     mobile applies fullscreen only",
-                    other.as_str()
-                ));
-            }
-        }
-        Ok(serde_json::json!({
-            "mode": mode.as_str(),
-            "label": window.label(),
-            "fullscreen": window.is_fullscreen()
-                .map_err(|e| format!("presentation fullscreen readback failed: {e}"))?,
-            "alwaysOnTop": Value::Null,
-            "maximized": Value::Null,
-            "innerWidth": Value::Null,
-            "innerHeight": Value::Null,
-        }))
+        // Tauri mobile webview windows have no fullscreen API;
+        // report that honestly instead of pretending.
+        let _ = (&state, &window);
+        return Err(format!(
+            "presentation mode {} needs desktop window state; \
+             mobile has no Tauri fullscreen API",
+            mode.as_str()
+        ));
     }
 }
 
@@ -3162,7 +3142,6 @@ fn first_launch_link(args: &[String]) -> Option<String> {
 /// A boolean setting document's value (`{_id, value}` in the
 /// settings datastore), or `None` when absent or not a boolean,
 /// so the caller falls back to the Electron default.
-#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 fn bool_setting_value(doc_data: Option<&str>) -> Option<bool> {
     serde_json::from_str::<Value>(doc_data?)
         .ok()?
