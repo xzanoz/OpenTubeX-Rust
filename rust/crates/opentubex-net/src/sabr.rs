@@ -59,7 +59,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use crate::innertube::Format;
+use crate::innertube::{Format, SabrFormatRanges};
 
 /// Application safety budget from `sabrProtocol.js`, not a protocol
 /// maximum: one response supplies one requested segment.
@@ -782,9 +782,11 @@ impl SabrContextUpdate {
 }
 
 /// One adaptive format as the manifest needs it. The Innertube
-/// `Format` carries no `lastModified`/`xtags`/ranges, so those start
-/// unset from [`SabrFormat::from_innertube`] and the bridge fills
-/// them when it has the full player response.
+/// `Format` carries no `lastModified`/`xtags`, so those start unset
+/// from [`SabrFormat::from_innertube`] and the bridge fills them
+/// when it has the full player response; the init/index ranges come
+/// from the format's entry in the response's SABR document
+/// (`VideoInfo::sabr`), passed alongside the format.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SabrFormat {
     pub format_id: FormatId,
@@ -800,7 +802,14 @@ pub struct SabrFormat {
 }
 
 impl SabrFormat {
-    pub fn from_innertube(format: &Format) -> Self {
+    /// Build from one Innertube format plus its ranges entry from
+    /// `VideoInfo::sabr` (`info.sabr.formats` paired by position
+    /// with `info.formats`, `adaptive_formats` likewise; pairing by
+    /// position, not itag, keeps duplicate-itag formats apart).
+    /// `None`, a ranges entry for a different itag, or a range the
+    /// response did not carry leaves that range unset.
+    pub fn from_innertube(format: &Format, ranges: Option<&SabrFormatRanges>) -> Self {
+        let ranges = ranges.filter(|ranges| ranges.itag == format.itag);
         Self {
             format_id: FormatId::new(format.itag as i32),
             mime_type: format.mime_type.clone(),
@@ -808,8 +817,12 @@ impl SabrFormat {
             width: format.width,
             height: format.height,
             fps: format.fps,
-            init_range: None,
-            index_range: None,
+            init_range: ranges
+                .and_then(|ranges| ranges.init_range)
+                .map(|range| (range.start, range.end)),
+            index_range: ranges
+                .and_then(|ranges| ranges.index_range)
+                .map(|range| (range.start, range.end)),
         }
     }
 
@@ -1883,11 +1896,53 @@ mod tests {
             url: None,
             signature_cipher: None,
         };
-        let sabr = SabrFormat::from_innertube(&format);
+        let sabr = SabrFormat::from_innertube(&format, None);
         assert_eq!(sabr.format_id, FormatId::new(140));
         assert!(sabr.is_audio());
         assert_eq!(sabr.codecs(), Some("mp4a.40.2"));
         assert_eq!(sabr.init_range, None);
+        assert_eq!(sabr.index_range, None);
+    }
+
+    #[test]
+    fn sabr_format_from_innertube_fills_ranges_from_sabr_document() {
+        // Player-response fixture: string range bounds, as
+        // Innertube sends them, beside the server-ABR URL.
+        let raw = serde_json::json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "serverAbrStreamingUrl": "https://rr.example/videoplayback?sabr=1",
+                "adaptiveFormats": [
+                    { "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                      "bitrate": 128000,
+                      "initRange": { "start": "0", "end": "740" },
+                      "indexRange": { "start": "741", "end": "1200" } },
+                    { "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"",
+                      "bitrate": 160000 }
+                ]
+            }
+        });
+        let info = crate::innertube::parse_player_response(&raw).unwrap();
+        let document = info.sabr.as_ref().expect("SABR document present");
+        let formats: Vec<SabrFormat> = info
+            .adaptive_formats
+            .iter()
+            .zip(&document.adaptive_formats)
+            .map(|(format, ranges)| SabrFormat::from_innertube(format, Some(ranges)))
+            .collect();
+        assert_eq!(formats[0].init_range, Some((0, 740)));
+        assert_eq!(formats[0].index_range, Some((741, 1200)));
+        // A format the response carried no ranges for stays unset.
+        assert_eq!(formats[1].init_range, None);
+        assert_eq!(formats[1].index_range, None);
+
+        // Ranges belonging to another itag are not borrowed.
+        let mismatched = SabrFormat::from_innertube(
+            &info.adaptive_formats[1],
+            Some(&document.adaptive_formats[0]),
+        );
+        assert_eq!(mismatched.init_range, None);
+        assert_eq!(mismatched.index_range, None);
     }
 
     // Synthetic MP4 boxes built by hand for the tests below; no

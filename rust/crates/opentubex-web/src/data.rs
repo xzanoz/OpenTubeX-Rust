@@ -208,8 +208,10 @@ fn percent_encode(segment: &str) -> String {
 
 /// One profile from `store/modules/profiles.js`. Subscriptions stay
 /// as raw documents (`{id, name, thumbnail, ...}` plus per-channel
-/// settings the screens do not read) so saving a profile back does
-/// not drop fields this layer does not model.
+/// settings the screens do not read) and unmodeled profile fields
+/// (`icon`, `playlistBookmarks`, anything a newer JS build adds)
+/// stay in [`Profile::extras`], so saving a profile back does not
+/// drop fields this layer does not model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
     pub id: String,
@@ -220,6 +222,8 @@ pub struct Profile {
     /// profile's (`separate` in the Vue store).
     pub separate: bool,
     pub subscriptions: Vec<Value>,
+    /// Every other field of the storage document, verbatim.
+    pub extras: Map<String, Value>,
 }
 
 impl Profile {
@@ -230,6 +234,29 @@ impl Profile {
                 .unwrap_or_default()
                 .to_owned()
         };
+        let mut extras: Map<String, Value> = doc
+            .as_object()
+            .map(|object| {
+                object
+                    .iter()
+                    .filter(|(key, _)| {
+                        !matches!(
+                            key.as_str(),
+                            "_id" | "name" | "bgColor" | "textColor" | "separate" | "subscriptions"
+                        )
+                    })
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // `withDefaultProfileIcon`: only the main profile gains
+        // the default icon when it has none.
+        if text("_id") == MAIN_PROFILE_ID && extras.get("icon").is_none_or(Value::is_null) {
+            extras.insert(
+                "icon".to_owned(),
+                serde_json::json!({ "type": "icon", "value": "circle-user" }),
+            );
+        }
         Self {
             id: text("_id"),
             name: text("name"),
@@ -244,21 +271,28 @@ impl Profile {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default(),
+            extras,
         }
     }
 
-    /// The storage document, preserving unmodeled subscription
-    /// fields. Profile-level extras (icon, settings) are the
-    /// shell's to merge back if it rewrites whole documents.
+    /// The storage document, preserving unmodeled profile and
+    /// subscription fields. Modeled fields win over a stale copy
+    /// in `extras`.
     pub fn to_value(&self) -> Value {
-        serde_json::json!({
-            "_id": self.id,
-            "name": self.name,
-            "bgColor": self.bg_color,
-            "textColor": self.text_color,
-            "separate": self.separate,
-            "subscriptions": self.subscriptions,
-        })
+        let mut doc = self.extras.clone();
+        doc.insert("_id".to_owned(), Value::String(self.id.clone()));
+        doc.insert("name".to_owned(), Value::String(self.name.clone()));
+        doc.insert("bgColor".to_owned(), Value::String(self.bg_color.clone()));
+        doc.insert(
+            "textColor".to_owned(),
+            Value::String(self.text_color.clone()),
+        );
+        doc.insert("separate".to_owned(), Value::Bool(self.separate));
+        doc.insert(
+            "subscriptions".to_owned(),
+            Value::Array(self.subscriptions.clone()),
+        );
+        Value::Object(doc)
     }
 }
 
@@ -286,6 +320,10 @@ impl Default for AppData {
                 text_color: String::new(),
                 separate: false,
                 subscriptions: Vec::new(),
+                extras: Map::from_iter([(
+                    "icon".to_owned(),
+                    serde_json::json!({ "type": "icon", "value": "circle-user" }),
+                )]),
             }],
             active_profile_id: MAIN_PROFILE_ID.to_owned(),
             settings: Map::new(),
@@ -1722,16 +1760,15 @@ fn innertube_duration(text: &str) -> Option<u64> {
     Some(seconds)
 }
 
-/// Leading number of `"1,234 views"`; abbreviated counts stay
-/// unparsed rather than guessed.
+/// Count of `"1,234 views"` / `"1.2M views"` / `"No views"`, via
+/// the core compact parser the lockup port uses; the leading
+/// integer alone would read "1.2M" as 1.
 fn innertube_count(text: &str) -> Option<u64> {
-    let digits: String = text
-        .trim()
-        .chars()
-        .take_while(|char| char.is_ascii_digit() || *char == ',')
-        .filter(|char| *char != ',')
-        .collect();
-    digits.parse().ok()
+    if text.trim().eq_ignore_ascii_case("no views") {
+        return Some(0);
+    }
+    opentubex_core::local_lockup_video::parse_compact_count(text)
+        .and_then(|count| u64::try_from(count).ok())
 }
 
 /// A raw `/search` answer as the document the search screen reads:
@@ -1764,9 +1801,33 @@ pub fn innertube_search_document(raw: &Value) -> Result<Value, String> {
 fn collect_search_rows(value: &Value, rows: &mut Vec<Value>, continuation: &mut Option<String>) {
     match value {
         Value::Object(map) => {
-            if let Some(renderer) = map.get("videoRenderer") {
+            if let Some(renderer) = map
+                .get("videoRenderer")
+                .or_else(|| map.get("gridVideoRenderer"))
+            {
                 if let Some(row) = search_video_row(renderer) {
                     rows.push(row);
+                }
+                return;
+            }
+            if let Some(renderer) = map.get("shortsLockupViewModel") {
+                if let Some(row) = search_short_lockup_row(renderer) {
+                    rows.push(row);
+                }
+                return;
+            }
+            if let Some(renderer) = map.get("reelItemRenderer") {
+                if let Some(id) = innertube_str(renderer, "videoId") {
+                    rows.push(serde_json::json!({
+                        "type": "video",
+                        "videoId": id,
+                        "title": innertube_text(renderer.get("headline")),
+                        "viewCount": innertube_count(
+                            &innertube_text(renderer.get("viewCountText"))
+                        ),
+                        "isShort": true,
+                        "videoThumbnails": innertube_thumbnails(renderer.get("thumbnail")),
+                    }));
                 }
                 return;
             }
@@ -1839,6 +1900,11 @@ fn search_video_row(renderer: &Value) -> Option<Value> {
         .and_then(|run| run.get("navigationEndpoint"))
         .and_then(|endpoint| endpoint.get("browseEndpoint"))
         .and_then(|browse| innertube_str(browse, "browseId"));
+    // Scheduled premiere/live: `upcomingEventData.startTime` is
+    // epoch seconds, the Invidious `premiereTimestamp` shape.
+    let premiere = renderer
+        .get("upcomingEventData")
+        .and_then(|event| innertube_u64(event, "startTime"));
     Some(serde_json::json!({
         "type": "video",
         "videoId": innertube_str(renderer, "videoId")?,
@@ -1849,7 +1915,60 @@ fn search_video_row(renderer: &Value) -> Option<Value> {
         "viewCount": innertube_count(&innertube_text(renderer.get("viewCountText"))),
         "publishedText": innertube_text(renderer.get("publishedTimeText")),
         "liveNow": live,
+        "isUpcoming": premiere.is_some(),
+        "premiereTimestamp": premiere,
         "videoThumbnails": innertube_thumbnails(renderer.get("thumbnail")),
+    }))
+}
+
+/// A Shorts lockup (`parseShort` in `local-feed-parsers.js`): the
+/// ID rides the tap endpoint, the title the overlay's primary
+/// text or, on slim lockups, the accessibility text before its
+/// last list separator, and views the secondary text.
+fn search_short_lockup_row(renderer: &Value) -> Option<Value> {
+    let id = renderer
+        .get("onTap")
+        .and_then(|tap| tap.get("innertubeCommand"))
+        .and_then(|command| command.get("reelWatchEndpoint"))
+        .and_then(|endpoint| innertube_str(endpoint, "videoId"))?;
+    let overlay = renderer.get("overlayMetadata");
+    let overlay_text = |key: &str| {
+        overlay
+            .and_then(|overlay| overlay.get(key))
+            .and_then(|text| innertube_str(text, "content"))
+            .unwrap_or_default()
+    };
+    let mut title = overlay_text("primaryText");
+    if title.is_empty() {
+        let accessible = innertube_str(renderer, "accessibilityText").unwrap_or_default();
+        let end = [", ", "、", "، ", "，"]
+            .iter()
+            .filter_map(|separator| accessible.rfind(separator))
+            .max()
+            .unwrap_or(accessible.len());
+        title = accessible[..end].to_owned();
+    }
+    let thumbnails = renderer
+        .get("thumbnailViewModel")
+        .and_then(|model| model.get("thumbnailViewModel"))
+        .and_then(|model| model.get("image"))
+        .and_then(|image| image.get("sources"))
+        .and_then(Value::as_array)
+        .map(|sources| {
+            sources
+                .iter()
+                .filter(|source| innertube_str(source, "url").is_some())
+                .cloned()
+                .collect::<Vec<Value>>()
+        })
+        .unwrap_or_default();
+    Some(serde_json::json!({
+        "type": "video",
+        "videoId": id,
+        "title": title.trim(),
+        "viewCount": innertube_count(&overlay_text("secondaryText")),
+        "isShort": true,
+        "videoThumbnails": thumbnails,
     }))
 }
 
@@ -2105,6 +2224,8 @@ mod tests {
                     {"id": "UC1", "name": "alpha", "thumbnail": "t.png"}
                 ]}),
                 json!({"_id": "p2", "name": "Music", "separate": true,
+                       "icon": {"type": "emoji", "value": "🎵"},
+                       "playlistBookmarks": [{"playlistId": "PL1"}],
                        "subscriptions": [{"id": "UC9", "name": "Nine"}]}),
                 json!({"name": "no id"}),
             ],
@@ -2158,6 +2279,17 @@ mod tests {
         // Unmodeled subscription fields survive a save round trip.
         let saved = data.profiles_to_values();
         assert_eq!(saved[0]["subscriptions"][0]["feedTypes"], json!(["videos"]));
+        // So do unmodeled profile fields (icon, bookmarks), and
+        // the main profile gains the JS default icon.
+        assert_eq!(saved[1]["icon"], json!({"type": "emoji", "value": "🎵"}));
+        assert_eq!(
+            saved[1]["playlistBookmarks"],
+            json!([{"playlistId": "PL1"}])
+        );
+        assert_eq!(
+            saved[0]["icon"],
+            json!({"type": "icon", "value": "circle-user"})
+        );
     }
 
     #[test]
@@ -3300,6 +3432,45 @@ mod tests {
 
         let error = json!({ "error": { "code": 400, "message": "bad" } });
         assert_eq!(innertube_search_document(&error), Err("bad".into()));
+    }
+
+    #[test]
+    fn innertube_search_document_keeps_shorts_and_compact_counts() {
+        let raw = json!({ "contents": [
+            { "videoRenderer": {
+                "videoId": "premiere1",
+                "title": { "simpleText": "Soon" },
+                "viewCountText": { "simpleText": "1.2M views" },
+                "upcomingEventData": { "startTime": "1800000000" }
+            } },
+            { "shortsLockupViewModel": {
+                "accessibilityText": "A short, 1.2 thousand views - play Short",
+                "onTap": { "innertubeCommand": {
+                    "reelWatchEndpoint": { "videoId": "short1" }
+                } },
+                "overlayMetadata": {
+                    "secondaryText": { "content": "1.2K views" }
+                }
+            } },
+            { "reelItemRenderer": {
+                "videoId": "short2",
+                "headline": { "simpleText": "Reel" },
+                "viewCountText": { "simpleText": "No views" }
+            } }
+        ] });
+        let doc = innertube_search_document(&raw).unwrap();
+        let items = page_items(&doc);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["viewCount"], 1_200_000);
+        assert_eq!(items[0]["isUpcoming"], true);
+        assert_eq!(items[0]["premiereTimestamp"], 1_800_000_000u64);
+        assert_eq!(items[1]["videoId"], "short1");
+        assert_eq!(items[1]["title"], "A short");
+        assert_eq!(items[1]["viewCount"], 1200);
+        assert_eq!(items[1]["isShort"], true);
+        assert_eq!(items[2]["videoId"], "short2");
+        assert_eq!(items[2]["viewCount"], 0);
+        assert_eq!(items[2]["isShort"], true);
     }
 
     #[test]

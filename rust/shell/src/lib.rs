@@ -51,6 +51,11 @@ struct AppState {
     /// Labels for windows opened from the menu (`window-1`, ...).
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     next_window_id: AtomicU64,
+    /// Normalized deep link waiting for each window's renderer,
+    /// keyed by window label. The `deep-link` event covers a
+    /// running renderer; `deep_link_take` covers one that had
+    /// not registered its listener yet (first launch, new window).
+    pending_deep_links: Mutex<HashMap<String, String>>,
 }
 
 /// The one cast slot. `Starting` reserves it while the proxy starts
@@ -1950,6 +1955,116 @@ fn handle_menu_event(app: &tauri::AppHandle, id: &str) {
     }
 }
 
+/// The link a first launch opens in the main window, if any.
+/// `--new-window` alone opens nothing extra: the main window is
+/// the new window. Only normalized http(s) links survive, as in
+/// Electron's `getLinkUrl` startup handling.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn first_launch_link(args: &[String]) -> Option<String> {
+    match parity_audit::classify_launch_args(args, false) {
+        parity_audit::LaunchAction::OpenInExisting(url)
+        | parity_audit::LaunchAction::OpenInNewWindow(url) => Some(url),
+        parity_audit::LaunchAction::FocusExisting | parity_audit::LaunchAction::NewWindow => None,
+    }
+}
+
+/// A boolean setting document's value (`{_id, value}` in the
+/// settings datastore), or `None` when absent or not a boolean,
+/// so the caller falls back to the Electron default.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn bool_setting_value(doc_data: Option<&str>) -> Option<bool> {
+    serde_json::from_str::<Value>(doc_data?)
+        .ok()?
+        .get("value")?
+        .as_bool()
+}
+
+/// Whether deep links open in a new window
+/// (`openDeepLinksInNewWindow`, default false), read from the
+/// settings datastore like Electron's `readSetting`. Any read
+/// failure is the default, never a launch failure.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn open_deep_links_in_new_window(app: &tauri::AppHandle) -> bool {
+    use tauri::Manager;
+    let Some(state) = app.try_state::<AppState>() else {
+        return false;
+    };
+    with_datastore(&state.data_dir, &state.opened, "settings", |entry| {
+        Ok(entry
+            .store
+            .get(&DocId::Text("openDeepLinksInNewWindow".to_string()))
+            .map_err(|e| e.to_string())?
+            .and_then(|doc| bool_setting_value(Some(&doc.data))))
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+/// Queues a normalized deep link for one window and emits it as
+/// `deep-link` for a renderer that is already listening. Raw
+/// launch arguments never reach the renderer.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn deliver_deep_link(app: &tauri::AppHandle, label: &str, url: String) {
+    use tauri::{Emitter, Manager};
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut pending) = state.pending_deep_links.lock() {
+            pending.insert(label.to_string(), url.clone());
+        }
+    }
+    let _ = app.emit_to(label, "deep-link", url);
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn focus_main_window(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Runs one second-instance handoff like Electron's
+/// `second-instance` handler: classify first, so `--new-window`
+/// keeps its link, the new-window setting is honored, and flags
+/// or file paths open nothing.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn handle_second_instance(app: &tauri::AppHandle, args: &[String]) {
+    use parity_audit::LaunchAction;
+    match parity_audit::classify_launch_args(args, open_deep_links_in_new_window(app)) {
+        LaunchAction::FocusExisting => focus_main_window(app),
+        LaunchAction::OpenInExisting(url) => {
+            focus_main_window(app);
+            deliver_deep_link(app, "main", url);
+        }
+        LaunchAction::NewWindow => {
+            if open_app_window(app, "index.html").is_err() {
+                focus_main_window(app);
+            }
+        }
+        LaunchAction::OpenInNewWindow(url) => match open_app_window(app, "index.html") {
+            Ok(label) => deliver_deep_link(app, &label, url),
+            // At the window limit the link still opens, in main.
+            Err(_) => {
+                focus_main_window(app);
+                deliver_deep_link(app, "main", url);
+            }
+        },
+    }
+}
+
+/// Takes the calling window's queued deep link, if any. The
+/// renderer calls this once on startup; later links arrive as
+/// `deep-link` events. Taking clears the queue entry.
+#[tauri::command]
+fn deep_link_take(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Option<String> {
+    state.pending_deep_links.lock().ok()?.remove(window.label())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Filled in during setup: the data dir for window-state saves
@@ -1960,23 +2075,15 @@ pub fn run() {
     // Like the Electron shell, development runs skip the lock so a
     // dev build can sit beside the installed app.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let launch_args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if !cfg!(debug_assertions) {
-        let args: Vec<String> = std::env::args().skip(1).collect();
         let slot = Arc::clone(&app_handle_slot);
         let addr: SocketAddr = SINGLE_INSTANCE_ADDR.parse().expect("loopback address");
-        let proceed = claim_single_instance_at(addr, &args, move |args| {
-            use tauri::{Emitter, Manager};
+        let proceed = claim_single_instance_at(addr, &launch_args, move |args| {
             let handle = slot.lock().ok().and_then(|slot| slot.clone());
             if let Some(handle) = handle {
-                if args.iter().any(|arg| arg == "--new-window") {
-                    let _ = open_app_window(&handle, "index.html");
-                } else if let Some(window) = handle.get_webview_window("main") {
-                    let _ = window.unminimize();
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
-                // Deep-link URLs ride along for the main renderer.
-                let _ = handle.emit_to("main", "second-instance", args);
+                handle_second_instance(&handle, &args);
             }
         });
         if !proceed {
@@ -2060,7 +2167,12 @@ pub fn run() {
                 zoom: Mutex::new(1.0),
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 next_window_id: AtomicU64::new(0),
+                pending_deep_links: Mutex::new(HashMap::new()),
             });
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if let Some(url) = first_launch_link(&launch_args) {
+                deliver_deep_link(app.handle(), "main", url);
+            }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             build_app_menu(app)?;
             tray::setup(app)?;
@@ -2091,6 +2203,7 @@ pub fn run() {
             window_list,
             window_focus,
             window_close,
+            deep_link_take,
             ytdlp::ytdlp_download_start,
             ytdlp::ytdlp_download_list,
             ytdlp::ytdlp_download_cancel,
@@ -2368,6 +2481,41 @@ mod tests {
         assert_eq!(validate_api_key(Some("  ".into())).unwrap(), None);
         assert!(validate_api_key(Some("AIzaSyA-1_2".into())).is_ok());
         assert!(validate_api_key(Some("key&admin=1".into())).is_err());
+    }
+
+    #[test]
+    fn first_launch_opens_only_normalized_web_links() {
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(first_launch_link(&[]), None);
+        assert_eq!(first_launch_link(&args(&["--new-window"])), None);
+        assert_eq!(
+            first_launch_link(&args(&["opentubex://https://www.youtube.com/watch?v=abc"])),
+            Some("https://www.youtube.com/watch?v=abc".to_string())
+        );
+        // --new-window keeps its link on first launch too.
+        assert_eq!(
+            first_launch_link(&args(&["--new-window", "https://example.com"])),
+            Some("https://example.com".to_string())
+        );
+        assert_eq!(first_launch_link(&args(&["file:///etc/passwd"])), None);
+        assert_eq!(first_launch_link(&args(&["opentubex://watch?v=abc"])), None);
+    }
+
+    #[test]
+    fn bool_setting_reads_only_boolean_values() {
+        assert_eq!(
+            bool_setting_value(Some(r#"{"_id":"openDeepLinksInNewWindow","value":true}"#)),
+            Some(true)
+        );
+        assert_eq!(bool_setting_value(Some(r#"{"value":false}"#)), Some(false));
+        assert_eq!(bool_setting_value(Some(r#"{"value":"yes"}"#)), None);
+        assert_eq!(bool_setting_value(Some("not json")), None);
+        assert_eq!(bool_setting_value(None), None);
     }
 
     #[test]

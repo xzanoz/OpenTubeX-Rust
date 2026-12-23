@@ -13,6 +13,15 @@ pub struct VideoItem {
     pub length_seconds: i64,
     pub view_count: Option<i64>,
     pub published_ms: Option<i64>,
+    /// Relative text (`publishedText`, "3 days ago") when the
+    /// document carries no usable timestamp; screens show it
+    /// as-is instead of a date derived from a guessed "now".
+    pub published_text: String,
+    /// Widest `videoThumbnails` entry, or `thumbnailUrl` /
+    /// `thumbnail` when the document already flattened it.
+    pub thumbnail_url: String,
+    /// Widest `authorThumbnails` entry, or `authorThumbnailUrl`.
+    pub author_thumbnail_url: String,
     pub is_live: bool,
     pub is_upcoming: bool,
     pub is_short: bool,
@@ -65,19 +74,92 @@ impl VideoItem {
                 _ => false,
             })
         };
+        // Raw Invidious `published`/`premiereTimestamp` are epoch
+        // seconds; the JS feed parser multiplies them by 1000
+        // (`setPublishedTimestamp`), while stored/local documents
+        // already carry milliseconds. Magnitude tells them apart:
+        // seconds stay below 1e10 until 2286, milliseconds passed
+        // it in 1970.
+        let epoch_ms = |keys: &[&str]| {
+            number(keys)
+                .filter(|n| *n > 0)
+                .map(|n| if n < 10_000_000_000 { n * 1000 } else { n })
+        };
+        let is_upcoming = flag(&["isUpcoming", "premiere", "isPremiere"]);
+        // An upcoming premiere's date is its scheduled start, not
+        // the announcement time Invidious reports as `published`.
+        let published_ms = if is_upcoming {
+            epoch_ms(&["premiereTimestamp", "premiereDate"])
+                .or_else(|| epoch_ms(&["published", "publishedMs"]))
+        } else {
+            epoch_ms(&["published", "publishedMs"])
+        };
+        // Text-only counts/durations (Innertube rows, Shorts
+        // lockups) parse like the JS `parseViewCountText`:
+        // compact suffixes scale, "No views" is zero.
+        let view_count = number(&["viewCount", "views"])
+            .filter(|n| *n >= 0)
+            .or_else(|| {
+                let raw = text(&["viewCountText", "viewsText"]);
+                if raw.trim().eq_ignore_ascii_case("no views") {
+                    Some(0)
+                } else {
+                    opentubex_core::local_lockup_video::parse_compact_count(&raw)
+                        .filter(|n| *n >= 0)
+                }
+            });
+        let length_seconds = number(&["lengthSeconds", "duration"])
+            .filter(|n| *n > 0)
+            .or_else(|| duration_text(&text(&["lengthText", "durationText", "duration"])))
+            .unwrap_or(0)
+            .max(0);
         Self {
             video_id: text(&["videoId", "id"]),
             title: text(&["title"]),
             author: text(&["author", "authorName", "channelName"]),
             author_id: text(&["authorId", "channelId"]),
-            length_seconds: number(&["lengthSeconds", "duration"]).unwrap_or(0).max(0),
-            view_count: number(&["viewCount", "views"]).filter(|n| *n >= 0),
-            published_ms: number(&["published", "publishedMs"]).filter(|n| *n > 0),
+            length_seconds,
+            view_count,
+            published_ms,
+            published_text: text(&["publishedText", "publishedTimeText"]),
+            thumbnail_url: widest_image(doc, "videoThumbnails")
+                .unwrap_or_else(|| text(&["thumbnailUrl", "thumbnail"])),
+            author_thumbnail_url: widest_image(doc, "authorThumbnails")
+                .unwrap_or_else(|| text(&["authorThumbnailUrl"])),
             is_live: flag(&["liveNow", "isLive"]),
-            is_upcoming: flag(&["isUpcoming", "premiere"]),
-            is_short: flag(&["isShort"]),
+            is_upcoming,
+            is_short: flag(&["isShort"])
+                || doc.get("type").and_then(Value::as_str) == Some("shortVideo"),
         }
     }
+}
+
+/// `"3:33"` / `"1:02:03"` to seconds; anything else is not a
+/// duration (a plain number already went through `number`).
+fn duration_text(raw: &str) -> Option<i64> {
+    let mut parts = raw.trim().split(':').peekable();
+    if parts.peek().is_none() || !raw.contains(':') {
+        return None;
+    }
+    let mut seconds = 0i64;
+    for part in parts {
+        seconds = seconds.checked_mul(60)?.checked_add(part.parse().ok()?)?;
+    }
+    Some(seconds)
+}
+
+/// The widest entry's URL from a `[{url, width, height}]` array.
+fn widest_image(doc: &Value, key: &str) -> Option<String> {
+    doc.get(key)?
+        .as_array()?
+        .iter()
+        .filter_map(|image| {
+            let url = image.get("url")?.as_str().filter(|url| !url.is_empty())?;
+            let width = image.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+            Some((width, url))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, url)| url.to_owned())
 }
 
 #[cfg(test)]
@@ -100,6 +182,46 @@ mod tests {
         assert_eq!(item.view_count, Some(1234));
         assert_eq!(item.published_ms, Some(1_700_000_000_000));
         assert!(item.is_live && item.is_upcoming && !item.is_short);
+    }
+
+    #[test]
+    fn invidious_seconds_and_text_fields_match_js_parsers() {
+        // Raw Invidious: `published` is epoch seconds, the JS
+        // parser scales it to milliseconds before screens read it.
+        let item = VideoItem::from_value(&json!({
+            "videoId": "v3", "published": 1_700_000_000,
+            "publishedText": "3 years ago",
+            "videoThumbnails": [
+                {"url": "small.jpg", "width": 120},
+                {"url": "big.jpg", "width": 1280}
+            ],
+            "authorThumbnails": [{"url": "avatar.jpg", "width": 48}]
+        }));
+        assert_eq!(item.published_ms, Some(1_700_000_000_000));
+        assert_eq!(item.published_text, "3 years ago");
+        assert_eq!(item.thumbnail_url, "big.jpg");
+        assert_eq!(item.author_thumbnail_url, "avatar.jpg");
+
+        // Upcoming: the premiere start wins over `published`.
+        let item = VideoItem::from_value(&json!({
+            "videoId": "v4", "published": 1_700_000_000,
+            "isUpcoming": true, "premiereTimestamp": 1_800_000_000
+        }));
+        assert!(item.is_upcoming);
+        assert_eq!(item.published_ms, Some(1_800_000_000_000));
+
+        // Text-only rows: compact views and clock durations.
+        let item = VideoItem::from_value(&json!({
+            "videoId": "v5", "type": "shortVideo",
+            "viewCountText": "1.2M views", "lengthText": "1:02:03"
+        }));
+        assert_eq!(item.view_count, Some(1_200_000));
+        assert_eq!(item.length_seconds, 3723);
+        assert!(item.is_short);
+        let item = VideoItem::from_value(&json!({
+            "videoId": "v6", "viewCountText": "No views"
+        }));
+        assert_eq!(item.view_count, Some(0));
     }
 
     #[test]

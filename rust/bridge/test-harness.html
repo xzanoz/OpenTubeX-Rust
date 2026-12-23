@@ -13,8 +13,8 @@
   button { margin: 0.75rem 0.5rem 0.75rem 0; padding: 0.5rem 1rem;
            min-height: 2.75rem; max-width: 100%; }
   video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #000; }
-  #log { background: #111; color: #eee; padding: 1rem; white-space: pre-wrap;
-         word-break: break-word; min-height: 12rem; }
+  pre { white-space: pre-wrap; word-break: break-word; }
+  #log { background: #111; color: #eee; padding: 1rem; min-height: 12rem; }
   #checklist li { margin: 0.35rem 0; }
   .fail { color: #b00020; font-weight: bold; }
   .pass { color: #0a6c03; font-weight: bold; }
@@ -49,7 +49,7 @@
   <li>Public Shaka stream plays through the bridge (muted):
     <span id="check-shaka" class="todo">not run</span></li>
   <li>SABR wiring against a mock (registration, segment forwarding,
-    cleanup; no YouTube, no real segment):
+    init/index hook, cleanup; no YouTube, no real segment):
     <span id="check-sabr" class="todo">not run</span></li>
   <li>Real youtubei.js extractor + one Innertube search:
     <span id="check-extractor" class="todo">not run</span></li>
@@ -63,6 +63,21 @@
   <li>Not covered by this gate at all: real YouTube/SABR playback,
     PO-token minting in the app, Tauri webview, Android/iOS.</li>
 </ul>
+
+<h2>Run the automated gate</h2>
+<p>
+  One tap runs, in order: phone viewport, dist + locales, real
+  Invidious fetch, public Shaka stream, SABR mock, and the player
+  error surface. The extractor and bgutils checks stay manual below
+  (CDN + real Innertube), and the manual dist-app screenshot item
+  above can never be run by this page. Every result lands in the
+  checklist, the log, and the machine-readable summary under it
+  (also <code>window.__bridgeGate</code> in the console), so whoever
+  runs the gate can copy one JSON block as the evidence.
+</p>
+<button id="run-all" type="button">Run automated gate checks</button>
+<p id="run-all-verdict" aria-live="polite">Not run yet.</p>
+<pre id="gate-json">{"schemaVersion":1,"checks":{},"player":null,"sabr":null}</pre>
 
 <h2>Environment</h2>
 <pre id="env">reading...</pre>
@@ -94,6 +109,10 @@
 <video id="public-video" muted playsinline controls preload="none"></video>
 <button id="public-player" type="button">Play public Shaka stream (muted)</button>
 <p id="public-verdict" aria-live="polite">Not checked yet.</p>
+<p>Live player status (<code>getState()</code> + tracks + last event,
+  refreshed on every bridge event; plain JSON, null where a live
+  stream has no finite value):</p>
+<pre id="public-state">player not created yet</pre>
 
 <h2>SABR mock (wiring only, no YouTube)</h2>
 <p>
@@ -101,7 +120,11 @@
   fake Shaka registry, forwards one segment request to a mock
   callback, checks the client-version header and the returned bytes,
   checks the parser refuses to invent a manifest without a host
-  delegate, then cleans up. No network, no real SABR segment.
+  delegate, then re-registers with a mock manifest delegate plus a
+  raw init/index document and checks the delegate's
+  <code>requestInitIndex</code> slices and the scheme plugin's
+  <code>&amp;init</code> answer come from that document, then cleans
+  up. No network, no real SABR segment.
 </p>
 <button id="sabr" type="button">Check SABR mock wiring</button>
 <p id="sabr-verdict" aria-live="polite">Not checked yet.</p>
@@ -215,11 +238,27 @@ log(`page origin: ${location.origin}`)
 log(`bridge module loaded: createExtractor is ${typeof createExtractor}, ` +
   `window.OpenTubeXBridge is ${typeof window.OpenTubeXBridge}`)
 
+// Machine-readable gate result: the checklist for humans, this for
+// whoever (or whatever) records the run. Starts empty = not run;
+// only a check that actually ran writes an entry.
+const gate = { schemaVersion: 1, checks: {}, player: null, sabr: null }
+window.__bridgeGate = gate
+
+function publishGate () {
+  gate.updatedAt = new Date().toISOString()
+  gate.viewport = { innerWidth, innerHeight, devicePixelRatio }
+  document.getElementById('gate-json').textContent =
+    JSON.stringify(gate, null, 2)
+}
+
 function setCheck (id, ok, text) {
   const el = document.getElementById(`check-${id}`)
   el.textContent = text ?? (ok ? 'pass (see log)' : 'FAIL (see log)')
   el.className = ok ? 'pass' : 'fail'
+  gate.checks[id] = { ok, detail: el.textContent }
+  publishGate()
 }
+publishGate()
 
 const DIST = '../crates/opentubex-web/dist/'
 
@@ -361,6 +400,32 @@ document.getElementById('fetch').addEventListener('click', async (event) => {
 })
 
 let publicPlayer = null
+
+// Readable player status for the gate: one JSON block a human can
+// screenshot and the parent can copy, refreshed on every bridge
+// event (timeupdate already throttled by the bridge). getState()
+// is plain JSON by contract, so this never prints Infinity/NaN.
+function showPlayerStatus (lastEvent, detail) {
+  if (!publicPlayer) return
+  try {
+    const variants = publicPlayer.getVariantTracks()
+    gate.player = {
+      lastEvent,
+      detail,
+      state: publicPlayer.getState(),
+      variantTracks: variants.length,
+      activeVariant: variants.find(track => track.active) ?? null,
+      audioTracks: publicPlayer.getAudioTracks().length,
+      textTracks: publicPlayer.getTextTracks().length
+    }
+  } catch (error) {
+    gate.player = { lastEvent, statusError: String(error?.message ?? error) }
+  }
+  document.getElementById('public-state').textContent =
+    JSON.stringify(gate.player, null, 2)
+  publishGate()
+}
+
 document.getElementById('public-player').addEventListener('click', async (event) => {
   const button = event.currentTarget
   const verdict = document.getElementById('public-verdict')
@@ -373,11 +438,13 @@ document.getElementById('public-player').addEventListener('click', async (event)
       shakaUrl: DIST + 'shaka-player.js',
       video,
       onEvent: (type, detail) => {
+        showPlayerStatus(type, detail)
         if (type !== 'video:timeupdate') {
           log(`public player event ${type}: ${JSON.stringify(detail).slice(0, 300)}`)
         }
       }
     })
+    showPlayerStatus('created', {})
     const manifest = 'https://storage.googleapis.com/shaka-demo-assets/angel-one/dash.mpd'
     log(`public player load ${manifest} via ${DIST}shaka-player.js ...`)
     await publicPlayer.load(manifest)
@@ -385,8 +452,10 @@ document.getElementById('public-player').addEventListener('click', async (event)
     await publicPlayer.play()
     const deadline = Date.now() + 30000
     while (video.currentTime <= 0.5 && Date.now() < deadline) {
+      showPlayerStatus('waiting-for-playback', { currentTime: video.currentTime })
       await new Promise(resolve => setTimeout(resolve, 250))
     }
+    showPlayerStatus('gate-verdict', { currentTime: video.currentTime })
     const state = publicPlayer.getState()
     const variants = publicPlayer.getVariantTracks()
     log(`public player state: currentTime=${state.currentTime} ` +
@@ -464,17 +533,74 @@ document.getElementById('sabr').addEventListener('click', async (event) => {
       log(`sabr mock parser without delegate: ${JSON.stringify(error)}`)
     }
     setup.cleanup()
+    // Second registration, the init/index hook: a mock manifest
+    // delegate plus one raw init/index document (as Rust hands it
+    // over, base64). The delegate must get init/index slices through
+    // requestInitIndex, and the scheme plugin must answer Shaka's
+    // &init request from the same document.
+    const initIndexManifest = {
+      scheme: 'sabr-mock',
+      formats: [{
+        itag: 140, mimeType: 'audio/mp4',
+        initRange: { start: 0, end: 1 }, indexRange: { start: 2, end: 3 }
+      }]
+    }
+    const initSetup = setupSabr(fakeShaka, {
+      scheme: 'sabr-mock',
+      url: 'https://example.invalid/sabr-session',
+      clientInfo: {},
+      initIndexDocuments: [{
+        itag: 140,
+        data: btoa(String.fromCharCode(10, 11, 12, 13))
+      }]
+    }, {
+      innertubeClientVersion: 'mock-client-version',
+      parseManifest: async (manifestData, { requestInitIndex, hasInitIndexSource }) => {
+        const doc = await requestInitIndex(manifestData.formats[0])
+        return {
+          scheme: manifestData.scheme,
+          hasInitIndexSource,
+          init: [...new Uint8Array(doc.initData)],
+          index: [...new Uint8Array(doc.indexData)]
+        }
+      }
+    })
+    const built = await registered.parser.factory().start(
+      `data:${SABR_MANIFEST_MIME_TYPE},` +
+      encodeURIComponent(JSON.stringify(initIndexManifest)), {})
+    const initResponse = await registered.scheme.plugin(
+      'sabr-mock:audio?formatId=140-0-&init', { method: 'GET', headers: {} }, 1,
+      () => {}).promise
+    const initBytes = [...new Uint8Array(initResponse.data)]
+    log(`sabr mock init/index: delegate built=${JSON.stringify(built)}, ` +
+      `&init answered ${initBytes.length} mock bytes [${initBytes.join(',')}]`)
+    initSetup.cleanup()
     log(`sabr mock cleanup unregistered: ${unregistered.join(', ')}`)
+    const initIndexOk = built.scheme === 'sabr-mock' &&
+      built.hasInitIndexSource === true &&
+      built.init.join(',') === '10,11' && built.index.join(',') === '12,13' &&
+      initBytes.join(',') === '10,11,12,13'
+    gate.sabr = {
+      parserMime: registered.parser?.mime ?? null,
+      scheme: registered.scheme?.scheme ?? null,
+      segmentBytes: bytes.length,
+      clientVersionHeader: forwarded?.headers?.['X-Youtube-Client-Version'] ?? null,
+      parserRefusedWithoutDelegate: parserRefused,
+      initIndex: { delegate: built, initBytes, ok: initIndexOk },
+      unregistered: [...unregistered]
+    }
+    publishGate()
     const ok = registered.parser?.mime === SABR_MANIFEST_MIME_TYPE &&
       registered.scheme?.scheme === 'sabr-mock' &&
       forwarded?.headers?.['X-Youtube-Client-Version'] === 'mock-client-version' &&
-      bytes.length === 4 && parserRefused && unregistered.length === 2
+      bytes.length === 4 && parserRefused && initIndexOk &&
+      unregistered.length === 4
     setCheck('sabr', ok,
-      ok ? 'pass (mock only: wiring, header, refusal, cleanup)'
+      ok ? 'pass (mock only: wiring, header, refusal, init/index, cleanup)'
          : 'FAIL: mock wiring mismatch (see log)')
     verdict.textContent = ok
-      ? 'SABR mock wiring OK. This is not YouTube SABR: no real ' +
-        'manifest, segment, or token was involved.'
+      ? 'SABR mock wiring + init/index hook OK. This is not YouTube ' +
+        'SABR: no real manifest, segment, or token was involved.'
       : 'SABR mock wiring FAILED. See log.'
     verdict.className = ok ? 'pass' : 'fail'
   } catch (error) {
@@ -599,6 +725,50 @@ document.getElementById('bgutils').addEventListener('click', async (event) => {
     : 'bgutils: at least one subpath failed to load or is missing exports. See log.'
   bgVerdictEl.className = allLoaded ? 'pass' : 'fail'
   setCheck('bgutils', allLoaded)
+  button.disabled = false
+})
+
+// Run-all: clicks each automated check in order and waits for its
+// checklist entry to be (re)written. It adds no verdict of its own
+// beyond counting what the checks reported; a timeout is a FAIL
+// entry, never a pass. Extractor, bgutils and the manual dist-app
+// screenshot stay outside it, as the page text says.
+document.getElementById('run-all').addEventListener('click', async (event) => {
+  const button = event.currentTarget
+  const verdict = document.getElementById('run-all-verdict')
+  const steps = [
+    ['env-check', 'viewport', 5000],
+    ['dist', 'dist', 60000],
+    ['fetch', 'fetch', 30000],
+    ['public-player', 'shaka', 60000],
+    ['sabr', 'sabr', 15000],
+    ['player', 'player-error', 15000]
+  ]
+  button.disabled = true
+  verdict.textContent = 'Running automated gate checks...'
+  verdict.className = ''
+  log('run-all: starting automated gate checks')
+  for (const [buttonId, checkId, timeoutMs] of steps) {
+    const before = gate.checks[checkId]
+    document.getElementById(buttonId).click()
+    const deadline = Date.now() + timeoutMs
+    while (gate.checks[checkId] === before && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 200))
+    }
+    if (gate.checks[checkId] === before) {
+      setCheck(checkId, false, `FAIL: no result within ${timeoutMs / 1000}s (run-all)`)
+    }
+    log(`run-all: ${checkId} -> ${gate.checks[checkId].ok ? 'pass' : 'FAIL'}`)
+  }
+  const ids = ['viewport', 'dist', 'locale', 'fetch', 'shaka', 'sabr', 'player-error']
+  const passed = ids.filter(id => gate.checks[id]?.ok).length
+  const ok = passed === ids.length
+  verdict.textContent = `automated gate: ${passed}/${ids.length} checks passed. ` +
+    'Extractor, bgutils and the manual dist-app screenshot are not ' +
+    'included; copy the gate JSON above as the evidence.'
+  verdict.className = ok ? 'pass' : 'fail'
+  log(`run-all: done, ${passed}/${ids.length} passed`)
+  publishGate()
   button.disabled = false
 })
 </script>

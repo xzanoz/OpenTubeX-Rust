@@ -75,8 +75,12 @@
 //! `tab_session_clear` (restored at startup per
 //! `startupBehavior`, saved whenever tabs change) and
 //! `app-menu` events map to renderer actions. On the plain
-//! web tabs still work in memory; only persistence and the
-//! menu are no-ops there.
+//! web the same tab session persists in `localStorage`
+//! through [`crate::persist`] instead (restored at startup
+//! per `startupBehavior`, saved whenever tabs change, an
+//! explicitly opened hash appended after the restored tabs);
+//! only the menu is a no-op there. The web session holds
+//! open tabs and the active id, not the closed stack.
 
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -436,6 +440,52 @@ fn tabs_from_session(session: &Value) -> Option<(Vec<TabState>, String, Vec<TabS
         .to_owned();
     let closed = tabs_from_session_list(session.get("closedTabs"));
     Some((tabs, active, closed))
+}
+
+/// Open tabs as the persisted web session: unknown-hash tabs
+/// drop out like in [`tabs_session_value`], and a dropped or
+/// stale active id falls back to the first saved tab. The
+/// renderer holds no pinned or incognito flag, so both save
+/// as `false`, matching `tab_session_entry`.
+fn persisted_tab_state(tabs: &[TabState], active: &str) -> crate::persist::PersistedTabState {
+    let tabs: Vec<crate::persist::PersistedTab> = tabs
+        .iter()
+        .filter(|tab| !matches!(tab.destination, Destination::Unknown(_)))
+        .map(|tab| crate::persist::PersistedTab {
+            id: tab.id.clone(),
+            url: hash_for_destination(&tab.destination),
+            title: tab_title(&tab.destination),
+            is_pinned: false,
+            is_incognito: false,
+        })
+        .collect();
+    let active_tab_id = tabs
+        .iter()
+        .find(|tab| tab.id == active)
+        .or_else(|| tabs.first())
+        .map(|tab| tab.id.clone());
+    crate::persist::PersistedTabState {
+        tabs,
+        active_tab_id,
+    }
+}
+
+/// The persisted web session as renderer state, through the
+/// same sanitizer as the shell session: incognito tabs and
+/// urls no route matches never restore. `None` when no tab
+/// restores; the closed stack is not persisted on the web.
+fn tabs_from_persisted(
+    state: &crate::persist::PersistedTabState,
+) -> Option<(Vec<TabState>, String)> {
+    let session = json!({
+        "tabs": state.tabs.iter().map(|tab| json!({
+            "id": tab.id,
+            "url": tab.url,
+            "isIncognito": tab.is_incognito,
+        })).collect::<Vec<_>>(),
+        "activeTabId": state.active_tab_id,
+    });
+    tabs_from_session(&session).map(|(tabs, active, _closed)| (tabs, active))
 }
 
 /// Session tabs plus the tabs already open when the restore
@@ -3981,10 +4031,11 @@ pub fn App() -> impl IntoView {
 /// The application: side navigation plus the routed screen.
 /// `data` is the shell-supplied state, and the shell then owns
 /// persistence. Without it the web build loads settings,
-/// subscriptions, history, and playlists from `localStorage` (see
-/// [`crate::persist`]) and saves them back on every change, so a
-/// reload keeps the user's state; a newer-schema document disables
-/// saving instead of being overwritten.
+/// subscriptions, history, playlists, and the open-tab session
+/// from `localStorage` (see [`crate::persist`]) and saves them
+/// back on every change, so a reload keeps the user's state; a
+/// newer-schema document disables saving instead of being
+/// overwritten.
 #[component]
 pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     let (initial, persist_enabled) = match data {
@@ -3995,17 +4046,9 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         }
     };
     let data = RwSignal::new(initial);
-    if persist_enabled {
-        // Save on change, skipping rewrites of the same document.
-        // The first run also migrates a legacy document forward.
-        Effect::new(move |previous: Option<String>| {
-            let encoded = data.with(crate::persist::encode);
-            if previous.as_deref() != Some(encoded.as_str()) {
-                data.with_untracked(|data| crate::persist::save_encoded(&encoded, data));
-            }
-            encoded
-        });
-    }
+    // The save effect sits below the tab restore, so its first
+    // document already holds the restored (or cleared) tabs
+    // instead of rewriting the loaded session once first.
     // Screen labels read through i18n. The built-in en/id tables
     // render first; the effect below loads the real locale YAML
     // in the background at startup and reloads it whenever
@@ -4149,6 +4192,54 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         );
     });
 
+    // Plain web tab session: restore the persisted tabs
+    // synchronously, before the hashchange listener exists, so
+    // activating the restored tab sets hash and destination
+    // without an event round trip. The Tauri shell restores
+    // through `tab_session_load` below instead, and a
+    // shell-supplied `data` or a newer-schema document
+    // (`persist_enabled` false) restores nothing. An explicit
+    // startup hash appends after the restored tabs and stays
+    // active, like the shell restore.
+    let web_tabs = persist_enabled && !in_tauri_shell();
+    if web_tabs {
+        let behavior = data
+            .get_untracked()
+            .settings
+            .get("startupBehavior")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        match startup_tab_action(behavior.as_deref()) {
+            StartupTabAction::Clear => {
+                crate::persist::set_tab_state(crate::persist::PersistedTabState::default());
+            }
+            StartupTabAction::Landing => {
+                tabs.set(vec![TabState {
+                    id: "main".to_owned(),
+                    destination: Destination::Route(Route::Home),
+                }]);
+                activate_tab.run("main".to_owned());
+            }
+            StartupTabAction::Restore => {
+                if let Some((saved, active)) = tabs_from_persisted(&crate::persist::tab_state()) {
+                    if restore_replaces(&destination.get_untracked()) {
+                        tabs.set(saved);
+                        activate_tab.run(active);
+                    } else {
+                        let (merged, merged_active) = merge_open_tabs(
+                            saved,
+                            &[],
+                            tabs.get_untracked(),
+                            &active_tab.get_untracked(),
+                        );
+                        tabs.set(merged);
+                        activate_tab.run(merged_active);
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(target_arch = "wasm32")]
     {
         use wasm_bindgen::JsCast;
@@ -4175,9 +4266,10 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     }
 
     // Tab session + application menu, shell only: on the plain
-    // web `in_tauri_shell` is false, tabs live in memory, and
-    // none of this runs. Startup loads the saved session and
-    // restores every tab (or clears it / opens one Home tab
+    // web `in_tauri_shell` is false, the `localStorage` session
+    // above already restored, and none of this runs. Startup
+    // loads the saved session and restores every tab (or
+    // clears it / opens one Home tab
     // per `startupBehavior`); saving waits for that load so
     // the placeholder route cannot overwrite the saved
     // session first. After that, every tab change saves the
@@ -4286,6 +4378,26 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         }
         encoded
     });
+    if persist_enabled {
+        // Save on change, skipping rewrites of the same
+        // document; the first run also migrates a legacy
+        // document forward. On the plain web the effect also
+        // tracks the tab strip, so opening, closing, switching,
+        // or navigating a tab saves the whole document with the
+        // new session; in the Tauri shell tabs persist through
+        // `tab_session_save` above and the loaded web session
+        // rides along unchanged.
+        Effect::new(move |previous: Option<String>| {
+            if web_tabs {
+                crate::persist::set_tab_state(persisted_tab_state(&tabs.get(), &active_tab.get()));
+            }
+            let encoded = data.with(crate::persist::encode);
+            if previous.as_deref() != Some(encoded.as_str()) {
+                data.with_untracked(|data| crate::persist::save_encoded(&encoded, data));
+            }
+            encoded
+        });
+    }
 
     view! {
         <div class="app">
@@ -4593,6 +4705,60 @@ mod tests {
         ] {
             assert_eq!(tabs_from_session(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn web_persisted_tabs_round_trip_through_renderer_state() {
+        let tabs = vec![
+            TabState {
+                id: "main".into(),
+                destination: Destination::Route(Route::Home),
+            },
+            TabState {
+                id: "tab-2".into(),
+                destination: Destination::Route(Route::Watch { id: "abc".into() }),
+            },
+            TabState {
+                id: "tab-3".into(),
+                destination: Destination::Unknown("#/nope".into()),
+            },
+        ];
+        // Unknown-hash tabs never persist; the active tab and
+        // each route survive the round trip.
+        let persisted = persisted_tab_state(&tabs, "tab-2");
+        assert_eq!(persisted.tabs.len(), 2);
+        assert_eq!(persisted.tabs[1].url, "#/watch/abc");
+        assert_eq!(persisted.tabs[1].title, "Watch abc");
+        assert_eq!(persisted.active_tab_id.as_deref(), Some("tab-2"));
+        let (restored, active) = tabs_from_persisted(&persisted).expect("restored");
+        assert_eq!(restored, tabs[..2]);
+        assert_eq!(active, "tab-2");
+        // An active id that dropped out falls back to the
+        // first saved tab, on save and on restore alike.
+        assert_eq!(
+            persisted_tab_state(&tabs, "tab-3").active_tab_id.as_deref(),
+            Some("main")
+        );
+        // Incognito and unroutable persisted tabs never
+        // restore, and an empty session restores nothing.
+        let mut secret = persisted.clone();
+        secret.tabs[1].is_incognito = true;
+        secret.tabs.push(crate::persist::PersistedTab {
+            id: "ext".into(),
+            url: "https://example.com/watch".into(),
+            ..Default::default()
+        });
+        let (restored, active) = tabs_from_persisted(&secret).expect("restored");
+        assert_eq!(restored.len(), 1);
+        assert_eq!(active, "main");
+        assert_eq!(
+            tabs_from_persisted(&crate::persist::PersistedTabState::default()),
+            None
+        );
+        assert_eq!(
+            persisted_tab_state(&[], "main"),
+            crate::persist::PersistedTabState::default()
+        );
     }
 
     #[test]

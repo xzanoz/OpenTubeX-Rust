@@ -400,13 +400,37 @@ packages. What actually happened:
   to be reloaded", while both with-player steps answered `OK`;
   `videoOk` in the verdict reflects the no-player step and read
   `false`.)
+- SABR segment fetch (`--po --jsdom --sabr`, same day): the harness
+  POSTed real `VideoPlaybackAbrRequest`s to the deciphered
+  `serverAbrStreamingUrl` (with `cpn`, the ustreamer config, and
+  the minted token in the streamer context; protobuf/UMP wire code
+  hand-rolled in the harness, field numbers from the googlevideo
+  protos, mirroring `rust/crates/opentubex-net/src/sabr.rs`). After
+  two `SABR_REDIRECT` handshake answers, the third attempt answered
+  HTTP 200 with a 308,700-byte UMP stream carrying complete
+  segments for both selected formats: video itag 160 init
+  (770 bytes, `ftyp` first box, length matching its `MediaHeader`)
+  and media sequence 1 (55,476 bytes, `moof`, 5,400 ms, from
+  0 ms), audio itag 249 init (292 bytes, EBML) and media, plus
+  sequences 2-3 the server sent ahead in the same response. A
+  repeat run without `--po` (empty token) also received the same
+  init and media bytes after one redirect. Both runs carried
+  `STREAM_PROTECTION_STATUS` 2 (attestation pending), so the
+  session was not fully attested even with the minted token; per
+  the app's own notes YouTube serves about a minute of an
+  unattested session before withholding media, and this fetch does
+  not prove attestation or long-session playback. Segment bytes,
+  the SABR URL, and the token were not printed or kept; only
+  segment metadata (itag, init/media, sequence, byte counts,
+  completeness, first box) is reported.
 
 Read that result narrowly. The extractor, player retrieval, decipher
-evaluator, search, anonymous PO-token minting, and feeding the token
-back into `getBasicInfo` work against the real libraries in Node
-under jsdom. That is not browser proof, and it is not playback: no
-SABR segment was fetched, no manifest was built from the
-`serverAbrStreamingUrl`, and Shaka never saw a stream. 0 URLs after
+evaluator, search, anonymous PO-token minting, feeding the token
+back into `getBasicInfo`, and fetching real SABR init/media
+segments work against the real libraries in Node under jsdom. That
+is not browser proof, and it is not playback: no manifest was built
+from the `serverAbrStreamingUrl`, Shaka never saw a stream, and
+nothing decoded the segments. 0 URLs after
 the decipher pass plus a server-ABR streaming URL, with and without
 the token, is YouTube answering SABR-only, where adaptive formats
 carry neither `url` nor `signature_cipher`. The harness counts
@@ -416,7 +440,8 @@ inferred. The earlier stub failure proves only that a stub window
 fingerprint is refused an integrity token.
 
 For a Rust consumer, `node rust/bridge/youtubei-harness.mjs --json`
-(add `--po` for the mint attempt) prints the same summary as one line
+(add `--po` for the mint attempt, `--sabr` for the segment fetch)
+prints the same summary as one line
 and nothing else: `schemaVersion: 1`, `kind:
 "opentubex-youtubei-harness"`, `anonymous: true`, the raw `steps`,
 and a derived `verdict` (`videoOk`, `playability`,
@@ -452,7 +477,11 @@ options and malformed versions exit 2 instead of running. When a token was minte
 back, `poToken.feedback` carries the same `streamingMode`/counts
 measured on that answer (step `extractor-with-po-token`), so a
 consumer reads the with-token result without re-deriving it; the
-field is absent when no token was minted. `streamingMode` is
+field is absent when no token was minted. When `--sabr` ran, the
+verdict also carries `sabr` (`attempted`, `ok`, `poTokenUsed`,
+`initBytes`, `mediaBytes`, `attempts`, `streamProtectionStatus`;
+the step `sabr-segment` has the per-attempt part types and segment
+metadata), absent otherwise. `streamingMode` is
 `direct-urls`, `sabr-only` (only when 0 format URLs, 0 signature
 ciphers, and a server-ABR URL were all measured), `ciphered-no-url`,
 `no-urls`, or `unknown` when the with-player step failed; unattempted
@@ -473,31 +502,37 @@ SABR playback, as far as this VM has actually proven it:
 - Proven: an anonymous session gets a deciphered
   `serverAbrStreamingUrl` plus 14 adaptive format descriptors (ids,
   codecs, bitrates) with no URLs; a PO token minted under jsdom is
-  accepted when fed back, and the SABR answer is unchanged in shape.
-  That is exactly the input the app's existing SABR path consumes:
-  `Watch.js` `createLocalSabrManifest` builds a local manifest from
+  accepted when fed back, and the SABR answer is unchanged in shape;
+  and the harness `--sabr` step fetched real init and media segment
+  bytes from that URL over the UMP/protobuf POST (2026-12-23, with
+  and without the minted token; numbers above). That is exactly the
+  input the app's existing SABR path consumes: `Watch.js`
+  `createLocalSabrManifest` builds a local manifest from
   `streaming_data.server_abr_streaming_url` plus `{ poToken,
   mintPoToken }`, `SabrManifestParser` / `SabrSchemePlugin` serve
   segments to Shaka, and the Rust port already carries
   `sabr_manifest_parser.rs` / `sabr_scheme_plugin.rs` in
-  `opentubex-core`.
-- Not proven: fetching an actual SABR segment from that URL (the
-  UMP/protobuf POST with format ids and the token in the request,
-  which the scheme plugin performs), Shaka playing the result, any
-  of it in a browser or Tauri webview, and token refresh over a long
-  session. Auto quality stays unavailable on SABR streams, as in the
-  current app. Direct format URLs should not be expected from an
-  anonymous WEB session, token or not, based on the run above.
+  `opentubex-core`, with the segment fetch itself in
+  `opentubex-net` `sabr.rs`.
+- Not proven: Shaka playing the result, any of it in a browser or
+  Tauri webview, a fully attested session (`STREAM_PROTECTION_STATUS`
+  stayed 2, attestation pending, in both segment runs, so media
+  withholding after about a minute and token refresh over a long
+  session are still open), and sustained segment-by-segment
+  playback past the first response. Auto quality stays unavailable
+  on SABR streams, as in the current app. Direct format URLs should
+  not be expected from an anonymous WEB session, token or not,
+  based on the runs above.
 
 Next steps, in order:
 
 1. Wire `serverAbrStreamingUrl` plus the minted PO token into the
-   SABR path above and fetch one real segment in the harness or the
-   app shell; that is the first actual playback evidence. In the
-   app, minting still belongs in the isolated Tauri webview with no
-   user data, mirroring `src/main/poTokenGenerator.js` and
-   `src/botGuardScript.js`; the jsdom run is a harness check, not
-   the app's minting home.
+   SABR path above in the app shell and play it through Shaka; the
+   harness segment fetch is done, playback is the remaining
+   evidence. In the app, minting still belongs in the isolated
+   Tauri webview with no user data, mirroring
+   `src/main/poTokenGenerator.js` and `src/botGuardScript.js`; the
+   jsdom run is a harness check, not the app's minting home.
 2. Keep the browser gate above for the web build: Node success does
    not cover CORS, the eval CSP the decipher evaluator needs, or
    Shaka playback.

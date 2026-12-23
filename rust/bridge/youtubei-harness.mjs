@@ -12,8 +12,23 @@
 //   npm install --ignore-scripts youtubei.js@18.3.0 bgutils-js@4.0.3
 //   YOUTUBEI_PATH=/path/to/node_modules/youtubei.js \
 //   BGUTILS_PATH=/path/to/node_modules/bgutils-js \
-//     node rust/bridge/youtubei-harness.mjs [videoId] [--po] [--jsdom] [--json]
-//       [--client-version <version>]
+//     node rust/bridge/youtubei-harness.mjs [videoId] [--po] [--jsdom] [--sabr]
+//       [--json] [--client-version <version>]
+//
+// --sabr additionally takes the deciphered serverAbrStreamingUrl,
+// cpn, ustreamer config and adaptive formats from the with-player
+// answer (the with-po-token answer when a token was minted, with
+// that token in the SABR streamer context) and POSTs real SABR
+// segment requests for the lowest-bitrate audio/video formats:
+// first the initialization segment, then a media segment at time 0,
+// applying redirect/playback-cookie/context/backoff handshake parts
+// between attempts like SabrSchemePlugin. The protobuf/UMP wire
+// code is a minimal port of rust/crates/opentubex-net/src/sabr.rs
+// (field numbers from the googlevideo protos the app pins), so the
+// harness needs no extra library. Only segment metadata is
+// reported (itag, init/media, sequence, byte count, completeness,
+// first box type); segment bytes, the SABR URL and the token never
+// leave the process.
 //
 // Without the env vars it tries the bare specifiers 'youtubei.js' /
 // 'bgutils-js' (works if run from a dir whose node_modules has them).
@@ -97,6 +112,8 @@ Options:
   --json                     single-line JSON on stdout, nothing else
   --po                       also attempt PO-token mint + feedback call
   --jsdom                    stand up a jsdom window for --po minting
+  --sabr                     also fetch a real SABR init + media segment
+                             (uses the minted token when --po minted one)
   --client-version <version> Innertube WEB client version to inject
                              into each session context (wins over the
                              INNERTUBE_CLIENT_VERSION env var; unset
@@ -120,7 +137,7 @@ for (let i = 0; i < args.length; i++) {
     if (argClientVersion == null) argError ??= '--client-version needs a version value'
   } else if (a.startsWith('--client-version=')) {
     argClientVersion = a.slice('--client-version='.length)
-  } else if (['--json', '--po', '--jsdom', '--dry-run', '--help'].includes(a)) {
+  } else if (['--json', '--po', '--jsdom', '--sabr', '--dry-run', '--help'].includes(a)) {
     flags.add(a)
   } else if (a.startsWith('--')) {
     // A typo'd flag must not silently measure the wrong thing.
@@ -167,6 +184,7 @@ if (flags.has('--dry-run')) {
     videoId,
     po: flags.has('--po'),
     jsdom: flags.has('--jsdom'),
+    sabr: flags.has('--sabr'),
     innertubeClientVersion: { requested: requestedClientVersion, source: clientVersionSource }
   }, null, jsonMode ? 0 : 2))
   process.exit(0)
@@ -204,6 +222,7 @@ function buildVerdict(steps) {
   const withPlayer = steps['extractor-with-player']
   const po = steps['po-token-mint']
   const feedback = steps['extractor-with-po-token']
+  const sabr = steps['sabr-segment']
   const measured = withPlayer?.ok ? withPlayer : null
   return {
     videoOk: !!(noPlayer?.ok && noPlayer.playability === 'OK'),
@@ -244,7 +263,21 @@ function buildVerdict(steps) {
             }
           }
         : {})
-    }
+    },
+    // Present only when --sabr ran, like poToken.feedback above.
+    ...(sabr
+      ? {
+          sabr: {
+            attempted: true,
+            ok: !!sabr.ok,
+            poTokenUsed: sabr.poTokenUsed ?? null,
+            initBytes: sabr.initBytes ?? null,
+            mediaBytes: sabr.mediaBytes ?? null,
+            attempts: sabr.attempts?.length ?? null,
+            streamProtectionStatus: sabr.streamProtectionStatus ?? null
+          }
+        }
+      : {})
   }
 }
 
@@ -301,6 +334,9 @@ function errView(error) {
   return {
     ok: false,
     ...(error.windowStub != null ? { windowStub: error.windowStub } : {}),
+    // Measured detail a step attached to its failure (e.g. the SABR
+    // attempts before the server refused); counts only, as elsewhere.
+    ...(error.detail ?? {}),
     errors: chain,
     botCheckSuspected: /sign in to confirm|not a bot|LOGIN_REQUIRED|bot/i.test(text)
   }
@@ -409,9 +445,15 @@ const evalShim = data => {
   return new Function(data.output)()
 }
 
+// Latest with-player answer, kept in-process only as the --sabr
+// step's input (its serverAbrStreamingUrl/ustreamer config are
+// never printed); the with-po-token answer replaces it when present.
+let sabrSource = null
+
 await step('extractor-with-player', async () => {
   const extractor = await makeExtractor({ library: youtubei.mod, withPlayer: true, evalShim })
   const info = await extractor.getBasicInfo(videoId)
+  sabrSource = { info, client: extractor.getContext()?.client ?? null }
   return {
     clientVersion: extractor.getContext()?.client?.clientVersion ?? null,
     evalShim: 'native-function',
@@ -430,10 +472,10 @@ await step('search', async () => {
   }
 })
 
+// Held only in this process, only to feed the feedback and --sabr
+// steps below; never printed, logged, or written anywhere.
+let mintedToken = null
 if (flags.has('--po')) {
-  // Held only in this process, only to feed the step below; never
-  // printed, logged, or written anywhere.
-  let mintedToken = null
   await step('po-token-mint', async () => {
     const bg = await loadPackage('BGUTILS_PATH', 'bgutils-js', '/botguard')
     summary.library.bgutilsVersion = bg.version
@@ -536,6 +578,7 @@ if (flags.has('--po')) {
         library: youtubei.mod, withPlayer: true, evalShim, poToken: mintedToken
       })
       const info = await extractor.getBasicInfo(videoId, { poToken: mintedToken })
+      sabrSource = { info, client: extractor.getContext()?.client ?? null }
       return {
         clientVersion: extractor.getContext()?.client?.clientVersion ?? null,
         evalShim: 'native-function',
@@ -545,8 +588,456 @@ if (flags.has('--po')) {
         ...measureInfo(info)
       }
     })
-    mintedToken = null
+    if (!flags.has('--sabr')) mintedToken = null
   }
+}
+// --- Real SABR segment fetch (--sabr) ---
+//
+// Minimal port of the wire code in rust/crates/opentubex-net/src/
+// sabr.rs, which itself mirrors SabrSchemePlugin.js: one segment is
+// one POST of a protobuf VideoPlaybackAbrRequest to the
+// serverAbrStreamingUrl (rn request-number parameter), answered by
+// a UMP part stream whose MEDIA_HEADER parts select the MEDIA
+// payloads and whose other parts carry the session state the next
+// request echoes (redirect URL, playback cookie, SABR contexts,
+// backoff). Field numbers are the googlevideo protos' (the version
+// package.json pins); hand-rolled wire format, no new dependency.
+// Two requests are made, like Shaka's first two: the video
+// initialization segment, then a media segment at player time 0
+// with the audio format reported fully buffered. Handshake answers
+// (no media yet) are applied and retried, at most 8 attempts total.
+
+const SABR_PART = {
+  MEDIA_HEADER: 20, MEDIA: 21, MEDIA_END: 22, NEXT_REQUEST_POLICY: 35,
+  SABR_REDIRECT: 43, SABR_ERROR: 44, RELOAD_PLAYER_RESPONSE: 46,
+  SABR_CONTEXT_UPDATE: 57, STREAM_PROTECTION_STATUS: 58
+}
+const SABR_MAX_RESPONSE_BYTES = 128 * 1024 * 1024 // sabrProtocol.js budget
+
+function protoVarint(out, value) {
+  let v = BigInt.asUintN(64, BigInt(value))
+  do {
+    let byte = Number(v & 0x7fn)
+    v >>= 7n
+    if (v) byte |= 0x80
+    out.push(byte)
+  } while (v)
+}
+const protoVarintField = (out, number, value) => {
+  protoVarint(out, number << 3)
+  protoVarint(out, value)
+}
+const protoBytesField = (out, number, bytes) => {
+  protoVarint(out, (number << 3) | 2)
+  protoVarint(out, bytes.length)
+  for (const byte of bytes) out.push(byte)
+}
+const protoStringField = (out, number, text) =>
+  protoBytesField(out, number, new TextEncoder().encode(text))
+
+// Yields [fieldNumber, varintNumber | Uint8Array]; fixed32/64 fields
+// are skipped (reported as null) since nothing here reads them.
+function* protoFields(bytes) {
+  let offset = 0
+  const readVarint = () => {
+    let value = 0n
+    let shift = 0n
+    for (;;) {
+      if (offset >= bytes.length) throw new Error('truncated protobuf varint')
+      const byte = bytes[offset++]
+      value |= BigInt(byte & 0x7f) << shift
+      if (!(byte & 0x80)) return value
+      shift += 7n
+      if (shift > 63n) throw new Error('protobuf varint too long')
+    }
+  }
+  while (offset < bytes.length) {
+    const tag = readVarint()
+    const number = Number(tag >> 3n)
+    switch (Number(tag & 7n)) {
+      case 0: yield [number, Number(readVarint())]; break
+      case 2: {
+        const length = Number(readVarint())
+        if (offset + length > bytes.length) throw new Error('truncated protobuf bytes field')
+        yield [number, bytes.subarray(offset, offset + length)]
+        offset += length
+        break
+      }
+      case 5: offset += 4; yield [number, null]; break
+      case 1: offset += 8; yield [number, null]; break
+      default: throw new Error(`unsupported protobuf wire type ${Number(tag & 7n)}`)
+    }
+    if (offset > bytes.length) throw new Error('truncated protobuf fixed field')
+  }
+}
+const protoField = (bytes, wanted) => {
+  for (const [number, value] of protoFields(bytes)) {
+    if (number === wanted) return value
+  }
+  return undefined
+}
+
+// UMP varint (sabr.rs read_ump_varint): the first byte's leading
+// ones say how many bytes follow, value bits are little-endian.
+function readUmpVarint(bytes, offset) {
+  const first = bytes[offset]
+  if (first === undefined) return null
+  const length = first < 0x80 ? 1 : first < 0xc0 ? 2 : first < 0xe0 ? 3 : first < 0xf0 ? 4 : 5
+  if (offset + length > bytes.length) return null
+  let value = length === 5 ? 0 : first & (0xff >> length)
+  let shift = length === 5 ? 0 : 8 - length
+  for (let i = 1; i < length; i++) {
+    value += bytes[offset + i] * 2 ** shift
+    shift += 8
+  }
+  return [value, length]
+}
+
+const sabrFormatIdBytes = ({ itag, lastModified, xtags }) => {
+  const out = []
+  protoVarintField(out, 1, itag)
+  if (lastModified) protoVarintField(out, 2, lastModified)
+  if (xtags) protoStringField(out, 3, xtags)
+  return Uint8Array.from(out)
+}
+
+function encodeSabrRequest({ audio, video, isInit, client, poTokenBytes, session, ustreamerConfig }) {
+  const abrState = []
+  if (video.height) {
+    protoVarintField(abrState, 16, video.height) // stickyResolution
+    protoVarintField(abrState, 21, video.height) // lastManualSelectedResolution
+    protoVarintField(abrState, 18, video.width ?? 0)
+    protoVarintField(abrState, 19, video.height)
+  }
+  protoVarintField(abrState, 22, 0) // viewport not flexible
+  protoVarintField(abrState, 23, 0) // bandwidthEstimate, as at app start
+  protoVarintField(abrState, 28, 0) // playerTimeMs
+  const rate = new DataView(new ArrayBuffer(4))
+  rate.setFloat32(0, 1, true)
+  protoVarint(abrState, (35 << 3) | 5) // playbackRate, fixed32
+  for (const byte of new Uint8Array(rate.buffer)) abrState.push(byte)
+  protoVarintField(abrState, 40, 0) // enabledTrackTypesBitfield (video request)
+  protoVarintField(abrState, 46, audio.isDrc ? 1 : 0)
+  protoVarintField(abrState, 76, audio.isVoiceBoost ? 1 : 0)
+
+  const clientInfo = []
+  const clientNameIds = { WEB: 1, MWEB: 2, ANDROID: 3, IOS: 5, TVHTML5: 7, WEB_EMBEDDED_PLAYER: 56 }
+  if (client?.hl) protoStringField(clientInfo, 1, client.hl)
+  if (client?.deviceMake) protoStringField(clientInfo, 12, client.deviceMake)
+  if (client?.deviceModel) protoStringField(clientInfo, 13, client.deviceModel)
+  if (clientNameIds[client?.clientName] != null) {
+    protoVarintField(clientInfo, 16, clientNameIds[client.clientName])
+  }
+  if (client?.clientVersion) protoStringField(clientInfo, 17, client.clientVersion)
+  if (client?.osName) protoStringField(clientInfo, 18, client.osName)
+  if (client?.osVersion) protoStringField(clientInfo, 19, client.osVersion)
+
+  const streamerContext = []
+  protoBytesField(streamerContext, 1, Uint8Array.from(clientInfo))
+  protoBytesField(streamerContext, 2, poTokenBytes)
+  if (session.playbackCookie) protoBytesField(streamerContext, 3, session.playbackCookie)
+  for (const [type, value] of session.contexts) {
+    if (!session.activeContextTypes.has(type)) continue
+    const context = []
+    protoVarintField(context, 1, type)
+    protoBytesField(context, 2, value)
+    protoBytesField(streamerContext, 5, Uint8Array.from(context))
+  }
+  for (const type of session.contexts.keys()) {
+    if (!session.activeContextTypes.has(type)) protoVarintField(streamerContext, 6, type)
+  }
+
+  const out = []
+  protoBytesField(out, 1, Uint8Array.from(abrState))
+  if (!isInit) {
+    // The media request names the formats whose init it already has,
+    // and reports the audio format fully buffered so only the wanted
+    // video segment is sent (fillBufferedRanges in the app).
+    protoBytesField(out, 2, sabrFormatIdBytes(audio))
+    protoBytesField(out, 2, sabrFormatIdBytes(video))
+    const fullAudio = []
+    protoBytesField(fullAudio, 1, sabrFormatIdBytes(audio))
+    protoVarintField(fullAudio, 2, 0)
+    protoVarintField(fullAudio, 3, 2147483647)
+    protoVarintField(fullAudio, 4, 2147483647)
+    protoVarintField(fullAudio, 5, 2147483647)
+    protoBytesField(out, 3, Uint8Array.from(fullAudio))
+  }
+  protoBytesField(out, 5, ustreamerConfig)
+  protoBytesField(out, 16, sabrFormatIdBytes(audio))
+  protoBytesField(out, 17, sabrFormatIdBytes(video))
+  protoBytesField(out, 19, Uint8Array.from(streamerContext))
+  return Uint8Array.from(out)
+}
+
+// Parse one UMP response, keeping every segment it carries (the app
+// keeps only the wanted one; the harness reports all it received).
+function parseSabrResponse(bytes) {
+  const parsed = {
+    segments: [], partTypes: {}, redirectUrl: null, backoffTimeMs: null,
+    playbackCookie: null, contextUpdates: [], streamProtectionStatus: null,
+    reloadPlayer: false, sabrError: null
+  }
+  const byHeaderId = new Map()
+  let offset = 0
+  while (offset < bytes.length) {
+    const type = readUmpVarint(bytes, offset)
+    if (!type) throw new Error('truncated UMP part type')
+    offset += type[1]
+    const size = readUmpVarint(bytes, offset)
+    if (!size) throw new Error('truncated UMP part size')
+    offset += size[1]
+    if (size[0] > SABR_MAX_RESPONSE_BYTES) throw new Error('UMP part over the 128 MiB budget')
+    if (offset + size[0] > bytes.length) throw new Error('truncated UMP part payload')
+    const payload = bytes.subarray(offset, offset + size[0])
+    offset += size[0]
+    parsed.partTypes[type[0]] = (parsed.partTypes[type[0]] ?? 0) + 1
+    switch (type[0]) {
+      case SABR_PART.MEDIA_HEADER: {
+        const segment = { chunks: [], bytes: 0, complete: false }
+        for (const [number, value] of protoFields(payload)) {
+          if (number === 1) segment.headerId = value
+          else if (number === 8) segment.isInitialization = !!value
+          else if (number === 9) segment.sequenceNumber = value
+          else if (number === 11) segment.startMs = value
+          else if (number === 12) segment.durationMs = value
+          else if (number === 13) {
+            segment.itag = protoField(value, 1) ?? null
+            segment.lastModified = protoField(value, 2) ?? 0
+          } else if (number === 14) segment.expectedBytes = value
+        }
+        byHeaderId.set(segment.headerId, segment)
+        parsed.segments.push(segment)
+        break
+      }
+      case SABR_PART.MEDIA: {
+        const headerId = readUmpVarint(payload, 0)
+        const segment = headerId && byHeaderId.get(headerId[0])
+        if (segment) {
+          segment.chunks.push(payload.subarray(headerId[1]))
+          segment.bytes += payload.length - headerId[1]
+        }
+        break
+      }
+      case SABR_PART.MEDIA_END: {
+        const headerId = readUmpVarint(payload, 0)
+        const segment = headerId && byHeaderId.get(headerId[0])
+        if (segment) segment.complete = true
+        break
+      }
+      case SABR_PART.NEXT_REQUEST_POLICY:
+        parsed.backoffTimeMs = protoField(payload, 4) ?? null
+        parsed.playbackCookie = protoField(payload, 7) ?? null
+        break
+      case SABR_PART.SABR_REDIRECT: {
+        const url = protoField(payload, 1)
+        parsed.redirectUrl = url ? new TextDecoder().decode(url) : null
+        break
+      }
+      case SABR_PART.SABR_ERROR: {
+        const kind = protoField(payload, 1)
+        parsed.sabrError = {
+          type: kind ? new TextDecoder().decode(kind) : '',
+          code: protoField(payload, 2) ?? 0
+        }
+        break
+      }
+      case SABR_PART.RELOAD_PLAYER_RESPONSE:
+        parsed.reloadPlayer = true
+        break
+      case SABR_PART.SABR_CONTEXT_UPDATE: {
+        const contextType = protoField(payload, 1)
+        if (contextType != null) {
+          parsed.contextUpdates.push({
+            type: contextType,
+            value: protoField(payload, 3) ?? new Uint8Array(),
+            sendByDefault: !!protoField(payload, 4),
+            keepExisting: protoField(payload, 5) === 2
+          })
+        }
+        break
+      }
+      case SABR_PART.STREAM_PROTECTION_STATUS:
+        parsed.streamProtectionStatus = protoField(payload, 1) ?? null
+        break
+    }
+  }
+  return parsed
+}
+
+const segmentView = segment => {
+  const first = segment.chunks[0]
+  // First box type of an MP4 segment (ftyp/moov/moof...), or the
+  // EBML magic of a WebM one: proof the bytes are media, not an
+  // error page. Anything non-printable reports null.
+  let firstBox = null
+  if (first?.length >= 8) {
+    const box = String.fromCharCode(...first.subarray(4, 8))
+    if (/^[ -~]{4}$/.test(box)) firstBox = box
+    else if (first[0] === 0x1a && first[1] === 0x45 && first[2] === 0xdf && first[3] === 0xa3) {
+      firstBox = 'ebml'
+    }
+  }
+  return {
+    itag: segment.itag ?? null,
+    isInitialization: !!segment.isInitialization,
+    sequenceNumber: segment.sequenceNumber ?? null,
+    startMs: segment.startMs ?? null,
+    durationMs: segment.durationMs ?? null,
+    bytes: segment.bytes,
+    expectedBytes: segment.expectedBytes ?? null,
+    complete: segment.complete,
+    firstBox
+  }
+}
+
+if (flags.has('--sabr')) {
+  await step('sabr-segment', async () => {
+    const info = sabrSource?.info
+    const detail = {
+      poTokenUsed: !!mintedToken,
+      attempts: [],
+      initBytes: null,
+      mediaBytes: null,
+      streamProtectionStatus: null
+    }
+    const fail = message => {
+      const error = new Error(message)
+      error.detail = detail
+      throw error
+    }
+    if (!info?.serverAbrStreamingUrl) {
+      fail('no serverAbrStreamingUrl in the with-player answer; nothing to fetch from')
+    }
+    const formats = (info.adaptiveFormats ?? []).filter(f => !f.hasText)
+    const byBitrate = (a, b) => (a.bitrate ?? Infinity) - (b.bitrate ?? Infinity)
+    const audio = formats.filter(f => f.mimeType?.startsWith('audio/')).sort(byBitrate)[0]
+    const videos = formats.filter(f => f.mimeType?.startsWith('video/'))
+    const video = (videos.filter(f => f.mimeType.includes('avc1')).length
+      ? videos.filter(f => f.mimeType.includes('avc1'))
+      : videos).sort(byBitrate)[0]
+    if (!audio || !video) fail(`no audio/video adaptive format pair (audio ${!!audio}, video ${!!video})`)
+    const pick = f => ({
+      itag: f.itag,
+      lastModified: Number(f.lastModifiedMs) || 0,
+      xtags: f.xtags ?? null,
+      mimeType: f.mimeType?.split(';')[0] ?? null,
+      bitrate: f.bitrate ?? null,
+      width: f.width ?? null,
+      height: f.height ?? null,
+      isDrc: !!f.isDrc,
+      isVoiceBoost: !!f.isVoiceBoost
+    })
+    detail.audioFormat = pick(audio)
+    detail.videoFormat = pick(video)
+
+    const startUrl = new URL(info.serverAbrStreamingUrl)
+    if (info.cpn) startUrl.searchParams.set('cpn', info.cpn)
+    const session = {
+      url: startUrl.toString(), requestNumber: 0, playbackCookie: null,
+      contexts: new Map(), activeContextTypes: new Set()
+    }
+    const poTokenBytes = mintedToken
+      ? Uint8Array.from(Buffer.from(mintedToken.replace(/-/g, '+').replace(/_/g, '/'), 'base64'))
+      : new Uint8Array()
+    const ustreamerConfig = info.ustreamerConfig
+      ? Uint8Array.from(Buffer.from(info.ustreamerConfig, 'base64'))
+      : new Uint8Array()
+    detail.ustreamerConfigBytes = ustreamerConfig.length
+
+    let phase = 'init'
+    let backoffWaitMs = 0
+    for (let attempt = 0; attempt < 8; attempt++) {
+      if (backoffWaitMs > 0) {
+        if (backoffWaitMs > 30000) {
+          fail(`SABR backoff ${backoffWaitMs} ms exceeds the harness 30 s wait cap ` +
+            `before any ${phase} segment completed`)
+        }
+        await new Promise(resolve => setTimeout(resolve, backoffWaitMs))
+        backoffWaitMs = 0
+      }
+      const url = new URL(session.url)
+      url.searchParams.set('rn', String(session.requestNumber++))
+      const body = encodeSabrRequest({
+        audio: detail.audioFormat, video: detail.videoFormat,
+        isInit: phase === 'init', client: sabrSource.client,
+        poTokenBytes, session, ustreamerConfig
+      })
+      let response
+      try {
+        response = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/x-protobuf',
+            'accept-encoding': 'identity',
+            accept: 'application/vnd.yt-ump'
+          },
+          body,
+          signal: AbortSignal.timeout(30000)
+        })
+      } catch (error) {
+        fail(`SABR ${phase} request failed: ${error.message}`)
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer())
+      const record = {
+        phase, httpStatus: response.status, responseBytes: bytes.length,
+        requestBytes: body.length
+      }
+      detail.attempts.push(record)
+      if (!response.ok) fail(`SABR ${phase} request answered HTTP ${response.status}`)
+      if (bytes.length > SABR_MAX_RESPONSE_BYTES) fail('SABR response over the 128 MiB budget')
+      let parsed
+      try {
+        parsed = parseSabrResponse(bytes)
+      } catch (error) {
+        fail(`SABR ${phase} response did not parse: ${error.message}`)
+      }
+      record.partTypes = parsed.partTypes
+      record.segments = parsed.segments.map(segmentView)
+      record.backoffTimeMs = parsed.backoffTimeMs
+      record.redirect = !!parsed.redirectUrl
+      record.contextUpdates = parsed.contextUpdates.length
+      record.streamProtectionStatus = parsed.streamProtectionStatus
+      if (parsed.streamProtectionStatus != null) {
+        detail.streamProtectionStatus = parsed.streamProtectionStatus
+      }
+      // Apply the session state this answer carries, as the app does.
+      if (parsed.redirectUrl) session.url = parsed.redirectUrl
+      if (parsed.playbackCookie) session.playbackCookie = parsed.playbackCookie
+      for (const update of parsed.contextUpdates) {
+        if (!update.value.length) continue
+        if (!(update.keepExisting && session.contexts.has(update.type))) {
+          session.contexts.set(update.type, update.value)
+        }
+        if (update.sendByDefault) session.activeContextTypes.add(update.type)
+      }
+      if (parsed.sabrError) {
+        fail(`SABR_ERROR type ${parsed.sabrError.type} code ${parsed.sabrError.code}`)
+      }
+      if (parsed.reloadPlayer) fail('SABR answered RELOAD_PLAYER_RESPONSE')
+      const complete = parsed.segments.filter(s => s.complete && s.bytes > 0)
+      const init = complete.find(s => s.isInitialization && s.itag === video.itag)
+      const media = complete.find(s => !s.isInitialization && s.itag === video.itag)
+      if (init && detail.initBytes == null) {
+        detail.initBytes = init.bytes
+        detail.initSegment = segmentView(init)
+      }
+      if (media && detail.mediaBytes == null) {
+        detail.mediaBytes = media.bytes
+        detail.mediaSegment = segmentView(media)
+      }
+      if (detail.initBytes != null && detail.mediaBytes != null) return detail
+      if (parsed.streamProtectionStatus === 3 && !complete.length) {
+        fail('STREAM_PROTECTION_STATUS 3 (attestation required): the PO token ' +
+          (mintedToken ? 'minted for this run' : '(none was sent)') + ' was not accepted')
+      }
+      if (phase === 'init' && detail.initBytes != null) phase = 'media'
+      backoffWaitMs = parsed.backoffTimeMs ?? 0
+    }
+    fail(`SABR gave no complete ${detail.initBytes == null ? 'init' : 'media'} segment ` +
+      `for itag ${video.itag} in ${detail.attempts.length} attempts`)
+  })
+  mintedToken = null
 }
 
 emit()

@@ -384,6 +384,19 @@ test('player: state, tracks, events, unknown caption id is a no-op', async () =>
   await withMockPlayer({}, async ({ player, video, calls, events }) => {
     assert.equal(player.getState().manifestType, 'dash')
     assert.deepEqual(player.getState().buffered, [{ start: 0, end: 50 }])
+    // Status stays plain JSON on a live stream: non-finite position,
+    // duration, buffered end and seek range read as null, never
+    // Infinity/NaN, so the browser gate (and Rust) can print it as-is.
+    video.duration = Infinity
+    video.buffered = { length: 1, start: () => 0, end: () => Infinity }
+    calls.lastPlayer.seekRange = () => ({ start: 0, end: Infinity })
+    const liveState = player.getState()
+    assert.equal(liveState.duration, null)
+    assert.deepEqual(liveState.buffered, [{ start: 0, end: null }])
+    assert.deepEqual(liveState.seekRange, { start: 0, end: null })
+    assert.deepEqual(JSON.parse(JSON.stringify(liveState)), liveState)
+    video.duration = 100
+    video.buffered = { length: 1, start: () => 0, end: () => 50 }
     assert.equal(player.getVariantTracks()[0].height, 720)
     assert.equal(player.selectVariantTrack(99), false)
     assert.equal(player.selectVariantTrack(2), true)

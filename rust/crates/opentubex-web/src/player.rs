@@ -4,7 +4,12 @@
 //! `#player-bridge` by `screens::misc::WatchShell`; everything decidable
 //! without a DOM lives here as pure logic: playback state, the
 //! next/previous queue, quality and caption choice from the format and
-//! caption lists, and SponsorBlock auto-skip. The surface mirrors
+//! caption lists, SponsorBlock auto-skip, chapters (current chapter,
+//! next/previous/restart navigation, chapter loop), A-B repeat, and
+//! whole-video loop. The last three need no new bridge command: they
+//! decide the same `seek`/`play` commands the bridge already knows,
+//! where the JS player sets `video.loop` and schedules a boundary
+//! timer. The surface mirrors
 //! `FtShakaVideoPlayer.vue`: its props (`manifestSrc`, `legacyFormats`,
 //! `captions`, `startTime`) become [`BridgeCommand::Load`] plus the
 //! format/caption lists, and its emits (`loaded`, `play`, `playing`,
@@ -240,6 +245,61 @@ impl SponsorSegment {
             && seconds >= self.start
             && seconds < self.end
     }
+}
+
+/// One chapter, the `chapters` prop of `FtShakaVideoPlayer.vue`
+/// (`{title, startSeconds, endSeconds}`). `end` is `0.0` when the
+/// source did not carry one; the effective end is then the next
+/// chapter's start, or the duration for the last chapter.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Chapter {
+    pub title: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+impl Chapter {
+    /// Reads the renderer's chapter shape, the SponsorBlock chapter
+    /// shape (`description` plus `segment: [start, end]`, as
+    /// `sponsorBlockSkipSegments` returns it), and plain
+    /// `start`/`end` seconds.
+    pub fn from_value(doc: &Value) -> Self {
+        let pair = doc.get("segment").and_then(Value::as_array);
+        let at = |index: usize, keys: &[&str]| {
+            pair.and_then(|values| values.get(index))
+                .and_then(Value::as_f64)
+                .or_else(|| keys.iter().find_map(|key| number(doc, key)))
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .unwrap_or(0.0)
+        };
+        Self {
+            title: text(doc, &["title", "description", "name"])
+                .trim()
+                .to_owned(),
+            start: at(0, &["startSeconds", "startTime", "start"]),
+            end: at(1, &["endSeconds", "endTime", "end"]),
+        }
+    }
+}
+
+/// Which chapter [`Player::navigate_chapter`] seeks to, the
+/// `navigateChapters` actions in `FtShakaVideoPlayer.vue`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChapterNav {
+    Next,
+    Previous,
+    /// Back to the current chapter's start, or to the previous
+    /// chapter when already within its first seconds, so a repeated
+    /// restart steps back through the chapters.
+    Restart,
+}
+
+/// Why an A-B repeat range cannot repeat, `AbRepeatValidation` in
+/// `helpers/player/abRepeat.js`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbRepeatValidation {
+    EndNotAfterStart,
+    OutsideDuration,
 }
 
 // ------------------------------------------------------- bridge vocabulary
@@ -1395,6 +1455,22 @@ pub struct Player {
     /// Categories skipped without asking; other `skip` segments prompt.
     pub auto_skip_categories: Vec<String>,
     pub autoplay_next: bool,
+    /// Chapters of the current video, sorted by start; see
+    /// [`Player::set_chapters`]. Per-video: cleared on load.
+    pub chapters: Vec<Chapter>,
+    /// A-B repeat points (`abRepeatStart`/`abRepeatEnd`); either may
+    /// be set alone while the viewer picks the other. Per-video:
+    /// cleared on load.
+    pub ab_repeat_start: Option<f64>,
+    pub ab_repeat_end: Option<f64>,
+    /// Whether the A-B range repeats. Turning it on clears
+    /// `loop_video`, and the reverse, as in the JS player where
+    /// enabling A-B repeat sets `video.loop = false`.
+    pub ab_repeat_enabled: bool,
+    /// Whole-video loop (`video.loop` in JS): `ended` seeks home and
+    /// plays again instead of autoplaying the next queue row. Kept
+    /// across loads, like the attribute on the persistent element.
+    pub loop_video: bool,
 }
 
 impl Default for Player {
@@ -1423,6 +1499,11 @@ impl Default for Player {
             segments: Vec::new(),
             auto_skip_categories: vec!["sponsor".to_owned()],
             autoplay_next: true,
+            chapters: Vec::new(),
+            ab_repeat_start: None,
+            ab_repeat_end: None,
+            ab_repeat_enabled: false,
+            loop_video: false,
         }
     }
 }
@@ -1524,6 +1605,8 @@ impl Player {
         self.captions.clear();
         self.selected_caption = None;
         self.segments.clear();
+        self.chapters.clear();
+        self.clear_ab_repeat();
         vec![BridgeCommand::Load {
             video_id: video_id.to_owned(),
             manifest_src,
@@ -1900,6 +1983,346 @@ impl Player {
         }
     }
 
+    // ------------------------------------------- chapters / A-B / loop
+
+    /// Replaces the chapter list, normalized the way Watch builds
+    /// `videoChapters`: sorted by start, a later chapter at the same
+    /// start replaces the earlier one, and each end is the next
+    /// start when the source left it unset or past it. Chapters at
+    /// or past a known duration are dropped. The A-B range is left
+    /// alone; `looped_chapter_index` simply stops matching it.
+    pub fn set_chapters(&mut self, chapters: Vec<Chapter>) {
+        let mut chapters: Vec<Chapter> = chapters
+            .into_iter()
+            .filter(|chapter| {
+                chapter.start.is_finite()
+                    && chapter.start >= 0.0
+                    && (self.duration <= 0.0 || chapter.start < self.duration)
+            })
+            .collect();
+        chapters.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let mut deduped: Vec<Chapter> = Vec::with_capacity(chapters.len());
+        for chapter in chapters {
+            if deduped
+                .last()
+                .is_some_and(|last| last.start == chapter.start)
+            {
+                deduped.pop();
+            }
+            deduped.push(chapter);
+        }
+        for index in 0..deduped.len() {
+            let next_start = deduped.get(index + 1).map(|chapter| chapter.start);
+            let chapter = &mut deduped[index];
+            if chapter.end.partial_cmp(&chapter.start) != Some(std::cmp::Ordering::Greater)
+                || next_start.is_some_and(|next| chapter.end > next)
+            {
+                chapter.end = next_start.unwrap_or(0.0);
+            }
+            if self.duration > 0.0 && chapter.end > self.duration {
+                chapter.end = self.duration;
+            }
+        }
+        self.chapters = deduped;
+    }
+
+    /// Effective end of chapter `index`: its own end, else the next
+    /// start, else the duration (`0.0` while that is unknown).
+    fn chapter_end(&self, index: usize) -> f64 {
+        let chapter = &self.chapters[index];
+        if chapter.end > chapter.start {
+            chapter.end
+        } else if let Some(next) = self.chapters.get(index + 1) {
+            next.start
+        } else {
+            self.duration
+        }
+    }
+
+    /// Index of the chapter under the playhead, or `None` before the
+    /// first chapter or past the last one's end. JS keeps a stale
+    /// index there (`videoCurrentChapterIndex` defaults to 0 and
+    /// clamps to the last chapter); `None` is the honest state for
+    /// the shell to render from.
+    pub fn current_chapter_index(&self) -> Option<usize> {
+        self.chapters
+            .iter()
+            .rposition(|chapter| chapter.start <= self.current_time)
+            .filter(|&index| {
+                let end = self.chapter_end(index);
+                end <= 0.0 || self.current_time < end
+            })
+    }
+
+    pub fn current_chapter(&self) -> Option<&Chapter> {
+        self.current_chapter_index()
+            .and_then(|index| self.chapters.get(index))
+    }
+
+    /// End of the current chapter, `currentChapterEndSeconds` in JS:
+    /// `None` on a live stream or outside every chapter.
+    pub fn current_chapter_end(&self) -> Option<f64> {
+        if self.is_live {
+            return None;
+        }
+        let index = self.current_chapter_index()?;
+        let end = self.chapter_end(index);
+        (end > self.chapters[index].start).then_some(end)
+    }
+
+    /// Chapter index a navigation action seeks to, exactly
+    /// `getChapterNavigationTarget` in
+    /// `helpers/player/chapterNavigation.js`: a seek landing a
+    /// rounding error before a chapter start still counts as that
+    /// chapter, and restarting within 3 s of a chapter start goes
+    /// to the previous chapter.
+    pub fn chapter_navigation_target(&self, action: ChapterNav) -> Option<usize> {
+        const START_TOLERANCE: f64 = 0.001;
+        const RESTART_THRESHOLD: f64 = 3.0;
+        let index = self
+            .chapters
+            .iter()
+            .rposition(|chapter| chapter.start <= self.current_time + START_TOLERANCE);
+        match action {
+            ChapterNav::Next => match index {
+                Some(index) if index + 1 < self.chapters.len() => Some(index + 1),
+                Some(_) => None,
+                None => (!self.chapters.is_empty()).then_some(0),
+            },
+            ChapterNav::Previous => index.filter(|&index| index > 0).map(|index| index - 1),
+            ChapterNav::Restart => index.map(|index| {
+                if index > 0 && self.current_time - self.chapters[index].start < RESTART_THRESHOLD {
+                    index - 1
+                } else {
+                    index
+                }
+            }),
+        }
+    }
+
+    /// Seeks to the next, previous, or restarted chapter
+    /// (`navigateChapters`); no command when there is no target or
+    /// the player cannot seek yet.
+    pub fn navigate_chapter(&mut self, action: ChapterNav) -> Vec<BridgeCommand> {
+        match self.chapter_navigation_target(action) {
+            Some(index) => self.seek_to_chapter(index),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn seek_to_chapter(&mut self, index: usize) -> Vec<BridgeCommand> {
+        match self.chapters.get(index) {
+            Some(chapter) => {
+                let start = chapter.start;
+                self.seek(start)
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// `validateAbRepeatRange`: points outside a known duration are
+    /// reported before an end that is not after the start.
+    pub fn ab_repeat_validation(&self) -> Option<AbRepeatValidation> {
+        let outside = |point: Option<f64>| {
+            point.is_some_and(|point| {
+                !point.is_finite() || point < 0.0 || (self.duration > 0.0 && point > self.duration)
+            })
+        };
+        if outside(self.ab_repeat_start) || outside(self.ab_repeat_end) {
+            return Some(AbRepeatValidation::OutsideDuration);
+        }
+        match (self.ab_repeat_start, self.ab_repeat_end) {
+            (Some(start), Some(end)) if end <= start => Some(AbRepeatValidation::EndNotAfterStart),
+            _ => None,
+        }
+    }
+
+    /// Whether both A-B points are set and valid
+    /// (`abRepeatAvailable`); live streams cannot repeat.
+    pub fn ab_repeat_available(&self) -> bool {
+        !self.is_live
+            && self.ab_repeat_start.is_some()
+            && self.ab_repeat_end.is_some()
+            && self.ab_repeat_validation().is_none()
+    }
+
+    /// Sets both A-B points at once and turns the repeat on
+    /// (`setAbRepeatRange`); `false` when live or invalid, leaving
+    /// the previous range untouched. Does not seek: the next
+    /// timeupdate outside the range pulls playback to A, as the JS
+    /// boundary check does.
+    pub fn set_ab_repeat(&mut self, start: f64, end: f64) -> bool {
+        if self.is_live {
+            return false;
+        }
+        let previous = (self.ab_repeat_start, self.ab_repeat_end);
+        self.ab_repeat_start = Some(start);
+        self.ab_repeat_end = Some(end);
+        if self.ab_repeat_validation().is_some() {
+            (self.ab_repeat_start, self.ab_repeat_end) = previous;
+            return false;
+        }
+        self.ab_repeat_enabled = true;
+        self.loop_video = false;
+        true
+    }
+
+    /// Sets one A-B point to the playhead (`setCurrentAbRepeatBoundary`):
+    /// completing a valid range turns the repeat on, breaking one
+    /// turns it off. Returns the validation error, if any, and
+    /// leaves the points untouched then.
+    pub fn set_ab_repeat_boundary(&mut self, end_point: bool) -> Option<AbRepeatValidation> {
+        if self.is_live {
+            return None;
+        }
+        let previous = (self.ab_repeat_start, self.ab_repeat_end);
+        let was_available = self.ab_repeat_available();
+        if end_point {
+            self.ab_repeat_end = Some(self.current_time);
+        } else {
+            self.ab_repeat_start = Some(self.current_time);
+        }
+        if let Some(validation) = self.ab_repeat_validation() {
+            (self.ab_repeat_start, self.ab_repeat_end) = previous;
+            return Some(validation);
+        }
+        if !self.ab_repeat_available() {
+            self.ab_repeat_enabled = false;
+        } else if !was_available {
+            self.ab_repeat_enabled = true;
+            self.loop_video = false;
+        }
+        None
+    }
+
+    /// Flips the repeat when a valid range exists (`toggleAbRepeat`).
+    pub fn toggle_ab_repeat(&mut self) {
+        if !self.ab_repeat_available() {
+            return;
+        }
+        self.ab_repeat_enabled = !self.ab_repeat_enabled;
+        if self.ab_repeat_enabled {
+            self.loop_video = false;
+        }
+    }
+
+    pub fn clear_ab_repeat(&mut self) {
+        self.ab_repeat_start = None;
+        self.ab_repeat_end = None;
+        self.ab_repeat_enabled = false;
+    }
+
+    /// Whole-video loop on or off; turning it on turns A-B repeat
+    /// off, the mutual exclusion the JS controls keep.
+    pub fn set_loop_video(&mut self, loop_video: bool) {
+        self.loop_video = loop_video;
+        if loop_video {
+            self.ab_repeat_enabled = false;
+        }
+    }
+
+    /// Whether playback starts over instead of ending, by looping or
+    /// A-B repeat (`isRepeating`).
+    pub fn is_repeating(&self) -> bool {
+        self.loop_video || (self.ab_repeat_enabled && self.ab_repeat_available())
+    }
+
+    /// The range chapter `index` loops over (`getChapterLoopRange`):
+    /// its end, else the next start, else the duration, clamped to
+    /// a known duration. `None` without a known duration, since
+    /// the end cannot be clamped then.
+    pub fn chapter_loop_range(&self, index: usize) -> Option<(f64, f64)> {
+        let chapter = self.chapters.get(index)?;
+        if self.duration <= 0.0 {
+            return None;
+        }
+        let end = self.chapter_end(index).min(self.duration);
+        (end > chapter.start).then_some((chapter.start, end))
+    }
+
+    /// The chapter A-B repeat currently loops, mirroring
+    /// `loopedChapterIndex`: outer `None` when chapters cannot loop
+    /// at all (live, or no chapters), `Some(None)` when none is
+    /// looped (the JS `-1`), `Some(Some(index))` for the looped one.
+    pub fn looped_chapter_index(&self) -> Option<Option<usize>> {
+        if self.is_live || self.chapters.is_empty() {
+            return None;
+        }
+        if !self.ab_repeat_enabled || !self.ab_repeat_available() {
+            return Some(None);
+        }
+        Some((0..self.chapters.len()).find(|&index| {
+            self.chapter_loop_range(index)
+                == match (self.ab_repeat_start, self.ab_repeat_end) {
+                    (Some(start), Some(end)) => Some((start, end)),
+                    _ => None,
+                }
+        }))
+    }
+
+    /// Loops chapter `index`, or stops looping it when it already
+    /// is (`toggleChapterLoop`): seeks to its start first when the
+    /// playhead is outside it, then applies the range. No command
+    /// when chapters cannot loop.
+    pub fn toggle_chapter_loop(&mut self, index: usize) -> Vec<BridgeCommand> {
+        if self.looped_chapter_index() == Some(Some(index)) {
+            self.clear_ab_repeat();
+            return Vec::new();
+        }
+        let Some((start, end)) = self.chapter_loop_range(index) else {
+            return Vec::new();
+        };
+        if self.looped_chapter_index().is_none() {
+            return Vec::new();
+        }
+        let commands = if self.current_time >= start && self.current_time < end {
+            Vec::new()
+        } else {
+            self.seek(start)
+        };
+        if self.set_ab_repeat(start, end) {
+            commands
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// A-B boundary check on a position report
+    /// (`checkAbRepeatBoundary`): playback before A or reaching B
+    /// (within the JS 12 ms tolerance) seeks back to A. JS also
+    /// schedules a timer for the boundary; here the check runs on
+    /// timeupdate/snapshot reports, so B can overshoot by one
+    /// report interval before the seek.
+    fn ab_repeat_check(&mut self) -> Vec<BridgeCommand> {
+        const TOLERANCE: f64 = 0.012;
+        if self.state != PlayerState::Playing
+            || !self.ab_repeat_enabled
+            || !self.ab_repeat_available()
+        {
+            return Vec::new();
+        }
+        let (Some(start), Some(end)) = (self.ab_repeat_start, self.ab_repeat_end) else {
+            return Vec::new();
+        };
+        if self.current_time < start - TOLERANCE || self.current_time >= end - TOLERANCE {
+            self.seek(start)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Position-report reactions in JS order: an A-B repeat seek
+    /// wins over a SponsorBlock skip on the same tick, since the
+    /// skip target would leave the repeated range.
+    fn position_reactions(&mut self) -> Vec<BridgeCommand> {
+        let commands = self.ab_repeat_check();
+        if commands.is_empty() {
+            self.sponsor_skip()
+        } else {
+            commands
+        }
+    }
+
     // -------------------------------------------------------------- events
 
     pub fn progress(&self) -> f64 {
@@ -2048,7 +2471,7 @@ impl Player {
             _ => {}
         }
         if position_accepted {
-            self.sponsor_skip()
+            self.position_reactions()
         } else {
             Vec::new()
         }
@@ -2121,7 +2544,7 @@ impl Player {
                     Some(position) => self.current_time = position,
                     None => return Vec::new(),
                 }
-                self.sponsor_skip()
+                self.position_reactions()
             }
             BridgeEvent::Ended => {
                 if self.state == PlayerState::Idle {
@@ -2132,6 +2555,21 @@ impl Player {
                 self.stale_ticks = 0;
                 if self.duration > 0.0 {
                     self.current_time = self.duration;
+                }
+                // Repeating wins over autoplay next (`handleEnded`
+                // in JS, where `video.loop` never even fires ended):
+                // A-B repeat returns to A, whole-video loop to 0,
+                // and playback resumes either way.
+                if self.is_repeating() {
+                    let target = if self.ab_repeat_enabled {
+                        self.ab_repeat_start.unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    let mut commands = self.seek(target);
+                    commands.push(BridgeCommand::Play);
+                    self.state = PlayerState::Playing;
+                    return commands;
                 }
                 if self.autoplay_next {
                     let commands = self.next();
@@ -2314,6 +2752,41 @@ pub fn segments_from_skip_response(doc: &Value, video_id: &str) -> Vec<SponsorSe
             Some(_) => Vec::new(),
             None => vec![SponsorSegment::from_value(row)],
         })
+        .collect()
+}
+
+/// Chapters from a watch document: a bare chapter list, a
+/// `{chapters: [...]}` object, or SponsorBlock `chapter` segments
+/// for `video_id` in a skipSegments response (the community
+/// chapters Watch falls back to). Rows without a title are dropped,
+/// as Watch drops them; feed the result to
+/// [`Player::set_chapters`] for sorting and end filling.
+pub fn chapters_from_value(doc: &Value, video_id: &str) -> Vec<Chapter> {
+    let chapter_row = |row: &Value| {
+        // A SponsorBlock segment row only counts as a chapter when
+        // its action type says so; plain chapter rows carry none.
+        let action = text(row, &["actionType"]);
+        (action.is_empty() || action == "chapter").then(|| Chapter::from_value(row))
+    };
+    let rows: Vec<Chapter> = match doc.as_array() {
+        Some(rows) => rows
+            .iter()
+            .flat_map(|row| match row.get("segments").and_then(Value::as_array) {
+                Some(segments) if text(row, &["videoID", "videoId"]) == video_id => {
+                    segments.iter().filter_map(chapter_row).collect()
+                }
+                Some(_) => Vec::new(),
+                None => chapter_row(row).into_iter().collect(),
+            })
+            .collect(),
+        None => doc
+            .get("chapters")
+            .and_then(Value::as_array)
+            .map(|rows| rows.iter().filter_map(chapter_row).collect())
+            .unwrap_or_default(),
+    };
+    rows.into_iter()
+        .filter(|chapter| !chapter.title.is_empty())
         .collect()
 }
 
@@ -3694,5 +4167,211 @@ mod tests {
         }));
         assert!(matches!(commands[0], BridgeCommand::Load { .. }));
         assert_eq!(player.current().unwrap().video_id, "b");
+    }
+
+    fn chaptered_player() -> Player {
+        let mut player = playing_player(); // duration 100, playing
+        player.set_chapters(chapters_from_value(
+            &json!([
+                {"title": "Intro", "startSeconds": 0, "endSeconds": 10},
+                {"title": "Main", "startSeconds": 10},
+                {"title": "Main (revised)", "startSeconds": 10, "endSeconds": 90},
+                {"title": "Outro", "startSeconds": 80, "endSeconds": 120},
+                {"title": "Past the end", "startSeconds": 100},
+                {"title": "  ", "startSeconds": 50}
+            ]),
+            "a",
+        ));
+        player
+    }
+
+    #[test]
+    fn chapters_normalize_and_track_current() {
+        let mut player = chaptered_player();
+        // Sorted, same-start replaced by the later row, ends filled
+        // from the next start, past-duration and untitled dropped.
+        let titles: Vec<&str> = player
+            .chapters
+            .iter()
+            .map(|chapter| chapter.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Intro", "Main (revised)", "Outro"]);
+        assert_eq!(player.chapters[1].end, 80.0);
+        assert_eq!(player.current_chapter_index(), Some(0));
+        player.current_time = 10.0;
+        assert_eq!(player.current_chapter().unwrap().title, "Main (revised)");
+        assert_eq!(player.current_chapter_end(), Some(80.0));
+        player.current_time = 99.0;
+        assert_eq!(player.current_chapter_index(), Some(2));
+        player.current_time = 100.0;
+        assert_eq!(player.current_chapter_index(), None); // past the last end
+        player.is_live = true;
+        player.current_time = 5.0;
+        assert_eq!(player.current_chapter_end(), None); // live has no chapter end
+
+        // SponsorBlock community chapters parse from a skip response.
+        let chapters = chapters_from_value(
+            &json!([{
+                "videoID": "a",
+                "segments": [
+                    {"category": "chapter", "actionType": "chapter",
+                     "segment": [0.0, 30.0], "description": "First"},
+                    {"category": "sponsor", "actionType": "skip",
+                     "segment": [5.0, 9.0], "description": "Ad"}
+                ]
+            }, {
+                "videoID": "other",
+                "segments": [{"category": "chapter", "actionType": "chapter",
+                              "segment": [0.0, 1.0], "description": "Nope"}]
+            }]),
+            "a",
+        );
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(
+            (
+                chapters[0].title.as_str(),
+                chapters[0].start,
+                chapters[0].end
+            ),
+            ("First", 0.0, 30.0)
+        );
+    }
+
+    #[test]
+    fn chapter_navigation_matches_js_targets() {
+        let mut player = chaptered_player();
+        player.current_time = 25.0;
+        assert_eq!(
+            player.navigate_chapter(ChapterNav::Next),
+            [BridgeCommand::Seek { seconds: 80.0 }]
+        );
+        assert!(player.navigate_chapter(ChapterNav::Next).is_empty());
+        player.current_time = 25.0;
+        assert_eq!(
+            player.navigate_chapter(ChapterNav::Previous),
+            [BridgeCommand::Seek { seconds: 0.0 }]
+        );
+        // Restart deep in a chapter goes to its start; within 3 s of
+        // the start it steps to the previous chapter instead.
+        player.current_time = 25.0;
+        assert_eq!(
+            player.navigate_chapter(ChapterNav::Restart),
+            [BridgeCommand::Seek { seconds: 10.0 }]
+        );
+        player.current_time = 12.0;
+        assert_eq!(
+            player.navigate_chapter(ChapterNav::Restart),
+            [BridgeCommand::Seek { seconds: 0.0 }]
+        );
+        // A seek landing a rounding error before a start still
+        // counts as that chapter (0.001 s tolerance), so next skips
+        // it and restart steps back from it.
+        player.current_time = 9.9995;
+        assert_eq!(player.chapter_navigation_target(ChapterNav::Next), Some(2));
+        assert_eq!(
+            player.chapter_navigation_target(ChapterNav::Restart),
+            Some(0)
+        );
+        assert!(player.seek_to_chapter(99).is_empty());
+    }
+
+    #[test]
+    fn ab_repeat_and_chapter_loop_repeat_playback() {
+        let mut player = chaptered_player();
+        player.set_loop_video(true);
+        // Looping the Main chapter seeks to its start and applies
+        // the range; loop and A-B repeat exclude each other.
+        player.current_time = 5.0;
+        assert_eq!(
+            player.toggle_chapter_loop(1),
+            [BridgeCommand::Seek { seconds: 10.0 }]
+        );
+        assert!(!player.loop_video && player.ab_repeat_enabled);
+        assert_eq!(player.looped_chapter_index(), Some(Some(1)));
+        // Reaching B on a timeupdate seeks back to A.
+        player.apply_event(BridgeEvent::Seeked { current_time: 10.0 });
+        assert_eq!(
+            player.apply_event(BridgeEvent::TimeUpdate {
+                current_time: 80.0,
+                duration: 100.0,
+            }),
+            [BridgeCommand::Seek { seconds: 10.0 }]
+        );
+        // Toggling the same chapter stops the loop.
+        assert!(player.toggle_chapter_loop(1).is_empty());
+        assert_eq!(player.looped_chapter_index(), Some(None));
+        assert!(!player.is_repeating());
+
+        // Manual A/B points: completing the range enables it,
+        // an end before the start is rejected untouched.
+        player.current_time = 20.0;
+        assert_eq!(player.set_ab_repeat_boundary(false), None);
+        assert!(!player.ab_repeat_enabled);
+        player.current_time = 15.0;
+        assert_eq!(
+            player.set_ab_repeat_boundary(true),
+            Some(AbRepeatValidation::EndNotAfterStart)
+        );
+        assert_eq!(player.ab_repeat_end, None);
+        player.current_time = 30.0;
+        assert_eq!(player.set_ab_repeat_boundary(true), None);
+        assert!(player.ab_repeat_enabled && player.is_repeating());
+        // Playback before A is pulled back to A.
+        player.current_time = 30.0;
+        assert_eq!(
+            player.apply_event(BridgeEvent::TimeUpdate {
+                current_time: 5.0,
+                duration: 100.0,
+            }),
+            [BridgeCommand::Seek { seconds: 20.0 }]
+        );
+        // Ended inside an A-B range repeats instead of autoplaying.
+        player.apply_event(BridgeEvent::Seeked { current_time: 20.0 });
+        assert_eq!(
+            player.apply_event(BridgeEvent::Ended),
+            [BridgeCommand::Seek { seconds: 20.0 }, BridgeCommand::Play]
+        );
+        assert_eq!(player.state, PlayerState::Playing);
+        assert_eq!(player.current().unwrap().video_id, "a");
+
+        // Live streams cannot repeat or loop chapters.
+        player.is_live = true;
+        assert!(!player.set_ab_repeat(0.0, 10.0));
+        assert_eq!(player.looped_chapter_index(), None);
+        assert!(player.toggle_chapter_loop(0).is_empty());
+    }
+
+    #[test]
+    fn loop_video_wins_over_autoplay_and_load_clears_repeat() {
+        let mut player = chaptered_player();
+        assert!(player.set_ab_repeat(10.0, 20.0));
+        player.set_loop_video(true);
+        assert!(!player.ab_repeat_enabled && player.is_repeating());
+        assert_eq!(
+            player.apply_event(BridgeEvent::Ended),
+            [BridgeCommand::Seek { seconds: 0.0 }, BridgeCommand::Play]
+        );
+        assert_eq!(player.current().unwrap().video_id, "a"); // no autoplay next
+
+        // A new load clears chapters and A-B points, keeps loop.
+        player.load("b", None, 0.0, true);
+        assert!(player.chapters.is_empty());
+        assert_eq!(
+            (
+                player.ab_repeat_start,
+                player.ab_repeat_end,
+                player.ab_repeat_enabled
+            ),
+            (None, None, false)
+        );
+        assert!(player.loop_video);
+        // Without a known duration a chapter cannot loop.
+        player.set_chapters(vec![Chapter {
+            title: "Only".into(),
+            start: 0.0,
+            end: 0.0,
+        }]);
+        assert_eq!(player.chapter_loop_range(0), None);
+        assert!(player.toggle_chapter_loop(0).is_empty());
     }
 }

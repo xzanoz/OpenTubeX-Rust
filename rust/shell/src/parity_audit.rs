@@ -1,20 +1,22 @@
 //! Desktop-shell parity audit: Electron `src/main` versus this Tauri
-//! shell, at HEAD `67ad864`.
+//! shell, first audited at HEAD `67ad864`, refreshed at `cc20a66`
+//! plus the deep-link wiring in `lib.rs`.
 //!
-//! This module is documentation plus the pure decisions a wiring
-//! batch needs. It is declared `pub mod parity_audit` in `lib.rs`
-//! but nothing calls it yet. Nothing here calls Tauri, the OS, or
-//! the network.
+//! This module is documentation plus the pure decisions the wiring
+//! uses (`menu_spec`, `tauri_accelerator`, `classify_launch_args`).
+//! Nothing here calls Tauri, the OS, or the network.
 //!
-//! Headline finding: the pure logic for most areas already exists in
-//! `opentubex-core` (deep links, keyboard shortcuts, the power-save
-//! blocker state machine, tab/session/menu helpers), but the shell
-//! uses little of it. `lib.rs` builds one window, persists its
-//! geometry, wires the tray and system notifications (`tray.rs`),
-//! and forwards second-instance args raw to the renderer as a
-//! `second-instance` event. It registers no application menu,
-//! custom protocol, or deep-link handler. Parity work is therefore
-//! mostly shell wiring, not new logic.
+//! Headline finding, refreshed: the shell now wires the application
+//! menu, multi-window tab hosts with per-window tab-session
+//! persistence, the tray, system notifications, and classified
+//! deep links (first launch and second instance, honoring
+//! `openDeepLinksInNewWindow`). What remains is the long tail:
+//! claiming the `opentubex://` scheme with the OS (packaging),
+//! the context menu, tray preferences and media controls, the
+//! power-save blocker, custom schemes, and the session /
+//! permission / proxy surface. Renderer-side listeners for the
+//! shell's `deep-link` event and `deep_link_take` command are
+//! still needed before a delivered link opens a tab.
 //!
 //! Tauri facts checked against Context7 (`/tauri-apps/tauri`,
 //! 2026-12-23): menus are built in `setup` (`MenuBuilder`,
@@ -69,15 +71,15 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    closed-tab/window restore, multi-select, and tab \
                    sync (src/main/tabs/, TabManager.js alone is 3,120 \
                    lines; menu entries in setMenu, src/main/index.js).",
-        shell_rust: "One window from tauri.conf.json; no tab or window \
-                     commands; a second launch only focuses it. Core \
-                     has tab_* modules the shell never calls.",
-        status: ParityStatus::CoreOnly,
-        next_step: "Decide whether tabs live in the renderer (one \
-                    webview, routes as tabs) or as native windows; \
-                    Electron parity needs per-tab webviews or a \
-                    renderer tab strip plus session persistence. This \
-                    is the largest remaining shell gap.",
+        shell_rust: "Tabs live in the renderer; the shell opens real \
+                     tab-host windows (window_open/list/focus/close, \
+                     app hash routes only, capped) and routes menu \
+                     tab actions to the focused window. No incognito \
+                     window, tab previews, multi-select, or tab sync.",
+        status: ParityStatus::Partial,
+        next_step: "Incognito windows and closed-window restore are \
+                    the next shell pieces; previews/multi-select/\
+                    sync are renderer tab-strip work.",
     },
     ParityItem {
         area: "Tab session restore and startup behavior",
@@ -86,14 +88,16 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    restoreTabLoadState, loadLastActiveTab, \
                    loadLandingPage, or emptySession; closed windows \
                    reopen with their session (ClosedWindowHistory.js).",
-        shell_rust: "Window geometry persists; no tab session is saved \
-                     or restored, and no startup-behavior setting is \
-                     read by the shell.",
-        status: ParityStatus::CoreOnly,
-        next_step: "Persist the renderer's tab list through the \
-                    existing datastore commands and restore it on \
-                    launch; core tab_session_store/tab_preferences \
-                    hold the pure shapes.",
+        shell_rust: "Per-window tab sessions persist through \
+                     tab_session_save/load/clear (incognito tabs \
+                     never reach disk, stale active id repaired); \
+                     startup behavior stays a renderer decision on \
+                     the loaded list. Closed windows do not reopen \
+                     with their session.",
+        status: ParityStatus::Partial,
+        next_step: "Closed-window history: remember a closed \
+                    window's session file and offer reopen from \
+                    the File menu, like ClosedWindowHistory.js.",
     },
     ParityItem {
         area: "Application menu",
@@ -102,13 +106,17 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    translator, accelerators from the configured \
                    keyboardShortcuts setting, most actions suppressed \
                    for shortcut-blocked windows (src/main/index.js).",
-        shell_rust: "No menu is built or set; whatever the platform \
-                     shows by default is not the Electron menu.",
-        status: ParityStatus::Missing,
-        next_step: "Build the menu in setup from menu_spec() below, \
-                    resolving labels through the locale files and \
-                    accelerators through tauri_accelerator(); route \
-                    menu events to the same actions Electron runs.",
+        shell_rust: "Menu built in setup from menu_spec() with \
+                     default accelerators; window actions run in \
+                     the shell, tab/navigation actions emit \
+                     `app-menu` to the focused window. Labels are \
+                     English, user shortcut overrides are not read, \
+                     and there is no macOS app menu or \
+                     shortcut-blocked-window rule.",
+        status: ParityStatus::Partial,
+        next_step: "Read locale + keyboardShortcuts setting for \
+                    labels/accelerators; add the blocked-window \
+                    set and conditional Trending/Popular entries.",
     },
     ParityItem {
         area: "Context menu",
@@ -161,14 +169,15 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    DefaultKeyboardShortcuts with user overrides \
                    (src/constants.js); no shortcut fires in a \
                    shortcut-blocked window.",
-        shell_rust: "No menu, so no accelerators; core \
-                     keyboard_shortcuts ports defaults, overrides, \
-                     and the Electron accelerator conversion, unused \
-                     by the shell.",
-        status: ParityStatus::CoreOnly,
-        next_step: "Feed configured shortcuts through \
-                    tauri_accelerator() when building the menu; keep \
-                    the blocked-window rule as a shell-side set.",
+        shell_rust: "Menu accelerators come from the default \
+                     shortcuts through tauri_accelerator(); user \
+                     overrides in the keyboardShortcuts setting \
+                     are not read, and no window is shortcut-\
+                     blocked.",
+        status: ParityStatus::Partial,
+        next_step: "Merge configured overrides over the defaults \
+                    when building the menu; keep the blocked-\
+                    window rule as a shell-side set.",
     },
     ParityItem {
         area: "Global shortcuts",
@@ -223,16 +232,21 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    freetube:// included, Qt-style https// repaired; \
                    second-instance honors --new-window and \
                    openDeepLinksInNewWindow (deepLinks.js, index.js).",
-        shell_rust: "Single-instance handoff forwards raw args to the \
-                     renderer unparsed; the scheme is not claimed \
-                     with the OS, so opentubex:// links never reach \
-                     the app. Core deep_links ports the normalization.",
-        status: ParityStatus::CoreOnly,
-        next_step: "Classify args with classify_launch_args() in the \
-                    handoff and at first launch; claiming the scheme \
-                    needs bundle metadata per platform (desktop file, \
-                    registry, Info.plist), which is packaging work, \
-                    not shell code.",
+        shell_rust: "First-launch and second-instance args are \
+                     classified with classify_launch_args(): only \
+                     normalized http(s) links survive, --new-window \
+                     keeps its link, openDeepLinksInNewWindow is \
+                     read from the settings datastore, and the link \
+                     is queued per window (`deep-link` event plus \
+                     deep_link_take). The scheme is still not \
+                     claimed with the OS, macOS open-url is not \
+                     handled, and the renderer does not listen yet.",
+        status: ParityStatus::Partial,
+        next_step: "Renderer: listen for `deep-link` and call \
+                    deep_link_take on startup. Packaging: claim \
+                    opentubex:// per platform (desktop file, \
+                    registry, Info.plist) and handle macOS \
+                    open-url; neither is shell-src work alone.",
     },
     ParityItem {
         area: "Session, permissions, proxy, and request hooks",

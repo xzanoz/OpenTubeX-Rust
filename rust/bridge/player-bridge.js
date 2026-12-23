@@ -77,7 +77,12 @@ function bufferedView(video) {
   if (!ranges) return []
   const buffered = []
   for (let i = 0; i < ranges.length; i++) {
-    buffered.push({ start: ranges.start(i), end: ranges.end(i) })
+    const start = ranges.start(i)
+    const end = ranges.end(i)
+    buffered.push({
+      start: Number.isFinite(start) ? start : null,
+      end: Number.isFinite(end) ? end : null
+    })
   }
   return buffered
 }
@@ -1066,11 +1071,19 @@ async function createPlayerOnce(options, forget) {
     retryStreaming: () => player.retryStreaming(),
     goToLive: () => player.goToLive(),
 
-    /** Snapshot of everything the renderer read off player + video element. */
+    /**
+     * Snapshot of everything the renderer read off player + video
+     * element. Plain JSON data like every bridge value: non-finite
+     * numbers (live duration, unbounded seek range, pre-metadata
+     * position) become null instead of Infinity/NaN, so a status
+     * reader never has to special-case them.
+     */
     getState() {
+      const finiteOrNull = value => Number.isFinite(value) ? value : null
+      const range = player.seekRange() ?? {}
       return {
-        currentTime: video.currentTime,
-        duration: video.duration,
+        currentTime: finiteOrNull(video.currentTime),
+        duration: finiteOrNull(video.duration),
         paused: video.paused,
         ended: video.ended,
         seeking: video.seeking,
@@ -1082,7 +1095,7 @@ async function createPlayerOnce(options, forget) {
         videoWidth: video.videoWidth,
         videoHeight: video.videoHeight,
         buffered: bufferedView(video),
-        seekRange: player.seekRange(),
+        seekRange: { start: finiteOrNull(range.start), end: finiteOrNull(range.end) },
         isLive: player.isLive(),
         isDynamic: player.isDynamic(),
         isBuffering: player.isBuffering(),

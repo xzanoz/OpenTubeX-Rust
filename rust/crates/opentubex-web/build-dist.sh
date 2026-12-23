@@ -15,6 +15,11 @@
 # normal and --shaka-only paths run the same check before returning,
 # so a broken dist cannot pass silently. Run --verify again right
 # before the real-browser gate if dist/ may have been touched since.
+# The full rebuild is quiet (cargo -q, one job by default) and
+# atomic: it builds and verifies dist.new/ beside dist/ and swaps
+# it in only on success, so a failed or interrupted rebuild leaves
+# the last good dist/ serving the browser gate. Unknown arguments
+# are rejected instead of falling through to a full rebuild.
 # Serve for the browser gate (from the repository root):
 #   python3 -m http.server 8765 --bind 127.0.0.1
 #   http://127.0.0.1:8765/rust/crates/opentubex-web/dist/
@@ -33,9 +38,10 @@ cd "$(dirname "$0")"
 SHAKA_VERSION=5.3.7
 SHAKA_SHA512=aaa68210b3afa4dbf4795f5614188c854232de51df51b9af481c5ffe47b83eec064526a4e40be28a74589062ab4dfd4eb40ae5e02a2efae733ae7820f8927fea
 copy_shaka() {
+  dest=${1:-dist}
   src=../../../node_modules/shaka-player/dist/shaka-player.ui-es2021.js
   if [ -f "$src" ]; then
-    cp "$src" dist/shaka-player.js
+    cp "$src" "$dest/shaka-player.js"
     return
   fi
   patch="$PWD/../../../patches/shaka-player@$SHAKA_VERSION.patch"
@@ -50,7 +56,7 @@ copy_shaka() {
   tar -xzf "$tmp/shaka.tgz" -C "$tmp" package/dist/shaka-player.ui-es2021.js
   (cd "$tmp/package" && git apply \
     --include='dist/shaka-player.ui-es2021.js' "$patch")
-  cp "$tmp/package/dist/shaka-player.ui-es2021.js" dist/shaka-player.js
+  cp "$tmp/package/dist/shaka-player.ui-es2021.js" "$dest/shaka-player.js"
   rm -rf "$tmp"
 }
 # Hard-fail dist check for the browser gate. Covers both build paths:
@@ -64,11 +70,11 @@ copy_shaka() {
 # dist/index.html must match index.html beside this script, so the
 # heredoc below cannot drift from the Trunk source.
 verify_dist() {
-  python3 - <<'PY'
-import json, re, sys
+  DIST_DIR=${1:-dist} SHAKA_VERSION=$SHAKA_VERSION python3 - <<'PY'
+import json, os, re, sys
 from pathlib import Path
 
-dist = Path("dist")
+dist = Path(os.environ.get("DIST_DIR", "dist"))
 problems = []
 
 def need(rel):
@@ -88,8 +94,16 @@ bridge = dist / "player-bridge.js"
 if bridge.is_file() and b"OpenTubeXBridge" not in bridge.read_bytes():
     problems.append("dist/player-bridge.js does not define OpenTubeXBridge")
 shaka = dist / "shaka-player.js"
-if shaka.is_file() and b"Shaka Player" not in shaka.read_bytes()[:4096]:
-    problems.append("dist/shaka-player.js is not a Shaka Player build")
+if shaka.is_file():
+    data = shaka.read_bytes()
+    if b"Shaka Player" not in data[:4096]:
+        problems.append("dist/shaka-player.js is not a Shaka Player build")
+    # The node_modules path trusts pnpm's patched install; a stale
+    # install of another version would pass the header check above
+    # while shipping a build the pinned patch never touched.
+    version = os.environ.get("SHAKA_VERSION", "")
+    if version and version.encode() not in data:
+        problems.append(f"dist/shaka-player.js is not shaka-player {version}")
 
 active = dist / "static/locales/activeLocales.json"
 if active.is_file():
@@ -123,6 +137,9 @@ def check_ref(ref, where):
     # Trunk emits root-absolute refs (/styles-<hash>.css); they are
     # dist-relative once the leading slash is dropped.
     rel = ref.removeprefix("./").lstrip("/")
+    if rel == ".." or rel.startswith("../") or "/../" in rel:
+        problems.append(f"{where} references outside dist/: {ref}")
+        return
     # The wasm-bindgen glue's default new URL('opentubex-web_bg.wasm')
     # is only a fallback: Trunk's init() passes the hashed wasm path
     # explicitly, so the unhashed name need not exist beside it.
@@ -177,32 +194,44 @@ print("dist verification OK: "
 PY
 }
 
-if [ "${1:-}" = "--verify" ]; then
-  verify_dist
-  exit 0
+if [ $# -gt 1 ]; then
+  echo "usage: $0 [--verify|--shaka-only]" >&2
+  exit 2
 fi
-if [ "${1:-}" = "--shaka-only" ]; then
-  mkdir -p dist
-  copy_shaka
-  verify_dist
-  exit 0
-fi
+case "${1:-}" in
+  --verify)
+    verify_dist
+    exit 0
+    ;;
+  --shaka-only)
+    mkdir -p dist
+    copy_shaka
+    verify_dist
+    exit 0
+    ;;
+  "")
+    ;;
+  *)
+    echo "usage: $0 [--verify|--shaka-only]" >&2
+    exit 2
+    ;;
+esac
 
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 
-cargo build --manifest-path ../../Cargo.toml -p opentubex-web \
+cargo build -q --manifest-path ../../Cargo.toml -p opentubex-web \
   --target wasm32-unknown-unknown --release
 
-rm -rf dist
-mkdir -p dist
-wasm-bindgen --target web --out-dir dist --out-name opentubex-web \
+rm -rf dist.new
+mkdir -p dist.new
+wasm-bindgen --target web --out-dir dist.new --out-name opentubex-web \
   ../../target/wasm32-unknown-unknown/release/opentubex-web.wasm
-cp styles.css dist/
-cp ../../bridge/player-bridge.js dist/
-copy_shaka
-cp -R ../../../static dist/static
-cat > dist/index.html <<'HTML'
+cp styles.css dist.new/
+cp ../../bridge/player-bridge.js dist.new/
+copy_shaka dist.new
+cp -R ../../../static dist.new/static
+cat > dist.new/index.html <<'HTML'
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -220,5 +249,6 @@ cat > dist/index.html <<'HTML'
 <body></body>
 </html>
 HTML
-verify_dist
-ls -la dist
+verify_dist dist.new
+rm -rf dist
+mv dist.new dist

@@ -2,10 +2,16 @@
 //!
 //! Mirrors `src/renderer/views/History`, `UserPlaylists`, and
 //! `SubscribedChannels` at list level: the shell supplies records as
-//! plain models parsed from storage documents and owns storage,
-//! search, sorting preferences, and navigation. History groups by
-//! local day (newest first, like the Vue default
-//! `latest_played_first`); channels sort by name.
+//! plain models parsed from storage documents and owns storage and
+//! navigation. History carries its own controls like the Vue view:
+//! fuzzy search over title/author (`helpers/localSearch.js`, via
+//! `opentubex_core::local_search`) with a case-sensitive toggle,
+//! newest/oldest sort (`latest_played_first` default), and the
+//! date-range/channel browse filters (`helpers/historyBrowse.js`);
+//! entries group by local day. Channels sort by name. Sort/search
+//! state is screen-local; the shell does not persist it yet, and
+//! History's delete-all/repair/mark-all-watched actions still need
+//! shell callbacks.
 //!
 //! Rows are real hash-route anchors (`#/watch/<id>`,
 //! `#/playlist/<id>`, `#/channel/<id>`) so keyboard, middle-click
@@ -117,11 +123,27 @@ fn iso_date(days: i64) -> String {
 /// `utc_offset_minutes` is the viewer's offset east of UTC
 /// (e.g. 480 for UTC+8); `now_ms` decides Today/Yesterday.
 pub fn group_history_by_day(
-    mut entries: Vec<HistoryEntry>,
+    entries: Vec<HistoryEntry>,
     now_ms: i64,
     utc_offset_minutes: i64,
 ) -> Vec<HistoryDay> {
-    entries.sort_by(|a, b| b.time_watched_ms.cmp(&a.time_watched_ms));
+    group_history_by_day_sorted(entries, now_ms, utc_offset_minutes, false)
+}
+
+/// [`group_history_by_day`] in the view's sort order:
+/// `earliest_played_first` reverses days and entries alike, like
+/// the Vue view reversing its newest-first records.
+pub fn group_history_by_day_sorted(
+    mut entries: Vec<HistoryEntry>,
+    now_ms: i64,
+    utc_offset_minutes: i64,
+    oldest_first: bool,
+) -> Vec<HistoryDay> {
+    if oldest_first {
+        entries.sort_by(|a, b| a.time_watched_ms.cmp(&b.time_watched_ms));
+    } else {
+        entries.sort_by(|a, b| b.time_watched_ms.cmp(&a.time_watched_ms));
+    }
     let mut seen = std::collections::HashSet::new();
     entries.retain(|entry| seen.insert(entry.video_id.clone()));
     let today = day_index(now_ms, utc_offset_minutes);
@@ -144,6 +166,168 @@ pub fn group_history_by_day(
         }
     }
     days
+}
+
+/// Days since 1970-01-01 for a civil date (Hinnant's algorithm,
+/// inverse of [`iso_date`]).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let month_prime = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// Epoch milliseconds of local midnight starting a `YYYY-MM-DD`
+/// day, or `None` for anything that is not a real calendar date
+/// (`parseHistoryDate` in `helpers/historyBrowse.js`, with the
+/// viewer's offset supplied instead of read from `Date`).
+pub fn parse_history_date(value: &str, utc_offset_minutes: i64) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let part = |range: std::ops::Range<usize>| value.get(range)?.parse::<i64>().ok();
+    let days = days_from_civil(part(0..4)?, part(5..7)?, part(8..10)?);
+    // Rolled-over dates (Feb 30) do not round-trip.
+    (iso_date(days) == value).then(|| days * DAY_MS - utc_offset_minutes * 60_000)
+}
+
+/// Name to channel ID, `None` where different IDs share the name
+/// (`getChannelIdsByName`).
+fn channel_ids_by_name(entries: &[HistoryEntry]) -> std::collections::HashMap<&str, Option<&str>> {
+    let mut ids: std::collections::HashMap<&str, Option<&str>> = std::collections::HashMap::new();
+    for entry in entries {
+        if entry.author.is_empty() || entry.author_id.is_empty() {
+            continue;
+        }
+        match ids.get(entry.author.as_str()) {
+            None => {
+                ids.insert(&entry.author, Some(&entry.author_id));
+            }
+            Some(Some(known)) if *known != entry.author_id => {
+                ids.insert(&entry.author, None);
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
+/// Channel identity of an entry: `id:<id>`, resolving ID-less
+/// records by name only when the name identifies one known
+/// channel, else `name:<author>`, else empty
+/// (`getHistoryChannelKey`).
+fn history_channel_key(
+    entry: &HistoryEntry,
+    ids_by_name: &std::collections::HashMap<&str, Option<&str>>,
+) -> String {
+    let id = if entry.author_id.is_empty() {
+        ids_by_name
+            .get(entry.author.as_str())
+            .copied()
+            .flatten()
+            .unwrap_or_default()
+    } else {
+        &entry.author_id
+    };
+    if !id.is_empty() {
+        format!("id:{id}")
+    } else if !entry.author.is_empty() {
+        format!("name:{}", entry.author)
+    } else {
+        String::new()
+    }
+}
+
+/// Channel filter options `(value, name)` from the entries,
+/// duplicate names disambiguated by ID, in name order
+/// (`getHistoryChannels`; plain lowercase order instead of a
+/// locale collator, like [`sort_channels_by_name`]).
+pub fn history_channels(entries: &[HistoryEntry]) -> Vec<(String, String)> {
+    let ids_by_name = channel_ids_by_name(entries);
+    let mut channels: Vec<(String, String)> = Vec::new();
+    for entry in entries {
+        let key = history_channel_key(entry, &ids_by_name);
+        if !key.is_empty() && !channels.iter().any(|(known, _)| *known == key) {
+            let name = if entry.author.is_empty() {
+                entry.author_id.clone()
+            } else {
+                entry.author.clone()
+            };
+            channels.push((key, name));
+        }
+    }
+    let mut options: Vec<(String, String)> = channels
+        .iter()
+        .map(|(value, name)| {
+            let shared = channels.iter().filter(|(_, other)| other == name).count() > 1;
+            let label = if shared && value.starts_with("id:") {
+                format!("{name} ({})", &value[3..])
+            } else {
+                name.clone()
+            };
+            (value.clone(), label)
+        })
+        .collect();
+    options.sort_by(|a, b| {
+        a.1.to_lowercase()
+            .cmp(&b.1.to_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    options
+}
+
+/// The History view's browse filters plus search, in input order:
+/// whole local days from `from_date` to `to_date` inclusive and
+/// one channel identity (`filterHistoryByDateAndChannel`), then
+/// the fuzzy title/author search (`VIDEO_SEARCH_FIELDS`; quoted
+/// phrases and the case-sensitive toggle match as typed). Empty
+/// strings disable their filter; an unparseable date bound is
+/// open, as in the JavaScript.
+pub fn filter_history(
+    entries: &[HistoryEntry],
+    query: &str,
+    case_sensitive: bool,
+    from_date: &str,
+    to_date: &str,
+    channel: &str,
+    utc_offset_minutes: i64,
+) -> Vec<HistoryEntry> {
+    let ids_by_name = channel_ids_by_name(entries);
+    let start = parse_history_date(from_date, utc_offset_minutes).unwrap_or(i64::MIN);
+    let end = parse_history_date(to_date, utc_offset_minutes)
+        .map(|day| day + DAY_MS)
+        .unwrap_or(i64::MAX);
+    let browsed: Vec<HistoryEntry> = entries
+        .iter()
+        .filter(|entry| {
+            (channel.is_empty() || history_channel_key(entry, &ids_by_name) == channel)
+                && ((from_date.is_empty() && to_date.is_empty())
+                    || (entry.time_watched_ms >= start && entry.time_watched_ms < end))
+        })
+        .cloned()
+        .collect();
+    opentubex_core::local_search::filter_by_search(
+        &browsed,
+        query,
+        &opentubex_core::local_search::define_search_fields(2, 0, 0),
+        &opentubex_core::local_search::LocalSearchOptions {
+            case_sensitive,
+            ..Default::default()
+        },
+        |entry| {
+            vec![
+                opentubex_core::local_search::FieldValue::Text(entry.title.clone()),
+                opentubex_core::local_search::FieldValue::Text(entry.author.clone()),
+            ]
+        },
+    )
+    .into_iter()
+    .cloned()
+    .collect()
 }
 
 /// One user playlist as the list shows it.
@@ -287,9 +471,10 @@ fn empty_body(status: &FeedStatus, empty_message: String) -> AnyView {
     }
 }
 
-/// Watch history grouped by day. `on_remove` receives the video ID
-/// of the entry the viewer asked to delete; without it no remove
-/// buttons render.
+/// Watch history grouped by day, with the Vue view's search,
+/// sort, and date/channel filter controls (state is local to the
+/// screen). `on_remove` receives the video ID of the entry the
+/// viewer asked to delete; without it no remove buttons render.
 #[component]
 pub fn History(
     entries: Vec<HistoryEntry>,
@@ -298,17 +483,165 @@ pub fn History(
     #[prop(optional)] on_remove: Option<Callback<String>>,
     #[prop(default = FeedStatus::Ready)] status: FeedStatus,
 ) -> impl IntoView {
-    let days = group_history_by_day(entries, now_ms, utc_offset_minutes);
-    let banner = status_banner(&status, !days.is_empty());
-    let body = if days.is_empty() {
-        empty_body(
-            &status,
-            tr(
-                "History.Your history list is currently empty.",
-                "Your history list is currently empty.",
-            ),
-        )
-    } else {
+    let (query, set_query) = signal(String::new());
+    let (case_sensitive, set_case_sensitive) = signal(false);
+    let (sort, set_sort) = signal("latest_played_first".to_owned());
+    let (show_filters, set_show_filters) = signal(false);
+    let (from_date, set_from_date) = signal(String::new());
+    let (to_date, set_to_date) = signal(String::new());
+    let (channel, set_channel) = signal(String::new());
+    let total = entries.len();
+    let channels = history_channels(&entries);
+    let banner = status_banner(&status, total > 0);
+    let has_browse_filters = move || {
+        !from_date.get().is_empty() || !to_date.get().is_empty() || !channel.get().is_empty()
+    };
+    let invalid_range = move || {
+        let (from, to) = (from_date.get(), to_date.get());
+        !from.is_empty() && !to.is_empty() && from > to
+    };
+    let controls = (total > 0).then(|| {
+        view! {
+            <div class="historyToolbar">
+                <input
+                    type="search"
+                    placeholder=tr("History.Search bar placeholder", "Search in History")
+                    aria-label=tr("History.Search bar placeholder", "Search in History")
+                    prop:value=move || query.get()
+                    on:input=move |ev| set_query.set(event_target_value(&ev))
+                />
+                <label>
+                    <input
+                        type="checkbox"
+                        prop:checked=move || case_sensitive.get()
+                        on:change=move |ev| set_case_sensitive.set(event_target_checked(&ev))
+                    />
+                    {tr("History.Case Sensitive Search", "Case Sensitive Search")}
+                </label>
+                <select
+                    aria-label=tr("Global.Sort By", "Sort")
+                    prop:value=move || sort.get()
+                    on:change=move |ev| set_sort.set(event_target_value(&ev))
+                >
+                    <option value="latest_played_first">
+                        {tr("History.DateNewestHistory", "Date Watched (Newest)")}
+                    </option>
+                    <option value="earliest_played_first">
+                        {tr("History.DateOldestHistory", "Date Watched (Oldest)")}
+                    </option>
+                </select>
+                <button
+                    type="button"
+                    aria-label=tr("Search Filters.Search Filters", "Search Filters")
+                    aria-expanded=move || show_filters.get().to_string()
+                    aria-controls="history-filters"
+                    on:click=move |_| set_show_filters.update(|show| *show = !*show)
+                >
+                    {tr("Search Filters.Search Filters", "Search Filters")}
+                </button>
+            </div>
+            <section
+                id="history-filters"
+                class="historyFilters"
+                aria-label=tr("Search Filters.Search Filters", "Search Filters")
+                hidden=move || !show_filters.get()
+            >
+                <label>
+                    {tr("History.From Date", "From")}
+                    <input
+                        type="date"
+                        max=move || to_date.get()
+                        aria-invalid=move || invalid_range().to_string()
+                        prop:value=move || from_date.get()
+                        on:change=move |ev| set_from_date.set(event_target_value(&ev))
+                    />
+                </label>
+                <label>
+                    {tr("History.To Date", "To")}
+                    <input
+                        type="date"
+                        min=move || from_date.get()
+                        aria-invalid=move || invalid_range().to_string()
+                        prop:value=move || to_date.get()
+                        on:change=move |ev| set_to_date.set(event_target_value(&ev))
+                    />
+                </label>
+                <select
+                    aria-label=tr("History.Channel Filter", "Channel")
+                    prop:value=move || channel.get()
+                    on:change=move |ev| set_channel.set(event_target_value(&ev))
+                >
+                    <option value="">{tr("History.All Channels", "All channels")}</option>
+                    {channels
+                        .into_iter()
+                        .map(|(value, name)| view! { <option value=value>{name}</option> })
+                        .collect_view()}
+                </select>
+                <button
+                    type="button"
+                    disabled=move || !has_browse_filters()
+                    on:click=move |_| {
+                        set_from_date.set(String::new());
+                        set_to_date.set(String::new());
+                        set_channel.set(String::new());
+                    }
+                >
+                    {tr("History.Clear Filters", "Clear filters")}
+                </button>
+                {move || {
+                    invalid_range().then(|| {
+                        view! {
+                            <p class="historyFilterError" role="alert">
+                                {tr(
+                                    "History.Invalid Date Range",
+                                    "The From date must be on or before the To date.",
+                                )}
+                            </p>
+                        }
+                    })
+                }}
+            </section>
+        }
+    });
+    let body = move || {
+        let filtered = filter_history(
+            &entries,
+            &query.get(),
+            case_sensitive.get(),
+            &from_date.get(),
+            &to_date.get(),
+            &channel.get(),
+            utc_offset_minutes,
+        );
+        let days = group_history_by_day_sorted(
+            filtered,
+            now_ms,
+            utc_offset_minutes,
+            sort.get() == "earliest_played_first",
+        );
+        if days.is_empty() {
+            if total == 0 {
+                return empty_body(
+                    &status,
+                    tr(
+                        "History.Your history list is currently empty.",
+                        "Your history list is currently empty.",
+                    ),
+                );
+            }
+            let message = if has_browse_filters() {
+                tr(
+                    "History.Empty Filter Message",
+                    "No videos in your history match these filters.",
+                )
+            } else {
+                tr(
+                    "History.Empty Search Message",
+                    "There are no videos in your history that match your search",
+                )
+            };
+            return view! { <p class="feed-empty">{message}</p> }.into_any();
+        }
         days.into_iter()
             .map(|day| {
                 let entries = day
@@ -388,6 +721,7 @@ pub fn History(
         <section class="history">
             <h2>{tr("History.History", "History")}</h2>
             {banner}
+            {controls}
             {body}
         </section>
     }
@@ -625,5 +959,126 @@ mod tests {
         assert_eq!(channels[1].thumbnail.as_deref(), Some("b.png"));
         assert_eq!(channels[2].handle.as_deref(), Some("@banana"));
         assert_eq!(channels[0].handle, None);
+    }
+
+    fn watched(
+        video_id: &str,
+        title: &str,
+        author: &str,
+        author_id: &str,
+        time_watched_ms: i64,
+    ) -> HistoryEntry {
+        HistoryEntry {
+            video_id: video_id.to_owned(),
+            title: title.to_owned(),
+            author: author.to_owned(),
+            author_id: author_id.to_owned(),
+            time_watched_ms,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn history_date_parse_is_local_and_strict() {
+        // 2023-11-15 at UTC+8 starts 2023-11-14T16:00:00Z.
+        assert_eq!(
+            parse_history_date("2023-11-15", 480),
+            Some(1_699_977_600_000)
+        );
+        assert_eq!(parse_history_date("2024-02-29", 0), Some(1_709_164_800_000));
+        for bad in [
+            "",
+            "2023-02-29",
+            "2023-13-01",
+            "2023-1-15",
+            "15-11-2023",
+            "x",
+        ] {
+            assert_eq!(parse_history_date(bad, 0), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn history_channels_resolve_names_and_disambiguate() {
+        let entries = vec![
+            watched("1", "A", "Same", "UC1", 5),
+            watched("2", "B", "Same", "UC2", 4),
+            watched("3", "C", "Unique", "UC3", 3),
+            // ID-less record of a uniquely named channel joins it.
+            watched("4", "D", "Unique", "", 2),
+            // ID-less record of a shared name stays its own option.
+            watched("5", "E", "Same", "", 1),
+            watched("6", "F", "", "", 0),
+        ];
+        assert_eq!(
+            history_channels(&entries),
+            [
+                ("name:Same".to_owned(), "Same".to_owned()),
+                ("id:UC1".to_owned(), "Same (UC1)".to_owned()),
+                ("id:UC2".to_owned(), "Same (UC2)".to_owned()),
+                ("id:UC3".to_owned(), "Unique".to_owned()),
+            ]
+        );
+        // The channel filter uses the same identities.
+        let ids = |channel: &str| {
+            filter_history(&entries, "", false, "", "", channel, 0)
+                .iter()
+                .map(|entry| entry.video_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("id:UC3"), ["3", "4"]);
+        assert_eq!(ids("name:Same"), ["5"]);
+    }
+
+    #[test]
+    fn history_filter_covers_whole_local_days() {
+        // Watched 2023-11-14T22:13:20Z, already Nov 15 at UTC+8.
+        let entries = vec![watched("1", "A", "Chan", "UC1", 1_700_000_000_000)];
+        let count =
+            |from: &str, to: &str| filter_history(&entries, "", false, from, to, "", 480).len();
+        assert_eq!(count("2023-11-15", "2023-11-15"), 1);
+        assert_eq!(count("2023-11-14", "2023-11-14"), 0);
+        assert_eq!(count("", "2023-11-15"), 1);
+        assert_eq!(count("2023-11-16", ""), 0);
+        // Invalid range matches nothing; unparseable bound is open.
+        assert_eq!(count("2023-11-16", "2023-11-15"), 0);
+        assert_eq!(count("bogus", ""), 1);
+    }
+
+    #[test]
+    fn history_search_is_fuzzy_unless_case_sensitive() {
+        let entries = vec![
+            watched("1", "Cooking Basics", "Kitchen", "UC1", 2),
+            watched("2", "Travel Guide", "Wanderer", "UC2", 1),
+        ];
+        let ids = |query: &str, case_sensitive: bool| {
+            filter_history(&entries, query, case_sensitive, "", "", "", 0)
+                .iter()
+                .map(|entry| entry.video_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("cooking", false), ["1"]);
+        assert_eq!(ids("wanderer", false), ["2"]);
+        assert_eq!(ids("\"Cooking Basics\"", false), ["1"]);
+        assert_eq!(ids("cooking", true), Vec::<String>::new());
+        assert_eq!(ids("Cooking", true), ["1"]);
+        assert_eq!(ids("", false), ["1", "2"]);
+    }
+
+    #[test]
+    fn history_oldest_first_reverses_days_and_entries() {
+        let now = 1_700_000_000_000;
+        let entries = vec![
+            entry("new", now),
+            entry("old", now - 2 * DAY_MS),
+            entry("mid", now - DAY_MS),
+        ];
+        let days = group_history_by_day_sorted(entries, now, 0, true);
+        let ids: Vec<&str> = days
+            .iter()
+            .flat_map(|day| day.entries.iter().map(|entry| entry.video_id.as_str()))
+            .collect();
+        assert_eq!(ids, ["old", "mid", "new"]);
+        assert_eq!(days[2].label, "Today");
     }
 }
