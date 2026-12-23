@@ -30,12 +30,63 @@
 //! closes (`closingWindowIds` in Electron), and a window hidden
 //! while maximized is maximized again when shown. The renderer
 //! tray commands (`tray_state`, `tray_set_visible`,
-//! `tray_toggle`) are registered in `lib.rs`;
-//! `power_save_blocker_start` / `power_save_blocker_stop`,
-//! `tray_set_background_refresh`, and `tray_cancel_closing`
-//! below still need the same four `generate_handler!` lines
-//! before a renderer can reach them (sync commands, so they
-//! run on the main thread the Windows inhibitor needs).
+//! `tray_toggle`, `power_save_blocker_start` /
+//! `power_save_blocker_stop`, `tray_set_background_refresh`,
+//! `tray_cancel_closing`) are registered in `lib.rs` (sync
+//! commands, so they run on the main thread the Windows
+//! inhibitor needs). Tray preferences persist through the
+//! settings datastore in `lib.rs`: startup reads
+//! `useTrayIcon` / `hideToTrayOnClose` /
+//! `hideToTrayOnMinimize` into `configure`, and every settings
+//! write or removal applies at once, so the live tray and the
+//! stored preference cannot drift apart.
+//!
+//! Session proxy and permissions live here too, as far as
+//! `tray.rs` can take them. `ProxySettings` mirrors the
+//! Electron settings (`useProxy`, `proxyProtocol`,
+//! `proxyHostname`, `proxyPort`, `proxyUsername`,
+//! `proxyPassword`, defaults in `settingsDefaults.js` /
+//! `DEFAULT_PROXY_SETTINGS`) and builds the one proxy URL the
+//! shell applies, Electron's `buildProxyUrl` plus its
+//! `enable-proxy` / `disable-proxy` IPC (`proxy_enable` /
+//! `proxy_disable` / `proxy_state` below, which still need
+//! their `generate_handler!` lines in `lib.rs`).
+//! `configure_proxy` stores the startup settings and
+//! `session_proxy_url` hands the URL back for window
+//! creation. That hand-off is the honest limit: Tauri takes
+//! `proxy_url` only on `WebviewWindowBuilder`, so a proxy
+//! change applies to windows created after it, never to the
+//! already-open `main` window from `tauri.conf.json`, where
+//! Electron's `session.setProxy` + `closeAllConnections`
+//! retargets every live request at once. Applying it at
+//! startup therefore needs `lib.rs` to build `main` itself
+//! (or accept new-windows-only), and macOS additionally
+//! needs Tauri's `macos-proxy` feature (macOS 14+), which
+//! `Cargo.toml` does not enable. Tauri also accepts only
+//! `http://` and `socks5://` proxy URLs, so Electron's
+//! `https` and `socks4` protocols are refused with an error
+//! instead of being silently dropped, and credentials ride
+//! in the URL userinfo because Tauri has no equivalent of
+//! Electron's `login` auth-challenge handler; whether each
+//! platform webview honors userinfo is unverified.
+//! `permission_handler` is the Electron permission allowlist
+//! (`setPermissionCheckHandler` /
+//! `setPermissionRequestHandler` in `src/main/index.js`)
+//! mapped onto Tauri's `PermissionKind`, ready for
+//! `Builder::on_permission_request` in `lib.rs`: camera (the
+//! video-only `media` Electron allows, for QR scanning) and
+//! file-system access are allowed for shell windows only,
+//! everything else is denied, including microphone,
+//! clipboard read (Electron allows sanitized write only),
+//! and web notifications (the native plugin above is the
+//! notification path). Two mappings are lossy and noted at
+//! `permission_response`: Tauri gives no origin and no
+//! directory flag, and autoplay stays platform-default
+//! because Electron never gates it and denying it could
+//! break playback. The rest of the Electron session
+//! (fixed user agent, CONSENT/SOCS cookies, webRequest
+//! header/CORS hooks, spellchecker switch, potoken
+//! partition) has no `tray.rs` surface and stays unported.
 //!
 //! The power save blocker is one OS inhibitor held while at
 //! least one window asks for it (Electron starts one
@@ -303,6 +354,217 @@ fn renderer_window(label: &str) -> bool {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The proxy settings in force, Electron's `useProxy` /
+/// `proxyProtocol` / `proxyHostname` / `proxyPort` /
+/// `proxyUsername` / `proxyPassword`. Missing or empty fields
+/// mean the Electron default is still in use (settings are
+/// only stored once changed), exactly like `buildProxyUrl`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProxySettings {
+    pub use_proxy: bool,
+    pub protocol: Option<String>,
+    pub hostname: Option<String>,
+    pub port: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+impl ProxySettings {
+    /// Protocol, hostname, and port with Electron's defaults
+    /// (`socks5`, `127.0.0.1`, `9050`) filled in. Credentials
+    /// are never part of this, so it is safe to report.
+    fn resolved(&self) -> (String, String, String) {
+        let pick = |value: &Option<String>, default: &str| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(default)
+                .to_string()
+        };
+        (
+            pick(&self.protocol, "socks5").to_ascii_lowercase(),
+            pick(&self.hostname, "127.0.0.1"),
+            pick(&self.port, "9050"),
+        )
+    }
+
+    /// The one proxy URL the shell applies, or `None` when the
+    /// proxy is off (Electron's `disable-proxy` system mode).
+    /// Tauri's `proxy_url` accepts only `http://` and
+    /// `socks5://`, so Electron's `https` / `socks4` settings
+    /// are an error here, not a silent no-proxy. Credentials
+    /// ride in the userinfo (percent-encoded like
+    /// `buildProxyUrl`) because Tauri has no `login`
+    /// auth-challenge handler to answer with them later.
+    pub fn proxy_url(&self) -> Result<Option<tauri::Url>, String> {
+        if !self.use_proxy {
+            return Ok(None);
+        }
+        let (protocol, hostname, port) = self.resolved();
+        if protocol != "http" && protocol != "socks5" {
+            return Err(format!(
+                "proxy protocol {protocol:?} is not supported by the shell webview \
+                 (only http and socks5); the proxy was not applied"
+            ));
+        }
+        if hostname
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#' | '\\'))
+        {
+            return Err(format!("invalid proxy hostname {hostname:?}"));
+        }
+        let port: u16 = port
+            .parse()
+            .ok()
+            .filter(|port| *port > 0)
+            .ok_or_else(|| format!("invalid proxy port {port:?}"))?;
+        let credentials = match self.username.as_deref().filter(|name| !name.is_empty()) {
+            Some(username) => format!(
+                "{}:{}@",
+                percent_encode(username),
+                percent_encode(self.password.as_deref().unwrap_or_default())
+            ),
+            None => String::new(),
+        };
+        // IPv6 addresses need brackets to separate them from
+        // the port, as in `buildProxyUrl`.
+        let host = if hostname.contains(':') && !hostname.starts_with('[') {
+            format!("[{hostname}]")
+        } else {
+            hostname
+        };
+        let url = tauri::Url::parse(&format!("{protocol}://{credentials}{host}:{port}"))
+            .map_err(|_| "invalid proxy settings".to_string())?;
+        if url.host_str().is_none() || url.port_or_known_port() != Some(port) {
+            return Err("invalid proxy settings".to_string());
+        }
+        Ok(Some(url))
+    }
+
+    /// Parses the URL Electron's `enable-proxy` IPC receives
+    /// (`protocol://hostname:port`, built by the settings
+    /// page) back into settings, so the renderer path and the
+    /// startup-settings path store the same shape.
+    fn from_url(url: &str) -> Result<Self, String> {
+        let parsed =
+            tauri::Url::parse(url.trim()).map_err(|_| format!("invalid proxy URL {url:?}"))?;
+        let settings = Self {
+            use_proxy: true,
+            protocol: Some(parsed.scheme().to_string()),
+            hostname: parsed.host_str().map(str::to_string),
+            port: parsed.port_or_known_port().map(|port| port.to_string()),
+            username: (!parsed.username().is_empty()).then(|| percent_decode(parsed.username())),
+            password: parsed.password().map(percent_decode),
+        };
+        if settings.hostname.is_none() || settings.port.is_none() {
+            return Err(format!("proxy URL needs a host and port: {url:?}"));
+        }
+        // Reuse the one validation path; an https/socks4 URL
+        // from the renderer is refused the same way.
+        settings.proxy_url()?;
+        Ok(settings)
+    }
+}
+
+/// `encodeURIComponent` for proxy credentials: everything but
+/// the unreserved set is percent-encoded.
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Inverse of `percent_encode` for URL userinfo; a malformed
+/// `%` stays literal instead of failing the whole URL.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let hex = (bytes[index] == b'%' && index + 2 < bytes.len())
+            .then(|| std::str::from_utf8(&bytes[index + 1..index + 3]).ok())
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match hex {
+            Some(byte) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            None => {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// The proxy state the renderer reads back. Never carries the
+/// username or password, only whether credentials are set.
+fn proxy_state_value(settings: Option<&ProxySettings>) -> serde_json::Value {
+    let (protocol, hostname, port) = settings
+        .map(|settings| settings.resolved())
+        .unwrap_or_else(|| ProxySettings::default().resolved());
+    serde_json::json!({
+        "supported": true,
+        "useProxy": settings.is_some_and(|settings| settings.use_proxy),
+        "protocol": protocol,
+        "hostname": hostname,
+        "port": port,
+        "hasCredentials": settings.is_some_and(|settings| {
+            settings.username.as_deref().is_some_and(|name| !name.is_empty())
+        }),
+        // Tauri takes the proxy only at window creation, so a
+        // change reaches new windows, not the open ones.
+        "appliesToNewWindowsOnly": true,
+    })
+}
+
+/// Electron's permission allowlist mapped onto Tauri's
+/// `PermissionKind`. Shell windows only (Electron also checks
+/// the requesting origin is an OpenTubeX URL; Tauri's handler
+/// receives no origin, so the window label is the closest
+/// check and an isolated window such as `po-token` gets
+/// nothing). Camera is Electron's video-only `media` (QR
+/// scanning); microphone stays denied. File-system access is
+/// allowed without Electron's non-directory restriction,
+/// which Tauri cannot express. Clipboard read is denied
+/// (Electron allows sanitized write only, which needs no
+/// request), as are geolocation, notifications, and the
+/// rest. Autoplay is the one deliberate divergence:
+/// Electron never gates it, and a deny could break playback
+/// on Windows, so it stays platform-default.
+fn permission_response(
+    label: &str,
+    kind: tauri::webview::PermissionKind,
+) -> tauri::webview::PermissionResponse {
+    use tauri::webview::{PermissionKind, PermissionResponse};
+    if !renderer_window(label) {
+        return PermissionResponse::Deny;
+    }
+    match kind {
+        PermissionKind::Camera | PermissionKind::FileSystemAccess => PermissionResponse::Allow,
+        PermissionKind::Autoplay => PermissionResponse::Default,
+        _ => PermissionResponse::Deny,
+    }
+}
+
+/// Ready for `Builder::on_permission_request` in `lib.rs`;
+/// the signature is Tauri's handler shape.
+pub fn permission_handler(
+    webview: tauri::Webview,
+    kind: tauri::webview::PermissionKind,
+) -> tauri::webview::PermissionResponse {
+    permission_response(webview.label(), kind)
+}
+
 /// Which window a tray toggle acts on, Electron's
 /// `toggleWindow`: the main window, else the first tab host
 /// (lowest `window-<n>`), never an isolated window such as
@@ -396,6 +658,11 @@ struct TrayInner {
     closing: HashSet<String>,
     power_holders: PowerSaveHolders,
     inhibitor: Option<Inhibitor>,
+    /// The session proxy in force, Electron's `proxyUrl`
+    /// variable: set at startup from the settings and by the
+    /// renderer's enable/disable, read when a window is
+    /// created. `None` is system/no proxy.
+    proxy: Option<ProxySettings>,
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -457,6 +724,71 @@ pub fn set_background_refresh(app: &tauri::AppHandle, refreshing: bool) {
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let _ = (app, refreshing);
+}
+
+/// The tray preferences in force, for a coordinator that
+/// persists them back to the settings datastore after a
+/// renderer-driven change.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn preferences(app: &tauri::AppHandle) -> TrayPreferences {
+    ensure_state(app);
+    with_inner(app, TrayPreferences::default(), |inner| TrayPreferences {
+        use_tray_icon: Some(inner.preferences.use_tray_icon),
+        hide_to_tray_on_close: Some(inner.preferences.hide_on_close),
+        hide_to_tray_on_minimize: Some(inner.preferences.hide_on_minimize),
+    })
+}
+
+/// Stores the session proxy from the stored settings,
+/// Electron's startup `session.setProxy` read. Returns the
+/// URL to hand to `WebviewWindowBuilder::proxy_url` for
+/// windows created from now on (`None` when the proxy is
+/// off); already-open windows keep the proxy they were built
+/// with, which Tauri cannot retarget. An unsupported or
+/// invalid setting is an error and leaves the previous proxy
+/// in force, never a silent direct connection.
+#[allow(dead_code)]
+pub fn configure_proxy(
+    app: &tauri::AppHandle,
+    settings: ProxySettings,
+) -> Result<Option<tauri::Url>, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let url = settings.proxy_url()?;
+        ensure_state(app);
+        with_inner(app, (), |inner| {
+            inner.proxy = settings.use_proxy.then_some(settings);
+        });
+        Ok(url)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, settings);
+        Err("session proxy is desktop only in the shell".to_string())
+    }
+}
+
+/// The session proxy URL for a window about to be created, or
+/// `None` for system/no proxy. `lib.rs` passes this to
+/// `WebviewWindowBuilder::proxy_url` (and needs the
+/// `macos-proxy` feature for it to take effect on macOS).
+#[allow(dead_code)]
+pub fn session_proxy_url(app: &tauri::AppHandle) -> Option<tauri::Url> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        ensure_state(app);
+        with_inner(app, None, |inner| {
+            inner
+                .proxy
+                .as_ref()
+                .and_then(|settings| settings.proxy_url().ok().flatten())
+        })
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        None
+    }
 }
 
 /// Forgets a tray Close the renderer aborted, so the next close
@@ -598,6 +930,95 @@ pub fn tray_cancel_closing(
     }
     cancel_closing(&app, window.label());
     Ok(())
+}
+
+/// The session proxy state for the renderer, credentials
+/// redacted. Needs its `generate_handler!` line in `lib.rs`,
+/// like the other tray commands.
+#[tauri::command]
+pub fn proxy_state(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<serde_json::Value, String> {
+    if !renderer_window(window.label()) {
+        return Err(format!("unknown window label {:?}", window.label()));
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        ensure_state(&app);
+        Ok(with_inner(&app, proxy_state_value(None), |inner| {
+            proxy_state_value(inner.proxy.as_ref())
+        }))
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = &app;
+        let mut state = proxy_state_value(None);
+        state["supported"] = serde_json::json!(false);
+        Ok(state)
+    }
+}
+
+/// Electron's `enable-proxy` IPC: the settings page sends
+/// `protocol://hostname:port` on every proxy edit while the
+/// proxy is on. Stored settings keep their credentials when
+/// the URL carries none, because Electron answers the auth
+/// challenge from the datastore separately; here they have
+/// to ride in the stored settings to reach new windows.
+/// Applies to windows created after the call only; open
+/// windows keep their build-time proxy. Returns the state in
+/// force. Needs its `generate_handler!` line in `lib.rs`.
+#[tauri::command]
+pub fn proxy_enable(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    url: String,
+) -> Result<serde_json::Value, String> {
+    if !renderer_window(window.label()) {
+        return Err(format!("unknown window label {:?}", window.label()));
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let mut settings = ProxySettings::from_url(&url)?;
+        ensure_state(&app);
+        if settings.username.is_none() {
+            let stored = with_inner(&app, None, |inner| inner.proxy.clone());
+            if let Some(stored) = stored {
+                settings.username = stored.username;
+                settings.password = stored.password;
+            }
+        }
+        configure_proxy(&app, settings)?;
+        proxy_state(app, window)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, url);
+        Err("session proxy is desktop only in the shell".to_string())
+    }
+}
+
+/// Electron's `disable-proxy` IPC: back to the system proxy
+/// for windows created after the call. Returns the state in
+/// force. Needs its `generate_handler!` line in `lib.rs`.
+#[tauri::command]
+pub fn proxy_disable(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<serde_json::Value, String> {
+    if !renderer_window(window.label()) {
+        return Err(format!("unknown window label {:?}", window.label()));
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        configure_proxy(&app, ProxySettings::default())?;
+        proxy_state(app, window)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = &app;
+        Err("session proxy is desktop only in the shell".to_string())
+    }
 }
 
 fn set_visible(
@@ -1406,5 +1827,150 @@ mod tests {
         assert_eq!(capped.chars().count(), 500);
         assert_eq!(capped.len(), 1000);
         assert_eq!(cap_text("", 200), "");
+    }
+
+    #[test]
+    fn proxy_url_follows_electron_defaults_and_off_state() {
+        // Off means no proxy URL, whatever else is stored.
+        assert_eq!(ProxySettings::default().proxy_url(), Ok(None));
+        // On with nothing stored is Electron's Tor default.
+        let settings = ProxySettings {
+            use_proxy: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            settings.proxy_url().unwrap().unwrap().as_str(),
+            "socks5://127.0.0.1:9050"
+        );
+        // Empty strings are defaults too, like buildProxyUrl.
+        let settings = ProxySettings {
+            use_proxy: true,
+            protocol: Some(String::new()),
+            hostname: Some("  ".to_string()),
+            port: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(
+            settings.proxy_url().unwrap().unwrap().as_str(),
+            "socks5://127.0.0.1:9050"
+        );
+    }
+
+    #[test]
+    fn proxy_url_refuses_what_tauri_cannot_apply() {
+        for protocol in ["https", "socks4", "ftp"] {
+            let settings = ProxySettings {
+                use_proxy: true,
+                protocol: Some(protocol.to_string()),
+                ..Default::default()
+            };
+            assert!(settings.proxy_url().is_err(), "{protocol}");
+        }
+        for port in ["0", "65536", "abc", "-1"] {
+            let settings = ProxySettings {
+                use_proxy: true,
+                port: Some(port.to_string()),
+                ..Default::default()
+            };
+            assert!(settings.proxy_url().is_err(), "{port}");
+        }
+        let settings = ProxySettings {
+            use_proxy: true,
+            hostname: Some("evil.example/path".to_string()),
+            ..Default::default()
+        };
+        assert!(settings.proxy_url().is_err());
+    }
+
+    #[test]
+    fn proxy_credentials_are_encoded_and_never_reported() {
+        let settings = ProxySettings {
+            use_proxy: true,
+            protocol: Some("http".to_string()),
+            hostname: Some("proxy.example".to_string()),
+            port: Some("8080".to_string()),
+            username: Some("user name".to_string()),
+            password: Some("p@ss:word".to_string()),
+        };
+        assert_eq!(
+            settings.proxy_url().unwrap().unwrap().as_str(),
+            "http://user%20name:p%40ss%3Aword@proxy.example:8080/"
+        );
+        let state = proxy_state_value(Some(&settings));
+        assert_eq!(state["useProxy"], true);
+        assert_eq!(state["hasCredentials"], true);
+        assert_eq!(state["appliesToNewWindowsOnly"], true);
+        let reported = state.to_string();
+        assert!(!reported.contains("user name"));
+        assert!(!reported.contains("p@ss"));
+        // IPv6 hosts are bracketed like buildProxyUrl.
+        let settings = ProxySettings {
+            use_proxy: true,
+            hostname: Some("::1".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            settings.proxy_url().unwrap().unwrap().as_str(),
+            "socks5://[::1]:9050"
+        );
+    }
+
+    #[test]
+    fn proxy_enable_url_round_trips_through_settings() {
+        let settings = ProxySettings::from_url("http://127.0.0.1:3128").unwrap();
+        assert!(settings.use_proxy);
+        assert_eq!(
+            settings.proxy_url().unwrap().unwrap().as_str(),
+            "http://127.0.0.1:3128/"
+        );
+        let settings =
+            ProxySettings::from_url("socks5://user%20name:p%40ss@proxy.example:1080").unwrap();
+        assert_eq!(settings.username.as_deref(), Some("user name"));
+        assert_eq!(settings.password.as_deref(), Some("p@ss"));
+        // The renderer path refuses unsupported protocols and
+        // hostless URLs the same way the settings path does.
+        assert!(ProxySettings::from_url("https://proxy.example:8443").is_err());
+        assert!(ProxySettings::from_url("socks5://").is_err());
+        assert!(ProxySettings::from_url("not a url").is_err());
+    }
+
+    #[test]
+    fn permission_allowlist_matches_electron_for_shell_windows_only() {
+        use tauri::webview::{PermissionKind, PermissionResponse};
+        // Video-only media and file system, Electron's list.
+        assert_eq!(
+            permission_response("main", PermissionKind::Camera),
+            PermissionResponse::Allow
+        );
+        assert_eq!(
+            permission_response("window-1", PermissionKind::FileSystemAccess),
+            PermissionResponse::Allow
+        );
+        // Microphone, clipboard read, geolocation, and web
+        // notifications are not on Electron's list.
+        for kind in [
+            PermissionKind::Microphone,
+            PermissionKind::ClipboardRead,
+            PermissionKind::Geolocation,
+            PermissionKind::Notifications,
+            PermissionKind::DisplayCapture,
+            PermissionKind::Other,
+        ] {
+            assert_eq!(
+                permission_response("main", kind),
+                PermissionResponse::Deny,
+                "{kind}"
+            );
+        }
+        // Autoplay is never gated by Electron.
+        assert_eq!(
+            permission_response("main", PermissionKind::Autoplay),
+            PermissionResponse::Default
+        );
+        // The isolated PO-token window gets nothing.
+        assert_eq!(
+            permission_response("po-token", PermissionKind::Camera),
+            PermissionResponse::Deny
+        );
     }
 }

@@ -43,7 +43,12 @@
 //! ranges, a direct/manifest URL fallback when it does not, and an
 //! honest error when neither can play (no host in the SABR URL, no
 //! host `sabrSetup`, unplayable, or no streams at all). The chosen
-//! source is kept on [`Player::source`].
+//! source is kept on [`Player::source`]. External media enters the
+//! same machine through [`playback_source_from_external`]: an embed
+//! (iframe) source the host renders itself, whose media controls
+//! this player cannot drive, or a direct/manifest stream URL it
+//! can. [`Player::controls`] says which controls the current source
+//! honestly supports, and unsupported ones issue no command.
 //!
 //! Commands and events serialize to plain JSON objects
 //! (`{"type":"seek","seconds":12.5}`) with `serde_json`, the same
@@ -555,6 +560,18 @@ pub enum BridgeCommand {
     MintPoToken {
         request: Box<PoTokenMintRequest>,
     },
+    /// External media load: the host renders `url` as an embed
+    /// iframe (`embed: true`, no media controls reach it) or plays
+    /// it as a direct stream. `start_time`/`autoplay` are requests
+    /// an embed may ignore; state never claims otherwise.
+    LoadExternal {
+        video_id: String,
+        url: String,
+        embed: bool,
+        mime_type: Option<String>,
+        start_time: f64,
+        autoplay: bool,
+    },
     Stop,
 }
 
@@ -616,6 +633,22 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("label", label)
                 .field("language", language)
                 .finish(),
+            Self::LoadExternal {
+                video_id,
+                url,
+                embed,
+                mime_type,
+                start_time,
+                autoplay,
+            } => f
+                .debug_struct("LoadExternal")
+                .field("video_id", video_id)
+                .field("url", url)
+                .field("embed", embed)
+                .field("mime_type", mime_type)
+                .field("start_time", start_time)
+                .field("autoplay", autoplay)
+                .finish(),
             Self::Stop => write!(f, "Stop"),
         }
     }
@@ -668,6 +701,18 @@ impl BridgeCommand {
                 "initialAttestationData": request.initial_attestation_data,
                 "ytConfig": request.yt_config,
                 "reason": request.reason.as_str(),
+            }),
+            Self::LoadExternal {
+                video_id,
+                url,
+                embed,
+                mime_type,
+                start_time,
+                autoplay,
+            } => json!({
+                "type": "loadExternal", "videoId": video_id, "url": url,
+                "embed": embed, "mimeType": mime_type,
+                "startTime": start_time, "autoplay": autoplay,
             }),
             Self::Stop => json!({ "type": "stop" }),
         }
@@ -729,6 +774,17 @@ impl BridgeCommand {
                         Some(reason) => SabrMintReason::from_wire(reason.as_str()?)?,
                     },
                 )?),
+            },
+            "loadExternal" => Self::LoadExternal {
+                video_id: text(doc, &["videoId"]),
+                url: doc.get("url")?.as_str()?.to_owned(),
+                embed: flag(doc, "embed"),
+                mime_type: doc
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                start_time: number(doc, "startTime").unwrap_or(0.0),
+                autoplay: flag(doc, "autoplay"),
             },
             "stop" => Self::Stop,
             _ => return None,
@@ -802,7 +858,7 @@ impl BridgeHost {
     fn enqueue(&mut self, command: BridgeCommand) {
         use BridgeCommand::*;
         match &command {
-            Load { .. } | LoadSabr { .. } | Stop => self.queue.clear(),
+            Load { .. } | LoadSabr { .. } | LoadExternal { .. } | Stop => self.queue.clear(),
             Play | Pause => self.queue.retain(|queued| !matches!(queued, Play | Pause)),
             Seek { .. }
             | SetRate { .. }
@@ -1279,6 +1335,43 @@ pub enum PlaybackSource {
         url: String,
         mime_type: Option<String>,
     },
+    /// External-platform media (`ExternalMedia.vue`): an embed
+    /// page the host iframes, or a direct stream URL from the
+    /// yt-dlp source (`manifestSrc`/`legacyFormats`).
+    External {
+        url: String,
+        kind: ExternalKind,
+        mime_type: Option<String>,
+    },
+}
+
+/// How external media plays: `Embed` is another player's page in
+/// an iframe (its own controls, unreachable from here); `Direct`
+/// is a stream URL this player drives like any direct source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalKind {
+    Embed,
+    Direct,
+}
+
+/// Which controls the current source honestly supports, for the
+/// shell to render disabled instead of dead. An embed supports
+/// none of the media controls (the iframe owns them; queue
+/// navigation and wrapper layouts stay the host's). A direct
+/// external stream supports the media controls, with quality and
+/// captions only when alternate formats/tracks were supplied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayerControls {
+    pub play_pause: bool,
+    pub seek: bool,
+    pub rate: bool,
+    pub volume: bool,
+    pub quality: bool,
+    pub captions: bool,
+    pub chapters: bool,
+    pub ab_repeat: bool,
+    pub loop_video: bool,
+    pub picture_in_picture: bool,
 }
 
 impl PlaybackSource {
@@ -1286,11 +1379,25 @@ impl PlaybackSource {
         matches!(self, Self::Sabr(_))
     }
 
+    pub fn is_external(&self) -> bool {
+        matches!(self, Self::External { .. })
+    }
+
+    pub fn is_embed(&self) -> bool {
+        matches!(
+            self,
+            Self::External {
+                kind: ExternalKind::Embed,
+                ..
+            }
+        )
+    }
+
     /// The URL a plain bridge `load` would take; `None` for SABR,
     /// which must go through `loadSabr` with its `sabrData`.
     pub fn manifest_src(&self) -> Option<String> {
         match self {
-            Self::Sabr(_) => None,
+            Self::Sabr(_) | Self::External { .. } => None,
             Self::Direct { url, .. } | Self::Manifest { url, .. } => Some(url.clone()),
         }
     }
@@ -1301,6 +1408,18 @@ impl PlaybackSource {
             Self::Direct { .. } | Self::Manifest { .. } => BridgeCommand::Load {
                 video_id: video_id.to_owned(),
                 manifest_src: self.manifest_src(),
+                start_time,
+                autoplay,
+            },
+            Self::External {
+                url,
+                kind,
+                mime_type,
+            } => BridgeCommand::LoadExternal {
+                video_id: video_id.to_owned(),
+                url: url.clone(),
+                embed: *kind == ExternalKind::Embed,
+                mime_type: mime_type.clone(),
                 start_time,
                 autoplay,
             },
@@ -2250,6 +2369,77 @@ pub fn playback_source_from_innertube(
     Err(sabr_error)
 }
 
+/// An external URL this player will hand the host: `http(s)` with
+/// a host, or the inline DASH manifest yt-dlp builds
+/// (`data:application/dash+xml;...`, the shape the playback cache
+/// accepts). Anything else (`javascript:`, relative, host-less) is
+/// refused rather than iframed or loaded.
+fn external_url_playable(url: &str) -> bool {
+    url_host(url).is_some() || url.starts_with("data:application/dash+xml")
+}
+
+/// The playback source for one external-media document: an explicit
+/// `embedUrl` (another player's page), else the yt-dlp source shape
+/// `ExternalMedia.vue` plays — `manifestSrc`, the best
+/// `legacyFormats` stream, or a plain `directUrl`/`url`. An
+/// unplayable URL and a document with no source are distinct
+/// honest errors, never a guessed load.
+pub fn playback_source_from_external(doc: &Value) -> Result<PlaybackSource, String> {
+    let external = |url: String, kind, mime_type| {
+        if external_url_playable(&url) {
+            Ok(PlaybackSource::External {
+                url,
+                kind,
+                mime_type,
+            })
+        } else {
+            Err(format!("external source is not a playable URL: {url}"))
+        }
+    };
+    if let Some(url) = first_text(doc, &["embedUrl", "embed_url"]) {
+        return external(url, ExternalKind::Embed, None);
+    }
+    if let Some(url) = first_text(doc, &["manifestSrc", "manifest_src"]) {
+        return external(
+            url,
+            ExternalKind::Direct,
+            first_text(doc, &["manifestMimeType", "mimeType", "mime_type"]),
+        );
+    }
+    let legacy = doc
+        .get("legacyFormats")
+        .and_then(Value::as_array)
+        .map(|formats| {
+            formats
+                .iter()
+                .filter_map(|format| {
+                    Some((
+                        first_number(format, &["height"]).unwrap_or(0.0),
+                        first_number(format, &["bitrate", "tbr"]).unwrap_or(0.0),
+                        first_text(format, &["url"])?,
+                        first_text(format, &["mimeType", "mime_type", "type"]),
+                    ))
+                })
+                .max_by(|a, b| {
+                    (a.0, a.1)
+                        .partial_cmp(&(b.0, b.1))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        })
+        .unwrap_or_default();
+    if let Some((_, _, url, mime_type)) = legacy {
+        return external(url, ExternalKind::Direct, mime_type);
+    }
+    if let Some(url) = first_text(doc, &["directUrl", "streamUrl", "url"]) {
+        return external(
+            url,
+            ExternalKind::Direct,
+            first_text(doc, &["mimeType", "mime_type"]),
+        );
+    }
+    Err("external media has no embed or stream URL".to_owned())
+}
+
 // ------------------------------------------------------------------ player
 
 /// The player: pure state plus decisions, effects returned as commands.
@@ -2540,6 +2730,15 @@ impl Player {
         if video_id.is_empty() {
             return Vec::new();
         }
+        if let PlaybackSource::External { url, .. } = &source {
+            if !external_url_playable(url) {
+                self.source = None;
+                self.sabr_session = None;
+                self.state =
+                    PlayerState::Error(format!("external source is not a playable URL: {url}"));
+                return Vec::new();
+            }
+        }
         let index = self.queue.iter().position(|item| item.video_id == video_id);
         let command = source.load_command(video_id, finite(start_time, 0.0).max(0.0), autoplay);
         self.load_at(video_id, index, source.manifest_src(), start_time, autoplay);
@@ -2594,7 +2793,98 @@ impl Player {
         }
     }
 
+    /// Resolves an external-media document and loads it, refilling
+    /// formats/captions/`is_live` for a direct stream. An embed
+    /// gets none of those lists: its controls are the iframe's, and
+    /// [`Player::controls`] disables ours. A companion
+    /// `separateAudioUrl` stays the host's element, as in
+    /// `ExternalMedia.vue`; this state never claims to drive it.
+    /// On failure the player enters `Error`, no command issued.
+    pub fn load_from_external(
+        &mut self,
+        video_id: &str,
+        doc: &Value,
+        start_time: f64,
+        autoplay: bool,
+    ) -> Result<Vec<BridgeCommand>, String> {
+        if video_id.trim().is_empty() {
+            let error = "no video id to load".to_owned();
+            self.source = None;
+            self.sabr_session = None;
+            self.state = PlayerState::Error(error.clone());
+            return Err(error);
+        }
+        match playback_source_from_external(doc) {
+            Ok(source) => {
+                let embed = source.is_embed();
+                let commands = self.load_source(video_id, source, start_time, autoplay);
+                if !embed {
+                    if let Some(formats) = doc.get("legacyFormats").and_then(Value::as_array) {
+                        self.set_formats(formats.iter().map(Format::from_value).collect());
+                    }
+                    if let Some(captions) = doc.get("captions").and_then(Value::as_array) {
+                        self.set_captions(captions.iter().map(CaptionTrack::from_value).collect());
+                    }
+                    self.is_live = flag(doc, "isLive");
+                }
+                Ok(commands)
+            }
+            Err(error) => {
+                self.source = None;
+                self.sabr_session = None;
+                self.state = PlayerState::Error(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether the current load is an external embed iframe.
+    pub fn is_embed(&self) -> bool {
+        self.source.as_ref().is_some_and(|source| source.is_embed())
+    }
+
+    /// Controls the current source supports; see [`PlayerControls`].
+    /// Unsupported controls are disabled here and issue no command
+    /// from their methods, so the shell never renders a dead one.
+    pub fn controls(&self) -> PlayerControls {
+        if self.is_embed() {
+            return PlayerControls {
+                play_pause: false,
+                seek: false,
+                rate: false,
+                volume: false,
+                quality: false,
+                captions: false,
+                chapters: false,
+                ab_repeat: false,
+                loop_video: false,
+                picture_in_picture: false,
+            };
+        }
+        let external_direct = self
+            .source
+            .as_ref()
+            .is_some_and(|source| source.is_external());
+        PlayerControls {
+            play_pause: true,
+            seek: true,
+            rate: true,
+            volume: true,
+            // A single direct URL has no alternate quality to pick;
+            // supplied legacy formats are the pickable ones.
+            quality: !external_direct || self.formats.len() > 1,
+            captions: !external_direct || !self.captions.is_empty(),
+            chapters: true,
+            ab_repeat: !self.ab_repeat_disabled && !self.is_live,
+            loop_video: true,
+            picture_in_picture: true,
+        }
+    }
+
     pub fn play(&mut self) -> Vec<BridgeCommand> {
+        if self.is_embed() && !matches!(self.state, PlayerState::Idle | PlayerState::Error(_)) {
+            return Vec::new();
+        }
         match self.state {
             PlayerState::Paused | PlayerState::Buffering => vec![BridgeCommand::Play],
             PlayerState::Ended => vec![BridgeCommand::Seek { seconds: 0.0 }, BridgeCommand::Play],
@@ -2611,6 +2901,9 @@ impl Player {
     }
 
     pub fn pause(&self) -> Vec<BridgeCommand> {
+        if self.is_embed() {
+            return Vec::new();
+        }
         match self.state {
             PlayerState::Playing | PlayerState::Buffering | PlayerState::Loading => {
                 vec![BridgeCommand::Pause]
@@ -2649,7 +2942,7 @@ impl Player {
     /// Seeks, clamped to the known duration. From `Ended`, seeking
     /// back into the video lands in `Paused` until the bridge plays.
     pub fn seek(&mut self, seconds: f64) -> Vec<BridgeCommand> {
-        if matches!(self.state, PlayerState::Idle | PlayerState::Error(_)) {
+        if self.is_embed() || matches!(self.state, PlayerState::Idle | PlayerState::Error(_)) {
             return Vec::new();
         }
         let mut target = finite(seconds, self.current_time).max(0.0);
@@ -2666,11 +2959,17 @@ impl Player {
     }
 
     pub fn set_rate(&mut self, rate: f64) -> Vec<BridgeCommand> {
+        if self.is_embed() {
+            return Vec::new();
+        }
         self.rate = finite(rate, 1.0).clamp(0.1, 4.0);
         vec![BridgeCommand::SetRate { rate: self.rate }]
     }
 
     pub fn set_volume(&mut self, volume: f64, muted: bool) -> Vec<BridgeCommand> {
+        if self.is_embed() {
+            return Vec::new();
+        }
         self.volume = finite(volume, self.volume).clamp(0.0, 1.0);
         self.muted = muted;
         vec![BridgeCommand::SetVolume {
@@ -2703,7 +3002,7 @@ impl Player {
     /// Previous playable row; past the first seconds, restarts instead,
     /// matching the media-key behavior users expect.
     pub fn previous(&mut self) -> Vec<BridgeCommand> {
-        if self.current_time > 3.0 && self.state != PlayerState::Idle {
+        if self.current_time > 3.0 && self.state != PlayerState::Idle && !self.is_embed() {
             return self.seek(0.0);
         }
         let end = self.index.unwrap_or(0);
@@ -2763,6 +3062,9 @@ impl Player {
     }
 
     pub fn select_format(&mut self, index: Option<usize>) -> Vec<BridgeCommand> {
+        if !self.controls().quality {
+            return Vec::new();
+        }
         match index {
             None => {
                 self.selected_format = None;
@@ -2828,6 +3130,9 @@ impl Player {
     }
 
     pub fn select_caption(&mut self, index: Option<usize>) -> Vec<BridgeCommand> {
+        if !self.controls().captions {
+            return Vec::new();
+        }
         match index {
             None => {
                 self.selected_caption = None;
@@ -2869,6 +3174,9 @@ impl Player {
 
     /// The prompt-to-skip segment under the playhead, for a toast.
     pub fn prompt_segment(&self) -> Option<&SponsorSegment> {
+        if self.is_embed() {
+            return None;
+        }
         self.segment_at(self.current_time, false)
     }
 
@@ -3073,7 +3381,8 @@ impl Player {
     /// (`abRepeatAvailable`); live streams cannot repeat, and
     /// neither can a disabled A-B repeat.
     pub fn ab_repeat_available(&self) -> bool {
-        !self.is_live
+        !self.is_embed()
+            && !self.is_live
             && !self.ab_repeat_disabled
             && self.ab_repeat_start.is_some()
             && self.ab_repeat_end.is_some()
@@ -3086,7 +3395,7 @@ impl Player {
     /// timeupdate outside the range pulls playback to A, as the JS
     /// boundary check does.
     pub fn set_ab_repeat(&mut self, start: f64, end: f64) -> bool {
-        if self.is_live || self.ab_repeat_disabled {
+        if self.is_embed() || self.is_live || self.ab_repeat_disabled {
             return false;
         }
         let previous = (self.ab_repeat_start, self.ab_repeat_end);
@@ -3106,7 +3415,7 @@ impl Player {
     /// turns it off. Returns the validation error, if any, and
     /// leaves the points untouched then.
     pub fn set_ab_repeat_boundary(&mut self, end_point: bool) -> Option<AbRepeatValidation> {
-        if self.is_live || self.ab_repeat_disabled {
+        if self.is_embed() || self.is_live || self.ab_repeat_disabled {
             return None;
         }
         let previous = (self.ab_repeat_start, self.ab_repeat_end);
@@ -3169,7 +3478,8 @@ impl Player {
     /// Whole-video loop on or off; turning it on turns A-B repeat
     /// off, the mutual exclusion the JS controls keep.
     pub fn set_loop_video(&mut self, loop_video: bool) {
-        self.loop_video = loop_video;
+        // Turning loop off always works; an embed cannot loop.
+        self.loop_video = loop_video && !self.is_embed();
         if loop_video {
             self.ab_repeat_enabled = false;
         }
@@ -3178,7 +3488,8 @@ impl Player {
     /// Whether playback starts over instead of ending, by looping or
     /// A-B repeat (`isRepeating`).
     pub fn is_repeating(&self) -> bool {
-        self.loop_video || (self.ab_repeat_enabled && self.ab_repeat_available())
+        !self.is_embed()
+            && (self.loop_video || (self.ab_repeat_enabled && self.ab_repeat_available()))
     }
 
     // ------------------------------------------------- presentation mode
@@ -3372,6 +3683,9 @@ impl Player {
 
     /// The PiP control, same contract as [`Player::toggle_fullscreen`].
     pub fn toggle_picture_in_picture(&mut self) -> bool {
+        if self.is_embed() && self.presentation != PresentationMode::PictureInPicture {
+            return false;
+        }
         if self.presentation == PresentationMode::PictureInPicture {
             self.leave_presentation()
         } else if self.state == PlayerState::Idle {
@@ -6286,5 +6600,191 @@ mod tests {
             assert_eq!(BridgeEvent::from_json(&doc), Some(event.clone()));
             assert_eq!(BridgeEvent::from_json(&event.to_json()), Some(event));
         }
+    }
+
+    #[test]
+    fn external_embed_loads_with_controls_honestly_disabled() {
+        let mut player = Player::new();
+        player.set_queue(
+            vec![
+                QueueItem {
+                    video_id: "ext1".into(),
+                    title: "One".into(),
+                    unavailable: false,
+                },
+                QueueItem {
+                    video_id: "ext2".into(),
+                    title: "Two".into(),
+                    unavailable: false,
+                },
+            ],
+            "ext1",
+        );
+        let commands = player
+            .load_from_external(
+                "ext1",
+                &json!({
+                    "embedUrl": "https://player.example.test/embed/ext1",
+                    "legacyFormats": [{ "url": "https://cdn.example.test/v.mp4", "height": 720 }],
+                    "captions": [{ "label": "English", "language": "en", "url": "https://cdn.example.test/en.vtt" }],
+                    "isLive": true
+                }),
+                30.0,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            commands,
+            vec![BridgeCommand::LoadExternal {
+                video_id: "ext1".into(),
+                url: "https://player.example.test/embed/ext1".into(),
+                embed: true,
+                mime_type: None,
+                start_time: 30.0,
+                autoplay: true,
+            }]
+        );
+        assert_eq!(
+            BridgeCommand::from_json(&commands[0].to_json()),
+            Some(commands[0].clone())
+        );
+        assert!(player.is_embed());
+        assert_eq!(player.state, PlayerState::Loading);
+        // No lists the iframe cannot use, and every media control off.
+        assert!(player.formats.is_empty() && player.captions.is_empty() && !player.is_live);
+        let controls = player.controls();
+        assert!(!controls.play_pause && !controls.seek && !controls.rate && !controls.volume);
+        assert!(!controls.quality && !controls.captions && !controls.chapters);
+        assert!(!controls.ab_repeat && !controls.loop_video && !controls.picture_in_picture);
+
+        player.apply_event(BridgeEvent::Loaded { duration: 600.0 });
+        player.apply_event(BridgeEvent::Playing);
+        assert!(player.pause().is_empty());
+        assert!(player.seek(60.0).is_empty());
+        assert_eq!(player.current_time, 30.0);
+        assert!(player.set_rate(2.0).is_empty() && player.rate == 1.0);
+        assert!(player.set_volume(0.5, true).is_empty() && player.volume == 1.0);
+        assert!(player.select_format(None).is_empty());
+        assert!(player.select_caption(None).is_empty());
+        assert!(!player.set_ab_repeat(10.0, 20.0));
+        player.set_loop_video(true);
+        assert!(!player.loop_video && !player.is_repeating());
+        assert!(!player.toggle_picture_in_picture());
+        // Wrapper layouts and queue navigation are the host's: they work.
+        assert!(player.toggle_fullscreen());
+        assert!(player.toggle_fullscreen());
+        // Ended autoplays the next row instead of looping the embed.
+        let commands = player.apply_event(BridgeEvent::Ended);
+        assert!(matches!(commands[0], BridgeCommand::Load { .. }));
+        assert_eq!(player.index, Some(1));
+    }
+
+    #[test]
+    fn external_direct_stream_keeps_media_controls() {
+        let mut player = Player::new();
+        let commands = player
+            .load_from_external(
+                "ext1",
+                &json!({
+                    "legacyFormats": [
+                        { "url": "https://cdn.example.test/360.mp4", "height": 360, "qualityLabel": "360p" },
+                        { "url": "https://cdn.example.test/720.mp4", "height": 720, "qualityLabel": "720p" }
+                    ],
+                    "captions": [{ "label": "English", "language": "en", "url": "https://cdn.example.test/en.vtt" }]
+                }),
+                0.0,
+                false,
+            )
+            .unwrap();
+        // Best legacy format wins, as the yt-dlp source picks it.
+        assert!(matches!(
+            &commands[0],
+            BridgeCommand::LoadExternal { url, embed: false, .. }
+                if url == "https://cdn.example.test/720.mp4"
+        ));
+        let controls = player.controls();
+        assert!(controls.play_pause && controls.seek && controls.rate && controls.volume);
+        assert!(controls.quality && controls.captions && controls.picture_in_picture);
+        player.apply_event(BridgeEvent::Loaded { duration: 600.0 });
+        player.apply_event(BridgeEvent::Playing);
+        assert_eq!(player.pause(), vec![BridgeCommand::Pause]);
+        assert_eq!(
+            player.seek(60.0),
+            vec![BridgeCommand::Seek { seconds: 60.0 }]
+        );
+        assert_eq!(
+            player.set_rate(1.5),
+            vec![BridgeCommand::SetRate { rate: 1.5 }]
+        );
+        assert!(!player.select_quality_label("360p").is_empty());
+        assert!(!player.select_caption(Some(0)).is_empty());
+
+        // A lone direct URL has no quality or captions to pick.
+        let commands = player
+            .load_from_external(
+                "ext2",
+                &json!({ "directUrl": "https://cdn.example.test/only.mp4", "mimeType": "video/mp4" }),
+                0.0,
+                true,
+            )
+            .unwrap();
+        assert!(matches!(
+            &commands[0],
+            BridgeCommand::LoadExternal { embed: false, mime_type: Some(mime), .. }
+                if mime == "video/mp4"
+        ));
+        let controls = player.controls();
+        assert!(controls.seek && !controls.quality && !controls.captions);
+        assert!(player.select_format(None).is_empty());
+        assert!(player.select_caption(None).is_empty());
+
+        // Manifest and inline-DASH sources are direct too.
+        for doc in [
+            json!({ "manifestSrc": "https://cdn.example.test/live.m3u8",
+                    "manifestMimeType": "application/x-mpegURL", "isLive": true }),
+            json!({ "manifestSrc": "data:application/dash+xml;charset=UTF-8,%3CMPD%2F%3E" }),
+        ] {
+            let source = playback_source_from_external(&doc).unwrap();
+            assert!(source.is_external() && !source.is_embed());
+        }
+    }
+
+    #[test]
+    fn external_source_refuses_unplayable_or_missing_urls() {
+        let mut player = Player::new();
+        for (doc, needle) in [
+            (
+                json!({ "embedUrl": "javascript:alert(1)" }),
+                "not a playable URL",
+            ),
+            (
+                json!({ "directUrl": "/relative.mp4" }),
+                "not a playable URL",
+            ),
+            (
+                json!({ "title": "nothing to play" }),
+                "no embed or stream URL",
+            ),
+        ] {
+            let error = player
+                .load_from_external("ext1", &doc, 0.0, true)
+                .unwrap_err();
+            assert!(error.contains(needle), "{error}");
+            assert_eq!(player.state, PlayerState::Error(error));
+            assert_eq!(player.source, None);
+        }
+        // A hand-built unplayable source is refused the same way.
+        let commands = player.load_source(
+            "ext1",
+            PlaybackSource::External {
+                url: "https:///hostless".into(),
+                kind: ExternalKind::Embed,
+                mime_type: None,
+            },
+            0.0,
+            true,
+        );
+        assert!(commands.is_empty());
+        assert!(matches!(player.state, PlayerState::Error(_)));
     }
 }

@@ -31,7 +31,9 @@
 //! challenge exchange and verifies it against the pinned Cast
 //! roots before handing back a session (see
 //! `ChromecastConnection::connect`); it has not been tested
-//! against physical Chromecast hardware.
+//! against physical Chromecast hardware. `PresentationHost` at
+//! the end of the cast code owns the Chromecast/FCast session
+//! lifecycle and the status shapes the renderer consumes.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -1803,7 +1805,7 @@ fn decode_xml_text(text: &str) -> String {
 // unit tests, not against physical Chromecast hardware.
 
 /// Which receiver protocol a discovered device speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CastKind {
     Chromecast,
     Fcast,
@@ -3616,6 +3618,1669 @@ impl ChromecastConnection {
                 Err(_) => return Err("Chromecast disconnected".to_string()),
             }
         }
+    }
+}
+
+// Presentation host: the native cast session lifecycle.
+//
+// `PresentationHost` is the caller the transports above were waiting
+// for: it mirrors `ChromecastSession` (`src/chromecastSession.js`)
+// and `FcastSession` (`src/fcastSession.js`) as the Electron shell
+// runs them through `castIpc.js`, one owned session per protocol.
+// Every method returns the same JSON shape the renderer already
+// consumes (`{castId, deviceName, status}`, the media state, or
+// `{error, errorCode}`), so the Tauri layer in `lib.rs` only has to
+// return or emit the value; this file stays free of Tauri types.
+// Start progress is reported through the callback with the
+// JavaScript stage names (`connecting`, `launching`, `loading`).
+//
+// Boundaries, stated plainly: the media relay is the single-URL
+// proxy above, not the Electron cast media server, so manifest
+// rewriting and subtitle registration are not here and a start
+// carrying captions is refused instead of leaking caption URLs to
+// the receiver. There is no power-save hold in this file either;
+// `power_save_wanted` tells the shell when the JavaScript sessions
+// would hold one. The host is synchronous, so receiver packets are
+// pumped during start/status/control calls and the heartbeat
+// checks run there too, instead of on JavaScript timers.
+
+use opentubex_core::chromecast_session as chrome_session;
+use opentubex_core::fcast::opcode as fcast_opcode;
+use serde_json::{json, Value};
+
+type CastFailure = (String, Option<&'static str>);
+
+fn cast_error_value(message: &str, code: Option<&'static str>) -> Value {
+    match code {
+        Some(code) => json!({"error": message, "errorCode": code}),
+        None => json!({"error": message}),
+    }
+}
+
+fn disconnected_value() -> Value {
+    json!({"connected": false})
+}
+
+/// The native presentation host: discovered Chromecast/FCast
+/// receivers plus at most one owned session per protocol, as in
+/// the JavaScript managers. DLNA keeps its existing shell slot.
+pub struct PresentationHost {
+    devices: HashMap<(CastKind, String), CastDevice>,
+    active: [Option<PresentationSession>; 2],
+    starting: [bool; 2],
+    /// The last finished FCast session's playback error, so status
+    /// can still report it (`finished` in `fcastSession.js`).
+    finished_fcast: Option<(u64, String, String)>,
+    app_version: Option<String>,
+}
+
+struct PresentationSession {
+    owner_id: u64,
+    cast_id: String,
+    data: SessionData,
+}
+
+enum SessionData {
+    Chrome(Box<ChromeSession>),
+    Fcast(Box<FcastSession>),
+}
+
+impl PresentationSession {
+    fn is_closed(&self) -> bool {
+        match &self.data {
+            SessionData::Chrome(session) => session.closed,
+            SessionData::Fcast(session) => session.closed,
+        }
+    }
+}
+
+fn kind_index(kind: CastKind) -> usize {
+    match kind {
+        CastKind::Chromecast => 0,
+        CastKind::Fcast => 1,
+    }
+}
+
+impl Default for PresentationHost {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl PresentationHost {
+    /// `app_version` is announced to FCast v3 receivers in the
+    /// INITIAL packet, as `FcastManager` receives it in Electron.
+    pub fn new(app_version: Option<String>) -> Self {
+        Self {
+            devices: HashMap::new(),
+            active: [None, None],
+            starting: [false, false],
+            finished_fcast: None,
+            app_version,
+        }
+    }
+
+    /// Browses one protocol and replaces its remembered devices,
+    /// returning `[{id, name}]` sorted by name for the renderer.
+    pub fn discover(&mut self, kind: CastKind, timeout: Duration) -> Result<Value, String> {
+        let devices = discover_cast_devices(kind, timeout)?;
+        Ok(self.register_devices(kind, devices))
+    }
+
+    /// Remembers a discovery round done elsewhere, replacing the
+    /// previous devices of that protocol. Returns the renderer
+    /// list, `[{id, name}]` sorted by name.
+    pub fn register_devices(&mut self, kind: CastKind, mut devices: Vec<CastDevice>) -> Value {
+        self.devices.retain(|(known, _), _| *known != kind);
+        devices.retain(|device| device.kind == kind);
+        devices.sort_by(|a, b| a.name.cmp(&b.name));
+        let list: Vec<Value> = devices
+            .iter()
+            .map(|device| json!({"id": device.id, "name": device.name}))
+            .collect();
+        for device in devices {
+            self.devices.insert((kind, device.id.clone()), device);
+        }
+        Value::Array(list)
+    }
+
+    /// Whether any active session would hold the power-save
+    /// blocker in the JavaScript sessions (playing or buffering).
+    pub fn power_save_wanted(&self) -> bool {
+        self.active
+            .iter()
+            .flatten()
+            .any(|session| match &session.data {
+                SessionData::Chrome(chrome) => {
+                    chrome_session::should_block_power_save(&receiver_status(&chrome.status))
+                }
+                SessionData::Fcast(fcast) => fcast.state == FCAST_PLAYING,
+            })
+    }
+
+    /// Starts presenting to a discovered receiver. The result is
+    /// the JavaScript start shape; validation, busy, and receiver
+    /// failures all come back as `{error, errorCode}` values.
+    pub fn start(
+        &mut self,
+        owner_id: u64,
+        kind: CastKind,
+        payload: &chrome_session::CastStartRequest,
+        on_progress: &mut dyn FnMut(&str),
+    ) -> Value {
+        let device = payload
+            .device_id
+            .as_ref()
+            .and_then(|id| self.devices.get(&(kind, id.clone())))
+            .cloned();
+        if let Err(failure) = validate_presentation_start(kind, device.is_some(), payload) {
+            return cast_error_value(&failure.0, failure.1);
+        }
+        let device = device.expect("validated device");
+        let index = kind_index(kind);
+        if self.active[index].is_some() || self.starting[index] {
+            return cast_error_value("Another window is already casting", Some("CAST_BUSY"));
+        }
+        self.starting[index] = true;
+        let started = match kind {
+            CastKind::Chromecast => self
+                .start_chrome(&device, payload, on_progress)
+                .map(|(session, status)| (SessionData::Chrome(Box::new(session)), status)),
+            CastKind::Fcast => self
+                .start_fcast(&device, payload, on_progress)
+                .map(|(session, status)| (SessionData::Fcast(Box::new(session)), status)),
+        };
+        self.starting[index] = false;
+        match started {
+            Ok((data, status)) => {
+                let cast_id = media_token();
+                self.active[index] = Some(PresentationSession {
+                    owner_id,
+                    cast_id: cast_id.clone(),
+                    data,
+                });
+                json!({"castId": cast_id, "deviceName": device.name, "status": status})
+            }
+            Err(failure) => cast_error_value(&failure.0, failure.1),
+        }
+    }
+
+    /// The renderer status for one owned session: the media state,
+    /// `{connected: false}`, or a finished FCast playback error.
+    pub fn status(&mut self, owner_id: u64, kind: CastKind, cast_id: &str) -> Value {
+        let index = kind_index(kind);
+        let Some(session) = self.owned_mut(index, owner_id, cast_id) else {
+            if kind == CastKind::Fcast {
+                if let Some((owner, finished_id, error)) = &self.finished_fcast {
+                    if *owner == owner_id && finished_id == cast_id {
+                        return json!({
+                            "connected": false,
+                            "error": error,
+                            "errorCode": "CAST_LOAD_FAILED",
+                        });
+                    }
+                }
+            }
+            return disconnected_value();
+        };
+        let value = match &mut session.data {
+            SessionData::Chrome(chrome) => chrome.status(),
+            SessionData::Fcast(fcast) => fcast.status(),
+        };
+        self.reap(index);
+        value
+    }
+
+    /// One renderer control (`play`, `pause`, `seek`, `volume`,
+    /// `mute`, `caption`), returning the media state or the
+    /// JavaScript error shape.
+    pub fn control(
+        &mut self,
+        owner_id: u64,
+        kind: CastKind,
+        cast_id: &str,
+        action: &str,
+        value: chrome_session::CastControlValue,
+    ) -> Value {
+        let index = kind_index(kind);
+        let Some(session) = self.owned_mut(index, owner_id, cast_id) else {
+            let message = match kind {
+                CastKind::Chromecast => "Cast session is unavailable",
+                CastKind::Fcast => "FCast session is unavailable",
+            };
+            return cast_error_value(message, Some("CAST_DISCONNECTED"));
+        };
+        let value = match &mut session.data {
+            SessionData::Chrome(chrome) => chrome.control(action, value),
+            SessionData::Fcast(fcast) => fcast.control(action, value),
+        };
+        self.reap(index);
+        value
+    }
+
+    /// Stops one owned session and its media proxy, returning the
+    /// last media state with `connected: false`.
+    pub fn stop(&mut self, owner_id: u64, kind: CastKind, cast_id: &str) -> Value {
+        let index = kind_index(kind);
+        if self.owned_mut(index, owner_id, cast_id).is_none() {
+            return disconnected_value();
+        }
+        let mut session = self.active[index].take().expect("owned session");
+        let value = match &mut session.data {
+            SessionData::Chrome(chrome) => chrome.stop(),
+            SessionData::Fcast(fcast) => fcast.stop(),
+        };
+        self.remember_finished(session);
+        value
+    }
+
+    /// Stops every session one owner holds, for a destroyed
+    /// window, as `castIpc.js` does on `destroyed`.
+    pub fn stop_owner(&mut self, owner_id: u64) -> Vec<Value> {
+        let mut stopped = Vec::new();
+        for kind in [CastKind::Chromecast, CastKind::Fcast] {
+            let index = kind_index(kind);
+            let cast_id = match &self.active[index] {
+                Some(session) if session.owner_id == owner_id => session.cast_id.clone(),
+                _ => continue,
+            };
+            stopped.push(self.stop(owner_id, kind, &cast_id));
+        }
+        stopped
+    }
+
+    fn owned_mut(
+        &mut self,
+        index: usize,
+        owner_id: u64,
+        cast_id: &str,
+    ) -> Option<&mut PresentationSession> {
+        self.active[index]
+            .as_mut()
+            .filter(|session| session.owner_id == owner_id && session.cast_id == cast_id)
+    }
+
+    /// Drops a session its receiver closed, keeping a finished
+    /// FCast error for the next status call.
+    fn reap(&mut self, index: usize) {
+        if self.active[index]
+            .as_ref()
+            .is_some_and(PresentationSession::is_closed)
+        {
+            let session = self.active[index].take().expect("closed session");
+            self.remember_finished(session);
+        }
+    }
+
+    fn remember_finished(&mut self, session: PresentationSession) {
+        if let SessionData::Fcast(fcast) = &session.data {
+            if let Some(error) = &fcast.error {
+                self.finished_fcast =
+                    Some((session.owner_id, session.cast_id.clone(), error.clone()));
+            }
+        }
+        // Dropping the session stops its media proxy and socket.
+    }
+}
+
+/// The start validation both JavaScript sessions share, with the
+/// FCast message and without its caption rules. The native relay
+/// limits are checked here too, before any socket opens.
+fn validate_presentation_start(
+    kind: CastKind,
+    device_known: bool,
+    payload: &chrome_session::CastStartRequest,
+) -> Result<(), CastFailure> {
+    match kind {
+        CastKind::Chromecast => {
+            chrome_session::validate_cast_start(device_known, payload)
+                .map_err(|error| (error.message().to_string(), Some(error.error_code())))?;
+            if payload.captions.as_ref().is_some_and(|c| !c.is_empty()) {
+                return Err((
+                    "Cast subtitles are not available in the native shell yet".to_string(),
+                    Some("CAST_INVALID_SUBTITLES"),
+                ));
+            }
+        }
+        CastKind::Fcast => {
+            let title_ok = payload
+                .title
+                .as_deref()
+                .is_some_and(|title| title.encode_utf16().count() <= 500);
+            if !device_known
+                || !chrome_session::cast_source_available(payload.source.as_ref())
+                || !title_ok
+                || !payload.start_seconds.is_finite()
+                || payload.start_seconds < 0.0
+                || payload.paused.is_none()
+                || !payload.playback_rate.is_finite()
+                || payload.playback_rate <= 0.0
+            {
+                return Err((
+                    "Invalid FCast receiver or media".to_string(),
+                    Some("CAST_INVALID_REQUEST"),
+                ));
+            }
+        }
+    }
+    // The single-URL proxy cannot serve an inline manifest; refuse
+    // it as an invalid request instead of failing mid-start.
+    let source_url = payload
+        .source
+        .as_ref()
+        .and_then(|source| source.url.as_deref())
+        .unwrap_or("");
+    if parse_http_url(source_url).is_err() {
+        let message = match kind {
+            CastKind::Chromecast => "Invalid Cast device or media",
+            CastKind::Fcast => "Invalid FCast receiver or media",
+        };
+        return Err((message.to_string(), Some("CAST_INVALID_REQUEST")));
+    }
+    Ok(())
+}
+
+/// One live Chromecast presentation: the transport, its media
+/// proxy, and the merged receiver status `chromecastSession.js`
+/// keeps on the cast object.
+struct ChromeSession {
+    conn: ChromecastConnection,
+    _proxy: MediaProxy,
+    transport_id: Option<String>,
+    receiver_session_id: Option<String>,
+    media_session_id: Option<i64>,
+    track_count: usize,
+    status: Value,
+    media_url: String,
+    next_id: u64,
+    last_heartbeat: Instant,
+    closed: bool,
+}
+
+/// The core receiver-status view of the merged JSON status.
+fn receiver_status(status: &Value) -> chrome_session::ReceiverStatus {
+    chrome_session::ReceiverStatus {
+        player_state: status["playerState"].as_str().map(str::to_string),
+        extended_player_state: status["extendedStatus"]["playerState"]
+            .as_str()
+            .map(str::to_string),
+        idle_reason: status["idleReason"].as_str().map(str::to_string),
+        current_time: status["currentTime"].as_f64(),
+        media_duration: status["media"]["duration"].as_f64(),
+        volume_level: status["volume"]["level"].as_f64(),
+        volume_muted: status["volume"]["muted"].as_bool(),
+        active_track_ids: status["activeTrackIds"]
+            .as_array()
+            .map(|ids| ids.iter().filter_map(Value::as_i64).collect()),
+    }
+}
+
+/// `mediaState` in `chromecastSession.js`, as the renderer JSON.
+fn chrome_media_state(status: &Value, connected: bool) -> Value {
+    let state = chrome_session::media_state(&receiver_status(status));
+    json!({
+        "connected": connected,
+        "currentTime": state.current_time,
+        "duration": state.duration,
+        "paused": state.paused,
+        "buffering": state.buffering,
+        "ended": state.ended,
+        "volume": state.volume,
+        "muted": state.muted,
+        "activeTrackIds": state.active_track_ids,
+    })
+}
+
+/// Merges one MEDIA_STATUS entry into the kept status: the new
+/// entry wins, `extendedStatus` is replaced outright (receivers
+/// send it only while it applies), the receiver volume survives,
+/// and media fields merge.
+fn merge_chrome_status(status: &mut Value, entry: &Value) {
+    let volume = status.get("volume").cloned();
+    let mut media = status
+        .get("media")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(new_media) = entry.get("media").and_then(Value::as_object) {
+        for (key, value) in new_media {
+            media.insert(key.clone(), value.clone());
+        }
+    }
+    let mut merged = status.as_object().cloned().unwrap_or_default();
+    if let Some(entry) = entry.as_object() {
+        for (key, value) in entry {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    match entry.get("extendedStatus") {
+        Some(extended) => {
+            merged.insert("extendedStatus".to_string(), extended.clone());
+        }
+        None => {
+            merged.remove("extendedStatus");
+        }
+    }
+    match volume {
+        Some(volume) => {
+            merged.insert("volume".to_string(), volume);
+        }
+        None => {
+            merged.remove("volume");
+        }
+    }
+    merged.insert("media".to_string(), Value::Object(media));
+    *status = Value::Object(merged);
+}
+
+impl PresentationHost {
+    fn start_chrome(
+        &mut self,
+        device: &CastDevice,
+        payload: &chrome_session::CastStartRequest,
+        on_progress: &mut dyn FnMut(&str),
+    ) -> Result<(ChromeSession, Value), CastFailure> {
+        let source = payload.source.as_ref().expect("validated source");
+        let source_url = source.url.as_deref().expect("validated source URL");
+        on_progress("connecting");
+        let (conn, _local) =
+            ChromecastConnection::connect(device).map_err(|error| (error, None))?;
+        let proxy = start_media_proxy(source_url, &device.address.to_string())
+            .map_err(|error| (error, None))?;
+        let media_url = proxy.url.clone();
+        let mut session = ChromeSession {
+            conn,
+            _proxy: proxy,
+            transport_id: None,
+            receiver_session_id: None,
+            media_session_id: None,
+            track_count: 0,
+            status: json!({}),
+            media_url,
+            next_id: 1,
+            last_heartbeat: Instant::now(),
+            closed: false,
+        };
+        let started = session.launch(payload, on_progress);
+        match started {
+            Ok(status) => Ok((session, status)),
+            Err(failure) => Err(failure),
+        }
+    }
+}
+
+impl ChromeSession {
+    /// CONNECT, launch the Default Media Receiver if needed, and
+    /// LOAD, in the JavaScript order. A LOAD the receiver answered
+    /// but then rejected gets a STOP before the failure returns.
+    fn launch(
+        &mut self,
+        payload: &chrome_session::CastStartRequest,
+        on_progress: &mut dyn FnMut(&str),
+    ) -> Result<Value, CastFailure> {
+        let source = payload.source.as_ref().expect("validated source");
+        self.send_nowait(
+            CAST_NAMESPACE_CONNECTION,
+            "receiver-0",
+            json!({"type": "CONNECT"}),
+        )?;
+        on_progress("launching");
+        let mut receiver = self.send_wait(
+            CAST_NAMESPACE_RECEIVER,
+            "receiver-0",
+            json!({"type": "GET_STATUS"}),
+        )?;
+        let application = |receiver: &Value| {
+            receiver["status"]["applications"]
+                .as_array()
+                .and_then(|apps| {
+                    apps.iter()
+                        .find(|app| app["appId"] == chrome_session::RECEIVER_APP)
+                        .cloned()
+                })
+        };
+        if application(&receiver).is_none() {
+            receiver = self.send_wait(
+                CAST_NAMESPACE_RECEIVER,
+                "receiver-0",
+                json!({"type": "LAUNCH", "appId": chrome_session::RECEIVER_APP}),
+            )?;
+        }
+        let application = application(&receiver).ok_or_else(|| {
+            (
+                "Cast receiver could not launch".to_string(),
+                Some("CAST_LAUNCH_FAILED"),
+            )
+        })?;
+        let transport_id = application["transportId"].as_str().map(str::to_string);
+        let receiver_session_id = application["sessionId"].as_str().map(str::to_string);
+        let (Some(transport_id), Some(receiver_session_id)) = (transport_id, receiver_session_id)
+        else {
+            return Err((
+                "Cast receiver could not launch".to_string(),
+                Some("CAST_LAUNCH_FAILED"),
+            ));
+        };
+        self.transport_id = Some(transport_id.clone());
+        self.receiver_session_id = Some(receiver_session_id);
+        self.send_nowait(
+            CAST_NAMESPACE_CONNECTION,
+            &transport_id,
+            json!({"type": "CONNECT"}),
+        )?;
+        on_progress("loading");
+        let result = self.send_wait(
+            CAST_NAMESPACE_MEDIA,
+            &transport_id,
+            json!({
+                "type": "LOAD",
+                "currentTime": payload.start_seconds,
+                "playbackRate": payload.playback_rate,
+                "autoplay": !payload.paused.unwrap_or(false),
+                "activeTrackIds": [],
+                "media": {
+                    "contentId": self.media_url,
+                    "contentType": source.content_type,
+                    "streamType": if payload.is_live { "LIVE" } else { "BUFFERED" },
+                    "metadata": {"metadataType": 0, "title": payload.title},
+                    "tracks": [],
+                },
+            }),
+        )?;
+        let entry = result["status"][0].clone();
+        let media_session_id = entry["mediaSessionId"].as_i64();
+        let idle =
+            entry["playerState"] == "IDLE" && !chrome_session::is_loading(&receiver_status(&entry));
+        if media_session_id.is_none() || idle {
+            let _ = self.send_nowait(
+                CAST_NAMESPACE_MEDIA,
+                &transport_id,
+                json!({"type": "STOP", "mediaSessionId": entry["mediaSessionId"]}),
+            );
+            return Err((
+                "Cast media failed to load".to_string(),
+                Some("CAST_LOAD_FAILED"),
+            ));
+        }
+        if self.closed {
+            return Err((
+                "Cast device disconnected".to_string(),
+                Some("CAST_DISCONNECTED"),
+            ));
+        }
+        self.media_session_id = media_session_id;
+        Ok(chrome_media_state(&self.status, true))
+    }
+
+    /// Folds one receiver message into the session, as the
+    /// JavaScript `message` handler does. A CLOSE, an empty media
+    /// status, or a status for another media session ends it.
+    fn handle_message(&mut self, namespace: &str, payload: &Value) {
+        if namespace == CAST_NAMESPACE_CONNECTION && payload["type"] == "CLOSE" {
+            self.closed = true;
+            return;
+        }
+        if namespace == CAST_NAMESPACE_RECEIVER
+            && payload["type"] == "RECEIVER_STATUS"
+            && !payload["status"]["volume"].is_null()
+        {
+            if let Some(status) = self.status.as_object_mut() {
+                status.insert("volume".to_string(), payload["status"]["volume"].clone());
+            }
+        }
+        if namespace != CAST_NAMESPACE_MEDIA || payload["type"] != "MEDIA_STATUS" {
+            return;
+        }
+        let entry = &payload["status"][0];
+        if entry.is_null() {
+            if self.media_session_id.is_some() {
+                self.closed = true;
+            }
+            return;
+        }
+        if let Some(media_session_id) = self.media_session_id {
+            let content_id = entry["media"]["contentId"].as_str();
+            if entry["mediaSessionId"].as_i64() != Some(media_session_id)
+                || content_id.is_some_and(|id| id != self.media_url)
+            {
+                self.closed = true;
+                return;
+            }
+        }
+        merge_chrome_status(&mut self.status, entry);
+    }
+
+    /// Sends with the helper's request-id discipline and waits up
+    /// to its eight seconds for the matching response, folding
+    /// unsolicited status messages in on the way.
+    fn send_wait(
+        &mut self,
+        namespace: &str,
+        destination: &str,
+        mut payload: Value,
+    ) -> Result<Value, CastFailure> {
+        let id = self.next_id;
+        self.next_id += 1;
+        payload["requestId"] = json!(id);
+        self.conn
+            .send_json("sender-0", destination, namespace, &payload)
+            .map_err(|error| (error, Some("CAST_DISCONNECTED")))?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err((
+                    "Cast device did not respond".to_string(),
+                    Some("CAST_TIMEOUT"),
+                ));
+            }
+            let message = match self.conn.recv(remaining) {
+                Ok(Some(message)) => message,
+                Ok(None) => {
+                    return Err((
+                        "Cast device did not respond".to_string(),
+                        Some("CAST_TIMEOUT"),
+                    ))
+                }
+                Err(error) => {
+                    self.closed = true;
+                    return Err((error, Some("CAST_DISCONNECTED")));
+                }
+            };
+            let Some(payload) = message
+                .payload_utf8
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            else {
+                self.closed = true;
+                return Err((
+                    "Cast device disconnected".to_string(),
+                    Some("CAST_DISCONNECTED"),
+                ));
+            };
+            self.handle_message(&message.namespace, &payload);
+            if message.namespace == namespace && payload["requestId"].as_u64() == Some(id) {
+                let code = match payload["type"].as_str() {
+                    Some("INVALID_REQUEST") => Some("CAST_INVALID_REQUEST"),
+                    Some("LOAD_FAILED") => Some("CAST_LOAD_FAILED"),
+                    Some("LAUNCH_ERROR") => Some("CAST_LAUNCH_FAILED"),
+                    _ => None,
+                };
+                if let Some(code) = code {
+                    return Err((
+                        format!("Cast {}", payload["type"].as_str().unwrap_or_default()),
+                        Some(code),
+                    ));
+                }
+                return Ok(payload);
+            }
+            if self.closed {
+                return Err((
+                    "Cast device disconnected".to_string(),
+                    Some("CAST_DISCONNECTED"),
+                ));
+            }
+        }
+    }
+
+    fn send_nowait(
+        &mut self,
+        namespace: &str,
+        destination: &str,
+        mut payload: Value,
+    ) -> Result<(), CastFailure> {
+        payload["requestId"] = json!(self.next_id);
+        self.next_id += 1;
+        self.conn
+            .send_json("sender-0", destination, namespace, &payload)
+            .map_err(|error| {
+                self.closed = true;
+                (error, Some("CAST_DISCONNECTED"))
+            })
+    }
+
+    /// Reads whatever the receiver already sent. A zero timeout
+    /// never reads the socket, so each pass waits briefly.
+    fn drain(&mut self) {
+        loop {
+            match self.conn.recv(Duration::from_millis(5)) {
+                Ok(Some(message)) => {
+                    if let Some(payload) = message
+                        .payload_utf8
+                        .as_deref()
+                        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                    {
+                        self.handle_message(&message.namespace, &payload);
+                    } else {
+                        self.closed = true;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    self.closed = true;
+                    break;
+                }
+            }
+            if self.closed {
+                break;
+            }
+        }
+    }
+
+    /// The five-second JavaScript heartbeat, run from status and
+    /// control calls: PING, then confirm our receiver session is
+    /// still the running application.
+    fn heartbeat(&mut self) {
+        if self.closed || self.last_heartbeat.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        self.last_heartbeat = Instant::now();
+        if self
+            .send_nowait(
+                CAST_NAMESPACE_HEARTBEAT,
+                "receiver-0",
+                json!({"type": "PING"}),
+            )
+            .is_err()
+        {
+            return;
+        }
+        match self.send_wait(
+            CAST_NAMESPACE_RECEIVER,
+            "receiver-0",
+            json!({"type": "GET_STATUS"}),
+        ) {
+            Ok(receiver) => {
+                let alive = receiver["status"]["applications"]
+                    .as_array()
+                    .is_some_and(|apps| {
+                        apps.iter().any(|app| {
+                            app["sessionId"].as_str() == self.receiver_session_id.as_deref()
+                        })
+                    });
+                if !alive {
+                    self.closed = true;
+                }
+            }
+            Err(_) => self.closed = true,
+        }
+    }
+
+    fn status(&mut self) -> Value {
+        self.drain();
+        self.heartbeat();
+        if self.closed {
+            return chrome_media_state(&self.status, false);
+        }
+        let transport_id = self.transport_id.clone().unwrap_or_default();
+        match self.send_wait(
+            CAST_NAMESPACE_MEDIA,
+            &transport_id,
+            json!({"type": "GET_STATUS"}),
+        ) {
+            Ok(_) => {
+                if chrome_session::status_means_disconnected(&receiver_status(&self.status)) {
+                    self.closed = true;
+                }
+                chrome_media_state(&self.status, !self.closed)
+            }
+            Err(_) => {
+                self.closed = true;
+                chrome_media_state(&self.status, false)
+            }
+        }
+    }
+
+    fn control(&mut self, action: &str, value: chrome_session::CastControlValue) -> Value {
+        self.drain();
+        self.heartbeat();
+        if self.closed {
+            return cast_error_value("Cast session is unavailable", Some("CAST_DISCONNECTED"));
+        }
+        let payload = match chrome_session::cast_control_payload(
+            action,
+            value,
+            self.media_session_id.unwrap_or(0),
+            self.status["playerState"].as_str(),
+            self.track_count,
+        ) {
+            Ok(payload) => payload,
+            Err(error) => {
+                return cast_error_value(
+                    chrome_session::cast_control_error_message(action),
+                    Some(error.error_code()),
+                )
+            }
+        };
+        let (namespace, destination, body) = match payload {
+            chrome_session::CastControl::Media {
+                message_type,
+                media_session_id,
+                current_time,
+                resume_state,
+                active_track_ids,
+            } => {
+                let mut body = json!({
+                    "type": message_type,
+                    "mediaSessionId": media_session_id,
+                });
+                if let Some(current_time) = current_time {
+                    body["currentTime"] = json!(current_time);
+                }
+                if let Some(resume_state) = resume_state {
+                    body["resumeState"] = json!(resume_state);
+                }
+                if let Some(active_track_ids) = active_track_ids {
+                    body["activeTrackIds"] = json!(active_track_ids);
+                }
+                (
+                    CAST_NAMESPACE_MEDIA,
+                    self.transport_id.clone().unwrap_or_default(),
+                    body,
+                )
+            }
+            chrome_session::CastControl::ReceiverVolume { level, muted } => {
+                let mut volume = json!({});
+                if let Some(level) = level {
+                    volume["level"] = json!(level);
+                }
+                if let Some(muted) = muted {
+                    volume["muted"] = json!(muted);
+                }
+                (
+                    CAST_NAMESPACE_RECEIVER,
+                    "receiver-0".to_string(),
+                    json!({"type": "SET_VOLUME", "volume": volume}),
+                )
+            }
+        };
+        match self.send_wait(namespace, &destination, body) {
+            Ok(_) if !self.closed => chrome_media_state(&self.status, true),
+            Ok(_) => cast_error_value("Cast session is unavailable", Some("CAST_DISCONNECTED")),
+            Err(failure) => cast_error_value(&failure.0, failure.1),
+        }
+    }
+
+    fn stop(&mut self) -> Value {
+        let transport_id = self.transport_id.clone().unwrap_or_default();
+        // A failed status request goes straight to cleanup instead
+        // of waiting through another timeout, as in JavaScript.
+        if self
+            .send_wait(
+                CAST_NAMESPACE_MEDIA,
+                &transport_id,
+                json!({"type": "GET_STATUS"}),
+            )
+            .is_ok()
+            && !self.closed
+        {
+            let _ = self.send_wait(
+                CAST_NAMESPACE_MEDIA,
+                &transport_id,
+                json!({"type": "STOP", "mediaSessionId": self.media_session_id}),
+            );
+        }
+        self.closed = true;
+        chrome_media_state(&self.status, false)
+    }
+}
+
+const FCAST_IDLE: i64 = 0;
+const FCAST_PLAYING: i64 = 1;
+const FCAST_PAUSED: i64 = 2;
+
+/// One live FCast presentation, the cast object of
+/// `fcastSession.js` with its socket and media proxy.
+struct FcastSession {
+    conn: FcastConnection,
+    _proxy: Option<MediaProxy>,
+    media_url: Option<String>,
+    version: i64,
+    receiver_version: Option<i64>,
+    state: i64,
+    time: f64,
+    duration: f64,
+    volume: f64,
+    muted: bool,
+    unmuted_volume: f64,
+    loading: bool,
+    started: bool,
+    ended: bool,
+    error: Option<String>,
+    last_packet: Instant,
+    pinged: bool,
+    closed: bool,
+}
+
+impl FcastSession {
+    /// `mediaState` in `fcastSession.js`, as the renderer JSON.
+    fn media_state(&self, connected: bool) -> Value {
+        json!({
+            "connected": connected,
+            "currentTime": self.time,
+            "duration": self.duration,
+            "paused": self.state != FCAST_PLAYING,
+            "buffering": false,
+            "ended": self.ended,
+            "volume": if self.muted { self.unmuted_volume } else { self.volume },
+            "muted": self.muted,
+            "activeTrackIds": [],
+        })
+    }
+
+    /// `handlePacket` in `fcastSession.js`.
+    fn handle_packet(&mut self, opcode: u8, body: Option<&Value>) {
+        self.last_packet = Instant::now();
+        self.pinged = false;
+        match opcode {
+            fcast_opcode::VERSION => {
+                if self.receiver_version.is_none() {
+                    if let Some(version) = body.and_then(|body| body["version"].as_i64()) {
+                        if version > 0 {
+                            self.receiver_version = Some(version);
+                        }
+                    }
+                }
+            }
+            fcast_opcode::PING => {
+                let _ = self.conn.send(fcast_opcode::PONG, None);
+            }
+            fcast_opcode::PLAYBACK_UPDATE => {
+                let Some(body) = body else { return };
+                let Some(state) = body["state"].as_i64() else {
+                    return;
+                };
+                if ![FCAST_IDLE, FCAST_PLAYING, FCAST_PAUSED].contains(&state) {
+                    return;
+                }
+                // Idle updates carry no position; keep the last one.
+                if state != FCAST_IDLE {
+                    if let Some(time) = body["time"].as_f64().filter(|t| t.is_finite() && *t >= 0.0)
+                    {
+                        self.time = time;
+                    }
+                    if let Some(duration) = body["duration"]
+                        .as_f64()
+                        .filter(|d| d.is_finite() && *d >= 0.0)
+                    {
+                        self.duration = duration;
+                    }
+                }
+                self.state = state;
+                // The Android receiver reports playing with no
+                // position or duration while it buffers.
+                if self.loading
+                    && state != FCAST_IDLE
+                    && (body["duration"].as_f64().unwrap_or(0.0) > 0.0
+                        || body["time"].as_f64().unwrap_or(0.0) > 0.0)
+                {
+                    self.started = true;
+                }
+                if !self.started {
+                    return;
+                }
+                // Receivers pause at the end; receivers without
+                // events only report this.
+                let finished = self.duration > 0.0 && self.time >= self.duration - 0.5;
+                if state == FCAST_PAUSED && finished {
+                    self.ended = true;
+                } else if state == FCAST_IDLE && !self.ended && !finished {
+                    self.closed = true;
+                }
+            }
+            fcast_opcode::VOLUME_UPDATE => {
+                if let Some(volume) = body
+                    .and_then(|body| body["volume"].as_f64())
+                    .filter(|v| v.is_finite())
+                {
+                    self.volume = volume.clamp(0.0, 1.0);
+                    if self.volume > 0.0 {
+                        self.muted = false;
+                    }
+                }
+            }
+            fcast_opcode::PLAYBACK_ERROR => {
+                let message = body
+                    .and_then(|body| body["message"].as_str())
+                    .filter(|message| !message.is_empty())
+                    .map(|message| message.chars().take(512).collect::<String>())
+                    .unwrap_or_else(|| "FCast playback failed".to_string());
+                self.error = Some(message);
+                if self.started {
+                    self.closed = true;
+                }
+            }
+            fcast_opcode::PLAY_UPDATE => {
+                // Another sender replaced this video.
+                if self.started {
+                    if let Some(url) = body.and_then(|body| body["playData"]["url"].as_str()) {
+                        if Some(url) != self.media_url.as_deref() {
+                            self.closed = true;
+                        }
+                    }
+                }
+            }
+            fcast_opcode::EVENT if self.started => {
+                if let Some(body) = body {
+                    let item_url = body["event"]["item"]["url"].as_str();
+                    if body["event"]["type"].as_i64() == Some(1)
+                        && (item_url.is_none() || item_url == self.media_url.as_deref())
+                    {
+                        self.ended = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reads whatever the receiver already sent. A zero timeout
+    /// never reads the socket, so each pass waits briefly.
+    fn pump(&mut self) {
+        loop {
+            match self.conn.recv(Duration::from_millis(5)) {
+                Ok(Some((opcode, body))) => self.handle_packet(opcode, body.as_ref()),
+                Ok(None) => break,
+                Err(_) => {
+                    self.closed = true;
+                    break;
+                }
+            }
+            if self.closed {
+                break;
+            }
+        }
+    }
+
+    /// The one-second JavaScript heartbeat, run from status and
+    /// control calls: ping after three quiet seconds, give up
+    /// after nine. Version 1 receivers have no ping.
+    fn heartbeat(&mut self) {
+        if self.closed || self.version < 2 {
+            return;
+        }
+        let idle = self.last_packet.elapsed();
+        if idle >= Duration::from_secs(9) {
+            self.closed = true;
+        } else if idle >= Duration::from_secs(3) && !self.pinged {
+            self.pinged = true;
+            if self.conn.send(fcast_opcode::PING, None).is_err() {
+                self.closed = true;
+            }
+        }
+    }
+
+    fn status(&mut self) -> Value {
+        self.pump();
+        self.heartbeat();
+        if self.closed {
+            return match &self.error {
+                Some(error) => json!({
+                    "connected": false,
+                    "error": error,
+                    "errorCode": "CAST_LOAD_FAILED",
+                }),
+                None => disconnected_value(),
+            };
+        }
+        self.media_state(true)
+    }
+
+    fn control(&mut self, action: &str, value: chrome_session::CastControlValue) -> Value {
+        self.pump();
+        self.heartbeat();
+        if self.closed {
+            return cast_error_value("FCast session is unavailable", Some("CAST_DISCONNECTED"));
+        }
+        use chrome_session::CastControlValue as ControlValue;
+        let sent = match (action, value) {
+            ("play", _) => self.conn.send(fcast_opcode::RESUME, None).map(|()| {
+                self.state = FCAST_PLAYING;
+            }),
+            ("pause", _) => self.conn.send(fcast_opcode::PAUSE, None).map(|()| {
+                self.state = FCAST_PAUSED;
+            }),
+            ("seek", ControlValue::Number(seconds)) if seconds.is_finite() && seconds >= 0.0 => {
+                self.conn
+                    .send(fcast_opcode::SEEK, Some(&json!({"time": seconds})))
+                    .map(|()| {
+                        self.time = seconds;
+                        self.ended = false;
+                    })
+            }
+            ("seek", _) => {
+                return cast_error_value(
+                    "Invalid FCast seek position",
+                    Some("CAST_INVALID_REQUEST"),
+                )
+            }
+            ("volume", ControlValue::Number(level))
+                if level.is_finite() && (0.0..=1.0).contains(&level) =>
+            {
+                self.conn
+                    .send(fcast_opcode::SET_VOLUME, Some(&json!({"volume": level})))
+                    .map(|()| {
+                        self.volume = level;
+                        self.muted = false;
+                    })
+            }
+            ("volume", _) => {
+                return cast_error_value("Invalid FCast volume", Some("CAST_INVALID_REQUEST"))
+            }
+            ("mute", ControlValue::Bool(muted)) => {
+                if muted == self.muted {
+                    Ok(())
+                } else {
+                    // FCast has no mute; restore the volume after.
+                    if muted {
+                        self.unmuted_volume = self.volume;
+                    }
+                    let level = if muted { 0.0 } else { self.unmuted_volume };
+                    self.conn
+                        .send(fcast_opcode::SET_VOLUME, Some(&json!({"volume": level})))
+                        .map(|()| {
+                            self.volume = level;
+                            self.muted = muted;
+                        })
+                }
+            }
+            ("mute", _) => {
+                return cast_error_value("Invalid FCast mute state", Some("CAST_INVALID_REQUEST"))
+            }
+            _ => {
+                return cast_error_value("Unsupported FCast control", Some("CAST_INVALID_REQUEST"))
+            }
+        };
+        if let Err(error) = sent {
+            self.closed = true;
+            return cast_error_value(&error, Some("CAST_DISCONNECTED"));
+        }
+        self.pump();
+        if self.closed {
+            return cast_error_value("FCast session is unavailable", Some("CAST_DISCONNECTED"));
+        }
+        self.media_state(true)
+    }
+
+    fn stop(&mut self) -> Value {
+        let state = self.media_state(false);
+        let _ = self.conn.send(fcast_opcode::STOP, None);
+        self.closed = true;
+        state
+    }
+}
+
+impl PresentationHost {
+    fn start_fcast(
+        &mut self,
+        device: &CastDevice,
+        payload: &chrome_session::CastStartRequest,
+        on_progress: &mut dyn FnMut(&str),
+    ) -> Result<(FcastSession, Value), CastFailure> {
+        let source = payload.source.as_ref().expect("validated source");
+        let source_url = source.url.as_deref().expect("validated source URL");
+        on_progress("connecting");
+        let (conn, _local) =
+            FcastConnection::connect(device).map_err(|error| (error, Some("CAST_TIMEOUT")))?;
+        let mut session = FcastSession {
+            conn,
+            _proxy: None,
+            media_url: None,
+            version: 2,
+            receiver_version: None,
+            state: FCAST_IDLE,
+            time: payload.start_seconds,
+            duration: 0.0,
+            volume: 1.0,
+            muted: false,
+            unmuted_volume: 1.0,
+            loading: false,
+            started: false,
+            ended: false,
+            error: None,
+            last_packet: Instant::now(),
+            pinged: false,
+            closed: false,
+        };
+        let started = session.launch(device, payload, source_url, &self.app_version, on_progress);
+        match started {
+            Ok(status) => Ok((session, status)),
+            Err(failure) => {
+                if session.loading && !session.closed {
+                    let _ = session.conn.send(fcast_opcode::STOP, None);
+                }
+                Err(failure)
+            }
+        }
+    }
+}
+
+impl FcastSession {
+    /// Version handshake, media proxy, PLAY, and the wait for the
+    /// receiver to report playback, in the JavaScript order.
+    fn launch(
+        &mut self,
+        device: &CastDevice,
+        payload: &chrome_session::CastStartRequest,
+        source_url: &str,
+        app_version: &Option<String>,
+        on_progress: &mut dyn FnMut(&str),
+    ) -> Result<Value, CastFailure> {
+        let source = payload.source.as_ref().expect("validated source");
+        self.conn
+            .send(fcast_opcode::VERSION, Some(&json!({"version": 3})))
+            .map_err(|error| (error, Some("CAST_DISCONNECTED")))?;
+        // Receivers announce their version on connect; early v2
+        // receivers may not, so this wait may simply time out.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.receiver_version.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match self.conn.recv(remaining) {
+                Ok(Some((opcode, body))) => self.handle_packet(opcode, body.as_ref()),
+                Ok(None) => break,
+                Err(error) => {
+                    self.closed = true;
+                    return Err((error, Some("CAST_DISCONNECTED")));
+                }
+            }
+            if let Some(error) = &self.error {
+                return Err((error.clone(), Some("CAST_LOAD_FAILED")));
+            }
+        }
+        self.version = 3.min(self.receiver_version.unwrap_or(2));
+        if self.version >= 3 {
+            let mut initial = json!({"appName": "OpenTubeX"});
+            if let Some(app_version) = app_version {
+                initial["appVersion"] = json!(app_version);
+            }
+            self.conn
+                .send(fcast_opcode::INITIAL, Some(&initial))
+                .map_err(|error| (error, Some("CAST_DISCONNECTED")))?;
+            self.conn
+                .send(
+                    fcast_opcode::SUBSCRIBE_EVENT,
+                    Some(&json!({"event": {"type": 1}})),
+                )
+                .map_err(|error| (error, Some("CAST_DISCONNECTED")))?;
+        }
+        let proxy = start_media_proxy(source_url, &device.address.to_string())
+            .map_err(|error| (error, None))?;
+        self.media_url = Some(proxy.url.clone());
+        self._proxy = Some(proxy);
+        on_progress("loading");
+        self.loading = true;
+        // The Android receiver only recognizes this HLS type with
+        // its exact casing.
+        let container = if source.content_type == "application/x-mpegurl" {
+            "application/vnd.apple.mpegurl"
+        } else {
+            &source.content_type
+        };
+        let mut play = json!({
+            "container": container,
+            "url": self.media_url,
+            "speed": payload.playback_rate,
+        });
+        // Live streams start at their live edge.
+        if !payload.is_live {
+            play["time"] = json!(payload.start_seconds);
+        }
+        if self.version >= 3 {
+            play["metadata"] = json!({"type": 0, "title": payload.title});
+        }
+        self.conn
+            .send(fcast_opcode::PLAY, Some(&play))
+            .map_err(|error| (error, Some("CAST_DISCONNECTED")))?;
+        // FCast has no load response: wait for the receiver to
+        // report playback, up to the JavaScript thirty seconds.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.started {
+            if let Some(error) = &self.error {
+                return Err((error.clone(), Some("CAST_LOAD_FAILED")));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err((
+                    "FCast receiver did not start playback".to_string(),
+                    Some("CAST_TIMEOUT"),
+                ));
+            }
+            match self.conn.recv(remaining) {
+                Ok(Some((opcode, body))) => self.handle_packet(opcode, body.as_ref()),
+                Ok(None) => {
+                    return Err((
+                        "FCast receiver did not start playback".to_string(),
+                        Some("CAST_TIMEOUT"),
+                    ))
+                }
+                Err(error) => {
+                    self.closed = true;
+                    return Err((error, Some("CAST_DISCONNECTED")));
+                }
+            }
+        }
+        if payload.paused == Some(true) {
+            self.conn
+                .send(fcast_opcode::PAUSE, None)
+                .map_err(|error| (error, Some("CAST_DISCONNECTED")))?;
+            self.state = FCAST_PAUSED;
+        }
+        if self.closed {
+            return Err((
+                "FCast receiver disconnected".to_string(),
+                Some("CAST_DISCONNECTED"),
+            ));
+        }
+        Ok(self.media_state(true))
+    }
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+    use chrome_session::{CastControlValue, CastSource, CastStartRequest};
+
+    fn request(device_id: &str) -> CastStartRequest {
+        CastStartRequest {
+            device_id: Some(device_id.to_string()),
+            source: Some(CastSource {
+                content_type: "video/mp4".to_string(),
+                url: Some("http://127.0.0.1:9/video.mp4".to_string()),
+            }),
+            title: Some("A title".to_string()),
+            start_seconds: 0.0,
+            paused: Some(false),
+            playback_rate: 1.0,
+            captions: None,
+            caption_index: None,
+            is_live: false,
+        }
+    }
+
+    fn device(kind: CastKind, port: u16) -> CastDevice {
+        CastDevice {
+            kind,
+            id: "receiver-1".to_string(),
+            name: "Living room".to_string(),
+            address: Ipv4Addr::LOCALHOST,
+            port,
+            model: None,
+        }
+    }
+
+    #[test]
+    fn chrome_status_merge_keeps_volume_and_drops_stale_extended() {
+        let mut status = json!({
+            "playerState": "BUFFERING",
+            "volume": {"level": 0.4, "muted": true},
+            "media": {"duration": 90.0, "contentId": "http://x/v"},
+            "extendedStatus": {"playerState": "LOADING"},
+        });
+        merge_chrome_status(
+            &mut status,
+            &json!({
+                "playerState": "IDLE",
+                "idleReason": "FINISHED",
+                "currentTime": 90.0,
+                "media": {"duration": 91.0},
+            }),
+        );
+        assert!(status.get("extendedStatus").is_none());
+        assert_eq!(status["volume"]["level"], json!(0.4));
+        assert_eq!(status["media"]["contentId"], json!("http://x/v"));
+        let state = chrome_media_state(&status, true);
+        assert_eq!(state["ended"], json!(true));
+        assert_eq!(state["paused"], json!(true));
+        assert_eq!(state["duration"], json!(91.0));
+        assert_eq!(state["muted"], json!(true));
+
+        // Google TV loading: IDLE with an extended LOADING state
+        // is buffering, not paused.
+        let loading = json!({
+            "playerState": "IDLE",
+            "extendedStatus": {"playerState": "LOADING"},
+        });
+        let state = chrome_media_state(&loading, true);
+        assert_eq!(state["buffering"], json!(true));
+        assert_eq!(state["paused"], json!(false));
+    }
+
+    #[test]
+    fn host_validation_and_owner_shapes_match_javascript() {
+        let mut host = PresentationHost::default();
+        let list = host.register_devices(CastKind::Fcast, vec![device(CastKind::Fcast, 9)]);
+        assert_eq!(list, json!([{"id": "receiver-1", "name": "Living room"}]));
+
+        // Unknown device, then a known device with a bad source:
+        // both refuse before any socket opens.
+        let mut stages = Vec::new();
+        let result = host.start(1, CastKind::Fcast, &request("missing"), &mut |stage| {
+            stages.push(stage.to_string())
+        });
+        assert_eq!(result["error"], json!("Invalid FCast receiver or media"));
+        assert_eq!(result["errorCode"], json!("CAST_INVALID_REQUEST"));
+        assert!(stages.is_empty());
+
+        let mut bad = request("receiver-1");
+        bad.source = Some(CastSource {
+            content_type: "video/mp4".to_string(),
+            url: Some("data:video/mp4;base64,AAAA".to_string()),
+        });
+        let result = host.start(1, CastKind::Fcast, &bad, &mut |_| {});
+        assert_eq!(result["errorCode"], json!("CAST_INVALID_REQUEST"));
+
+        // Captions are refused, not leaked to the receiver.
+        host.register_devices(CastKind::Chromecast, vec![device(CastKind::Chromecast, 9)]);
+        let mut captioned = request("receiver-1");
+        captioned.captions = Some(vec![chrome_session::CastCaption {
+            url: Some("https://example.com/en.vtt".to_string()),
+            label: Some("English".to_string()),
+            language: Some("en".to_string()),
+        }]);
+        let result = host.start(1, CastKind::Chromecast, &captioned, &mut |_| {});
+        assert_eq!(result["errorCode"], json!("CAST_INVALID_SUBTITLES"));
+
+        assert_eq!(
+            host.status(1, CastKind::Fcast, "nope"),
+            json!({"connected": false})
+        );
+        assert_eq!(
+            host.control(1, CastKind::Fcast, "nope", "play", CastControlValue::None),
+            json!({"error": "FCast session is unavailable", "errorCode": "CAST_DISCONNECTED"})
+        );
+        assert_eq!(
+            host.stop(1, CastKind::Chromecast, "nope"),
+            json!({"connected": false})
+        );
+        assert!(!host.power_save_wanted());
+    }
+
+    /// A fake FCast receiver on loopback: answers the version
+    /// handshake, reports playback after PLAY, and records the
+    /// opcodes it receives. `fail_after_start` adds a playback
+    /// error right after the first update.
+    fn fake_fcast_receiver(fail_after_start: bool) -> (u16, Arc<Mutex<Vec<u8>>>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = opentubex_core::fcast::FcastPacketReader::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let read = match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => read,
+                };
+                let packets = reader.push(&buffer[..read]).unwrap();
+                for (opcode, body) in packets {
+                    recorded.lock().unwrap().push(opcode);
+                    let send = |stream: &mut TcpStream, opcode: u8, body: Option<Value>| {
+                        let encoded = body.map(|value| value.to_string());
+                        let packet = opentubex_core::fcast::encode_fcast_packet(
+                            opcode,
+                            encoded.as_deref().map(str::as_bytes),
+                        )
+                        .unwrap();
+                        stream.write_all(&packet).unwrap();
+                    };
+                    match opcode {
+                        fcast_opcode::VERSION => send(
+                            &mut stream,
+                            fcast_opcode::VERSION,
+                            Some(json!({"version": 3})),
+                        ),
+                        fcast_opcode::PLAY => {
+                            let play: Value =
+                                serde_json::from_slice(body.as_deref().unwrap()).unwrap();
+                            assert_eq!(play["container"], json!("video/mp4"));
+                            assert!(play["url"].as_str().unwrap().ends_with("/video.mp4"));
+                            assert_eq!(play["metadata"]["title"], json!("A title"));
+                            send(
+                                &mut stream,
+                                fcast_opcode::PLAYBACK_UPDATE,
+                                Some(json!({"state": 1, "time": 5.0, "duration": 100.0})),
+                            );
+                            send(
+                                &mut stream,
+                                fcast_opcode::VOLUME_UPDATE,
+                                Some(json!({"volume": 0.8})),
+                            );
+                            if fail_after_start {
+                                send(
+                                    &mut stream,
+                                    fcast_opcode::PLAYBACK_ERROR,
+                                    Some(json!({"message": "boom"})),
+                                );
+                            }
+                        }
+                        fcast_opcode::STOP => return,
+                        _ => {}
+                    }
+                }
+            }
+        });
+        (port, seen)
+    }
+
+    #[test]
+    fn fcast_presentation_lifecycle_against_fake_receiver() {
+        let (port, seen) = fake_fcast_receiver(false);
+        let mut host = PresentationHost::new(Some("0.0.0-test".to_string()));
+        host.register_devices(CastKind::Fcast, vec![device(CastKind::Fcast, port)]);
+        let mut stages = Vec::new();
+        let started = host.start(7, CastKind::Fcast, &request("receiver-1"), &mut |stage| {
+            stages.push(stage.to_string())
+        });
+        assert_eq!(stages, ["connecting", "loading"]);
+        assert_eq!(started["deviceName"], json!("Living room"));
+        assert_eq!(started["status"]["connected"], json!(true));
+        assert_eq!(started["status"]["currentTime"], json!(5.0));
+        assert_eq!(started["status"]["duration"], json!(100.0));
+        assert_eq!(started["status"]["paused"], json!(false));
+        let cast_id = started["castId"].as_str().unwrap().to_string();
+        assert!(host.power_save_wanted());
+
+        // Another owner cannot see or control this session, and a
+        // second start on the same protocol is busy.
+        assert_eq!(
+            host.status(8, CastKind::Fcast, &cast_id),
+            json!({"connected": false})
+        );
+        let busy = host.start(7, CastKind::Fcast, &request("receiver-1"), &mut |_| {});
+        assert_eq!(busy["errorCode"], json!("CAST_BUSY"));
+
+        let paused = host.control(
+            7,
+            CastKind::Fcast,
+            &cast_id,
+            "pause",
+            CastControlValue::None,
+        );
+        assert_eq!(paused["paused"], json!(true));
+        assert!(!host.power_save_wanted());
+        let sought = host.control(
+            7,
+            CastKind::Fcast,
+            &cast_id,
+            "seek",
+            CastControlValue::Number(42.0),
+        );
+        assert_eq!(sought["currentTime"], json!(42.0));
+        assert_eq!(sought["volume"], json!(0.8));
+        let muted = host.control(
+            7,
+            CastKind::Fcast,
+            &cast_id,
+            "mute",
+            CastControlValue::Bool(true),
+        );
+        assert_eq!(muted["muted"], json!(true));
+        assert_eq!(muted["volume"], json!(0.8));
+        let invalid = host.control(
+            7,
+            CastKind::Fcast,
+            &cast_id,
+            "seek",
+            CastControlValue::Number(-1.0),
+        );
+        assert_eq!(invalid["error"], json!("Invalid FCast seek position"));
+
+        let stopped = host.stop(7, CastKind::Fcast, &cast_id);
+        assert_eq!(stopped["connected"], json!(false));
+        assert_eq!(stopped["currentTime"], json!(42.0));
+        assert_eq!(
+            host.status(7, CastKind::Fcast, &cast_id),
+            json!({"connected": false})
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            [
+                fcast_opcode::VERSION,
+                fcast_opcode::INITIAL,
+                fcast_opcode::SUBSCRIBE_EVENT,
+                fcast_opcode::PLAY,
+                fcast_opcode::PAUSE,
+                fcast_opcode::SEEK,
+                fcast_opcode::SET_VOLUME,
+                fcast_opcode::STOP,
+            ]
+        );
+    }
+
+    #[test]
+    fn fcast_playback_error_is_reported_by_status_after_cleanup() {
+        let (port, _seen) = fake_fcast_receiver(true);
+        let mut host = PresentationHost::default();
+        host.register_devices(CastKind::Fcast, vec![device(CastKind::Fcast, port)]);
+        let started = host.start(3, CastKind::Fcast, &request("receiver-1"), &mut |_| {});
+        let cast_id = started["castId"].as_str().unwrap().to_string();
+        let mut status = host.status(3, CastKind::Fcast, &cast_id);
+        for _ in 0..40 {
+            if status["error"] == json!("boom") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            status = host.status(3, CastKind::Fcast, &cast_id);
+        }
+        assert_eq!(
+            status,
+            json!({
+                "connected": false,
+                "error": "boom",
+                "errorCode": "CAST_LOAD_FAILED",
+            })
+        );
+        // The finished error stays available to its owner only.
+        assert_eq!(
+            host.status(4, CastKind::Fcast, &cast_id),
+            json!({"connected": false})
+        );
     }
 }
 

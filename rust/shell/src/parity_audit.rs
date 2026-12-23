@@ -2,7 +2,9 @@
 //! shell, first audited at HEAD `67ad864`, refreshed at `b363f29`
 //! (web tabs, SABR ranges/segments, data shell) and `94ccaa8`
 //! (tray preferences, context menu, session/permission/proxy,
-//! power save).
+//! power save), and `2a1bb36` (external routes, PO remint timers,
+//! RSS ETag validators, presentation state, and registration of
+//! the power-save/background-refresh/cancel-closing commands).
 //!
 //! This module is documentation plus the pure decisions the wiring
 //! uses (`menu_spec`, `tauri_accelerator`, `classify_launch_args`).
@@ -15,12 +17,20 @@
 //! `tray_state`/`tray_set_visible`/`tray_toggle` registered),
 //! system notifications, and classified
 //! deep links (first launch and second instance, honoring
-//! `openDeepLinksInNewWindow`). What remains is the long tail:
-//! claiming the `opentubex://` scheme with the OS (packaging),
-//! the context menu, tray media controls and selectable icons,
-//! registering the power-save/background-refresh commands that
-//! now exist in `tray.rs`, custom schemes, and the session /
-//! permission / proxy surface. The renderer listens for
+//! `openDeepLinksInNewWindow`). At `2a1bb36` the power-save,
+//! background-refresh, and cancel-closing commands are registered
+//! (`lib.rs` generate_handler!), external routes fetch and render
+//! (`opentubex-web` app.rs `external_view`, screens/external.rs),
+//! PO remint timers arm in `po_token.rs`, RSS conditional-request
+//! validators live in `opentubex-net` rss.rs, and presentation
+//! state (theatre/fullscreen/PiP return layout) lives in
+//! `opentubex-web` player.rs. What remains, ranked in
+//! `NEXT_GAPS`: the renderer never invokes the newly registered
+//! commands, external media playback is not wired, the deep-link
+//! scheme is declared in tauri.conf.json but its plugin is neither
+//! a dependency nor initialized, RSS validators have no caller,
+//! and the long tail (context menu, tray media controls and
+//! selectable icons, custom schemes, session/permission/proxy). The renderer listens for
 //! `app-menu` and `deep-link`, calls `deep_link_take` on
 //! startup, and persists tab sessions, so a delivered link
 //! navigates the active tab; live Tauri delivery is unproven. SABR ranges/segments and the data shell landed in the
@@ -164,12 +174,14 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      for tab hosts, new-window item, selectable/\
                      monochrome icons (SET_TRAY_ICON), media items, \
                      dock, thumbnail toolbar, or quit confirmation; \
-                     background-refresh and cancel-closing commands \
-                     exist in tray.rs but are not yet registered.",
+                     tray_set_background_refresh and \
+                     tray_cancel_closing are registered in lib.rs \
+                     (2a1bb36) but nothing in opentubex-web invokes \
+                     them yet.",
         status: ParityStatus::Partial,
-        next_step: "Register tray_set_background_refresh and \
-                    tray_cancel_closing in lib.rs and call them \
-                    from the renderer. Per-window submenus need \
+        next_step: "P0: call tray_set_background_refresh and \
+                    tray_cancel_closing from the renderer; \
+                    registration alone changes no behavior. Per-window submenus need \
                     menu rebuilds Linux tray cannot replace; \
                     media/dock/thumbnail need the media-session \
                     state the renderer owns; selectable icons need \
@@ -225,16 +237,17 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      systemd-inhibit, Windows SetThreadExecutionState, \
                      macOS IOKit assertion; other platforms error), \
                      held per window label and released when a \
-                     window is destroyed. The renderer commands \
-                     power_save_blocker_start/stop exist in tray.rs \
-                     but are not yet in lib.rs generate_handler!, \
-                     so playback cannot reach them; no cast \
+                     window is destroyed. power_save_blocker_start/\
+                     stop are registered in lib.rs (2a1bb36), but \
+                     no opentubex-web code invokes them, so \
+                     playback still never holds the inhibitor; \
+                     no cast \
                      prevent-app-suspension hold.",
         status: ParityStatus::Partial,
-        next_step: "Register the two commands in lib.rs (sync, main \
-                    thread) and call them from the renderer's \
-                    media coordinator; add the cast hold separately. \
-                    Until registration this is not wired, however \
+        next_step: "P0: call the registered commands from the \
+                    renderer's media coordinator on play/pause/\
+                    end; add the cast hold separately. Until the \
+                    renderer calls them this is not wired, however \
                     complete the inhibitor is.",
     },
     ParityItem {
@@ -269,15 +282,19 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      keeps its link, openDeepLinksInNewWindow is \
                      read from the settings datastore, and the link \
                      is queued per window (`deep-link` event plus \
-                     deep_link_take). The scheme is still not \
-                     claimed with the OS and macOS open-url is not \
-                     handled; the renderer listens for `deep-link` \
-                     and calls deep_link_take on startup.",
+                     deep_link_take). tauri.conf.json declares the \
+                     opentubex scheme for desktop and mobile, but \
+                     tauri-plugin-deep-link is absent from \
+                     rust/shell/Cargo.toml and lib.rs initializes \
+                     only the notification plugin, so the claim is \
+                     inert and macOS open-url is not handled; the \
+                     renderer listens for `deep-link` and calls \
+                     deep_link_take on startup.",
         status: ParityStatus::Partial,
-        next_step: "Packaging: claim \
-                    opentubex:// per platform (desktop file, \
-                    registry, Info.plist) and handle macOS \
-                    open-url; neither is shell-src work alone.",
+        next_step: "P0: add and initialize tauri-plugin-deep-link \
+                    (or claim the scheme in packaging per \
+                    platform) and handle macOS open-url; verify \
+                    an OS-delivered link reaches deep_link_take.",
     },
     ParityItem {
         area: "Session, permissions, proxy, and request hooks",
@@ -287,7 +304,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    webRequest header/CORS/error hooks, spellchecker \
                    disabled, and an isolated potoken partition \
                    (src/main/index.js, poTokenGenerator.js).",
-        shell_rust: "None of it at HEAD 94ccaa8: no permission \
+        shell_rust: "None of it at HEAD 2a1bb36: no permission \
                      handler, no proxy setting applied to the \
                      webview or shell requests, no fixed user agent, \
                      no request hooks, no spellchecker switch; the \
@@ -301,7 +318,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                     allows, and all of it is lib.rs/webview-builder \
                     work, not tray.rs. Treat as per-item decisions, \
                     not one wiring batch, and do not claim Electron's \
-                    permission model carries over. Proxy is the \
+                    permission model carries over. P1: proxy is the \
                     user-visible one: settings exist in Electron \
                     (useProxy/proxyHostname/proxyPort) and nothing \
                     in the shell reads them.",
@@ -351,14 +368,90 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    an isolated partition (poTokenGenerator.js).",
         shell_rust: "innertube_fetch/client-version commands and a \
                      page-load injection; SABR init/index/ranges/\
-                     segments in opentubex-net. PO token minting is \
+                     segments in opentubex-net. PO remint timers \
+                     landed at 2a1bb36 (po_token.rs arm_remint/\
+                     remint_retry, wake loop remints before expiry \
+                     with capped retries), but a real mint is still \
                      not proven in the shell and there is no \
                      isolated partition.",
         status: ParityStatus::Partial,
-        next_step: "Real playback proof needs the browser gate and \
+        next_step: "P1: real mint + playback proof needs the browser gate and \
                     a desktop build; do not claim SABR parity from \
                     segment unit tests alone.",
     },
+    ParityItem {
+        area: "External routes (Twitch and friends)",
+        electron: "External platform routes browse and play media \
+                   from other platforms in the renderer.",
+        shell_rust: "Routes landed at 2a1bb36: external_view in \
+                     opentubex-web app.rs fetches channel/playlist/\
+                     category/search through external_fetch and \
+                     screens/external.rs renders them, but the \
+                     media route renders ExternalMediaScreen plus \
+                     a not-wired playback notice (app.rs \
+                     external_view).",
+        status: ParityStatus::Partial,
+        next_step: "P0: wire external media playback (shell-owned \
+                    player or bridge) or the routes are browse-only.",
+    },
+    ParityItem {
+        area: "RSS conditional refresh",
+        electron: "Subscription RSS feeds refresh with conditional \
+                   requests so unchanged feeds cost no body.",
+        shell_rust: "Validators landed at 2a1bb36 in opentubex-net \
+                     rss.rs (ETag/Last-Modified captured, \
+                     If-None-Match/If-Modified-Since sent, 304 \
+                     classified, stale validators cleared), but \
+                     refresh_rss_feed has no caller outside rss.rs \
+                     in the web or shell crates.",
+        status: ParityStatus::CoreOnly,
+        next_step: "P1: call refresh_rss_feed from the subscription \
+                    refresh flow and persist validators per feed; \
+                    until then ETag support changes no traffic.",
+    },
+    ParityItem {
+        area: "Player presentation state",
+        electron: "Theatre/fullscreen/PiP/miniplayer layouts with \
+                   defaultViewingMode applied on first load.",
+        shell_rust: "State machine landed at 2a1bb36 in \
+                     opentubex-web player.rs (enter/leave_\
+                     presentation remember the inline return \
+                     layout, apply_default_viewing_mode arms \
+                     transient layouts for first load). Native \
+                     fullscreen/PiP requests from the host are not \
+                     proven in a real browser or desktop build.",
+        status: ParityStatus::Partial,
+        next_step: "Prove theatre/fullscreen/PiP transitions in \
+                    the browser gate and a desktop build; the \
+                    state machine alone is not presentation parity.",
+    },
+];
+
+/// The biggest remaining gaps at HEAD `2a1bb36`, ranked. Each entry
+/// is (priority, area in `PARITY_AUDIT`, file evidence). Closed at
+/// this HEAD and therefore absent: registering the power-save /
+/// background-refresh / cancel-closing commands (lib.rs), external
+/// route fetching/rendering (app.rs `external_view`), PO remint
+/// timers (po_token.rs), RSS ETag validators (rss.rs), and the
+/// presentation state machine (player.rs). What is left of each is
+/// the caller/proof gap named below, not the mechanism.
+pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
+    ("P0", "Power save blocker",
+     "Registered in rust/shell/src/lib.rs generate_handler! but no invoke in rust/crates/opentubex-web/src; playback never holds the inhibitor in rust/shell/src/tray.rs."),
+    ("P0", "External routes (Twitch and friends)",
+     "rust/crates/opentubex-web/src/app.rs external_view: media route says playback is not wired in this build yet."),
+    ("P0", "Deep links (opentubex://)",
+     "Scheme declared in rust/shell/tauri.conf.json plugins.deep-link, but no tauri-plugin-deep-link in rust/shell/Cargo.toml and lib.rs initializes only tauri_plugin_notification; OS delivery unproven."),
+    ("P1", "Session, permissions, proxy, and request hooks",
+     "useProxy/proxyHostname exist only as core settings (opentubex-core setting_traits.rs/settings_defaults.rs); nothing in rust/shell/src reads them."),
+    ("P1", "Context menu",
+     "No desktop context-menu handling in rust/shell/src; Electron src/main/contextMenu.js is 946 lines."),
+    ("P1", "RSS conditional refresh",
+     "refresh_rss_feed in rust/crates/opentubex-net/src/rss.rs has no caller in opentubex-web or the shell."),
+    ("P1", "Innertube and SABR data path",
+     "Remint timers in rust/shell/src/po_token.rs, but no proven real mint or SABR playback in a desktop build."),
+    ("P1", "Tabs and windows",
+     "No incognito window, closed-window restore, previews, multi-select, or tab sync in rust/shell/src."),
 ];
 
 /// What a launch or second-instance handoff should do, mirroring the
@@ -752,6 +845,29 @@ mod tests {
             .find(|item| item.area == "Global shortcuts")
             .expect("global shortcuts audited");
         assert_eq!(global.status, ParityStatus::NotApplicable);
+    }
+
+    #[test]
+    fn next_gaps_rank_real_areas_and_closed_work_is_gone() {
+        for (priority, area, evidence) in NEXT_GAPS {
+            assert!(matches!(*priority, "P0" | "P1"), "{area} priority");
+            assert!(
+                PARITY_AUDIT.iter().any(|item| item.area == *area),
+                "NEXT_GAPS area {area} not audited"
+            );
+            assert!(!evidence.is_empty(), "{area} needs file evidence");
+        }
+        assert_eq!(NEXT_GAPS[0].0, "P0");
+        // Registration landed at 2a1bb36; the audit must not still
+        // claim the commands are unregistered.
+        for item in PARITY_AUDIT {
+            assert!(
+                !item.shell_rust.contains("not yet registered")
+                    && !item.shell_rust.contains("not yet in lib.rs"),
+                "{} still claims unregistered commands",
+                item.area
+            );
+        }
     }
 
     #[test]

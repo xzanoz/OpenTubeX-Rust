@@ -1,7 +1,7 @@
 //! Remaining screens, phase 6: Trending, Popular, Hashtag, Stats,
 //! About, Downloads, RemovedVideos, TimestampNotes, Post,
-//! ProfileSettings and the channel Community / in-channel Search
-//! tabs.
+//! ProfileSettings, the channel Community / in-channel Search
+//! tabs and external-media playback.
 //!
 //! Sources are the matching files under `src/renderer/views/`, plus
 //! `helpers/downloadFilters.js`, `helpers/downloadActivity.js`,
@@ -6291,6 +6291,521 @@ settings_panel_component!(DataSettingsPanel, "data");
 settings_panel_component!(SyncSettingsPanel, "sync");
 settings_panel_component!(AdvancedSettingsPanel, "advanced");
 
+// ------------------------------------------------------- external playback
+//
+// `ExternalMedia.vue` plays the yt-dlp stream the shell resolves
+// (`source.manifestSrc` / `source.legacyFormats`, plus a separate
+// audio track). The web build has no yt-dlp, so playback here is,
+// in order: a stream address the shell already resolved, a direct
+// media file, or the platform's own embed player derived from the
+// item page (`src/platforms/*.js` page shapes). Platforms whose
+// page address cannot name an embed (Rumble page slugs, Bilibili
+// live rooms, media.ccc.de talks) and anything unrecognized stay
+// `Unsupported`: the screen says so and links the original page
+// instead of pretending to play.
+
+/// How one external item can play in this build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExternalPlayback {
+    /// The platform's embed player in an iframe.
+    Embed { src: String },
+    /// A native `<video>` (or `<audio>` when `audio`) element.
+    Native { src: String, audio: bool },
+    /// Nothing here can play it; link the original page.
+    Unsupported,
+}
+
+struct PageUrl {
+    host: String,
+    authority: String,
+    segments: Vec<String>,
+    query: String,
+}
+
+/// Credential-free http(s) address split for embed derivation;
+/// anything else (other schemes, embedded credentials, no host)
+/// is `None`, matching `httpsUrl` in `src/platforms/normalize.js`
+/// plus the plain-http media the external route accepts.
+fn parse_page_url(url: &str) -> Option<PageUrl> {
+    let rest = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))?;
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, _)| host)
+        .to_ascii_lowercase();
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return None;
+    }
+    let tail = tail.split('#').next().unwrap_or_default();
+    let (path, query) = tail.split_once('?').map_or((tail, ""), |(p, q)| (p, q));
+    Some(PageUrl {
+        host,
+        authority: authority.to_ascii_lowercase(),
+        segments: path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        query: query.to_owned(),
+    })
+}
+
+fn query_param(query: &str, name: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name && !value.is_empty()).then(|| value.to_owned())
+    })
+}
+
+fn encode_query_value(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// An embed ID made only of the characters the platforms mint;
+/// page segments carrying anything else are not IDs we rebuild.
+fn is_token(value: &str, extra: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+}
+
+/// Twitch embeds refuse to load without a `parent` naming the
+/// embedding host, so the shell supplies its own hostname; a
+/// scheme, port or path here is a caller bug, not a parent.
+fn valid_parent_host(parent: &str) -> bool {
+    let parent = parent.trim().to_ascii_lowercase();
+    parent == "localhost"
+        || (parent.contains('.')
+            && parent.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+            }))
+}
+
+fn start_offset(start_seconds: f64) -> u64 {
+    if start_seconds.is_finite() && start_seconds > 0.0 {
+        start_seconds as u64
+    } else {
+        0
+    }
+}
+
+/// Twitch VOD start as its `time=1h2m3s` embed parameter.
+fn twitch_time(seconds: u64) -> String {
+    let (hours, minutes, rest) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
+    let mut time = String::new();
+    if hours > 0 {
+        time.push_str(&format!("{hours}h"));
+    }
+    if minutes > 0 {
+        time.push_str(&format!("{minutes}m"));
+    }
+    time.push_str(&format!("{rest}s"));
+    time
+}
+
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mov", "m4v", "ogv", "m3u8"];
+const AUDIO_EXTENSIONS: &[&str] = &["mp3", "m4a", "ogg", "oga", "wav", "opus", "flac"];
+
+/// `Some(audio)` when the address path names a media file a
+/// native element can attempt (HLS only where the browser does).
+fn direct_media_kind(url: &str) -> Option<bool> {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let extension = path.rsplit('.').next()?.to_ascii_lowercase();
+    if VIDEO_EXTENSIONS.contains(&extension.as_str()) {
+        Some(false)
+    } else if AUDIO_EXTENSIONS.contains(&extension.as_str()) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn native_src(url: &str, start: u64) -> String {
+    if start > 0 && !url.contains('#') {
+        format!("{url}#t={start}")
+    } else {
+        url.to_owned()
+    }
+}
+
+/// The embed for one platform page, or `Unsupported` where the
+/// page address cannot name one. Host decides, not the claimed
+/// platform, except PeerTube, which lives on any host and so
+/// needs the platform to vouch for its `/w/` shape.
+fn embed_playback(
+    platform: &str,
+    page: &PageUrl,
+    parent_host: &str,
+    start: u64,
+) -> ExternalPlayback {
+    let segments: Vec<&str> = page.segments.iter().map(String::as_str).collect();
+    let host = page.host.as_str();
+    let embed = |src: String| ExternalPlayback::Embed { src };
+    match host {
+        "twitch.tv" | "www.twitch.tv" | "m.twitch.tv" | "clips.twitch.tv" | "player.twitch.tv" => {
+            if !valid_parent_host(parent_host) {
+                return ExternalPlayback::Unsupported;
+            }
+            let parent = encode_query_value(&parent_host.trim().to_ascii_lowercase());
+            let clip = |slug: &str| {
+                is_token(slug, "_-").then(|| {
+                    embed(format!(
+                        "https://clips.twitch.tv/embed?clip={slug}&parent={parent}&autoplay=false"
+                    ))
+                })
+            };
+            let found = match (host, segments.as_slice()) {
+                ("clips.twitch.tv", [slug]) => clip(slug),
+                (_, [login, "clip", slug])
+                    if opentubex_core::twitch_urls::is_twitch_login(login) =>
+                {
+                    clip(slug)
+                }
+                (_, ["videos", id]) if is_token(id, "") => Some(embed(format!(
+                    "https://player.twitch.tv/?video={id}&parent={parent}&autoplay=false{}",
+                    if start > 0 {
+                        format!("&time={}", twitch_time(start))
+                    } else {
+                        String::new()
+                    }
+                ))),
+                ("player.twitch.tv", _) => query_param(&page.query, "channel")
+                    .filter(|login| opentubex_core::twitch_urls::is_twitch_login(login))
+                    .map(|login| {
+                        embed(format!(
+                            "https://player.twitch.tv/?channel={}&parent={parent}&autoplay=false",
+                            login.to_ascii_lowercase()
+                        ))
+                    })
+                    .or_else(|| {
+                        query_param(&page.query, "video")
+                            .filter(|id| is_token(id, ""))
+                            .map(|id| {
+                                embed(format!(
+                                    "https://player.twitch.tv/?video={id}&parent={parent}&autoplay=false"
+                                ))
+                            })
+                    }),
+                (_, [login])
+                    if opentubex_core::twitch_urls::is_twitch_login(login)
+                        && !matches!(
+                            *login,
+                            "directory" | "settings" | "subscriptions" | "inventory"
+                                | "drops" | "wallet" | "friends" | "messages" | "search"
+                                | "login" | "signup" | "turbo" | "following" | "videos"
+                                | "clips" | "collections" | "schedule" | "about"
+                        ) =>
+                {
+                    Some(embed(format!(
+                        "https://player.twitch.tv/?channel={}&parent={parent}&autoplay=false",
+                        login.to_ascii_lowercase()
+                    )))
+                }
+                _ => None,
+            };
+            found.unwrap_or(ExternalPlayback::Unsupported)
+        }
+        "dailymotion.com" | "www.dailymotion.com" | "dai.ly" => {
+            let id = match segments.as_slice() {
+                ["video", id] if host != "dai.ly" => id.split('_').next().unwrap_or_default(),
+                [id] if host == "dai.ly" => id,
+                _ => "",
+            };
+            if is_token(id, "") {
+                embed(format!(
+                    "https://www.dailymotion.com/embed/video/{id}{}",
+                    if start > 0 {
+                        format!("?start={start}")
+                    } else {
+                        String::new()
+                    }
+                ))
+            } else {
+                ExternalPlayback::Unsupported
+            }
+        }
+        "bilibili.com" | "www.bilibili.com" | "player.bilibili.com" => {
+            let key = match segments.as_slice() {
+                ["video", id] if id.starts_with("BV") && is_token(id, "") => {
+                    Some(format!("bvid={id}"))
+                }
+                ["video", id] if id.len() > 2 && id.starts_with("av") && is_token(&id[2..], "") => {
+                    Some(format!("aid={}", &id[2..]))
+                }
+                _ if host == "player.bilibili.com" => query_param(&page.query, "bvid")
+                    .filter(|id| id.starts_with("BV") && is_token(id, ""))
+                    .map(|id| format!("bvid={id}"))
+                    .or_else(|| {
+                        query_param(&page.query, "aid")
+                            .filter(|id| is_token(id, ""))
+                            .map(|id| format!("aid={id}"))
+                    }),
+                _ => None,
+            };
+            match key {
+                Some(key) => embed(format!(
+                    "https://player.bilibili.com/player.html?{key}&autoplay=0{}",
+                    if start > 0 {
+                        format!("&t={start}")
+                    } else {
+                        String::new()
+                    }
+                )),
+                // Live rooms (live.bilibili.com) name no embed here.
+                None => ExternalPlayback::Unsupported,
+            }
+        }
+        "soundcloud.com" | "www.soundcloud.com" => {
+            const RESERVED: &[&str] = &[
+                "charts",
+                "creators",
+                "discover",
+                "groups",
+                "messages",
+                "notifications",
+                "people",
+                "premium",
+                "pro",
+                "search",
+                "settings",
+                "stream",
+                "tags",
+                "terms",
+                "upload",
+                "you",
+            ];
+            let playable = (segments.len() == 2 || (segments.len() == 3 && segments[1] == "sets"))
+                && !RESERVED.contains(&segments[0])
+                && segments.iter().all(|part| is_token(part, "_-"));
+            if playable {
+                let track = format!("https://soundcloud.com/{}", segments.join("/"));
+                embed(format!(
+                    "https://w.soundcloud.com/player/?url={}&auto_play=false",
+                    encode_query_value(&track)
+                ))
+            } else {
+                ExternalPlayback::Unsupported
+            }
+        }
+        "odysee.com" | "www.odysee.com" => {
+            // Claim pages are `@channel:prefix/name:prefix` or
+            // `name:prefix` (odysee.js `webUrl`); the embed page
+            // is the same path under `$/embed/`.
+            let claim = |part: &str| {
+                let (name, prefix) = part.split_once(':').unwrap_or((part, ""));
+                is_token(name.trim_start_matches('@'), "_-.")
+                    && (prefix.is_empty() || is_token(prefix, ""))
+            };
+            if (segments.len() == 1 || segments.len() == 2)
+                && segments.iter().all(|part| claim(part))
+                && !segments[0].starts_with('$')
+            {
+                embed(format!("https://odysee.com/$/embed/{}", segments.join("/")))
+            } else {
+                ExternalPlayback::Unsupported
+            }
+        }
+        "rumble.com" | "www.rumble.com" => match segments.as_slice() {
+            // Only an address that already names the embed ID
+            // plays; a watch page slug does not contain it.
+            ["embed", id] if is_token(id, "") => embed(format!("https://rumble.com/embed/{id}/")),
+            _ => ExternalPlayback::Unsupported,
+        },
+        _ if platform == "peertube" => {
+            let id = match segments.as_slice() {
+                ["w", id] | ["videos", "watch", id] | ["videos", "embed", id] => *id,
+                _ => "",
+            };
+            if id.len() >= 8 && is_token(id, "-") {
+                embed(format!(
+                    "https://{}/videos/embed/{id}{}",
+                    page.authority,
+                    if start > 0 {
+                        format!("?start={start}")
+                    } else {
+                        String::new()
+                    }
+                ))
+            } else {
+                ExternalPlayback::Unsupported
+            }
+        }
+        // media.ccc.de talks and everything else: no embed is
+        // derivable from the page address alone.
+        _ => ExternalPlayback::Unsupported,
+    }
+}
+
+/// How `url` (an item page from `src/platforms/`) plays here:
+/// the shell-resolved `stream_url` first, as `ExternalMedia.vue`
+/// plays its yt-dlp source, then a direct media file, then the
+/// platform embed. `parent_host` is this build's own hostname,
+/// which Twitch embeds require. `start_seconds` is the route's
+/// timestamp, carried into whichever player takes it.
+pub fn external_playback(
+    platform: &str,
+    url: &str,
+    stream_url: &str,
+    parent_host: &str,
+    audio_only: bool,
+    start_seconds: f64,
+) -> ExternalPlayback {
+    let start = start_offset(start_seconds);
+    if parse_page_url(stream_url).is_some() {
+        return ExternalPlayback::Native {
+            src: native_src(stream_url.trim(), start),
+            audio: audio_only || direct_media_kind(stream_url) == Some(true),
+        };
+    }
+    let Some(page) = parse_page_url(url) else {
+        return ExternalPlayback::Unsupported;
+    };
+    if let Some(audio) = direct_media_kind(url) {
+        return ExternalPlayback::Native {
+            src: native_src(url.trim(), start),
+            audio: audio_only || audio,
+        };
+    }
+    embed_playback(platform, &page, parent_host, start)
+}
+
+/// The player for one external item: platform embed, native
+/// element for a resolved stream or media file, or an honest
+/// cannot-play note. The original page stays linked under every
+/// outcome, so a blocked embed or a dead stream still leaves a
+/// way to watch, as the hostname link does in `ExternalMedia.vue`.
+#[component]
+pub fn ExternalPlayer(
+    #[prop(default = String::new())] platform: String,
+    url: String,
+    #[prop(default = String::new())] title: String,
+    #[prop(default = String::new())] poster: String,
+    #[prop(default = String::new())] stream_url: String,
+    #[prop(default = String::new())] parent_host: String,
+    #[prop(default = false)] audio_only: bool,
+    #[prop(default = 0.0)] start_seconds: f64,
+) -> impl IntoView {
+    let playback = external_playback(
+        &platform,
+        &url,
+        &stream_url,
+        &parent_host,
+        audio_only,
+        start_seconds,
+    );
+    let (failed, set_failed) = signal(false);
+    let frame_title = if title.trim().is_empty() {
+        tr("External.Media player", "Media player")
+    } else {
+        title.clone()
+    };
+    let original = parse_page_url(&url).is_some().then(|| {
+        view! {
+            <p class="externalPlayerOriginal">
+                <a href=url.clone() target="_blank" rel="noopener noreferrer">
+                    {tr("External.Open the original page", "Open the original page")}
+                </a>
+            </p>
+        }
+    });
+    let cannot_play = move |message: String| {
+        view! {
+            <p class="externalPlayerUnavailable" role="status">{message}</p>
+        }
+    };
+    view! {
+        <div class="externalPlayer">
+            {match playback {
+                ExternalPlayback::Embed { src } => view! {
+                    <iframe
+                        class="externalPlayerFrame"
+                        src=src
+                        title=frame_title
+                        style="aspect-ratio:16/9;width:100%;border:0"
+                        referrerpolicy="strict-origin-when-cross-origin"
+                        allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+                        allowfullscreen=true
+                    ></iframe>
+                }
+                    .into_any(),
+                ExternalPlayback::Native { src, audio: true } => view! {
+                    <div>
+                        {move || {
+                            failed.get().then(|| {
+                                cannot_play(tr(
+                                    "External.Stream could not be loaded",
+                                    "The stream could not be loaded here.",
+                                ))
+                            })
+                        }}
+                        <audio
+                            class="externalPlayerAudio"
+                            src=src
+                            style="width:100%"
+                            controls=true
+                            preload="metadata"
+                            on:error=move |_| set_failed.set(true)
+                        ></audio>
+                    </div>
+                }
+                    .into_any(),
+                ExternalPlayback::Native { src, audio: false } => view! {
+                    <div>
+                        {move || {
+                            failed.get().then(|| {
+                                cannot_play(tr(
+                                    "External.Stream could not be loaded",
+                                    "The stream could not be loaded here.",
+                                ))
+                            })
+                        }}
+                        <video
+                            class="externalPlayerVideo"
+                            src=src
+                            poster=(!poster.trim().is_empty()).then(|| poster.clone())
+                            style="aspect-ratio:16/9;width:100%;background:#000"
+                            controls=true
+                            playsinline=true
+                            preload="metadata"
+                            on:error=move |_| set_failed.set(true)
+                        ></video>
+                    </div>
+                }
+                    .into_any(),
+                ExternalPlayback::Unsupported => cannot_play(tr(
+                    "External.Playback unavailable",
+                    "This media cannot be played in this build yet.",
+                ))
+                    .into_any(),
+            }}
+            {original}
+        </div>
+    }
+}
+
 // ------------------------------------------------------------------ tests
 
 #[cfg(test)]
@@ -7643,5 +8158,137 @@ mod tests {
         );
         assert_eq!(channel_search_panel_results(&rows, "", false).len(), 3);
         assert!(filter_channel_search_by_query(&rows, "zzz").is_empty());
+    }
+
+    #[test]
+    fn external_playback_embeds_per_platform() {
+        let play = |platform: &str, url: &str| {
+            external_playback(platform, url, "", "yt.example.org", false, 0.0)
+        };
+        let embed = |src: &str| ExternalPlayback::Embed {
+            src: src.to_owned(),
+        };
+        // Twitch live, VOD and clip all need the parent host.
+        assert_eq!(
+            play("twitch", "https://www.twitch.tv/Some_Streamer"),
+            embed("https://player.twitch.tv/?channel=some_streamer&parent=yt.example.org&autoplay=false")
+        );
+        assert_eq!(
+            external_playback(
+                "twitch",
+                "https://www.twitch.tv/videos/123456",
+                "",
+                "yt.example.org",
+                false,
+                3723.0
+            ),
+            embed("https://player.twitch.tv/?video=123456&parent=yt.example.org&autoplay=false&time=1h2m3s")
+        );
+        assert_eq!(
+            play("twitch", "https://clips.twitch.tv/SomeClip-123"),
+            embed("https://clips.twitch.tv/embed?clip=SomeClip-123&parent=yt.example.org&autoplay=false")
+        );
+        // Without a usable parent the embed cannot load: say so.
+        assert_eq!(
+            external_playback(
+                "twitch",
+                "https://www.twitch.tv/some_streamer",
+                "",
+                "",
+                false,
+                0.0
+            ),
+            ExternalPlayback::Unsupported
+        );
+        assert_eq!(
+            play(
+                "dailymotion",
+                "https://www.dailymotion.com/video/x8abcde_some-title"
+            ),
+            embed("https://www.dailymotion.com/embed/video/x8abcde")
+        );
+        assert_eq!(
+            play("bilibili", "https://www.bilibili.com/video/BV1xx411c7mD"),
+            embed("https://player.bilibili.com/player.html?bvid=BV1xx411c7mD&autoplay=0")
+        );
+        assert_eq!(
+            play("soundcloud", "https://soundcloud.com/artist-name/track-name"),
+            embed("https://w.soundcloud.com/player/?url=https%3A%2F%2Fsoundcloud.com%2Fartist-name%2Ftrack-name&auto_play=false")
+        );
+        assert_eq!(
+            play("odysee", "https://odysee.com/@channel:1/video-name:2"),
+            embed("https://odysee.com/$/embed/@channel:1/video-name:2")
+        );
+        assert_eq!(
+            play(
+                "peertube",
+                "https://videos.example.org/w/12345678-1234-1234-1234-123456789abc"
+            ),
+            embed("https://videos.example.org/videos/embed/12345678-1234-1234-1234-123456789abc")
+        );
+        assert_eq!(
+            play("rumble", "https://rumble.com/embed/v123abc/"),
+            embed("https://rumble.com/embed/v123abc/")
+        );
+    }
+
+    #[test]
+    fn external_playback_native_and_honest_fallback() {
+        // A shell-resolved stream wins over the page embed, as the
+        // yt-dlp source does in ExternalMedia.vue.
+        assert_eq!(
+            external_playback(
+                "twitch",
+                "https://www.twitch.tv/some_streamer",
+                "https://cdn.example.org/live.m3u8",
+                "yt.example.org",
+                false,
+                90.0
+            ),
+            ExternalPlayback::Native {
+                src: "https://cdn.example.org/live.m3u8#t=90".to_owned(),
+                audio: false
+            }
+        );
+        assert_eq!(
+            external_playback("", "https://example.org/song.mp3", "", "", false, 0.0),
+            ExternalPlayback::Native {
+                src: "https://example.org/song.mp3".to_owned(),
+                audio: true
+            }
+        );
+        // Page shapes that cannot name an embed stay unsupported
+        // rather than guessing an ID: Rumble watch slug, Bilibili
+        // live room, media.ccc.de talk, unknown sites, bad input.
+        for (platform, url) in [
+            ("rumble", "https://rumble.com/v123abc-some-title.html"),
+            ("bilibili", "https://live.bilibili.com/12345"),
+            ("mediaccc", "https://media.ccc.de/v/38c3-some-talk"),
+            ("", "https://example.org/watch?v=1"),
+            ("twitch", "https://www.twitch.tv/directory"),
+            ("soundcloud", "https://soundcloud.com/discover"),
+            ("", "javascript:alert(1)"),
+            ("", "https://user:pass@example.org/video.mp4"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                external_playback(platform, url, "", "yt.example.org", false, 0.0),
+                ExternalPlayback::Unsupported,
+                "{url}"
+            );
+        }
+        // A PeerTube /w/ shape on an unknown platform claim is not
+        // trusted: any host could serve that path.
+        assert_eq!(
+            external_playback(
+                "",
+                "https://videos.example.org/w/12345678-1234-1234-1234-123456789abc",
+                "",
+                "",
+                false,
+                0.0
+            ),
+            ExternalPlayback::Unsupported
+        );
     }
 }

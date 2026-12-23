@@ -17,7 +17,7 @@ import {
   BridgeError, OpenTubeXBridge, SABR_MANIFEST_MIME_TYPE, SabrManifestParser,
   attachPlayer, createExtractor, createPlayer, createSabrInitIndexResolver,
   createSabrSchemePlugin, parseSabrUmpResponse,
-  cancelPoTokenRemint, discardAttestation, emitEvent, mintFromAttestation,
+  browserGate, cancelPoTokenRemint, discardAttestation, emitEvent, mintFromAttestation,
   mintPoToken, onEvent, poTokenValidForSecs, schedulePoTokenRemint, send,
   setSabrUmpRequest, setupSabr
 } from './player-bridge.js'
@@ -1978,4 +1978,165 @@ test('po-token remint timer: repeats, replaces, cancels, coded failures', async 
     cancelPoTokenRemint()
     discardAttestation()
   }
+})
+
+// Browser gate (phone + player): the report the parent runs in a real
+// phone browser. Here it runs against stubs only, so the strongest
+// verdict available is live-playback-observed-manual-pending and
+// passed stays false; the SABR check is an offline mock and must
+// never count as live playback, call the host hook, or leak a token.
+test('browserGate: no browser/player is blocked, SABR mock is not a pass', async () => {
+  attachPlayer(null)
+  delete globalThis.window
+  delete globalThis.shaka
+  let hookCalls = 0
+  setSabrUmpRequest(async () => { hookCalls++; return { data: new Uint8Array() } })
+  try {
+    const report = await browserGate()
+    assert.equal(report.kind, 'opentubex-browser-gate')
+    assert.equal(report.version, 1)
+    assert.equal(report.passed, false)
+    assert.equal(report.verdict, 'blocked')
+    assert.deepEqual(JSON.parse(JSON.stringify(report)), report)
+    const byId = Object.fromEntries(report.checks.map(check => [check.id, check]))
+    assert.equal(byId['browser-context'].status, 'fail')
+    assert.equal(byId['player-live'].status, 'warn')
+    assert.equal(byId['host-sabr-hook'].status, 'pass')
+    assert.equal(byId['host-sabr-hook'].detail.called, false)
+    assert.equal(hookCalls, 0, 'gate must never call the host SABR hook')
+    assert.equal(byId['sabr-mock'].status, 'mock-pass')
+    assert.equal(byId['sabr-mock'].detail.mock, true)
+    assert.equal(byId['sabr-mock'].detail.countsAsLivePlayback, false)
+    assert.deepEqual(byId['sabr-mock'].detail.umpExtraction.bytes, [9, 8, 7])
+    assert.equal(byId['sabr-mock'].detail.umpExtraction.hookCalls, 1)
+    assert.equal(byId['sabr-mock'].detail.umpExtraction.secondFromCache, true)
+    assert.equal(byId['sabr-mock'].detail.unsupportedWithoutHook, true)
+    assert.ok(report.manualPending.includes('manual:real-sabr-video'))
+    assert.ok(report.manualPending.includes('manual:tap-play'))
+    assert.ok(!JSON.stringify(report).includes('mock-token'))
+    // send() routes the gate with no player attached, so a broken
+    // attach still reports; invalid options stay coded.
+    const viaSend = await send('{"type":"browserGate"}')
+    assert.equal(viaSend.kind, 'opentubex-browser-gate')
+    assert.equal(viaSend.passed, false)
+    await rejectsWithCode(browserGate({ sampleMs: -1 }), 'bridge/invalid-argument')
+    await rejectsWithCode(browserGate({ sampleMs: 99999 }), 'bridge/invalid-argument')
+    await rejectsWithCode(
+      send('{"type":"browserGate","probeSupport":"yes"}'), 'bridge/invalid-argument')
+    assert.equal(OpenTubeXBridge.browserGate, browserGate)
+  } finally {
+    setSabrUmpRequest(null)
+  }
+  // getState carries the media error for the gate, null when healthy.
+  await withMockPlayer({}, async ({ player, video }) => {
+    assert.equal(player.getState().error, null)
+    video.error = { code: 4, message: 'src not supported' }
+    assert.deepEqual(player.getState().error,
+      { severity: null, category: null, code: 4, message: 'src not supported' })
+    await player.destroy()
+  })
+})
+
+test('browserGate: stub phone, advancing sample, frozen/error/paused states', async () => {
+  const video = fakeVideo()
+  video.paused = false
+  const win = {
+    innerWidth: 390, innerHeight: 844, devicePixelRatio: 3,
+    isSecureContext: true,
+    screen: { width: 390, height: 844, orientation: { type: 'portrait-primary' } },
+    MediaSource: { isTypeSupported: mime => !mime.includes('av01') },
+    OpenTubeXBridge
+  }
+  const nav = {
+    userAgent: 'MockPhone', language: 'id', onLine: true, maxTouchPoints: 5,
+    connection: { effectiveType: '4g', downlink: 10, saveData: false }
+  }
+  const doc = {
+    visibilityState: 'visible', fullscreenEnabled: true,
+    pictureInPictureEnabled: true, querySelector: () => video
+  }
+  let probeCalls = 0
+  const shaka = {
+    version: 'mock-shaka',
+    Player: {
+      isBrowserSupported: () => true,
+      probeSupport: async () => {
+        probeCalls++
+        return {
+          media: { 'video/webm; codecs="vp9"': true, 'video/mp4': false },
+          drm: { 'com.widevine.alpha': true }
+        }
+      }
+    }
+  }
+  const state = {
+    currentTime: 5, duration: 100, paused: false, ended: false,
+    seeking: false, readyState: 4, volume: 0.8, muted: false,
+    playbackRate: 1, loop: false, videoWidth: 1280, videoHeight: 720,
+    buffered: [{ start: 0, end: 50 }],
+    seekRange: { start: 0, end: 100 },
+    isLive: false, isDynamic: true, isBuffering: false,
+    manifestType: 'sabr', error: null
+  }
+  const player = {
+    getState: () => ({ ...state }),
+    getVariantTracks: () => [{ id: 1, active: true, height: 720, bandwidth: 1000 }],
+    getAudioTracks: () => [{ id: 7, active: true, language: 'en' }],
+    getTextTracks: () => [],
+    getStats: () => ({
+      width: 1280, height: 720, streamBandwidth: 1000,
+      estimatedBandwidth: 5000000, decodedFrames: 120, droppedFrames: 0,
+      playTime: 5, bufferingTime: 0.1, loadLatency: 0.2,
+      switchHistory: [{ secret: 'must-not-ride' }]
+    })
+  }
+  const gate = options => browserGate({
+    player, shaka, video, window: win, navigator: nav, document: doc, ...options
+  })
+  const byId = report => Object.fromEntries(report.checks.map(check => [check.id, check]))
+
+  // Advancing position over the sample window: strongest verdict the
+  // gate may give, still not a pass, probeSupport untouched by default.
+  setTimeout(() => { state.currentTime = 5.5 }, 10)
+  const live = await gate({ sampleMs: 40 })
+  assert.equal(live.passed, false)
+  assert.equal(live.verdict, 'live-playback-observed-manual-pending')
+  assert.equal(byId(live)['player-live'].status, 'pass')
+  assert.equal(byId(live)['player-live'].detail.classification, 'playing-observed')
+  assert.equal(byId(live)['player-live'].detail.sample.advancing, true)
+  assert.equal(byId(live)['player-live'].detail.bufferedAheadSec, 44.5)
+  assert.equal(byId(live)['player-live'].detail.tracks.variant.active.height, 720)
+  assert.equal(byId(live)['player-live'].detail.stats.decodedFrames, 120)
+  assert.ok(!JSON.stringify(live).includes('must-not-ride'))
+  assert.equal(byId(live)['shaka'].status, 'pass')
+  assert.equal(byId(live)['shaka-probe-support'].status, 'manual')
+  assert.equal(probeCalls, 0)
+  assert.equal(byId(live)['media-source'].detail.codecProbes['video/webm; codecs="vp9"'], true)
+  assert.equal(byId(live)['viewport'].detail.maxTouchPoints, 5)
+  assert.deepEqual(JSON.parse(JSON.stringify(live)), live)
+
+  // Opt-in probe: summarized true-keys only.
+  const probed = await gate({ probeSupport: true })
+  assert.equal(probeCalls, 1)
+  assert.deepEqual(byId(probed)['shaka-probe-support'].detail.media,
+    ['video/webm; codecs="vp9"'])
+  assert.deepEqual(byId(probed)['shaka-probe-support'].detail.drm,
+    ['com.widevine.alpha'])
+
+  // Frozen frame: paused === false but the position does not move.
+  const frozen = await gate({ sampleMs: 20 })
+  assert.equal(byId(frozen)['player-live'].status, 'warn')
+  assert.equal(byId(frozen)['player-live'].detail.classification, 'not-advancing')
+  assert.equal(frozen.verdict, 'ready-for-manual-check')
+  assert.equal(frozen.passed, false)
+
+  // Paused after load, then a media error: warn, then blocked.
+  state.paused = true
+  const paused = await gate()
+  assert.equal(byId(paused)['player-live'].detail.classification, 'loaded-not-playing')
+  state.error = { severity: null, category: null, code: 4, message: 'src not supported' }
+  const errored = await gate()
+  assert.equal(byId(errored)['player-live'].status, 'fail')
+  assert.equal(errored.verdict, 'blocked')
+  assert.equal(errored.passed, false)
 })

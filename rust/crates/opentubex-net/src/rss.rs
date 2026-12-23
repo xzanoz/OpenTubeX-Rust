@@ -144,24 +144,37 @@ pub fn parse_background_rss_feed(
 /// end to end by [`refresh_rss_feed`]: `ETag`/`Last-Modified` in
 /// from [`crate::http::Transport::send_with_headers`],
 /// `If-None-Match`/`If-Modified-Since` out on the next request, and
-/// the updated pair handed back to the caller to cache. Blank
-/// values are dropped rather than sent; nothing is invented.
+/// the updated pair handed back to the caller to cache. Blank,
+/// control-character, or overlong values are dropped rather than
+/// sent; nothing is invented.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FeedValidators {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
 }
 
+/// A validator worth caching or sending: non-blank, no control
+/// characters, and short. A control character (CRLF above all)
+/// makes the transport reject the whole request, so a poisoned
+/// cached value would fail every refresh instead of degrading to
+/// an unconditional fetch; the cap matches the feed-cache
+/// sanitizer in opentubex-web's persist layer.
+fn usable_validator(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control))
+        .then_some(value)
+}
+
 impl FeedValidators {
     /// Pick `ETag`/`Last-Modified` out of response headers, name
-    /// case-insensitively; the first non-blank value of each wins.
+    /// case-insensitively; the first usable value of each wins.
     pub fn from_response_headers(headers: &[(String, String)]) -> Self {
         let pick = |name: &str| {
             headers
                 .iter()
                 .filter(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value.trim())
-                .find(|value| !value.is_empty())
+                .filter_map(|(_, value)| usable_validator(value))
+                .next()
                 .map(str::to_owned)
         };
         Self {
@@ -191,20 +204,10 @@ impl FeedValidators {
     /// validators present, in `crate::http::Request` header shape.
     pub fn conditional_headers(&self) -> Vec<(String, String)> {
         let mut headers = Vec::new();
-        if let Some(etag) = self
-            .etag
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
+        if let Some(etag) = self.etag.as_deref().and_then(usable_validator) {
             headers.push(("If-None-Match".to_string(), etag.to_string()));
         }
-        if let Some(modified) = self
-            .last_modified
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
+        if let Some(modified) = self.last_modified.as_deref().and_then(usable_validator) {
             headers.push(("If-Modified-Since".to_string(), modified.to_string()));
         }
         headers
@@ -1464,6 +1467,20 @@ mod tests {
             last_modified: None,
         };
         assert!(blank.conditional_headers().is_empty());
+        // A poisoned cached value degrades to an unconditional
+        // fetch instead of a request the transport rejects whole.
+        let poisoned = FeedValidators {
+            etag: Some("\"abc\"\r\nInjected: yes".into()),
+            last_modified: Some("x".repeat(513)),
+        };
+        assert!(poisoned.conditional_headers().is_empty());
+        // Same on the way in: an unusable first ETag does not hide
+        // a usable second one, and a weak validator passes verbatim.
+        let picked = FeedValidators::from_response_headers(&[
+            ("ETag".into(), "\"a\"\nInjected: yes".into()),
+            ("ETag".into(), "W/\"weak\"".into()),
+        ]);
+        assert_eq!(picked.etag.as_deref(), Some("W/\"weak\""));
     }
 
     #[test]

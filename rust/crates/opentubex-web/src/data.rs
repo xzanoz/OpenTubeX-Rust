@@ -5024,6 +5024,287 @@ pub fn external_document(
 /// are synchronous at this layer: an async shell resolves its
 /// futures before handing state over, keeping screens testable on
 /// the host. Errors are the shell's own type.
+/// One followed feed's cached answer: its last items and seen
+/// IDs (the original `feedCache` document, `rss:<feedUrl>` or
+/// `platform:<…>`), the response validators for a conditional
+/// refresh, and when the answer was fetched. This is the data
+/// side only: [`crate::persist::FeedCacheEntry`] is the stored
+/// shape (it has no `fetched_at_ms` yet, so converting back
+/// through it loses the timestamp and the entry revalidates),
+/// and the shell owns the actual request. Validator rules match
+/// `opentubex-net`'s `FeedValidators` and persist's sanitizer:
+/// blank, overlong, or control-character values drop rather
+/// than being sent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FeedCache {
+    pub id: String,
+    pub items: Vec<Value>,
+    pub seen: Vec<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    /// Fetch time of `items`, epoch milliseconds; 0 = unknown
+    /// (a document stored before timestamps existed), which is
+    /// never fresh.
+    pub fetched_at_ms: i64,
+}
+
+/// What a refresh should do with a cached feed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FeedRevalidation {
+    /// Inside the caller's TTL: serve the cached items, no
+    /// request at all.
+    Fresh,
+    /// Stale, but validators exist: request with these
+    /// `If-None-Match` / `If-Modified-Since` headers and let a
+    /// 304 keep the cached items.
+    Conditional(Vec<(String, String)>),
+    /// Nothing cached, or stale with no validators: request
+    /// unconditionally.
+    Full,
+}
+
+/// Why a refresh response produced no new cache entry. The
+/// caller keeps the entry it already has, as it keeps the
+/// cached items on any failed refresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedCacheError {
+    /// A non-2xx, non-304 status; never an empty feed.
+    Http(u16),
+    /// 304 with no matching cached entry to keep.
+    NotModifiedWithoutCache,
+    /// A 2xx whose parsed items the caller did not supply.
+    MissingItems,
+    /// Not a `rss:` / `platform:` feed-cache id.
+    InvalidId,
+}
+
+fn feed_cache_id_valid(id: &str) -> bool {
+    ["rss:", "platform:"]
+        .iter()
+        .any(|prefix| id.starts_with(prefix) && id.len() > prefix.len())
+        && id.len() <= 4096
+        && !id.chars().any(char::is_control)
+}
+
+fn feed_validator(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    (!value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control))
+        .then(|| value.to_owned())
+}
+
+/// First usable `ETag` / `Last-Modified` in response headers,
+/// name case-insensitively, like `FeedValidators` in
+/// `opentubex-net`.
+fn feed_validators_from_headers(headers: &[(String, String)]) -> (Option<String>, Option<String>) {
+    let pick = |name: &str| {
+        headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .find_map(|(_, value)| feed_validator(Some(value)))
+    };
+    (pick("etag"), pick("last-modified"))
+}
+
+impl FeedCache {
+    /// A cache entry with sanitized validators and a
+    /// non-negative fetch time.
+    pub fn new(
+        id: String,
+        items: Vec<Value>,
+        seen: Vec<String>,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        fetched_at_ms: i64,
+    ) -> Self {
+        Self {
+            id,
+            items,
+            seen,
+            etag: feed_validator(etag.as_deref()),
+            last_modified: feed_validator(last_modified.as_deref()),
+            fetched_at_ms: fetched_at_ms.max(0),
+        }
+    }
+
+    /// Inside `ttl_ms` of the fetch. A non-positive TTL means
+    /// no freshness window (the JS source refetches on every
+    /// refresh; its auto-refresh interval defaults to 0), an
+    /// unknown or future fetch time is stale, and an entry
+    /// whose items were dropped (persist's quota trim) is
+    /// stale so the conditional request can refill it.
+    pub fn is_fresh(&self, now_ms: i64, ttl_ms: i64) -> bool {
+        ttl_ms > 0
+            && !self.items.is_empty()
+            && self.fetched_at_ms > 0
+            && now_ms >= self.fetched_at_ms
+            && now_ms - self.fetched_at_ms < ttl_ms
+    }
+
+    /// `If-None-Match` / `If-Modified-Since` headers for the
+    /// validators present, in request-header shape.
+    pub fn conditional_headers(&self) -> Vec<(String, String)> {
+        let mut headers = Vec::new();
+        if let Some(etag) = feed_validator(self.etag.as_deref()) {
+            headers.push(("If-None-Match".to_string(), etag));
+        }
+        if let Some(modified) = feed_validator(self.last_modified.as_deref()) {
+            headers.push(("If-Modified-Since".to_string(), modified));
+        }
+        headers
+    }
+
+    /// The persist document: `{_id, items, seen}` plus
+    /// `etag` / `lastModified` / `fetchedAt` only when known,
+    /// so an entry without them keeps the shape persist
+    /// already stores.
+    pub fn to_value(&self) -> Value {
+        let mut doc = serde_json::json!({
+            "_id": self.id,
+            "items": self.items,
+            "seen": self.seen,
+        });
+        if let Some(etag) = feed_validator(self.etag.as_deref()) {
+            doc["etag"] = Value::String(etag);
+        }
+        if let Some(modified) = feed_validator(self.last_modified.as_deref()) {
+            doc["lastModified"] = Value::String(modified);
+        }
+        if self.fetched_at_ms > 0 {
+            doc["fetchedAt"] = serde_json::json!(self.fetched_at_ms);
+        }
+        doc
+    }
+
+    /// A persist document back into an entry; `None` for a
+    /// document whose `_id` is not a feed-cache id. Missing
+    /// `items` / `seen` / `fetchedAt` start empty / unknown,
+    /// like persist's decode.
+    pub fn from_value(doc: &Value) -> Option<Self> {
+        let id = doc.get("_id")?.as_str()?;
+        if !feed_cache_id_valid(id) {
+            return None;
+        }
+        Some(Self::new(
+            id.to_owned(),
+            doc.get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            doc.get("seen")
+                .and_then(Value::as_array)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(|id| id.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            doc.get("etag").and_then(Value::as_str).map(str::to_owned),
+            doc.get("lastModified")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            doc.get("fetchedAt").and_then(Value::as_i64).unwrap_or(0),
+        ))
+    }
+
+    /// The stored shape persist writes today; `fetched_at_ms`
+    /// has no field there yet and does not survive the trip.
+    pub fn to_persist_entry(&self) -> crate::persist::FeedCacheEntry {
+        crate::persist::FeedCacheEntry {
+            id: self.id.clone(),
+            items: self.items.clone(),
+            seen: self.seen.clone(),
+            etag: self.etag.clone(),
+            last_modified: self.last_modified.clone(),
+        }
+    }
+
+    /// An entry restored from persist, with the fetch time the
+    /// caller still knows (0 when it does not).
+    pub fn from_persist_entry(entry: crate::persist::FeedCacheEntry, fetched_at_ms: i64) -> Self {
+        Self::new(
+            entry.id,
+            entry.items,
+            entry.seen,
+            entry.etag,
+            entry.last_modified,
+            fetched_at_ms,
+        )
+    }
+}
+
+/// Whether a refresh may serve `cached`, must revalidate it
+/// conditionally, or must fetch in full. `ttl_ms` is the
+/// caller's freshness window (the auto-refresh interval when
+/// one is set); non-positive always revalidates.
+pub fn feed_cache_revalidation(
+    cached: Option<&FeedCache>,
+    now_ms: i64,
+    ttl_ms: i64,
+) -> FeedRevalidation {
+    let Some(cached) = cached.filter(|entry| feed_cache_id_valid(&entry.id)) else {
+        return FeedRevalidation::Full;
+    };
+    if cached.is_fresh(now_ms, ttl_ms) {
+        return FeedRevalidation::Fresh;
+    }
+    let headers = cached.conditional_headers();
+    if headers.is_empty() {
+        FeedRevalidation::Full
+    } else {
+        FeedRevalidation::Conditional(headers)
+    }
+}
+
+/// Fold one refresh response into the cache entry to keep:
+/// a 304 keeps the cached items and seen IDs, folds any
+/// validators it repeats into the sent pair, and restamps the
+/// fetch time; a 2xx takes the caller's parsed `fresh`
+/// `(items, seen)` and replaces the validators wholesale (a
+/// server that stops sending them clears them, rather than
+/// leaving a stale `ETag` on a new body). Anything else is an
+/// error and the caller keeps its old entry.
+pub fn feed_cache_after_response(
+    cached: Option<&FeedCache>,
+    id: &str,
+    status: u16,
+    headers: &[(String, String)],
+    fresh: Option<(Vec<Value>, Vec<String>)>,
+    now_ms: i64,
+) -> Result<FeedCache, FeedCacheError> {
+    if !feed_cache_id_valid(id) {
+        return Err(FeedCacheError::InvalidId);
+    }
+    match status {
+        304 => {
+            let cached = cached
+                .filter(|entry| entry.id == id)
+                .ok_or(FeedCacheError::NotModifiedWithoutCache)?;
+            let (etag, last_modified) = feed_validators_from_headers(headers);
+            Ok(FeedCache::new(
+                id.to_owned(),
+                cached.items.clone(),
+                cached.seen.clone(),
+                etag.or_else(|| cached.etag.clone()),
+                last_modified.or_else(|| cached.last_modified.clone()),
+                now_ms,
+            ))
+        }
+        200..=299 => {
+            let (items, seen) = fresh.ok_or(FeedCacheError::MissingItems)?;
+            let (etag, last_modified) = feed_validators_from_headers(headers);
+            Ok(FeedCache::new(
+                id.to_owned(),
+                items,
+                seen,
+                etag,
+                last_modified,
+                now_ms,
+            ))
+        }
+        status => Err(FeedCacheError::Http(status)),
+    }
+}
+
 pub trait DataSource {
     type Error;
 
@@ -7279,6 +7560,170 @@ mod tests {
             parse_external_target("/external-media?url=https%3A%2F%2Fwww.twitch.tv%2Fchan")
                 .unwrap();
         assert!(external_fetch_requests(&target).unwrap().is_empty());
+    }
+
+    fn cached_feed() -> FeedCache {
+        FeedCache::new(
+            "rss:https://example.com/feed".into(),
+            vec![json!({ "videoId": "a" })],
+            vec!["a".into()],
+            Some(" \"v1\" ".into()),
+            Some("Wed, 23 Dec 2026 00:00:00 GMT".into()),
+            1_000,
+        )
+    }
+
+    #[test]
+    fn feed_cache_revalidation_follows_ttl_and_validators() {
+        let cached = cached_feed();
+        assert_eq!(cached.etag.as_deref(), Some("\"v1\""));
+        // Inside the TTL the cached items stand; at the TTL
+        // boundary and with no TTL window it revalidates.
+        assert_eq!(
+            feed_cache_revalidation(Some(&cached), 1_500, 1_000),
+            FeedRevalidation::Fresh
+        );
+        let conditional = FeedRevalidation::Conditional(vec![
+            ("If-None-Match".into(), "\"v1\"".into()),
+            (
+                "If-Modified-Since".into(),
+                "Wed, 23 Dec 2026 00:00:00 GMT".into(),
+            ),
+        ]);
+        assert_eq!(
+            feed_cache_revalidation(Some(&cached), 2_000, 1_000),
+            conditional
+        );
+        assert_eq!(
+            feed_cache_revalidation(Some(&cached), 1_500, 0),
+            conditional
+        );
+        // No cache, no validators, an unknown or future fetch
+        // time, and trimmed-away items never serve as fresh.
+        assert_eq!(
+            feed_cache_revalidation(None, 1_500, 1_000),
+            FeedRevalidation::Full
+        );
+        let bare = FeedCache::new(
+            "platform:peertube:chan".into(),
+            vec![json!({ "videoId": "a" })],
+            vec![],
+            Some("  ".into()),
+            Some("bad\u{7}date".into()),
+            1_000,
+        );
+        assert_eq!(bare.etag, None);
+        assert_eq!(bare.last_modified, None);
+        assert_eq!(
+            feed_cache_revalidation(Some(&bare), 9_999, 1_000),
+            FeedRevalidation::Full
+        );
+        let mut unknown_age = cached.clone();
+        unknown_age.fetched_at_ms = 0;
+        assert!(!unknown_age.is_fresh(1_500, 1_000));
+        assert!(!cached.is_fresh(500, 1_000));
+        let mut trimmed = cached.clone();
+        trimmed.items.clear();
+        assert!(!trimmed.is_fresh(1_500, 1_000));
+    }
+
+    #[test]
+    fn feed_cache_response_folds_304_and_replaces_on_2xx() {
+        let cached = cached_feed();
+        // 304 keeps items/seen, restamps, and folds repeated
+        // validators over the sent pair.
+        let kept = feed_cache_after_response(
+            Some(&cached),
+            &cached.id,
+            304,
+            &[("ETag".into(), "\"v2\"".into())],
+            None,
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(kept.items, cached.items);
+        assert_eq!(kept.seen, cached.seen);
+        assert_eq!(kept.etag.as_deref(), Some("\"v2\""));
+        assert_eq!(kept.last_modified, cached.last_modified);
+        assert_eq!(kept.fetched_at_ms, 5_000);
+        // 304 with nothing (or another feed) cached is an error,
+        // never an empty feed.
+        assert_eq!(
+            feed_cache_after_response(None, &cached.id, 304, &[], None, 5_000),
+            Err(FeedCacheError::NotModifiedWithoutCache)
+        );
+        assert_eq!(
+            feed_cache_after_response(
+                Some(&cached),
+                "rss:https://example.com/other",
+                304,
+                &[],
+                None,
+                5_000
+            ),
+            Err(FeedCacheError::NotModifiedWithoutCache)
+        );
+        // 2xx replaces items and validators wholesale: a server
+        // that stops sending them clears the old pair.
+        let fresh = feed_cache_after_response(
+            Some(&cached),
+            &cached.id,
+            200,
+            &[],
+            Some((vec![json!({ "videoId": "b" })], vec!["b".into()])),
+            6_000,
+        )
+        .unwrap();
+        assert_eq!(fresh.items, vec![json!({ "videoId": "b" })]);
+        assert_eq!(fresh.etag, None);
+        assert_eq!(fresh.last_modified, None);
+        assert_eq!(fresh.fetched_at_ms, 6_000);
+        assert_eq!(
+            feed_cache_after_response(Some(&cached), &cached.id, 200, &[], None, 6_000),
+            Err(FeedCacheError::MissingItems)
+        );
+        assert_eq!(
+            feed_cache_after_response(Some(&cached), &cached.id, 429, &[], None, 6_000),
+            Err(FeedCacheError::Http(429))
+        );
+        assert_eq!(
+            feed_cache_after_response(None, "history:1", 200, &[], None, 6_000),
+            Err(FeedCacheError::InvalidId)
+        );
+    }
+
+    #[test]
+    fn feed_cache_value_round_trips_persist_shape() {
+        let cached = cached_feed();
+        let doc = cached.to_value();
+        assert_eq!(doc["_id"], json!("rss:https://example.com/feed"));
+        assert_eq!(doc["etag"], json!("\"v1\""));
+        assert_eq!(doc["lastModified"], json!("Wed, 23 Dec 2026 00:00:00 GMT"));
+        assert_eq!(doc["fetchedAt"], json!(1_000));
+        assert_eq!(FeedCache::from_value(&doc), Some(cached.clone()));
+        // A pre-timestamp document loads with unknown age, and
+        // unknown fields ride past the parser untouched.
+        let old = json!({
+            "_id": "rss:https://example.com/feed",
+            "items": [],
+            "seen": ["a", 7],
+            "etag": "  ",
+        });
+        let loaded = FeedCache::from_value(&old).unwrap();
+        assert_eq!(loaded.fetched_at_ms, 0);
+        assert_eq!(loaded.seen, vec!["a".to_string()]);
+        assert_eq!(loaded.etag, None);
+        assert!(loaded.to_value().get("fetchedAt").is_none());
+        assert!(loaded.to_value().get("etag").is_none());
+        // Non-feed documents are not cache entries.
+        assert_eq!(FeedCache::from_value(&json!({ "_id": "rss:" })), None);
+        assert_eq!(FeedCache::from_value(&json!({ "_id": "profiles:1" })), None);
+        // The persist entry shape carries everything but the
+        // timestamp.
+        let entry = cached.to_persist_entry();
+        assert_eq!(entry.id, cached.id);
+        assert_eq!(entry.etag, cached.etag);
+        assert_eq!(FeedCache::from_persist_entry(entry, 0).fetched_at_ms, 0);
     }
 
     #[test]

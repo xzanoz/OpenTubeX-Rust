@@ -1959,7 +1959,8 @@ async function createPlayerOnce(options, forget) {
         isLive: player.isLive(),
         isDynamic: player.isDynamic(),
         isBuffering: player.isBuffering(),
-        manifestType: player.getManifestType()
+        manifestType: player.getManifestType(),
+        error: video.error ? errorView(video.error) : null
       }
     },
 
@@ -2723,6 +2724,430 @@ function requireFinite(value, name) {
   return value
 }
 
+// --- Browser gate: phone + player checklist as one JSON report ---
+//
+// The renderer/web phase is not done on cargo green or endpoint checks:
+// the dist build must be opened in a real phone browser and the player
+// watched there. This is the harness for that run. On the phone, after
+// opening a watch page in the dist build:
+//   await window.OpenTubeXBridge.browserGate({ sampleMs: 2000 })
+// then copy the returned object as JSON (or send the Rust command
+// {"type":"browserGate","sampleMs":2000}, which works even with no
+// player attached, so a broken attach still reports instead of hiding).
+//
+// Honesty rules, enforced in the shape: `passed` is always false and
+// the verdict tops out at live-playback-observed-manual-pending,
+// because the manual checklist (tap play and hear audio, seek, switch
+// quality/captions, fullscreen/rotate, background/foreground, a real
+// SABR video watched end to end) can only be done by a human on the
+// device. The SABR check is an offline mock (hand-built UMP bytes, a
+// mock manifest parser, the no-hook rejection) and is labeled
+// countsAsLivePlayback: false; it proves the bridge wiring runs in
+// this browser, never that YouTube playback works. The injected host
+// SABR hook is only checked for presence, never called, and no URL,
+// PO token or session value is read into the report. Check failures
+// are reported, not thrown; only invalid options throw
+// bridge/invalid-argument. probeSupport is opt-in because Shaka's
+// probeSupport() queries EME and may prompt; isBrowserSupported()
+// is the plain check and runs whenever a shaka global is present.
+
+const gateCheck = (id, status, detail) => ({ id, status, detail })
+
+// Deep plain-JSON copy: non-finite numbers become null, functions and
+// undefined drop out, circular references are named, long strings are
+// capped. The report must survive JSON.stringify on the phone as-is.
+function gateJsonValue(value, seen = new WeakSet()) {
+  if (value == null || typeof value === 'boolean') return value ?? null
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value === 'string') return value.slice(0, 500)
+  if (Array.isArray(value)) return value.map(item => gateJsonValue(item, seen))
+  if (typeof value === 'object') {
+    if (seen.has(value)) return '[circular]'
+    seen.add(value)
+    const out = {}
+    for (const [key, item] of Object.entries(value)) {
+      if (item !== undefined && typeof item !== 'function' &&
+          typeof item !== 'symbol' && typeof item !== 'bigint') {
+        out[key] = gateJsonValue(item, seen)
+      }
+    }
+    seen.delete(value)
+    return out
+  }
+  return null
+}
+
+const gateErrorDetail = error => ({
+  code: error?.code ?? null,
+  message: String(error?.message ?? error ?? '').slice(0, 300)
+})
+
+// Offline SABR mock: UMP extraction + segment cache through the real
+// scheme plugin, the data: URI manifest parser, and the honest
+// sabr-unsupported rejection when no host hook exists. No network,
+// no session, and the result never counts as live playback.
+async function sabrMockCheck() {
+  const detail = { mock: true, countsAsLivePlayback: false }
+  try {
+    const varint = (out, value) => {
+      let v = BigInt(value)
+      do {
+        let byte = Number(v & 0x7fn)
+        v >>= 7n
+        if (v) byte |= 0x80
+        out.push(byte)
+      } while (v)
+    }
+    const field = (out, number, value) => { varint(out, number << 3); varint(out, value) }
+    const bytesField = (out, number, bytes) => {
+      varint(out, (number << 3) | 2)
+      varint(out, bytes.length)
+      out.push(...bytes)
+    }
+    const umpVarint = value => value < 0x80 ? [value] : [0x80 | (value & 0x3f), value >> 6]
+    const part = (type, payload) =>
+      [...umpVarint(type), ...umpVarint(payload.length), ...payload]
+    const formatId = []
+    field(formatId, 1, 248)
+    field(formatId, 2, 1700000000000)
+    const header = []
+    field(header, 1, 1) // headerId
+    field(header, 9, 1) // sequenceNumber
+    bytesField(header, 13, formatId)
+    field(header, 14, 3) // expectedBytes
+    const ump = new Uint8Array([
+      ...part(20, header), ...part(21, [1, 9, 8, 7]), ...part(22, [1])
+    ])
+    let hookCalls = 0
+    const plugin = createSabrSchemePlugin(
+      { scheme: 'sabr-gate', url: 'mock://sabr-gate' },
+      { umpRequest: async () => { hookCalls++; return { data: ump } } })
+    try {
+      const uri = 'sabr-gate:video?formatId=248-1700000000000-&sq=1&startTimeMs=0'
+      const first = await plugin(uri, {}, 1).promise
+      const second = await plugin(uri, {}, 1).promise
+      detail.umpExtraction = {
+        bytes: [...new Uint8Array(first.data)],
+        hookCalls,
+        secondFromCache: second.fromCache === true
+      }
+      if (detail.umpExtraction.bytes.join() !== '9,8,7' || hookCalls !== 1 ||
+          !detail.umpExtraction.secondFromCache) {
+        throw new Error('mock UMP segment did not extract and cache as expected')
+      }
+    } finally {
+      plugin.cleanup()
+    }
+    const manifest = { scheme: 'sabr-gate', duration: 12, formats: [{ itag: 248 }] }
+    const parser = new SabrManifestParser({
+      parseManifest: async manifestData => ({ formats: manifestData.formats.length })
+    })
+    const built = await parser.start(
+      `data:${SABR_MANIFEST_MIME_TYPE},${encodeURIComponent(JSON.stringify(manifest))}`, {})
+    await parser.stop()
+    detail.manifestParserMock = built?.formats === 1
+    const noHook = createSabrSchemePlugin({ scheme: 'sabr-gate', url: 'mock://sabr-gate' })
+    try {
+      await noHook('sabr-gate:video?formatId=248-1700000000000-&sq=1', {}, 1).promise
+      detail.unsupportedWithoutHook = false
+    } catch (error) {
+      detail.unsupportedWithoutHook = error?.code === 'player/sabr-unsupported'
+    } finally {
+      noHook.cleanup()
+    }
+    const ok = detail.manifestParserMock && detail.unsupportedWithoutHook
+    return gateCheck('sabr-mock', ok ? 'mock-pass' : 'mock-fail', detail)
+  } catch (error) {
+    return gateCheck('sabr-mock', 'mock-fail', { ...detail, error: gateErrorDetail(error) })
+  }
+}
+
+const GATE_MANUAL_CHECKLIST = [
+  ['manual:tap-play',
+    'Tap play on the watch page: video moves and audio is audible ' +
+    '(autoplay policy and muted state are only proven by the tap).'],
+  ['manual:seek',
+    'Seek forward and back: position settles, buffering ends, ' +
+    'playback resumes without a stuck spinner.'],
+  ['manual:quality-caption',
+    'Switch quality and captions: the picked track actually applies ' +
+    'and captions render on the phone viewport.'],
+  ['manual:fullscreen-rotate',
+    'Fullscreen and rotate: player fills the screen both ways, ' +
+    'controls stay reachable, no clipped or overflowing UI.'],
+  ['manual:background-foreground',
+    'Background the browser/app and return: playback state is sane ' +
+    '(resumed or paused with position kept), no frozen frame.'],
+  ['manual:real-sabr-video',
+    'Watch a real YouTube video through SABR for at least 60 seconds: ' +
+    'note any sabr:attestation-*, sabr:error or player error event; ' +
+    'the offline SABR mock in this report does not prove this.']
+]
+
+/**
+ * Runs the phone-browser gate and resolves to the versioned JSON
+ * report described above. Options: player (defaults to the attached
+ * player), shaka / video / window / navigator / document overrides
+ * for harnesses, sampleMs (0-10000; when > 0 and a player is present,
+ * state is sampled twice that far apart so advancing playback is
+ * measured, not assumed from paused === false), probeSupport
+ * (opt-in Shaka EME/media probe). Never claims a pass: see the
+ * honesty rules above.
+ */
+export async function browserGate(options = {}) {
+  const {
+    player = attachedPlayer, sampleMs = 0, probeSupport = false
+  } = options ?? {}
+  if (typeof sampleMs !== 'number' || !Number.isFinite(sampleMs) ||
+      sampleMs < 0 || sampleMs > 10000) {
+    throw bridgeInvalid('sampleMs must be a finite number between 0 and 10000')
+  }
+  if (typeof probeSupport !== 'boolean') {
+    throw bridgeInvalid('probeSupport must be a boolean')
+  }
+  const win = options?.window ?? globalThis.window ?? globalThis
+  const nav = options?.navigator ?? win?.navigator ?? globalThis.navigator ?? null
+  const doc = options?.document ?? win?.document ?? globalThis.document ?? null
+  const checks = []
+
+  const inBrowser = !!(win && doc && nav)
+  checks.push(gateCheck('browser-context', inBrowser ? 'pass' : 'fail', {
+    window: !!win, document: !!doc, navigator: !!nav,
+    userAgent: nav?.userAgent ?? null,
+    language: nav?.language ?? null,
+    secureContext: win?.isSecureContext ?? null,
+    visibilityState: doc?.visibilityState ?? null,
+    online: nav?.onLine ?? null,
+    connection: nav?.connection
+      ? pick(nav.connection, ['effectiveType', 'downlink', 'saveData'])
+      : null
+  }))
+  if (win?.isSecureContext === false) {
+    checks.push(gateCheck('secure-context', 'fail', {
+      note: 'not a secure context: MSE/EME and service workers may be blocked'
+    }))
+  }
+  const viewport = {
+    width: win?.innerWidth ?? null,
+    height: win?.innerHeight ?? null,
+    devicePixelRatio: win?.devicePixelRatio ?? null,
+    screenWidth: win?.screen?.width ?? null,
+    screenHeight: win?.screen?.height ?? null,
+    orientation: win?.screen?.orientation?.type ?? null,
+    maxTouchPoints: nav?.maxTouchPoints ?? null,
+    fullscreenEnabled: doc?.fullscreenEnabled ?? null,
+    pictureInPictureEnabled: doc?.pictureInPictureEnabled ?? null
+  }
+  checks.push(gateCheck('viewport',
+    viewport.width > 0 && viewport.height > 0 ? 'pass' : 'warn', viewport))
+
+  const mediaSource = win?.MediaSource ?? win?.ManagedMediaSource ?? null
+  const codecProbes = {}
+  if (typeof mediaSource?.isTypeSupported === 'function') {
+    for (const mime of [
+      'video/webm; codecs="vp9"', 'video/mp4; codecs="avc1.640028"',
+      'video/webm; codecs="av01.0.08M.08"', 'audio/mp4; codecs="mp4a.40.2"',
+      'audio/webm; codecs="opus"'
+    ]) {
+      try { codecProbes[mime] = !!mediaSource.isTypeSupported(mime) } catch {
+        codecProbes[mime] = null
+      }
+    }
+  }
+  checks.push(gateCheck('media-source', mediaSource ? 'pass' : 'fail', {
+    mediaSource: !!win?.MediaSource,
+    managedMediaSource: !!win?.ManagedMediaSource,
+    codecProbes
+  }))
+
+  let video = options?.video ?? null
+  if (!video && typeof doc?.querySelector === 'function') {
+    try { video = doc.querySelector('video') } catch { video = null }
+  }
+  const canPlay = {}
+  if (typeof video?.canPlayType === 'function') {
+    for (const mime of ['video/mp4', 'video/webm']) {
+      try { canPlay[mime] = video.canPlayType(mime) || '' } catch { canPlay[mime] = null }
+    }
+  }
+  checks.push(gateCheck('video-element', video ? 'pass' : 'warn', video ? {
+    readyState: video.readyState ?? null,
+    paused: video.paused ?? null,
+    videoWidth: video.videoWidth ?? null,
+    videoHeight: video.videoHeight ?? null,
+    canPlayType: canPlay,
+    note: 'element presence only; playback is judged by player-live'
+  } : { note: 'no <video> found: open a watch page before running the gate' }))
+
+  const shaka = options?.shaka ?? win?.shaka ?? globalThis.shaka ?? null
+  if (!shaka?.Player) {
+    checks.push(gateCheck('shaka', 'warn', {
+      present: false,
+      note: 'no shaka global: the bridge loads Shaka by URL, so this ' +
+        'alone is not a failure; player-live is the real signal'
+    }))
+  } else {
+    const detail = {
+      present: true,
+      version: shaka.version ?? shaka.Player.version ?? null,
+      isBrowserSupported: typeof shaka.Player.isBrowserSupported === 'function'
+        ? !!shaka.Player.isBrowserSupported() : null
+    }
+    checks.push(gateCheck('shaka',
+      detail.isBrowserSupported === false ? 'fail'
+        : detail.isBrowserSupported === true ? 'pass' : 'warn', detail))
+    if (probeSupport && typeof shaka.Player.probeSupport === 'function') {
+      try {
+        const support = await shaka.Player.probeSupport()
+        const trueKeys = obj => Object.entries(obj ?? {})
+          .filter(([, value]) => value).map(([key]) => key).slice(0, 24)
+        checks.push(gateCheck('shaka-probe-support', 'pass', {
+          media: trueKeys(support?.media),
+          drm: trueKeys(support?.drm),
+          note: 'diagnostics only; EME support is not playback proof'
+        }))
+      } catch (error) {
+        checks.push(gateCheck('shaka-probe-support', 'warn',
+          { error: gateErrorDetail(error) }))
+      }
+    } else if (probeSupport) {
+      checks.push(gateCheck('shaka-probe-support', 'warn', {
+        note: 'probeSupport requested but this shaka build has no ' +
+          'Player.probeSupport()'
+      }))
+    } else {
+      checks.push(gateCheck('shaka-probe-support', 'manual', {
+        note: 'skipped: probeSupport() queries EME and may prompt; ' +
+          'rerun with { probeSupport: true } for codec/DRM diagnostics'
+      }))
+    }
+  }
+
+  checks.push(gateCheck('bridge-surface',
+    win?.OpenTubeXBridge === OpenTubeXBridge ? 'pass' : 'warn', {
+      windowGlobalInstalled: win?.OpenTubeXBridge === OpenTubeXBridge,
+      note: 'warn means the module was imported without installing ' +
+        'window.OpenTubeXBridge (harness import), not a player failure'
+    }))
+
+  const injected = openTubeXHost()?.sabrUmpRequest
+  const hookPresent = !!hostSabrUmpHook()
+  checks.push(gateCheck('host-sabr-hook',
+    hookPresent ? 'pass' : injected != null ? 'fail' : 'warn', {
+      injected: hookPresent,
+      called: false,
+      note: hookPresent
+        ? 'presence only; the gate never calls the host hook'
+        : injected != null
+          ? 'window.OpenTubeXHost.sabrUmpRequest is injected but not a function'
+          : 'no injected hook seen; an explicit createPlayer ' +
+            'sabrUmpRequest/sabrSegmentRequest would not show here'
+    }))
+
+  // Live player status. A snapshot alone can lie (paused === false on
+  // a frozen frame), so sampleMs measures the position delta.
+  let liveObserved = false
+  if (!player || typeof player.getState !== 'function') {
+    checks.push(gateCheck('player-live', 'warn', {
+      attached: !!player,
+      note: 'no attached player: open a watch page, let it load, rerun'
+    }))
+  } else {
+    try {
+      const first = player.getState()
+      let state = first
+      let sample = { sampleMs, sampled: false }
+      if (sampleMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, sampleMs))
+        state = player.getState()
+        const delta = Number.isFinite(state.currentTime) &&
+            Number.isFinite(first.currentTime)
+          ? state.currentTime - first.currentTime : null
+        sample = {
+          sampleMs, sampled: true,
+          currentTimeDeltaSec: delta,
+          advancing: delta != null && delta > 0
+        }
+      }
+      const bufferedAheadSec = Array.isArray(state.buffered) &&
+          Number.isFinite(state.currentTime)
+        ? Math.max(0, ...state.buffered
+          .filter(range => Number.isFinite(range?.end))
+          .map(range => range.end - state.currentTime), 0)
+        : null
+      const tracks = {}
+      for (const [name, getter] of [
+        ['variant', 'getVariantTracks'], ['audio', 'getAudioTracks'],
+        ['text', 'getTextTracks']
+      ]) {
+        try {
+          const list = typeof player[getter] === 'function' ? player[getter]() : null
+          tracks[name] = Array.isArray(list)
+            ? { count: list.length, active: list.find(track => track?.active) ?? null }
+            : null
+        } catch (error) {
+          tracks[name] = { error: gateErrorDetail(error) }
+        }
+      }
+      let stats = null
+      try {
+        stats = typeof player.getStats === 'function'
+          ? pick(player.getStats(), [
+            'width', 'height', 'streamBandwidth', 'estimatedBandwidth',
+            'decodedFrames', 'droppedFrames', 'playTime', 'bufferingTime',
+            'loadLatency'
+          ]) : null
+      } catch (error) {
+        stats = { error: gateErrorDetail(error) }
+      }
+      const playing = state.paused === false && state.ended === false &&
+        state.readyState >= 3 && Number.isFinite(state.currentTime) &&
+        !state.error
+      liveObserved = playing && (!sample.sampled || sample.advancing)
+      checks.push(gateCheck('player-live',
+        state.error ? 'fail' : liveObserved ? 'pass' : 'warn', {
+          state, bufferedAheadSec, tracks, stats, sample,
+          classification: state.error ? 'error'
+            : liveObserved ? 'playing-observed'
+            : playing ? 'not-advancing'
+            : state.isBuffering ? 'buffering'
+            : state.manifestType ? 'loaded-not-playing' : 'not-loaded',
+          note: sample.sampled
+            ? 'advancing is measured over sampleMs, not assumed'
+            : 'single snapshot: rerun with { sampleMs: 2000 } to ' +
+              'prove the position advances'
+        }))
+    } catch (error) {
+      checks.push(gateCheck('player-live', 'fail', { error: gateErrorDetail(error) }))
+    }
+  }
+
+  checks.push(await sabrMockCheck())
+  for (const [id, instruction] of GATE_MANUAL_CHECKLIST) {
+    checks.push(gateCheck(id, 'manual', { instruction }))
+  }
+
+  const summary = {}
+  for (const check of checks) summary[check.status] = (summary[check.status] ?? 0) + 1
+  const blocked = checks.some(check =>
+    check.status === 'fail' || check.status === 'mock-fail')
+  return gateJsonValue({
+    kind: 'opentubex-browser-gate',
+    version: 1,
+    generatedAt: new Date().toISOString(),
+    passed: false,
+    verdict: blocked ? 'blocked'
+      : liveObserved ? 'live-playback-observed-manual-pending'
+      : 'ready-for-manual-check',
+    note: 'passed is always false here: the manual checklist and a ' +
+      'real SABR watch on the phone decide the gate, not this report',
+    summary,
+    manualPending: checks.filter(check => check.status === 'manual')
+      .map(check => check.id),
+    checks
+  })
+}
+
 /**
  * Routes one Rust command JSON string to the attached player.
  * Commands mirror BridgeCommand in opentubex-web player.rs. Unknown
@@ -2739,6 +3164,17 @@ export async function send(json) {
   }
   if (!command || typeof command.type !== 'string') {
     throw bridgeInvalid('Bridge command needs a string type')
+  }
+  // The gate must report even when attach failed, so it runs before
+  // the no-player rejection; every other command still needs a player.
+  if (command.type === 'browserGate') {
+    if (command.probeSupport != null && typeof command.probeSupport !== 'boolean') {
+      throw bridgeInvalid('probeSupport must be a boolean')
+    }
+    return browserGate({
+      sampleMs: command.sampleMs ?? 0,
+      probeSupport: command.probeSupport ?? false
+    })
   }
   const player = attachedPlayer
   if (!player) throw bridgeFail('bridge/no-player', 'No player attached to the bridge')
@@ -2809,7 +3245,7 @@ export const OpenTubeXBridge = {
   createPlayer, createExtractor,
   mintPoToken, mintFromAttestation, poTokenValidForSecs, discardAttestation,
   schedulePoTokenRemint, cancelPoTokenRemint,
-  attachPlayer, onEvent, emitEvent, send
+  attachPlayer, onEvent, emitEvent, send, browserGate
 }
 
 if (typeof window !== 'undefined') window.OpenTubeXBridge = OpenTubeXBridge

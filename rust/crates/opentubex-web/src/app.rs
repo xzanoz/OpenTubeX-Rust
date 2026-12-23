@@ -106,7 +106,12 @@
 //! local backend, the instance's uploads-playlist feed on
 //! Invidious, never Yattee), and channels that fail on one
 //! backend retry once on the next backend in the plan, their
-//! rows merged over the first attempt's. The trending carrier is
+//! rows merged over the first attempt's. Each RSS fetch is
+//! conditional on the persisted feed cache (`rss:<feedUrl>` in
+//! [`crate::persist`]): stored `ETag`/`Last-Modified` go out as
+//! `If-None-Match`/`If-Modified-Since`, a 304 serves the cached
+//! rows, and a fresh body replaces the cached rows and
+//! validators. The trending carrier is
 //! the default (gaming) category; picking another tab fetches
 //! that category through the local API. Absent carriers keep the
 //! screens' empty states. Tray settings (`useTrayIcon`,
@@ -153,8 +158,8 @@ use crate::screens::extra::{
     downloads_from_value, normalize_hashtag, normalize_timestamp_notes, normalize_trending_tab,
     select_dlna_source, stats_from_value, videos_from_value, About, AboutInfo, CastFormat,
     CastMenu, CastOption, CastProtocolState, ChannelCommunity, ChannelSearchPanel,
-    ChannelSearchResult, Download, Downloads, Hashtag, HashtagInfo, Popular, Post, PostInfo,
-    PostStatus, RemovedVideos, Stats, TimestampNotes, Trending,
+    ChannelSearchResult, Download, Downloads, ExternalPlayer, Hashtag, HashtagInfo, Popular, Post,
+    PostInfo, PostStatus, RemovedVideos, Stats, TimestampNotes, Trending,
 };
 use crate::screens::home::{FeedStatus, Home, HomeRecommendations, Subscriptions};
 use crate::screens::library::{History, HistoryEntry, SubscribedChannels, UserPlaylists};
@@ -1234,6 +1239,112 @@ fn rss_feed_document(xml: &str, channel_id: &str) -> Result<Value, String> {
     Ok(json!({ "videos": videos }))
 }
 
+/// The feed-cache document id for one RSS feed URL
+/// (`rss:<feedUrl>` in `src/feedCache.js`).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn rss_cache_id(url: &str) -> String {
+    format!("rss:{url}")
+}
+
+/// Conditional request headers for a cached feed: the stored
+/// validators as `If-None-Match`/`If-Modified-Since`, mirroring
+/// `FeedValidators::conditional_headers` in `opentubex-net`'s
+/// `rss.rs` (this crate does not depend on the net crate).
+/// Validators go out only with cached rows to serve on a 304;
+/// a quota-trimmed entry keeps its validators but no rows, and
+/// sending them would answer an empty feed. Blank values drop.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn rss_conditional_headers(
+    cached: Option<&crate::persist::FeedCacheEntry>,
+) -> Vec<(String, String)> {
+    let Some(cached) = cached.filter(|entry| !entry.items.is_empty()) else {
+        return Vec::new();
+    };
+    let mut headers = Vec::new();
+    for (name, value) in [
+        ("If-None-Match", &cached.etag),
+        ("If-Modified-Since", &cached.last_modified),
+    ] {
+        if let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            headers.push((name.to_owned(), value.to_owned()));
+        }
+    }
+    headers
+}
+
+/// One RSS response folded against the cache, returning the
+/// channel document and the cache entry to store. A 304 serves
+/// the cached rows and folds its validators into the stored
+/// pair (a repeated field replaces, an omitted one keeps the
+/// sent value); a 304 with nothing cached is the channel's
+/// error, for the backend retry. A 2xx body parses fresh and
+/// replaces rows, seen IDs, and validators wholesale, so a
+/// server that stops sending validators clears them instead of
+/// leaving a stale `ETag` on a new body. Any other status is
+/// its HTTP error, never an empty feed.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn rss_feed_outcome(
+    status: i64,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    body: &str,
+    channel_id: &str,
+    url: &str,
+    cached: Option<&crate::persist::FeedCacheEntry>,
+) -> Result<(Value, crate::persist::FeedCacheEntry), String> {
+    let validator = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    match status {
+        304 => {
+            let cached = cached
+                .filter(|entry| !entry.items.is_empty())
+                .ok_or_else(|| "HTTP 304".to_owned())?;
+            let entry = crate::persist::FeedCacheEntry {
+                id: rss_cache_id(url),
+                items: cached.items.clone(),
+                seen: cached.seen.clone(),
+                etag: validator(etag).or_else(|| cached.etag.clone()),
+                last_modified: validator(last_modified).or_else(|| cached.last_modified.clone()),
+            };
+            Ok((json!({ "videos": entry.items }), entry))
+        }
+        200..=299 => {
+            let doc = rss_feed_document(body, channel_id)?;
+            let items = doc["videos"].as_array().cloned().unwrap_or_default();
+            let seen = items
+                .iter()
+                .filter_map(|video| video["videoId"].as_str().map(str::to_owned))
+                .collect();
+            let entry = crate::persist::FeedCacheEntry {
+                id: rss_cache_id(url),
+                items,
+                seen,
+                etag: validator(etag),
+                last_modified: validator(last_modified),
+            };
+            Ok((doc, entry))
+        }
+        status => Err(format!("HTTP {status}")),
+    }
+}
+
+/// Stores one refreshed feed in the persisted feed cache,
+/// replacing its previous document and keeping every other
+/// feed. The save effect writes it to `localStorage` when the
+/// route fetch settles (it tracks the fetch cache for this).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn store_rss_feed_cache(entry: crate::persist::FeedCacheEntry) {
+    let mut cache = crate::persist::feed_cache();
+    match cache.iter_mut().find(|kept| kept.id == entry.id) {
+        Some(kept) => *kept = entry,
+        None => cache.push(entry),
+    }
+    crate::persist::set_feed_cache(cache);
+}
+
 /// Idle cast protocol states from the `castProtocols` setting
 /// (`googleCast` / `fcast` / `dlna`, Watch.vue's gate), in
 /// WatchCast order. No options: discovery is the shell's, so the
@@ -2042,6 +2153,25 @@ fn current_hash() -> String {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn window_hostname() -> String {
+    use leptos::web_sys::js_sys::Reflect;
+    use wasm_bindgen::JsValue;
+    let Some(window) = leptos::web_sys::window() else {
+        return String::new();
+    };
+    Reflect::get(&window, &JsValue::from_str("location"))
+        .ok()
+        .and_then(|location| Reflect::get(&location, &JsValue::from_str("hostname")).ok())
+        .and_then(|hostname| hostname.as_string())
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn window_hostname() -> String {
+    String::new()
+}
+
+#[cfg(target_arch = "wasm32")]
 fn set_hash(hash: &str) {
     use leptos::web_sys::js_sys::Reflect;
     use wasm_bindgen::JsValue;
@@ -2723,23 +2853,26 @@ fn external_view(
 ) -> AnyView {
     let retry = Callback::new(move |()| fetch_cache.set(None));
     match &target {
-        ExternalTarget::Media { url, .. } => {
+        ExternalTarget::Media { url, timestamp_ms } => {
             let platform = crate::data::external_platform_for_url(url)
                 .map(|meta| meta.id.to_owned())
                 .unwrap_or_default();
             let item = ExternalItem {
-                platform,
+                platform: platform.clone(),
                 id: url.clone(),
                 url: url.clone(),
                 ..Default::default()
             };
+            let start_seconds = timestamp_ms.map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
             view! {
                 <div>
                     <ExternalMediaScreen item=item />
-                    <p class="route-error" role="status">
-                        "Playback of external media is not wired in this build yet; \
-                         open the original page to watch it."
-                    </p>
+                    <ExternalPlayer
+                        platform=platform
+                        url=url.clone()
+                        parent_host=window_hostname()
+                        start_seconds=start_seconds
+                    />
                 </div>
             }
             .into_any()
@@ -3202,12 +3335,7 @@ fn attempt_route_fetch(
                 fetch_feed_answers(
                     items,
                     std::rc::Rc::new(move |(channel_id, url), done| {
-                        fetch_text(
-                            url,
-                            Box::new(move |result| {
-                                done(result.and_then(|xml| rss_feed_document(&xml, &channel_id)));
-                            }),
-                        );
+                        fetch_rss_feed(channel_id, url, done);
                     }),
                     Box::new(move |answers| {
                         finish_feed(subscription_feed_document(answers, "videos", now_ms()));
@@ -3354,14 +3482,7 @@ fn attempt_route_fetch(
                     fetch_feed_answers(
                         items,
                         std::rc::Rc::new(move |(channel_id, url), done| {
-                            fetch_text(
-                                url,
-                                Box::new(move |result| {
-                                    done(
-                                        result.and_then(|xml| rss_feed_document(&xml, &channel_id)),
-                                    );
-                                }),
-                            );
+                            fetch_rss_feed(channel_id, url, done);
                         }),
                         Box::new(move |answers| {
                             finish_feed(subscription_feed_document(answers, "videos", now_ms()));
@@ -3696,6 +3817,31 @@ type BodyDone = Box<dyn FnOnce(Result<(i64, wasm_bindgen::JsValue), String>)>;
 
 #[cfg(target_arch = "wasm32")]
 fn fetch_body(url: String, method: &'static str, timeout_ms: Option<u32>, done: BodyDone) {
+    fetch_body_with_headers(
+        url,
+        method,
+        timeout_ms,
+        Vec::new(),
+        Box::new(move |result| done(result.map(|(status, body, _)| (status, body)))),
+    );
+}
+
+/// [`fetch_body`] with request headers (a conditional RSS
+/// refresh's `If-None-Match`/`If-Modified-Since`), also handing
+/// back the response's `ETag`/`Last-Modified` validators when
+/// it sent them, lowercased names, for the feed cache.
+#[cfg(target_arch = "wasm32")]
+type HeadedBodyDone =
+    Box<dyn FnOnce(Result<(i64, wasm_bindgen::JsValue, Vec<(String, String)>), String>)>;
+
+#[cfg(target_arch = "wasm32")]
+fn fetch_body_with_headers(
+    url: String,
+    method: &'static str,
+    timeout_ms: Option<u32>,
+    headers: Vec<(String, String)>,
+    done: HeadedBodyDone,
+) {
     use leptos::web_sys::js_sys::{Object, Reflect};
     use wasm_bindgen::JsValue;
     let done = promise::share(done);
@@ -3707,18 +3853,39 @@ fn fetch_body(url: String, method: &'static str, timeout_ms: Option<u32>, done: 
     // `AbortSignal.timeout` where the browser has it (the
     // JavaScript `fetchWithTimeout`); older WebViews without it
     // simply fetch without a deadline instead of failing.
-    let init = timeout_ms.and_then(|ms| {
+    let signal = timeout_ms.and_then(|ms| {
         let abort_signal = promise::get(&window, "AbortSignal")?;
-        let signal = promise::call(
+        promise::call(
             &abort_signal,
             "timeout",
             &[JsValue::from_f64(f64::from(ms))],
         )
-        .ok()?;
-        let init = Object::new();
-        Reflect::set(&init, &JsValue::from_str("signal"), &signal).ok()?;
-        Some(JsValue::from(init))
+        .ok()
     });
+    let init = if signal.is_some() || !headers.is_empty() {
+        let init = Object::new();
+        if let Some(signal) = signal {
+            let _ = Reflect::set(&init, &JsValue::from_str("signal"), &signal);
+        }
+        if !headers.is_empty() {
+            let header_object = Object::new();
+            for (name, value) in &headers {
+                let _ = Reflect::set(
+                    &header_object,
+                    &JsValue::from_str(name),
+                    &JsValue::from_str(value),
+                );
+            }
+            let _ = Reflect::set(
+                &init,
+                &JsValue::from_str("headers"),
+                &JsValue::from(header_object),
+            );
+        }
+        Some(JsValue::from(init))
+    } else {
+        None
+    };
     let fetch_args: Vec<JsValue> = match init {
         Some(init) => vec![JsValue::from_str(&url), init],
         None => vec![JsValue::from_str(&url)],
@@ -3737,13 +3904,27 @@ fn fetch_body(url: String, method: &'static str, timeout_ms: Option<u32>, done: 
             let status = promise::get(&response, "status")
                 .and_then(|status| status.as_f64())
                 .unwrap_or(0.0) as i64;
+            // The validators a conditional refresh caches; a
+            // response without readable headers simply has none.
+            let mut validators = Vec::new();
+            if let Some(response_headers) = promise::get(&response, "headers") {
+                for name in ["etag", "last-modified"] {
+                    if let Ok(value) =
+                        promise::call(&response_headers, "get", &[JsValue::from_str(name)])
+                    {
+                        if let Some(value) = value.as_string() {
+                            validators.push((name.to_owned(), value));
+                        }
+                    }
+                }
+            }
             match promise::call(&response, method, &[]) {
                 Ok(body_promise) => {
                     let done_body = done_ok.clone();
                     promise::then(
                         &body_promise,
                         Box::new(move |body| {
-                            promise::finish(&done_body, Ok((status, body)));
+                            promise::finish(&done_body, Ok((status, body, validators)));
                             JsValue::UNDEFINED
                         }),
                         Box::new(move |error| {
@@ -3928,6 +4109,50 @@ fn fetch_text(url: String, done: Box<dyn FnOnce(Result<String, String>)>) {
                 } else {
                     Err(format!("HTTP {status}"))
                 }
+            }));
+        }),
+    );
+}
+
+/// One channel's RSS feed, conditional on the persisted feed
+/// cache: stored validators go out as `If-None-Match`/
+/// `If-Modified-Since`, a 304 serves the cached rows, and a
+/// fresh body replaces the cached rows and validators (see
+/// [`rss_feed_outcome`]). A failure keeps the cache as it was,
+/// so the backend retry and the next refresh still see it.
+#[cfg(target_arch = "wasm32")]
+fn fetch_rss_feed(channel_id: String, url: String, done: Box<dyn FnOnce(Result<Value, String>)>) {
+    let cached = crate::persist::feed_cache()
+        .into_iter()
+        .find(|entry| entry.id == rss_cache_id(&url));
+    let headers = rss_conditional_headers(cached.as_ref());
+    fetch_body_with_headers(
+        url.clone(),
+        "text",
+        None,
+        headers,
+        Box::new(move |result| {
+            done(result.and_then(|(status, body, response_headers)| {
+                let pick = |name: &str| {
+                    response_headers
+                        .iter()
+                        .find(|(key, _)| key == name)
+                        .map(|(_, value)| value.clone())
+                };
+                // A 304 body is empty by definition; a 2xx body
+                // that is not text parses as no feed and errors.
+                let body = body.as_string().unwrap_or_default();
+                let (doc, entry) = rss_feed_outcome(
+                    status,
+                    pick("etag"),
+                    pick("last-modified"),
+                    &body,
+                    &channel_id,
+                    &url,
+                    cached.as_ref(),
+                )?;
+                store_rss_feed_cache(entry);
+                Ok(doc)
             }));
         }),
     );
@@ -5769,8 +5994,12 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         // or navigating a tab saves the whole document with the
         // new session; in the Tauri shell tabs persist through
         // `tab_session_save` above and the loaded web session
-        // rides along unchanged.
+        // rides along unchanged. It also tracks the route fetch
+        // cache: a settled Home/Subscriptions fetch has just
+        // refreshed the feed cache's rows and validators, which
+        // only this save writes to `localStorage`.
         Effect::new(move |previous: Option<String>| {
+            let _ = fetch_cache.get();
             if web_tabs {
                 crate::persist::set_tab_state(persisted_tab_state(&tabs.get(), &active_tab.get()));
             }
@@ -6164,6 +6393,95 @@ mod tests {
         assert_eq!(doc["videos"][0]["isRSS"], json!(true));
         // A non-feed body is the channel's error, for the retry.
         assert!(rss_feed_document("<html>nope</html>", "UCabc").is_err());
+    }
+
+    #[test]
+    fn rss_feed_cache_sends_validators_and_serves_304() {
+        let url = "https://www.youtube.com/feeds/videos.xml?channel_id=UCabc";
+        let xml = "<feed xmlns=\"http://www.w3.org/2005/Atom\" \
+                   xmlns:yt=\"http://www.youtube.com/xml/schemas/2015\">\
+                   <author><name>Channel</name></author>\
+                   <entry><yt:videoId>v1</yt:videoId><title>Upload</title>\
+                   <link rel=\"alternate\" href=\"https://www.youtube.com/watch?v=v1\"/>\
+                   <published>2026-01-09T23:30:00Z</published></entry></feed>";
+
+        // A fresh body stores its rows, seen IDs, and validators.
+        let (doc, entry) = rss_feed_outcome(
+            200,
+            Some(" \"v1\" ".to_owned()),
+            Some("Wed, 23 Dec 2026 00:00:00 GMT".to_owned()),
+            xml,
+            "UCabc",
+            url,
+            None,
+        )
+        .expect("fresh feed parses");
+        assert_eq!(doc["videos"][0]["videoId"], json!("v1"));
+        assert_eq!(entry.id, format!("rss:{url}"));
+        assert_eq!(entry.items, doc["videos"].as_array().unwrap().clone());
+        assert_eq!(entry.seen, ["v1"]);
+        assert_eq!(entry.etag.as_deref(), Some("\"v1\""));
+
+        // The next refresh sends both validators back.
+        assert_eq!(
+            rss_conditional_headers(Some(&entry)),
+            [
+                ("If-None-Match".to_owned(), "\"v1\"".to_owned()),
+                (
+                    "If-Modified-Since".to_owned(),
+                    "Wed, 23 Dec 2026 00:00:00 GMT".to_owned()
+                ),
+            ]
+        );
+        assert!(rss_conditional_headers(None).is_empty());
+        // Validators without cached rows (a quota trim) are not
+        // sent: a 304 would have nothing to serve.
+        let trimmed = crate::persist::FeedCacheEntry {
+            items: Vec::new(),
+            ..entry.clone()
+        };
+        assert!(rss_conditional_headers(Some(&trimmed)).is_empty());
+
+        // A 304 serves the cached rows; a repeated validator
+        // replaces, an omitted one keeps the sent value.
+        let (doc, folded) = rss_feed_outcome(
+            304,
+            Some("\"v2\"".to_owned()),
+            None,
+            "",
+            "UCabc",
+            url,
+            Some(&entry),
+        )
+        .expect("304 serves the cache");
+        assert_eq!(doc["videos"][0]["videoId"], json!("v1"));
+        assert_eq!(folded.items, entry.items);
+        assert_eq!(folded.etag.as_deref(), Some("\"v2\""));
+        assert_eq!(folded.last_modified, entry.last_modified);
+
+        // A 304 with nothing cached and any other status are
+        // the channel's error, never an empty feed.
+        assert_eq!(
+            rss_feed_outcome(304, None, None, "", "UCabc", url, None),
+            Err("HTTP 304".to_owned())
+        );
+        assert_eq!(
+            rss_feed_outcome(500, None, None, "nope", "UCabc", url, Some(&entry)),
+            Err("HTTP 500".to_owned())
+        );
+
+        // Storing replaces the same feed and keeps the others.
+        crate::persist::set_feed_cache(vec![crate::persist::FeedCacheEntry {
+            id: "rss:https://inv.example/feed/playlist/UULFxyz".to_owned(),
+            ..Default::default()
+        }]);
+        store_rss_feed_cache(entry.clone());
+        store_rss_feed_cache(folded);
+        let cache = crate::persist::feed_cache();
+        assert_eq!(cache.len(), 2);
+        let stored = cache.iter().find(|kept| kept.id == entry.id).unwrap();
+        assert_eq!(stored.etag.as_deref(), Some("\"v2\""));
+        assert_eq!(stored.items.len(), 1);
     }
 
     #[test]

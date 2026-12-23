@@ -59,6 +59,12 @@ struct AppState {
     /// running renderer; `deep_link_take` covers one that had
     /// not registered its listener yet (first launch, new window).
     pending_deep_links: Mutex<HashMap<String, String>>,
+    /// The one open native context menu's parameters and window,
+    /// replaced on every right-click like Electron's per-webContents
+    /// context-menu session; `on_menu_event` reads it for `ctx-*`
+    /// item ids. Desktop only, where menus exist.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pending_context_menu: Mutex<Option<ContextMenuPending>>,
     /// The one SABR UMP session (`sabr_ump_request`): host state
     /// plus the stream URL it belongs to, so a new video never
     /// pairs formats or session state from the previous one.
@@ -459,13 +465,51 @@ fn ump_host_injection_script() -> &'static str {
      return data instanceof ArrayBuffer?new Uint8Array(data):Array.isArray(data)?Uint8Array.from(data):data;};}"
 }
 
+/// Right-click hook: gathers the same parameters Electron's
+/// `FtContextMenu.getContextParameters` sends to the main process
+/// and hands them to `context_menu_open`, which pops the native
+/// Tauri menu. A renderer menu that already claimed the event
+/// (`defaultPrevented`, the card menus) wins, Shift+right-click
+/// keeps the webview's own menu, and a plain right-click with no
+/// link, selection, editable, or image is left alone. Password
+/// selections are never sent, as in the Electron renderer.
+fn context_menu_injection_script() -> &'static str {
+    r#"if(!window.__opentubexContextMenu){window.__opentubexContextMenu=true;
+document.addEventListener('contextmenu',async(event)=>{
+if(event.defaultPrevented||event.shiftKey)return;
+const target=event.target instanceof Element?event.target:null;
+if(!target||target.closest('.contextMenu'))return;
+const editable=target.closest('input,textarea,[contenteditable="true"]');
+const link=target.closest('a[href]');
+const media=target.closest('img,video');
+let selection='';
+if(editable instanceof HTMLInputElement||editable instanceof HTMLTextAreaElement){
+const start=editable.selectionStart??0;selection=editable.value.slice(start,editable.selectionEnd??start);
+}else{const sel=window.getSelection();selection=sel&&sel.containsNode(target,true)?sel.toString():'';}
+if(editable instanceof HTMLInputElement&&editable.type==='password')selection='';
+const isEditable=editable!=null&&!editable.matches(':disabled,[readonly]');
+if(!link&&!selection&&!editable&&!(media instanceof HTMLImageElement))return;
+const invoke=window.__TAURI__?.core?.invoke;if(!invoke)return;
+event.preventDefault();
+try{await invoke('context_menu_open',{parameters:{
+x:event.clientX,y:event.clientY,pageURL:window.location.href,
+linkURL:link?link.href:'',linkText:link?link.textContent.trim():'',
+linkTitle:link?(link.title||'').trim():'',
+srcURL:media?(media.currentSrc||media.src||''):'',
+mediaType:media instanceof HTMLImageElement?'image':media instanceof HTMLVideoElement?'video':'none',
+selectionText:selection,isEditable,
+editFlags:{canCut:isEditable&&selection.length>0,canCopy:selection.length>0,
+canPaste:isEditable,canSelectAll:editable!=null}}});}catch(_){}});}"#
+}
+
 /// Everything injected into a renderer: the Innertube client
-/// version plus the SABR UMP host hook.
+/// version, the SABR UMP host hook, and the context-menu hook.
 fn renderer_injection_script(version: Option<&str>) -> String {
     format!(
-        "{}{}",
+        "{}{}{}",
         innertube_injection_script(version),
-        ump_host_injection_script()
+        ump_host_injection_script(),
+        context_menu_injection_script()
     )
 }
 
@@ -2181,6 +2225,560 @@ fn handle_menu_event(app: &tauri::AppHandle, id: &str) {
     }
 }
 
+// Native context menu, audited against `src/main/contextMenu.js`
+// and the `contextMenuOptions` prepend/append in
+// `src/main/index.js`. Electron builds the item list in the main
+// process and the renderer draws it; here the shell pops a native
+// Tauri menu (`WebviewWindow::popup_menu_at`) and routes `ctx-*`
+// clicks through the same `on_menu_event` as the app menu. Tab
+// actions are emitted as `context-menu` events for the renderer,
+// which owns the tab strip (like `app-menu`); window, download,
+// and clipboard actions run in the shell. Not ported: tab-strip
+// items (pin/move/group/close, they need the renderer's tab
+// model), external search engines, and the Invidious copy link
+// (the shell does not know the renderer's backend preference).
+// Labels are English until the shell reads locale files, like the
+// application menu.
+
+/// Electron's `SEARCH_CHAR_LIMIT` (`src/constants.js`): longer
+/// selections get a disabled search item.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+const CONTEXT_MENU_SEARCH_CHAR_LIMIT: usize = 100;
+
+/// Sanitized right-click parameters, mirroring the
+/// `CONTEXT_MENU_OPEN` handler's normalization in
+/// `src/main/contextMenu.js` (finite coordinates, string fields,
+/// link title trimmed and capped at 1000 chars, media type
+/// allowlist, boolean edit flags), plus length caps so a renderer
+/// cannot hand the shell unbounded strings.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ContextMenuParams {
+    x: f64,
+    y: f64,
+    link_url: String,
+    link_title: String,
+    /// The in-app hash route (`#/watch?v=...`) when the link points
+    /// into this app, as Electron's `isInAppUrl` decides.
+    link_route: Option<String>,
+    src_url: String,
+    is_image: bool,
+    selection: String,
+    is_editable: bool,
+    can_cut: bool,
+    can_copy: bool,
+    can_paste: bool,
+    can_select_all: bool,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+struct ContextMenuPending {
+    window_label: String,
+    params: ContextMenuParams,
+}
+
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn context_menu_text(value: Option<&Value>, cap: usize) -> String {
+    value
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .chars()
+        .take(cap)
+        .collect()
+}
+
+/// The in-app route of a clicked link, or `None` for external
+/// links. In-app means the link is a bare hash route or shares
+/// the page's base (the Tauri asset origin / `index.html`), like
+/// Electron comparing the parts before `#`; the route must also
+/// pass `validate_window_route`, so a crafted hash cannot smuggle
+/// a path escape into a new window.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn context_menu_route(link_url: &str, page_url: &str) -> Option<String> {
+    let hash = link_url.find("#/")?;
+    let (base, route) = link_url.split_at(hash);
+    let page_base = page_url.split('#').next().unwrap_or_default();
+    let in_app = base.is_empty()
+        || base == page_base
+        || base.ends_with("index.html")
+        || base.starts_with("tauri://")
+        || base.starts_with("http://tauri.localhost")
+        || base.starts_with("https://tauri.localhost");
+    (in_app && validate_window_route(Some(route)).is_ok()).then(|| route.to_string())
+}
+
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn sanitize_context_menu_params(raw: &Value) -> ContextMenuParams {
+    let coordinate = |key: &str| {
+        raw.get(key)
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0)
+            .clamp(-10_000.0, 10_000.0)
+    };
+    let flag = |key: &str| {
+        raw.get("editFlags")
+            .and_then(|flags| flags.get(key))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    let link_url = context_menu_text(raw.get("linkURL"), 4096);
+    let page_url = context_menu_text(raw.get("pageURL"), 4096);
+    ContextMenuParams {
+        x: coordinate("x"),
+        y: coordinate("y"),
+        link_route: context_menu_route(&link_url, &page_url),
+        link_url,
+        link_title: context_menu_text(raw.get("linkTitle"), 1000)
+            .trim()
+            .to_string(),
+        src_url: context_menu_text(raw.get("srcURL"), 4096),
+        is_image: raw.get("mediaType").and_then(Value::as_str) == Some("image"),
+        selection: context_menu_text(raw.get("selectionText"), 100_000),
+        is_editable: raw
+            .get("isEditable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        can_cut: flag("canCut"),
+        can_copy: flag("canCopy"),
+        can_paste: flag("canPaste"),
+        can_select_all: flag("canSelectAll"),
+    }
+}
+
+/// One menu row. `Predefined` rows are Tauri's native edit items
+/// (they act on the focused widget and cannot be disabled, so
+/// they only appear when the edit flag allows them, where
+/// Electron shows them disabled); `Action` rows carry a `ctx-*`
+/// id routed by `handle_context_menu_event`.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+#[derive(Clone, Debug, PartialEq)]
+enum ContextMenuItem {
+    Action {
+        id: &'static str,
+        label: String,
+        enabled: bool,
+    },
+    Predefined(&'static str),
+    Separator,
+}
+
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn context_menu_action(id: &'static str, label: &str) -> ContextMenuItem {
+    ContextMenuItem::Action {
+        id,
+        label: label.to_string(),
+        enabled: true,
+    }
+}
+
+/// Whether a link may be copied as-is: http(s) only, no
+/// whitespace or control characters (Electron copies any external
+/// `linkURL`; the shell does not put `javascript:` and friends on
+/// the clipboard).
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn copyable_link(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Selection label text, truncated like
+/// `truncateSelectionForLabel` (30 graphemes in Electron; chars
+/// here, the shell has no grapheme segmenter).
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn selection_label(selection: &str) -> String {
+    let mut label: String = selection.chars().take(30).collect();
+    if selection.chars().count() > 30 {
+        label = format!("{}…", label.trim_end());
+    }
+    label
+}
+
+/// The item list for one right-click, in Electron's order:
+/// prepend (open link in tab/incognito/window, select all in
+/// text fields), defaults (cut/copy/paste, image items), append
+/// (copy link, search selection). Empty groups and their
+/// separators are dropped, like `removeUnusedContextMenuItems`.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn context_menu_spec(params: &ContextMenuParams) -> Vec<ContextMenuItem> {
+    let has_selection = !params.selection.is_empty();
+    let mut groups: Vec<Vec<ContextMenuItem>> = Vec::new();
+    let mut prepend = Vec::new();
+    if params.link_route.is_some() {
+        prepend.push(context_menu_action("ctx-open-tab", "Open in a New Tab"));
+        prepend.push(context_menu_action(
+            "ctx-open-incognito-tab",
+            "Open in an Incognito Tab",
+        ));
+        prepend.push(context_menu_action(
+            "ctx-open-window",
+            "Open in a New Window",
+        ));
+    }
+    if params.is_editable && params.can_select_all {
+        prepend.push(ContextMenuItem::Predefined("select-all"));
+    }
+    groups.push(prepend);
+
+    let mut edit = Vec::new();
+    if params.is_editable && params.can_cut && has_selection {
+        edit.push(ContextMenuItem::Predefined("cut"));
+    }
+    if (params.is_editable || has_selection) && params.can_copy && has_selection {
+        edit.push(ContextMenuItem::Predefined("copy"));
+    }
+    if params.is_editable && params.can_paste {
+        edit.push(ContextMenuItem::Predefined("paste"));
+    }
+    groups.push(edit);
+
+    let mut image = Vec::new();
+    if params.is_image && copyable_link(&params.src_url) {
+        image.push(context_menu_action("ctx-save-image", "Save Image As…"));
+        image.push(context_menu_action("ctx-copy-image", "Copy Image"));
+        image.push(context_menu_action(
+            "ctx-copy-image-address",
+            "Copy Image Address",
+        ));
+    }
+    groups.push(image);
+
+    let mut append = Vec::new();
+    if let Some(route) = &params.link_route {
+        if youtube_link_for_route(route).is_some() {
+            append.push(context_menu_action(
+                "ctx-copy-youtube-link",
+                "Copy YouTube Link",
+            ));
+        }
+    } else if copyable_link(&params.link_url) {
+        append.push(context_menu_action("ctx-copy-link", "Copy Link"));
+    }
+    let selection = params.selection.trim();
+    if !selection.is_empty() && !params.is_editable && params.link_route.is_none() {
+        let label = selection_label(selection);
+        let short_enough = selection.chars().count() <= CONTEXT_MENU_SEARCH_CHAR_LIMIT;
+        for (id, verb) in [
+            ("ctx-search-tab", "in a New Tab"),
+            ("ctx-search-window", "in a New Window"),
+        ] {
+            append.push(ContextMenuItem::Action {
+                id,
+                label: if short_enough {
+                    format!("Search \"{label}\" {verb}")
+                } else {
+                    format!(
+                        "\"{label}\" is too long for search (> {CONTEXT_MENU_SEARCH_CHAR_LIMIT} chars)"
+                    )
+                },
+                enabled: short_enough,
+            });
+        }
+    }
+    groups.push(append);
+
+    let mut items = Vec::new();
+    for group in groups.into_iter().filter(|group| !group.is_empty()) {
+        if !items.is_empty() {
+            items.push(ContextMenuItem::Separator);
+        }
+        items.extend(group);
+    }
+    items
+}
+
+/// The YouTube address of a shareable in-app route, mirroring
+/// `transformOpenTubeXRouteUrl(route, true)` for the routes
+/// `isShareableOpenTubeXRoute` accepts; `None` for the rest
+/// (user playlists, other platforms' searches, plain pages).
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn youtube_link_for_route(route: &str) -> Option<String> {
+    let route = route.strip_prefix('#').unwrap_or(route);
+    let (path, query) = route.split_once('?').unwrap_or((route, ""));
+    let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let param = |key: &str| {
+        query.split('&').find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            (name == key).then(|| value.to_string())
+        })
+    };
+    // Route ids are already URL-safe (validate_window_route); a
+    // segment with anything else is not a shareable id.
+    let id = segments.get(1).copied().filter(|id| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'%'))
+    })?;
+    match segments.first().copied() {
+        Some("watch") => {
+            let mut url = format!("https://youtu.be/{id}");
+            let mut extra = Vec::new();
+            if let Some(playlist) = param("playlistId") {
+                if param("playlistType").as_deref() != Some("user") {
+                    extra.push(format!("list={playlist}"));
+                }
+            }
+            if let Some(timestamp) = param("timestamp") {
+                extra.push(format!("t={timestamp}"));
+            }
+            if !extra.is_empty() {
+                url = format!("{url}?{}", extra.join("&"));
+            }
+            Some(url)
+        }
+        Some("channel") => {
+            let section = segments.get(2).and_then(|tab| match *tab {
+                "videos" => Some("videos"),
+                "shorts" => Some("shorts"),
+                "live" => Some("streams"),
+                "playlists" => Some("playlists"),
+                "podcasts" => Some("podcasts"),
+                "courses" => Some("courses"),
+                "releases" => Some("releases"),
+                "community" => Some("community"),
+                "about" => Some("about"),
+                _ => None,
+            });
+            Some(match section {
+                Some(section) => format!("https://www.youtube.com/channel/{id}/{section}"),
+                None => format!("https://www.youtube.com/channel/{id}"),
+            })
+        }
+        Some("playlist") if param("playlistType").as_deref() != Some("user") => {
+            Some(format!("https://www.youtube.com/playlist?list={id}"))
+        }
+        Some("hashtag") => Some(format!("https://www.youtube.com/hashtag/{id}")),
+        Some("post") => Some(format!("https://www.youtube.com/post/{id}")),
+        Some("search") if param("platform").as_deref() == Some("youtube") => {
+            Some(format!("https://www.youtube.com/results?search_query={id}"))
+        }
+        _ => None,
+    }
+}
+
+/// Percent-encodes a search selection for the `#/search/...`
+/// route, leaving only unreserved characters, so the result
+/// always passes `validate_window_route`.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn percent_encode_component(text: &str) -> String {
+    let mut encoded = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Pops the native context menu for one right-click and stores
+/// its parameters for the click that follows. Returns whether a
+/// menu was shown; an empty item list shows nothing, like
+/// Electron's renderer dropping an empty menu. Desktop only.
+#[tauri::command]
+fn context_menu_open(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    parameters: Value,
+) -> Result<bool, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+        let params = sanitize_context_menu_params(&parameters);
+        let spec = context_menu_spec(&params);
+        if spec.is_empty() {
+            return Ok(false);
+        }
+        // Keep the built items alive until the popup returns;
+        // the refs handed to Menu::with_items borrow them.
+        let mut actions: Vec<MenuItem<tauri::Wry>> = Vec::new();
+        let mut predefined: Vec<PredefinedMenuItem<tauri::Wry>> = Vec::new();
+        for item in &spec {
+            match item {
+                ContextMenuItem::Action { id, label, enabled } => actions.push(
+                    MenuItem::with_id(&app, *id, label, *enabled, None::<&str>)
+                        .map_err(|e| e.to_string())?,
+                ),
+                ContextMenuItem::Predefined(kind) => predefined.push(
+                    match *kind {
+                        "cut" => PredefinedMenuItem::cut(&app, None),
+                        "copy" => PredefinedMenuItem::copy(&app, None),
+                        "paste" => PredefinedMenuItem::paste(&app, None),
+                        "select-all" => PredefinedMenuItem::select_all(&app, None),
+                        _ => PredefinedMenuItem::separator(&app),
+                    }
+                    .map_err(|e| e.to_string())?,
+                ),
+                ContextMenuItem::Separator => {
+                    predefined.push(PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?)
+                }
+            }
+        }
+        let mut action_iter = actions.iter();
+        let mut predefined_iter = predefined.iter();
+        let refs: Vec<&dyn tauri::menu::IsMenuItem<_>> =
+            spec.iter()
+                .map(|item| match item {
+                    ContextMenuItem::Action { .. } => {
+                        action_iter.next().expect("built above") as &dyn tauri::menu::IsMenuItem<_>
+                    }
+                    _ => predefined_iter.next().expect("built above")
+                        as &dyn tauri::menu::IsMenuItem<_>,
+                })
+                .collect();
+        let menu = Menu::with_items(&app, &refs).map_err(|e| e.to_string())?;
+        {
+            let mut pending = state
+                .pending_context_menu
+                .lock()
+                .map_err(|e| e.to_string())?;
+            *pending = Some(ContextMenuPending {
+                window_label: window.label().to_string(),
+                params: params.clone(),
+            });
+        }
+        window
+            .popup_menu_at(&menu, tauri::LogicalPosition::new(params.x, params.y))
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (&app, &window, &state, &parameters);
+        Err("context menus are desktop-only".to_string())
+    }
+}
+
+/// Clipboard write through the renderer (the shell has no
+/// clipboard plugin; adding one is a Cargo change outside this
+/// file). The text goes through JSON quoting, never raw
+/// interpolation. Best-effort: a webview that denies clipboard
+/// access drops it, where Electron's main-process clipboard
+/// always lands.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn copy_text_via_renderer(window: &tauri::WebviewWindow, text: &str) {
+    let quoted = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
+    let _ = window.eval(format!(
+        "navigator.clipboard?.writeText({quoted}).catch(()=>{{}});"
+    ));
+}
+
+/// Routes one `ctx-*` context-menu click against the stored
+/// right-click parameters. Unknown ids and clicks with no stored
+/// menu are ignored, like Electron's execute handler dropping a
+/// stale session.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn handle_context_menu_event(app: &tauri::AppHandle, id: &str) {
+    use tauri::{Emitter, Manager};
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let pending = state
+        .pending_context_menu
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.take());
+    let Some(pending) = pending else {
+        return;
+    };
+    let params = &pending.params;
+    let window = app.get_webview_window(&pending.window_label);
+    let emit_tab = |action: &str, route: &str, incognito: bool| {
+        let _ = app.emit_to(
+            &pending.window_label,
+            "context-menu",
+            serde_json::json!({
+                "action": action,
+                "route": route,
+                "title": params.link_title,
+                "incognito": incognito,
+            }),
+        );
+    };
+    match id {
+        "ctx-open-tab" => {
+            if let Some(route) = &params.link_route {
+                emit_tab("open-in-new-tab", route, false);
+            }
+        }
+        "ctx-open-incognito-tab" => {
+            if let Some(route) = &params.link_route {
+                emit_tab("open-in-new-tab", route, true);
+            }
+        }
+        "ctx-open-window" => {
+            if let Some(route) = &params.link_route {
+                if let Ok(app_route) = validate_window_route(Some(route)) {
+                    let _ = open_app_window(app, &app_route);
+                }
+            }
+        }
+        "ctx-save-image" => {
+            // Same download path as the renderer's download
+            // command: Downloads folder, sanitized name, job
+            // listed in download_list. Errors (non-http image)
+            // drop silently; the item only shows for http(s).
+            let _ = download_start(
+                app.clone(),
+                app.state::<AppState>(),
+                params.src_url.clone(),
+                None,
+            );
+        }
+        "ctx-copy-image" => {
+            if let Some(window) = &window {
+                let quoted =
+                    serde_json::to_string(&params.src_url).unwrap_or_else(|_| "\"\"".to_string());
+                let _ = window.eval(format!(
+                    "fetch({quoted}).then(r=>r.blob()).then(b=>navigator.clipboard.write(\
+                     [new ClipboardItem({{[b.type]:b}})])).catch(()=>{{}});"
+                ));
+            }
+        }
+        "ctx-copy-image-address" => {
+            if let Some(window) = &window {
+                copy_text_via_renderer(window, &params.src_url);
+            }
+        }
+        "ctx-copy-link" => {
+            if let Some(window) = &window {
+                copy_text_via_renderer(window, &params.link_url);
+            }
+        }
+        "ctx-copy-youtube-link" => {
+            if let (Some(window), Some(url)) = (
+                &window,
+                params
+                    .link_route
+                    .as_deref()
+                    .and_then(youtube_link_for_route),
+            ) {
+                copy_text_via_renderer(window, &url);
+            }
+        }
+        "ctx-search-tab" => {
+            let route = format!(
+                "#/search/{}",
+                percent_encode_component(params.selection.trim())
+            );
+            emit_tab("open-in-new-tab", &route, false);
+        }
+        "ctx-search-window" => {
+            let route = format!(
+                "#/search/{}",
+                percent_encode_component(params.selection.trim())
+            );
+            if let Ok(app_route) = validate_window_route(Some(&route)) {
+                let _ = open_app_window(app, &app_route);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The link a first launch opens in the main window, if any.
 /// `--new-window` alone opens nothing extra: the main window is
 /// the new window. Only normalized http(s) links survive, as in
@@ -2378,6 +2976,7 @@ pub fn run() {
     // re-injects live windows when the session value arrives.
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .on_permission_request(tray::permission_handler)
         .on_page_load(|webview, _payload| {
             use tauri::Manager;
             if let Some(state) = webview.app_handle().try_state::<AppState>() {
@@ -2391,7 +2990,12 @@ pub fn run() {
         });
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder.on_menu_event(|app, event| {
-        handle_menu_event(app, event.id().as_ref());
+        let id: &str = event.id().as_ref();
+        if id.starts_with("ctx-") {
+            handle_context_menu_event(app, id);
+        } else {
+            handle_menu_event(app, id);
+        }
     });
     builder
         .on_window_event(move |_window, _event| {
@@ -2449,6 +3053,8 @@ pub fn run() {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 next_window_id: AtomicU64::new(0),
                 pending_deep_links: Mutex::new(HashMap::new()),
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                pending_context_menu: Mutex::new(None),
                 ump: Arc::new(Mutex::new(UmpState::new())),
             });
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2492,6 +3098,7 @@ pub fn run() {
             window_focus,
             window_close,
             deep_link_take,
+            context_menu_open,
             ytdlp::ytdlp_download_start,
             ytdlp::ytdlp_download_list,
             ytdlp::ytdlp_download_cancel,
@@ -2507,6 +3114,9 @@ pub fn run() {
             tray::power_save_blocker_stop,
             tray::tray_set_background_refresh,
             tray::tray_cancel_closing,
+            tray::proxy_enable,
+            tray::proxy_disable,
+            tray::proxy_state,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenTubeX shell");
@@ -2719,6 +3329,147 @@ mod tests {
         assert_eq!(next_zoom(3.0, "zoom-in"), Some(3.0));
         assert_eq!(next_zoom(0.25, "zoom-out"), Some(0.25));
         assert_eq!(next_zoom(1.0, "new-tab"), None);
+    }
+
+    fn context_ids(params: &ContextMenuParams) -> Vec<String> {
+        context_menu_spec(params)
+            .iter()
+            .map(|item| match item {
+                ContextMenuItem::Action { id, enabled, .. } => {
+                    format!("{id}{}", if *enabled { "" } else { " (disabled)" })
+                }
+                ContextMenuItem::Predefined(kind) => kind.to_string(),
+                ContextMenuItem::Separator => "|".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn context_menu_link_items_follow_electron() {
+        // In-app watch link: open in tab/incognito/window, then
+        // copy the YouTube link; no plain copy-link.
+        let params = sanitize_context_menu_params(&serde_json::json!({
+            "x": 10, "y": 20,
+            "pageURL": "tauri://localhost/index.html#/subscriptions",
+            "linkURL": "tauri://localhost/index.html#/watch/abc-123?playlistId=PL1",
+            "linkTitle": "  A video  ",
+        }));
+        assert_eq!(
+            params.link_route.as_deref(),
+            Some("#/watch/abc-123?playlistId=PL1")
+        );
+        assert_eq!(params.link_title, "A video");
+        assert_eq!(
+            context_ids(&params),
+            [
+                "ctx-open-tab",
+                "ctx-open-incognito-tab",
+                "ctx-open-window",
+                "|",
+                "ctx-copy-youtube-link"
+            ]
+        );
+        // External link: copy link only, never open-in-tab.
+        let params = sanitize_context_menu_params(&serde_json::json!({
+            "pageURL": "tauri://localhost/index.html#/",
+            "linkURL": "https://example.com/page#/watch/abc",
+        }));
+        assert_eq!(params.link_route, None);
+        assert_eq!(context_ids(&params), ["ctx-copy-link"]);
+        // A non-http link gets no copy item at all.
+        let params = sanitize_context_menu_params(&serde_json::json!({
+            "linkURL": "javascript:alert(1)",
+        }));
+        assert!(context_menu_spec(&params).is_empty());
+    }
+
+    #[test]
+    fn context_menu_edit_image_and_search_items() {
+        // Editable with a selection: select all, cut, copy, paste.
+        let params = sanitize_context_menu_params(&serde_json::json!({
+            "selectionText": "hello",
+            "isEditable": true,
+            "editFlags": {"canCut": true, "canCopy": true, "canPaste": true, "canSelectAll": true},
+        }));
+        assert_eq!(
+            context_ids(&params),
+            ["select-all", "|", "cut", "copy", "paste"]
+        );
+        // Image: save, copy image, copy address.
+        let params = sanitize_context_menu_params(&serde_json::json!({
+            "srcURL": "https://i.ytimg.com/vi/abc/hq.jpg",
+            "mediaType": "image",
+        }));
+        assert_eq!(
+            context_ids(&params),
+            ["ctx-save-image", "ctx-copy-image", "ctx-copy-image-address"]
+        );
+        // Plain selection: copy plus search in tab/window; over
+        // the 100-char limit the search items disable.
+        let params = sanitize_context_menu_params(&serde_json::json!({
+            "selectionText": "lofi beats",
+            "editFlags": {"canCopy": true},
+        }));
+        assert_eq!(
+            context_ids(&params),
+            ["copy", "|", "ctx-search-tab", "ctx-search-window"]
+        );
+        let long = "x".repeat(CONTEXT_MENU_SEARCH_CHAR_LIMIT + 1);
+        let params = sanitize_context_menu_params(&serde_json::json!({
+            "selectionText": long,
+            "editFlags": {"canCopy": true},
+        }));
+        assert_eq!(
+            context_ids(&params),
+            [
+                "copy",
+                "|",
+                "ctx-search-tab (disabled)",
+                "ctx-search-window (disabled)"
+            ]
+        );
+        // Nothing under the pointer: no menu.
+        let params = sanitize_context_menu_params(&serde_json::json!({}));
+        assert!(context_menu_spec(&params).is_empty());
+    }
+
+    #[test]
+    fn context_menu_youtube_links_and_search_encoding() {
+        assert_eq!(
+            youtube_link_for_route("#/watch/abc?playlistId=PL1&timestamp=42").as_deref(),
+            Some("https://youtu.be/abc?list=PL1&t=42")
+        );
+        assert_eq!(
+            youtube_link_for_route("#/watch/abc?playlistId=PL1&playlistType=user").as_deref(),
+            Some("https://youtu.be/abc")
+        );
+        assert_eq!(
+            youtube_link_for_route("#/channel/UC123/live").as_deref(),
+            Some("https://www.youtube.com/channel/UC123/streams")
+        );
+        assert_eq!(
+            youtube_link_for_route("#/playlist/PL1").as_deref(),
+            Some("https://www.youtube.com/playlist?list=PL1")
+        );
+        assert_eq!(
+            youtube_link_for_route("#/playlist/PL1?playlistType=user"),
+            None
+        );
+        assert_eq!(youtube_link_for_route("#/subscriptions"), None);
+        assert_eq!(
+            youtube_link_for_route("#/search/lofi?platform=youtube").as_deref(),
+            Some("https://www.youtube.com/results?search_query=lofi")
+        );
+        assert_eq!(youtube_link_for_route("#/search/lofi"), None);
+        // Encoded selections always pass the window-route gate.
+        let route = format!("#/search/{}", percent_encode_component("a/b?c d&e"));
+        assert_eq!(route, "#/search/a%2Fb%3Fc%20d%26e");
+        assert!(validate_window_route(Some(&route)).is_ok());
+        // The injected hook names the command and respects a
+        // renderer menu that claimed the event first.
+        let script = renderer_injection_script(None);
+        assert!(script.contains("invoke('context_menu_open'"));
+        assert!(script.contains("event.defaultPrevented"));
     }
     #[test]
     fn client_version_format() {
