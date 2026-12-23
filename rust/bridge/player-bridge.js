@@ -26,11 +26,12 @@ const VIDEO_EVENTS = [
 // built-in SABR parser: the app feeds Shaka a JSON manifest under this
 // MIME type (SabrManifestParser) and serves segments through a custom
 // scheme plugin (SabrSchemePlugin). The bridge hosts that registration
-// itself (setupSabr below); building the Shaka manifest and fetching a
-// real SABR segment stay with the host/Rust callbacks it forwards to,
-// because the googlevideo protocol code is not bundled here. Without a
-// callback the hosted plugins fail with player/sabr-unsupported instead
-// of inventing a manifest or an empty segment.
+// itself (setupSabr below); building the Shaka manifest, fetching a
+// real SABR segment and supplying the raw init/index documents stay
+// with the host/Rust callbacks and plain data it forwards to, because
+// the googlevideo protocol code is not bundled here. Without them the
+// hosted plugins fail with player/sabr-unsupported instead of
+// inventing a manifest, an empty segment or init/index bytes.
 export const SABR_MANIFEST_MIME_TYPE = 'application/sabr+json'
 
 async function importDefault(url, globalName) {
@@ -144,6 +145,16 @@ function requireFunction(value, name, code) {
 //   segmentRequest(request, { signal, progressUpdated })
 //     -> segment bytes / { data, uri?, headers?, timeMs? }
 //     (or supply sabrSchemePlugin, a ready Shaka scheme plugin)
+//   initIndexRequest(request, { signal }) -> the raw init+index
+//     document for one format (bytes / { data, initRange?,
+//     indexRange? }), or Rust hands the documents over as plain data
+//     in sabrData.initIndexDocuments (base64 data, so they cross the
+//     JSON command channel). The parser callback receives a
+//     requestInitIndex(format) resolver for them and the scheme
+//     plugin answers Shaka's `&init` requests from them; with neither
+//     source an init request falls back to segmentRequest, and with
+//     no segment callback either it rejects player/sabr-unsupported
+//     instead of inventing init/index bytes.
 // A legacy options.sabrSetup still wins over all of this in loadSabr.
 
 const sabrUnsupported = message => bridgeFail('player/sabr-unsupported', message)
@@ -176,6 +187,250 @@ function decodeSabrManifestData(uri) {
   return JSON.parse(decodeURIComponent(uri.slice(prefix.length)))
 }
 
+// --- Raw SABR init/index documents ---
+//
+// One document is the raw bytes covering a format's initRange and
+// indexRange (what the app's scheme plugin caches from its first SABR
+// response and the manifest parser slices into init data + segment
+// index). Rust supplies them as plain data
+// (sabrData.initIndexDocuments: an array of documents, a map by
+// formatId, or one document; `data`/`dataBase64` is base64 so it
+// crosses JSON, or raw bytes when the host calls in-process), or the
+// host answers initIndexRequest(request, { signal }) with one.
+// A document is bytes or { formatId?, itag?, data, initRange?,
+// indexRange?, offset? } where offset is the stream byte the data
+// starts at (default 0). Matching is by formatId
+// (`${itag}-${lastModified}-${xtags}`, the app's getSabrFormatId),
+// then itag, then a single unnamed document.
+
+const sabrFormatId = format => format?.formatId ??
+  (format?.itag != null
+    ? `${format.itag}-${format.lastModified ?? '0'}-${format.xtags ?? ''}`
+    : null)
+
+function parseSabrUri(uri) {
+  try {
+    const url = new URL(uri)
+    return {
+      formatId: url.searchParams.get('formatId'),
+      isInit: url.searchParams.has('init'),
+      streamKind: url.host || url.pathname.replace(/^\//, '') || null
+    }
+  } catch {
+    return { formatId: null, isInit: false, streamKind: null }
+  }
+}
+
+const sabrInvalid = message => invalidArgument(message, 'player/invalid-argument')
+
+function sabrRangeView(range, name) {
+  if (range == null) return null
+  const start = Number(range.start)
+  const end = Number(range.end)
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) {
+    throw sabrInvalid(`SABR init/index ${name} must be { start, end } with 0 <= start <= end`)
+  }
+  return { start, end }
+}
+
+function base64Buffer(text) {
+  let binary
+  try {
+    binary = atob(text.replace(/\s/g, ''))
+  } catch (error) {
+    throw bridgeFail('player/invalid-argument',
+      'SABR init/index document data is not valid base64', error)
+  }
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return bytes.buffer
+}
+
+async function initIndexBuffer(doc) {
+  const data = doc?.dataBase64 ?? doc?.data ?? doc
+  if (typeof data === 'string') return base64Buffer(data)
+  if (data instanceof ArrayBuffer) return data
+  if (ArrayBuffer.isView(data)) {
+    return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
+  }
+  if (Array.isArray(data) && data.every(byte => Number.isInteger(byte))) {
+    return new Uint8Array(data).buffer
+  }
+  if (typeof doc?.arrayBuffer === 'function') return doc.arrayBuffer()
+  throw sabrInvalid(
+    'SABR init/index document carries no data (bytes, number array or base64)')
+}
+
+async function normalizeInitIndexDocument(doc, request) {
+  if (doc == null) {
+    throw sabrUnsupported(
+      `SABR init/index request for ${request.formatId ?? request.uri ?? '(unknown format)'} ` +
+      'returned nothing')
+  }
+  const data = await initIndexBuffer(doc)
+  if (!data || data.byteLength === 0) {
+    throw sabrUnsupported('SABR init/index document is empty')
+  }
+  const offset = Number(doc?.offset ?? doc?.dataStart ?? 0)
+  if (!Number.isInteger(offset) || offset < 0) {
+    throw sabrInvalid('SABR init/index document offset must be an integer >= 0')
+  }
+  const initRange = sabrRangeView(doc?.initRange ?? request.initRange, 'initRange')
+  const indexRange = sabrRangeView(doc?.indexRange ?? request.indexRange, 'indexRange')
+  const slice = (range, name) => {
+    if (!range) return null
+    if (range.start < offset || range.end - offset >= data.byteLength) {
+      throw sabrInvalid(
+        `SABR init/index document of ${data.byteLength} bytes at offset ${offset} ` +
+        `does not cover ${name} ${range.start}-${range.end}`)
+    }
+    return data.slice(range.start - offset, range.end - offset + 1)
+  }
+  return {
+    formatId: doc?.formatId ?? request.formatId ?? null,
+    itag: doc?.itag ?? request.itag ?? null,
+    data,
+    initData: slice(initRange, 'initRange'),
+    indexData: slice(indexRange, 'indexRange'),
+    initRange,
+    indexRange,
+    offset,
+    uri: doc?.uri ?? null,
+    headers: doc?.headers ?? {}
+  }
+}
+
+function initIndexEntries(documents) {
+  if (documents == null) return []
+  const isBytes = value => typeof value === 'string' ||
+    value instanceof ArrayBuffer || ArrayBuffer.isView(value) ||
+    (Array.isArray(value) && value.every(byte => Number.isInteger(byte)))
+  if (isBytes(documents) || documents.data != null || documents.dataBase64 != null) {
+    return [{ formatId: documents.formatId ?? null, itag: documents.itag ?? null, doc: documents }]
+  }
+  const list = Array.isArray(documents)
+    ? documents.map(doc => [doc?.formatId ?? null, doc])
+    : Object.entries(documents)
+  return list.map(([formatId, doc]) => ({
+    formatId: doc?.formatId ?? formatId,
+    itag: doc?.itag ?? null,
+    doc
+  }))
+}
+
+/**
+ * Shared resolver for raw SABR init/index documents, used by both the
+ * manifest parser (handed to parseManifest as requestInitIndex) and
+ * the scheme plugin (answering `&init` requests), so one document is
+ * fetched once per format. resolve(format | formatId | request,
+ * { signal }) -> { formatId, itag, data, initData, indexData,
+ * initRange, indexRange, offset, uri, headers }; initData/indexData
+ * are the range slices, null when no range is known. With no
+ * documents and no initIndexRequest callback it rejects
+ * player/sabr-unsupported. dispose() aborts in-flight requests and
+ * drops the cache; setupSabr cleanup calls it.
+ */
+export function createSabrInitIndexResolver({
+  documents = null, initIndexRequest = null, manifestData = null, sabrData = null
+} = {}) {
+  requireFunction(initIndexRequest, 'sabrInitIndexRequest', 'player/invalid-argument')
+  if (documents != null && typeof documents !== 'object' && typeof documents !== 'string') {
+    throw sabrInvalid('sabrInitIndexDocuments must be a document, array or map')
+  }
+  const entries = initIndexEntries(documents)
+  const cache = new Map()
+  const controllers = new Set()
+  let disposed = false
+
+  const resolve = (input = {}, { signal = null } = {}) => {
+    if (disposed) {
+      return Promise.reject(bridgeFail('player/operation-failed',
+        'SABR init/index resolver already cleaned up'))
+    }
+    const fromUri = typeof input?.uri === 'string' ? parseSabrUri(input.uri) : {}
+    const formatId = typeof input === 'string' ? input
+      : input?.formatId ?? sabrFormatId(input?.format ?? input) ?? fromUri.formatId ?? null
+    const itag = input?.itag ?? input?.format?.itag ??
+      (formatId ? Number(formatId.split('-')[0]) || null : null)
+    const format = input?.format ??
+      manifestData?.formats?.find(candidate =>
+        sabrFormatId(candidate) === formatId || candidate.itag === itag) ??
+      (input?.initRange || input?.indexRange ? input : null)
+    const request = {
+      kind: 'init-index',
+      scheme: input?.scheme ?? sabrData?.scheme ?? manifestData?.scheme ?? null,
+      uri: input?.uri ?? null,
+      formatId,
+      itag,
+      format: format ?? null,
+      initRange: format?.initRange ?? input?.initRange ?? null,
+      indexRange: format?.indexRange ?? input?.indexRange ?? null,
+      innertubeClientVersion: sabrData?.innertubeClientVersion ?? null,
+      clientInfo: sabrData?.clientInfo ?? null,
+      poToken: sabrData?.poToken ?? null,
+      ustreamerConfig: sabrData?.ustreamerConfig ?? null,
+      sabrData
+    }
+    const key = formatId ?? itag ?? request.uri ?? ''
+    if (cache.has(key)) return cache.get(key)
+    const promise = (async () => {
+      const entry = entries.find(candidate => candidate.formatId === formatId) ??
+        entries.find(candidate => candidate.itag != null && candidate.itag === itag) ??
+        (entries.length === 1 && entries[0].formatId == null && entries[0].itag == null
+          ? entries[0] : null)
+      if (entry) return normalizeInitIndexDocument(entry.doc, request)
+      if (!initIndexRequest) {
+        throw sabrUnsupported(
+          `SABR init/index document for ${formatId ?? request.uri ?? '(unknown format)'} ` +
+          'has no host/Rust source (sabrData.initIndexDocuments, ' +
+          'options.sabrInitIndexRequest or options.sabrSetup)')
+      }
+      const controller = new AbortController()
+      controllers.add(controller)
+      const onAbort = () => controller.abort()
+      if (signal?.aborted) controller.abort()
+      else signal?.addEventListener?.('abort', onAbort, { once: true })
+      let rejectAbort
+      const aborted = new Promise((_resolve, reject) => { rejectAbort = reject })
+      controller.signal.addEventListener('abort', () => rejectAbort(
+        bridgeFail('player/operation-failed', 'SABR init/index request aborted')),
+        { once: true })
+      try {
+        const doc = await Promise.race([
+          initIndexRequest(request, { signal: controller.signal }),
+          aborted
+        ])
+        return await normalizeInitIndexDocument(doc, request)
+      } catch (error) {
+        if (error instanceof BridgeError) throw error
+        throw bridgeFail('player/operation-failed',
+          'SABR init/index request failed', error)
+      } finally {
+        controllers.delete(controller)
+        signal?.removeEventListener?.('abort', onAbort)
+      }
+    })()
+    cache.set(key, promise)
+    // A failed fetch must not wedge the format: a retry really retries.
+    promise.catch(() => { if (cache.get(key) === promise) cache.delete(key) })
+    return promise
+  }
+
+  const dispose = () => {
+    disposed = true
+    for (const controller of controllers) controller.abort()
+    controllers.clear()
+    cache.clear()
+  }
+  return {
+    hasSource: entries.length > 0 || !!initIndexRequest,
+    resolve,
+    requestInitIndex: resolve,
+    dispose,
+    cleanup: dispose
+  }
+}
+
 /**
  * Thin Shaka manifest parser for the SABR JSON manifest. It decodes
  * the data: URI Rust built (or fetches the manifest through Shaka's
@@ -185,9 +440,22 @@ function decodeSabrManifestData(uri) {
  * variants, segment indexes or a presentation timeline.
  */
 export class SabrManifestParser {
-  constructor({ manifestData = null, parseManifest = null } = {}) {
+  constructor({
+    manifestData = null, parseManifest = null, initIndexRequest = null,
+    initIndexDocuments = null, requestInitIndex = null, sabrData = null,
+    hasInitIndexSource = null
+  } = {}) {
     this._manifestData = manifestData
     this._parseManifest = parseManifest
+    // Shared with the scheme plugin when setupSabr hosts both; a
+    // standalone parser builds (and on stop, disposes) its own.
+    this._ownInitIndex = requestInitIndex ? null : createSabrInitIndexResolver({
+      documents: initIndexDocuments ?? sabrData?.initIndexDocuments ?? null,
+      initIndexRequest, manifestData, sabrData
+    })
+    this._requestInitIndex = requestInitIndex ?? this._ownInitIndex.resolve
+    this._hasInitIndexSource = hasInitIndexSource ??
+      (requestInitIndex ? true : this._ownInitIndex.hasSource)
     this._config = null
   }
 
@@ -218,15 +486,28 @@ export class SabrManifestParser {
       throw sabrUnsupported(
         `SABR manifest for scheme ${manifestData.scheme ?? '(unknown)'} received, ` +
         'but no host/Rust manifest parser was supplied ' +
-        '(options.sabrManifestParser, options.parseSabrManifest or options.sabrSetup)')
+        '(options.sabrManifestParser, options.parseSabrManifest or options.sabrSetup)' +
+        (this._hasInitIndexSource
+          ? '; raw init/index documents alone cannot build variants or a timeline'
+          : ''))
     }
+    // The manifest builder gets the raw init/index documents through
+    // requestInitIndex(format): the documents Rust handed over, or
+    // the host callback, shared and cached with the scheme plugin.
+    const requestInitIndex = (format, options) => this._requestInitIndex(
+      typeof format === 'object' && format !== null && !format.format
+        ? { format, scheme: manifestData.scheme }
+        : format,
+      options)
     return this._parseManifest(manifestData, {
-      uri, config: this._config, playerInterface
+      uri, config: this._config, playerInterface,
+      requestInitIndex, hasInitIndexSource: this._hasInitIndexSource
     })
   }
 
   stop() {
     this._config = null
+    this._ownInitIndex?.dispose()
     return Promise.resolve()
   }
 }
@@ -253,20 +534,52 @@ async function segmentDataBuffer(result, uri) {
  * the shaka instance provides one, else a plain { promise, abort }.
  */
 export function createSabrSchemePlugin(sabrData, {
-  segmentRequest = null, innertubeClientVersion = null, shaka = null
+  segmentRequest = null, innertubeClientVersion = null, shaka = null,
+  initIndexRequest = null, initIndexDocuments = null,
+  requestInitIndex = null, manifestData = null, hasInitIndexSource = null
 } = {}) {
   const data = withClientVersion(sabrData, innertubeClientVersion)
-  return (uri, request, requestType, progressUpdated) => {
+  const ownInitIndex = requestInitIndex ? null : createSabrInitIndexResolver({
+    documents: initIndexDocuments ?? data.initIndexDocuments ?? null,
+    initIndexRequest, manifestData, sabrData: data
+  })
+  const resolveInitIndex = requestInitIndex ?? ownInitIndex.resolve
+  const initIndexAvailable = hasInitIndexSource ??
+    (requestInitIndex ? true : ownInitIndex.hasSource)
+  const plugin = (uri, request, requestType, progressUpdated) => {
     const controller = new AbortController()
     let rejectAbort
     const aborted = new Promise((_resolve, reject) => { rejectAbort = reject })
     const promise = (async () => {
+      const startedAt = Date.now()
+      const { formatId, isInit, streamKind } = parseSabrUri(uri)
+      // Shaka's manifest parser asks for `&init` first: answer from
+      // the raw init/index document Rust/host supplied when there is
+      // one (the full document, as the app's init cache returns; the
+      // parser slices init/index by range). Without a document
+      // source the segment callback still gets the request.
+      if (isInit && initIndexAvailable) {
+        const doc = await Promise.race([
+          resolveInitIndex({ uri, formatId, scheme: data.scheme },
+            { signal: controller.signal }),
+          aborted
+        ])
+        return {
+          uri: doc.uri ?? uri,
+          originalUri: uri,
+          data: doc.data,
+          headers: doc.headers ?? {},
+          timeMs: Date.now() - startedAt,
+          fromCache: false
+        }
+      }
       if (!segmentRequest) {
         throw sabrUnsupported(
-          `SABR segment request on scheme ${data.scheme} has no host/Rust ` +
-          'segment callback (options.sabrSegmentRequest or options.sabrSetup)')
+          `SABR ${isInit ? 'init/index' : 'segment'} request on scheme ${data.scheme} ` +
+          'has no host/Rust callback (options.sabrSegmentRequest' +
+          (isInit ? ', sabrData.initIndexDocuments or options.sabrInitIndexRequest' : '') +
+          ' or options.sabrSetup)')
       }
-      const startedAt = Date.now()
       const headers = { ...(request?.headers ?? {}) }
       if (data.innertubeClientVersion) {
         headers['X-Youtube-Client-Version'] = data.innertubeClientVersion
@@ -277,6 +590,9 @@ export function createSabrSchemePlugin(sabrData, {
           segmentRequest({
             scheme: data.scheme,
             uri,
+            formatId,
+            isInit,
+            streamKind,
             url: data.url,
             method: request?.method ?? 'GET',
             headers,
@@ -316,6 +632,11 @@ export function createSabrSchemePlugin(sabrData, {
       ? new AbortableOperation(promise, abort)
       : { promise, abort }
   }
+  // Standalone cleanup: abort in-flight init/index requests and drop
+  // the document cache (setupSabr's cleanup does this for the shared
+  // resolver it hosts).
+  plugin.cleanup = () => ownInitIndex?.dispose()
+  return plugin
 }
 
 /**
@@ -326,16 +647,22 @@ export function createSabrSchemePlugin(sabrData, {
  * Options: segmentRequest, parseManifest, sabrManifestParser (parser
  * factory), sabrSchemePlugin (ready scheme plugin), manifestData
  * (the JSON manifest, so the parser need not decode the data: URI),
- * innertubeClientVersion.
+ * innertubeClientVersion, initIndexRequest / initIndexDocuments
+ * (raw init/index documents for the parser and the scheme plugin,
+ * shared and cached; documents also read from
+ * sabrData.initIndexDocuments). cleanup also aborts in-flight
+ * init/index requests and drops their cache.
  */
 export function setupSabr(shaka, sabrData, options = {}) {
   const {
     segmentRequest = null, parseManifest = null, sabrManifestParser = null,
-    sabrSchemePlugin = null, manifestData = null, innertubeClientVersion = null
+    sabrSchemePlugin = null, manifestData = null, innertubeClientVersion = null,
+    initIndexRequest = null, initIndexDocuments = null
   } = options ?? {}
   for (const [value, name] of [
     [segmentRequest, 'sabrSegmentRequest'], [parseManifest, 'parseSabrManifest'],
-    [sabrManifestParser, 'sabrManifestParser'], [sabrSchemePlugin, 'sabrSchemePlugin']
+    [sabrManifestParser, 'sabrManifestParser'], [sabrSchemePlugin, 'sabrSchemePlugin'],
+    [initIndexRequest, 'sabrInitIndexRequest']
   ]) {
     requireFunction(value, name, 'player/invalid-argument')
   }
@@ -347,13 +674,25 @@ export function setupSabr(shaka, sabrData, options = {}) {
       'NetworkingEngine.registerScheme for SABR hosting')
   }
   const data = withClientVersion(sabrData, innertubeClientVersion)
+  const initIndex = createSabrInitIndexResolver({
+    documents: initIndexDocuments ?? data.initIndexDocuments ?? null,
+    initIndexRequest, manifestData, sabrData: data
+  })
   const parserFactory = sabrManifestParser ??
-    (() => new SabrManifestParser({ manifestData, parseManifest }))
+    (() => new SabrManifestParser({
+      manifestData, parseManifest, requestInitIndex: initIndex.resolve,
+      hasInitIndexSource: initIndex.hasSource, sabrData: data
+    }))
   registerParser.call(shaka.media.ManifestParser, SABR_MANIFEST_MIME_TYPE, parserFactory)
   try {
     registerScheme.call(shaka.net.NetworkingEngine, data.scheme,
-      sabrSchemePlugin ?? createSabrSchemePlugin(data, { segmentRequest, shaka }))
+      sabrSchemePlugin ?? createSabrSchemePlugin(data, {
+        segmentRequest, shaka, manifestData,
+        requestInitIndex: initIndex.resolve,
+        hasInitIndexSource: initIndex.hasSource
+      }))
   } catch (error) {
+    initIndex.dispose()
     shaka.media.ManifestParser.unregisterParserByMime?.(SABR_MANIFEST_MIME_TYPE)
     throw bridgeFail('player/operation-failed', 'SABR scheme registration failed', error)
   }
@@ -361,9 +700,12 @@ export function setupSabr(shaka, sabrData, options = {}) {
   return {
     scheme: data.scheme,
     sabrData: data,
+    requestInitIndex: initIndex.resolve,
+    hasInitIndexSource: initIndex.hasSource,
     cleanup() {
       if (cleanedUp) return
       cleanedUp = true
+      initIndex.dispose()
       try { shaka.net.NetworkingEngine.unregisterScheme?.(data.scheme) } catch { /* gone */ }
       try {
         shaka.media.ManifestParser.unregisterParserByMime?.(SABR_MANIFEST_MIME_TYPE)
@@ -423,6 +765,13 @@ export function setupSabr(shaka, sabrData, options = {}) {
  *   SABR manifest parser class, registered by MIME type as-is.
  * @param {Function} [options.sabrSchemePlugin] ready Shaka scheme
  *   plugin, registered for sabrData.scheme as-is.
+ * @param {Function} [options.sabrInitIndexRequest] host/Rust raw
+ *   init/index document callback: (request, { signal }) => document.
+ *   The manifest builder receives it as requestInitIndex(format) and
+ *   the scheme plugin answers `&init` requests from it.
+ * @param {object|Array} [options.sabrInitIndexDocuments] raw
+ *   init/index documents as plain data (base64 data), as Rust can
+ *   also hand over per load in sabrData.initIndexDocuments.
  * @param {string} [options.innertubeClientVersion] Innertube session
  *   client version from the bridge config; also read from
  *   options.config.innertubeClientVersion (stripped before Shaka
@@ -455,7 +804,8 @@ async function createPlayerOnce(options, forget) {
   const {
     shakaUrl, video, config, onEvent, requestFilter, responseFilter,
     sabrSetup, sabrSegmentRequest, parseSabrManifest, sabrManifestParser,
-    sabrSchemePlugin, innertubeClientVersion, timeupdateIntervalMs = 250
+    sabrSchemePlugin, sabrInitIndexRequest, sabrInitIndexDocuments,
+    innertubeClientVersion, timeupdateIntervalMs = 250
   } = options ?? {}
   // Bridge config carrier, not a Shaka configure key: keep it out of
   // player.configure() below.
@@ -479,6 +829,7 @@ async function createPlayerOnce(options, forget) {
   requireFunction(parseSabrManifest, 'parseSabrManifest', 'player/invalid-argument')
   requireFunction(sabrManifestParser, 'sabrManifestParser', 'player/invalid-argument')
   requireFunction(sabrSchemePlugin, 'sabrSchemePlugin', 'player/invalid-argument')
+  requireFunction(sabrInitIndexRequest, 'sabrInitIndexRequest', 'player/invalid-argument')
   if (typeof timeupdateIntervalMs !== 'number' ||
       !Number.isFinite(timeupdateIntervalMs) || timeupdateIntervalMs < 0) {
     throw invalidArgument('timeupdateIntervalMs must be a finite number >= 0',
@@ -600,8 +951,10 @@ async function createPlayerOnce(options, forget) {
      * cannot cross from Rust, so the host injects its own. With
      * sabrData the bridge registers the manifest parser and the
      * segment scheme itself (setupSabr), forwarding to the
-     * sabrSegmentRequest / parseSabrManifest callbacks from
-     * createPlayer, overridable per load here; a legacy sabrSetup
+     * sabrSegmentRequest / parseSabrManifest / sabrInitIndexRequest
+     * callbacks from createPlayer, overridable per load here (raw
+     * init/index documents also ride in sabrData.initIndexDocuments
+     * or sabrInitIndexDocuments); a legacy sabrSetup
      * still registers everything itself instead. The bridge config's
      * innertubeClientVersion (or a per-load one) is injected into
      * sabrData.clientInfo and forwarded segment requests. Without
@@ -613,6 +966,8 @@ async function createPlayerOnce(options, forget) {
     async loadSabr(manifest, {
       startTime = null, sabrData = null, sabrSegmentRequest: loadSegmentRequest,
       parseSabrManifest: loadParseManifest,
+      sabrInitIndexRequest: loadInitIndexRequest,
+      sabrInitIndexDocuments: loadInitIndexDocuments,
       innertubeClientVersion: loadClientVersion
     } = {}) {
       const bad = message => invalidArgument(message, 'player/invalid-argument')
@@ -635,6 +990,8 @@ async function createPlayerOnce(options, forget) {
       }
       requireFunction(loadSegmentRequest, 'sabrSegmentRequest', 'player/invalid-argument')
       requireFunction(loadParseManifest, 'parseSabrManifest', 'player/invalid-argument')
+      requireFunction(loadInitIndexRequest, 'sabrInitIndexRequest',
+        'player/invalid-argument')
       assertAlive()
       teardownSabr()
       if (sabrData != null) {
@@ -643,13 +1000,18 @@ async function createPlayerOnce(options, forget) {
           sabrCleanup = sabrSetup
             ? await sabrSetup(withClientVersion(sabrData, clientVersion), {
               shaka, player, video,
-              getManifest: () => player.getManifest?.() ?? null
+              getManifest: () => player.getManifest?.() ?? null,
+              initIndexRequest: loadInitIndexRequest ?? sabrInitIndexRequest ?? null,
+              initIndexDocuments: loadInitIndexDocuments ??
+                sabrInitIndexDocuments ?? sabrData.initIndexDocuments ?? null
             }) ?? null
             : setupSabr(shaka, sabrData, {
               segmentRequest: loadSegmentRequest ?? sabrSegmentRequest,
               parseManifest: loadParseManifest ?? parseSabrManifest,
               sabrManifestParser,
               sabrSchemePlugin,
+              initIndexRequest: loadInitIndexRequest ?? sabrInitIndexRequest,
+              initIndexDocuments: loadInitIndexDocuments ?? sabrInitIndexDocuments,
               manifestData: manifest,
               innertubeClientVersion: clientVersion
             })
@@ -1368,11 +1730,14 @@ export async function send(json) {
       return loaded
     }
     case 'loadSabr': {
-      // Callbacks cannot cross as JSON: segment/manifest callbacks are
-      // createPlayer options; only the client version rides along here.
+      // Callbacks cannot cross as JSON: segment/manifest/init-index
+      // callbacks are createPlayer options; the client version and
+      // the raw init/index documents (base64, in sabrData or here)
+      // ride along as plain data.
       const loaded = await player.loadSabr(command.manifest, {
         startTime: command.startTime ?? 0,
         sabrData: command.sabrData ?? null,
+        sabrInitIndexDocuments: command.initIndexDocuments ?? undefined,
         innertubeClientVersion: command.innertubeClientVersion ?? undefined
       })
       if (command.autoplay) await player.play()
@@ -1413,7 +1778,8 @@ export async function send(json) {
 
 export const OpenTubeXBridge = {
   BridgeError, SABR_MANIFEST_MIME_TYPE, SabrManifestParser,
-  createSabrSchemePlugin, setupSabr, createPlayer, createExtractor,
+  createSabrSchemePlugin, createSabrInitIndexResolver, setupSabr,
+  createPlayer, createExtractor,
   mintPoToken, mintFromAttestation, poTokenValidForSecs, discardAttestation,
   attachPlayer, onEvent, emitEvent, send
 }

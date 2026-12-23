@@ -15,7 +15,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   BridgeError, OpenTubeXBridge, SABR_MANIFEST_MIME_TYPE, SabrManifestParser,
-  attachPlayer, createExtractor, createPlayer, createSabrSchemePlugin,
+  attachPlayer, createExtractor, createPlayer, createSabrInitIndexResolver,
+  createSabrSchemePlugin,
   discardAttestation, emitEvent, mintFromAttestation, mintPoToken, onEvent,
   poTokenValidForSecs, send, setupSabr
 } from './player-bridge.js'
@@ -894,6 +895,149 @@ test('loadSabr hosted: registration, segment forwarding, client version, cleanup
     'player/sabr-unsupported')
   assert.equal(OpenTubeXBridge.setupSabr, setupSabr)
   assert.equal(OpenTubeXBridge.SabrManifestParser, SabrManifestParser)
+})
+
+// Raw init/index documents: Rust hands them over as plain data
+// (base64 in sabrData.initIndexDocuments, crossing the JSON command
+// channel) or the host answers sabrInitIndexRequest. The manifest
+// builder receives them through requestInitIndex(format) with
+// init/index slices, the scheme plugin answers Shaka's `&init`
+// requests from the same shared cache, cleanup aborts and drops it,
+// and with no source at all init requests reject sabr-unsupported
+// instead of inventing bytes. Mock Shaka only.
+test('loadSabr init/index: host callback, Rust documents, cleanup, honest errors', async () => {
+  const format = {
+    itag: 248, lastModified: '1700000000000', mimeType: 'video/webm',
+    bitrate: 2500000, initRange: { start: 0, end: 2 },
+    indexRange: { start: 3, end: 4 }
+  }
+  const manifest = { scheme: 'sabr0', duration: 60, formats: [format], captions: [] }
+  const sabrData = {
+    scheme: 'sabr0', url: 'https://example.invalid/sabr?cpn=mock-cpn',
+    poToken: 'mock-token', ustreamerConfig: 'mock-ustreamer-config'
+  }
+  const initUri = 'sabr0:video?formatId=248-1700000000000-&init'
+
+  // Host callback: parser and scheme plugin share one fetch.
+  const initRequests = []
+  await withMockPlayer({}, async ({ player, calls }) => {
+    await player.loadSabr(manifest, { sabrData })
+    const parser = calls.parsers.get(SABR_MANIFEST_MIME_TYPE)()
+    const built = await parser.start(
+      `data:${SABR_MANIFEST_MIME_TYPE},${encodeURIComponent(JSON.stringify(manifest))}`, {})
+    assert.deepEqual(built, { init: [1, 2, 3], index: [4, 5] })
+    const response = await calls.schemes.get('sabr0')(initUri, {}, 1).promise
+    assert.deepEqual([...new Uint8Array(response.data)], [1, 2, 3, 4, 5])
+    assert.equal(initRequests.length, 1)
+    assert.equal(initRequests[0].kind, 'init-index')
+    assert.equal(initRequests[0].formatId, '248-1700000000000-')
+    assert.equal(initRequests[0].itag, 248)
+    assert.deepEqual(initRequests[0].initRange, { start: 0, end: 2 })
+    assert.equal(initRequests[0].innertubeClientVersion, '2.20261223.01.00')
+    // Cleanup (unload) drops the cache: the captured plugin now
+    // fails honestly instead of serving the stale document.
+    const plugin = calls.schemes.get('sabr0')
+    await player.unload()
+    assert.equal(calls.schemes.size, 0)
+    await rejectsWithCode(plugin(initUri, {}, 1).promise,
+      'player/operation-failed')
+    await player.destroy()
+  }, {
+    config: { innertubeClientVersion: '2.20261223.01.00' },
+    sabrInitIndexRequest: async request => {
+      initRequests.push(request)
+      return { data: new Uint8Array([1, 2, 3, 4, 5]) }
+    },
+    parseSabrManifest: async (manifestData, { requestInitIndex, hasInitIndexSource }) => {
+      assert.equal(hasInitIndexSource, true)
+      const doc = await requestInitIndex(manifestData.formats[0])
+      const again = await requestInitIndex('248-1700000000000-')
+      assert.equal(again, doc)
+      return {
+        init: [...new Uint8Array(doc.initData)],
+        index: [...new Uint8Array(doc.indexData)]
+      }
+    }
+  })
+
+  // Documents from Rust as JSON data, no callbacks at all for
+  // init/index or segments: `&init` is served, media segments still
+  // reject sabr-unsupported.
+  await withMockPlayer({}, async ({ player, calls }) => {
+    attachPlayer(player)
+    try {
+      await send(JSON.stringify({
+        type: 'loadSabr', manifest,
+        sabrData: {
+          ...sabrData,
+          initIndexDocuments: [{
+            itag: 248,
+            data: Buffer.from([9, 8, 7, 6, 5]).toString('base64')
+          }]
+        }
+      }))
+      const response = await calls.schemes.get('sabr0')(initUri, {}, 1).promise
+      assert.deepEqual([...new Uint8Array(response.data)], [9, 8, 7, 6, 5])
+      await rejectsWithCode(
+        calls.schemes.get('sabr0')(
+          'sabr0:video?formatId=248-1700000000000-', {}, 1).promise,
+        'player/sabr-unsupported')
+      await player.destroy()
+    } finally {
+      attachPlayer(null)
+    }
+  })
+
+  // No source: parser context says so, resolver and scheme plugin
+  // reject sabr-unsupported naming the missing host input.
+  await withMockPlayer({}, async ({ player, calls }) => {
+    await player.loadSabr(manifest, { sabrData })
+    const parser = calls.parsers.get(SABR_MANIFEST_MIME_TYPE)()
+    await parser.start(
+      `data:${SABR_MANIFEST_MIME_TYPE},${encodeURIComponent(JSON.stringify(manifest))}`, {})
+    await rejectsWithCode(
+      calls.schemes.get('sabr0')(initUri, {}, 1).promise,
+      'player/sabr-unsupported')
+    await player.destroy()
+  }, {
+    parseSabrManifest: async (_manifestData, { requestInitIndex, hasInitIndexSource }) => {
+      assert.equal(hasInitIndexSource, false)
+      await rejectsWithCode(requestInitIndex(format), 'player/sabr-unsupported')
+      return {}
+    }
+  })
+
+  // Cleanup aborts an in-flight init/index request; a truncated
+  // document, an empty answer and a throwing callback fail coded.
+  const { shaka, calls } = mockShaka()
+  let hostSignal
+  const hosted = setupSabr(shaka, sabrData, {
+    manifestData: manifest,
+    initIndexRequest: (_request, { signal }) => {
+      hostSignal = signal
+      return new Promise(() => {})
+    }
+  })
+  assert.equal(hosted.hasInitIndexSource, true)
+  const pending = hosted.requestInitIndex(format)
+  hosted.cleanup()
+  hosted.cleanup()
+  assert.equal(hostSignal.aborted, true)
+  await rejectsWithCode(pending, 'player/operation-failed')
+  assert.deepEqual(calls.unregistered,
+    [['scheme', 'sabr0'], ['parser', SABR_MANIFEST_MIME_TYPE]])
+  const truncated = createSabrInitIndexResolver({
+    manifestData: manifest,
+    documents: [{ itag: 248, data: Buffer.from([1, 2]).toString('base64') }]
+  })
+  await rejectsWithCode(truncated.resolve(format), 'player/invalid-argument')
+  const empty = createSabrInitIndexResolver({ initIndexRequest: async () => null })
+  await rejectsWithCode(empty.resolve(format), 'player/sabr-unsupported')
+  const throwing = createSabrInitIndexResolver({
+    initIndexRequest: async () => { throw new Error('host down') }
+  })
+  await rejectsWithCode(throwing.resolve(format), 'player/operation-failed')
+  assert.equal(OpenTubeXBridge.createSabrInitIndexResolver, createSabrInitIndexResolver)
 })
 
 test('emitEvent: type cannot be overridden by detail', () => {

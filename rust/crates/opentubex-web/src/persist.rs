@@ -1,11 +1,17 @@
 //! Web persistence: settings, subscriptions (inside profiles),
-//! watch history, and user playlists survive a reload through
-//! `localStorage`.
+//! watch history, user playlists, and the multi-tab session
+//! survive a reload through `localStorage`.
 //!
 //! One JSON document under [`STORAGE_KEY`], shaped like the storage
 //! documents [`AppData::from_values`] already reads:
-//! `{"version":1,"activeProfileId":…,"profiles":[…],"settings":{…},
-//! "history":[…],"playlists":[…]}`. The web state holds playlist
+//! `{"version":2,"activeProfileId":…,"profiles":[…],"settings":{…},
+//! "history":[…],"playlists":[…],"tabSession":{"tabs":[…],
+//! "activeTabId":…}}`. The tab session mirrors the shell's
+//! `tab_session_save` shape (one `url` route per tab) and its
+//! sanitizer: at most [`MAX_TABS`] tabs, duplicate ids keep the
+//! first, a stale `activeTabId` falls back to the first tab, and
+//! incognito tabs are dropped before anything reaches storage, so
+//! they never touch disk. The web state holds playlist
 //! summaries only, so a playlist's `videos` items are kept verbatim
 //! from the loaded document and written back untouched while the
 //! summary's count still matches them; a count that changed in the
@@ -32,11 +38,115 @@ pub const STORAGE_KEY: &str = "opentubex-web-state";
 /// Where a corrupt document is preserved before defaults replace it.
 pub const CORRUPT_KEY: &str = "opentubex-web-state.corrupt";
 /// Current schema version. Version 0 is the same document without
-/// the `version` field; it loads as-is and the next save rewrites
-/// it as the current version.
-pub const SCHEMA_VERSION: u64 = 1;
+/// the `version` field and version 1 has no `tabSession`; both
+/// load as-is (tabs start empty) and the next save rewrites the
+/// document as the current version. The bump matters: a version 1
+/// build meeting a version 2 document sees [`LoadOutcome::Future`]
+/// and leaves it alone instead of saving over tabs it cannot read.
+pub const SCHEMA_VERSION: u64 = 2;
 /// History entries kept when a full save hits the storage quota.
 pub const HISTORY_QUOTA_KEEP: usize = 200;
+/// Tabs kept in the persisted session, matching the shell's cap.
+pub const MAX_TABS: usize = 200;
+
+/// One tab in the persisted session: its route (`url`, a hash route
+/// like `#/watch/…` in this shell), title, and pinned flag.
+/// `is_incognito` tabs exist only in memory; [`set_tab_state`]
+/// drops them, so a stored document never contains one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PersistedTab {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub is_pinned: bool,
+    pub is_incognito: bool,
+}
+
+/// The persisted multi-tab session: the tab list in display order
+/// and which tab is active. `active_tab_id` is `None` only when
+/// there are no tabs; sanitizing points a stale or incognito
+/// active id at the first remaining tab.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PersistedTabState {
+    pub tabs: Vec<PersistedTab>,
+    pub active_tab_id: Option<String>,
+}
+
+thread_local! {
+    /// Tab session from the last decoded document, replaced by
+    /// [`set_tab_state`] as the tab strip changes. [`AppData`]
+    /// holds no tabs, so like playlist items the session rides
+    /// along here between load and save; encoding an untouched
+    /// session writes the loaded one back unchanged.
+    static TAB_STATE: std::cell::RefCell<PersistedTabState> =
+        std::cell::RefCell::new(PersistedTabState::default());
+}
+
+/// The tab session to restore at startup: what the last [`decode`]
+/// read, or what [`set_tab_state`] last stored. Never contains
+/// incognito tabs.
+pub fn tab_state() -> PersistedTabState {
+    TAB_STATE.with(|state| state.borrow().clone())
+}
+
+/// Records the current tab strip for the next save. Incognito
+/// tabs are dropped here, not at encode time, so they are never
+/// held in the persistence slice at all; the rest is sanitized
+/// like the shell's session store (see the module docs).
+pub fn set_tab_state(state: PersistedTabState) {
+    let sanitized = sanitize_persisted_tab_state(state.tabs, state.active_tab_id.as_deref());
+    TAB_STATE.with(|slot| *slot.borrow_mut() = sanitized);
+}
+
+/// The shell sanitizer's rules, shared by load and save: incognito
+/// and malformed tabs (empty or overlong id/url, control
+/// characters in the url) drop out, duplicate ids keep the first,
+/// titles truncate, the list caps at [`MAX_TABS`], and a stale
+/// active id falls back to the first tab.
+fn sanitize_persisted_tab_state(
+    tabs: Vec<PersistedTab>,
+    active_tab_id: Option<&str>,
+) -> PersistedTabState {
+    let mut kept: Vec<PersistedTab> = Vec::new();
+    for mut tab in tabs {
+        if kept.len() >= MAX_TABS {
+            break;
+        }
+        if tab.is_incognito
+            || tab.id.is_empty()
+            || tab.id.len() > 128
+            || tab.url.is_empty()
+            || tab.url.len() > 4096
+            || tab.url.chars().any(char::is_control)
+            || kept.iter().any(|seen| seen.id == tab.id)
+        {
+            continue;
+        }
+        tab.title = tab.title.chars().take(500).collect();
+        kept.push(tab);
+    }
+    let active_tab_id = active_tab_id
+        .filter(|id| kept.iter().any(|tab| tab.id == *id))
+        .map(str::to_owned)
+        .or_else(|| kept.first().map(|tab| tab.id.clone()));
+    PersistedTabState {
+        tabs: kept,
+        active_tab_id,
+    }
+}
+
+fn tab_session_value() -> Value {
+    let state = tab_state();
+    json!({
+        "tabs": state.tabs.iter().map(|tab| json!({
+            "id": tab.id,
+            "url": tab.url,
+            "title": tab.title,
+            "isPinned": tab.is_pinned,
+        })).collect::<Vec<_>>(),
+        "activeTabId": state.active_tab_id,
+    })
+}
 
 /// What a stored document turned out to be.
 #[derive(Debug, PartialEq)]
@@ -123,6 +233,10 @@ fn document(data: &AppData, history_keep: Option<usize>) -> String {
             "isWatched": entry.is_watched,
         })).collect::<Vec<_>>(),
         "playlists": playlist_values(data),
+        // Written even when empty, so "all tabs closed" is a
+        // recorded state, not a legacy document missing the field.
+        // Never trimmed on quota retry, like settings.
+        "tabSession": tab_session_value(),
     })
     .to_string()
 }
@@ -132,6 +246,9 @@ fn document(data: &AppData, history_keep: Option<usize>) -> String {
 /// present with the wrong type is corruption, not a default:
 /// silently emptying it would let the next save erase the original.
 pub fn decode(raw: &str) -> LoadOutcome {
+    // A failed decode must not leave a previous session behind
+    // for the defaults' first save to write back.
+    TAB_STATE.with(|slot| *slot.borrow_mut() = PersistedTabState::default());
     let Ok(doc) = serde_json::from_str::<Value>(raw) else {
         return LoadOutcome::Corrupt;
     };
@@ -166,6 +283,52 @@ pub fn decode(raw: &str) -> LoadOutcome {
         Some(Value::String(id)) => id.as_str(),
         Some(_) => return LoadOutcome::Corrupt,
     };
+    // Tab session: absent in version 0/1 documents (empty tabs,
+    // migrated on the next save). The container fields follow the
+    // wrong-type-is-corruption rule; individual tab entries are
+    // sanitized instead, like the shell's store, so one malformed
+    // or incognito entry drops without losing the rest.
+    let tabs = match doc.get("tabSession") {
+        None => PersistedTabState::default(),
+        Some(Value::Object(session)) => {
+            let entries = match session.get("tabs") {
+                None => Vec::new(),
+                Some(Value::Array(entries)) => entries.clone(),
+                Some(_) => return LoadOutcome::Corrupt,
+            };
+            let active = match session.get("activeTabId") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(id)) => Some(id.as_str()),
+                Some(_) => return LoadOutcome::Corrupt,
+            };
+            let parsed = entries
+                .iter()
+                .filter_map(|entry| {
+                    Some(PersistedTab {
+                        id: entry.get("id")?.as_str()?.to_owned(),
+                        url: entry.get("url")?.as_str()?.to_owned(),
+                        title: entry
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        is_pinned: entry
+                            .get("isPinned")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        is_incognito: entry
+                            .get("isIncognito")
+                            .or_else(|| entry.get("incognito"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                })
+                .collect();
+            sanitize_persisted_tab_state(parsed, active)
+        }
+        Some(_) => return LoadOutcome::Corrupt,
+    };
+    TAB_STATE.with(|slot| *slot.borrow_mut() = tabs);
     // Keep each playlist's items for the next save; summaries
     // alone would drop them. First document per ID wins, matching
     // `playlists_from_values`.
@@ -359,6 +522,9 @@ mod tests {
             r#"{"history":{}}"#,
             r#"{"playlists":"oops"}"#,
             r#"{"activeProfileId":7}"#,
+            r#"{"tabSession":[]}"#,
+            r#"{"tabSession":{"tabs":"oops"}}"#,
+            r#"{"tabSession":{"tabs":[],"activeTabId":7}}"#,
         ] {
             assert_eq!(decode(raw), LoadOutcome::Corrupt, "{raw}");
         }
@@ -409,8 +575,158 @@ mod tests {
         assert!(saved["playlists"][0].get("videos").is_none());
     }
 
+    fn tab(id: &str, url: &str) -> PersistedTab {
+        PersistedTab {
+            id: id.into(),
+            url: url.into(),
+            title: format!("Tab {id}"),
+            is_pinned: false,
+            is_incognito: false,
+        }
+    }
+
+    #[test]
+    fn tab_session_round_trips_list_active_and_routes() {
+        let mut pinned = tab("a", "#/subscriptions");
+        pinned.is_pinned = true;
+        set_tab_state(PersistedTabState {
+            tabs: vec![pinned, tab("b", "#/watch/v1"), tab("c", "#/channel/UC1")],
+            active_tab_id: Some("b".into()),
+        });
+        let encoded = encode(&sample());
+        // A reload restores the same list, order, routes, active.
+        let LoadOutcome::Loaded(_) = decode(&encoded) else {
+            panic!("own document must decode");
+        };
+        let restored = tab_state();
+        assert_eq!(restored.active_tab_id.as_deref(), Some("b"));
+        assert_eq!(
+            restored
+                .tabs
+                .iter()
+                .map(|tab| (tab.id.as_str(), tab.url.as_str(), tab.is_pinned))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a", "#/subscriptions", true),
+                ("b", "#/watch/v1", false),
+                ("c", "#/channel/UC1", false),
+            ]
+        );
+        // Saving again without touching tabs keeps them.
+        let saved: Value = serde_json::from_str(&encode(&sample())).unwrap();
+        assert_eq!(saved["tabSession"]["activeTabId"], json!("b"));
+        assert_eq!(
+            saved["tabSession"]["tabs"][2]["url"],
+            json!("#/channel/UC1")
+        );
+    }
+
+    #[test]
+    fn incognito_tabs_never_reach_storage() {
+        let mut secret = tab("secret", "#/watch/private-video");
+        secret.is_incognito = true;
+        set_tab_state(PersistedTabState {
+            tabs: vec![tab("a", "#/"), secret],
+            // The incognito tab was active; the fallback is the
+            // first restorable tab, never the dropped one.
+            active_tab_id: Some("secret".into()),
+        });
+        assert_eq!(tab_state().tabs.len(), 1);
+        assert_eq!(tab_state().active_tab_id.as_deref(), Some("a"));
+        let encoded = encode(&sample());
+        assert!(!encoded.contains("secret"), "{encoded}");
+        assert!(!encoded.contains("private-video"), "{encoded}");
+        // Even a document written by something else with an
+        // incognito tab in it restores without that tab, and the
+        // next save does not write it back.
+        let raw = json!({
+            "version": SCHEMA_VERSION,
+            "tabSession": {
+                "tabs": [
+                    {"id": "x", "url": "#/watch/hidden", "isIncognito": true},
+                    {"id": "y", "url": "#/history"},
+                ],
+                "activeTabId": "x",
+            },
+        })
+        .to_string();
+        let LoadOutcome::Loaded(loaded) = decode(&raw) else {
+            panic!("document must decode");
+        };
+        assert_eq!(tab_state().tabs.len(), 1);
+        assert_eq!(tab_state().active_tab_id.as_deref(), Some("y"));
+        assert!(!encode(&loaded).contains("hidden"));
+    }
+
+    #[test]
+    fn version_1_document_migrates_with_empty_tabs() {
+        let raw = json!({
+            "version": 1,
+            "settings": {"volume": 42},
+            "history": [],
+        })
+        .to_string();
+        let LoadOutcome::Loaded(loaded) = decode(&raw) else {
+            panic!("version 1 document must decode");
+        };
+        assert_eq!(loaded.setting("volume"), Some(&json!(42)));
+        assert_eq!(tab_state(), PersistedTabState::default());
+        let rewritten: Value = serde_json::from_str(&encode(&loaded)).unwrap();
+        assert_eq!(rewritten["version"], json!(SCHEMA_VERSION));
+        assert_eq!(rewritten["tabSession"]["tabs"], json!([]));
+        assert_eq!(rewritten["tabSession"]["activeTabId"], Value::Null);
+    }
+
+    #[test]
+    fn stored_tab_session_is_sanitized_on_load() {
+        let raw = json!({
+            "version": SCHEMA_VERSION,
+            "tabSession": {
+                "tabs": [
+                    {"id": "a", "url": "#/", "title": "Home"},
+                    {"id": "a", "url": "#/watch/dup"},
+                    {"id": "", "url": "#/watch/no-id"},
+                    {"id": "b", "url": ""},
+                    {"id": "c", "url": "#/watch/\u{7}bell"},
+                    "junk",
+                    {"id": "d", "url": "#/trending"},
+                ],
+                "activeTabId": "gone",
+            },
+        })
+        .to_string();
+        let LoadOutcome::Loaded(_) = decode(&raw) else {
+            panic!("document must decode");
+        };
+        let restored = tab_state();
+        assert_eq!(
+            restored
+                .tabs
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "d"]
+        );
+        assert_eq!(restored.tabs[0].url, "#/");
+        // Stale active id falls back to the first tab.
+        assert_eq!(restored.active_tab_id.as_deref(), Some("a"));
+        // The cap matches the shell's, on save as on load.
+        set_tab_state(PersistedTabState {
+            tabs: (0..MAX_TABS + 5)
+                .map(|index| tab(&format!("t{index}"), "#/"))
+                .collect(),
+            active_tab_id: None,
+        });
+        assert_eq!(tab_state().tabs.len(), MAX_TABS);
+        assert_eq!(tab_state().active_tab_id.as_deref(), Some("t0"));
+    }
+
     #[test]
     fn trimmed_save_keeps_newest_history_and_all_settings() {
+        set_tab_state(PersistedTabState {
+            tabs: vec![tab("a", "#/watch/v1")],
+            active_tab_id: Some("a".into()),
+        });
         let mut data = sample();
         data.history = (0..HISTORY_QUOTA_KEEP + 50)
             .map(|index| crate::screens::library::HistoryEntry {
@@ -432,5 +748,7 @@ mod tests {
         );
         assert!(loaded.is_subscribed("UC1"));
         assert_eq!(loaded.setting("volume"), Some(&json!(80)));
+        // Tabs are not trimmed either.
+        assert_eq!(tab_state().active_tab_id.as_deref(), Some("a"));
     }
 }

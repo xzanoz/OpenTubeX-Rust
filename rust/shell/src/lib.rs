@@ -370,21 +370,56 @@ fn innertube_client_version(state: tauri::State<'_, AppState>) -> Result<Option<
         .map_err(|e| e.to_string())
 }
 
+/// Script that publishes the version to one renderer as
+/// `window.innertubeClientVersion` (the setting name the web crate
+/// resolves) and announces it as an `innertube-client-version`
+/// `CustomEvent` for a renderer that loaded before injection. The
+/// value goes through JSON quoting, never raw interpolation, and
+/// `null` means no session version yet, never an invented one.
+fn innertube_injection_script(version: Option<&str>) -> String {
+    let value = serde_json::to_string(&version).unwrap_or_else(|_| "null".to_string());
+    format!(
+        "Object.defineProperty(window,\"innertubeClientVersion\",\
+         {{value:{value},configurable:true}});\
+         window.dispatchEvent(new CustomEvent(\"innertube-client-version\",\
+         {{detail:{value}}}));"
+    )
+}
+
+/// Pushes the version into every open window by `eval` (no
+/// capability entry needed, so nothing is widened to accept-all)
+/// and as a targeted `innertube-client-version` event per label.
+fn inject_innertube_client_version(app: &tauri::AppHandle, version: Option<&str>) {
+    use tauri::{Emitter, Manager};
+    let script = innertube_injection_script(version);
+    for (label, window) in app.webview_windows() {
+        let _ = window.eval(script.clone());
+        let _ = app.emit_to(label, "innertube-client-version", version);
+    }
+}
+
 /// Bridge injection point: the session that created the Innertube
 /// context (`getContext().client.clientVersion`) stores its version
 /// here once, validated, so renderer and proxy read the same value
-/// instead of each carrying their own copy. Returns the stored value.
+/// instead of each carrying their own copy. Every open window is
+/// injected immediately; windows opened later get it from their
+/// initialization script and the page-load hook. Returns the
+/// stored value.
 #[tauri::command]
 fn innertube_set_client_version(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     version: String,
 ) -> Result<String, String> {
     let version = validate_client_version(&version)?;
-    let mut slot = state
-        .innertube_client_version
-        .lock()
-        .map_err(|e| e.to_string())?;
-    *slot = Some(version.clone());
+    {
+        let mut slot = state
+            .innertube_client_version
+            .lock()
+            .map_err(|e| e.to_string())?;
+        *slot = Some(version.clone());
+    }
+    inject_innertube_client_version(&app, Some(&version));
     Ok(version)
 }
 
@@ -1433,11 +1468,16 @@ fn notify_download_finished(app: &tauri::AppHandle, job: &DownloadJob) {
 // `src/main/tabs/TabSessionStore.js` and `setMenu` in
 // `src/main/index.js` (see `parity_audit`):
 //
-// - Tabs live in the renderer (one webview, routes as tabs); the
-//   shell persists the renderer's tab list so a relaunch can
-//   restore it, like TabSessionStore. Incognito tabs are never
-//   written to disk. Startup behavior (load all / last active /
-//   landing page) stays a renderer decision on the loaded list.
+// - Tabs live in the renderer (routes as tabs); the shell persists
+//   each window's tab list separately (`tab-session.json` for
+//   `main`, `tab-session-window-<n>.json` after that) so real
+//   multi-window use cannot clobber another window's session, and
+//   a relaunch restores it like TabSessionStore. Incognito tabs
+//   are never written to disk. Startup behavior (load all / last
+//   active / landing page) stays a renderer decision on the
+//   loaded list. `window_open`/`window_list`/`window_focus`/
+//   `window_close` are the shell side of multi-tab: one real
+//   webview window per tab host, app hash routes only.
 // - The menu is built from `parity_audit::menu_spec()` with the
 //   default shortcut accelerators. Window actions (minimize,
 //   close, fullscreen, zoom, new window, devtools in debug) run
@@ -1529,22 +1569,49 @@ fn sanitize_tab_session(value: &Value) -> Option<Value> {
     }))
 }
 
-fn tab_session_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("tab-session.json")
+/// Window labels the shell itself creates: the configured `main`
+/// plus `window-<n>` from the menu and `window_open`. Anything
+/// else is not a shell window and is rejected, so a label can
+/// never become a path or an arbitrary event target.
+fn valid_window_label(label: &str) -> bool {
+    label == "main"
+        || label
+            .strip_prefix("window-")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Saves the renderer's tab session for restore on relaunch.
+/// One session file per window; `main` keeps the original name so
+/// sessions saved before multi-window still restore.
+fn tab_session_path(data_dir: &Path, label: &str) -> Option<PathBuf> {
+    if !valid_window_label(label) {
+        return None;
+    }
+    Some(data_dir.join(if label == "main" {
+        "tab-session.json".to_string()
+    } else {
+        format!("tab-session-{label}.json")
+    }))
+}
+
+/// Saves the calling window's tab session for restore on relaunch.
 /// Returns whether a session was stored; a session with no
 /// restorable tab clears the saved one instead of keeping a
 /// stale list. The renderer calls this as tabs change.
 #[tauri::command]
-fn tab_session_save(state: tauri::State<'_, AppState>, session: Value) -> Result<bool, String> {
-    let path = tab_session_path(&state.data_dir);
+fn tab_session_save(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    session: Value,
+) -> Result<bool, String> {
+    let path = tab_session_path(&state.data_dir, window.label())
+        .ok_or_else(|| format!("unknown window label {:?}", window.label()))?;
     match sanitize_tab_session(&session) {
         Some(session) => {
             // Write-then-rename, like window state: a crash
-            // mid-write keeps the previous session.
-            let tmp = state.data_dir.join("tab-session.json.tmp");
+            // mid-write keeps the previous session. The tmp name
+            // is per window, so two windows saving at once do not
+            // rename each other's file.
+            let tmp = path.with_extension("json.tmp");
             std::fs::write(&tmp, session.to_string()).map_err(|e| e.to_string())?;
             std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
             Ok(true)
@@ -1556,22 +1623,177 @@ fn tab_session_save(state: tauri::State<'_, AppState>, session: Value) -> Result
     }
 }
 
-/// The saved tab session for startup restore, or `null` when
-/// none was saved or the file is corrupt. The renderer applies
-/// its startup-behavior setting to the returned list.
+/// The calling window's saved tab session for startup restore, or
+/// `null` when none was saved or the file is corrupt. The
+/// renderer applies its startup-behavior setting to the list.
 #[tauri::command]
-fn tab_session_load(state: tauri::State<'_, AppState>) -> Option<Value> {
-    let text = std::fs::read_to_string(tab_session_path(&state.data_dir)).ok()?;
+fn tab_session_load(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Option<Value> {
+    let text = std::fs::read_to_string(tab_session_path(&state.data_dir, window.label())?).ok()?;
     sanitize_tab_session(&serde_json::from_str(&text).ok()?)
 }
 
-/// Drops the saved tab session. Returns whether one existed.
+/// Drops the calling window's saved tab session. Returns whether
+/// one existed.
 #[tauri::command]
-fn tab_session_clear(state: tauri::State<'_, AppState>) -> Result<bool, String> {
-    match std::fs::remove_file(tab_session_path(&state.data_dir)) {
+fn tab_session_clear(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    let path = tab_session_path(&state.data_dir, window.label())
+        .ok_or_else(|| format!("unknown window label {:?}", window.label()))?;
+    match std::fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Most windows (tab hosts) at once; past this `window_open`
+/// refuses instead of piling up webviews.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_WINDOWS: usize = 20;
+
+/// The app page a new window may open: the landing page, or one
+/// hash route (`#/watch?v=...`, the renderer's own tab urls).
+/// External URLs, schemes, and path escapes are rejected; this is
+/// not a general-purpose browser window.
+fn validate_window_route(url: Option<&str>) -> Result<String, String> {
+    let Some(url) = url.map(str::trim).filter(|url| !url.is_empty()) else {
+        return Ok("index.html".to_string());
+    };
+    let allowed = url.len() <= 4096
+        && url.starts_with("#/")
+        && !url.contains("..")
+        && url.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'#' | b'/' | b'?' | b'=' | b'&' | b'%' | b'.' | b'_' | b'~' | b'+' | b'-'
+                )
+        });
+    if allowed {
+        Ok(format!("index.html{url}"))
+    } else {
+        Err(format!("window route must be an app hash route: {url:?}"))
+    }
+}
+
+/// Opens one real webview window on an app route, injected with
+/// the current Innertube client version before its page loads.
+/// Returns the new window's label.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn open_app_window(app: &tauri::AppHandle, route: &str) -> Result<String, String> {
+    use tauri::Manager;
+    if app.webview_windows().len() >= MAX_WINDOWS {
+        return Err(format!("too many open windows (limit {MAX_WINDOWS})"));
+    }
+    let state = app.state::<AppState>();
+    let label = format!(
+        "window-{}",
+        state.next_window_id.fetch_add(1, Ordering::Relaxed) + 1
+    );
+    let version = state
+        .innertube_client_version
+        .lock()
+        .map(|slot| slot.clone())
+        .unwrap_or_default();
+    let window =
+        tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App(route.into()))
+            .title("OpenTubeX")
+            .inner_size(1280.0, 800.0)
+            .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
+            .initialization_script(innertube_injection_script(version.as_deref()))
+            .build()
+            .map_err(|e| e.to_string())?;
+    let _ = window.set_focus();
+    Ok(label)
+}
+
+/// Opens a new tab-host window, optionally on a hash route such
+/// as `#/watch?v=...`. Desktop only; mobile has the one window.
+#[tauri::command]
+fn window_open(app: tauri::AppHandle, url: Option<String>) -> Result<Value, String> {
+    let route = validate_window_route(url.as_deref())?;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let label = open_app_window(&app, &route)?;
+        Ok(serde_json::json!({"label": label}))
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (&app, &route);
+        Err("multiple windows are desktop-only".to_string())
+    }
+}
+
+/// Every open window as `{label, title, focused}`, label order.
+#[tauri::command]
+fn window_list(app: tauri::AppHandle) -> Vec<Value> {
+    use tauri::Manager;
+    let mut windows: Vec<Value> = app
+        .webview_windows()
+        .values()
+        .map(|window| {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let focused = window.is_focused().unwrap_or(false);
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let focused = false;
+            serde_json::json!({
+                "label": window.label(),
+                "title": window.title().unwrap_or_default(),
+                "focused": focused,
+            })
+        })
+        .collect();
+    windows.sort_by(|a, b| a["label"].as_str().cmp(&b["label"].as_str()));
+    windows
+}
+
+fn shell_window(app: &tauri::AppHandle, label: &str) -> Result<tauri::WebviewWindow, String> {
+    use tauri::Manager;
+    if !valid_window_label(label) {
+        return Err(format!("unknown window label {label:?}"));
+    }
+    app.get_webview_window(label)
+        .ok_or_else(|| format!("no open window {label:?}"))
+}
+
+/// Brings one open window to the front. Unknown labels are an
+/// error, never a pretend success.
+#[tauri::command]
+fn window_focus(app: tauri::AppHandle, label: String) -> Result<bool, String> {
+    let window = shell_window(&app, &label)?;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = window.unminimize();
+        let _ = window.show();
+        window.set_focus().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = window;
+        Err("multiple windows are desktop-only".to_string())
+    }
+}
+
+/// Closes one open window; its saved tab session stays for
+/// restore. Unknown labels are an error.
+#[tauri::command]
+fn window_close(app: tauri::AppHandle, label: String) -> Result<bool, String> {
+    let window = shell_window(&app, &label)?;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        window.close().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = window;
+        Err("multiple windows are desktop-only".to_string())
     }
 }
 
@@ -1670,23 +1892,16 @@ fn handle_menu_event(app: &tauri::AppHandle, id: &str) {
     if !parity_audit::menu_spec().iter().any(|spec| spec.id == id) {
         return;
     }
-    let window = app.get_webview_window("main");
+    // Menu actions belong to the focused window (its tab strip),
+    // falling back to `main`; never broadcast to every window.
+    let window = app
+        .webview_windows()
+        .into_values()
+        .find(|window| window.is_focused().unwrap_or(false))
+        .or_else(|| app.get_webview_window("main"));
     match id {
         "new-window" => {
-            let state = app.state::<AppState>();
-            let label = format!(
-                "window-{}",
-                state.next_window_id.fetch_add(1, Ordering::Relaxed) + 1
-            );
-            let _ = tauri::WebviewWindowBuilder::new(
-                app,
-                label,
-                tauri::WebviewUrl::App("index.html".into()),
-            )
-            .title("OpenTubeX")
-            .inner_size(1280.0, 800.0)
-            .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
-            .build();
+            let _ = open_app_window(app, "index.html");
         }
         "minimize" => {
             if let Some(window) = window {
@@ -1728,7 +1943,9 @@ fn handle_menu_event(app: &tauri::AppHandle, id: &str) {
             }
         }
         _ => {
-            let _ = app.emit("app-menu", id);
+            if let Some(window) = window {
+                let _ = app.emit_to(window.label(), "app-menu", id);
+            }
         }
     }
 }
@@ -1751,14 +1968,15 @@ pub fn run() {
             use tauri::{Emitter, Manager};
             let handle = slot.lock().ok().and_then(|slot| slot.clone());
             if let Some(handle) = handle {
-                if let Some(window) = handle.get_webview_window("main") {
+                if args.iter().any(|arg| arg == "--new-window") {
+                    let _ = open_app_window(&handle, "index.html");
+                } else if let Some(window) = handle.get_webview_window("main") {
                     let _ = window.unminimize();
                     let _ = window.show();
                     let _ = window.set_focus();
                 }
-                // `--new-window` and deep-link URLs ride along for
-                // the renderer; the shell has one window for now.
-                let _ = handle.emit("second-instance", args);
+                // Deep-link URLs ride along for the main renderer.
+                let _ = handle.emit_to("main", "second-instance", args);
             }
         });
         if !proceed {
@@ -1767,7 +1985,23 @@ pub fn run() {
     }
     let event_state_dir = Arc::clone(&state_dir);
     let last_window_save: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-    let builder = tauri::Builder::default().plugin(tauri_plugin_notification::init());
+    // Every page load (the configured main window included, which
+    // cannot take an initialization script) is injected with the
+    // current client version; `innertube_set_client_version`
+    // re-injects live windows when the session value arrives.
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .on_page_load(|webview, _payload| {
+            use tauri::Manager;
+            if let Some(state) = webview.app_handle().try_state::<AppState>() {
+                let version = state
+                    .innertube_client_version
+                    .lock()
+                    .map(|slot| slot.clone())
+                    .unwrap_or_default();
+                let _ = webview.eval(innertube_injection_script(version.as_deref()));
+            }
+        });
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder.on_menu_event(|app, event| {
         handle_menu_event(app, event.id().as_ref());
@@ -1853,6 +2087,10 @@ pub fn run() {
             tab_session_save,
             tab_session_load,
             tab_session_clear,
+            window_open,
+            window_list,
+            window_focus,
+            window_close,
             ytdlp::ytdlp_download_start,
             ytdlp::ytdlp_download_list,
             ytdlp::ytdlp_download_cancel,
@@ -2013,6 +2251,51 @@ mod tests {
             session["tabs"].as_array().map(Vec::len),
             Some(MAX_SESSION_TABS)
         );
+    }
+
+    #[test]
+    fn innertube_injection_is_quoted_and_null_when_unset() {
+        let script = innertube_injection_script(Some("2.20261223.01.00"));
+        assert!(script.contains("window,\"innertubeClientVersion\""));
+        assert!(script.contains("value:\"2.20261223.01.00\""));
+        assert!(innertube_injection_script(None).contains("value:null"));
+    }
+
+    #[test]
+    fn tab_sessions_are_per_window() {
+        let dir = Path::new("/data");
+        assert_eq!(
+            tab_session_path(dir, "main"),
+            Some(dir.join("tab-session.json"))
+        );
+        assert_eq!(
+            tab_session_path(dir, "window-3"),
+            Some(dir.join("tab-session-window-3.json"))
+        );
+        for bad in ["", "window-", "window-x", "../etc", "main-1"] {
+            assert_eq!(tab_session_path(dir, bad), None, "{bad}");
+            assert!(!valid_window_label(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn window_open_only_takes_app_hash_routes() {
+        assert_eq!(validate_window_route(None).unwrap(), "index.html");
+        assert_eq!(validate_window_route(Some("")).unwrap(), "index.html");
+        assert_eq!(
+            validate_window_route(Some("#/watch?v=abc-1_2")).unwrap(),
+            "index.html#/watch?v=abc-1_2"
+        );
+        for bad in [
+            "https://example.com",
+            "//example.com",
+            "javascript:alert(1)",
+            "#/../secret",
+            "#/watch v=1",
+            "index.html",
+        ] {
+            assert!(validate_window_route(Some(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

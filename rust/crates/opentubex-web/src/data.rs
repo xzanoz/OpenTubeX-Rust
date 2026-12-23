@@ -1588,9 +1588,12 @@ pub fn innertube_request_for_route(
 /// The Innertube session from the settings carrier
 /// (`innertubeClientVersion` and friends). Always `Some`: the
 /// client version resolves through [`innertube_client_version`]
-/// (setting, then the pinned youtubei.js default), so the local
-/// backend exists even before the shell/bridge injects a session,
-/// exactly like youtubei.js starting from its `Constants`. A
+/// (setting, then the pinned youtubei.js default), so a context
+/// can be built even before the shell/bridge injects a session,
+/// exactly like youtubei.js starting from its `Constants`;
+/// [`route_backend_plan`] still keeps the local backend out of
+/// the plan until that injection shows up as a valid
+/// `innertubeClientVersion`. A
 /// shell/bridge that holds a live session version passes it to
 /// [`innertube_client_version`] as the injected source when it
 /// builds its context. Client name, `hl`, and `gl` default to
@@ -1619,12 +1622,19 @@ pub fn innertube_context_from_settings(data: &AppData) -> Option<InnertubeContex
 /// Backends to try for one route, in order: [`api_order`] with
 /// the local API supported only where it can actually answer —
 /// the route is one [`innertube_request_for_route`] builds a
-/// request for (watch, search); the client version always
-/// resolves ([`innertube_client_version`]), so no injected
-/// session is required first. Every other route keeps the
-/// Invidious path, whatever the preference says.
+/// request for (watch, search) and a shell/bridge transport is
+/// present, which the carrier signals with a valid
+/// `innertubeClientVersion`. Without that signal this is a plain
+/// browser, where a direct Innertube POST to youtube.com is
+/// cross-origin with custom headers and fails CORS, so the plan
+/// is Invidious only instead of paying that failure before (or
+/// after) the fallback. Every other route keeps the Invidious
+/// path, whatever the preference says.
 pub fn route_backend_plan(data: &AppData, route: &Route) -> Vec<Backend> {
-    let supports_local = matches!(route, Route::Watch { .. } | Route::Search { .. });
+    let shell_transport =
+        valid_innertube_client_version(data.setting_str("innertubeClientVersion", "")).is_some();
+    let supports_local =
+        shell_transport && matches!(route, Route::Watch { .. } | Route::Search { .. });
     api_order(data, supports_local)
 }
 
@@ -3057,19 +3067,22 @@ mod tests {
         };
         let mut data = AppData::default();
         // No session injected: the pinned youtubei.js version
-        // still builds a context, and watch/search plan the local
-        // backend first, the JS default preference.
+        // still builds a context, but watch/search plan Invidious
+        // only, because a plain browser cannot reach Innertube
+        // cross-origin (see the dedicated plan test below).
         let context = innertube_context_from_settings(&data).unwrap();
         assert_eq!(context.client_version, PINNED_INNERTUBE_CLIENT_VERSION);
         assert_eq!(context.visitor_data, None);
-        assert_eq!(route_backend_plan(&data, &watch), [Backend::Local]);
-        assert_eq!(route_backend_plan(&data, &search), [Backend::Local]);
+        assert_eq!(route_backend_plan(&data, &watch), [Backend::Invidious]);
+        assert_eq!(route_backend_plan(&data, &search), [Backend::Invidious]);
         // An invalid carrier value resolves to the pinned version
-        // instead of reaching a request.
+        // instead of reaching a request, and is not a shell
+        // transport signal either.
         data.settings
             .insert("innertubeClientVersion".into(), json!("latest"));
         let context = innertube_context_from_settings(&data).unwrap();
         assert_eq!(context.client_version, PINNED_INNERTUBE_CLIENT_VERSION);
+        assert_eq!(route_backend_plan(&data, &watch), [Backend::Invidious]);
 
         data.settings
             .insert("innertubeClientVersion".into(), json!("2.20261223.01.00"));
@@ -3104,6 +3117,46 @@ mod tests {
         // The document dispatch refuses routes without a folder.
         assert!(innertube_document_for_route(&Route::History, &json!({})).is_err());
         assert!(innertube_document_for_route(&search, &json!({})).is_ok());
+    }
+
+    #[test]
+    fn route_plan_skips_innertube_without_a_shell_transport() {
+        let watch = Route::Watch { id: "v1".into() };
+        let search = Route::Search {
+            query: "lofi".into(),
+        };
+        // Plain browser: no shell/bridge `innertubeClientVersion`,
+        // so even a local preference with fallback allowed plans
+        // Invidious only. Innertube never gets tried first (or as
+        // the fallback) just to fail CORS against youtube.com.
+        let mut data = AppData::default();
+        data.settings
+            .insert("backendPreference".into(), json!("local"));
+        data.settings.insert("backendFallback".into(), json!(true));
+        assert_eq!(route_backend_plan(&data, &watch), [Backend::Invidious]);
+        assert_eq!(route_backend_plan(&data, &search), [Backend::Invidious]);
+        // An invalid carrier value is no transport signal either.
+        data.settings
+            .insert("innertubeClientVersion".into(), json!("latest"));
+        assert_eq!(route_backend_plan(&data, &watch), [Backend::Invidious]);
+
+        // Shell/bridge present: the preference order applies
+        // again, local first by default and Invidious first when
+        // preferred, the other side only with fallback allowed.
+        data.settings
+            .insert("innertubeClientVersion".into(), json!("2.20261223.01.00"));
+        assert_eq!(
+            route_backend_plan(&data, &watch),
+            [Backend::Local, Backend::Invidious]
+        );
+        data.settings
+            .insert("backendPreference".into(), json!("invidious"));
+        assert_eq!(
+            route_backend_plan(&data, &search),
+            [Backend::Invidious, Backend::Local]
+        );
+        data.settings.insert("backendFallback".into(), json!(false));
+        assert_eq!(route_backend_plan(&data, &watch), [Backend::Invidious]);
     }
 
     #[test]

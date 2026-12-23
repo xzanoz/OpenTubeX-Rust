@@ -12,12 +12,17 @@
 //! Invidious instance (`defaultInvidiousInstance` setting),
 //! retrying once on the other backend only when
 //! `backendFallback` allows it (`requestWithFallback` in the
-//! JavaScript). Innertube goes out as a web `fetch` POST with
-//! credentials omitted, like `localApiFetch`'s web branch: a
-//! plain browser origin cannot read youtube.com answers without
-//! the browser extension (CORS), and the Tauri shell has no
-//! Innertube command yet, so that failure is named in the error
-//! instead of hidden. Invidious goes through
+//! JavaScript). Innertube for watch/search goes through the
+//! Tauri shell's `innertube_fetch` command when the shell is
+//! present (endpoint, body, and session API key from
+//! [`crate::data::innertube_request_for_route`]); without a
+//! shell it goes out as a web `fetch` POST with credentials
+//! omitted, like `localApiFetch`'s web branch: a plain browser
+//! origin cannot read youtube.com answers without the browser
+//! extension (CORS), so that failure is named in the error
+//! instead of hidden, and either failure falls back to the
+//! next backend in the plan when the plan allows it.
+//! Invidious goes through
 //! the Tauri shell's allowlisted `invidious_get` command when
 //! running in Tauri (its allowlist covers search, channels,
 //! playlists, and videos), otherwise with web `fetch` against
@@ -62,18 +67,26 @@
 //! say they are unavailable in this shell. Watch also mounts the
 //! JS player bridge into `#player-bridge` (see
 //! `mount_player_bridge`); commands sent before the player attaches
-//! queue and flush in order. In the Tauri shell the current
-//! destination is also persisted as a one-tab session through
-//! `tab_session_load`/`tab_session_save`/`tab_session_clear`
-//! (restored at startup per `startupBehavior`, saved on route
-//! change) and `app-menu` events map to renderer actions; both
-//! are no-ops on the plain web.
+//! queue and flush in order. The tab bar holds every open tab
+//! in renderer state (add, close, and switch from the bar or
+//! the `app-menu` new/close/next/previous/reopen ids); in the
+//! Tauri shell that state is also persisted as the tab session
+//! through `tab_session_load`/`tab_session_save`/
+//! `tab_session_clear` (restored at startup per
+//! `startupBehavior`, saved whenever tabs change) and
+//! `app-menu` events map to renderer actions. On the plain
+//! web tabs still work in memory; only persistence and the
+//! menu are no-ops there.
 
 use leptos::prelude::*;
 use serde_json::{json, Value};
 
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::data::comments_first_page_url;
+#[cfg(target_arch = "wasm32")]
+use crate::data::innertube_document_for_route;
+#[cfg(any(target_arch = "wasm32", test))]
+use crate::data::innertube_request_for_route;
 #[cfg(target_arch = "wasm32")]
 use crate::data::merge_route_documents;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -88,8 +101,6 @@ use crate::data::{
     page_items, paged_route_url, parse_route, route_backend_plan, AppData, Backend,
     InnertubeContext, Route,
 };
-#[cfg(target_arch = "wasm32")]
-use crate::data::{innertube_document_for_route, innertube_request_for_route};
 use crate::screens::extra::{
     cast_protocols, channel_search_results_from_value, community_page_from_value, date_key,
     downloads_from_value, normalize_hashtag, normalize_timestamp_notes, select_dlna_source,
@@ -230,66 +241,242 @@ pub fn hash_for_destination(destination: &Destination) -> String {
     }
 }
 
-/// The tab session this renderer persists through the shell's
-/// `tab_session_save`: one tab (`main`) holding the current
-/// destination's hash, because this shell renders a single
-/// destination, not a tab strip yet. `None` for an unknown hash,
-/// which is never worth restoring.
-fn tab_session_value(destination: &Destination) -> Option<Value> {
-    if matches!(destination, Destination::Unknown(_)) {
+/// One open tab: a stable id plus the destination it shows.
+/// The active tab's destination is also the shell's current
+/// destination; inactive tabs keep theirs for switching back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TabState {
+    id: String,
+    destination: Destination,
+}
+
+/// Tab bar label for a destination: the nav label where one
+/// exists, otherwise the route's own subject (search query,
+/// video/channel/playlist id), so tabs stay tellable apart
+/// before any document loads.
+fn tab_title(destination: &Destination) -> String {
+    if let Some((label, _)) = NAV_ITEMS.iter().find(|(_, target)| target == destination) {
+        return (*label).to_owned();
+    }
+    match destination {
+        Destination::Route(Route::Search { query }) => format!("Search: {query}"),
+        Destination::Route(Route::Watch { id }) => format!("Watch {id}"),
+        Destination::Route(Route::Channel { id, .. }) => format!("Channel {id}"),
+        Destination::Route(Route::Playlist { id }) => format!("Playlist {id}"),
+        Destination::Route(Route::Hashtag { tag }) => format!("#{tag}"),
+        Destination::Route(Route::Post { id }) => format!("Post {id}"),
+        Destination::Route(Route::RemovedVideos) => "Removed videos".to_owned(),
+        Destination::Route(Route::Default) => "Home".to_owned(),
+        Destination::Route(_) => "OpenTubeX".to_owned(),
+        Destination::About => "About".to_owned(),
+        Destination::Downloads => "Downloads".to_owned(),
+        Destination::Unknown(hash) => hash.clone(),
+    }
+}
+
+/// A fresh tab id no open or closed tab already uses.
+fn fresh_tab_id(tabs: &[TabState], closed: &[TabState]) -> String {
+    let mut number = tabs.len() + closed.len() + 1;
+    loop {
+        let id = format!("tab-{number}");
+        if !tabs.iter().chain(closed).any(|tab| tab.id == id) {
+            return id;
+        }
+        number += 1;
+    }
+}
+
+/// Opens `destination` as a new tab at the end and returns its
+/// id. The caller makes it active.
+fn open_tab(tabs: &mut Vec<TabState>, closed: &[TabState], destination: Destination) -> String {
+    let id = fresh_tab_id(tabs, closed);
+    tabs.push(TabState {
+        id: id.clone(),
+        destination,
+    });
+    id
+}
+
+/// Closes tab `id`, pushing it onto `closed` for reopen.
+/// Returns the destination to show when the closed tab was
+/// active (the neighbor that took its place, or the previous
+/// tab at the end), `None` when the active tab is untouched.
+/// Closing the last tab replaces it with a fresh Home tab,
+/// like the Electron tab service, and still records the
+/// closed one.
+fn close_tab(
+    tabs: &mut Vec<TabState>,
+    closed: &mut Vec<TabState>,
+    active: &str,
+    id: &str,
+) -> Option<(String, Destination)> {
+    let index = tabs.iter().position(|tab| tab.id == id)?;
+    let tab = tabs.remove(index);
+    if !matches!(tab.destination, Destination::Unknown(_)) {
+        closed.push(tab);
+        // The shell keeps at most 50 closed tabs.
+        if closed.len() > 50 {
+            closed.remove(0);
+        }
+    }
+    if tabs.is_empty() {
+        let home = Destination::Route(Route::Home);
+        let new_id = open_tab(tabs, closed, home.clone());
+        return Some((new_id, home));
+    }
+    if active != id {
         return None;
     }
-    let title = NAV_ITEMS
+    let next = &tabs[index.min(tabs.len() - 1)];
+    Some((next.id.clone(), next.destination.clone()))
+}
+
+/// The tab after (`forward`) or before the active one,
+/// wrapping at both ends; `None` with fewer than two tabs.
+fn cycle_tab<'a>(tabs: &'a [TabState], active: &str, forward: bool) -> Option<&'a TabState> {
+    if tabs.len() < 2 {
+        return None;
+    }
+    let index = tabs.iter().position(|tab| tab.id == active)?;
+    let next = if forward {
+        (index + 1) % tabs.len()
+    } else {
+        (index + tabs.len() - 1) % tabs.len()
+    };
+    Some(&tabs[next])
+}
+
+/// One tab as the shell session stores it.
+fn tab_session_entry(tab: &TabState) -> Value {
+    json!({
+        "id": tab.id,
+        "url": hash_for_destination(&tab.destination),
+        "title": tab_title(&tab.destination),
+        "isPinned": false,
+    })
+}
+
+/// The tab session this renderer persists through the shell's
+/// `tab_session_save`: every open tab, the active id, and the
+/// closed stack. Unknown-hash tabs are never worth restoring
+/// and are dropped; when the active tab is one of those, the
+/// first saved tab becomes active in the session. `None` when
+/// no tab can be saved at all.
+fn tabs_session_value(tabs: &[TabState], active: &str, closed: &[TabState]) -> Option<Value> {
+    let saved: Vec<&TabState> = tabs
         .iter()
-        .find(|(_, target)| target == destination)
-        .map(|(label, _)| *label)
-        .unwrap_or_default();
+        .filter(|tab| !matches!(tab.destination, Destination::Unknown(_)))
+        .collect();
+    let first = saved.first()?;
+    let active_id = if saved.iter().any(|tab| tab.id == active) {
+        active
+    } else {
+        first.id.as_str()
+    };
     Some(json!({
-        "tabs": [{
-            "id": "main",
-            "url": hash_for_destination(destination),
-            "title": title,
-            "isPinned": false,
-        }],
-        "activeTabId": "main",
-        "closedTabs": [],
+        "tabs": saved.iter().map(|tab| tab_session_entry(tab)).collect::<Vec<_>>(),
+        "activeTabId": active_id,
+        "closedTabs": closed
+            .iter()
+            .filter(|tab| !matches!(tab.destination, Destination::Unknown(_)))
+            .map(tab_session_entry)
+            .collect::<Vec<_>>(),
     }))
 }
 
-/// The destination a saved tab session restores: the active tab's
-/// url (hash or bare route path), falling back to the first
-/// restorable tab when `activeTabId` is stale. Incognito tabs and
-/// urls no route matches (external links, junk) never restore,
-/// matching the shell's own sanitizer.
-fn destination_from_tab_session(session: &Value) -> Option<Destination> {
-    let tabs = session.get("tabs")?.as_array()?;
-    let restorable = |tab: &Value| {
+/// Tabs from one session list (`tabs` or `closedTabs`):
+/// incognito tabs and urls no route matches (external links,
+/// junk) never restore, matching the shell's own sanitizer,
+/// and duplicate ids keep the first tab only.
+fn tabs_from_session_list(list: Option<&Value>) -> Vec<TabState> {
+    let mut tabs: Vec<TabState> = Vec::new();
+    for tab in list.and_then(Value::as_array).into_iter().flatten() {
         let incognito = tab
             .get("isIncognito")
             .or_else(|| tab.get("incognito"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if incognito {
-            return None;
+            continue;
         }
-        match destination_from_hash(tab.get("url")?.as_str()?) {
-            Destination::Unknown(_) => None,
-            destination => Some(destination),
+        let (Some(id), Some(url)) = (
+            tab.get("id").and_then(Value::as_str),
+            tab.get("url").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if id.is_empty() || tabs.iter().any(|held| held.id == id) {
+            continue;
         }
-    };
-    let active = session.get("activeTabId").and_then(Value::as_str);
-    tabs.iter()
-        .find(|tab| tab.get("id").and_then(Value::as_str) == active)
-        .and_then(restorable)
-        .or_else(|| tabs.iter().find_map(restorable))
+        if let destination @ Destination::Route(_)
+        | destination @ Destination::About
+        | destination @ Destination::Downloads = destination_from_hash(url)
+        {
+            tabs.push(TabState {
+                id: id.to_owned(),
+                destination,
+            });
+        }
+    }
+    tabs
+}
+
+/// A saved session as renderer state: open tabs, the active
+/// tab id (the session's `activeTabId` when it names a
+/// restored tab, else the first tab), and the closed stack.
+/// `None` when no tab restores.
+fn tabs_from_session(session: &Value) -> Option<(Vec<TabState>, String, Vec<TabState>)> {
+    let tabs = tabs_from_session_list(session.get("tabs"));
+    let first = tabs.first()?;
+    let active = session
+        .get("activeTabId")
+        .and_then(Value::as_str)
+        .filter(|id| tabs.iter().any(|tab| tab.id == *id))
+        .unwrap_or(first.id.as_str())
+        .to_owned();
+    let closed = tabs_from_session_list(session.get("closedTabs"));
+    Some((tabs, active, closed))
+}
+
+/// Session tabs plus the tabs already open when the restore
+/// reply lands (an explicit startup hash, or a tab opened
+/// while loading): the open tabs append after the restored
+/// ones, keeping their active tab shown, with fresh ids
+/// where a restored tab already uses theirs.
+fn merge_open_tabs(
+    mut tabs: Vec<TabState>,
+    closed: &[TabState],
+    open: Vec<TabState>,
+    open_active: &str,
+) -> (Vec<TabState>, String) {
+    let mut active = tabs
+        .first()
+        .map(|tab| tab.id.clone())
+        .unwrap_or_else(|| "main".to_owned());
+    for tab in open {
+        let id = if tabs.iter().any(|held| held.id == tab.id) {
+            fresh_tab_id(&tabs, closed)
+        } else {
+            tab.id.clone()
+        };
+        if tab.id == open_active {
+            active = id.clone();
+        }
+        tabs.push(TabState {
+            id,
+            destination: tab.destination,
+        });
+    }
+    (tabs, active)
 }
 
 /// What startup does with the saved tab session, from the
 /// `startupBehavior` setting (default `loadLastActiveTab`, like
-/// `settingsDefaults.js`). With one rendered tab, the three
-/// restore behaviors collapse to restoring the active tab;
-/// `loadLandingPage` opens Home instead and `emptySession`
-/// clears the saved session without restoring it.
+/// `settingsDefaults.js`). The three restore behaviors all
+/// restore every saved tab with its active tab shown;
+/// `loadLandingPage` opens one Home tab instead and
+/// `emptySession` clears the saved session without
+/// restoring it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupTabAction {
     Restore,
@@ -315,12 +502,17 @@ fn restore_replaces(initial: &Destination) -> bool {
 /// A renderer action for one `app-menu` event id from the shell.
 /// Window actions (new window, minimize, zoom, fullscreen,
 /// devtools, close window) run in the shell and are never
-/// emitted; ids with no renderer equivalent yet (incognito tab,
-/// next/previous tab with a single tab, inspect element, GPU
-/// internals) map to `None` and are ignored, not faked.
+/// emitted; ids with no renderer equivalent yet (incognito
+/// tab, inspect element, GPU internals) map to `None` and are
+/// ignored, not faked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MenuAction {
     Navigate(Destination),
+    NewTab,
+    CloseTab,
+    NextTab,
+    PreviousTab,
+    ReopenClosedTab,
     HistoryBack,
     HistoryForward,
     Reload,
@@ -330,9 +522,12 @@ enum MenuAction {
 fn menu_action(id: &str) -> Option<MenuAction> {
     let route = |route: Route| Some(MenuAction::Navigate(Destination::Route(route)));
     match id {
-        // A new or closed sole tab lands on Home, like the
-        // Electron tab service replacing its last tab.
-        "new-tab" | "close-tab" | "navigate-home" => route(Route::Home),
+        "new-tab" => Some(MenuAction::NewTab),
+        "close-tab" => Some(MenuAction::CloseTab),
+        "next-tab" => Some(MenuAction::NextTab),
+        "previous-tab" => Some(MenuAction::PreviousTab),
+        "reopen-closed-tab" => Some(MenuAction::ReopenClosedTab),
+        "navigate-home" => route(Route::Home),
         "navigate-subscriptions" => route(Route::Subscriptions),
         "navigate-channels" => route(Route::SubscribedChannels),
         "navigate-trending" => route(Route::Trending),
@@ -346,7 +541,7 @@ fn menu_action(id: &str) -> Option<MenuAction> {
         "history-back" => Some(MenuAction::HistoryBack),
         "history-forward" => Some(MenuAction::HistoryForward),
         "reload-tab" => Some(MenuAction::Reload),
-        "reopen-closed-tab" | "reopen-closed-window" => Some(MenuAction::RestoreSession),
+        "reopen-closed-window" => Some(MenuAction::RestoreSession),
         _ => None,
     }
 }
@@ -1815,6 +2010,27 @@ fn start_route_fetch(
     attempt_route_fetch(route, instance, plan, context, promise::share(done));
 }
 
+/// Arguments for the shell's `innertube_fetch` command for a
+/// watch/search route: the allowlisted endpoint name, the
+/// body [`innertube_request_for_route`] built, and the session
+/// API key (camelCase per Tauri's command macro). `None` for
+/// routes the local API does not answer, so the caller falls
+/// back to the rest of the plan instead of invoking blindly.
+#[cfg(any(target_arch = "wasm32", test))]
+fn innertube_shell_args(route: &Route, context: &InnertubeContext) -> Option<Value> {
+    let endpoint = match route {
+        Route::Watch { .. } => "player",
+        Route::Search { .. } => "search",
+        _ => return None,
+    };
+    let request = innertube_request_for_route(context, route)?;
+    Some(json!({
+        "endpoint": endpoint,
+        "body": request.body,
+        "apiKey": context.api_key,
+    }))
+}
+
 /// One backend attempt from the plan, retrying once on the next
 /// backend when this one fails and the plan has one
 /// (`requestWithFallback`; the plan already encodes whether
@@ -1863,33 +2079,43 @@ fn attempt_route_fetch(
     };
     match backend {
         Backend::Local => {
-            let request = context
-                .as_ref()
-                .and_then(|context| innertube_request_for_route(context, &route));
-            let Some(request) = request else {
+            let Some(context) = context.as_ref() else {
                 retry("the local API has no session for this route".to_owned());
                 return;
             };
-            fetch_post_json(
-                request,
+            // In the Tauri shell the CORS-free `innertube_fetch`
+            // command answers; without a shell, the web POST is
+            // the only local path, and a plain browser origin
+            // cannot read youtube.com answers (CORS) without the
+            // browser extension, which the error below names
+            // instead of a bare network error. Either failure
+            // still retries on the next backend in the plan.
+            let shell_args = in_tauri_shell()
+                .then(|| innertube_shell_args(&route, context))
+                .flatten();
+            let request = (!in_tauri_shell())
+                .then(|| innertube_request_for_route(context, &route))
+                .flatten();
+            if shell_args.is_none() && request.is_none() {
+                retry("the local API has no session for this route".to_owned());
+                return;
+            }
+            let finish: Box<dyn FnOnce(Result<Value, String>)> =
                 Box::new(move |result| {
                     match result.and_then(|raw| innertube_document_for_route(&route, &raw)) {
                         Ok(doc) => promise::finish(&done, Ok(doc)),
-                        // A plain browser origin cannot read
-                        // youtube.com answers (CORS); the
-                        // JavaScript web build relies on the
-                        // browser extension for this, and the
-                        // Tauri shell has no Innertube command
-                        // yet. Name that instead of a bare
-                        // network error.
                         Err(message) => retry(format!(
                             "Local API (Innertube) failed: {message}. \
-                             On the web this needs the browser extension \
-                             that lets the page read YouTube responses."
+                         On the web this needs the browser extension \
+                         that lets the page read YouTube responses."
                         )),
                     }
-                }),
-            );
+                });
+            match (shell_args, request) {
+                (Some(args), _) => invoke_shell("innertube_fetch", args, finish),
+                (None, Some(request)) => fetch_post_json(request, finish),
+                (None, None) => unreachable!("checked above"),
+            }
         }
         Backend::Invidious => {
             let Some(instance) = instance.clone() else {
@@ -3812,7 +4038,16 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     let initial = destination_from_hash(&current_hash());
     #[cfg(not(target_arch = "wasm32"))]
     let initial = Destination::Route(Route::Home);
-    let destination = RwSignal::new(initial);
+    let destination = RwSignal::new(initial.clone());
+    // Open tabs, the active one, and the closed stack. The
+    // active tab mirrors `destination`; switching tabs swaps
+    // both, and navigating rewrites the active tab in place.
+    let tabs = RwSignal::new(vec![TabState {
+        id: "main".to_owned(),
+        destination: initial,
+    }]);
+    let active_tab = RwSignal::new("main".to_owned());
+    let closed_tabs = RwSignal::new(Vec::<TabState>::new());
     let fetch_cache: RouteFetchCache = RwSignal::new(None);
     let comments_cache: RouteFetchCache = RwSignal::new(None);
     let sponsor_cache: SponsorCache = RwSignal::new(None);
@@ -3821,18 +4056,113 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
 
     // Clicking updates the hash in the browser (the hashchange
     // listener then sets the signal) and the signal directly on
-    // the host, where there is no hash.
+    // the host, where there is no hash. The active tab follows.
     let navigate = Callback::new(move |target: Destination| {
+        tabs.update(|tabs| {
+            if let Some(tab) = tabs
+                .iter_mut()
+                .find(|tab| tab.id == active_tab.get_untracked())
+            {
+                tab.destination = target.clone();
+            }
+        });
         #[cfg(target_arch = "wasm32")]
         set_hash(&hash_for_destination(&target));
         destination.set(target);
+    });
+
+    // Shows an already-open tab: active id, hash, destination.
+    let activate_tab = Callback::new(move |id: String| {
+        let Some(target) = tabs
+            .get_untracked()
+            .into_iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| tab.destination)
+        else {
+            return;
+        };
+        active_tab.set(id);
+        #[cfg(target_arch = "wasm32")]
+        set_hash(&hash_for_destination(&target));
+        destination.set(target);
+    });
+
+    let open_new_tab = Callback::new(move |target: Destination| {
+        let mut open = tabs.get_untracked();
+        let id = open_tab(&mut open, &closed_tabs.get_untracked(), target);
+        tabs.set(open);
+        activate_tab.run(id);
+    });
+
+    let close_one_tab = Callback::new(move |id: String| {
+        let mut open = tabs.get_untracked();
+        let mut closed = closed_tabs.get_untracked();
+        let show = close_tab(&mut open, &mut closed, &active_tab.get_untracked(), &id);
+        tabs.set(open);
+        closed_tabs.set(closed);
+        if let Some((next_id, _)) = show {
+            activate_tab.run(next_id);
+        }
+    });
+
+    let cycle_one_tab = Callback::new(move |forward: bool| {
+        if let Some(tab) = cycle_tab(&tabs.get_untracked(), &active_tab.get_untracked(), forward) {
+            activate_tab.run(tab.id.clone());
+        }
+    });
+
+    // Reopens the most recently closed tab as a new active
+    // tab. With an empty local stack (fresh start) the saved
+    // session's closed stack is asked first, and a session
+    // with no closed tabs restores whole instead.
+    let reopen_closed_tab = Callback::new(move |()| {
+        let mut closed = closed_tabs.get_untracked();
+        if let Some(tab) = closed.pop() {
+            closed_tabs.set(closed);
+            open_new_tab.run(tab.destination);
+            return;
+        }
+        if !in_tauri_shell() {
+            return;
+        }
+        invoke_shell(
+            "tab_session_load",
+            json!({}),
+            Box::new(move |reply| {
+                let Some((saved, active, mut saved_closed)) =
+                    reply.ok().and_then(|session| tabs_from_session(&session))
+                else {
+                    return;
+                };
+                match saved_closed.pop() {
+                    Some(tab) => {
+                        closed_tabs.set(saved_closed);
+                        open_new_tab.run(tab.destination);
+                    }
+                    None => {
+                        tabs.set(saved);
+                        closed_tabs.set(saved_closed);
+                        activate_tab.run(active);
+                    }
+                }
+            }),
+        );
     });
 
     #[cfg(target_arch = "wasm32")]
     {
         use wasm_bindgen::JsCast;
         let on_hash_change = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
-            destination.set(destination_from_hash(&current_hash()));
+            let target = destination_from_hash(&current_hash());
+            tabs.update(|tabs| {
+                if let Some(tab) = tabs
+                    .iter_mut()
+                    .find(|tab| tab.id == active_tab.get_untracked())
+                {
+                    tab.destination = target.clone();
+                }
+            });
+            destination.set(target);
         });
         if let Some(window) = leptos::web_sys::window() {
             let _ = window.add_event_listener_with_callback(
@@ -3845,12 +4175,15 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     }
 
     // Tab session + application menu, shell only: on the plain
-    // web `in_tauri_shell` is false and none of this runs.
-    // Startup loads the saved session and restores its active tab
-    // over the empty-hash placeholder (or clears it / opens Home
-    // per `startupBehavior`); saving waits for that load so the
-    // placeholder route cannot overwrite the saved session first.
-    // After that, every route change saves the one-tab session.
+    // web `in_tauri_shell` is false, tabs live in memory, and
+    // none of this runs. Startup loads the saved session and
+    // restores every tab (or clears it / opens one Home tab
+    // per `startupBehavior`); saving waits for that load so
+    // the placeholder route cannot overwrite the saved
+    // session first. After that, every tab change saves the
+    // whole session. A hash the window was explicitly opened
+    // with, or a tab opened while loading, appends after the
+    // restored tabs and stays active instead of being lost.
     let session_ready = RwSignal::new(false);
     if in_tauri_shell() {
         let behavior = data
@@ -3863,11 +4196,19 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             StartupTabAction::Clear => invoke_shell(
                 "tab_session_clear",
                 json!({}),
-                Box::new(move |_| session_ready.set(true)),
+                Box::new(move |_| {
+                    closed_tabs.set(Vec::new());
+                    session_ready.set(true);
+                }),
             ),
             StartupTabAction::Landing => {
+                tabs.set(vec![TabState {
+                    id: "main".to_owned(),
+                    destination: Destination::Route(Route::Home),
+                }]);
+                closed_tabs.set(Vec::new());
                 session_ready.set(true);
-                navigate.run(Destination::Route(Route::Home));
+                activate_tab.run("main".to_owned());
             }
             StartupTabAction::Restore => {
                 let initial = destination.get_untracked();
@@ -3875,14 +4216,31 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                     "tab_session_load",
                     json!({}),
                     Box::new(move |reply| {
-                        session_ready.set(true);
-                        if restore_replaces(&initial) {
-                            if let Some(target) = reply
-                                .ok()
-                                .and_then(|session| destination_from_tab_session(&session))
+                        if let Some((saved, active, saved_closed)) =
+                            reply.ok().and_then(|session| tabs_from_session(&session))
+                        {
+                            if restore_replaces(&initial)
+                                && tabs.get_untracked().len() == 1
+                                && active_tab.get_untracked() == "main"
                             {
-                                navigate.run(target);
+                                tabs.set(saved);
+                                closed_tabs.set(saved_closed);
+                                session_ready.set(true);
+                                activate_tab.run(active);
+                            } else {
+                                let (merged, merged_active) = merge_open_tabs(
+                                    saved,
+                                    &saved_closed,
+                                    tabs.get_untracked(),
+                                    &active_tab.get_untracked(),
+                                );
+                                tabs.set(merged);
+                                closed_tabs.set(saved_closed);
+                                session_ready.set(true);
+                                activate_tab.run(merged_active);
                             }
+                        } else {
+                            session_ready.set(true);
                         }
                     }),
                 );
@@ -3890,6 +4248,11 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         }
         listen_app_menu(move |id| match menu_action(&id) {
             Some(MenuAction::Navigate(target)) => navigate.run(target),
+            Some(MenuAction::NewTab) => open_new_tab.run(Destination::Route(Route::Home)),
+            Some(MenuAction::CloseTab) => close_one_tab.run(active_tab.get_untracked()),
+            Some(MenuAction::NextTab) => cycle_one_tab.run(true),
+            Some(MenuAction::PreviousTab) => cycle_one_tab.run(false),
+            Some(MenuAction::ReopenClosedTab) => reopen_closed_tab.run(()),
             Some(MenuAction::HistoryBack) => history_step(false),
             Some(MenuAction::HistoryForward) => history_step(true),
             Some(MenuAction::Reload) => reload_page(),
@@ -3897,11 +4260,12 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 "tab_session_load",
                 json!({}),
                 Box::new(move |reply| {
-                    if let Some(target) = reply
-                        .ok()
-                        .and_then(|session| destination_from_tab_session(&session))
+                    if let Some((saved, active, saved_closed)) =
+                        reply.ok().and_then(|session| tabs_from_session(&session))
                     {
-                        navigate.run(target);
+                        tabs.set(saved);
+                        closed_tabs.set(saved_closed);
+                        activate_tab.run(active);
                     }
                 }),
             ),
@@ -3909,10 +4273,10 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         });
     }
     Effect::new(move |previous: Option<String>| {
-        let current = destination.get();
-        let hash = hash_for_destination(&current);
-        if session_ready.get() && previous.as_deref() != Some(hash.as_str()) {
-            if let Some(session) = tab_session_value(&current) {
+        let session = tabs_session_value(&tabs.get(), &active_tab.get(), &closed_tabs.get());
+        let encoded = session.as_ref().map(Value::to_string).unwrap_or_default();
+        if session_ready.get() && previous.as_deref() != Some(encoded.as_str()) {
+            if let Some(session) = session {
                 invoke_shell(
                     "tab_session_save",
                     json!({ "session": session }),
@@ -3920,7 +4284,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 );
             }
         }
-        hash
+        encoded
     });
 
     view! {
@@ -3950,6 +4314,61 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                     .collect_view()}
             </nav>
             <main>
+                <div
+                    class="tab-bar"
+                    role="tablist"
+                    aria-label="Tabs"
+                    style="display:flex;gap:4px;align-items:center;overflow-x:auto;margin-bottom:12px"
+                >
+                    {move || {
+                        tabs.get()
+                            .into_iter()
+                            .map(|tab| {
+                                let title = tab_title(&tab.destination);
+                                let close_label = format!("Close tab {title}");
+                                let id = tab.id.clone();
+                                let selected_id = tab.id.clone();
+                                let style_id = tab.id.clone();
+                                let close_id = tab.id.clone();
+                                view! {
+                                    <span style="display:inline-flex;align-items:center;gap:2px;white-space:nowrap">
+                                        <button
+                                            type="button"
+                                            role="tab"
+                                            aria-selected=move || {
+                                                (active_tab.get() == selected_id).then_some("true")
+                                            }
+                                            style=move || {
+                                                if active_tab.get() == style_id {
+                                                    "font-weight:700"
+                                                } else {
+                                                    "font-weight:400"
+                                                }
+                                            }
+                                            on:click=move |_| activate_tab.run(id.clone())
+                                        >
+                                            {title}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            aria-label=close_label
+                                            on:click=move |_| close_one_tab.run(close_id.clone())
+                                        >
+                                            "×"
+                                        </button>
+                                    </span>
+                                }
+                            })
+                            .collect_view()
+                    }}
+                    <button
+                        type="button"
+                        aria-label="New tab"
+                        on:click=move |_| open_new_tab.run(Destination::Route(Route::Home))
+                    >
+                        "+"
+                    </button>
+                </div>
                 {move || {
                     render_destination(
                         destination.get(),
@@ -4107,26 +4526,35 @@ mod tests {
 
     #[test]
     fn tab_session_round_trips_and_rejects_unrestorable_tabs() {
-        let session = tab_session_value(&Destination::Route(Route::Watch { id: "abc".into() }))
-            .expect("watch session");
+        let watch_tab = TabState {
+            id: "main".into(),
+            destination: Destination::Route(Route::Watch { id: "abc".into() }),
+        };
+        let session =
+            tabs_session_value(std::slice::from_ref(&watch_tab), "main", &[]).expect("session");
         assert_eq!(session["activeTabId"], "main");
         assert_eq!(session["tabs"][0]["url"], "#/watch/abc");
         assert_eq!(
-            destination_from_tab_session(&session),
+            tabs_from_session(&session).map(|(tabs, _, _)| tabs[0].destination.clone()),
             Some(Destination::Route(Route::Watch { id: "abc".into() }))
         );
         // Nav destinations carry their label as the tab title.
-        let session = tab_session_value(&Destination::Downloads).expect("downloads session");
+        let downloads_tab = TabState {
+            id: "main".into(),
+            destination: Destination::Downloads,
+        };
+        let session = tabs_session_value(&[downloads_tab], "main", &[]).expect("session");
         assert_eq!(session["tabs"][0]["title"], "Downloads");
         assert_eq!(
-            destination_from_tab_session(&session),
+            tabs_from_session(&session).map(|(tabs, _, _)| tabs[0].destination.clone()),
             Some(Destination::Downloads)
         );
         // An unknown hash is never saved.
-        assert_eq!(
-            tab_session_value(&Destination::Unknown("#/nope".into())),
-            None
-        );
+        let unknown_tab = TabState {
+            id: "main".into(),
+            destination: Destination::Unknown("#/nope".into()),
+        };
+        assert_eq!(tabs_session_value(&[unknown_tab], "main", &[]), None);
         // Bare route paths restore; a stale active id falls back
         // to the first restorable tab, skipping incognito and
         // external urls.
@@ -4139,9 +4567,11 @@ mod tests {
             "activeTabId": "gone",
             "closedTabs": [],
         });
+        let (tabs, active, _) = tabs_from_session(&session).expect("restored");
+        assert_eq!(active, "a");
         assert_eq!(
-            destination_from_tab_session(&session),
-            Some(Destination::Route(Route::Subscriptions))
+            tabs[0].destination,
+            Destination::Route(Route::Subscriptions)
         );
         // The active tab wins when it is restorable.
         let session = json!({
@@ -4151,10 +4581,9 @@ mod tests {
             ],
             "activeTabId": "b",
         });
-        assert_eq!(
-            destination_from_tab_session(&session),
-            Some(Destination::Route(Route::Popular))
-        );
+        let (tabs, active, _) = tabs_from_session(&session).expect("restored");
+        assert_eq!(active, "b");
+        assert_eq!(tabs.len(), 2);
         for bad in [
             json!(null),
             json!({}),
@@ -4162,8 +4591,116 @@ mod tests {
             json!({ "tabs": [{ "id": "x", "url": "#/nope" }] }),
             json!({ "tabs": [{ "id": "x" }] }),
         ] {
-            assert_eq!(destination_from_tab_session(&bad), None, "{bad}");
+            assert_eq!(tabs_from_session(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn multi_tab_open_close_cycle_and_session_round_trip() {
+        let home = Destination::Route(Route::Home);
+        let search = Destination::Route(Route::Search {
+            query: "lofi".into(),
+        });
+        let watch = Destination::Route(Route::Watch { id: "abc".into() });
+        let mut tabs = vec![TabState {
+            id: "main".into(),
+            destination: home.clone(),
+        }];
+        let mut closed = Vec::new();
+        let search_id = open_tab(&mut tabs, &closed, search.clone());
+        let watch_id = open_tab(&mut tabs, &closed, watch.clone());
+        assert_ne!(search_id, watch_id);
+        assert_eq!(tab_title(&search), "Search: lofi");
+        assert_eq!(tab_title(&watch), "Watch abc");
+
+        // Cycling wraps both ways and needs two tabs.
+        assert_eq!(
+            cycle_tab(&tabs, &watch_id, true).map(|tab| tab.id.as_str()),
+            Some("main")
+        );
+        assert_eq!(
+            cycle_tab(&tabs, "main", false).map(|tab| tab.id.as_str()),
+            Some(watch_id.as_str())
+        );
+        assert_eq!(cycle_tab(&tabs[..1], "main", true), None);
+
+        // The whole strip plus closed stack round-trips.
+        let session = tabs_session_value(&tabs, &search_id, &closed).expect("session");
+        let (restored, active, restored_closed) = tabs_from_session(&session).expect("restored");
+        assert_eq!(restored, tabs);
+        assert_eq!(active, search_id);
+        assert!(restored_closed.is_empty());
+
+        // Closing an inactive tab keeps the active one shown;
+        // closing the active tab shows its neighbor; the
+        // closed stack records both for reopen.
+        assert_eq!(close_tab(&mut tabs, &mut closed, &search_id, "main"), None);
+        assert_eq!(
+            close_tab(&mut tabs, &mut closed, &search_id, &search_id),
+            Some((watch_id.clone(), watch.clone()))
+        );
+        assert_eq!(closed.len(), 2);
+        assert_eq!(closed[1].destination, search);
+
+        // Closing the last tab replaces it with Home.
+        let show =
+            close_tab(&mut tabs, &mut closed, &watch_id, &watch_id).expect("replacement tab");
+        assert_eq!(show.1, home);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].destination, home);
+
+        // An explicit startup tab appends after restored tabs
+        // and stays active, even on an id collision.
+        let (merged, merged_active) = merge_open_tabs(
+            vec![TabState {
+                id: "main".into(),
+                destination: home.clone(),
+            }],
+            &[],
+            vec![TabState {
+                id: "main".into(),
+                destination: watch.clone(),
+            }],
+            "main",
+        );
+        assert_eq!(merged.len(), 2);
+        assert_ne!(merged[0].id, merged[1].id);
+        assert_eq!(merged_active, merged[1].id);
+        assert_eq!(merged[1].destination, watch);
+    }
+
+    #[test]
+    fn innertube_shell_args_pick_endpoint_body_and_key() {
+        let context = InnertubeContext {
+            client_name: "WEB".into(),
+            client_version: "2.20260623.01.00".into(),
+            hl: "en".into(),
+            gl: "US".into(),
+            visitor_data: None,
+            api_key: Some("key-1".into()),
+            client_name_id: None,
+        };
+        let watch =
+            innertube_shell_args(&Route::Watch { id: "abc".into() }, &context).expect("watch args");
+        assert_eq!(watch["endpoint"], "player");
+        assert_eq!(watch["body"]["videoId"], "abc");
+        assert_eq!(watch["apiKey"], "key-1");
+        let search = innertube_shell_args(
+            &Route::Search {
+                query: "lofi".into(),
+            },
+            &context,
+        )
+        .expect("search args");
+        assert_eq!(search["endpoint"], "search");
+        assert_eq!(search["body"]["query"], "lofi");
+        // Routes the local API does not answer, and an empty
+        // search, get no invoke; the plan fallback decides.
+        assert_eq!(innertube_shell_args(&Route::History, &context), None);
+        assert_eq!(
+            innertube_shell_args(&Route::Search { query: "  ".into() }, &context),
+            None
+        );
     }
 
     #[test]
@@ -4197,8 +4734,10 @@ mod tests {
     fn menu_ids_map_to_renderer_actions() {
         let nav = |route: Route| Some(MenuAction::Navigate(Destination::Route(route)));
         assert_eq!(menu_action("navigate-home"), nav(Route::Home));
-        assert_eq!(menu_action("new-tab"), nav(Route::Home));
-        assert_eq!(menu_action("close-tab"), nav(Route::Home));
+        assert_eq!(menu_action("new-tab"), Some(MenuAction::NewTab));
+        assert_eq!(menu_action("close-tab"), Some(MenuAction::CloseTab));
+        assert_eq!(menu_action("next-tab"), Some(MenuAction::NextTab));
+        assert_eq!(menu_action("previous-tab"), Some(MenuAction::PreviousTab));
         assert_eq!(
             menu_action("navigate-subscriptions"),
             nav(Route::Subscriptions)
@@ -4225,7 +4764,7 @@ mod tests {
         assert_eq!(menu_action("reload-tab"), Some(MenuAction::Reload));
         assert_eq!(
             menu_action("reopen-closed-tab"),
-            Some(MenuAction::RestoreSession)
+            Some(MenuAction::ReopenClosedTab)
         );
         assert_eq!(
             menu_action("reopen-closed-window"),
@@ -4242,8 +4781,6 @@ mod tests {
             "zoom-out",
             "zoom-reset",
             "new-incognito-tab",
-            "next-tab",
-            "previous-tab",
             "inspect-element",
             "gpu-internals",
             "bogus",

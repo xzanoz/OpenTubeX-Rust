@@ -239,50 +239,115 @@ with nothing attached rejects as `bridge/no-player`.
 
 ## Browser gate harness (`test-harness.html`)
 
-The mock tests above do not exercise the real youtubei.js. Before the
-extractor is relied on in the app, run the local harness in a real
-browser. From the repository root:
+The mock tests above do not exercise a real browser. This gate is the
+phone-viewport plus player check the parent runs before the web build
+is called browser-verified. Preparing this page is not passing it:
+every checklist item on the page starts as **not run**, and only an
+actual run in a real browser (phone-sized viewport, for example
+360x740 or 390x844 with touch enabled, console open) changes that.
+Record the browser, viewport, date, and the page log with the result;
+a green Node test or a `curl` 200 is not a browser pass.
+
+### Serve the dist and the harness from one origin
+
+Build and verify the web dist first, then serve the repository root
+so the harness can reach `../crates/opentubex-web/dist/` beside it:
 
 ```sh
+cd rust/crates/opentubex-web
+./build-dist.sh            # or: trunk build --release, then ./build-dist.sh --shaka-only
+./build-dist.sh --verify   # fails hard on a missing bridge/Shaka/locale/reference
+cd ../../..
 python3 -m http.server 8765 --bind 127.0.0.1
 ```
 
-Then open `http://127.0.0.1:8765/rust/bridge/test-harness.html`
-(not `file://`; module imports fail on CORS there), keep the browser
-console open, and:
+Then open both pages (not `file://`; module imports fail on CORS
+there):
 
-1. Click **Run extractor + one real search**. The page imports
-   `./player-bridge.js`, calls `createExtractor({ youtubeiUrl })` with
-   the real youtubei.js `18.3.0` from
-   `https://esm.sh/youtubei.js@18.3.0/web` (the web platform entry; a
-   jsDelivr alternative, `https://cdn.jsdelivr.net/npm/youtubei.js@18.3.0/+esm`,
-   is selectable on the page to tell CDN failures from library
+- Harness: `http://127.0.0.1:8765/rust/bridge/test-harness.html`
+- App dist: `http://127.0.0.1:8765/rust/crates/opentubex-web/dist/`
+
+### Checklist (what each item proves, and what it does not)
+
+Run top to bottom on the harness page; the checklist at its top tracks
+each item as not run / pass / FAIL with the log as evidence.
+
+1. **Check phone viewport + overflow.** Reports inner size, pixel
+   ratio, touch points, `navigator.language(s)`, and whether the page
+   scrolls sideways. Passes only at a phone width (<= 480 CSS px)
+   with no horizontal overflow. It checks this page, not the app:
+   the dist app itself still needs the manual screenshot pass below.
+2. **Check dist assets + locales.** HEADs `index.html`, `styles.css`,
+   `player-bridge.js`, `shaka-player.js`, `opentubex-web_bg.wasm`,
+   and `static/invidious-instances.json` in the dist, then fetches
+   `static/locales/en-US.yaml` and `static/locales/id.yaml` and
+   checks each carries a `Locale Name:` and real content. Reachable
+   files only; it does not prove the app boots or renders.
+3. **Real fetch: one Invidious search.** Picks the first CORS https
+   instance from the bundled `static/invidious-instances.json` and
+   GETs `/api/v1/search?q=lofi&type=video` cross-origin, reporting
+   HTTP status and result count. Instance down, CORS refusal, and
+   rate limits are recorded as FAIL with the exact answer, never
+   rounded up to a pass; if the bundled instance is dead, that is a
+   finding about the bundle, and the app's own instance fallback
+   still needs its manual check in the dist app.
+4. **Play public Shaka stream (muted).** Loads the shipped
+   `dist/shaka-player.js` through the bridge `createPlayer`, plays
+   the public Shaka demo DASH asset
+   (`https://storage.googleapis.com/shaka-demo-assets/angel-one/dash.mpd`)
+   muted, and passes only when `currentTime` actually advances past
+   0.5s with variant tracks present. Proves Shaka + bridge + MSE in
+   that browser. Proves nothing about YouTube, SABR, or PO tokens.
+5. **Check SABR mock wiring.** Registers the bridge SABR manifest
+   parser and scheme plugin on a fake Shaka registry, forwards one
+   segment request to a mock callback (checking the
+   `X-Youtube-Client-Version` header and the returned bytes), checks
+   the parser rejects with `player/sabr-unsupported` instead of
+   inventing a manifest without a host delegate, and checks cleanup
+   unregisters both. Mock only: no network, no real SABR manifest,
+   segment, or token.
+6. **Run extractor + one real search.** Imports `./player-bridge.js`,
+   calls `createExtractor({ youtubeiUrl })` with the real
+   youtubei.js `18.3.0` from `https://esm.sh/youtubei.js@18.3.0/web`
+   (the web platform entry; a jsDelivr alternative,
+   `https://cdn.jsdelivr.net/npm/youtubei.js@18.3.0/+esm`, is
+   selectable on the page to tell CDN failures from library
    failures), then runs one real Innertube search through the bridge
-   handle. The session summary, the raw search payload summary, or the
-   error exactly as returned appear on the page and in the console.
-2. Click **Check player error surface (no playback)**. It calls
-   `createPlayer` with a deliberately missing shaka URL and checks the
-   rejection is a `BridgeError` with code `player/library-missing`.
-   It does not load the real shaka-player or play anything; the app
-   supplies the shipped build as `shakaUrl`, and real playback still
-   needs the browser gate with that build.
-3. Click **Check bgutils loads (no mint)**. It imports the three
-   bgutils-js `4.0.3` subpaths `mintPoToken` expects
+   handle. The session summary, the raw search payload summary, or
+   the error exactly as returned appear on the page and in the
+   console.
+7. **Check player error surface (no playback).** Calls
+   `createPlayer` with a deliberately missing shaka URL and checks
+   the rejection is a `BridgeError` with code
+   `player/library-missing`. The public-stream item above is the
+   playback evidence; this one only pins the error shape.
+8. **Check bgutils loads (no mint).** Imports the three bgutils-js
+   `4.0.3` subpaths `mintPoToken` expects
    (`https://esm.sh/bgutils-js@4.0.3/botguard`, `.../utils`,
    `.../webpo`) and reports whether `BotGuardClient`, `buildURL` /
    `GOOG_API_KEY`, and `WebPoMinter` are present. It does not run
    BotGuard or mint a token; minting needs the isolated session
    described above, which this page is not.
+9. **Manual, human only.** Open the dist app at the same phone
+   viewport, screenshot it, and check layout, tap targets, scrolling,
+   locale rendering, and one real in-app fetch (search/feed) plus
+   opening a video. The harness cannot check the app for you, and
+   this item stays "not run" on the page until a human records it.
+
+Not covered by this gate at all: real YouTube/SABR playback, PO-token
+minting inside the app, the Tauri webview, and Android/iOS. Do not
+report those as verified from a green run here.
 
 Expected failure modes that say nothing about the bridge itself:
 YouTube rejecting cross-origin Innertube calls from a
-`http://127.0.0.1` origin (CORS), bot checks or rate limits (403), and
-CDN outages. `createExtractor` may still succeed in those cases because
-the session is generated locally (`generate_session_locally`), with the
-failure surfacing only at the search. Judge the run by the error text
-the page prints, and record the outcome here or in the migration notes
-once it has actually been run. The Node run below proves the extractor
-and PO-token minting against the real libraries under jsdom; it says
+`http://127.0.0.1` origin (CORS), bot checks or rate limits (403),
+CDN outages, and a dead bundled Invidious instance. `createExtractor`
+may still succeed in those cases because the session is generated
+locally (`generate_session_locally`), with the failure surfacing only
+at the search. Judge the run by the error text the page prints, and
+record the outcome here or in the migration notes once it has
+actually been run. The Node run below proves the extractor and
+PO-token minting against the real libraries under jsdom; it says
 nothing about this browser page, CORS from the app origin, or Shaka
 playback.
 

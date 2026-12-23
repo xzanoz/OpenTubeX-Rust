@@ -948,11 +948,28 @@ fn url_host(url: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
+/// One init/index byte range as the manifest parser slices it
+/// (`buffer.slice(start, end + 1)`): integer offsets only, from the
+/// raw `{start: "0", end: "740"}` object, the bridge's numeric
+/// `{start, end}`, or Invidious' `"0-740"` string. Fractional,
+/// infinite, negative or reversed values are not byte ranges and
+/// drop the format instead of crossing to the bridge as a manifest
+/// whose segment slices cannot be taken.
 fn sabr_range(doc: &Value, keys: &[&str]) -> Option<Value> {
     let range = keys.iter().find_map(|key| doc.get(key))?;
-    let start = number(range, "start")?;
-    let end = number(range, "end")?;
-    (start >= 0.0 && end >= start).then(|| json!({ "start": start, "end": end }))
+    let (start, end) = match range.as_str() {
+        Some(text) => {
+            let (start, end) = text.trim().split_once('-')?;
+            (start.trim().parse().ok()?, end.trim().parse().ok()?)
+        }
+        None => (number(range, "start")?, number(range, "end")?),
+    };
+    let offset = |value: f64| {
+        (value.is_finite() && value >= 0.0 && value.fract() == 0.0 && value <= u64::MAX as f64)
+            .then_some(value as u64)
+    };
+    let (start, end) = (offset(start)?, offset(end)?);
+    (end >= start).then(|| json!({ "start": start, "end": end }))
 }
 
 /// One adaptive format as a SABR manifest format, accepting the raw
@@ -980,24 +997,26 @@ fn sabr_manifest_format(format: &Value) -> Option<Value> {
     put("itag", json!(itag));
     put(
         "lastModified",
-        json!(
-            first_text(format, &["lastModified", "last_modified_ms"]).or_else(|| first_number(
-                format,
-                &["lastModified", "last_modified_ms"]
-            )
-            .map(|value| format!("{}", value as i64)))
-        ),
+        json!(first_text(
+            format,
+            &["lastModified", "lastModifiedMs", "last_modified_ms"]
+        )
+        .or_else(|| first_number(
+            format,
+            &["lastModified", "lastModifiedMs", "last_modified_ms"]
+        )
+        .map(|value| format!("{}", value as i64)))),
     );
     put("mimeType", json!(mime_type));
     put("xtags", json!(first_text(format, &["xtags"])));
     put("bitrate", json!(first_number(format, &["bitrate"])));
     put(
         "initRange",
-        sabr_range(format, &["initRange", "init_range"])?,
+        sabr_range(format, &["initRange", "init_range", "init"])?,
     );
     put(
         "indexRange",
-        sabr_range(format, &["indexRange", "index_range"])?,
+        sabr_range(format, &["indexRange", "index_range", "index"])?,
     );
     put("width", json!(first_number(format, &["width"])));
     put("height", json!(first_number(format, &["height"])));
@@ -1053,19 +1072,29 @@ fn sabr_manifest_format(format: &Value) -> Option<Value> {
             .and_then(|track| first_text(track, &["displayName", "display_name"]))
     });
     put("label", json!(label));
-    if let Some(color) = ["colorInfo", "color_info"]
+    // Raw documents nest color under `colorInfo`; the bridge's
+    // format view already flattens it onto the format.
+    let color = ["colorInfo", "color_info"]
         .iter()
-        .find_map(|key| format.get(key))
-    {
-        put(
-            "colorTransferCharacteristics",
-            json!(first_text(
-                color,
-                &["transferCharacteristics", "transfer_characteristics"]
-            )),
-        );
-        put("colorPrimaries", json!(first_text(color, &["primaries"])));
-    }
+        .find_map(|key| format.get(key));
+    put(
+        "colorTransferCharacteristics",
+        json!(
+            first_text(format, &["colorTransferCharacteristics"]).or_else(|| {
+                color.and_then(|color| {
+                    first_text(
+                        color,
+                        &["transferCharacteristics", "transfer_characteristics"],
+                    )
+                })
+            })
+        ),
+    );
+    put(
+        "colorPrimaries",
+        json!(first_text(format, &["colorPrimaries"])
+            .or_else(|| color.and_then(|color| first_text(color, &["primaries"])))),
+    );
     Some(Value::Object(out))
 }
 
@@ -1536,6 +1565,12 @@ impl Player {
         start_time: f64,
         autoplay: bool,
     ) -> Result<Vec<BridgeCommand>, String> {
+        if video_id.trim().is_empty() {
+            let error = "no video id to load".to_owned();
+            self.source = None;
+            self.state = PlayerState::Error(error.clone());
+            return Err(error);
+        }
         match playback_source_from_innertube(doc, sabr_host) {
             Ok(source) => {
                 let commands = self.load_source(video_id, source, start_time, autoplay);
@@ -3400,10 +3435,7 @@ mod tests {
         assert_eq!(formats[0]["itag"], 137);
         assert_eq!(formats[0]["frameRate"], 30.0);
         assert_eq!(formats[0]["quality"], "1080p");
-        assert_eq!(
-            formats[0]["initRange"],
-            json!({ "start": 0.0, "end": 740.0 })
-        );
+        assert_eq!(formats[0]["initRange"], json!({ "start": 0, "end": 740 }));
         assert_eq!(formats[1]["audioSampleRate"], 44100.0);
         assert_eq!(formats[1]["label"], "English");
         assert_eq!(sabr.manifest["captions"][0]["language"], "en");
@@ -3514,6 +3546,93 @@ mod tests {
         assert!(error.contains("no host"), "{error}");
         assert_eq!(player.state, PlayerState::Error(error));
         assert_eq!(player.source, None);
+    }
+
+    #[test]
+    fn raw_sabr_document_ranges_forward_to_load_sabr_or_error() {
+        // The bridge extractor's raw document: top-level SABR URL and
+        // ustreamer config, formatView adaptive formats whose ranges
+        // are numbers, plus an Invidious-style `init`/`index` pair.
+        let doc = json!({
+            "playabilityStatus": { "status": "OK" },
+            "basicInfo": { "duration": 100 },
+            "serverAbrStreamingUrl": "https://rr.example/videoplayback?sabr=1",
+            "cpn": "cpn-2",
+            "ustreamerConfig": "config-1",
+            "adaptiveFormats": [
+                { "itag": 137, "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                  "bitrate": 4000000, "width": 1920, "height": 1080, "fps": 30,
+                  "qualityLabel": "1080p", "lastModifiedMs": "1700000000000",
+                  "approxDurationMs": 100000,
+                  "colorTransferCharacteristics": "BT709", "colorPrimaries": "BT709",
+                  "initRange": { "start": 0, "end": 740 },
+                  "indexRange": { "start": 741, "end": 2000 } },
+                { "itag": 140, "type": "audio/mp4; codecs=\"mp4a.40.2\"",
+                  "bitrate": 128000, "audioSampleRate": 44100, "audioChannels": 2,
+                  "approxDurationMs": 100000, "init": "0-600", "index": "601-1500" }
+            ]
+        });
+        let mut player = Player::new();
+        let commands = player
+            .load_from_innertube("v1", &doc, true, 0.0, true)
+            .unwrap();
+        assert_eq!(player.state, PlayerState::Loading);
+        let wire = commands[0].to_json();
+        assert_eq!(wire["type"], "loadSabr");
+        assert_eq!(wire["sabrData"]["ustreamerConfig"], "config-1");
+        assert!(
+            wire["sabrData"]["url"]
+                .as_str()
+                .unwrap()
+                .ends_with("&cpn=cpn-2"),
+            "{}",
+            wire["sabrData"]["url"]
+        );
+        let formats = wire["manifest"]["formats"].as_array().unwrap();
+        assert_eq!(formats.len(), 2);
+        // Ranges cross as integer byte offsets, not floats or strings.
+        assert_eq!(formats[0]["initRange"], json!({ "start": 0, "end": 740 }));
+        assert_eq!(
+            formats[0]["indexRange"],
+            json!({ "start": 741, "end": 2000 })
+        );
+        assert_eq!(formats[0]["lastModified"], "1700000000000");
+        assert_eq!(formats[0]["colorTransferCharacteristics"], "BT709");
+        assert_eq!(formats[1]["initRange"], json!({ "start": 0, "end": 600 }));
+        assert_eq!(
+            formats[1]["indexRange"],
+            json!({ "start": 601, "end": 1500 })
+        );
+
+        // Fractional, infinite, negative and reversed ranges are not
+        // byte ranges: the format drops out, and with no format left
+        // the load errors instead of handing the bridge a manifest
+        // whose segment slices cannot be taken.
+        for bad in [
+            json!({ "start": 0.5, "end": 740 }),
+            json!({ "start": "0", "end": "Infinity" }),
+            json!({ "start": -1, "end": 740 }),
+            json!({ "start": 741, "end": 740 }),
+        ] {
+            let mut doc = doc.clone();
+            doc["adaptiveFormats"][0]["initRange"] = bad;
+            doc["adaptiveFormats"].as_array_mut().unwrap().truncate(1);
+            let mut player = Player::new();
+            let error = player
+                .load_from_innertube("v1", &doc, true, 0.0, true)
+                .unwrap_err();
+            assert!(error.contains("segment ranges"), "{error}");
+            assert_eq!(player.state, PlayerState::Error(error));
+            assert_eq!(player.source, None);
+        }
+
+        // No video id is an error, not a silent Ok with no command.
+        let mut player = Player::new();
+        let error = player
+            .load_from_innertube("", &doc, true, 0.0, true)
+            .unwrap_err();
+        assert!(error.contains("video id"), "{error}");
+        assert_eq!(player.state, PlayerState::Error(error));
     }
 
     #[test]

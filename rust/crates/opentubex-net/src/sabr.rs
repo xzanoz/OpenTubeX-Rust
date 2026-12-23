@@ -20,6 +20,19 @@
 //!   `{scheme}:{audio|video}?formatId=...` plus `&init` for the
 //!   initialization segment, and mime type/codecs/bandwidth come from
 //!   the adaptive format's `mimeType` and `bitrate`.
+//! - `src/renderer/helpers/player/streamByteRanges.js`
+//!   (`parseMp4ByteRanges`) and `Mp4SegmentIndexParser.js`
+//!   (`parseMp4SegmentIndex`, adapted from Shaka): in a raw MP4
+//!   initialization response the init range is `0..=end of moov`,
+//!   the index range is the following `sidx` box, and each `sidx`
+//!   reference is one media segment whose byte range starts after
+//!   the `sidx` box plus `first_offset` and whose presentation time
+//!   accumulates `subsegment_duration / timescale` from
+//!   `earliest_presentation_time`. `SabrManifestParser.js`
+//!   (`createVodMediaSegmentIndex`) slices exactly those two ranges
+//!   out of the init response and hands the slices plus the
+//!   references to the player; [`parse_init_index`] builds that
+//!   same structure ([`InitIndex`]) without the player objects.
 //! - Proto field numbers are the `googlevideo` package's
 //!   (`LuanRT/googlevideo`, the version `package.json` pins as
 //!   `^5.2.0`): `VideoPlaybackAbrRequest`, `ClientAbrState`,
@@ -29,7 +42,10 @@
 //!   Encoding/decoding is hand-rolled protobuf wire format so this
 //!   module adds no dependency.
 //!
-//! Boundaries: minting the PO token, deciphering the
+//! Boundaries: WebM initialization responses carry a Cues element
+//! instead of `sidx`; parsing that index stays with the caller
+//! (`WebmSegmentIndexParser.js`), so [`parse_init_index`] is MP4
+//! only. Minting the PO token, deciphering the
 //! `serverAbrStreamingUrl` and ustreamer config, and Shaka's
 //! retry/backoff/live-window policy stay with the caller (the thin JS
 //! bridge and the player). This module makes one request attempt,
@@ -813,6 +829,284 @@ impl SabrFormat {
     }
 }
 
+/// Inclusive byte range, the source's `{ start, end }` shape:
+/// `end` is the last byte, so a slice is `start..=end`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl ByteRange {
+    pub fn len(&self) -> u64 {
+        self.end.saturating_sub(self.start).saturating_add(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.end < self.start
+    }
+
+    /// The bytes this range names inside `raw`, `None` when the
+    /// range is empty or reaches past the buffer.
+    pub fn slice<'a>(&self, raw: &'a [u8]) -> Option<&'a [u8]> {
+        let start = usize::try_from(self.start).ok()?;
+        let end = usize::try_from(self.end).ok()?.checked_add(1)?;
+        raw.get(start..end)
+    }
+}
+
+/// One media segment named by a `sidx` reference, ready for the
+/// player: `sequence_number` and `start_ms` are the `sq` and
+/// `startTimeMs` the source puts on the segment URI, and
+/// `start_byte..=end_byte` is its range in the full stream. The
+/// SAP word of each reference is skipped, as in the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidxReference {
+    pub sequence_number: u32,
+    pub start_byte: u64,
+    pub end_byte: u64,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// The init segment plus segment index of one MP4 format, built
+/// from the raw initialization response: the two ranges, the bytes
+/// they slice out (the player's init data and index data), and the
+/// parsed `sidx` references. Hand this to the player instead of
+/// making it re-walk the boxes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitIndex {
+    pub init_range: ByteRange,
+    pub index_range: ByteRange,
+    pub init_data: Vec<u8>,
+    pub index_data: Vec<u8>,
+    pub timescale: u32,
+    pub earliest_presentation_time: u64,
+    pub first_offset: u64,
+    pub references: Vec<SidxReference>,
+}
+
+impl InitIndex {
+    /// Fill a format's init/index ranges from this structure, so a
+    /// manifest or bridge payload built from the format carries the
+    /// ranges the raw bytes proved.
+    pub fn apply_to(&self, format: &mut SabrFormat) {
+        format.init_range = Some((self.init_range.start, self.init_range.end));
+        format.index_range = Some((self.index_range.start, self.index_range.end));
+    }
+
+    /// Build from ranges the caller already knows (a format's
+    /// `initRange`/`indexRange` from the player response): both
+    /// ranges must slice `raw`, and the index range must start at
+    /// a `sidx` box that fits inside it.
+    pub fn from_ranges(
+        raw: &[u8],
+        init_range: ByteRange,
+        index_range: ByteRange,
+    ) -> Result<Self, Error> {
+        let init_data = init_range
+            .slice(raw)
+            .ok_or_else(|| Error::Protocol("init range outside the init response".into()))?
+            .to_vec();
+        let index_data = index_range
+            .slice(raw)
+            .ok_or_else(|| Error::Protocol("index range outside the init response".into()))?
+            .to_vec();
+        let (box_size, kind) = mp4_box_header(&index_data, 0)?;
+        if &kind != b"sidx" {
+            return Err(Error::Protocol(
+                "index range does not start at a sidx box".into(),
+            ));
+        }
+        if box_size > index_data.len() as u64 {
+            return Err(Error::Protocol(format!(
+                "truncated sidx box: need {box_size} bytes, have {}",
+                index_data.len()
+            )));
+        }
+        let sidx = parse_sidx(&index_data[..box_size as usize], index_range.start)?;
+        Ok(Self {
+            init_range,
+            index_range,
+            init_data,
+            index_data,
+            timescale: sidx.timescale,
+            earliest_presentation_time: sidx.earliest_presentation_time,
+            first_offset: sidx.first_offset,
+            references: sidx.references,
+        })
+    }
+}
+
+/// Discover the init/index ranges in a raw MP4 initialization
+/// response and parse its `sidx`, `parseMp4ByteRanges` plus
+/// `parseMp4SegmentIndex` in one pass. The init range ends at the
+/// `moov` box; a `sidx` before any `moov`, a missing `sidx`, or a
+/// box reaching past `raw` is a protocol error (the message names
+/// the byte count a truncated box needs, for a probing caller).
+pub fn parse_init_index(raw: &[u8]) -> Result<InitIndex, Error> {
+    let mut offset = 0u64;
+    let mut init_end: Option<u64> = None;
+    loop {
+        let (size, kind) = mp4_box_header(raw, offset)?;
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| Error::Protocol("MP4 box size overflow".into()))?;
+        if end > raw.len() as u64 {
+            return Err(Error::Protocol(format!(
+                "truncated {} box: need {end} bytes, have {}",
+                String::from_utf8_lossy(&kind),
+                raw.len()
+            )));
+        }
+        match &kind {
+            b"moov" => init_end = Some(end - 1),
+            b"sidx" => {
+                let Some(init_end) = init_end else {
+                    return Err(Error::Protocol("sidx box before moov".into()));
+                };
+                return InitIndex::from_ranges(
+                    raw,
+                    ByteRange {
+                        start: 0,
+                        end: init_end,
+                    },
+                    ByteRange {
+                        start: offset,
+                        end: end - 1,
+                    },
+                );
+            }
+            _ => {}
+        }
+        offset = end;
+        if offset >= raw.len() as u64 {
+            return Err(Error::Protocol("no sidx box in the init response".into()));
+        }
+    }
+}
+
+/// `(size, type)` of the top-level box at `offset`, largesize
+/// included. A size of 0 (box runs to end of file) and a size
+/// smaller than its own header are invalid here, as in the source:
+/// nothing the index needs can follow such a box.
+fn mp4_box_header(raw: &[u8], offset: u64) -> Result<(u64, [u8; 4]), Error> {
+    let start =
+        usize::try_from(offset).map_err(|_| Error::Protocol("MP4 box offset overflow".into()))?;
+    let header = raw
+        .get(start..start + 8)
+        .ok_or_else(|| Error::Protocol("truncated MP4 box header".into()))?;
+    let kind: [u8; 4] = header[4..8].try_into().unwrap();
+    let size = u32::from_be_bytes(header[0..4].try_into().unwrap());
+    let (size, header_size) = if size == 1 {
+        let large = raw
+            .get(start + 8..start + 16)
+            .ok_or_else(|| Error::Protocol("truncated MP4 largesize box header".into()))?;
+        (u64::from_be_bytes(large.try_into().unwrap()), 16)
+    } else {
+        (u64::from(size), 8)
+    };
+    if size < header_size {
+        return Err(Error::Protocol(format!(
+            "invalid {} box size {size}",
+            String::from_utf8_lossy(&kind)
+        )));
+    }
+    Ok((size, kind))
+}
+
+struct Sidx {
+    timescale: u32,
+    earliest_presentation_time: u64,
+    first_offset: u64,
+    references: Vec<SidxReference>,
+}
+
+/// Parse one whole `sidx` box located at `sidx_offset` in the
+/// stream, so reference byte ranges are stream-absolute.
+fn parse_sidx(box_bytes: &[u8], sidx_offset: u64) -> Result<Sidx, Error> {
+    let (box_size, _) = mp4_box_header(box_bytes, 0)?;
+    let header_size = if box_bytes[0..4] == [0, 0, 0, 1] {
+        16
+    } else {
+        8
+    };
+    // Full-box header: version/flags, reference_ID, timescale.
+    let mut cursor = header_size;
+    let take = |cursor: &mut usize, count: usize| -> Result<&[u8], Error> {
+        let slice = box_bytes
+            .get(*cursor..*cursor + count)
+            .ok_or_else(|| Error::Protocol("truncated sidx box".into()))?;
+        *cursor += count;
+        Ok(slice)
+    };
+    let version = take(&mut cursor, 4)?[0];
+    let _reference_id = take(&mut cursor, 4)?;
+    let timescale = u32::from_be_bytes(take(&mut cursor, 4)?.try_into().unwrap());
+    if timescale == 0 {
+        return Err(Error::Protocol("sidx timescale is zero".into()));
+    }
+    // Version 0 stores 32-bit times, any other version 64-bit, as
+    // the source parser reads it.
+    let width = if version == 0 { 4 } else { 8 };
+    let read_time = |cursor: &mut usize| -> Result<u64, Error> {
+        let bytes = take(cursor, width)?;
+        Ok(bytes
+            .iter()
+            .fold(0u64, |value, byte| (value << 8) | u64::from(*byte)))
+    };
+    let earliest_presentation_time = read_time(&mut cursor)?;
+    let first_offset = read_time(&mut cursor)?;
+    let _reserved = take(&mut cursor, 2)?;
+    let reference_count = u16::from_be_bytes(take(&mut cursor, 2)?.try_into().unwrap());
+
+    let mut references = Vec::with_capacity(usize::from(reference_count));
+    let mut unscaled_start = u128::from(earliest_presentation_time);
+    let mut start_byte = sidx_offset
+        .checked_add(box_size)
+        .and_then(|byte| byte.checked_add(first_offset))
+        .ok_or_else(|| Error::Protocol("sidx first offset overflow".into()))?;
+    let to_ms = |unscaled: u128| -> u64 {
+        // Math.round((unscaled / timescale) * 1000) in the source.
+        let scaled = unscaled * 1000;
+        let timescale = u128::from(timescale);
+        u64::try_from((scaled + timescale / 2) / timescale).unwrap_or(u64::MAX)
+    };
+    for index in 0..reference_count {
+        let chunk = u32::from_be_bytes(take(&mut cursor, 4)?.try_into().unwrap());
+        let duration = u32::from_be_bytes(take(&mut cursor, 4)?.try_into().unwrap());
+        let _sap = take(&mut cursor, 4)?;
+        if chunk >> 31 == 1 {
+            return Err(Error::Protocol(
+                "hierarchical sidx references are not supported".into(),
+            ));
+        }
+        let reference_size = u64::from(chunk & 0x7fff_ffff);
+        if reference_size == 0 {
+            return Err(Error::Protocol("sidx reference size is zero".into()));
+        }
+        let end_byte = start_byte
+            .checked_add(reference_size - 1)
+            .ok_or_else(|| Error::Protocol("sidx reference range overflow".into()))?;
+        let unscaled_end = unscaled_start + u128::from(duration);
+        references.push(SidxReference {
+            sequence_number: u32::from(index) + 1,
+            start_byte,
+            end_byte,
+            start_ms: to_ms(unscaled_start),
+            end_ms: to_ms(unscaled_end),
+        });
+        unscaled_start = unscaled_end;
+        start_byte = end_byte + 1;
+    }
+    Ok(Sidx {
+        timescale,
+        earliest_presentation_time,
+        first_offset,
+        references,
+    })
+}
+
 /// How the generated MPD addresses segments. Segment URIs use the
 /// source's scheme form, so the player must route that scheme to
 /// [`fetch_segment`]; the `serverAbrStreamingUrl` itself is a
@@ -928,9 +1222,10 @@ pub fn dash_manifest(
             representation.push('>');
             mpd.push_str(&representation);
             // One template per representation: the format id differs.
-            // Init/index byte ranges stay on SabrFormat for the
-            // caller's segment-index parsing, as in the source, where
-            // they slice the init response rather than the manifest.
+            // Init/index byte ranges stay on SabrFormat for
+            // parse_init_index and the player's segment index, as in
+            // the source, where they slice the init response rather
+            // than the manifest.
             mpd.push_str(&format!(
                 "<SegmentTemplate timescale=\"1000\" duration=\"{}\" startNumber=\"{}\" \
                  initialization=\"{segment_base}&amp;init\" \
@@ -1593,5 +1888,190 @@ mod tests {
         assert!(sabr.is_audio());
         assert_eq!(sabr.codecs(), Some("mp4a.40.2"));
         assert_eq!(sabr.init_range, None);
+    }
+
+    // Synthetic MP4 boxes built by hand for the tests below; no
+    // captured YouTube init segment is involved.
+    fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn sidx_box(
+        version: u8,
+        timescale: u32,
+        earliest: u64,
+        first_offset: u64,
+        references: &[(u32, u32)],
+    ) -> Vec<u8> {
+        let mut payload = vec![version, 0, 0, 0];
+        payload.extend_from_slice(&1u32.to_be_bytes()); // reference_ID
+        payload.extend_from_slice(&timescale.to_be_bytes());
+        if version == 0 {
+            payload.extend_from_slice(&(earliest as u32).to_be_bytes());
+            payload.extend_from_slice(&(first_offset as u32).to_be_bytes());
+        } else {
+            payload.extend_from_slice(&earliest.to_be_bytes());
+            payload.extend_from_slice(&first_offset.to_be_bytes());
+        }
+        payload.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        payload.extend_from_slice(&(references.len() as u16).to_be_bytes());
+        for (size, duration) in references {
+            payload.extend_from_slice(&size.to_be_bytes());
+            payload.extend_from_slice(&duration.to_be_bytes());
+            payload.extend_from_slice(&0x8000_0000u32.to_be_bytes()); // startsWithSap
+        }
+        mp4_box(b"sidx", &payload)
+    }
+
+    #[test]
+    fn parse_init_index_slices_init_and_sidx_references() {
+        let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isomiso6");
+        let moov = mp4_box(b"moov", &[0u8; 40]);
+        let sidx = sidx_box(0, 1000, 0, 0, &[(100, 5000), (120, 5000)]);
+        let mut raw = ftyp.clone();
+        raw.extend_from_slice(&moov);
+        raw.extend_from_slice(&sidx);
+        raw.extend_from_slice(&[0u8; 220]); // media the references name
+
+        let index = parse_init_index(&raw).unwrap();
+        let init_end = (ftyp.len() + moov.len() - 1) as u64;
+        let index_end = init_end + sidx.len() as u64;
+        assert_eq!(
+            index.init_range,
+            ByteRange {
+                start: 0,
+                end: init_end
+            }
+        );
+        assert_eq!(
+            index.index_range,
+            ByteRange {
+                start: init_end + 1,
+                end: index_end
+            }
+        );
+        assert_eq!(index.init_data, raw[..=init_end as usize]);
+        assert_eq!(index.index_data, sidx);
+        assert_eq!(index.timescale, 1000);
+        assert_eq!(
+            index.references,
+            vec![
+                SidxReference {
+                    sequence_number: 1,
+                    start_byte: index_end + 1,
+                    end_byte: index_end + 100,
+                    start_ms: 0,
+                    end_ms: 5000,
+                },
+                SidxReference {
+                    sequence_number: 2,
+                    start_byte: index_end + 101,
+                    end_byte: index_end + 220,
+                    start_ms: 5000,
+                    end_ms: 10_000,
+                },
+            ]
+        );
+
+        // The ranges land on the format, and rebuilding from those
+        // known ranges gives the same structure.
+        let mut format = SabrFormat {
+            format_id: FormatId::new(137),
+            mime_type: "video/mp4".to_owned(),
+            bitrate: None,
+            width: None,
+            height: None,
+            fps: None,
+            init_range: None,
+            index_range: None,
+        };
+        index.apply_to(&mut format);
+        assert_eq!(format.init_range, Some((0, init_end)));
+        assert_eq!(format.index_range, Some((init_end + 1, index_end)));
+        assert_eq!(
+            InitIndex::from_ranges(&raw, index.init_range, index.index_range).unwrap(),
+            index
+        );
+    }
+
+    #[test]
+    fn parse_init_index_reads_version1_times_and_first_offset() {
+        let moov = mp4_box(b"moov", &[0u8; 8]);
+        // timescale 90000, earliest 90000 (1s), first_offset 16.
+        let sidx = sidx_box(1, 90_000, 90_000, 16, &[(50, 450_000)]);
+        let mut raw = moov.clone();
+        raw.extend_from_slice(&sidx);
+
+        let index = parse_init_index(&raw).unwrap();
+        assert_eq!(index.earliest_presentation_time, 90_000);
+        assert_eq!(index.first_offset, 16);
+        let reference = index.references[0];
+        assert_eq!(reference.start_byte, raw.len() as u64 + 16);
+        assert_eq!(reference.end_byte, raw.len() as u64 + 65);
+        assert_eq!((reference.start_ms, reference.end_ms), (1000, 6000));
+    }
+
+    #[test]
+    fn parse_init_index_rejects_bad_raw_init_segments() {
+        let moov = mp4_box(b"moov", &[0u8; 8]);
+        let sidx = sidx_box(0, 1000, 0, 0, &[(100, 5000)]);
+
+        // sidx before moov, and no sidx at all.
+        let mut raw = sidx.clone();
+        raw.extend_from_slice(&moov);
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("before moov")
+        ));
+        assert!(matches!(
+            parse_init_index(&moov),
+            Err(Error::Protocol(message)) if message.contains("no sidx")
+        ));
+
+        // Truncated sidx: the error names the needed byte count.
+        let mut raw = moov.clone();
+        raw.extend_from_slice(&sidx[..sidx.len() - 4]);
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("truncated sidx")
+        ));
+
+        // Zero timescale and a hierarchical reference are refused,
+        // as the source parser refuses them.
+        let mut raw = moov.clone();
+        raw.extend(sidx_box(0, 0, 0, 0, &[(100, 5000)]));
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("timescale")
+        ));
+        let mut raw = moov.clone();
+        raw.extend(sidx_box(0, 1000, 0, 0, &[(0x8000_0064, 5000)]));
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("hierarchical")
+        ));
+
+        // Known ranges that do not slice the buffer, or whose index
+        // range is not a sidx, are refused instead of guessed.
+        let mut raw = moov;
+        raw.extend_from_slice(&sidx);
+        assert!(InitIndex::from_ranges(
+            &raw,
+            ByteRange { start: 0, end: 15 },
+            ByteRange {
+                start: 16,
+                end: raw.len() as u64
+            },
+        )
+        .is_err());
+        assert!(InitIndex::from_ranges(
+            &raw,
+            ByteRange { start: 0, end: 15 },
+            ByteRange { start: 0, end: 15 },
+        )
+        .is_err());
     }
 }

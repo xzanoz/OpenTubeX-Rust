@@ -18,7 +18,8 @@
 //! PO-token minting through BotGuard in an isolated webview, and running
 //! the SABR protocol into Shaka. None of that is reimplemented here;
 //! this module only carries the values across (`po_token`,
-//! `signature_timestamp`, `server_abr_streaming_url`) and says which
+//! `signature_timestamp`, `server_abr_streaming_url`, and the raw
+//! SABR document of init/index ranges beside it) and says which
 //! bridge step a response still needs.
 //!
 //! The harness result this encodes: a public video answered playability
@@ -575,7 +576,7 @@ impl Format {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct StreamingData {
     pub expires_in_seconds: Option<u64>,
     pub dash_manifest_url: Option<String>,
@@ -584,6 +585,22 @@ pub struct StreamingData {
     /// carry no URLs of their own; feeding it to Shaka through the SABR
     /// scheme is bridge/app work, not parsing.
     pub server_abr_streaming_url: Option<String>,
+}
+
+// The server-ABR URL carries session/token query parameters, so
+// `Debug` reports only its presence, never the value.
+impl fmt::Debug for StreamingData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamingData")
+            .field("expires_in_seconds", &self.expires_in_seconds)
+            .field("dash_manifest_url", &self.dash_manifest_url)
+            .field("hls_manifest_url", &self.hls_manifest_url)
+            .field(
+                "server_abr_streaming_url",
+                &self.server_abr_streaming_url.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl StreamingData {
@@ -610,6 +627,49 @@ impl StreamingData {
             Some(token) => with_query_params(url, &[("pot", Some(token))]),
             None => url.clone(),
         })
+    }
+}
+
+/// Inclusive byte range, the raw `initRange`/`indexRange` shape
+/// (`{ "start": "0", "end": "600" }` in the player response;
+/// youtubei.js `Format` parses both to numbers the same way).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// The raw SABR fields of one format: its identity plus the
+/// init/index ranges the SABR manifest and segment fetch need.
+/// Kept beside [`Format`] instead of on it so the parsed format
+/// stays the playback view and this stays the raw document view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SabrFormatRanges {
+    pub itag: u64,
+    pub init_range: Option<ByteRange>,
+    pub index_range: Option<ByteRange>,
+}
+
+/// The raw SABR document of a player response: the
+/// `serverAbrStreamingUrl` plus every format's init/index ranges,
+/// in raw `streamingData` order. Present only when the response
+/// carries a non-blank server-ABR URL. The URL value is carried
+/// for the bridge/SABR caller but never printed: `Debug` redacts
+/// it, like [`StreamingData`].
+#[derive(Clone, PartialEq)]
+pub struct SabrDocument {
+    pub server_abr_streaming_url: String,
+    pub formats: Vec<SabrFormatRanges>,
+    pub adaptive_formats: Vec<SabrFormatRanges>,
+}
+
+impl fmt::Debug for SabrDocument {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SabrDocument")
+            .field("server_abr_streaming_url", &"<redacted>")
+            .field("formats", &self.formats)
+            .field("adaptive_formats", &self.adaptive_formats)
+            .finish()
     }
 }
 
@@ -645,7 +705,7 @@ impl CaptionTrack {
 /// What playback can do with a [`VideoInfo`] as parsed, before any
 /// bridge step. This is the decision the harness result forces: SABR
 /// is a route, not an error, and it needs a PO token for attestation.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum PlaybackRoute {
     /// At least one format has a direct URL.
     Direct,
@@ -662,6 +722,23 @@ pub enum PlaybackRoute {
     NoStreams,
 }
 
+// Same redaction as `StreamingData`: the SABR URL is not printed.
+impl fmt::Debug for PlaybackRoute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlaybackRoute::Direct => f.write_str("Direct"),
+            PlaybackRoute::NeedsDecipher => f.write_str("NeedsDecipher"),
+            PlaybackRoute::Sabr { .. } => f
+                .debug_struct("Sabr")
+                .field("server_abr_streaming_url", &"<redacted>")
+                .finish(),
+            PlaybackRoute::Manifest => f.write_str("Manifest"),
+            PlaybackRoute::Unplayable => f.write_str("Unplayable"),
+            PlaybackRoute::NoStreams => f.write_str("NoStreams"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoInfo {
     /// `responseContext.visitorData`: the session value YouTube
@@ -673,6 +750,9 @@ pub struct VideoInfo {
     pub formats: Vec<Format>,
     pub adaptive_formats: Vec<Format>,
     pub streaming: StreamingData,
+    /// Raw SABR document (ranges + server-ABR URL), when the
+    /// response carries one; see [`SabrDocument`].
+    pub sabr: Option<SabrDocument>,
     pub captions: Vec<CaptionTrack>,
 }
 
@@ -768,6 +848,7 @@ pub fn parse_player_response(raw: &Value) -> Result<VideoInfo> {
             server_abr_streaming_url: streaming
                 .and_then(|data| str_field(data, "serverAbrStreamingUrl")),
         },
+        sabr: streaming.and_then(parse_sabr_document),
         captions: parse_captions(raw),
     })
 }
@@ -818,6 +899,49 @@ fn parse_formats(formats: Option<&Value>) -> Vec<Format> {
             })
         })
         .collect()
+}
+
+/// The raw SABR document, or `None` when the response has no
+/// usable server-ABR URL (absent, empty, or whitespace): ranges
+/// without the entry point cannot be fetched, so they are not
+/// carried on their own.
+fn parse_sabr_document(streaming: &Value) -> Option<SabrDocument> {
+    let url = clean_token(
+        streaming
+            .get("serverAbrStreamingUrl")
+            .and_then(Value::as_str),
+    )?;
+    Some(SabrDocument {
+        server_abr_streaming_url: url.to_owned(),
+        formats: parse_sabr_ranges(streaming.get("formats")),
+        adaptive_formats: parse_sabr_ranges(streaming.get("adaptiveFormats")),
+    })
+}
+
+fn parse_sabr_ranges(formats: Option<&Value>) -> Vec<SabrFormatRanges> {
+    let Some(formats) = formats.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    formats
+        .iter()
+        .filter_map(|format| {
+            Some(SabrFormatRanges {
+                itag: u64_field(format, "itag")?,
+                init_range: byte_range_field(format, "initRange"),
+                index_range: byte_range_field(format, "indexRange"),
+            })
+        })
+        .collect()
+}
+
+/// One raw range object. Both bounds must parse (string or number,
+/// as Innertube sends them) and `end` must not precede `start`;
+/// anything else is no range, not a guessed one.
+fn byte_range_field(format: &Value, field: &str) -> Option<ByteRange> {
+    let range = format.get(field)?;
+    let start = u64_field(range, "start")?;
+    let end = u64_field(range, "end")?;
+    (end >= start).then_some(ByteRange { start, end })
 }
 
 fn parse_captions(raw: &Value) -> Vec<CaptionTrack> {
@@ -1363,6 +1487,92 @@ mod tests {
         assert_eq!(info.streaming.expires_in_seconds, Some(21540));
         assert_eq!(info.captions.len(), 1);
         assert_eq!(info.captions[0].language_code, "en");
+    }
+
+    #[test]
+    fn sabr_document_carries_raw_ranges_without_printing_the_url() {
+        // SABR-only answer whose formats carry raw init/index
+        // ranges (string bounds, as Innertube sends them) and a
+        // server-ABR URL with a session token in its query.
+        let mut raw = sabr_player_fixture(0);
+        raw["streamingData"]["serverAbrStreamingUrl"] =
+            json!("https://rr.example/videoplayback?sabr=1&token=secret-token");
+        raw["streamingData"]["formats"] = json!([
+            { "itag": 18, "mimeType": "video/mp4",
+              "initRange": { "start": "0", "end": "599" },
+              "indexRange": { "start": "600", "end": "899" } }
+        ]);
+        raw["streamingData"]["adaptiveFormats"] = json!([
+            { "itag": 140, "mimeType": "audio/mp4",
+              "initRange": { "start": "0", "end": "740" },
+              "indexRange": { "start": 741, "end": 1200 } },
+            // Malformed ranges are dropped, not guessed: reversed
+            // bounds, a missing bound, a non-numeric bound.
+            { "itag": 251, "mimeType": "audio/webm",
+              "initRange": { "start": "900", "end": "100" },
+              "indexRange": { "start": "901" } },
+            { "itag": 248, "mimeType": "video/webm",
+              "initRange": { "start": "x", "end": "100" } }
+        ]);
+        let info = parse_player_response(&raw).unwrap();
+
+        // Classification is unchanged: no format URLs, so SABR.
+        assert!(matches!(info.playback_route(), PlaybackRoute::Sabr { .. }));
+        let sabr = info.sabr.as_ref().expect("SABR document present");
+        assert_eq!(
+            sabr.server_abr_streaming_url,
+            "https://rr.example/videoplayback?sabr=1&token=secret-token"
+        );
+        assert_eq!(
+            sabr.formats,
+            [SabrFormatRanges {
+                itag: 18,
+                init_range: Some(ByteRange { start: 0, end: 599 }),
+                index_range: Some(ByteRange {
+                    start: 600,
+                    end: 899
+                }),
+            }]
+        );
+        assert_eq!(
+            sabr.adaptive_formats[0],
+            SabrFormatRanges {
+                itag: 140,
+                init_range: Some(ByteRange { start: 0, end: 740 }),
+                index_range: Some(ByteRange {
+                    start: 741,
+                    end: 1200
+                }),
+            }
+        );
+        assert_eq!(sabr.adaptive_formats[1].init_range, None);
+        assert_eq!(sabr.adaptive_formats[1].index_range, None);
+        assert_eq!(sabr.adaptive_formats[2].init_range, None);
+        assert_eq!(sabr.adaptive_formats[2].index_range, None);
+
+        // The token-bearing URL is carried, never printed.
+        for printed in [
+            format!("{info:?}"),
+            format!("{:?}", info.streaming),
+            format!("{:?}", info.playback_route()),
+            format!("{sabr:?}"),
+        ] {
+            assert!(!printed.contains("secret-token"), "{printed}");
+            assert!(!printed.contains("rr.example"), "{printed}");
+        }
+
+        // A direct URL outranks SABR, but the document stays as
+        // the fallback; without a server-ABR URL there is no
+        // document at all, ranges or not.
+        raw["streamingData"]["formats"][0]["url"] = json!("https://rr.example/v18");
+        let info = parse_player_response(&raw).unwrap();
+        assert_eq!(info.playback_route(), PlaybackRoute::Direct);
+        assert!(info.sabr.is_some());
+
+        raw["streamingData"]["serverAbrStreamingUrl"] = json!("  ");
+        let info = parse_player_response(&raw).unwrap();
+        assert!(info.sabr.is_none());
+        assert!(!info.has_sabr_fallback());
     }
 
     #[test]
