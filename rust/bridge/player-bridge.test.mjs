@@ -1975,7 +1975,57 @@ test('po-token: remote bgutilsUrls refused, local assets only', async () => {
     './bgutils/botguard.js?x=1',
     '../bgutils/botguard.js',
     'tauri://localhost/other/botguard.js',
-    'file:///tmp/evil/botguard.js'
+    'file:///tmp/evil/botguard.js',
+    // Query/hash on any local spelling: only the bare asset loads.
+    './bgutils/botguard.js#x',
+    'bgutils/botguard.js?x=1',
+    '/bgutils/botguard.js#x',
+    'tauri://localhost/bgutils/botguard.js?x=1',
+    'asset://localhost/bgutils/botguard.js#x',
+    'http://tauri.localhost/bgutils/botguard.js?x=1',
+    'file:///app/bgutils/botguard.js?x=1',
+    'file:///app/bgutils/botguard.js#x',
+    // Backslashes are not separators in the app-local spellings, and
+    // in a file: URL the parser resolves them, landing on the
+    // swapped module here.
+    '.\\bgutils\\botguard.js',
+    'bgutils\\botguard.js',
+    'tauri://localhost\\bgutils\\botguard.js',
+    'file:///app/bgutils\\..\\utils.js',
+    // Encoded traversal that resolves to another module, or stays a
+    // non-canonical relative spelling.
+    'file:///app/bgutils/botguard.js/%2e%2e/utils.js',
+    './bgutils/%2e%2e/bgutils/botguard.js',
+    // Uppercase scheme/host is not an accepted app-local spelling
+    // (file: is the exception below: the URL parser lowercases it).
+    'TAURI://LOCALHOST/bgutils/botguard.js',
+    'Asset://Localhost/bgutils/botguard.js',
+    'HTTP://TAURI.LOCALHOST/bgutils/botguard.js',
+    // A port is a different origin/server, even the default one:
+    // only the exact shell spellings load.
+    'http://tauri.localhost:8080/bgutils/botguard.js',
+    'http://tauri.localhost:80/bgutils/botguard.js',
+    'tauri://localhost:8080/bgutils/botguard.js',
+    'asset://localhost:8080/bgutils/botguard.js',
+    // file: with a host is not a local copy (UNC/remote share);
+    // only the empty/localhost host the parser normalizes away is.
+    'file://evil.example/app/bgutils/botguard.js',
+    'file://127.0.0.1/app/bgutils/botguard.js',
+    // Encoded file: tricks: a swapped module in disguise, encoded
+    // separators fabricating the asset suffix in one segment, NUL
+    // bytes, and an invalid UTF-8 escape.
+    'file:///app/bgutils/%75tils.js',
+    'file:///tmp/evil.js%2f..%2fbgutils%2fbotguard.js',
+    'file:///app/bgutils%2fbotguard.js',
+    'file:///app/bgutils/utils.js%00/bgutils/botguard.js',
+    'file:///app%00/bgutils/botguard.js',
+    'file:///app/bgutils/%c0%afbotguard.js',
+    // Protocol-relative resolves against the page origin's scheme
+    // to a host named bgutils: never the vendored asset.
+    '//bgutils/botguard.js',
+    '///bgutils/botguard.js',
+    // Trimming covers the ends only; an inner space is not the asset.
+    './bgutils/botguard.js x'
   ]) {
     await rejectsWithCode(
       mintPoToken({ ...base, bgutilsUrls: { ...local, botguard: bad } }),
@@ -1996,7 +2046,20 @@ test('po-token: remote bgutilsUrls refused, local assets only', async () => {
     './bgutils/botguard.js', 'bgutils/botguard.js', '/bgutils/botguard.js',
     'tauri://localhost/bgutils/botguard.js',
     'asset://localhost/bgutils/botguard.js',
-    'http://tauri.localhost/bgutils/botguard.js'
+    'http://tauri.localhost/bgutils/botguard.js',
+    // Surrounding whitespace is trimmed before the check.
+    '  ./bgutils/botguard.js  ',
+    '\ttauri://localhost/bgutils/botguard.js\n',
+    // file: spellings the URL parser itself canonicalizes onto the
+    // vendored asset: uppercase scheme, localhost host, encoded
+    // traversal that resolves back to it, backslash separators, and
+    // percent-encoded characters inside the asset's own segments.
+    'FILE:///app/bgutils/botguard.js',
+    'file://localhost/app/bgutils/botguard.js',
+    'file:///app/bgutils/%2e%2e/bgutils/botguard.js',
+    'file:///app\\bgutils\\botguard.js',
+    'file:///app/bgutils/botguard%2ejs',
+    'file:///app/bgutils/%62otguard.js'
   ]) {
     await rejectsWithCode(
       mintPoToken({ ...base, bgutilsUrls: { ...local, botguard: spelling } }),

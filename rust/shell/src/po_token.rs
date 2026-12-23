@@ -1683,6 +1683,24 @@ mod tests {
                 "{spelling}"
             );
         }
+        // Same canonicalization on the `tauri://` spelling:
+        // scheme case and dot segments fetch the same asset and
+        // are stored as the canonical asset, which is also the
+        // exact spelling the bridge's `isLocalBgutilsUrl`
+        // accepts. (Host case is not canonicalized for this
+        // non-special scheme, so `tauri://LOCALHOST/...` is
+        // refused below.)
+        for spelling in [
+            "TAURI://localhost/bgutils/botguard.js",
+            "tauri://localhost/bgutils/./botguard.js",
+            "tauri://localhost/bgutils/x/../botguard.js",
+        ] {
+            let ok = validate_bgutils_urls(&urls(spelling)).expect(spelling);
+            assert_eq!(
+                ok["botguard"], "tauri://localhost/bgutils/botguard.js",
+                "{spelling}"
+            );
+        }
         // Omitted entirely, the shell injects its vendored
         // asset; an
         // empty object and per-key `null` default the same way,
@@ -1756,6 +1774,26 @@ mod tests {
             "tauri://localhost:443/bgutils/botguard.js",
             "https://tauri.localhost/bgutils/botguard.js",
             "http://tauri.localhost./bgutils/botguard.js",
+            // The local asset itself with anything riding on it:
+            // a query or fragment (even an empty one), credentials,
+            // a non-default port, a doubled slash, path case, or
+            // the other module under the Windows/Android spelling.
+            // None canonicalizes to the pinned asset, so all are
+            // refused rather than trimmed into acceptance.
+            "tauri://localhost/bgutils/botguard.js?x=1",
+            "tauri://localhost/bgutils/botguard.js#x",
+            "tauri://localhost/bgutils/botguard.js?",
+            "http://tauri.localhost/bgutils/botguard.js?x=1",
+            "http://tauri.localhost/bgutils/botguard.js#x",
+            "http://user:pass@tauri.localhost/bgutils/botguard.js",
+            "tauri://user:pass@localhost/bgutils/botguard.js",
+            "http://tauri.localhost:443/bgutils/botguard.js",
+            "tauri://localhost:80/bgutils/botguard.js",
+            "tauri://localhost//bgutils/botguard.js",
+            "http://tauri.localhost/bgutils//botguard.js",
+            "tauri://localhost/bgutils/BOTGUARD.js",
+            "http://tauri.localhost/BGUTILS/botguard.js",
+            "http://tauri.localhost/bgutils/utils.js",
             "not a url",
             "",
             "   ",
@@ -1764,17 +1802,34 @@ mod tests {
         }
         assert!(validate_bgutils_urls(&serde_json::json!([])).is_err());
         assert!(validate_bgutils_urls(&serde_json::json!({"botguard": 1})).is_err());
-        // The refusal never echoes the credential-bearing URL.
-        let error = validate_bgutils_urls(&urls("https://user:secret@esm.sh/b.js"))
-            .expect_err("credential URL refused");
-        assert!(!error.contains("secret"), "{error}");
+        // The refusal never echoes the credential-bearing URL,
+        // remote or local.
+        for credentialed in [
+            "https://user:secret@esm.sh/b.js",
+            "http://user:secret@tauri.localhost/bgutils/botguard.js",
+        ] {
+            let error =
+                validate_bgutils_urls(&urls(credentialed)).expect_err("credential URL refused");
+            assert!(!error.contains("secret"), "{error}");
+        }
         // The initialization script injects the same vendored
-        // asset as the bridge's host fallback, frozen against
-        // repointing, with no remote URL anywhere in it.
+        // asset for all three modules as the bridge's host
+        // fallback, frozen against repointing. Only the injected
+        // line is checked for remote URLs: the embedded bridge
+        // source legitimately mentions the old esm.sh pin in its
+        // comments, so a whole-script search would fail on
+        // prose, not on a live URL.
         let script = bridge_script();
-        assert!(script.contains("window.OpenTubeXHost=Object.freeze({bgutilsUrls:Object.freeze("));
-        assert!(script.contains("\"botguard\":\"tauri://localhost/bgutils/botguard.js\""));
-        assert!(!script.contains("esm.sh"));
+        let injected = script.lines().next().expect("injection line");
+        assert_eq!(
+            injected,
+            "window.OpenTubeXHost=Object.freeze({bgutilsUrls:Object.freeze(\
+             {\"botguard\":\"tauri://localhost/bgutils/botguard.js\",\
+             \"utils\":\"tauri://localhost/bgutils/utils.js\",\
+             \"webpo\":\"tauri://localhost/bgutils/webpo.js\"})});"
+        );
+        assert!(!injected.contains("esm.sh"), "{injected}");
+        assert!(!injected.contains("https://"), "{injected}");
     }
 
     #[test]

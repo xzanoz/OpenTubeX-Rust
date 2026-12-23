@@ -458,7 +458,10 @@ fn innertube_injection_script(version: Option<&str>) -> String {
     )
 }
 
-/// Script that exposes `window.OpenTubeXHost.sabrUmpRequest`, the
+/// Script that exposes the shell's vendored bgutils-js asset URLs
+/// as `window.OpenTubeXHost.bgutilsUrls` (the renderer half of
+/// the mint request; `validate_bgutils_urls` in `po_token.rs`
+/// re-checks them) and `window.OpenTubeXHost.sabrUmpRequest`, the
 /// hook the player bridge resolves at segment-request time. It only
 /// forwards the plain-data request to the shell's `sabr_ump_request`
 /// command and returns the raw UMP bytes as a `Uint8Array`; the
@@ -467,6 +470,11 @@ fn innertube_injection_script(version: Option<&str>) -> String {
 /// at call time because it may not exist when this script runs.
 fn ump_host_injection_script() -> &'static str {
     "window.OpenTubeXHost=window.OpenTubeXHost||{};\
+     if(!window.OpenTubeXHost.bgutilsUrls){\
+     window.OpenTubeXHost.bgutilsUrls=Object.freeze({\
+     botguard:'tauri://localhost/bgutils/botguard.js',\
+     utils:'tauri://localhost/bgutils/utils.js',\
+     webpo:'tauri://localhost/bgutils/webpo.js'});}\
      if(!window.OpenTubeXHost.sabrUmpRequest){\
      window.OpenTubeXHost.sabrUmpRequest=async(request)=>{\
      const invoke=window.__TAURI__?.core?.invoke;\
@@ -4292,6 +4300,13 @@ mod tests {
         assert!(script.contains("window.OpenTubeXHost.sabrUmpRequest"));
         assert!(script.contains("invoke('sabr_ump_request',{request})"));
         assert!(script.contains("if(!window.OpenTubeXHost.sabrUmpRequest)"));
+        assert!(script.contains("if(!window.OpenTubeXHost.bgutilsUrls)"));
+        for key in ["botguard", "utils", "webpo"] {
+            assert!(
+                script.contains(&format!("{key}:'tauri://localhost/bgutils/{key}.js'")),
+                "{key}"
+            );
+        }
         assert!(script.contains("value:null"));
     }
 }

@@ -2523,9 +2523,11 @@ pub fn autoplay_host_config(data: &AppData) -> AutoplayHostConfig {
 /// Innertube session the settings carrier holds, and each
 /// `bgutilsUrls` key falls back to the settings carrier, then to
 /// the host shell's `window.OpenTubeXHost.bgutilsUrls` injection,
-/// like the bridge's own per-key fallback. Without attestation
-/// data or a yt config there is nothing honest to mint from, so
-/// the request stays `None` and mint decisions stay stored in
+/// then, on the plain web only, to the vendored bundle the dist
+/// ships (`./bgutils/<key>.js`), like the bridge's own per-key
+/// fallback. Without attestation data or a yt config there is
+/// nothing honest to mint from, so the request stays `None` and
+/// mint decisions stay stored in
 /// `WatchShell` while reloads still go out. The reason is a
 /// placeholder: the SABR session replaces it with its own when
 /// it decides a mint (`PoTokenMintRequest::with_reason`).
@@ -2555,25 +2557,42 @@ fn host_bgutils_urls() -> Option<Value> {
 /// The configured bgutils-js builds, merged per key from the
 /// settings carrier (`bgutilsUrls`) over the host shell's
 /// `window.OpenTubeXHost.bgutilsUrls` injection, the same order
-/// the bridge falls back in. Only the three bridge keys with
-/// non-empty string values survive, trimmed; `None` when no
-/// source configures any, so callers leave the field absent
-/// instead of inventing a URL. Nothing ships a source yet (no
-/// bundled bgutils-js in dist, no shell injection), so this is
-/// the parameter the player path and the mint both read until
-/// one lands.
+/// the bridge falls back in. A key neither source configures
+/// falls back on the plain web to the vendored bundle the dist
+/// ships (`./bgutils/<key>.js`, the relative spelling the
+/// bridge's `isLocalBgutilsUrl` accepts), so a plain-web mint
+/// has a local source with no configuration. The fallback
+/// stays off in the Tauri shell: the shell's mint validation
+/// accepts only its app-local spellings and would refuse a
+/// relative URL, so an unconfigured shell keeps the key absent
+/// instead of building a request that cannot cross. Only the
+/// three bridge keys with non-empty string values survive,
+/// trimmed; `None` only when no source configures any key and
+/// the plain-web fallback is off.
 fn bgutils_urls_config(data: &AppData, host_bgutils: Option<&Value>) -> Option<Value> {
+    bgutils_urls_config_for(data, host_bgutils, !in_tauri_shell())
+}
+
+fn bgutils_urls_config_for(
+    data: &AppData,
+    host_bgutils: Option<&Value>,
+    plain_web: bool,
+) -> Option<Value> {
     let sources = [data.setting("bgutilsUrls"), host_bgutils];
     let mut urls = serde_json::Map::new();
     for key in ["botguard", "utils", "webpo"] {
-        if let Some(url) = sources.iter().find_map(|source| {
+        let configured = sources.iter().find_map(|source| {
             source
                 .and_then(|source| source.get(key))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|url| !url.is_empty())
-        }) {
-            urls.insert(key.into(), Value::String(url.to_owned()));
+        });
+        let url = configured
+            .map(str::to_owned)
+            .or_else(|| plain_web.then(|| format!("./bgutils/{key}.js")));
+        if let Some(url) = url {
+            urls.insert(key.into(), Value::String(url));
         }
     }
     (!urls.is_empty()).then_some(Value::Object(urls))
@@ -7389,15 +7408,43 @@ mod tests {
 
         // The config merge the player path stamps onto the watch
         // document: settings win per key over the host injection,
-        // values trim, junk drops, and no source stays `None`.
+        // values trim, and junk drops. This native build is not
+        // the Tauri shell, so keys no source configures fall
+        // back to the vendored dist bundle instead of staying
+        // absent; a configured key still wins over the bundle.
         assert_eq!(bgutils_urls_config(&data, Some(&host)), Some(urls.clone()));
+        let local = json!({
+            "botguard": "./bgutils/botguard.js",
+            "utils": "./bgutils/utils.js",
+            "webpo": "./bgutils/webpo.js",
+        });
         let mut junk = AppData::default();
         junk.settings.insert(
             "bgutilsUrls".into(),
             json!({ "botguard": "  ", "extra": "https://example.invalid/x.js" }),
         );
-        assert_eq!(bgutils_urls_config(&junk, None), None);
-        assert_eq!(bgutils_urls_config(&AppData::default(), None), None);
+        assert_eq!(bgutils_urls_config(&junk, None), Some(local.clone()));
+        assert_eq!(bgutils_urls_config(&AppData::default(), None), Some(local));
+        assert_eq!(
+            bgutils_urls_config(&data, None),
+            Some(json!({
+                "botguard": "https://example.invalid/botguard.js",
+                "utils": "./bgutils/utils.js",
+                "webpo": "./bgutils/webpo.js",
+            }))
+        );
+        // In the Tauri shell (`plain_web` off) there is no
+        // relative fallback: unconfigured keys stay absent and
+        // no source at all stays `None`, because the shell's
+        // mint validation would refuse `./bgutils/<key>.js`.
+        assert_eq!(
+            bgutils_urls_config_for(&AppData::default(), None, false),
+            None
+        );
+        assert_eq!(
+            bgutils_urls_config_for(&data, None, false),
+            Some(json!({ "botguard": "https://example.invalid/botguard.js" }))
+        );
 
         // Not SABR, no document, and missing mint data all stay
         // None, however complete the rest is.
@@ -7412,7 +7459,13 @@ mod tests {
             .remove("initialAttestationData");
         bare["bgutilsUrls"] = urls.clone();
         assert!(sabr_mint_request_from(&data, Some(&bare), "v1", None).is_none());
-        assert!(sabr_mint_request_from(&AppData::default(), Some(&doc), "v1", None).is_none());
+        // No settings or host source at all still mints on the
+        // plain web: every key takes the vendored dist bundle.
+        let request = sabr_mint_request_from(&AppData::default(), Some(&doc), "v1", None)
+            .expect("plain-web bundle fallback builds a request");
+        assert_eq!(request.bgutils_urls.botguard, "./bgutils/botguard.js");
+        assert_eq!(request.bgutils_urls.utils, "./bgutils/utils.js");
+        assert_eq!(request.bgutils_urls.webpo, "./bgutils/webpo.js");
 
         // Without a playbackRoute, a SABR URL alone marks the
         // session active; an empty sabrData does not.
@@ -7432,10 +7485,12 @@ mod tests {
         // mint call, but never `Debug` output; a stray top-level
         // PO token is not carried into the request at all.
         let mut full = doc.clone();
+        // App-local spellings, so the Tauri invoke args below
+        // pass the shell-rule validation a remote URL fails.
         full["bgutilsUrls"] = json!({
-            "botguard": "https://example.invalid/botguard.js",
-            "utils": "https://example.invalid/utils.js",
-            "webpo": "https://example.invalid/webpo.js",
+            "botguard": "tauri://localhost/bgutils/botguard.js",
+            "utils": "tauri://localhost/bgutils/utils.js",
+            "webpo": "tauri://localhost/bgutils/webpo.js",
         });
         full["initialAttestationData"] =
             json!({ "R": { "bgChallenge": {} }, "T": "attestation-secret" });
@@ -7483,8 +7538,10 @@ mod tests {
             );
         }
 
-        // Empty bgutils values in every source are no URLs:
-        // missing keys, blank/whitespace text, and non-strings.
+        // Empty bgutils values in every source configure
+        // nothing (missing keys, blank/whitespace text, and
+        // non-strings), so on the plain web each key falls
+        // through to the vendored dist bundle.
         for bgutils in [
             json!({}),
             json!({ "botguard": "", "utils": " ", "webpo": null }),
@@ -7492,12 +7549,17 @@ mod tests {
         ] {
             let mut empty = full.clone();
             empty["bgutilsUrls"] = bgutils;
-            assert!(
+            let request =
                 sabr_mint_request_from(&AppData::default(), Some(&empty), "v1", Some(&json!({})))
-                    .is_none(),
-                "bgutilsUrls {} must not mint",
-                empty["bgutilsUrls"]
-            );
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "bgutilsUrls {} must fall back to the bundle",
+                            empty["bgutilsUrls"]
+                        )
+                    });
+            assert_eq!(request.bgutils_urls.botguard, "./bgutils/botguard.js");
+            assert_eq!(request.bgutils_urls.utils, "./bgutils/utils.js");
+            assert_eq!(request.bgutils_urls.webpo, "./bgutils/webpo.js");
         }
 
         // Blank document keys fall through per key to settings,

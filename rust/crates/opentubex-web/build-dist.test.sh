@@ -5,7 +5,9 @@
 # --shaka-only syncs player-bridge.js plus a vendored bgutils-js
 # bundle when rust/bridge/vendor/bgutils-js-4.0.3/ exists, and that --verify
 # rejects missing references, a partial/orphan/stale bgutils copy,
-# and a local bgutils reference with no bundle behind it.
+# a local bgutils reference with no bundle behind it, and a remote
+# bgutils reference (esm.sh or https://...bgutils) in the built
+# index.html or player-bridge.js.
 set -eu
 cd "$(dirname "$0")"
 root=$(mktemp -d)
@@ -102,12 +104,45 @@ check "verify passes with synced bgutils" 0 verify
 rm "$web/dist/bgutils/core/webpo.js"
 check "verify rejects partial dist bgutils" 1 verify
 check "sync restores partial dist bgutils" 0 sync
-echo drift >> "$web/dist/bgutils/utils.js"
-check "verify rejects stale dist bgutils" 1 verify
-check "sync refreshes stale dist bgutils" 0 sync
+# Each of the three modules must byte-match the vendor copy.
+for key in botguard utils webpo; do
+  echo drift >> "$web/dist/bgutils/$key.js"
+  check "verify rejects stale dist bgutils $key.js" 1 verify
+  cp "$vendor/$key.js" "$web/dist/bgutils/$key.js"
+done
 echo extra > "$web/dist/bgutils/extra.js"
 check "verify rejects unexpected dist bgutils file" 1 verify
 check "sync drops unexpected dist bgutils file" 0 sync
+mkdir "$web/dist/bgutils/empty-dir"
+check "verify rejects unexpected dist bgutils directory" 1 verify
+rmdir "$web/dist/bgutils/empty-dir"
+ln -s nowhere "$web/dist/bgutils/broken.js"
+check "verify rejects broken symlink in dist bgutils" 1 verify
+check "sync drops broken symlink in dist bgutils" 0 sync
+
+# Remote bgutils references fail even with the local bundle
+# present, as plain strings with no .js for the generic scan.
+# The bridge copy must byte-match its source, so the remote
+# string goes in both, as a source edit would ship it.
+cp "$web/dist/index.html" "$root/index.html.bak"
+echo '<script>const u = "https://cdn.example.test/bgutils/botguard"</script>' \
+  >> "$web/dist/index.html"
+check "verify rejects https bgutils reference in index" 1 verify
+cp "$root/index.html.bak" "$web/dist/index.html"
+cp "$root/rust/bridge/player-bridge.js" "$root/player-bridge.js.bak"
+echo 'const u = "https://esm.sh/bgutils-js@4.0.3/botguard"' \
+  >> "$root/rust/bridge/player-bridge.js"
+cp "$root/rust/bridge/player-bridge.js" "$web/dist/player-bridge.js"
+check "verify rejects esm.sh bgutils reference in bridge" 1 verify
+# A comment naming the old pin without a package path, as the
+# real bridge does, is not a reference.
+cp "$root/player-bridge.js.bak" "$root/rust/bridge/player-bridge.js"
+echo '// the old esm.sh pin (https://esm.sh/...) is gone' \
+  >> "$root/rust/bridge/player-bridge.js"
+check "sync refreshes bridge after remote reference removed" 0 sync
+check "verify passes with esm.sh comment mention" 0 verify
+cp "$root/player-bridge.js.bak" "$root/rust/bridge/player-bridge.js"
+check "sync restores plain bridge" 0 sync
 
 # Partial vendor source: sync refuses before touching dist.
 rm "$vendor/webpo.js"
@@ -115,6 +150,12 @@ check "sync rejects partial vendor bgutils" 1 sync
 check "verify rejects partial vendor bgutils" 1 verify
 echo "export * from './core/webpo.js'" > "$vendor/webpo.js"
 check "sync recovers once vendor is whole" 0 sync
+# A known bundle file missing from both sides is still partial:
+# mirror-matching the rest must not pass it.
+rm "$vendor/core/WebPoMinter.js" "$web/dist/bgutils/core/WebPoMinter.js"
+check "verify rejects bundle file missing from both sides" 1 verify
+echo "vendored core/WebPoMinter.js" > "$vendor/core/WebPoMinter.js"
+check "sync restores bundle file missing from both sides" 0 sync
 
 # Vendor removed: dist copy is an orphan until sync drops it.
 rm -rf "$root/rust/bridge/vendor"
@@ -122,6 +163,9 @@ check "verify rejects orphan dist bgutils" 1 verify
 check "sync drops orphan dist bgutils" 0 sync
 [ ! -e "$web/dist/bgutils" ] || { echo "FAIL: orphan kept" >&2; fail=1; }
 check "verify passes after orphan dropped" 0 verify
+ln -s nowhere "$web/dist/bgutils"
+check "verify rejects orphan broken bgutils symlink" 1 verify
+rm "$web/dist/bgutils"
 
 # A local bgutils reference with no bundle behind it is a missing
 # reference, even as a plain string the generic JS scan skips.

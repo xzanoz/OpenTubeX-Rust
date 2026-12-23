@@ -22,8 +22,10 @@
 # `./build-dist.sh --verify` only checks an existing dist/ (either
 # build path) and fails hard on any missing file or reference, or
 # a player-bridge.js that differs from rust/bridge/player-bridge.js
-# (a stale copy from before the last bridge edit), or a bgutils
-# copy that is partial, stale, orphaned, or referenced but absent;
+# (a stale copy from before the last bridge edit), a bgutils
+# copy that is partial, stale, orphaned, or referenced but absent,
+# or a remote bgutils reference (esm.sh or any https://...bgutils
+# URL) in dist/index.html or dist/player-bridge.js;
 # the
 # normal and --shaka-only paths run the same check before returning,
 # so a broken dist cannot pass silently. Run --verify again right
@@ -256,22 +258,34 @@ bg_keys = ("botguard", "utils", "webpo")
 vendor = Path("../../bridge/vendor/bgutils-js-"
               + os.environ.get("BGUTILS_VERSION", ""))
 dist_bg = dist / "bgutils"
-if vendor.is_dir() or dist_bg.exists():
+# is_symlink too: a broken dist/bgutils symlink is an orphan
+# exists() alone would wave through.
+if vendor.is_dir() or dist_bg.exists() or dist_bg.is_symlink():
     if not vendor.is_dir():
         problems.append(f"dist/bgutils/ has no {vendor} "
                         "source (orphan copy; run ./build-dist.sh "
                         "--shaka-only or rebuild)")
-    for key in bg_keys:
-        src = vendor / f"{key}.js"
+    # The known bundle copy_bgutils validates before syncing,
+    # checked here too: a core/utils file missing from both
+    # sides would otherwise mirror-match and pass as partial.
+    for rel in ("botguard.js", "utils.js", "webpo.js", "LICENSE",
+                "core/BotGuardClient.js", "core/ChallengeFetcher.js",
+                "core/WebPoMinter.js", "utils/EventEmitterLike.js",
+                "utils/constants.js", "utils/helpers.js",
+                "utils/types.js"):
+        src = vendor / rel
         if vendor.is_dir() and (not src.is_file() or src.stat().st_size == 0):
-            problems.append(f"{vendor}/{key}.js "
+            problems.append(f"{vendor}/{rel} "
                             "missing or empty (partial vendor bundle)")
-    shipped_rels = set()
+    shipped_rels, shipped_dirs = set(), set()
     if vendor.is_dir():
         for src in sorted(vendor.rglob("*")):
+            rel = src.relative_to(vendor).as_posix()
+            if src.is_dir() and not src.is_symlink():
+                shipped_dirs.add(rel)
+                continue
             if not src.is_file() or src.name == "README.md":
                 continue
-            rel = src.relative_to(vendor).as_posix()
             shipped_rels.add(rel)
             shipped = need(f"bgutils/{rel}")
             if shipped and shipped.read_bytes() != src.read_bytes():
@@ -281,10 +295,15 @@ if vendor.is_dir() or dist_bg.exists():
                                 "--shaka-only or rebuild)")
     if dist_bg.is_dir():
         for extra in sorted(dist_bg.rglob("*")):
-            if extra.is_file() and extra.relative_to(
-                    dist_bg).as_posix() not in shipped_rels:
-                problems.append("unexpected file in dist/bgutils/: "
-                                f"{extra.relative_to(dist_bg).as_posix()}")
+            rel = extra.relative_to(dist_bg).as_posix()
+            if extra.is_dir() and not extra.is_symlink():
+                if rel not in shipped_dirs:
+                    problems.append("unexpected directory in "
+                                    f"dist/bgutils/: {rel}")
+            elif rel not in shipped_rels:
+                # Files, broken symlinks, anything else: not in
+                # the scanned bundle, so not shipped.
+                problems.append(f"unexpected file in dist/bgutils/: {rel}")
 shaka = dist / "shaka-player.js"
 if shaka.is_file():
     data = shaka.read_bytes()
@@ -570,7 +589,7 @@ for js in sorted(dist.rglob("*.js")):
 # above) must be one of the three modules and exist in dist/, so
 # wiring the app-local URLs without the bundle fails here instead
 # of at mint time. The old CDN spelling (bgutils-js@4.0.3/botguard)
-# does not match; the shell refuses remote URLs outright.
+# does not match this scan; the remote scan below rejects it.
 for shipped in sorted(dist.rglob("*")):
     if (not shipped.is_file() or shipped.suffix not in (".html", ".css", ".js")
             or shipped.name == "shaka-player.js"
@@ -587,6 +606,28 @@ for shipped in sorted(dist.rglob("*")):
                    f"missing dist/{rel}")
             if msg not in problems:
                 problems.append(msg)
+
+# Remote bgutils must not ship in the two files that can wire
+# the mint: the generic scans miss plain-string URLs (bgutilsUrls
+# values) and extensionless CDN paths (esm.sh/bgutils-js@.../
+# botguard has no .js), and the local scan above matches the
+# bgutils/<name>.js tail of a CDN URL and passes it whenever the
+# local copy exists. A bare comment mention is not a reference:
+# the bridge documents the old pin as https://esm.sh/... with no
+# package path, so require bgutils in the URL or a package path
+# after esm.sh/. Escaped slashes (https:\/\/...) are unescaped
+# first, as the runtime string would be.
+for rel in ("index.html", "player-bridge.js"):
+    path = dist / rel
+    if not path.is_file():
+        continue
+    text = path.read_text(errors="replace").replace("\\/", "/")
+    if rel == "index.html":
+        text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    for ref in dict.fromkeys(re.findall(
+            r"(?i)(?:https?:)?//[^\s'\"`<>)]*bgutils[^\s'\"`<>)]*"
+            r"|\besm\.sh/[A-Za-z0-9@][^\s'\"`<>)]*", text)):
+        problems.append(f"dist/{rel} references remote bgutils: {ref}")
 
 if problems:
     print("dist verification FAILED:", file=sys.stderr)

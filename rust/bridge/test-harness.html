@@ -108,7 +108,9 @@
     <span id="check-extractor" class="todo">not run</span></li>
   <li>Player error surface (missing Shaka URL, no playback):
     <span id="check-player-error" class="todo">not run</span></li>
-  <li>bgutils subpaths load (no BotGuard run, no mint):
+  <li>bgutils subpaths load from the local dist copy
+    (<code>dist/bgutils/</code>, no CDN fallback; no BotGuard run,
+    no mint):
     <span id="check-bgutils" class="todo">not run</span></li>
   <li>Manual, human only: open the dist app itself at phone width,
     screenshot it, check layout, tap targets, and scrolling:
@@ -277,9 +279,18 @@
 <p>
   Checks that the three vendored bgutils-js <code>4.0.3</code> subpath
   builds the bridge expects (<code>botguard</code>, <code>utils</code>,
-  <code>webpo</code>) load from
-  <code>vendor/bgutils-js-4.0.3/</code> and expose the names
-  <code>mintPoToken</code> imports.
+  <code>webpo</code>) load from the local dist copy
+  (<code>../crates/opentubex-web/dist/bgutils/&lt;key&gt;.js</code>,
+  the <code>./bgutils/&lt;key&gt;.js</code> app-local asset
+  <code>isLocalBgutilsUrl</code> accepts, synced by
+  <code>build-dist.sh</code> from
+  <code>rust/bridge/vendor/bgutils-js-4.0.3/</code>) and expose the
+  names <code>mintPoToken</code> imports. There is no CDN or
+  esm.sh fallback: if the local dist copy is missing or fails to
+  load, this check is a FAIL, never a pass. Passing it does not
+  pass the gate; <code>passed</code> stays <code>false</code> and
+  the manual items stay <code>manual-pending</code> until a human
+  runs them on a real phone and the parent records that evidence.
   It does <strong>not</strong> run BotGuard and does <strong>not</strong> mint
   a token: minting must run in an isolated webview/session with no user
   data (see README.md), which this page is not.
@@ -1040,13 +1051,15 @@ document.getElementById('player').addEventListener('click', async (event) => {
   }
 })
 
-// The vendored bundle beside this page (the same files
-// build-dist.sh copies into dist/bgutils/), not a CDN build.
-const BGUTILS_URLS = {
-  botguard: './vendor/bgutils-js-4.0.3/botguard.js',
-  utils: './vendor/bgutils-js-4.0.3/utils.js',
-  webpo: './vendor/bgutils-js-4.0.3/webpo.js'
-}
+// The shipped dist copy, not a CDN build and not the vendor tree
+// beside this page: build-dist.sh syncs
+// rust/bridge/vendor/bgutils-js-4.0.3/ into dist/bgutils/, and the
+// app-local spelling mintPoToken accepts is ./bgutils/<key>.js
+// relative to the dist root. This harness sits outside the dist,
+// so it prefixes DIST to reach that same asset. No fallback: a
+// missing or broken local copy must fail this check honestly.
+const BGUTILS_URLS = Object.fromEntries(
+  ['botguard', 'utils', 'webpo'].map(key => [key, `${DIST}bgutils/${key}.js`]))
 // Names player-bridge.js mintPoToken destructures from each subpath.
 // GOOG_API_KEY is only checked for presence; its value is never printed.
 const BGUTILS_EXPECTED = {
@@ -1060,30 +1073,38 @@ document.getElementById('bgutils').addEventListener('click', async (event) => {
   button.disabled = true
   bgVerdictEl.textContent = 'Checking...'
   bgVerdictEl.className = ''
-  let allLoaded = true
+  const failed = []
   for (const [name, url] of Object.entries(BGUTILS_URLS)) {
     try {
       log(`import('${url}') ...`)
       const mod = await import(/* @vite-ignore */ url)
       const missing = BGUTILS_EXPECTED[name].filter(key => mod[key] === undefined)
       if (missing.length) {
-        allLoaded = false
+        failed.push(name)
         log(`bgutils ${name}: loaded but missing exports: ${missing.join(', ')}`)
       } else {
         log(`bgutils ${name}: loaded, exports present: ${BGUTILS_EXPECTED[name].join(', ')}`)
       }
     } catch (error) {
-      allLoaded = false
-      logError(`bgutils ${name} import`, error)
+      failed.push(name)
+      logError(`bgutils ${name} import from local dist`, error)
     }
   }
+  const allLoaded = failed.length === 0
   log('bgutils check done. No BotGuard run, no token minted (needs isolation).')
   bgVerdictEl.textContent = allLoaded
-    ? 'bgutils: all three subpaths loaded with the expected exports. ' +
-      'Minting itself was not tested and must not run on this page.'
-    : 'bgutils: at least one subpath failed to load or is missing exports. See log.'
+    ? 'bgutils: all three subpaths loaded from the local dist copy ' +
+      'with the expected exports. Minting itself was not tested and ' +
+      'must not run on this page.'
+    : `bgutils FAIL: local dist load failed for ${failed.join(', ')} ` +
+      '(missing exports or import error, see log). No CDN fallback ' +
+      'was tried; build the dist so dist/bgutils/ is synced, then rerun.'
   bgVerdictEl.className = allLoaded ? 'pass' : 'fail'
-  setCheck('bgutils', allLoaded)
+  setCheck('bgutils', allLoaded,
+    allLoaded
+      ? 'pass: botguard/utils/webpo loaded from local dist/bgutils/ ' +
+        '(no BotGuard run, no mint)'
+      : `FAIL: local dist/bgutils/ load failed for ${failed.join(', ')} (see log)`)
   button.disabled = false
 })
 

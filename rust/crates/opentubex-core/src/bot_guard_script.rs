@@ -183,7 +183,9 @@ pub fn interpreter_loaded(javascript: &str) -> Result<(), &'static str> {
 }
 
 /// Headers of the `GenerateIT` request apart from the API key, which
-/// the caller supplies from `bgutils-js`.
+/// the caller supplies from the vendored `bgutils-js`, never a CDN
+/// build. (The interpreter URL above is remote by design: it comes
+/// from the BotGuard challenge itself.)
 pub const GENERATE_IT_HEADERS: [(&str, &str); 2] = [
     ("content-type", "application/json+protobuf"),
     ("x-user-agent", "grpc-web-javascript/0.1"),
@@ -296,12 +298,15 @@ mod tests {
 
     #[test]
     fn only_protocol_relative_urls_gain_https() {
-        assert_eq!(normalize_interpreter_url("//cdn/x.js"), "https://cdn/x.js");
+        assert_eq!(
+            normalize_interpreter_url("//interpreter.example/x.js"),
+            "https://interpreter.example/x.js"
+        );
         assert_eq!(normalize_interpreter_url("///x"), "https:///x");
         assert_eq!(normalize_interpreter_url("/x"), "/x");
         assert_eq!(
-            normalize_interpreter_url("https://cdn/x.js"),
-            "https://cdn/x.js"
+            normalize_interpreter_url("https://interpreter.example/x.js"),
+            "https://interpreter.example/x.js"
         );
         assert_eq!(normalize_interpreter_url(""), "");
     }
@@ -358,7 +363,7 @@ mod tests {
 
     #[test]
     fn debug_never_prints_the_interpreter_url() {
-        let step = initial_challenge_step(true, Some("//cdn.example/secret-path.js"));
+        let step = initial_challenge_step(true, Some("//interpreter.example/secret-path.js"));
         let shown = format!("{step:?}");
         assert_eq!(shown, "LoadInterpreter(<redacted>)");
         assert!(!shown.contains("secret"), "{shown}");

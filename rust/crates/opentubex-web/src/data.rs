@@ -2303,6 +2303,65 @@ pub fn vod_segment_layout(format: &Value) -> Result<VodSegmentLayout, String> {
     })
 }
 
+/// The vendored bgutils-js asset for one module, and only that
+/// asset: the bridge's `isLocalBgutilsUrl` spellings, so a remote
+/// or swapped-module URL never enters the watch document. The
+/// `file:` arm percent-decodes like the bridge's
+/// `decodeURIComponent(pathname)`; a malformed escape refuses.
+fn is_local_bgutils_url(key: &str, url: &str) -> bool {
+    let asset = format!("bgutils/{key}.js");
+    if url == asset
+        || url == format!("./{asset}")
+        || url == format!("/{asset}")
+        || url == format!("tauri://localhost/{asset}")
+        || url == format!("asset://localhost/{asset}")
+        || url == format!("http://tauri.localhost/{asset}")
+    {
+        return true;
+    }
+    let Some(path) = url
+        .get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
+        .map(|_| &url[5..])
+        .filter(|path| !path.contains(['?', '#']))
+    else {
+        return false;
+    };
+    // Remote-share authority and encoded separators are not a
+    // local copy (bridge parity); downstream re-checks anyway.
+    if let Some(after) = path.strip_prefix("//") {
+        let authority = after.split('/').next().unwrap_or_default();
+        if !(authority.is_empty() || authority.eq_ignore_ascii_case("localhost")) {
+            return false;
+        }
+    }
+    let lower = path.to_ascii_lowercase();
+    if ["%2f", "%5c", "%00"].iter().any(|esc| lower.contains(esc)) {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = |byte: u8| (byte as char).to_digit(16).map(|digit| digit as u8);
+            let (Some(high), Some(low)) = (
+                bytes.get(index + 1).copied().and_then(hex),
+                bytes.get(index + 2).copied().and_then(hex),
+            ) else {
+                return false;
+            };
+            decoded.push(high * 16 + low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded)
+        .is_ok_and(|path| path == asset || path.ends_with(&format!("/{asset}")))
+}
+
 /// A raw `/player` answer as the watch document the screens read:
 /// Invidious field names (`authorId`, `lengthSeconds`, `liveNow`,
 /// `formatStreams`, `adaptiveFormats` with `type`/`url`/
@@ -2329,13 +2388,19 @@ pub fn vod_segment_layout(format: &Value) -> Result<VodSegmentLayout, String> {
 /// the app's own config, never YouTube's: the caller passes the
 /// configured bgutils-js builds (`bgutils_urls`, from the
 /// settings carrier / host injection in `app.rs`) and each key
-/// falls back to a raw-carried value; only the three bridge keys
-/// with non-empty string values survive, trimmed. No shipped
-/// source fills it yet (no bundled bgutils-js in dist, no shell
-/// injection), so `None` leaves the field absent rather than
-/// inventing a URL the CSP would block anyway. Absent or
-/// malformed mint data stays absent instead of posing as
-/// attestation the mint would only refuse later.
+/// falls back to a raw-carried value. Only the vendored local
+/// spellings survive, trimmed (mirroring the bridge's
+/// `isLocalBgutilsUrl`: `bgutils/<key>.js` relative, `./`, `/`,
+/// `tauri://localhost/`, `asset://localhost/`, or
+/// `http://tauri.localhost/`, or a `file:` URL ending
+/// `/bgutils/<key>.js` with no query or hash); a remote or
+/// swapped-module value drops per key instead of failing the
+/// document. When no local source survives at all, all three
+/// keys default to `./bgutils/<key>.js`, which the plain-web
+/// dist now bundles; a partial local set stays partial rather
+/// than inventing the other keys' base. Absent or malformed
+/// mint data stays absent instead of posing as attestation the
+/// mint would only refuse later.
 pub fn innertube_player_document(
     raw: &Value,
     bgutils_urls: Option<&Value>,
@@ -2504,7 +2569,11 @@ pub fn innertube_player_document(
         }
     }
     // Configured builds win per key over a raw-carried set, like
-    // the mint's own source order; junk keys and values drop.
+    // the mint's own source order; junk keys drop, and a remote
+    // or swapped-module value drops per key (a local value from
+    // the next source still fills it) instead of failing the
+    // document. No local source at all defaults to the bundled
+    // plain-web dist assets; a partial local set stays partial.
     let mut bgutils = Map::new();
     for key in ["botguard", "utils", "webpo"] {
         let url = [bgutils_urls, raw.get("bgutilsUrls")]
@@ -2514,15 +2583,18 @@ pub fn innertube_player_document(
                     .and_then(|source| source.get(key))
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|url| !url.is_empty())
+                    .filter(|url| is_local_bgutils_url(key, url))
             });
         if let Some(url) = url {
             bgutils.insert(key.into(), Value::String(url.to_owned()));
         }
     }
-    if !bgutils.is_empty() {
-        doc["bgutilsUrls"] = Value::Object(bgutils);
+    if bgutils.is_empty() {
+        for key in ["botguard", "utils", "webpo"] {
+            bgutils.insert(key.into(), Value::String(format!("./bgutils/{key}.js")));
+        }
     }
+    doc["bgutilsUrls"] = Value::Object(bgutils);
     // SABR session data for `sabr_source_from_innertube`: a
     // raw-carried `sabrData` verbatim, else the ustreamer config
     // the /player answer nests under `playerConfig` (youtubei.js
@@ -9304,6 +9376,13 @@ mod tests {
 
     #[test]
     fn innertube_player_document_reports_its_route() {
+        // The bundled plain-web dist assets: the document's
+        // bgutils default when no local source survives.
+        let bundled_bgutils = json!({
+            "botguard": "./bgutils/botguard.js",
+            "utils": "./bgutils/utils.js",
+            "webpo": "./bgutils/webpo.js",
+        });
         // The 2026-12-23 harness shape: OK, adaptive formats with no
         // URLs, one server-ABR URL. SABR is reported, not playable.
         let adaptive: Vec<Value> = (0..14)
@@ -9338,9 +9417,11 @@ mod tests {
             "https://rr.example/videoplayback?sabr=1"
         );
         // A bare /player answer carries no mint data, so none is
-        // invented for the document.
+        // invented for the document; bgutils alone defaults to
+        // the bundled dist assets.
         assert!(doc.get("initialAttestationData").is_none());
         assert!(doc.get("ytConfig").is_none());
+        assert_eq!(doc["bgutilsUrls"], bundled_bgutils);
 
         // Adaptive formats with init/index ranges are SABR
         // streams: their manifest fields survive into the
@@ -9386,12 +9467,15 @@ mod tests {
             json!({ "R": { "bgChallenge": { "program": "p" } }, "T": "eacr" });
         raw["ytConfig"] = json!({ "EVENT_ID": "e1" });
         raw["context"] = json!({ "client": { "clientName": "WEB" } });
+        // A remote bgutils URL is not the vendored asset: it
+        // drops, and with no local source left the bundled
+        // defaults fill all three keys.
         raw["bgutilsUrls"] = json!({ "botguard": "https://example.invalid/botguard.js" });
         let doc = innertube_player_document(&raw, None).unwrap();
         assert_eq!(doc["initialAttestationData"], raw["initialAttestationData"]);
         assert_eq!(doc["ytConfig"], raw["ytConfig"]);
         assert_eq!(doc["context"], raw["context"]);
-        assert_eq!(doc["bgutilsUrls"], raw["bgutilsUrls"]);
+        assert_eq!(doc["bgutilsUrls"], bundled_bgutils);
 
         // Malformed mint data drops out instead of reaching the
         // mint: no object `R`, no attestation.
@@ -9424,7 +9508,8 @@ mod tests {
         // A PO token on the raw answer never enters the
         // document, and empty attestation/bgutils shapes stay
         // unusable: no object `R` drops the attestation, a
-        // non-object `bgutilsUrls` drops out entirely.
+        // non-object or empty `bgutilsUrls` leaves no local
+        // source, so the bundled defaults fill it.
         let mut enriched = raw.clone();
         enriched["poToken"] = json!("token-secret");
         enriched["initialAttestationData"] = json!({});
@@ -9433,40 +9518,81 @@ mod tests {
         assert!(doc.get("poToken").is_none());
         assert!(!doc.to_string().contains("token-secret"), "{doc}");
         assert!(doc.get("initialAttestationData").is_none());
-        assert!(doc.get("bgutilsUrls").is_none());
+        assert_eq!(doc["bgutilsUrls"], bundled_bgutils);
         enriched["initialAttestationData"] = json!({ "R": null });
         enriched["bgutilsUrls"] = json!({});
         let doc = innertube_player_document(&enriched, None).unwrap();
         assert!(doc.get("initialAttestationData").is_none());
-        assert!(doc.get("bgutilsUrls").is_none());
+        assert_eq!(doc["bgutilsUrls"], bundled_bgutils);
 
-        // Configured bgutils builds fill the document per key,
-        // trimmed, winning over a raw-carried set; junk keys and
-        // values drop, and a key the config lacks falls back to
-        // the raw set.
+        // Configured local bgutils builds fill the document per
+        // key, trimmed, winning over a raw-carried set; junk keys
+        // drop, and a key the config lacks (or leaves blank)
+        // falls back to the raw set.
         raw["bgutilsUrls"] = json!({
-            "botguard": "https://example.invalid/raw-botguard.js",
-            "webpo": "https://example.invalid/raw-webpo.js",
+            "botguard": "/bgutils/botguard.js",
+            "webpo": "bgutils/webpo.js",
         });
         let configured = json!({
-            "botguard": " https://example.invalid/botguard.js ",
-            "utils": "https://example.invalid/utils.js",
+            "botguard": " ./bgutils/botguard.js ",
+            "utils": "tauri://localhost/bgutils/utils.js",
             "webpo": "  ",
-            "extra": "https://example.invalid/extra.js",
+            "extra": "./bgutils/extra.js",
         });
         let doc = innertube_player_document(&raw, Some(&configured)).unwrap();
         assert_eq!(
             doc["bgutilsUrls"],
             json!({
-                "botguard": "https://example.invalid/botguard.js",
-                "utils": "https://example.invalid/utils.js",
-                "webpo": "https://example.invalid/raw-webpo.js",
+                "botguard": "./bgutils/botguard.js",
+                "utils": "tauri://localhost/bgutils/utils.js",
+                "webpo": "bgutils/webpo.js",
             })
         );
-        // No config and no raw set: absent, never invented.
+        // The shell's other local spellings enter as supplied.
+        let configured = json!({
+            "botguard": "asset://localhost/bgutils/botguard.js",
+            "utils": "http://tauri.localhost/bgutils/utils.js",
+            "webpo": "file:///opt/app/bgutils/webpo.js",
+        });
+        let doc = innertube_player_document(&raw, Some(&configured)).unwrap();
+        assert_eq!(doc["bgutilsUrls"], configured);
+        // Remote and swapped-module values drop per key without
+        // failing the document: a remote configured botguard
+        // falls back to the raw local one, a `file:` utils with a
+        // query drops, and the partial local set that remains is
+        // not padded with defaults.
+        raw["bgutilsUrls"] = json!({
+            "botguard": "/bgutils/botguard.js",
+            "utils": "https://example.invalid/bgutils/utils.js",
+        });
+        let configured = json!({
+            "botguard": "https://example.invalid/bgutils/botguard.js",
+            "utils": "file:///opt/app/bgutils/utils.js?v=1",
+            "webpo": "./bgutils/webpo.js",
+        });
+        let doc = innertube_player_document(&raw, Some(&configured)).unwrap();
+        assert_eq!(
+            doc["bgutilsUrls"],
+            json!({
+                "botguard": "/bgutils/botguard.js",
+                "webpo": "./bgutils/webpo.js",
+            })
+        );
+        // Every value remote, swapped, or carrying a hash: no
+        // local source survives, so the bundled defaults fill
+        // all three keys.
         raw.as_object_mut().unwrap().remove("bgutilsUrls");
+        let configured = json!({
+            "botguard": "https://example.invalid/bgutils/botguard.js",
+            "utils": "./bgutils/botguard.js",
+            "webpo": "file:///opt/app/bgutils/webpo.js#frag",
+        });
+        let doc = innertube_player_document(&raw, Some(&configured)).unwrap();
+        assert_eq!(doc["bgutilsUrls"], bundled_bgutils);
+        // No config and no raw set: the bundled defaults, even
+        // when the config carries only junk values.
         let doc = innertube_player_document(&raw, Some(&json!({ "utils": 7 }))).unwrap();
-        assert!(doc.get("bgutilsUrls").is_none());
+        assert_eq!(doc["bgutilsUrls"], bundled_bgutils);
 
         // Unplayable is a document with its reason; an Innertube
         // error payload and a shapeless answer are errors.

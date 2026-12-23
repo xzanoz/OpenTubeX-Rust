@@ -6290,9 +6290,9 @@ mod tests {
         let request = PoTokenMintRequest::new(
             "v1",
             BgutilsUrls::new(
-                "https://example.invalid/botguard.js",
-                "https://example.invalid/utils.js",
-                "https://example.invalid/webpo.js",
+                "tauri://localhost/bgutils/botguard.js",
+                "tauri://localhost/bgutils/utils.js",
+                "tauri://localhost/bgutils/webpo.js",
             )
             .unwrap(),
             json!({}),

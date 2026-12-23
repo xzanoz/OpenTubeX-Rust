@@ -3128,8 +3128,20 @@ function isLocalBgutilsUrl(key, url) {
     `http://tauri.localhost/${asset}`].includes(url)) return true
   try {
     const parsed = new URL(url)
-    return parsed.protocol === 'file:' && !parsed.search && !parsed.hash &&
-      decodeURIComponent(parsed.pathname).endsWith(`/${asset}`)
+    // A file: host is a remote share, not a local copy; the parser
+    // normalizes the one local spelling, file://localhost, to an
+    // empty host. Segments are decoded one by one, never as a whole
+    // pathname: an encoded separator or NUL (%2f, %5c, %00) inside a
+    // segment must not fabricate the asset suffix the loader would
+    // not see, so the last two segments must be exactly the asset's
+    // and no segment may decode to a separator or control character.
+    if (parsed.protocol !== 'file:' || parsed.host ||
+        parsed.search || parsed.hash) return false
+    const segments = parsed.pathname.split('/')
+      .map(segment => decodeURIComponent(segment))
+    return segments[segments.length - 2] === 'bgutils' &&
+      segments[segments.length - 1] === `${key}.js` &&
+      segments.every(segment => !/[/\\\u0000-\u001f\u007f]/.test(segment))
   } catch {
     return false
   }

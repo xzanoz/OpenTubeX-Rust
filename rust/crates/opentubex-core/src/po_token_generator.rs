@@ -30,8 +30,8 @@ pub const VIEW_WIDTH: u32 = 1920;
 pub const VIEW_HEIGHT: u32 = 1080;
 pub const DEVICE_SCALE_FACTOR: u32 = 1;
 pub const SCREEN_ORIENTATION_TYPE: &str = "landscapePrimary";
-/// bgutils-js can leave its snapshot pending forever, so generation
-/// and minting both time out after this long.
+/// The vendored bgutils-js can leave its snapshot pending forever,
+/// so generation and minting both time out after this long.
 pub const GENERATE_TIMEOUT_MS: u64 = 30 * 1000;
 /// Placeholder in the cached script replaced with the call arguments.
 pub const PARAMS_PLACEHOLDER: &str = "FT_PARAMS";

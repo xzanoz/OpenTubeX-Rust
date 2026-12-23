@@ -502,19 +502,25 @@ impl BgutilsUrls {
             })
     }
 
-    /// The URLs as the shell's `po_token_generate` accepts them
-    /// (`validate_bgutils_urls` in `rust/shell/src/po_token.rs`),
-    /// checked here so a bad set fails in the renderer with the
-    /// same message instead of crossing IPC first: only `https://`
-    /// (the shipped CDN build) and the app's own local schemes
-    /// (`tauri://`, `asset://`, `tauri.localhost`) may load code
-    /// into the isolated minting webview; `data:`, `blob:`,
-    /// `file:`, plain `http://`, and credential-bearing URLs are
-    /// refused. Errors never echo the URL: a refused one can
-    /// carry a password. The shell re-validates regardless; this
-    /// is the renderer's half of the same check, and it is
-    /// deliberately stricter about spelling (no whitespace,
-    /// backslashes, or scheme-relative forms) than a URL parser.
+    /// The vendored bgutils-js asset for each module, and only
+    /// that asset, mirroring `isLocalBgutilsUrl` in
+    /// `rust/bridge/player-bridge.js`: the plain-web dist's
+    /// relative or root-relative `bgutils/<key>.js`, the app-local
+    /// spellings (`tauri://localhost`, `asset://localhost`,
+    /// `http://tauri.localhost`), or a local `file:` copy of that
+    /// layout (Node harness/tests). Anything else would run
+    /// remote or inline code at mint time (an `https://` CDN pin
+    /// such as esm.sh, `data:`, `blob:`, other `http://`), so it
+    /// is refused, as are a swapped module (the key must match),
+    /// query/hash on a local spelling, whitespace, backslashes,
+    /// and credentials. Errors never echo the URL: a refused one
+    /// can carry a password. The shell
+    /// (`validate_bgutils_urls` in `rust/shell/src/po_token.rs`)
+    /// re-validates regardless and is stricter still, accepting
+    /// only its two canonical spellings
+    /// (`tauri://localhost/...`, `http://tauri.localhost/...`),
+    /// so a relative spelling passes here for the plain web but
+    /// is refused by the shell.
     pub fn validated(&self) -> Result<Self, String> {
         Ok(Self {
             botguard: validated_bgutils_url("botguard", &self.botguard)?,
@@ -613,8 +619,9 @@ impl PoTokenMintRequest {
     /// Options for the bridge's `mintPoToken` hook on the plain
     /// web, where there is no shell webview to isolate the
     /// BotGuard run in. No proxy (the bridge has none) and no
-    /// reason; the URLs go as supplied, the bridge itself
-    /// requires all three non-empty.
+    /// reason; the URLs go as supplied, and the bridge itself
+    /// refuses any that is not its vendored app-local asset
+    /// ([`BgutilsUrls::validated`] is the same check here).
     pub fn bridge_options(&self) -> Value {
         json!({
             "videoId": self.video_id,
@@ -626,50 +633,137 @@ impl PoTokenMintRequest {
     }
 }
 
-/// One bgutils URL under the shell's rule; see
+/// One bgutils URL under the bridge's rule; see
 /// [`BgutilsUrls::validated`]. Returns the trimmed URL.
 fn validated_bgutils_url(key: &str, raw: &str) -> Result<String, String> {
     let url = raw.trim();
     if url.is_empty() {
         return Err(format!("bgutilsUrls.{key} must be a non-empty string"));
     }
-    let invalid = || format!("bgutilsUrls.{key} must be a valid URL");
+    let asset = format!("bgutils/{key}.js");
+    let refused = || format!("bgutilsUrls.{key} must be the app-local {asset} asset");
+    // A URL parser would strip or rewrite these (tabs/newlines
+    // vanish, backslashes become slashes in special schemes);
+    // refuse them instead of guessing what would load.
     if url
         .chars()
         .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
     {
-        return Err(invalid());
+        return Err(refused());
     }
-    let (scheme, rest) = url.split_once("://").ok_or_else(invalid)?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme.is_empty()
-        || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        return Err(invalid());
+    let local = [
+        asset.clone(),
+        format!("./{asset}"),
+        format!("/{asset}"),
+        format!("tauri://localhost/{asset}"),
+        format!("asset://localhost/{asset}"),
+        format!("http://tauri.localhost/{asset}"),
+    ];
+    if local.iter().any(|spelling| spelling == url) || is_local_file_bgutils_url(&asset, url) {
+        Ok(url.to_owned())
+    } else {
+        Err(refused())
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.contains('@') {
-        return Err(format!(
-            "bgutilsUrls.{key} must be an https:// or app-local URL"
-        ));
+}
+
+/// The `file:` half of `isLocalBgutilsUrl`: no query or hash
+/// (not even an empty one), no credentials or port in the
+/// authority, and the percent-decoded pathname, dot segments
+/// resolved as a URL parser resolves them, ends with
+/// `/bgutils/<key>.js`. The scheme is case-insensitive, as in
+/// the bridge's `new URL(...)`; the path is not.
+fn is_local_file_bgutils_url(asset: &str, url: &str) -> bool {
+    let Some(rest) = url
+        .get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
+        .map(|_| &url[5..])
+    else {
+        return false;
+    };
+    if rest.contains(['?', '#']) {
+        return false;
     }
-    // Host without its port; an IPv6 literal keeps its brackets
-    // off, anything else splits at the first colon.
-    let host = match authority.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or_default(),
-        None => authority.split(':').next().unwrap_or_default(),
+    let pathname = match rest.strip_prefix("//") {
+        Some(after) => {
+            let authority = after.split('/').next().unwrap_or_default();
+            // Credentials (`user:pass@`) and a port are refused;
+            // a bracketed IPv6 host keeps its colons.
+            // Only an empty authority or `localhost` is a local
+            // copy, as in the bridge; any other host is a remote
+            // share, and credentials/ports ride along with it.
+            if !(authority.is_empty() || authority.eq_ignore_ascii_case("localhost")) {
+                return false;
+            }
+            &after[authority.len()..]
+        }
+        None => rest,
+    };
+    // A URL parser forces a `file:` pathname absolute.
+    let pathname = if pathname.starts_with('/') {
+        pathname.to_owned()
+    } else {
+        format!("/{pathname}")
+    };
+    // An encoded separator or NUL must not manufacture the
+    // asset layout the loader does not see (bridge parity).
+    let lower = pathname.to_ascii_lowercase();
+    if ["%2f", "%5c", "%00"].iter().any(|esc| lower.contains(esc)) {
+        return false;
     }
-    .to_ascii_lowercase();
-    let local = matches!(scheme.as_str(), "tauri" | "asset") || host == "tauri.localhost";
-    if !(scheme == "https" || local) || (scheme == "https" && host.is_empty()) {
-        return Err(format!(
-            "bgutilsUrls.{key} must be an https:// or app-local URL"
-        ));
+    percent_decode(&resolve_dot_segments(&pathname))
+        .is_some_and(|decoded| decoded.ends_with(&format!("/{asset}")))
+}
+
+/// Dot segments (`.`, `..`, and their `%2e` spellings) resolved
+/// the way a URL parser resolves a pathname, so
+/// `/bgutils/./botguard.js` is the asset and
+/// `/bgutils/botguard.js/..` is not. Empty segments stay, so
+/// `//bgutils//botguard.js` never collapses into the asset.
+fn resolve_dot_segments(pathname: &str) -> String {
+    let dot = |segment: &str| segment.eq_ignore_ascii_case("%2e") || segment == ".";
+    let mut segments: Vec<&str> = Vec::new();
+    let mut trailing_slash = false;
+    for segment in pathname.split('/') {
+        let double = ["..", ".%2e", "%2e.", "%2e%2e"]
+            .iter()
+            .any(|spelling| segment.eq_ignore_ascii_case(spelling));
+        if double {
+            if segments.len() > 1 {
+                segments.pop();
+            }
+            trailing_slash = true;
+        } else if dot(segment) {
+            trailing_slash = true;
+        } else {
+            segments.push(segment);
+            trailing_slash = false;
+        }
     }
-    Ok(url.to_owned())
+    let mut resolved = segments.join("/");
+    if trailing_slash && !resolved.ends_with('/') {
+        resolved.push('/');
+    }
+    resolved
+}
+
+/// `decodeURIComponent`: percent escapes decode as UTF-8, `+`
+/// stays a plus, and a malformed escape or invalid UTF-8 is
+/// `None`, as the bridge's throw is a refusal there.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = text.get(index + 1..index + 3)?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 /// Where a PO-token mint runs. In the Tauri shell it always runs
@@ -7760,9 +7854,9 @@ mod tests {
         PoTokenMintRequest::new(
             "v1",
             BgutilsUrls::new(
-                "https://example.invalid/botguard.js",
-                "https://example.invalid/utils.js",
-                "https://example.invalid/webpo.js",
+                "tauri://localhost/bgutils/botguard.js",
+                "tauri://localhost/bgutils/utils.js",
+                "tauri://localhost/bgutils/webpo.js",
             )
             .unwrap(),
             json!({ "client": { "visitorData": "visitor-secret" } }),
@@ -7812,9 +7906,9 @@ mod tests {
         assert_eq!(
             wire["bgutilsUrls"],
             json!({
-                "botguard": "https://example.invalid/botguard.js",
-                "utils": "https://example.invalid/utils.js",
-                "webpo": "https://example.invalid/webpo.js",
+                "botguard": "tauri://localhost/bgutils/botguard.js",
+                "utils": "tauri://localhost/bgutils/utils.js",
+                "webpo": "tauri://localhost/bgutils/webpo.js",
             })
         );
         assert_eq!(wire["context"], request.context);
@@ -7903,9 +7997,9 @@ mod tests {
         assert_eq!(
             args["bgutilsUrls"],
             json!({
-                "botguard": "https://example.invalid/botguard.js",
-                "utils": "https://example.invalid/utils.js",
-                "webpo": "https://example.invalid/webpo.js",
+                "botguard": "tauri://localhost/bgutils/botguard.js",
+                "utils": "tauri://localhost/bgutils/utils.js",
+                "webpo": "tauri://localhost/bgutils/webpo.js",
             })
         );
         assert_eq!(args["proxyUrl"], "http://127.0.0.1:8080");
@@ -7922,58 +8016,65 @@ mod tests {
         assert!(options.get("proxyUrl").is_none());
         assert!(options.get("reason").is_none());
 
-        // App-local bgutils builds pass, exactly as the shell
-        // accepts them; trimming matches the shell too.
+        // The vendored asset passes in every spelling the
+        // bridge accepts; trimming matches the bridge too.
+        // The relative spellings are the plain web's: the
+        // shell is stricter (only its two canonical spellings)
+        // and refuses them there, deliberately.
         for local in [
+            "bgutils/botguard.js",
+            "./bgutils/botguard.js",
+            "/bgutils/botguard.js",
             "tauri://localhost/bgutils/botguard.js",
             "asset://localhost/bgutils/botguard.js",
             "http://tauri.localhost/bgutils/botguard.js",
-            " https://cdn.example.invalid/botguard.js ",
+            "file:///app/bgutils/botguard.js",
+            " bgutils/botguard.js ",
         ] {
-            let urls = BgutilsUrls::new(
-                local,
-                "https://example.invalid/u.js",
-                "https://example.invalid/w.js",
-            )
-            .unwrap();
+            let urls = BgutilsUrls::new(local, "bgutils/utils.js", "bgutils/webpo.js").unwrap();
             assert!(urls.validated().is_ok(), "{local}");
         }
         assert_eq!(
             BgutilsUrls::new(
-                " https://example.invalid/b.js ",
-                "https://example.invalid/u.js",
-                "https://example.invalid/w.js"
+                " bgutils/botguard.js ",
+                "bgutils/utils.js",
+                "bgutils/webpo.js"
             )
             .unwrap()
             .validated()
             .unwrap()
             .botguard,
-            "https://example.invalid/b.js"
+            "bgutils/botguard.js"
         );
 
-        // Anything that would run arbitrary code in the minting
-        // webview is refused before IPC, with the shell's
-        // message and without echoing the refused URL.
+        // Anything that would run remote, inline, or swapped
+        // code at mint time is refused before IPC, with the
+        // bridge's message and without echoing the refused URL.
         for refused in [
+            "https://cdn.example.invalid/bgutils/botguard.js",
+            "https://esm.sh/bgutils-js@4.0.3/botguard",
             "http://cdn.example.invalid/botguard.js",
             "data:text/javascript,evil()",
             "blob:https://example.invalid/1234",
             "file:///tmp/botguard.js",
             "//cdn.example.invalid/botguard.js",
-            "./bgutils/botguard.js",
-            "https:///botguard.js",
+            "../bgutils/botguard.js",
+            "bgutils/utils.js",
+            "bgutils/botguard.js?v=1",
+            "./bgutils/botguard.js#x",
             "https://user:hunter2@cdn.example.invalid/botguard.js",
+            "bgutils/ botguard.js",
+            "bgutils\\botguard.js",
         ] {
-            let urls = BgutilsUrls::new(
-                refused,
-                "https://example.invalid/u.js",
-                "https://example.invalid/w.js",
-            )
-            .unwrap();
+            let urls = BgutilsUrls::new(refused, "bgutils/utils.js", "bgutils/webpo.js").unwrap();
             let error = urls.validated().unwrap_err();
-            assert!(error.starts_with("bgutilsUrls.botguard must be"), "{error}");
+            assert_eq!(
+                error, "bgutilsUrls.botguard must be the app-local bgutils/botguard.js asset",
+                "{refused}"
+            );
             assert!(!error.contains("hunter2"), "{error}");
             assert!(!error.contains("cdn.example.invalid"), "{error}");
+            assert!(!error.contains("esm.sh"), "{error}");
             // The invoke arguments refuse the same set.
             let bad = PoTokenMintRequest {
                 bgutils_urls: urls,
@@ -7999,9 +8100,9 @@ mod tests {
         }
         assert_eq!(
             po_token_mint_error(&json!(
-                "bgutilsUrls.webpo must be an https:// or app-local URL"
+                "bgutilsUrls.webpo must be the app-local bgutils/webpo.js asset"
             )),
-            "bgutilsUrls.webpo must be an https:// or app-local URL"
+            "bgutilsUrls.webpo must be the app-local bgutils/webpo.js asset"
         );
         assert_eq!(
             po_token_mint_error(&json!({
@@ -8013,6 +8114,113 @@ mod tests {
         );
         assert_eq!(po_token_mint_error(&json!(null)), "PO token minting failed");
         assert_eq!(po_token_mint_error(&json!("")), "PO token minting failed");
+    }
+
+    #[test]
+    fn bgutils_urls_validated_is_vendor_only_per_key() {
+        let urls = |botguard: &str| {
+            BgutilsUrls::new(botguard, "bgutils/utils.js", "bgutils/webpo.js").unwrap()
+        };
+        // `file:` copies of the vendored layout, as the bridge's
+        // URL parser sees them: scheme case-insensitive, a host
+        // allowed, percent-decoded pathname, dot segments
+        // resolved.
+        for local in [
+            "file:/app/bgutils/botguard.js",
+            "file:app/bgutils/botguard.js",
+            "file:bgutils/botguard.js",
+            "FILE:///app/bgutils/botguard.js",
+            "file://localhost/app/bgutils/botguard.js",
+            // (file://host and %2F spellings are refused below)
+            "file:///app/bgutils/%62otguard.js",
+            "file:///app/bgutils/./botguard.js",
+            "file:///app/x/../bgutils/botguard.js",
+            "file:///app/bgutils/%2e%2e/bgutils/botguard.js",
+        ] {
+            assert!(urls(local).validated().is_ok(), "{local}");
+        }
+        // Near misses: wrong host/scheme case/port, a subdir or
+        // parent prefix, empty segments, and `file:` with a
+        // query/hash (even empty), credentials, a port, a
+        // malformed escape, or a path that only looks like the
+        // asset before dot segments resolve.
+        for refused in [
+            "TAURI://localhost/bgutils/botguard.js",
+            "tauri://LOCALHOST/bgutils/botguard.js",
+            "tauri://evil.example/bgutils/botguard.js",
+            "asset://evil.example/bgutils/botguard.js",
+            "http://tauri.localhost:80/bgutils/botguard.js",
+            "https://tauri.localhost/bgutils/botguard.js",
+            "x/bgutils/botguard.js",
+            "./x/bgutils/botguard.js",
+            "bgutils//botguard.js",
+            "bgutils/botguard.js/",
+            "/BGUTILS/botguard.js",
+            "file:///app/bgutils/botguard.js?",
+            "file:///app/bgutils/botguard.js#",
+            "file:///app/bgutils/botguard.js?x=1",
+            "file://user:hunter2@host/app/bgutils/botguard.js",
+            "file://host/app/bgutils/botguard.js",
+            "file://evil.example/app/bgutils/botguard.js",
+            "file:///app/bgutils%2Fbotguard.js",
+            "file:///app/bgutils%5cbotguard.js",
+            "file://localhost:123/app/bgutils/botguard.js",
+            "file:///app/bgutils/botguard.js%zz",
+            "file:///app/bgutils/botguard.js%ff",
+            "file:///app//bgutils//botguard.js",
+            "file:///app/bgutils/botguard.js/..",
+            "file:///app/bgutils/botguard.js/.",
+            "file://bgutils/botguard.js",
+            "file:///app/bgutils/utils.js",
+        ] {
+            let error = urls(refused).validated().unwrap_err();
+            assert_eq!(
+                error, "bgutilsUrls.botguard must be the app-local bgutils/botguard.js asset",
+                "{refused}"
+            );
+            assert!(!error.contains("hunter2"), "{error}");
+        }
+        // The key must match for every module, not just
+        // botguard: a swapped set names the first wrong key.
+        for (swapped, key) in [
+            (
+                BgutilsUrls::new("bgutils/utils.js", "bgutils/utils.js", "bgutils/webpo.js"),
+                "botguard",
+            ),
+            (
+                BgutilsUrls::new(
+                    "bgutils/botguard.js",
+                    "bgutils/webpo.js",
+                    "bgutils/webpo.js",
+                ),
+                "utils",
+            ),
+            (
+                BgutilsUrls::new(
+                    "bgutils/botguard.js",
+                    "bgutils/utils.js",
+                    "bgutils/botguard.js",
+                ),
+                "webpo",
+            ),
+        ] {
+            let error = swapped.unwrap().validated().unwrap_err();
+            assert_eq!(
+                error,
+                format!("bgutilsUrls.{key} must be the app-local bgutils/{key}.js asset")
+            );
+        }
+        // A blank field built directly still refuses as empty,
+        // never as a URL echo.
+        let blank = BgutilsUrls {
+            botguard: " ".to_owned(),
+            utils: "bgutils/utils.js".to_owned(),
+            webpo: "bgutils/webpo.js".to_owned(),
+        };
+        assert_eq!(
+            blank.validated().unwrap_err(),
+            "bgutilsUrls.botguard must be a non-empty string"
+        );
     }
 
     #[test]

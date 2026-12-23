@@ -34,13 +34,15 @@ the bridge is written against them and must be rechecked on upgrades
 | --- | --- | --- | --- |
 | shaka-player | `^5.3.7` (locked 5.3.7, patched) | `shakaUrl` | Vendored into the web dist as `shaka-player.js` by `build-dist.sh` (see "Updating a vendored or pinned bundle") |
 | youtubei.js | `^18.3.0` (locked 18.3.0, patched) | `library` / `globalName` / `youtubeiUrl` / `window.OpenTubeXYoutubei` | Not bundled in the dist and not loaded by the Rust app yet; only the harnesses load it (CDN in `test-harness.html`, scratch install in `youtubei-harness.mjs`) |
-| bgutils-js | `^4.0.3` (locked 4.0.3) | `bgutilsUrls.botguard` / `.utils` / `.webpo` | Vendored at `vendor/bgutils-js-4.0.3/`; build-dist syncs it to `dist/bgutils/`, shell defaults to app-local assets and rejects remote URLs |
+| bgutils-js | `^4.0.3` (locked 4.0.3) | `bgutilsUrls.botguard` / `.utils` / `.webpo` | Vendored at `rust/bridge/vendor/bgutils-js-4.0.3/`; `build-dist.sh` syncs it to `dist/bgutils/`, shell defaults to app-local assets and rejects remote URLs |
 
 So "the bridge bundles no library" is about `player-bridge.js`
-itself. Exactly one library build is vendored into the shipped dist
-today (Shaka); the other two are pinned but still arrive from outside
-the dist. Do not describe youtubei.js or bgutils-js as vendored until
-a scanned bundle actually lands in the dist.
+itself. Two library builds are vendored into the shipped dist today
+(Shaka, and bgutils-js 4.0.3 from
+`rust/bridge/vendor/bgutils-js-4.0.3/`, synced to `dist/bgutils/`);
+youtubei.js is pinned but not vendored yet and still arrives from
+outside the dist. Do not describe youtubei.js as vendored until a
+scanned bundle actually lands in the dist.
 
 ## How Rust calls it
 
@@ -314,8 +316,9 @@ URLs must arrive on the watch document or through the settings
 carrier (`sabr_mint_request` in the web crate merges document, then
 settings, then any host injection per key), and with no source the
 mint request is not built at all rather than inventing a URL.
-bgutils-js 4.0.3 is vendored at `vendor/bgutils-js-4.0.3/` and synced
-to `dist/bgutils/`; the shell defaults to those app-local assets and
+bgutils-js 4.0.3 is vendored at
+`rust/bridge/vendor/bgutils-js-4.0.3/` and synced to
+`dist/bgutils/`; the shell defaults to those app-local assets and
 rejects remote URLs in the mint window.
 
 `initialAttestationData` is the raw watch-page attestation (the
@@ -538,11 +541,22 @@ items 10-12 are human only and stay `manual-pending` in the JSON.
    exactly as returned appear on the page and in the console.
 7. **Check bgutils loads (no mint)** (separate button). Imports the
    three vendored bgutils-js `4.0.3` modules `mintPoToken` expects
-   (`./vendor/bgutils-js-4.0.3/botguard.js`, `.../utils.js`,
-   `.../webpo.js`) and reports whether `BotGuardClient`, `buildURL` /
-   `GOOG_API_KEY`, and `WebPoMinter` are present. It does not run
-   BotGuard or mint a token; minting needs the isolated session
-   described above, which this page is not.
+   from the local dist copy (`dist/bgutils/botguard.js`,
+   `dist/bgutils/utils.js`, `dist/bgutils/webpo.js`, reached from
+   the harness as `../crates/opentubex-web/dist/bgutils/<key>.js`;
+   the app-local spelling is `./bgutils/<key>.js` relative to the
+   dist root). `build-dist.sh` syncs that copy from
+   `rust/bridge/vendor/bgutils-js-4.0.3/`, so build the dist before
+   running this item. There is no CDN or esm.sh fallback: a missing
+   or broken local dist copy, or a missing export, is recorded as
+   FAIL, never rounded up to a pass. It reports whether
+   `BotGuardClient`, `buildURL` / `GOOG_API_KEY`, and `WebPoMinter`
+   are present. It does not run BotGuard or mint a token; minting
+   needs the isolated session described above, which this page is
+   not. Passing this item does not pass the phone gate: `passed`
+   stays `false` and the manual items stay `manual-pending` until
+   a human runs them on a real phone and the parent records that
+   evidence outside the page.
 8. **Check player error surface (no playback).** Calls
    `createPlayer` with a deliberately missing shaka URL and checks
    the rejection is a `BridgeError` with code
@@ -903,7 +917,9 @@ Per library, the moving parts that must change together:
 - Bundled copies of shaka-player, youtubei.js, or bgutils-js inside
   `player-bridge.js`; the caller supplies them as a host object, a
   page global, or a URL. Vendoring a build beside the bridge in the
-  dist (Shaka today) is a host decision that follows the rescan
+  dist (Shaka and bgutils-js 4.0.3 today, the latter from
+  `rust/bridge/vendor/bgutils-js-4.0.3/` synced to `dist/bgutils/`;
+  youtubei.js not yet) is a host decision that follows the rescan
   procedure above, not something the bridge file absorbs.
 
 If a change seems to need one of these in JS, it belongs in Rust, with
