@@ -1,0 +1,752 @@
+//! Desktop-shell parity audit: Electron `src/main` versus this Tauri
+//! shell, at HEAD `9bebdd3`.
+//!
+//! This module is documentation plus the pure decisions a wiring
+//! batch needs. It is deliberately not declared in `lib.rs` yet; the
+//! coordinator wires it together with the behavior it describes.
+//! Nothing here calls Tauri, the OS, or the network.
+//!
+//! Headline finding: the pure logic for most areas already exists in
+//! `opentubex-core` (deep links, keyboard shortcuts, the power-save
+//! blocker state machine, tab/session/menu helpers), but the shell
+//! uses none of it. `lib.rs` builds one window, registers no menu,
+//! tray, custom protocol, or deep-link handler, and its only
+//! launch-argument handling is the single-instance handoff, which
+//! forwards raw args to the renderer as a `second-instance` event.
+//! Parity work is therefore mostly shell wiring, not new logic.
+//!
+//! Tauri facts checked against Context7 (`/tauri-apps/tauri`,
+//! 2026-12-23): menus are built in `setup` (`MenuBuilder`,
+//! `app.set_menu`), custom schemes use
+//! `Builder::register_uri_scheme_protocol` (handler gets an
+//! `http::Request`, returns an `http::Response`; origin differs per
+//! platform), and global shortcuts live in the separate
+//! `tauri-plugin-global-shortcut` plugin, not in Tauri core.
+//! Accelerator strings follow muda's parser (the menu backend):
+//! `CmdOrCtrl`, `Cmd`, `Ctrl`, `Alt`, `Shift` modifiers and named
+//! keys such as `Tab`, `Enter`, `Left`, `F11`, `Comma`, or a literal
+//! `+` for the plus key.
+
+use opentubex_core::deep_links::get_link_url;
+use opentubex_core::keyboard_shortcuts::get_electron_accelerator;
+
+/// How far the Rust shell is from the Electron behavior in one area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParityStatus {
+    /// Present and wired in the shell.
+    Wired,
+    /// Pure logic exists in `opentubex-core`; the shell never calls it.
+    CoreOnly,
+    /// No equivalent in the shell or core wiring.
+    Missing,
+    /// Electron does not do this either; do not add it for parity.
+    NotApplicable,
+    /// Needs a platform decision or dependency before it can be wired.
+    Blocked,
+}
+
+/// One audited area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParityItem {
+    pub area: &'static str,
+    /// What Electron does, with the source file.
+    pub electron: &'static str,
+    /// What the Rust shell does today.
+    pub shell_rust: &'static str,
+    pub status: ParityStatus,
+    /// The next concrete step, or the honest limit.
+    pub next_step: &'static str,
+}
+
+/// The audit. Line counts are from the Electron sources at audit time.
+pub const PARITY_AUDIT: &[ParityItem] = &[
+    ParityItem {
+        area: "Tabs and windows",
+        electron: "Per-window tab strips with incognito tabs, previews, \
+                   closed-tab/window restore, multi-select, and tab \
+                   sync (src/main/tabs/, TabManager.js alone is 3,120 \
+                   lines; menu entries in setMenu, src/main/index.js).",
+        shell_rust: "One window from tauri.conf.json; no tab or window \
+                     commands; a second launch only focuses it. Core \
+                     has tab_* modules the shell never calls.",
+        status: ParityStatus::CoreOnly,
+        next_step: "Decide whether tabs live in the renderer (one \
+                    webview, routes as tabs) or as native windows; \
+                    Electron parity needs per-tab webviews or a \
+                    renderer tab strip plus session persistence. This \
+                    is the largest remaining shell gap.",
+    },
+    ParityItem {
+        area: "Tab session restore and startup behavior",
+        electron: "TabSessionStore persists per-window sessions; \
+                   startupBehavior picks loadAllTabs, \
+                   restoreTabLoadState, loadLastActiveTab, \
+                   loadLandingPage, or emptySession; closed windows \
+                   reopen with their session (ClosedWindowHistory.js).",
+        shell_rust: "Window geometry persists; no tab session is saved \
+                     or restored, and no startup-behavior setting is \
+                     read by the shell.",
+        status: ParityStatus::CoreOnly,
+        next_step: "Persist the renderer's tab list through the \
+                    existing datastore commands and restore it on \
+                    launch; core tab_session_store/tab_preferences \
+                    hold the pure shapes.",
+    },
+    ParityItem {
+        area: "Application menu",
+        electron: "setMenu builds File/Edit/View/Navigate/Tabs/Window \
+                   (plus the macOS app menu), labels from the main \
+                   translator, accelerators from the configured \
+                   keyboardShortcuts setting, most actions suppressed \
+                   for shortcut-blocked windows (src/main/index.js).",
+        shell_rust: "No menu is built or set; whatever the platform \
+                     shows by default is not the Electron menu.",
+        status: ParityStatus::Missing,
+        next_step: "Build the menu in setup from menu_spec() below, \
+                    resolving labels through the locale files and \
+                    accelerators through tauri_accelerator(); route \
+                    menu events to the same actions Electron runs.",
+    },
+    ParityItem {
+        area: "Context menu",
+        electron: "Custom context menu with tab items, open-in-new-tab/\
+                   incognito/window for in-app links, save/copy image, \
+                   external search, and shareable-URL rewriting \
+                   (src/main/contextMenu.js, 946 lines).",
+        shell_rust: "No context-menu handling; the webview's native \
+                     menu shows uncustomized.",
+        status: ParityStatus::Missing,
+        next_step: "Tauri has no Electron-style context-menu hook for \
+                    arbitrary page content; parity means a renderer-\
+                    drawn menu (core context_menu modules) plus \
+                    suppressing the native one where the platform \
+                    allows. Exact native parity is not reachable.",
+    },
+    ParityItem {
+        area: "Tray, dock, and taskbar media controls",
+        electron: "Tray icon/menu with hide-to-tray, dock and Windows \
+                   thumbnail-toolbar media buttons (src/main/tray.js, \
+                   dockMedia.js).",
+        shell_rust: "No tray icon, no hide-to-tray, no media buttons.",
+        status: ParityStatus::Missing,
+        next_step: "Tauri core has a tray API; wiring needs the \
+                    media-session state the renderer owns, so it \
+                    follows the tab/player wiring, not before.",
+    },
+    ParityItem {
+        area: "Keyboard shortcuts (in-app)",
+        electron: "Menu accelerators plus renderer shortcuts from \
+                   DefaultKeyboardShortcuts with user overrides \
+                   (src/constants.js); no shortcut fires in a \
+                   shortcut-blocked window.",
+        shell_rust: "No menu, so no accelerators; core \
+                     keyboard_shortcuts ports defaults, overrides, \
+                     and the Electron accelerator conversion, unused \
+                     by the shell.",
+        status: ParityStatus::CoreOnly,
+        next_step: "Feed configured shortcuts through \
+                    tauri_accelerator() when building the menu; keep \
+                    the blocked-window rule as a shell-side set.",
+    },
+    ParityItem {
+        area: "Global shortcuts",
+        electron: "None. globalShortcut is never registered in \
+                   src/main (it appears only in the test mock list); \
+                   every shortcut is a menu accelerator or renderer \
+                   key handling.",
+        shell_rust: "None, matching Electron.",
+        status: ParityStatus::NotApplicable,
+        next_step: "Do not add tauri-plugin-global-shortcut for \
+                    parity; it would be new behavior, and on Wayland \
+                    it cannot work the same way anyway.",
+    },
+    ParityItem {
+        area: "Power save blocker",
+        electron: "Renderer IPC starts one prevent-display-sleep \
+                   blocker per window during playback; DLNA cast \
+                   holds prevent-app-suspension (powerSaveBlockerIpc.js, \
+                   castIpc.js).",
+        shell_rust: "No command and no OS inhibitor; core \
+                     power_save_blocker_ipc ports the per-window \
+                     state machine, unused by the shell.",
+        status: ParityStatus::Blocked,
+        next_step: "Needs a platform inhibitor per OS (the core state \
+                    machine decides start/stop; something must own \
+                    the actual wake lock). Pick the mechanism before \
+                    wiring; do not fake it with a no-op command.",
+    },
+    ParityItem {
+        area: "Custom protocol handlers",
+        electron: "Privileged app:// (bundle files, allowlist + CSP), \
+                   downloadmedia:// (streaming), and imagecache:// \
+                   (cached images with auth) schemes \
+                   (protocol.registerSchemesAsPrivileged/handle in \
+                   src/main/index.js).",
+        shell_rust: "No scheme is registered; Tauri serves the \
+                     frontend itself, and downloads/cast use plain \
+                     commands and a local media proxy.",
+        status: ParityStatus::Missing,
+        next_step: "app:// needs no port (Tauri asset serving covers \
+                    it, with its own CSP in tauri.conf.json). \
+                    downloadmedia:// and imagecache:// only matter \
+                    if the renderer starts requesting those URLs; \
+                    register them then via register_uri_scheme_protocol, \
+                    noting the per-platform origin difference.",
+    },
+    ParityItem {
+        area: "Deep links (opentubex://)",
+        electron: "registerProtocolClient claims opentubex:// after \
+                   the first window shows (skipped for portable \
+                   builds); links normalize to http(s) web links only, \
+                   freetube:// included, Qt-style https// repaired; \
+                   second-instance honors --new-window and \
+                   openDeepLinksInNewWindow (deepLinks.js, index.js).",
+        shell_rust: "Single-instance handoff forwards raw args to the \
+                     renderer unparsed; the scheme is not claimed \
+                     with the OS, so opentubex:// links never reach \
+                     the app. Core deep_links ports the normalization.",
+        status: ParityStatus::CoreOnly,
+        next_step: "Classify args with classify_launch_args() in the \
+                    handoff and at first launch; claiming the scheme \
+                    needs bundle metadata per platform (desktop file, \
+                    registry, Info.plist), which is packaging work, \
+                    not shell code.",
+    },
+    ParityItem {
+        area: "Session, permissions, proxy, and request hooks",
+        electron: "Default session with permission allowlist \
+                   (fullscreen, clipboard write, video-only media, \
+                   file system), proxy settings, fixed user agent, \
+                   webRequest header/CORS/error hooks, spellchecker \
+                   disabled, and an isolated potoken partition \
+                   (src/main/index.js, poTokenGenerator.js).",
+        shell_rust: "None of it; the webview runs with platform \
+                     defaults and the CSP from tauri.conf.json.",
+        status: ParityStatus::Blocked,
+        next_step: "Tauri exposes only part of this surface; each hook \
+                    needs checking against what the platform webview \
+                    allows. Treat as per-item decisions, not one \
+                    wiring batch, and do not claim Electron's \
+                    permission model carries over.",
+    },
+];
+
+/// What a launch or second-instance handoff should do, mirroring the
+/// `second-instance` handler in `src/main/index.js`. The quitting/
+/// relaunch branch and tray show/hide choice stay with the caller,
+/// which owns window state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchAction {
+    /// No link: bring the existing window forward.
+    FocusExisting,
+    /// Open the web link in the existing window.
+    OpenInExisting(String),
+    /// Open the web link in a new window (`--new-window`, or a deep
+    /// link while `openDeepLinksInNewWindow` is on).
+    OpenInNewWindow(String),
+    /// `--new-window` without a link.
+    NewWindow,
+}
+
+/// Classifies launch arguments (without the program name, matching
+/// what the shell's single-instance handoff forwards). Only http(s)
+/// web links survive normalization, so internal routes and flags
+/// other than `--new-window` never open anything, as in Electron.
+pub fn classify_launch_args(args: &[String], open_deep_links_in_new_window: bool) -> LaunchAction {
+    // Core get_link_url skips argv[0] like the JS original.
+    let argv: Vec<Option<&str>> = std::iter::once(None)
+        .chain(args.iter().map(|arg| Some(arg.as_str())))
+        .collect();
+    let link = get_link_url(&argv);
+    let new_window = args.iter().any(|arg| arg == "--new-window");
+    match (new_window, link) {
+        (true, Some(url)) => LaunchAction::OpenInNewWindow(url),
+        (true, None) => LaunchAction::NewWindow,
+        (false, Some(url)) if open_deep_links_in_new_window => LaunchAction::OpenInNewWindow(url),
+        (false, Some(url)) => LaunchAction::OpenInExisting(url),
+        (false, None) => LaunchAction::FocusExisting,
+    }
+}
+
+/// Converts a portable shortcut (`ctrl+shift+T`, as stored in the
+/// keyboardShortcuts setting) to a Tauri/muda menu accelerator.
+/// Returns `None` for empty and range shortcuts (via core's Electron
+/// conversion) and for keys muda's parser does not name, so a menu
+/// item ends up without an accelerator instead of failing to build.
+pub fn tauri_accelerator(shortcut: &str) -> Option<String> {
+    let electron = get_electron_accelerator(shortcut)?;
+    let mut parts: Vec<&str> = electron.split('+').collect();
+    let key = parts.pop()?;
+    // Electron spells the plus key "Plus"; muda wants the literal.
+    let key = if key == "Plus" { "+" } else { key };
+    if !is_muda_key(key) {
+        return None;
+    }
+    let mut accelerator = parts.join("+");
+    if !accelerator.is_empty() {
+        accelerator.push('+');
+    }
+    accelerator.push_str(key);
+    Some(accelerator)
+}
+
+/// Whether muda's accelerator parser names this key: single letters
+/// and digits, the punctuation it lists, and the named keys the
+/// default shortcuts use. Anything else (for example `?`, which is
+/// shift+slash on most layouts) is rejected rather than guessed.
+fn is_muda_key(key: &str) -> bool {
+    if key.len() == 1 {
+        let byte = key.as_bytes()[0];
+        return byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'+' | b'-' | b',' | b'.' | b'/' | b';' | b'\'' | b'[' | b']' | b'\\' | b'`' | b'='
+            );
+    }
+    matches!(
+        key.to_ascii_uppercase().as_str(),
+        "TAB"
+            | "ENTER"
+            | "SPACE"
+            | "ESCAPE"
+            | "ESC"
+            | "BACKSPACE"
+            | "DELETE"
+            | "HOME"
+            | "END"
+            | "PAGEUP"
+            | "PAGEDOWN"
+            | "LEFT"
+            | "RIGHT"
+            | "UP"
+            | "DOWN"
+            | "ARROWLEFT"
+            | "ARROWRIGHT"
+            | "ARROWUP"
+            | "ARROWDOWN"
+            | "COMMA"
+            | "PERIOD"
+            | "MINUS"
+            | "SLASH"
+            | "SEMICOLON"
+            | "QUOTE"
+            | "BRACKETLEFT"
+            | "BRACKETRIGHT"
+            | "BACKSLASH"
+            | "BACKQUOTE"
+            | "EQUAL"
+    ) || (key.len() >= 2
+        && key.as_bytes()[0].eq_ignore_ascii_case(&b'F')
+        && key[1..].parse::<u8>().is_ok_and(|n| (1..=35).contains(&n)))
+}
+
+/// One application-menu entry, as data for the wiring batch. `id` is
+/// the stable event id, `label_key` the locale key Electron passes to
+/// its translator, and `shortcut_path` the keyboardShortcuts setting
+/// path whose configured value becomes the accelerator, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuItemSpec {
+    pub submenu: &'static str,
+    pub id: &'static str,
+    pub label_key: &'static str,
+    pub shortcut_path: Option<&'static str>,
+}
+
+/// The Electron application menu (`setMenu` in `src/main/index.js`),
+/// flattened. Separators, the macOS app menu, role items
+/// (cut/copy/paste/quit and friends), the conditional Trending/Most
+/// Popular entries, and hidden duplicate accelerators (reload alt,
+/// macOS history alt) are wiring details the builder adds around
+/// these entries; every action Electron exposes is listed once.
+pub fn menu_spec() -> &'static [MenuItemSpec] {
+    use MenuItemSpec as Item;
+    &[
+        Item {
+            submenu: "File",
+            id: "new-window",
+            label_key: "New Window",
+            shortcut_path: Some("APP.GENERAL.NEW_WINDOW"),
+        },
+        Item {
+            submenu: "File",
+            id: "reopen-closed-window",
+            label_key: "App Menu.Reopen Closed Window",
+            shortcut_path: Some("APP.GENERAL.RESTORE_CLOSED_WINDOW"),
+        },
+        Item {
+            submenu: "File",
+            id: "preferences",
+            label_key: "Preferences",
+            shortcut_path: Some("APP.GENERAL.NAVIGATE_TO_SETTINGS"),
+        },
+        Item {
+            submenu: "View",
+            id: "toggle-devtools",
+            label_key: "Toggle Developer Tools",
+            shortcut_path: Some("APP.GENERAL.TOGGLE_DEVTOOLS"),
+        },
+        Item {
+            submenu: "View",
+            id: "inspect-element",
+            label_key: "App Menu.Enter Inspect Element Mode",
+            shortcut_path: None,
+        },
+        Item {
+            submenu: "View",
+            id: "gpu-internals",
+            label_key: "App Menu.GPU Internals",
+            shortcut_path: None,
+        },
+        Item {
+            submenu: "View",
+            id: "zoom-reset",
+            label_key: "Actual size",
+            shortcut_path: Some("APP.GENERAL.RESET_ZOOM"),
+        },
+        Item {
+            submenu: "View",
+            id: "zoom-in",
+            label_key: "Zoom in",
+            shortcut_path: Some("APP.GENERAL.ZOOM_IN"),
+        },
+        Item {
+            submenu: "View",
+            id: "zoom-out",
+            label_key: "Zoom out",
+            shortcut_path: Some("APP.GENERAL.ZOOM_OUT"),
+        },
+        Item {
+            submenu: "View",
+            id: "toggle-fullscreen",
+            label_key: "Toggle fullscreen",
+            shortcut_path: Some("APP.GENERAL.FULLSCREEN"),
+        },
+        Item {
+            submenu: "View",
+            id: "history-back",
+            label_key: "Back",
+            shortcut_path: Some("APP.GENERAL.HISTORY_BACKWARD"),
+        },
+        Item {
+            submenu: "View",
+            id: "history-forward",
+            label_key: "Forward",
+            shortcut_path: Some("APP.GENERAL.HISTORY_FORWARD"),
+        },
+        Item {
+            submenu: "Navigate",
+            id: "navigate-home",
+            label_key: "Home Page.Home",
+            shortcut_path: None,
+        },
+        Item {
+            submenu: "Navigate",
+            id: "navigate-subscriptions",
+            label_key: "Subscriptions.Subscriptions",
+            shortcut_path: None,
+        },
+        Item {
+            submenu: "Navigate",
+            id: "navigate-channels",
+            label_key: "Channels.Channels",
+            shortcut_path: None,
+        },
+        Item {
+            submenu: "Navigate",
+            id: "navigate-trending",
+            label_key: "Trending.Trending",
+            shortcut_path: None,
+        },
+        Item {
+            submenu: "Navigate",
+            id: "navigate-popular",
+            label_key: "Most Popular",
+            shortcut_path: None,
+        },
+        Item {
+            submenu: "Navigate",
+            id: "navigate-playlists",
+            label_key: "Playlists",
+            shortcut_path: None,
+        },
+        Item {
+            submenu: "Navigate",
+            id: "navigate-downloads",
+            label_key: "Settings.Download Settings.Download Settings",
+            shortcut_path: Some("APP.GENERAL.NAVIGATE_TO_DOWNLOADS"),
+        },
+        Item {
+            submenu: "Navigate",
+            id: "navigate-history",
+            label_key: "History.History",
+            shortcut_path: Some("APP.GENERAL.NAVIGATE_TO_HISTORY"),
+        },
+        Item {
+            submenu: "Navigate",
+            id: "profile-manager",
+            label_key: "Profile.Profile Manager",
+            shortcut_path: None,
+        },
+        Item {
+            submenu: "Tabs",
+            id: "new-tab",
+            label_key: "New Tab",
+            shortcut_path: Some("APP.GENERAL.NEW_TAB"),
+        },
+        Item {
+            submenu: "Tabs",
+            id: "new-incognito-tab",
+            label_key: "New Incognito Tab",
+            shortcut_path: Some("APP.GENERAL.NEW_INCOGNITO_TAB"),
+        },
+        Item {
+            submenu: "Tabs",
+            id: "close-tab",
+            label_key: "Close Tab",
+            shortcut_path: Some("APP.GENERAL.CLOSE_TAB"),
+        },
+        Item {
+            submenu: "Tabs",
+            id: "reload-tab",
+            label_key: "Context Menu.Reload Tab",
+            shortcut_path: Some("APP.GENERAL.RELOAD_TAB"),
+        },
+        Item {
+            submenu: "Tabs",
+            id: "reopen-closed-tab",
+            label_key: "Context Menu.Reopen Closed Tab",
+            shortcut_path: Some("APP.GENERAL.RESTORE_CLOSED_TAB"),
+        },
+        Item {
+            submenu: "Tabs",
+            id: "next-tab",
+            label_key: "App Menu.Next Tab",
+            shortcut_path: Some("APP.GENERAL.NEXT_TAB"),
+        },
+        Item {
+            submenu: "Tabs",
+            id: "previous-tab",
+            label_key: "App Menu.Previous Tab",
+            shortcut_path: Some("APP.GENERAL.PREV_TAB"),
+        },
+        Item {
+            submenu: "Window",
+            id: "minimize",
+            label_key: "Minimize",
+            shortcut_path: Some("APP.GENERAL.MINIMIZE_WINDOW"),
+        },
+        Item {
+            submenu: "Window",
+            id: "close-window",
+            label_key: "Close Window Confirmation.Close Window",
+            shortcut_path: Some("APP.GENERAL.CLOSE_WINDOW"),
+        },
+    ]
+}
+
+/// The tab index a Next/Previous Tab menu action activates, wrapping
+/// at both ends like the Electron menu handlers. `None` when there is
+/// nothing to switch to (fewer than two tabs, or a stale active index).
+pub fn cycled_tab_index(active: usize, tab_count: usize, forward: bool) -> Option<usize> {
+    if tab_count < 2 || active >= tab_count {
+        return None;
+    }
+    Some(if forward {
+        (active + 1) % tab_count
+    } else {
+        (active + tab_count - 1) % tab_count
+    })
+}
+
+/// Which Electron custom scheme a URL belongs to, for the protocol
+/// wiring decision. Anything else is not the shell's to serve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomScheme {
+    /// `app://bundle/…` renderer files; Tauri asset serving covers it.
+    AppBundle,
+    /// `downloadmedia://…` streaming downloads.
+    DownloadMedia,
+    /// `imagecache://…` cached images.
+    ImageCache,
+}
+
+pub fn custom_scheme(url: &str) -> Option<CustomScheme> {
+    let (scheme, _) = url.split_once("://")?;
+    match scheme.to_ascii_lowercase().as_str() {
+        "app" => Some(CustomScheme::AppBundle),
+        "downloadmedia" => Some(CustomScheme::DownloadMedia),
+        "imagecache" => Some(CustomScheme::ImageCache),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn audit_covers_every_briefed_area() {
+        for area in [
+            "Tabs and windows",
+            "Application menu",
+            "Global shortcuts",
+            "Power save blocker",
+            "Custom protocol handlers",
+            "Deep links (opentubex://)",
+        ] {
+            assert!(
+                PARITY_AUDIT.iter().any(|item| item.area == area),
+                "missing audit area {area}"
+            );
+        }
+        // The honest headline: nothing audited is wired yet, and
+        // global shortcuts are absent in Electron too.
+        assert!(PARITY_AUDIT
+            .iter()
+            .all(|item| item.status != ParityStatus::Wired));
+        let global = PARITY_AUDIT
+            .iter()
+            .find(|item| item.area == "Global shortcuts")
+            .expect("global shortcuts audited");
+        assert_eq!(global.status, ParityStatus::NotApplicable);
+    }
+
+    #[test]
+    fn launch_args_mirror_second_instance() {
+        assert_eq!(
+            classify_launch_args(&[], false),
+            LaunchAction::FocusExisting
+        );
+        assert_eq!(
+            classify_launch_args(&args(&["--new-window"]), false),
+            LaunchAction::NewWindow
+        );
+        let link = "opentubex://https://www.youtube.com/watch?v=abc";
+        assert_eq!(
+            classify_launch_args(&args(&[link]), false),
+            LaunchAction::OpenInExisting("https://www.youtube.com/watch?v=abc".into())
+        );
+        assert_eq!(
+            classify_launch_args(&args(&[link]), true),
+            LaunchAction::OpenInNewWindow("https://www.youtube.com/watch?v=abc".into())
+        );
+        assert_eq!(
+            classify_launch_args(&args(&["--new-window", link]), false),
+            LaunchAction::OpenInNewWindow("https://www.youtube.com/watch?v=abc".into())
+        );
+        // Internal routes and unknown schemes never open, as in Electron.
+        assert_eq!(
+            classify_launch_args(&args(&["opentubex://watch?v=abc"]), true),
+            LaunchAction::FocusExisting
+        );
+        assert_eq!(
+            classify_launch_args(&args(&["file:///etc/passwd"]), false),
+            LaunchAction::FocusExisting
+        );
+        // The last web link wins.
+        assert_eq!(
+            classify_launch_args(
+                &args(&["https://first.example", "freetube://https://second.example"]),
+                false
+            ),
+            LaunchAction::OpenInExisting("https://second.example".into())
+        );
+    }
+
+    #[test]
+    fn accelerators_convert_to_muda_spelling() {
+        assert_eq!(tauri_accelerator("ctrl+T").as_deref(), Some("CmdOrCtrl+T"));
+        assert_eq!(
+            tauri_accelerator("ctrl+shift+T").as_deref(),
+            Some("CmdOrCtrl+Shift+T")
+        );
+        assert_eq!(
+            tauri_accelerator("control+tab").as_deref(),
+            Some("Ctrl+tab")
+        );
+        assert_eq!(
+            tauri_accelerator("control+shift+tab").as_deref(),
+            Some("Ctrl+Shift+tab")
+        );
+        assert_eq!(
+            tauri_accelerator("alt+arrowleft").as_deref(),
+            Some("Alt+Left")
+        );
+        assert_eq!(tauri_accelerator("cmd+[").as_deref(), Some("Cmd+["));
+        assert_eq!(tauri_accelerator("ctrl+,").as_deref(), Some("CmdOrCtrl+,"));
+        assert_eq!(
+            tauri_accelerator("ctrl+plus").as_deref(),
+            Some("CmdOrCtrl++")
+        );
+        assert_eq!(tauri_accelerator("ctrl+-").as_deref(), Some("CmdOrCtrl+-"));
+        assert_eq!(tauri_accelerator("f11").as_deref(), Some("f11"));
+        assert_eq!(tauri_accelerator("ctrl+0").as_deref(), Some("CmdOrCtrl+0"));
+        // Empty, range, and unnameable keys get no accelerator.
+        assert_eq!(tauri_accelerator(""), None);
+        assert_eq!(tauri_accelerator("ctrl+1-9"), None);
+        assert_eq!(tauri_accelerator("shift+?"), None);
+    }
+
+    #[test]
+    fn menu_spec_matches_electron_template() {
+        let spec = menu_spec();
+        assert_eq!(spec.len(), 30);
+        let mut ids: Vec<&str> = spec.iter().map(|item| item.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), spec.len(), "menu ids must be unique");
+        for submenu in ["File", "View", "Navigate", "Tabs", "Window"] {
+            assert!(spec.iter().any(|item| item.submenu == submenu));
+        }
+        // Every shortcut path resolves in the default shortcut tree,
+        // and every default converts or is a known unnameable key.
+        let defaults = opentubex_core::keyboard_shortcuts::default_keyboard_shortcuts();
+        for item in spec {
+            if let Some(path) = item.shortcut_path {
+                let parts: Vec<&str> = path.split('.').collect();
+                let value = defaults
+                    .get(&parts)
+                    .unwrap_or_else(|| panic!("{} shortcut path {path} not in defaults", item.id));
+                assert!(
+                    tauri_accelerator(value).is_some(),
+                    "{} default {value} should convert",
+                    item.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tab_cycling_wraps_like_the_menu() {
+        assert_eq!(cycled_tab_index(0, 3, true), Some(1));
+        assert_eq!(cycled_tab_index(2, 3, true), Some(0));
+        assert_eq!(cycled_tab_index(0, 3, false), Some(2));
+        assert_eq!(cycled_tab_index(1, 3, false), Some(0));
+        assert_eq!(cycled_tab_index(0, 1, true), None);
+        assert_eq!(cycled_tab_index(0, 0, true), None);
+        assert_eq!(cycled_tab_index(3, 3, true), None);
+    }
+
+    #[test]
+    fn custom_schemes_are_allowlisted() {
+        assert_eq!(
+            custom_scheme("app://bundle/index.html"),
+            Some(CustomScheme::AppBundle)
+        );
+        assert_eq!(
+            custom_scheme("downloadmedia://file/1"),
+            Some(CustomScheme::DownloadMedia)
+        );
+        assert_eq!(
+            custom_scheme("imagecache://https%3A%2F%2Fexample.com%2Fa.jpg"),
+            Some(CustomScheme::ImageCache)
+        );
+        assert_eq!(custom_scheme("https://example.com"), None);
+        assert_eq!(custom_scheme("opentubex://https://example.com"), None);
+        assert_eq!(custom_scheme("app:bundle"), None);
+    }
+}

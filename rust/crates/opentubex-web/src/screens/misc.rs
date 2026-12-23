@@ -342,6 +342,61 @@ pub const BASE_THEME_OPTIONS: &[(&str, &str)] = &[
     ("carbonfox", "Carbonfox"),
 ];
 
+/// Setting keys the Appearance theme controls write. A change to
+/// any of them (select or settings import) is also reported
+/// through the `on_theme_change` prop so the shell can re-apply
+/// the theme without watching every `on_change` key itself.
+pub const THEME_SETTING_KEYS: &[&str] = &[
+    "baseTheme",
+    "systemLightTheme",
+    "systemDarkTheme",
+    "mainColor",
+    "secColor",
+];
+
+/// One accepted theme setting change, for `on_theme_change`.
+/// Persistence still goes through `on_change` first; this only
+/// tells the shell which theme value to apply now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThemeChange {
+    pub key: String,
+    pub value: String,
+}
+
+/// The [`ThemeChange`] a settings write represents, or `None`
+/// for non-theme keys and non-string values.
+pub fn theme_change(key: &str, value: &Value) -> Option<ThemeChange> {
+    if !THEME_SETTING_KEYS.contains(&key) {
+        return None;
+    }
+    value.as_str().map(|value| ThemeChange {
+        key: key.to_owned(),
+        value: value.to_owned(),
+    })
+}
+
+/// Custom-theme editor request, for `on_custom_theme`. The
+/// editor itself lives in the shell, like the Vue dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CustomThemeAction {
+    Create,
+    Edit { id: String },
+}
+
+impl CustomThemeAction {
+    /// Legacy `on_action` spelling of this request, used when
+    /// the shell wired only the generic callback.
+    pub fn action_payload(&self) -> (String, Value) {
+        match self {
+            Self::Create => ("createCustomTheme".to_owned(), Value::Null),
+            Self::Edit { id } => (
+                "editCustomTheme".to_owned(),
+                serde_json::json!({ "id": id }),
+            ),
+        }
+    }
+}
+
 /// Accent color names, `colors` in `src/renderer/helpers/colors.js`.
 const COLOR_OPTIONS: &[&str] = &[
     "Red",
@@ -1290,6 +1345,49 @@ pub fn parse_pairing_code(raw: &str) -> Result<PairingCode, String> {
     })
 }
 
+/// Pairing request for the `on_pairing` prop. `Use` carries a
+/// code [`parse_pairing_code`] already accepted; the pairing
+/// cryptography and network exchange stay with the shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairingAction {
+    Create {
+        device_name: String,
+    },
+    Use {
+        code: String,
+        origin: String,
+        invite: bool,
+        device_name: String,
+    },
+}
+
+impl PairingAction {
+    /// Legacy `on_action` spelling of this request, used when
+    /// the shell wired only the generic callback.
+    pub fn action_payload(&self) -> (String, Value) {
+        match self {
+            Self::Create { device_name } => (
+                "createPairingCode".to_owned(),
+                serde_json::json!({ "deviceName": device_name }),
+            ),
+            Self::Use {
+                code,
+                origin,
+                invite,
+                device_name,
+            } => (
+                "usePairingCode".to_owned(),
+                serde_json::json!({
+                    "code": code,
+                    "origin": origin,
+                    "invite": invite,
+                    "deviceName": device_name,
+                }),
+            ),
+        }
+    }
+}
+
 /// Unpadded base64url decoding, canonical spelling only.
 fn base64_url_decode(value: &str) -> Option<Vec<u8>> {
     if value.is_empty() || value.len() % 4 == 1 {
@@ -1737,12 +1835,31 @@ pub fn Settings(
     /// and again from the retry button after an error.
     #[prop(optional)]
     on_load_invidious_instances: Option<Callback<()>>,
+    /// Fired after a theme setting ([`THEME_SETTING_KEYS`]) was
+    /// accepted and persisted through `on_change`, whether it
+    /// came from a theme select or a settings import, so the
+    /// shell can re-apply the theme at once.
+    #[prop(optional)]
+    on_theme_change: Option<Callback<ThemeChange>>,
+    /// Custom-theme editor requests from the Appearance panel.
+    /// Falls back to `on_action` (`createCustomTheme` /
+    /// `editCustomTheme`) when only that is wired.
+    #[prop(optional)]
+    on_custom_theme: Option<Callback<CustomThemeAction>>,
+    /// Pairing requests from the Sync panel: create a code for
+    /// this device, or use a pasted code that already passed
+    /// [`parse_pairing_code`]. Falls back to `on_action`
+    /// (`createPairingCode` / `usePairingCode`) when only that
+    /// is wired.
+    #[prop(optional)]
+    on_pairing: Option<Callback<PairingAction>>,
     /// Custom-control actions the web screen cannot finish alone:
     /// `createCustomTheme` / `editCustomTheme` (`{id}`),
     /// `createPairingCode` (`{deviceName}`) and `usePairingCode`
-    /// (`{code, origin, invite, deviceName}`). Without it those
-    /// buttons report that the shell has not wired them, instead
-    /// of pretending the action happened.
+    /// (`{code, origin, invite, deviceName}`). Without it (and
+    /// without the typed props above) those buttons report that
+    /// the shell has not wired them, instead of pretending the
+    /// action happened.
     #[prop(optional)]
     on_action: Option<Callback<(String, Value)>>,
 ) -> impl IntoView {
@@ -1845,8 +1962,12 @@ pub fn Settings(
             }
         });
         if accepted {
+            let change = theme_change(&key, &value);
             if let Some(on_change) = on_change {
                 on_change.run((key, value));
+            }
+            if let (Some(change), Some(on_theme_change)) = (change, on_theme_change) {
+                on_theme_change.run(change);
             }
         }
         accepted
@@ -2138,9 +2259,11 @@ pub fn Settings(
                     // Custom controls, on their Vue panels (or when a
                     // search names them): theme gallery, data
                     // import/export, sync pairing. Theme and device
-                    // name write through `apply` like every row;
+                    // name write through `apply` like every row
+                    // (theme writes also fire `on_theme_change`);
                     // actions the web screen cannot finish alone go
-                    // through `on_action`.
+                    // through `on_custom_theme` / `on_pairing`,
+                    // falling back to the generic `on_action`.
                     let query_lower = query_text.trim().to_lowercase();
                     let block_visible = |panel_id: &str, words: &str| {
                         query_lower.is_empty() && panel.get() == panel_id
@@ -2234,14 +2357,18 @@ pub fn Settings(
                                 )}
                                 <button
                                     type="button"
-                                    on:click=move |_| match on_action {
-                                        Some(action) => {
-                                            action.run(("createCustomTheme".to_owned(), Value::Null));
+                                    on:click=move |_| {
+                                        let request = CustomThemeAction::Create;
+                                        if let Some(on_custom_theme) = on_custom_theme {
+                                            on_custom_theme.run(request);
+                                        } else if let Some(action) = on_action {
+                                            action.run(request.action_payload());
+                                        } else {
+                                            set_theme_status.set(
+                                                "Custom theme creation is not wired in this build."
+                                                    .to_owned(),
+                                            );
                                         }
-                                        None => set_theme_status.set(
-                                            "Custom theme creation is not wired in this build."
-                                                .to_owned(),
-                                        ),
                                     }
                                 >
                                     {tr(
@@ -2253,17 +2380,19 @@ pub fn Settings(
                                     view! {
                                         <button
                                             type="button"
-                                            on:click=move |_| match on_action {
-                                                Some(action) => {
-                                                    action.run((
-                                                        "editCustomTheme".to_owned(),
-                                                        serde_json::json!({ "id": id }),
-                                                    ));
+                                            on:click=move |_| {
+                                                let request =
+                                                    CustomThemeAction::Edit { id: id.clone() };
+                                                if let Some(on_custom_theme) = on_custom_theme {
+                                                    on_custom_theme.run(request);
+                                                } else if let Some(action) = on_action {
+                                                    action.run(request.action_payload());
+                                                } else {
+                                                    set_theme_status.set(
+                                                        "Custom theme editing is not wired in this build."
+                                                            .to_owned(),
+                                                    );
                                                 }
-                                                None => set_theme_status.set(
-                                                    "Custom theme editing is not wired in this build."
-                                                        .to_owned(),
-                                                ),
                                             }
                                         >
                                             {tr(
@@ -2430,29 +2559,34 @@ pub fn Settings(
                                 </label>
                                 <button
                                     type="button"
-                                    on:click=move |_| match on_action {
-                                        Some(action) => {
-                                            let name = defs
-                                                .get_untracked()
-                                                .iter()
-                                                .find(|def| def.key == "syncServerDeviceName")
-                                                .and_then(|def| def.value.as_str().map(str::to_owned))
-                                                .unwrap_or_default();
-                                            if name.trim().is_empty() {
-                                                set_pairing_status.set(tr(
-                                                    "Settings.Sync Settings.Device Name Required",
-                                                    "Enter a device name first.",
-                                                ));
-                                            } else {
-                                                action.run((
-                                                    "createPairingCode".to_owned(),
-                                                    serde_json::json!({ "deviceName": name }),
-                                                ));
-                                            }
+                                    on:click=move |_| {
+                                        if on_pairing.is_none() && on_action.is_none() {
+                                            set_pairing_status.set(
+                                                "Pairing is not wired in this build.".to_owned(),
+                                            );
+                                            return;
                                         }
-                                        None => set_pairing_status.set(
-                                            "Pairing is not wired in this build.".to_owned(),
-                                        ),
+                                        let name = defs
+                                            .get_untracked()
+                                            .iter()
+                                            .find(|def| def.key == "syncServerDeviceName")
+                                            .and_then(|def| def.value.as_str().map(str::to_owned))
+                                            .unwrap_or_default();
+                                        if name.trim().is_empty() {
+                                            set_pairing_status.set(tr(
+                                                "Settings.Sync Settings.Device Name Required",
+                                                "Enter a device name first.",
+                                            ));
+                                            return;
+                                        }
+                                        let request = PairingAction::Create {
+                                            device_name: name,
+                                        };
+                                        if let Some(on_pairing) = on_pairing {
+                                            on_pairing.run(request);
+                                        } else if let Some(action) = on_action {
+                                            action.run(request.action_payload());
+                                        }
                                     }
                                 >
                                     {tr(
@@ -2487,8 +2621,13 @@ pub fn Settings(
                                     on:click=move |_| {
                                         let code = pairing_code.get_untracked();
                                         match parse_pairing_code(&code) {
-                                            Ok(parsed) => match on_action {
-                                                Some(action) => {
+                                            Ok(parsed) => {
+                                                if on_pairing.is_none() && on_action.is_none() {
+                                                    set_pairing_status.set(format!(
+                                                        "Valid pairing code for {}, but pairing is not wired in this build.",
+                                                        parsed.origin
+                                                    ));
+                                                } else {
                                                     let name = defs
                                                         .get_untracked()
                                                         .iter()
@@ -2499,25 +2638,23 @@ pub fn Settings(
                                                             def.value.as_str().map(str::to_owned)
                                                         })
                                                         .unwrap_or_default();
-                                                    action.run((
-                                                        "usePairingCode".to_owned(),
-                                                        serde_json::json!({
-                                                            "code": code.trim(),
-                                                            "origin": parsed.origin,
-                                                            "invite": parsed.invite,
-                                                            "deviceName": name,
-                                                        }),
-                                                    ));
+                                                    let request = PairingAction::Use {
+                                                        code: code.trim().to_owned(),
+                                                        origin: parsed.origin.clone(),
+                                                        invite: parsed.invite,
+                                                        device_name: name,
+                                                    };
+                                                    if let Some(on_pairing) = on_pairing {
+                                                        on_pairing.run(request);
+                                                    } else if let Some(action) = on_action {
+                                                        action.run(request.action_payload());
+                                                    }
                                                     set_pairing_status.set(format!(
                                                         "Pairing code for {} accepted.",
                                                         parsed.origin
                                                     ));
                                                 }
-                                                None => set_pairing_status.set(format!(
-                                                    "Valid pairing code for {}, but pairing is not wired in this build.",
-                                                    parsed.origin
-                                                )),
-                                            },
+                                            }
                                             Err(message) => set_pairing_status.set(message),
                                         }
                                     }
@@ -3976,6 +4113,67 @@ mod tests {
         ] {
             assert!(parse_pairing_code(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn theme_and_pairing_callbacks_map_to_legacy_actions() {
+        // Every theme select key reports a ThemeChange; other
+        // settings and non-string values do not.
+        for key in THEME_SETTING_KEYS {
+            assert_eq!(
+                theme_change(key, &json!("dark")),
+                Some(ThemeChange {
+                    key: (*key).to_owned(),
+                    value: "dark".to_owned(),
+                }),
+                "{key}"
+            );
+        }
+        assert_eq!(theme_change("autoplay", &json!(true)), None);
+        assert_eq!(theme_change("baseTheme", &json!(1)), None);
+        assert_eq!(theme_change("syncServerDeviceName", &json!("phone")), None);
+
+        // Typed requests keep the exact legacy on_action spelling,
+        // so a shell wired only for on_action sees no change.
+        assert_eq!(
+            CustomThemeAction::Create.action_payload(),
+            ("createCustomTheme".to_owned(), Value::Null)
+        );
+        assert_eq!(
+            CustomThemeAction::Edit {
+                id: "mine".to_owned()
+            }
+            .action_payload(),
+            ("editCustomTheme".to_owned(), json!({ "id": "mine" }))
+        );
+        assert_eq!(
+            PairingAction::Create {
+                device_name: "phone".to_owned()
+            }
+            .action_payload(),
+            (
+                "createPairingCode".to_owned(),
+                json!({ "deviceName": "phone" })
+            )
+        );
+        assert_eq!(
+            PairingAction::Use {
+                code: "opentubex-pairing-invite:abc".to_owned(),
+                origin: "https://sync.example.com".to_owned(),
+                invite: true,
+                device_name: "phone".to_owned(),
+            }
+            .action_payload(),
+            (
+                "usePairingCode".to_owned(),
+                json!({
+                    "code": "opentubex-pairing-invite:abc",
+                    "origin": "https://sync.example.com",
+                    "invite": true,
+                    "deviceName": "phone",
+                })
+            )
+        );
     }
 
     #[test]

@@ -1,12 +1,16 @@
-//! Web persistence: settings, subscriptions (inside profiles), and
-//! watch history survive a reload through `localStorage`.
+//! Web persistence: settings, subscriptions (inside profiles),
+//! watch history, and user playlists survive a reload through
+//! `localStorage`.
 //!
 //! One JSON document under [`STORAGE_KEY`], shaped like the storage
 //! documents [`AppData::from_values`] already reads:
 //! `{"version":1,"activeProfileId":…,"profiles":[…],"settings":{…},
-//! "history":[…]}`. Playlists are not persisted: the web state only
-//! holds summaries, and writing those back would drop the videos a
-//! fuller store keeps.
+//! "history":[…],"playlists":[…]}`. The web state holds playlist
+//! summaries only, so a playlist's `videos` items are kept verbatim
+//! from the loaded document and written back untouched while the
+//! summary's count still matches them; a count that changed in the
+//! session wins and the stale items are dropped rather than saved
+//! contradicting it.
 //!
 //! Safety rules, in order: a document from a newer schema is left
 //! untouched and saving is disabled for the session, so an old build
@@ -61,6 +65,42 @@ pub fn encode_trimmed(data: &AppData) -> String {
     document(data, Some(HISTORY_QUOTA_KEEP))
 }
 
+thread_local! {
+    /// Playlist `videos` items from the last decoded document, by
+    /// playlist ID. The summaries in [`AppData`] cannot hold them,
+    /// so they ride along here between load and save; see the
+    /// module docs for when they are written back.
+    static PLAYLIST_VIDEOS: std::cell::RefCell<std::collections::HashMap<String, Vec<Value>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn playlist_values(data: &AppData) -> Vec<Value> {
+    PLAYLIST_VIDEOS.with(|stash| {
+        let stash = stash.borrow();
+        data.playlists
+            .iter()
+            .map(|playlist| {
+                let mut doc = json!({
+                    "_id": playlist.id,
+                    "playlistName": playlist.name,
+                    "protected": playlist.protected,
+                    "videoCount": playlist.video_count,
+                });
+                // Only attach items that still match the count:
+                // `PlaylistSummary::from_value` reads the count
+                // from `videos` when present, so an empty or stale
+                // array would erase it on the next load.
+                if let Some(videos) = stash.get(&playlist.id) {
+                    if videos.len() == playlist.video_count {
+                        doc["videos"] = Value::Array(videos.clone());
+                    }
+                }
+                doc
+            })
+            .collect()
+    })
+}
+
 fn document(data: &AppData, history_keep: Option<usize>) -> String {
     let mut history: Vec<&crate::screens::library::HistoryEntry> = data.history.iter().collect();
     if let Some(keep) = history_keep {
@@ -82,6 +122,7 @@ fn document(data: &AppData, history_keep: Option<usize>) -> String {
             "timeWatched": entry.time_watched_ms,
             "isWatched": entry.is_watched,
         })).collect::<Vec<_>>(),
+        "playlists": playlist_values(data),
     })
     .to_string()
 }
@@ -110,7 +151,9 @@ pub fn decode(raw: &str) -> LoadOutcome {
         Some(Value::Array(items)) => Some(items.clone()),
         Some(_) => None,
     };
-    let (Some(profiles), Some(history)) = (array("profiles"), array("history")) else {
+    let (Some(profiles), Some(history), Some(playlists)) =
+        (array("profiles"), array("history"), array("playlists"))
+    else {
         return LoadOutcome::Corrupt;
     };
     let settings = match doc.get("settings") {
@@ -123,12 +166,31 @@ pub fn decode(raw: &str) -> LoadOutcome {
         Some(Value::String(id)) => id.as_str(),
         Some(_) => return LoadOutcome::Corrupt,
     };
+    // Keep each playlist's items for the next save; summaries
+    // alone would drop them. First document per ID wins, matching
+    // `playlists_from_values`.
+    PLAYLIST_VIDEOS.with(|stash| {
+        let mut stash = stash.borrow_mut();
+        stash.clear();
+        for playlist in &playlists {
+            let id = playlist
+                .get("_id")
+                .or_else(|| playlist.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if let Some(videos) = playlist.get("videos").and_then(Value::as_array) {
+                if !id.is_empty() {
+                    stash.entry(id.to_owned()).or_insert_with(|| videos.clone());
+                }
+            }
+        }
+    });
     LoadOutcome::Loaded(Box::new(AppData::from_values(
         &profiles,
         active_profile_id,
         settings,
         &history,
-        &[],
+        &playlists,
     )))
 }
 
@@ -236,7 +298,10 @@ mod tests {
                 "authorId": "UC1", "timeWatched": 1_700_000_000_000_i64,
                 "isWatched": true,
             })],
-            &[],
+            &[json!({
+                "_id": "p1", "playlistName": "Favorites",
+                "protected": true, "videoCount": 3,
+            })],
         );
         data.settings.insert(
             "defaultInvidiousInstance".into(),
@@ -292,6 +357,7 @@ mod tests {
             r#"{"profiles":"oops"}"#,
             r#"{"settings":[1]}"#,
             r#"{"history":{}}"#,
+            r#"{"playlists":"oops"}"#,
             r#"{"activeProfileId":7}"#,
         ] {
             assert_eq!(decode(raw), LoadOutcome::Corrupt, "{raw}");
@@ -306,6 +372,41 @@ mod tests {
         assert_eq!(loaded.setting("volume"), Some(&json!(42)));
         assert_eq!(loaded.profiles.len(), 1);
         assert!(loaded.history.is_empty());
+    }
+
+    #[test]
+    fn playlist_items_survive_a_reload_and_resave() {
+        let raw = json!({
+            "version": SCHEMA_VERSION,
+            "playlists": [{
+                "_id": "p9", "playlistName": "Later", "protected": false,
+                "videos": [
+                    {"videoId": "a", "title": "A"},
+                    {"videoId": "b", "title": "B"},
+                ],
+            }],
+        })
+        .to_string();
+        let LoadOutcome::Loaded(loaded) = decode(&raw) else {
+            panic!("own document must decode");
+        };
+        assert_eq!(loaded.playlists.len(), 1);
+        assert_eq!(loaded.playlists[0].name, "Later");
+        assert_eq!(loaded.playlists[0].video_count, 2);
+        // The summary cannot hold the items, but saving must not
+        // drop them, and a second reload keeps summary and items.
+        let saved: Value = serde_json::from_str(&encode(&loaded)).unwrap();
+        assert_eq!(saved["playlists"][0]["videos"][1]["videoId"], json!("b"));
+        let LoadOutcome::Loaded(reloaded) = decode(&saved.to_string()) else {
+            panic!("saved document must decode");
+        };
+        assert_eq!(reloaded.playlists, loaded.playlists);
+        // A count changed in the session wins over stale items.
+        let mut changed = (*loaded).clone();
+        changed.playlists[0].video_count = 5;
+        let saved: Value = serde_json::from_str(&encode(&changed)).unwrap();
+        assert_eq!(saved["playlists"][0]["videoCount"], json!(5));
+        assert!(saved["playlists"][0].get("videos").is_none());
     }
 
     #[test]

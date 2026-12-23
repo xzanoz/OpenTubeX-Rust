@@ -2,8 +2,9 @@
 //!
 //! Routes come from [`crate::data::parse_route`]; screens render
 //! from the [`AppData`] the shell hands in; without a shell, the
-//! web build persists settings, subscriptions, and history in
-//! `localStorage` (see [`crate::persist`]). Parameterized routes
+//! web build persists settings, subscriptions, history, and
+//! playlists in `localStorage` (see [`crate::persist`]).
+//! Parameterized routes
 //! (search, channel, playlist, watch) fetch their document from
 //! the configured
 //! Invidious instance (`defaultInvidiousInstance` setting): through
@@ -79,7 +80,7 @@ use crate::screens::extra::{
     TimestampNotes, Trending,
 };
 use crate::screens::home::{FeedStatus, Home, Subscriptions};
-use crate::screens::library::{History, SubscribedChannels, UserPlaylists};
+use crate::screens::library::{History, HistoryEntry, SubscribedChannels, UserPlaylists};
 use crate::screens::misc::{
     playlist_from_value, search_results_from_value, ChannelHeader, ChannelInfo,
     InvidiousInstancesState, PlaylistHeader, PlaylistList, SearchKind, SearchResults, SettingDef,
@@ -2301,6 +2302,56 @@ fn channel_tab_content(
     }
 }
 
+/// Newest history entries the web build keeps. The desktop store
+/// is unbounded, but this history lives in `localStorage` next to
+/// settings and subscriptions, so the oldest entries fall off.
+const HISTORY_CAP: usize = 1_000;
+
+/// Records a watch in history, newest first, like Watch.vue's
+/// `addToHistory` gated on the `rememberHistory` setting (default
+/// on, `src/settingsDefaults.js`). Rewatching moves the entry to
+/// the front instead of duplicating it and keeps its watched mark.
+/// Returns whether anything changed: the watch screen renders from
+/// the same signal it would update, so an unchanged re-render
+/// (same video, same metadata, moments later) must not write, or
+/// rendering would retrigger itself forever.
+fn record_watch_history(data: &mut AppData, info: &WatchInfo, now_ms: i64) -> bool {
+    if info.video_id.is_empty() || !data.setting_bool("rememberHistory", true) {
+        return false;
+    }
+    if let Some(existing) = data
+        .history
+        .iter()
+        .find(|entry| entry.video_id == info.video_id)
+    {
+        let same_metadata = existing.title == info.title
+            && existing.author == info.author
+            && existing.author_id == info.author_id;
+        if same_metadata && (0..60_000).contains(&(now_ms - existing.time_watched_ms)) {
+            return false;
+        }
+    }
+    let was_watched = data
+        .history
+        .iter()
+        .find(|entry| entry.video_id == info.video_id)
+        .is_some_and(|entry| entry.is_watched);
+    data.history.retain(|entry| entry.video_id != info.video_id);
+    data.history.insert(
+        0,
+        HistoryEntry {
+            video_id: info.video_id.clone(),
+            title: info.title.clone(),
+            author: info.author.clone(),
+            author_id: info.author_id.clone(),
+            time_watched_ms: now_ms,
+            is_watched: was_watched,
+        },
+    );
+    data.history.truncate(HISTORY_CAP);
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_destination(
     destination: Destination,
@@ -2900,6 +2951,14 @@ fn render_destination(
                         if info.segments.is_empty() {
                             info.segments = sponsor.segments.clone();
                         }
+                        // Watching records history (persisted by
+                        // the save effect). Probe a clone first so
+                        // a no-op re-render never touches the
+                        // signal it renders from.
+                        let mut probe = snapshot.clone();
+                        if record_watch_history(&mut probe, &info, now_ms()) {
+                            data.set(probe);
+                        }
                         let queue: Vec<VideoRow> = page
                             .doc
                             .get("recommendedVideos")
@@ -3222,7 +3281,7 @@ pub fn App() -> impl IntoView {
 /// The application: side navigation plus the routed screen.
 /// `data` is the shell-supplied state, and the shell then owns
 /// persistence. Without it the web build loads settings,
-/// subscriptions, and history from `localStorage` (see
+/// subscriptions, history, and playlists from `localStorage` (see
 /// [`crate::persist`]) and saves them back on every change, so a
 /// reload keeps the user's state; a newer-schema document disables
 /// saving instead of being overwritten.
@@ -3358,6 +3417,51 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watching_records_history_once_newest_first_capped() {
+        let watch = |id: &str| WatchInfo {
+            video_id: id.to_owned(),
+            title: format!("Title {id}"),
+            author: "Chan".to_owned(),
+            author_id: "UC1".to_owned(),
+            ..Default::default()
+        };
+        let mut data = AppData::default();
+        assert!(record_watch_history(&mut data, &watch("a"), 1_000));
+        assert!(record_watch_history(&mut data, &watch("b"), 2_000));
+        // A re-render moments later writes nothing.
+        assert!(!record_watch_history(&mut data, &watch("b"), 3_000));
+        assert_eq!(data.history.len(), 2);
+        // Rewatching later dedupes, moves to the front, and keeps
+        // the watched mark.
+        data.history[1].is_watched = true;
+        assert!(record_watch_history(&mut data, &watch("a"), 1_000_000));
+        assert_eq!(data.history.len(), 2);
+        assert_eq!(data.history[0].video_id, "a");
+        assert_eq!(data.history[0].time_watched_ms, 1_000_000);
+        assert!(data.history[0].is_watched);
+        // rememberHistory off records nothing.
+        data.settings.insert("rememberHistory".into(), json!(false));
+        assert!(!record_watch_history(&mut data, &watch("c"), 2_000_000));
+        assert_eq!(data.history.len(), 2);
+        // The cap drops the oldest entries.
+        data.settings.insert("rememberHistory".into(), json!(true));
+        data.history = (0..HISTORY_CAP)
+            .map(|index| HistoryEntry {
+                video_id: format!("old{index}"),
+                time_watched_ms: index as i64,
+                ..Default::default()
+            })
+            .collect();
+        assert!(record_watch_history(&mut data, &watch("new"), 3_000_000));
+        assert_eq!(data.history.len(), HISTORY_CAP);
+        assert_eq!(data.history[0].video_id, "new");
+        assert!(!data
+            .history
+            .iter()
+            .any(|entry| entry.video_id == format!("old{}", HISTORY_CAP - 1)));
+    }
 
     #[test]
     fn nav_covers_the_main_screens_in_order() {

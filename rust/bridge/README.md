@@ -180,14 +180,14 @@ without a retrieved player script). The page methods (`search`,
 arguments (`extractor/invalid-argument`) and wrap failures as
 `extractor/request-failed` the same way.
 
-`player-bridge.test.mjs` covers this surface against mock youtubei.js
-and shaka-player libraries plus a fake media element
-(`node --test rust/bridge/player-bridge.test.mjs`, 20 tests, including
+`player-bridge.test.mjs` covers this surface against mock youtubei.js,
+shaka-player and bgutils-js libraries plus a fake media element
+(`node --test rust/bridge/player-bridge.test.mjs`, 21 tests, including
 the harness `--json` mode below against a mock library in the pinned
-dist layout). The real
-youtubei.js/bgutils-js builds were exercised anonymously in Node on
-2026-12-23; see "Node harness live result" below. Browser playback
-with the shipped builds is still unproven.
+dist layout, and the PO-token `globalObject` fallback described
+below). The real youtubei.js/bgutils-js builds were exercised
+anonymously in Node on 2026-12-23; see "Node harness live result"
+below. Browser playback with the shipped builds is still unproven.
 
 Not in the bridge: parsing/normalizing any Innertube payload, feed and
 comment shaping, watch-page scraping policy, client fallback policy
@@ -205,6 +205,12 @@ state, mirroring `src/main/poTokenGenerator.js`:
   without a new BotGuard run; `null` when there is none.
 - `poTokenValidForSecs()`: attestation lifetime from the last run.
 - `discardAttestation()`: drop it (e.g. after a proxy/IP change).
+
+`BotGuardClient.create` gets as `globalObject` whichever object
+actually holds the interpreter VM under the challenge's `globalName`:
+`window` in a browser, `globalThis` in the jsdom harness, where
+`window` is a separate object and the interpreter lands on
+`globalThis`. Both branches are covered by a mock test.
 
 Failures reject with `BridgeError` codes `po-token/invalid-argument`
 (checked before any import, so a bad call never starts a BotGuard run),
@@ -276,39 +282,52 @@ the session is generated locally (`generate_session_locally`), with the
 failure surfacing only at the search. Judge the run by the error text
 the page prints, and record the outcome here or in the migration notes
 once it has actually been run. The Node run below proves the extractor
-against the real library; it says nothing about this browser page,
-CORS from the app origin, or Shaka playback.
+and PO-token minting against the real libraries under jsdom; it says
+nothing about this browser page, CORS from the app origin, or Shaka
+playback.
 
 ## Node harness live result (`youtubei-harness.mjs`, 2026-12-23)
 
 Run anonymously on the VM with Zan's approval that day: no account, no
 cookies, public video `jNQXAC9IVRw` ("Me at the zoo"), the pinned
 youtubei.js 18.3.0 / bgutils-js 4.0.3 builds loaded from a scratch
-install. What actually happened:
+install. The harness resolves each package entry from its
+`package.json` (`exports`/`main`), falling back to the pinned
+youtubei.js dist layout, so the same loader serves all three
+packages. What actually happened:
 
 - Extractor without player: basic info returned, title "Me at the zoo".
 - Extractor with player (`evalShim` native evaluator): playability
-  `OK`, 14 adaptive formats, **0 formats with a URL**, and a
+  `OK`, 14 adaptive formats, **0 formats with a direct URL**, and a
   `serverAbrStreamingUrl` present. Search also returned a page.
 - PO-token mint (`--po`, no jsdom): the public watch page yielded the
   attestation and `ytcfg` (the attestation needs bgutils-js
   `parseLooseJSON`; it is a loose JS object literal, not JSON), then
   minting failed with "Could not get integrity token" against the
   harness's minimal window stub (`windowStub: true` in the summary).
+- PO-token mint (`--po --jsdom`): **succeeded**. jsdom 31.3.0, pinned
+  in the scratch install with `--ignore-scripts` and without canvas,
+  stood up the window with `runScripts: 'dangerously'` and
+  `pretendToBeVisual: true` so the BotGuard interpreter script
+  actually executes (without `runScripts`, jsdom never runs it and
+  minting fails with "BotGuard unavailable"). The bridge picked
+  `globalThis` as `globalObject` because the interpreter VM landed
+  there, not on the separate jsdom `window`. Result: an anonymous PO
+  token of 128 characters, attestation valid for 43100 seconds
+  (`windowStub: false`). The token itself was not printed or kept.
 
 Read that result narrowly. The extractor, player retrieval, decipher
-evaluator, and search work against the real library. Direct format
-URLs do not come back for this video without a PO token: 0 URLs after
-the decipher pass plus a server-ABR streaming URL is consistent with
-YouTube answering SABR-only, where adaptive formats carry neither
-`url` nor `signature_cipher`. The harness now also counts
-`signature_cipher` in the raw streaming data
-(`formatsWithSignatureCipher`) so the next run can confirm that
-directly instead of inferring it. The mint failure proves only that a
-stub window fingerprint is refused an integrity token; it does not
-prove the bridge mint path is broken, and it does not prove it works.
-jsdom was not installed for this run because it has not been
-security-scanned yet; do not install it unscanned to chase this.
+evaluator, search, and anonymous PO-token minting work against the
+real libraries in Node under jsdom. That is not browser proof, and
+the minted token has not been fed back into a `getBasicInfo` call
+yet: the 14 adaptive formats with 0 direct URLs were measured in the
+extractor step, without a token, and 0 URLs after the decipher pass
+plus a server-ABR streaming URL is consistent with YouTube answering
+SABR-only, where adaptive formats carry neither `url` nor
+`signature_cipher`. The harness counts `signature_cipher` in the raw
+streaming data (`formatsWithSignatureCipher`) so that reading is
+measured, not inferred. The earlier stub failure proves only that a
+stub window fingerprint is refused an integrity token.
 
 For a Rust consumer, `node rust/bridge/youtubei-harness.mjs --json`
 (add `--po` for the mint attempt) prints the same summary as one line
@@ -327,29 +346,29 @@ the JSON still says so. Tokens and streaming URLs are never printed,
 only counts, lengths, and presence flags. Without `--json` the same
 object is pretty-printed for a human. This is a diagnostic data path
 for the local Innertube backend, not a playback path: it proves what
-an anonymous session gets, it does not mint a usable token or return
+an anonymous session gets and that a token can be minted under jsdom,
+but it never prints the token, does not feed it back, and returns no
 playable URLs by itself.
 
 Next steps, in order:
 
-1. Mint where a real window exists: the isolated Tauri webview with no
-   user data, mirroring `src/main/poTokenGenerator.js` and
-   `src/botGuardScript.js`. A Node `--jsdom` run is the cheaper check,
-   but only after jsdom passes the repo security scan.
-2. Feed the minted token back through `poToken` / `poTokenHook`
+1. Feed a minted token back through `poToken` / `poTokenHook`
    (youtubei.js 18.3.0 takes it as `SessionOptions.po_token` and per
    call as `getBasicInfo` `po_token`; `streaming_data` exposes it as
-   `server_abr_streaming_url` — checked in `LuanRT/YouTube.js` source
+   `server_abr_streaming_url`, checked in `LuanRT/YouTube.js` source
    via Context7) and rerun the harness. Success is
    `formatsWithUrl > 0`, or an attested SABR session; either is a
-   result, neither is assumed.
-3. For playback, wire `serverAbrStreamingUrl` plus the PO token into
+   result, neither is assumed. In the app, minting still belongs in
+   the isolated Tauri webview with no user data, mirroring
+   `src/main/poTokenGenerator.js` and `src/botGuardScript.js`; the
+   jsdom run is a harness check, not the app's minting home.
+2. For playback, wire `serverAbrStreamingUrl` plus the PO token into
    the SABR path the app already has (`SabrManifestParser` /
    `SabrSchemePlugin` feeding Shaka; Rust-side SABR HTTP and format-id
    logic already exists) instead of expecting direct format URLs.
    Auto quality stays unavailable on SABR streams, as in the current
    app.
-4. Keep the browser gate above for the web build: Node success does
+3. Keep the browser gate above for the web build: Node success does
    not cover CORS, the eval CSP the decipher evaluator needs, or
    Shaka playback.
 

@@ -25,11 +25,15 @@
 //! the Electron shell's cast relay sends).
 //! There is no audio mux here, and a device that
 //! was not discovered is an error, never a pretend success.
+//! Chromecast and FCast discovery, the FCast socket, and the CASTv2
+//! codec live at the end of this file; a live Chromecast session
+//! still needs the TLS device-authentication transport documented
+//! there.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1759,6 +1763,813 @@ fn decode_xml_text(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+// ---------------------------------------------------------------------
+// Chromecast (Google Cast) and FCast.
+//
+// Discovery mirrors the Electron shell's Go helper
+// (`_scripts/go/cast-sender/main.go`): DNS-SD over mDNS (RFC 6762 /
+// 6763) for `_googlecast._tcp` and `_fcast._tcp`, IPv4 only because
+// the media relay listens on the IPv4 interface that reaches the
+// receiver. The helper browses through zeroconf; here the DNS wire
+// format is parsed directly, so no new crate is needed. Queries set
+// the QU bit, asking for a unicast reply to the ephemeral socket:
+// receivers that only answer by multicast to port 5353 will not be
+// seen, which is the one discovery gap against the helper.
+//
+// FCast is plain TCP with the framing already ported to
+// `opentubex_core::fcast`; this file adds the socket and JSON layer
+// of `src/main/fcast.js`.
+//
+// CASTv2 framing and the `CastMessage` protobuf are hand-rolled
+// below (field numbers from the cast_channel protocol the helper
+// uses), but there is deliberately no live Chromecast connection:
+// the transport is TLS to a self-signed device certificate plus a
+// device-authentication exchange (challenge signature checked
+// against pinned Google roots, audio-only certificates refused, see
+// `_scripts/go/cast-sender/auth.go`). The shell has no direct rustls
+// dependency, only ureq's, which cannot hand back a raw stream with
+// a custom verifier, and adding a crate is outside this file. Until
+// that lands, claiming a Chromecast session from here would be a
+// pretend success; the codec is ready for whoever wires the TLS.
+
+/// Which receiver protocol a discovered device speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastKind {
+    Chromecast,
+    Fcast,
+}
+
+impl CastKind {
+    /// The DNS-SD service type browsed for this kind.
+    pub fn service(self) -> &'static str {
+        match self {
+            Self::Chromecast => "_googlecast._tcp",
+            Self::Fcast => "_fcast._tcp",
+        }
+    }
+}
+
+/// One discovered receiver, the shape the Go helper prints and
+/// `discoverCastDevices` validates (id and name at most 256
+/// characters, IPv4 address, usable port), plus the Chromecast
+/// model from the TXT `md` field when the device sends one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CastDevice {
+    pub kind: CastKind,
+    pub id: String,
+    pub name: String,
+    pub address: Ipv4Addr,
+    pub port: u16,
+    pub model: Option<String>,
+}
+
+const MDNS_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
+const MDNS_PORT: u16 = 5353;
+const DNS_TYPE_A: u16 = 1;
+const DNS_TYPE_PTR: u16 = 12;
+const DNS_TYPE_TXT: u16 = 16;
+const DNS_TYPE_SRV: u16 = 33;
+
+/// One mDNS PTR query for a cast service, with the QU bit set so the
+/// answer comes back unicast to the querying socket.
+pub fn mdns_query(kind: CastKind) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(64);
+    packet.extend_from_slice(&[0, 0]); // id: mDNS queries use 0
+    packet.extend_from_slice(&[0, 0]); // flags: standard query
+    packet.extend_from_slice(&1u16.to_be_bytes()); // one question
+    packet.extend_from_slice(&[0; 6]); // no answers/authorities/additionals
+    for label in kind.service().split('.').chain(["local"]) {
+        packet.push(label.len() as u8);
+        packet.extend_from_slice(label.as_bytes());
+    }
+    packet.push(0);
+    packet.extend_from_slice(&DNS_TYPE_PTR.to_be_bytes());
+    // Class IN with the unicast-response (QU) bit.
+    packet.extend_from_slice(&0x8001u16.to_be_bytes());
+    packet
+}
+
+/// Browses one cast service for `timeout`, mirroring the helper's
+/// three-second browse: send the PTR query, collect unicast replies,
+/// keep the first device per id, sort by name as the sessions do.
+pub fn discover_cast_devices(kind: CastKind, timeout: Duration) -> Result<Vec<CastDevice>, String> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .map_err(|e| format!("cannot open mDNS socket: {e}"))?;
+    socket
+        .send_to(&mdns_query(kind), (MDNS_GROUP, MDNS_PORT))
+        .map_err(|e| format!("cannot send mDNS query: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    let mut devices: Vec<CastDevice> = Vec::new();
+    let mut buffer = [0u8; 9000];
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if socket.set_read_timeout(Some(remaining)).is_err() {
+            break;
+        }
+        match socket.recv_from(&mut buffer) {
+            Ok((len, SocketAddr::V4(sender))) => {
+                for device in parse_mdns_response(&buffer[..len], *sender.ip()) {
+                    if device.kind == kind && !devices.iter().any(|known| known.id == device.id) {
+                        devices.push(device);
+                    }
+                }
+            }
+            Ok(_) => {}
+            // A timeout ends the browse; other errors end it too,
+            // with whatever answered, as a browse that found nothing
+            // is a normal outcome on a LAN without receivers.
+            Err(_) => break,
+        }
+    }
+    devices.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(devices)
+}
+
+/// Reads one DNS name at `offset`: length-prefixed labels, with
+/// compression pointers followed (bounded, so a pointer loop ends
+/// instead of spinning). Returns the labels and the offset just past
+/// the name in the original stream.
+fn read_dns_name(packet: &[u8], mut offset: usize) -> Option<(Vec<Vec<u8>>, usize)> {
+    let mut labels = Vec::new();
+    let mut next = None;
+    for _ in 0..128 {
+        let len = *packet.get(offset)? as usize;
+        if len == 0 {
+            return Some((labels, next.unwrap_or(offset + 1)));
+        }
+        if len & 0xC0 == 0xC0 {
+            let target = ((len & 0x3F) << 8) | *packet.get(offset + 1)? as usize;
+            if next.is_none() {
+                next = Some(offset + 2);
+            }
+            offset = target;
+            continue;
+        }
+        if len > 63 {
+            return None;
+        }
+        let start = offset + 1;
+        labels.push(packet.get(start..start + len)?.to_vec());
+        offset = start + len;
+    }
+    None
+}
+
+fn labels_match(labels: &[Vec<u8>], expected: &[&str]) -> bool {
+    labels.len() == expected.len()
+        && labels
+            .iter()
+            .zip(expected)
+            .all(|(label, want)| label.eq_ignore_ascii_case(want.as_bytes()))
+}
+
+/// The cast kind an instance name belongs to, from its
+/// `<instance>._googlecast._tcp.local` shape.
+fn instance_kind(labels: &[Vec<u8>]) -> Option<CastKind> {
+    if labels.len() != 4 {
+        return None;
+    }
+    for kind in [CastKind::Chromecast, CastKind::Fcast] {
+        let mut parts = kind.service().split('.');
+        let service = [parts.next()?, parts.next()?, "local"];
+        if labels_match(&labels[1..], &service) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct CastInstance {
+    kind: Option<CastKind>,
+    label: Vec<u8>,
+    port: Option<u16>,
+    txt: Vec<Vec<u8>>,
+}
+
+/// Parses one mDNS response packet into the receivers it fully
+/// describes (PTR/SRV/TXT assembled per instance; a packet carrying
+/// only some records yields nothing for that instance, and the
+/// querier keeps listening). The address is the packet sender, as
+/// with DLNA: an A record naming a different host is not trusted to
+/// redirect the shell. Malformed packets parse to no devices.
+pub fn parse_mdns_response(packet: &[u8], sender: Ipv4Addr) -> Vec<CastDevice> {
+    let count = |at: usize| -> usize {
+        packet
+            .get(at..at + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+            .unwrap_or(0)
+    };
+    if packet.len() < 12 || packet[2] & 0x80 == 0 {
+        return Vec::new(); // not a response
+    }
+    let (questions, answers) = (count(4), count(6) + count(8) + count(10));
+    let mut offset = 12;
+    for _ in 0..questions {
+        let Some((_, next)) = read_dns_name(packet, offset) else {
+            return Vec::new();
+        };
+        offset = next + 4;
+        if offset > packet.len() {
+            return Vec::new();
+        }
+    }
+    let mut instances: HashMap<Vec<Vec<u8>>, CastInstance> = HashMap::new();
+    for _ in 0..answers {
+        let Some((name, next)) = read_dns_name(packet, offset) else {
+            break;
+        };
+        let Some(head) = packet.get(next..next + 10) else {
+            break;
+        };
+        let rtype = u16::from_be_bytes([head[0], head[1]]);
+        let ttl = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+        let rdlen = u16::from_be_bytes([head[8], head[9]]) as usize;
+        let rdata_at = next + 10;
+        let Some(rdata) = packet.get(rdata_at..rdata_at + rdlen) else {
+            break;
+        };
+        offset = rdata_at + rdlen;
+        if ttl == 0 {
+            continue; // goodbye record
+        }
+        match rtype {
+            DNS_TYPE_PTR => {
+                if let Some((instance, _)) = read_dns_name(packet, rdata_at) {
+                    if let Some(kind) = instance_kind(&instance) {
+                        let entry = instances.entry(instance.clone()).or_default();
+                        entry.kind = Some(kind);
+                        entry.label = instance[0].clone();
+                    }
+                }
+            }
+            DNS_TYPE_SRV if rdlen >= 7 => {
+                if let Some(kind) = instance_kind(&name) {
+                    let entry = instances.entry(name.clone()).or_default();
+                    entry.kind = Some(kind);
+                    entry.label = name[0].clone();
+                    entry.port = Some(u16::from_be_bytes([rdata[4], rdata[5]]));
+                }
+            }
+            DNS_TYPE_TXT => {
+                if instance_kind(&name).is_some() {
+                    let mut strings = Vec::new();
+                    let mut at = 0;
+                    while at < rdata.len() {
+                        let len = rdata[at] as usize;
+                        let Some(text) = rdata.get(at + 1..at + 1 + len) else {
+                            break;
+                        };
+                        strings.push(text.to_vec());
+                        at += 1 + len;
+                    }
+                    instances.entry(name).or_default().txt = strings;
+                }
+            }
+            // A records are read for completeness but never trusted
+            // over the sender address (see the doc comment).
+            DNS_TYPE_A => {}
+            _ => {}
+        }
+    }
+    instances
+        .into_values()
+        .filter_map(|instance| cast_device(instance, sender))
+        .collect()
+}
+
+/// One assembled instance as a device, with the helper's rules:
+/// Chromecast needs TXT `id` and `fn` and capability bit 0 of `ca`
+/// (video out; audio-only devices are refused), FCast has no TXT
+/// name and uses its instance label.
+fn cast_device(instance: CastInstance, sender: Ipv4Addr) -> Option<CastDevice> {
+    let kind = instance.kind?;
+    let port = instance.port.filter(|port| *port > 0)?;
+    let (id, name, model) = match kind {
+        CastKind::Chromecast => {
+            let mut fields: HashMap<String, String> = HashMap::new();
+            for text in &instance.txt {
+                if let Ok(text) = std::str::from_utf8(text) {
+                    if let Some((key, value)) = text.split_once('=') {
+                        fields.insert(key.to_string(), value.to_string());
+                    }
+                }
+            }
+            let capabilities: i32 = fields
+                .get("ca")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let id = fields.get("id")?.clone();
+            let name = fields.get("fn")?.clone();
+            if id.is_empty() || name.is_empty() || capabilities & 1 == 0 {
+                return None;
+            }
+            let model = fields.get("md").filter(|md| !md.is_empty()).cloned();
+            (id, name, model)
+        }
+        CastKind::Fcast => {
+            let name = String::from_utf8(instance.label).ok()?;
+            if name.is_empty() {
+                return None;
+            }
+            (name.clone(), name, None)
+        }
+    };
+    if id.chars().count() > 256 || name.chars().count() > 256 {
+        return None;
+    }
+    Some(CastDevice {
+        kind,
+        id,
+        name,
+        address: sender,
+        port,
+        model,
+    })
+}
+
+/// A connected FCast receiver: the socket half of
+/// `src/main/fcast.js`, with framing from `opentubex_core::fcast`
+/// and JSON bodies as `serde_json` values. Session rules (version
+/// handshake, heartbeat, playback state) stay with the caller, as
+/// `fcastSession.js` owns them in the Electron shell.
+pub struct FcastConnection {
+    stream: TcpStream,
+    reader: opentubex_core::fcast::FcastPacketReader,
+    queued: std::collections::VecDeque<(u8, Option<serde_json::Value>)>,
+}
+
+impl FcastConnection {
+    /// Connects with the JavaScript five-second deadline and returns
+    /// the local address that reaches the receiver, which the media
+    /// relay listens on.
+    pub fn connect(device: &CastDevice) -> Result<(Self, IpAddr), String> {
+        let target = SocketAddr::from((device.address, device.port));
+        let stream = TcpStream::connect_timeout(&target, Duration::from_secs(5))
+            .map_err(|_| "FCast receiver did not respond".to_string())?;
+        let _ = stream.set_nodelay(true);
+        let local = stream
+            .local_addr()
+            .map(|addr| addr.ip())
+            .map_err(|e| format!("FCast receiver did not respond: {e}"))?;
+        Ok((
+            Self {
+                stream,
+                reader: opentubex_core::fcast::FcastPacketReader::new(),
+                queued: std::collections::VecDeque::new(),
+            },
+            local,
+        ))
+    }
+
+    /// Sends one packet; `body` is the JSON value `JSON.stringify`
+    /// would have produced, or `None` for a bodyless opcode.
+    pub fn send(&mut self, opcode: u8, body: Option<&serde_json::Value>) -> Result<(), String> {
+        let encoded = body.map(|value| value.to_string());
+        let packet = opentubex_core::fcast::encode_fcast_packet(
+            opcode,
+            encoded.as_deref().map(str::as_bytes),
+        )
+        .map_err(|e| e.to_string())?;
+        self.stream
+            .write_all(&packet)
+            .map_err(|_| "FCast receiver disconnected".to_string())
+    }
+
+    /// The next packet from the receiver, waiting up to `timeout`.
+    /// `Ok(None)` means the deadline passed with nothing complete;
+    /// a closed or malformed stream is an error, as the JavaScript
+    /// reader closing the connection is.
+    pub fn recv(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<(u8, Option<serde_json::Value>)>, String> {
+        if let Some(packet) = self.queued.pop_front() {
+            return Ok(Some(packet));
+        }
+        let _ = self.stream.set_read_timeout(Some(timeout));
+        let mut buffer = [0u8; 8192];
+        match self.stream.read(&mut buffer) {
+            Ok(0) => Err("FCast receiver disconnected".to_string()),
+            Ok(len) => {
+                let packets = self
+                    .reader
+                    .push(&buffer[..len])
+                    .map_err(|e| e.to_string())?;
+                for (opcode, body) in packets {
+                    let value = match body {
+                        None => None,
+                        Some(bytes) => Some(
+                            serde_json::from_slice(&bytes)
+                                .map_err(|_| "FCast receiver disconnected".to_string())?,
+                        ),
+                    };
+                    self.queued.push_back((opcode, value));
+                }
+                Ok(self.queued.pop_front())
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                Ok(None)
+            }
+            Err(_) => Err("FCast receiver disconnected".to_string()),
+        }
+    }
+}
+
+/// One CASTv2 `CastMessage`, the fields the helper sets and reads.
+/// Payloads are JSON text in practice; binary payloads (device
+/// authentication) round-trip as bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CastMessage {
+    pub source_id: String,
+    pub destination_id: String,
+    pub namespace: String,
+    /// `payload_utf8` for a STRING payload, `None` for BINARY.
+    pub payload_utf8: Option<String>,
+    /// `payload_binary` for a BINARY payload, `None` for STRING.
+    pub payload_binary: Option<Vec<u8>>,
+}
+
+pub const CAST_NAMESPACE_CONNECTION: &str = "urn:x-cast:com.google.cast.tp.connection";
+pub const CAST_NAMESPACE_HEARTBEAT: &str = "urn:x-cast:com.google.cast.tp.heartbeat";
+pub const CAST_NAMESPACE_RECEIVER: &str = "urn:x-cast:com.google.cast.receiver";
+pub const CAST_NAMESPACE_MEDIA: &str = "urn:x-cast:com.google.cast.media";
+
+/// The helper's frame bound: zero or over 1 MiB is invalid.
+const MAX_CAST_FRAME: usize = 1024 * 1024;
+
+fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn push_len_field(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
+    push_varint(out, (field << 3) | 2);
+    push_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+impl CastMessage {
+    /// The protobuf body, protocol version CASTV2_1_0 (0), as the
+    /// helper marshals it.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_varint(&mut out, 1 << 3); // field 1, varint
+        push_varint(&mut out, 0);
+        push_len_field(&mut out, 2, self.source_id.as_bytes());
+        push_len_field(&mut out, 3, self.destination_id.as_bytes());
+        push_len_field(&mut out, 4, self.namespace.as_bytes());
+        push_varint(&mut out, 5 << 3); // field 5, payload type
+        push_varint(&mut out, u64::from(self.payload_binary.is_some()));
+        if let Some(text) = &self.payload_utf8 {
+            push_len_field(&mut out, 6, text.as_bytes());
+        }
+        if let Some(bytes) = &self.payload_binary {
+            push_len_field(&mut out, 7, bytes);
+        }
+        out
+    }
+
+    /// The framed message: a big-endian length, then the protobuf.
+    pub fn encode_frame(&self) -> Vec<u8> {
+        let body = self.encode();
+        let mut frame = Vec::with_capacity(body.len() + 4);
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    /// Parses a protobuf body, skipping fields this sender does not
+    /// use. Malformed input is `None`, never a panic.
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        let mut message = CastMessage {
+            source_id: String::new(),
+            destination_id: String::new(),
+            namespace: String::new(),
+            payload_utf8: None,
+            payload_binary: None,
+        };
+        let mut at = 0;
+        let read_varint = |at: &mut usize| -> Option<u64> {
+            let mut value: u64 = 0;
+            for shift in (0..64).step_by(7) {
+                let byte = *body.get(*at)?;
+                *at += 1;
+                value |= u64::from(byte & 0x7F) << shift;
+                if byte & 0x80 == 0 {
+                    return Some(value);
+                }
+            }
+            None
+        };
+        while at < body.len() {
+            let tag = read_varint(&mut at)?;
+            let (field, wire) = (tag >> 3, tag & 7);
+            match wire {
+                0 => {
+                    read_varint(&mut at)?;
+                }
+                1 => at += 8,
+                5 => at += 4,
+                2 => {
+                    let len = read_varint(&mut at)? as usize;
+                    let bytes = body.get(at..at + len)?;
+                    at += len;
+                    match field {
+                        2 => message.source_id = String::from_utf8(bytes.to_vec()).ok()?,
+                        3 => message.destination_id = String::from_utf8(bytes.to_vec()).ok()?,
+                        4 => message.namespace = String::from_utf8(bytes.to_vec()).ok()?,
+                        6 => message.payload_utf8 = Some(String::from_utf8(bytes.to_vec()).ok()?),
+                        7 => message.payload_binary = Some(bytes.to_vec()),
+                        _ => {}
+                    }
+                }
+                _ => return None,
+            }
+            if at > body.len() {
+                return None;
+            }
+        }
+        Some(message)
+    }
+
+    /// Splits one frame off the front of `stream`: `Ok(None)` needs
+    /// more bytes, `Err` is the helper's invalid frame length.
+    pub fn decode_frame(stream: &[u8]) -> Result<Option<(Self, usize)>, String> {
+        if stream.len() < 4 {
+            return Ok(None);
+        }
+        let len = u32::from_be_bytes([stream[0], stream[1], stream[2], stream[3]]) as usize;
+        if len == 0 || len > MAX_CAST_FRAME {
+            return Err("invalid Cast frame length".to_string());
+        }
+        if stream.len() < 4 + len {
+            return Ok(None);
+        }
+        let message =
+            Self::decode(&stream[4..4 + len]).ok_or("invalid Cast message".to_string())?;
+        Ok(Some((message, 4 + len)))
+    }
+
+    /// A heartbeat PING the transport must answer with a PONG
+    /// addressed back to the sender, as the helper does.
+    pub fn is_heartbeat_ping(&self) -> bool {
+        self.namespace == CAST_NAMESPACE_HEARTBEAT
+            && self.payload_utf8.as_deref().is_some_and(|payload| {
+                serde_json::from_str::<serde_json::Value>(payload)
+                    .ok()
+                    .is_some_and(|value| value["type"] == "PING")
+            })
+    }
+}
+
+#[cfg(test)]
+mod cast_tests {
+    use super::*;
+
+    fn dns_name(labels: &[&str]) -> Vec<u8> {
+        let mut name = Vec::new();
+        for label in labels {
+            name.push(label.len() as u8);
+            name.extend_from_slice(label.as_bytes());
+        }
+        name.push(0);
+        name
+    }
+
+    fn record(name: &[u8], rtype: u16, ttl: u32, rdata: &[u8]) -> Vec<u8> {
+        let mut out = name.to_vec();
+        out.extend_from_slice(&rtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&ttl.to_be_bytes());
+        out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        out.extend_from_slice(rdata);
+        out
+    }
+
+    /// A response like a Chromecast's: PTR to the instance, then
+    /// SRV/TXT/A for it, names compressed back to the PTR target.
+    fn chromecast_response(txt: &[&str], port: u16) -> Vec<u8> {
+        let service = dns_name(&["_googlecast", "_tcp", "local"]);
+        let instance = dns_name(&["Chromecast-abc", "_googlecast", "_tcp", "local"]);
+        let mut srv = vec![0, 0, 0, 0];
+        srv.extend_from_slice(&port.to_be_bytes());
+        srv.extend_from_slice(&dns_name(&["chromecast-abc", "local"]));
+        let mut txt_rdata = Vec::new();
+        for text in txt {
+            txt_rdata.push(text.len() as u8);
+            txt_rdata.extend_from_slice(text.as_bytes());
+        }
+        let mut packet = vec![0, 0, 0x84, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+        packet.extend(record(&service, DNS_TYPE_PTR, 120, &instance));
+        // SRV/TXT/A owners point at the instance name inside the PTR
+        // rdata: header 12 + service name + record head 10.
+        let pointer = (12 + service.len() + 10) as u16;
+        let owner = [0xC0 | (pointer >> 8) as u8, pointer as u8];
+        packet.extend(record(&owner, DNS_TYPE_SRV, 120, &srv));
+        packet.extend(record(&owner, DNS_TYPE_TXT, 120, &txt_rdata));
+        packet.extend(record(
+            &dns_name(&["chromecast-abc", "local"]),
+            DNS_TYPE_A,
+            120,
+            &[192, 168, 1, 99],
+        ));
+        packet
+    }
+
+    #[test]
+    fn mdns_query_asks_for_ptr_with_unicast_reply() {
+        let query = mdns_query(CastKind::Fcast);
+        assert_eq!(&query[4..6], &[0, 1]);
+        assert!(query.windows(6).any(|w| w == b"_fcast"));
+        assert_eq!(&query[query.len() - 4..], &[0, 12, 0x80, 1]);
+    }
+
+    #[test]
+    fn chromecast_txt_yields_device_and_sender_address_wins() {
+        let packet = chromecast_response(
+            &[
+                "id=abc123",
+                "fn=Living Room TV",
+                "md=Chromecast Ultra",
+                "ca=4101",
+                "ve=05",
+            ],
+            8009,
+        );
+        let devices = parse_mdns_response(&packet, Ipv4Addr::new(192, 168, 1, 20));
+        assert_eq!(
+            devices,
+            [CastDevice {
+                kind: CastKind::Chromecast,
+                id: "abc123".to_string(),
+                name: "Living Room TV".to_string(),
+                // The A record said .99; the sender is trusted.
+                address: Ipv4Addr::new(192, 168, 1, 20),
+                port: 8009,
+                model: Some("Chromecast Ultra".to_string()),
+            }]
+        );
+    }
+
+    #[test]
+    fn chromecast_without_video_capability_or_name_is_refused() {
+        for txt in [
+            vec!["id=abc", "fn=Speaker", "ca=4100"], // audio only
+            vec!["id=abc", "ca=4101"],               // no friendly name
+            vec!["fn=TV", "ca=4101"],                // no id
+            vec!["id=abc", "fn=TV"],                 // no capabilities
+        ] {
+            let packet = chromecast_response(&txt, 8009);
+            assert!(
+                parse_mdns_response(&packet, Ipv4Addr::LOCALHOST).is_empty(),
+                "{txt:?}"
+            );
+        }
+        let packet = chromecast_response(&["id=abc", "fn=TV", "ca=1"], 0);
+        assert!(parse_mdns_response(&packet, Ipv4Addr::LOCALHOST).is_empty());
+    }
+
+    #[test]
+    fn fcast_instance_label_is_the_name() {
+        // Mirrors the Go helper test: a label with a dot, a space
+        // and non-ASCII is the display name and the id.
+        let service = dns_name(&["_fcast", "_tcp", "local"]);
+        let instance = dns_name(&["Living Room.TV é", "_fcast", "_tcp", "local"]);
+        let mut srv = vec![0, 0, 0, 0];
+        srv.extend_from_slice(&46899u16.to_be_bytes());
+        srv.extend_from_slice(&dns_name(&["tv", "local"]));
+        let mut packet = vec![0, 0, 0x84, 0, 0, 0, 0, 2, 0, 0, 0, 0];
+        packet.extend(record(&service, DNS_TYPE_PTR, 120, &instance));
+        packet.extend(record(&instance, DNS_TYPE_SRV, 120, &srv));
+        let devices = parse_mdns_response(&packet, Ipv4Addr::new(192, 168, 1, 20));
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].kind, CastKind::Fcast);
+        assert_eq!(devices[0].id, "Living Room.TV é");
+        assert_eq!(devices[0].name, devices[0].id);
+        assert_eq!(devices[0].port, 46899);
+    }
+
+    #[test]
+    fn malformed_mdns_never_panics_or_invents_devices() {
+        let sender = Ipv4Addr::LOCALHOST;
+        assert!(parse_mdns_response(&[], sender).is_empty());
+        assert!(parse_mdns_response(&[0; 12], sender).is_empty()); // query, not response
+        let packet = chromecast_response(&["id=abc", "fn=TV", "ca=1"], 8009);
+        for cut in [13, 30, packet.len() - 1] {
+            let _ = parse_mdns_response(&packet[..cut], sender);
+        }
+        // A compression pointer that points at itself.
+        let mut looped = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        looped.extend(record(&[0xC0, 12], DNS_TYPE_PTR, 120, &[0xC0, 12]));
+        assert!(parse_mdns_response(&looped, sender).is_empty());
+    }
+
+    #[test]
+    fn fcast_connection_speaks_json_packets_over_tcp() {
+        use opentubex_core::fcast::opcode;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = opentubex_core::fcast::FcastPacketReader::new();
+            let mut buffer = [0u8; 1024];
+            let len = stream.read(&mut buffer).unwrap();
+            let packets = reader.push(&buffer[..len]).unwrap();
+            assert_eq!(packets[0].0, opcode::VERSION);
+            assert_eq!(
+                packets[0].1.as_deref(),
+                Some(br#"{"version":3}"#.as_slice())
+            );
+            // Reply in two chunks: a bodyless PING, then an update.
+            let mut reply = opentubex_core::fcast::encode_fcast_packet(opcode::PING, None).unwrap();
+            reply.extend(
+                opentubex_core::fcast::encode_fcast_packet(
+                    opcode::PLAYBACK_UPDATE,
+                    Some(br#"{"state":1,"time":2.5}"#),
+                )
+                .unwrap(),
+            );
+            stream.write_all(&reply[..3]).unwrap();
+            stream.write_all(&reply[3..]).unwrap();
+        });
+        let device = CastDevice {
+            kind: CastKind::Fcast,
+            id: "TV".to_string(),
+            name: "TV".to_string(),
+            address: Ipv4Addr::LOCALHOST,
+            port,
+            model: None,
+        };
+        let (mut connection, local) = FcastConnection::connect(&device).unwrap();
+        assert_eq!(local, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        connection
+            .send(opcode::VERSION, Some(&serde_json::json!({"version": 3})))
+            .unwrap();
+        let first = connection.recv(Duration::from_secs(2)).unwrap();
+        assert_eq!(first, Some((opcode::PING, None)));
+        let second = connection.recv(Duration::from_secs(2)).unwrap();
+        assert_eq!(second.unwrap().1.unwrap()["time"], 2.5);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cast_message_protobuf_round_trips_and_frames() {
+        let message = CastMessage {
+            source_id: "sender-0".to_string(),
+            destination_id: "receiver-0".to_string(),
+            namespace: CAST_NAMESPACE_HEARTBEAT.to_string(),
+            payload_utf8: Some(r#"{"type":"PING"}"#.to_string()),
+            payload_binary: None,
+        };
+        let body = message.encode();
+        // Field 1 varint 0, field 2 length-delimited "sender-0".
+        assert_eq!(
+            &body[..12],
+            &[0x08, 0x00, 0x12, 8, b's', b'e', b'n', b'd', b'e', b'r', b'-', b'0']
+        );
+        assert_eq!(CastMessage::decode(&body), Some(message.clone()));
+        assert!(message.is_heartbeat_ping());
+
+        let mut stream = message.encode_frame();
+        let frame_len = stream.len();
+        stream.extend_from_slice(&[0, 0]); // trailing bytes of the next frame
+        let (decoded, used) = CastMessage::decode_frame(&stream).unwrap().unwrap();
+        assert_eq!(decoded, message);
+        assert_eq!(used, frame_len);
+        assert_eq!(CastMessage::decode_frame(&stream[..6]), Ok(None));
+        assert!(CastMessage::decode_frame(&[0, 0, 0, 0]).is_err());
+        assert!(CastMessage::decode_frame(&[0x7F, 0xFF, 0xFF, 0xFF]).is_err());
+
+        // Unknown fields are skipped, binary payloads round-trip.
+        let mut with_unknown = body.clone();
+        with_unknown.extend_from_slice(&[0x48, 0x96, 0x01]); // field 9 varint 150
+        assert_eq!(CastMessage::decode(&with_unknown), Some(message));
+        let auth = CastMessage {
+            payload_utf8: None,
+            payload_binary: Some(vec![1, 2, 3]),
+            ..CastMessage {
+                source_id: "sender-0".to_string(),
+                destination_id: "receiver-0".to_string(),
+                namespace: "urn:x-cast:com.google.cast.tp.deviceauth".to_string(),
+                payload_utf8: None,
+                payload_binary: None,
+            }
+        };
+        assert_eq!(CastMessage::decode(&auth.encode()), Some(auth));
+        assert_eq!(CastMessage::decode(&[0x12, 0x05, b'a']), None);
+    }
 }
 
 #[cfg(test)]

@@ -29,6 +29,16 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # HTTPS downloads only: rustls (ring + webpki roots), no system OpenSSL.
 # Already in the tree via opentubex-net, so this adds no new crates.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+# System notifications (src/tray.rs). The coordinator registers
+# `tauri_plugin_notification::init()` on the builder; calling it
+# from Rust needs no capability entry, the JS guest bindings do
+# (`notification:default`).
+tauri-plugin-notification = "2"
+
+# Tray is desktop-only: the feature stays out of mobile builds,
+# where src/tray.rs compiles to the notification helper alone.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
 
 # OS randomness for the casting proxy token. /dev/urandom does not
 # exist on Windows, so the token must come from the OS RNG there

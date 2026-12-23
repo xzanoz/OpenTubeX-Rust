@@ -269,15 +269,22 @@ jobs:
   # Android debug APKs are signed with the Gradle debug key, and
   # the iOS build is a simulator build with --no-sign.
   #
-  # Both jobs are continue-on-error on purpose and that is
-  # recorded here, not hidden: the shell is still a binary-only
-  # crate (src/main.rs, no [lib] crate-type staticlib/cdylib and
-  # no mobile_entry_point), so init may succeed but the mobile
-  # build cannot link a library yet. The cargo check step keeps
-  # the old type-check signal visible before that point. Remove
-  # continue-on-error from a job once it is green; until then a
-  # failure (or an iOS runner cancelled while queued) must not
-  # turn the whole run red for a known, tracked gap.
+  # The shell is a library crate now ([lib] staticlib/cdylib/
+  # rlib in rust/shell/Cargo.toml, run() in src/lib.rs behind
+  # #[cfg_attr(mobile, tauri::mobile_entry_point)]), so the
+  # Android job is a hard gate: no continue-on-error, and a
+  # missing APK fails the upload step. A red Android job means
+  # the shell does not type-check or build for Android; fix the
+  # shell or the env below, do not re-add continue-on-error to
+  # hide it. Desktop-only Tauri APIs (for example
+  # Window::request_user_attention, which only exists in the
+  # #[cfg(desktop)] impl) must stay cfg-gated in the shell or
+  # the cargo check step fails with E0599 on mobile targets.
+  # The iOS job below is still continue-on-error on purpose and
+  # that is recorded here, not hidden: it has not been verified
+  # green yet, and an iOS runner cancelled while queued must not
+  # turn the whole run red for that known, tracked gap. Remove
+  # it once the job is green.
   #
   # Release signing, when certificates exist:
   #   Android: a keystore plus gen/android/keystore.properties
@@ -296,8 +303,18 @@ jobs:
   #     simulator build below needs none of it.
   android:
     needs: web
-    continue-on-error: true
     runs-on: ubuntu-latest
+    # dtolnay below installs stable plus the Android target on
+    # stable, but steps whose working directory is rust/shell
+    # would otherwise fall back to rust/rust-toolchain.toml
+    # (1.85.0, no Android target installed) because rustup reads
+    # the toolchain file from the current directory, not from
+    # --manifest-path. Name stable for the whole job, like the
+    # web job does for Trunk, so cargo check, cargo tauri
+    # android init/build, and the Gradle Rust build all use the
+    # toolchain that actually has aarch64-linux-android.
+    env:
+      RUSTUP_TOOLCHAIN: stable
     # Job timeout bounds execution only, not queue time (the
     # concurrency group above handles that); the per-step
     # timeouts below fail a hung step early instead of holding
@@ -334,16 +351,61 @@ jobs:
           path: rust/crates/opentubex-web/dist
       # The runner image ships the Android SDK/NDK and several
       # JDKs; Tauri's Gradle template needs JDK 17, and build
-      # scripts (ring, etc.) need the NDK clang for the target.
+      # scripts (ring, libsqlite3-sys) need the NDK clang for
+      # the target. Use the runner's default NDK
+      # (ANDROID_NDK_HOME, the r27 LTS the Tauri template is
+      # tested with), not the newest directory under ndk/: the
+      # image also carries a newer NDK whose defaults the
+      # template and AGP were not generated against. Fail here,
+      # loudly, if the SDK, NDK, JDK 17, or the API 24 clang
+      # wrapper (bundle.android.minSdkVersion in
+      # tauri.conf.json) is missing, instead of letting a build
+      # script fail later with a bare "No such file".
       - name: Point Android tooling at the runner SDK, NDK and JDK 17
         shell: bash
         run: |
-          ndk="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)"
-          echo "NDK_HOME=$ndk" >> "$GITHUB_ENV"
-          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
-          echo "CC_aarch64_linux_android=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
-          echo "AR_aarch64_linux_android=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" >> "$GITHUB_ENV"
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          set -euo pipefail
+          test -n "${ANDROID_HOME:-}"
+          test -d "$ANDROID_HOME"
+          ndk="${ANDROID_NDK_HOME:-}"
+          if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+            ndk="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)"
+          fi
+          test -d "$ndk"
+          test -n "${JAVA_HOME_17_X64:-}"
+          test -x "$JAVA_HOME_17_X64/bin/java"
+          llvm="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$llvm/aarch64-linux-android24-clang"
+          test -x "$llvm/aarch64-linux-android24-clang++"
+          test -x "$llvm/llvm-ar"
+          test -x "$llvm/llvm-ranlib"
+          {
+            echo "NDK_HOME=$ndk"
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "ANDROID_NDK_ROOT=$ndk"
+            echo "JAVA_HOME=$JAVA_HOME_17_X64"
+            echo "CC_aarch64_linux_android=$llvm/aarch64-linux-android24-clang"
+            echo "CXX_aarch64_linux_android=$llvm/aarch64-linux-android24-clang++"
+            echo "AR_aarch64_linux_android=$llvm/llvm-ar"
+            echo "RANLIB_aarch64_linux_android=$llvm/llvm-ranlib"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$llvm/aarch64-linux-android24-clang"
+          } >> "$GITHUB_ENV"
+          grep -E '^Pkg.Revision' "$ndk/source.properties" || true
+          # sdkmanager needs JDK 17+; the runner default
+          # JAVA_HOME is an older JDK and the GITHUB_ENV value
+          # above only applies to later steps, so export it for
+          # this step too. Do not mask a license failure with
+          # || true: Gradle cannot download the SDK platform or
+          # NDK the template pins until licenses are accepted.
+          # pipefail is off for this pipeline only, because yes
+          # dies with SIGPIPE once sdkmanager stops reading;
+          # sdkmanager's own exit status is what counts.
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$JAVA_HOME/bin/java" -version
+          set +o pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          test "${PIPESTATUS[1]}" -eq 0
+          set -o pipefail
       - run: cargo check --locked --manifest-path rust/shell/Cargo.toml --target aarch64-linux-android
         timeout-minutes: 20
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -367,7 +429,7 @@ jobs:
         with:
           name: opentubex-shell-android-debug
           path: rust/shell/gen/android/app/build/outputs/apk/**/debug/*.apk
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 7
 
   ios:

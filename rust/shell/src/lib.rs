@@ -23,6 +23,9 @@ use serde_json::Value;
 
 mod invidious_route;
 mod native_media;
+mod parity_audit;
+mod tray;
+mod ytdlp;
 use invidious_route::{check_instance, parse_route, Route, Tab};
 use native_media::{DlnaDevice, MediaProxy};
 
@@ -1200,6 +1203,14 @@ fn should_notify_download(status: &str) -> bool {
 fn notify_download_finished(app: &tauri::AppHandle, job: &DownloadJob) {
     use tauri::{Emitter, Manager};
     let _ = app.emit("download-finished", job.snapshot());
+    let status = job.status.lock().map(|s| s.clone()).unwrap_or_default();
+    let title = if status == "error" {
+        "Download failed"
+    } else {
+        "Download finished"
+    };
+    let _ = tray::notify(app, title, &job.file_name);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if let Some(window) = app.get_webview_window("main") {
         if !window.is_focused().unwrap_or(false) {
             let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
@@ -1242,6 +1253,7 @@ pub fn run() {
     let event_state_dir = Arc::clone(&state_dir);
     let last_window_save: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .on_window_event(move |_window, _event| {
             let _ = (&event_state_dir, &last_window_save);
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1287,6 +1299,7 @@ pub fn run() {
                 selected_cast_device: Arc::new(Mutex::new(None)),
                 active_cast: Arc::new(Mutex::new(None)),
             });
+            tray::setup(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1303,7 +1316,10 @@ pub fn run() {
             cast_discover,
             cast_select_device,
             cast_start,
-            cast_stop
+            cast_stop,
+            ytdlp::ytdlp_download_start,
+            ytdlp::ytdlp_download_list,
+            ytdlp::ytdlp_download_cancel
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenTubeX shell");

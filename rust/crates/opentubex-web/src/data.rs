@@ -1343,6 +1343,524 @@ fn decode_entities(text: &str) -> String {
     out
 }
 
+// ---- Innertube (local API) ----
+//
+// The renderer end of the local API: which backend answers first
+// (`getApiOrder` in `src/apiBackends.js`, `requestWithFallback` in
+// `helpers/api/fallback.js`), the POST spec the shell sends (web
+// fetch on wasm, the Tauri shell or `opentubex-net`'s ureq transport
+// natively; this crate cannot depend on `opentubex-net`, so the wire
+// shape is spelled here and there), and raw Innertube answers folded
+// into the Invidious-shaped documents the screens already read, so a
+// route renders the same whichever backend answered. Session values
+// (client version, visitor data, API key, PO token) come from the JS
+// bridge session; nothing here invents them. Decipher, PO-token
+// minting and SABR stay bridge work: the player document reports the
+// route instead of hiding it.
+
+/// One data backend: the local Innertube API, or the
+/// Invidious-compatible API of an instance/Yattee server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Local,
+    Invidious,
+}
+
+/// Backends to try in order, mirroring `getApiOrder`: the
+/// `backendPreference` setting first (`local`, or `invidious`/
+/// `yattee` for the Invidious-compatible API), the other one second
+/// only when `backendFallback` allows it. Builds without the local
+/// API use Invidious only. An absent preference means the shell did
+/// not merge defaults, so the JS default applies (local where
+/// supported). The caller retries a failed first backend once on
+/// the second, exactly `requestWithFallback`; a cancelled request
+/// never falls back, which stays the caller's signal to honor.
+pub fn api_order(data: &AppData, supports_local: bool) -> Vec<Backend> {
+    if !supports_local {
+        return vec![Backend::Invidious];
+    }
+    let preference = data.setting_str("backendPreference", "local");
+    let order = if preference == "invidious" || preference == "yattee" {
+        [Backend::Invidious, Backend::Local]
+    } else {
+        [Backend::Local, Backend::Invidious]
+    };
+    if data.setting_bool("backendFallback", false) {
+        order.to_vec()
+    } else {
+        order[..1].to_vec()
+    }
+}
+
+/// Session values from the bridge-created Innertube session
+/// (`getContext()` plus `INNERTUBE_API_KEY` in `local.js`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InnertubeContext {
+    /// `WEB`, `VISIONOS`, `YTMUSIC`, ...
+    pub client_name: String,
+    pub client_version: String,
+    pub hl: String,
+    pub gl: String,
+    pub visitor_data: Option<String>,
+    pub api_key: Option<String>,
+    /// Numeric `X-Youtube-Client-Name` header; only `WEB` (`"1"`)
+    /// is known here, other clients leave it to the session.
+    pub client_name_id: Option<String>,
+}
+
+/// One Innertube POST for the shell to send: full URL, headers, and
+/// the JSON body. On wasm the shell extends its existing fetch
+/// helper with method/headers/body; natively the same spec feeds
+/// `opentubex-net`'s `HttpTransport`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InnertubeRequest {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Value,
+}
+
+fn innertube_request(context: &InnertubeContext, endpoint: &str, body: Value) -> InnertubeRequest {
+    let mut url =
+        format!("https://www.youtube.com/youtubei/v1{endpoint}?prettyPrint=false&alt=json");
+    if let Some(api_key) = context.api_key.as_deref().filter(|key| !key.is_empty()) {
+        url.push_str("&key=");
+        url.push_str(&percent_encode(api_key));
+    }
+    let mut headers = vec![
+        ("Accept".to_owned(), "*/*".to_owned()),
+        ("Content-Type".to_owned(), "application/json".to_owned()),
+    ];
+    let name_id = context
+        .client_name_id
+        .clone()
+        .or_else(|| (context.client_name == "WEB").then(|| "1".to_owned()));
+    if let Some(name_id) = name_id {
+        headers.push(("X-Youtube-Client-Name".to_owned(), name_id));
+    }
+    if !context.client_version.is_empty() {
+        headers.push((
+            "X-Youtube-Client-Version".to_owned(),
+            context.client_version.clone(),
+        ));
+    }
+    if let Some(visitor) = &context.visitor_data {
+        headers.push(("X-Goog-Visitor-Id".to_owned(), visitor.clone()));
+    }
+    InnertubeRequest { url, headers, body }
+}
+
+fn innertube_context_json(context: &InnertubeContext) -> Value {
+    let mut client = Map::new();
+    client.insert(
+        "clientName".into(),
+        Value::String(context.client_name.clone()),
+    );
+    client.insert(
+        "clientVersion".into(),
+        Value::String(context.client_version.clone()),
+    );
+    client.insert("hl".into(), Value::String(context.hl.clone()));
+    client.insert("gl".into(), Value::String(context.gl.clone()));
+    if let Some(visitor) = &context.visitor_data {
+        client.insert("visitorData".into(), Value::String(visitor.clone()));
+    }
+    serde_json::json!({ "client": client })
+}
+
+/// `POST /player` spec. `po_token` and `signature_timestamp` are
+/// bridge products; without a PO token the answer may be SABR-only,
+/// which [`innertube_player_document`] reports as its route.
+pub fn innertube_player_request(
+    context: &InnertubeContext,
+    video_id: &str,
+    po_token: Option<&str>,
+    signature_timestamp: Option<u64>,
+) -> InnertubeRequest {
+    let mut body = Map::new();
+    body.insert("context".into(), innertube_context_json(context));
+    body.insert("videoId".into(), Value::String(video_id.to_owned()));
+    body.insert("racyCheckOk".into(), Value::Bool(true));
+    body.insert("contentCheckOk".into(), Value::Bool(true));
+    if let Some(timestamp) = signature_timestamp {
+        body.insert(
+            "playbackContext".into(),
+            serde_json::json!({ "contentPlaybackContext": {
+                "signatureTimestamp": timestamp
+            } }),
+        );
+    }
+    if let Some(po_token) = po_token {
+        body.insert(
+            "serviceIntegrityDimensions".into(),
+            serde_json::json!({ "poToken": po_token }),
+        );
+    }
+    innertube_request(context, "/player", Value::Object(body))
+}
+
+/// `POST /search` spec. `params` is the opaque encoded filter
+/// string youtubei.js builds; a continuation request carries only
+/// the token. `None` for an empty query without a continuation,
+/// which the JS view clears instead of searching.
+pub fn innertube_search_request(
+    context: &InnertubeContext,
+    query: &str,
+    params: Option<&str>,
+    continuation: Option<&str>,
+) -> Option<InnertubeRequest> {
+    let mut body = Map::new();
+    body.insert("context".into(), innertube_context_json(context));
+    if let Some(continuation) = continuation.filter(|token| !token.is_empty()) {
+        body.insert(
+            "continuation".into(),
+            Value::String(continuation.to_owned()),
+        );
+    } else if query.trim().is_empty() {
+        return None;
+    } else {
+        body.insert("query".into(), Value::String(query.to_owned()));
+        if let Some(params) = params {
+            body.insert("params".into(), Value::String(params.to_owned()));
+        }
+    }
+    Some(innertube_request(context, "/search", Value::Object(body)))
+}
+
+/// The Innertube request a route needs, or `None` for routes the
+/// local API does not answer here yet (channel, playlist, hashtag,
+/// post keep the Invidious path; static routes fetch nothing).
+pub fn innertube_request_for_route(
+    context: &InnertubeContext,
+    route: &Route,
+) -> Option<InnertubeRequest> {
+    match route {
+        Route::Watch { id } => Some(innertube_player_request(context, id, None, None)),
+        Route::Search { query } => innertube_search_request(context, query, None, None),
+        _ => None,
+    }
+}
+
+fn innertube_error(raw: &Value) -> Option<String> {
+    let error = raw.get("error")?;
+    Some(
+        error
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|message| !message.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| error.to_string()),
+    )
+}
+
+/// Innertube text is `{ simpleText }` or `{ runs: [{ text }] }`.
+fn innertube_text(value: Option<&Value>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    if let Some(text) = value.get("simpleText").and_then(Value::as_str) {
+        return text.to_owned();
+    }
+    value
+        .get("runs")
+        .and_then(Value::as_array)
+        .map(|runs| {
+            runs.iter()
+                .filter_map(|run| run.get("text").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Innertube sends most numbers as strings; accept both shapes.
+fn innertube_u64(value: &Value, field: &str) -> Option<u64> {
+    match value.get(field)? {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.parse().ok(),
+        _ => None,
+    }
+}
+
+fn innertube_str(value: &Value, field: &str) -> Option<String> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn innertube_thumbnails(value: Option<&Value>) -> Value {
+    let thumbnails = value
+        .and_then(|value| value.get("thumbnails"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| innertube_str(item, "url").is_some())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    Value::Array(thumbnails)
+}
+
+/// `"3:33"` / `"1:02:03"` to seconds; anything else is not a duration.
+fn innertube_duration(text: &str) -> Option<u64> {
+    let mut seconds = 0u64;
+    for part in text.trim().split(':') {
+        seconds = seconds * 60 + part.parse::<u64>().ok()?;
+    }
+    Some(seconds)
+}
+
+/// Leading number of `"1,234 views"`; abbreviated counts stay
+/// unparsed rather than guessed.
+fn innertube_count(text: &str) -> Option<u64> {
+    let digits: String = text
+        .trim()
+        .chars()
+        .take_while(|char| char.is_ascii_digit() || *char == ',')
+        .filter(|char| *char != ',')
+        .collect();
+    digits.parse().ok()
+}
+
+/// A raw `/search` answer as the document the search screen reads:
+/// `{results: [...], continuation}` with Invidious-shaped rows
+/// (`type`, `videoId`/`authorId`/`playlistId`, `lengthSeconds`,
+/// `viewCount`, `publishedText`, `liveNow`, `videoThumbnails`), so
+/// [`page_items`], [`merge_page_items`] and
+/// [`continuation_from_document`] work unchanged and the next page
+/// is one [`innertube_search_request`] continuation away. Renderers
+/// are collected wherever they sit in the tree, first page or
+/// continuation, like the net crate's parser.
+pub fn innertube_search_document(raw: &Value) -> Result<Value, String> {
+    if let Some(error) = innertube_error(raw) {
+        return Err(error);
+    }
+    let mut rows = Vec::new();
+    let mut continuation = None;
+    collect_search_rows(raw, &mut rows, &mut continuation);
+    let mut doc = Map::new();
+    doc.insert("results".into(), Value::Array(rows));
+    if let Some(token) = continuation {
+        doc.insert("continuation".into(), Value::String(token));
+    }
+    if let Some(estimated) = innertube_u64(raw, "estimatedResults") {
+        doc.insert("estimatedResults".into(), Value::from(estimated));
+    }
+    Ok(Value::Object(doc))
+}
+
+fn collect_search_rows(value: &Value, rows: &mut Vec<Value>, continuation: &mut Option<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(renderer) = map.get("videoRenderer") {
+                if let Some(row) = search_video_row(renderer) {
+                    rows.push(row);
+                }
+                return;
+            }
+            if let Some(renderer) = map.get("channelRenderer") {
+                if let Some(id) = innertube_str(renderer, "channelId") {
+                    rows.push(serde_json::json!({
+                        "type": "channel",
+                        "authorId": id,
+                        "author": innertube_text(renderer.get("title")),
+                        "subCount": innertube_text(renderer.get("subscriberCountText")),
+                        "authorThumbnails": innertube_thumbnails(renderer.get("thumbnail")),
+                    }));
+                }
+                return;
+            }
+            if let Some(renderer) = map.get("playlistRenderer") {
+                if let Some(id) = innertube_str(renderer, "playlistId") {
+                    rows.push(serde_json::json!({
+                        "type": "playlist",
+                        "playlistId": id,
+                        "title": innertube_text(renderer.get("title")),
+                        "videoCount": innertube_u64(renderer, "videoCount"),
+                        "playlistThumbnail": renderer.get("thumbnails")
+                            .and_then(Value::as_array)
+                            .and_then(|groups| groups.first())
+                            .map(|group| innertube_thumbnails(Some(group)))
+                            .unwrap_or_else(|| Value::Array(Vec::new())),
+                    }));
+                }
+                return;
+            }
+            if let Some(renderer) = map.get("continuationItemRenderer") {
+                *continuation = renderer
+                    .get("continuationEndpoint")
+                    .and_then(|endpoint| endpoint.get("continuationCommand"))
+                    .and_then(|command| innertube_str(command, "token"))
+                    .or_else(|| continuation.take());
+                return;
+            }
+            for child in map.values() {
+                collect_search_rows(child, rows, continuation);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_search_rows(child, rows, continuation);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn search_video_row(renderer: &Value) -> Option<Value> {
+    let live = renderer
+        .get("badges")
+        .and_then(Value::as_array)
+        .is_some_and(|badges| {
+            badges.iter().any(|badge| {
+                badge
+                    .get("metadataBadgeRenderer")
+                    .and_then(|badge| innertube_str(badge, "style"))
+                    .is_some_and(|style| style.contains("LIVE"))
+            })
+        });
+    let author_id = renderer
+        .get("ownerText")
+        .and_then(|owner| owner.get("runs"))
+        .and_then(Value::as_array)
+        .and_then(|runs| runs.first())
+        .and_then(|run| run.get("navigationEndpoint"))
+        .and_then(|endpoint| endpoint.get("browseEndpoint"))
+        .and_then(|browse| innertube_str(browse, "browseId"));
+    Some(serde_json::json!({
+        "type": "video",
+        "videoId": innertube_str(renderer, "videoId")?,
+        "title": innertube_text(renderer.get("title")),
+        "author": innertube_text(renderer.get("ownerText")),
+        "authorId": author_id,
+        "lengthSeconds": innertube_duration(&innertube_text(renderer.get("lengthText"))),
+        "viewCount": innertube_count(&innertube_text(renderer.get("viewCountText"))),
+        "publishedText": innertube_text(renderer.get("publishedTimeText")),
+        "liveNow": live,
+        "videoThumbnails": innertube_thumbnails(renderer.get("thumbnail")),
+    }))
+}
+
+/// A raw `/player` answer as the watch document the screens read:
+/// Invidious field names (`authorId`, `lengthSeconds`, `liveNow`,
+/// `formatStreams`, `adaptiveFormats` with `type`/`url`/
+/// `qualityLabel`, `captions` as label/language/url), plus
+/// `playbackRoute` (`direct`, `needsDecipher`, `sabr`, `manifest`,
+/// `unplayable`, `noStreams`, mirroring the net crate's
+/// classification), `playabilityStatus`/`playabilityReason`,
+/// `serverAbrStreamingUrl`, and `cipheredFormatCount`. Only formats
+/// with a direct URL enter the stream lists; ciphered and SABR
+/// answers keep their counts and route for the bridge instead of
+/// posing as playable. An unplayable answer is a document with its
+/// reason, not an error, so the screen can show it; only an
+/// Innertube `{error}` payload or a shapeless answer errors.
+pub fn innertube_player_document(raw: &Value) -> Result<Value, String> {
+    if let Some(error) = innertube_error(raw) {
+        return Err(error);
+    }
+    let playability = raw
+        .get("playabilityStatus")
+        .ok_or("unexpected Innertube response: missing playabilityStatus")?;
+    let status = innertube_str(playability, "status").unwrap_or_default();
+    let details = raw.get("videoDetails");
+    let streaming = raw.get("streamingData");
+    let formats = |key: &str| -> Vec<Value> {
+        streaming
+            .and_then(|data| data.get(key))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (format_streams, adaptive) = (formats("formats"), formats("adaptiveFormats"));
+    let ciphered = format_streams
+        .iter()
+        .chain(&adaptive)
+        .filter(|format| {
+            innertube_str(format, "url").is_none()
+                && innertube_str(format, "signatureCipher").is_some()
+        })
+        .count();
+    let stream_rows = |formats: &[Value]| -> Vec<Value> {
+        formats
+            .iter()
+            .filter_map(|format| {
+                Some(serde_json::json!({
+                    "itag": innertube_u64(format, "itag"),
+                    "type": innertube_str(format, "mimeType").unwrap_or_default(),
+                    "url": innertube_str(format, "url")?,
+                    "qualityLabel": innertube_str(format, "qualityLabel"),
+                    "width": innertube_u64(format, "width"),
+                    "height": innertube_u64(format, "height"),
+                    "bitrate": innertube_u64(format, "bitrate"),
+                }))
+            })
+            .collect()
+    };
+    let (format_rows, adaptive_rows) = (stream_rows(&format_streams), stream_rows(&adaptive));
+    let server_abr = streaming.and_then(|data| innertube_str(data, "serverAbrStreamingUrl"));
+    let route = if status != "OK" {
+        "unplayable"
+    } else if !format_rows.is_empty() || !adaptive_rows.is_empty() {
+        "direct"
+    } else if ciphered > 0 {
+        "needsDecipher"
+    } else if server_abr.is_some() {
+        "sabr"
+    } else if streaming.is_some_and(|data| {
+        innertube_str(data, "dashManifestUrl").is_some()
+            || innertube_str(data, "hlsManifestUrl").is_some()
+    }) {
+        "manifest"
+    } else {
+        "noStreams"
+    };
+    let captions = raw
+        .get("captions")
+        .and_then(|captions| captions.get("playerCaptionsTracklistRenderer"))
+        .and_then(|renderer| renderer.get("captionTracks"))
+        .and_then(Value::as_array)
+        .map(|tracks| {
+            tracks
+                .iter()
+                .filter_map(|track| {
+                    Some(serde_json::json!({
+                        "label": innertube_text(track.get("name")),
+                        "languageCode": innertube_str(track, "languageCode").unwrap_or_default(),
+                        "url": innertube_str(track, "baseUrl")?,
+                    }))
+                })
+                .collect::<Vec<Value>>()
+        })
+        .unwrap_or_default();
+    let detail = |field: &str| details.and_then(|details| innertube_str(details, field));
+    Ok(serde_json::json!({
+        "videoId": detail("videoId").unwrap_or_default(),
+        "title": detail("title").unwrap_or_default(),
+        "author": detail("author").unwrap_or_default(),
+        "authorId": detail("channelId").unwrap_or_default(),
+        "lengthSeconds": details.and_then(|d| innertube_u64(d, "lengthSeconds")),
+        "viewCount": details.and_then(|d| innertube_u64(d, "viewCount")),
+        "description": detail("shortDescription").unwrap_or_default(),
+        "liveNow": details
+            .and_then(|d| d.get("isLive"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "videoThumbnails": innertube_thumbnails(details.and_then(|d| d.get("thumbnail"))),
+        "formatStreams": format_rows,
+        "adaptiveFormats": adaptive_rows,
+        "captions": captions,
+        "dashUrl": streaming.and_then(|data| innertube_str(data, "dashManifestUrl")),
+        "hlsUrl": streaming.and_then(|data| innertube_str(data, "hlsManifestUrl")),
+        "serverAbrStreamingUrl": server_abr,
+        "cipheredFormatCount": ciphered,
+        "playabilityStatus": status,
+        "playabilityReason": innertube_str(playability, "reason"),
+        "playbackRoute": route,
+    }))
+}
+
 /// What the shell (Tauri commands or web fetch) supplies. Methods
 /// are synchronous at this layer: an async shell resolves its
 /// futures before handing state over, keeping screens testable on
@@ -2350,6 +2868,228 @@ mod tests {
         );
         assert!(video_label_response(200, "OK", "{}", "v1").is_err());
         assert!(video_label_response(200, "OK", "nope", "v1").is_err());
+    }
+
+    fn innertube_context() -> InnertubeContext {
+        InnertubeContext {
+            client_name: "WEB".into(),
+            client_version: "2.20261223.00.00".into(),
+            hl: "en".into(),
+            gl: "US".into(),
+            visitor_data: Some("visitor-1".into()),
+            api_key: Some("key/1".into()),
+            client_name_id: None,
+        }
+    }
+
+    #[test]
+    fn api_order_mirrors_get_api_order() {
+        let mut data = AppData::default();
+        // No preference merged: JS default is local where supported,
+        // Invidious only where not; no fallback unless allowed.
+        assert_eq!(api_order(&data, true), [Backend::Local]);
+        assert_eq!(api_order(&data, false), [Backend::Invidious]);
+        data.settings.insert("backendFallback".into(), json!(true));
+        assert_eq!(api_order(&data, true), [Backend::Local, Backend::Invidious]);
+        // Invidious/Yattee preference flips the order; the local API
+        // is then the fallback, still only with permission.
+        data.settings
+            .insert("backendPreference".into(), json!("yattee"));
+        assert_eq!(api_order(&data, true), [Backend::Invidious, Backend::Local]);
+        data.settings.insert("backendFallback".into(), json!(false));
+        assert_eq!(api_order(&data, true), [Backend::Invidious]);
+        assert_eq!(api_order(&data, false), [Backend::Invidious]);
+    }
+
+    #[test]
+    fn innertube_requests_carry_session_and_bridge_values() {
+        let context = innertube_context();
+        let player = innertube_player_request(&context, "v1", Some("token-1"), Some(20000));
+        assert_eq!(
+            player.url,
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json&key=key%2F1"
+        );
+        assert!(player
+            .headers
+            .contains(&("X-Youtube-Client-Name".into(), "1".into())));
+        assert!(player
+            .headers
+            .contains(&("X-Goog-Visitor-Id".into(), "visitor-1".into())));
+        assert_eq!(player.body["videoId"], "v1");
+        assert_eq!(player.body["context"]["client"]["clientName"], "WEB");
+        assert_eq!(
+            player.body["serviceIntegrityDimensions"]["poToken"],
+            "token-1"
+        );
+        assert_eq!(
+            player.body["playbackContext"]["contentPlaybackContext"]["signatureTimestamp"],
+            20000
+        );
+
+        let search = innertube_search_request(&context, "lofi", Some("EgIQAQ=="), None).unwrap();
+        assert!(search.url.contains("/youtubei/v1/search?"));
+        assert_eq!(search.body["query"], "lofi");
+        assert_eq!(search.body["params"], "EgIQAQ==");
+        let next = innertube_search_request(&context, "", None, Some("tok-2")).unwrap();
+        assert_eq!(next.body["continuation"], "tok-2");
+        assert!(next.body.get("query").is_none());
+        assert!(innertube_search_request(&context, "  ", None, None).is_none());
+
+        // Only watch/search routes answer locally yet.
+        assert!(innertube_request_for_route(&context, &Route::Watch { id: "v1".into() }).is_some());
+        assert!(innertube_request_for_route(
+            &context,
+            &Route::Search {
+                query: "lofi".into()
+            }
+        )
+        .is_some());
+        assert!(innertube_request_for_route(&context, &Route::History).is_none());
+        assert!(innertube_request_for_route(
+            &context,
+            &Route::Channel {
+                id: "UC1".into(),
+                tab: None
+            }
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn innertube_search_document_feeds_the_search_screen() {
+        // Same fixture shape as the net crate's parser test.
+        let raw = json!({
+            "estimatedResults": "12345",
+            "contents": { "twoColumnSearchResultsRenderer": {
+                "primaryContents": { "sectionListRenderer": { "contents": [
+                    { "itemSectionRenderer": { "contents": [
+                        { "videoRenderer": {
+                            "videoId": "aqz-KE-bpKQ",
+                            "title": { "runs": [{ "text": "Big Buck Bunny" }] },
+                            "ownerText": { "runs": [{
+                                "text": "Blender",
+                                "navigationEndpoint": { "browseEndpoint": {
+                                    "browseId": "UCSMOQeBJ2RAnuFungnQOxLg"
+                                } }
+                            }] },
+                            "lengthText": { "simpleText": "10:34" },
+                            "viewCountText": { "simpleText": "1,234,567 views" },
+                            "publishedTimeText": { "simpleText": "16 years ago" },
+                            "thumbnail": { "thumbnails": [
+                                { "url": "https://i.ytimg.com/vi/aqz-KE-bpKQ/default.jpg",
+                                  "width": 120, "height": 90 }
+                            ] }
+                        } },
+                        { "channelRenderer": {
+                            "channelId": "UCSMOQeBJ2RAnuFungnQOxLg",
+                            "title": { "simpleText": "Blender" },
+                            "subscriberCountText": { "simpleText": "1.2M subscribers" }
+                        } }
+                    ] } },
+                    { "continuationItemRenderer": {
+                        "continuationEndpoint": { "continuationCommand": {
+                            "token": "continuation-1"
+                        } }
+                    } }
+                ] } }
+            } }
+        });
+        let doc = innertube_search_document(&raw).unwrap();
+        let items = page_items(&doc);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["type"], "video");
+        assert_eq!(items[0]["videoId"], "aqz-KE-bpKQ");
+        assert_eq!(items[0]["authorId"], "UCSMOQeBJ2RAnuFungnQOxLg");
+        assert_eq!(items[0]["lengthSeconds"], 634);
+        assert_eq!(items[0]["viewCount"], 1_234_567);
+        assert_eq!(items[1]["type"], "channel");
+        assert_eq!(
+            continuation_from_document(&doc).as_deref(),
+            Some("continuation-1")
+        );
+        // Rows dedupe by the same IDs Invidious rows use.
+        let mut shown = items.to_vec();
+        assert_eq!(merge_page_items(&mut shown, items), 0);
+
+        let error = json!({ "error": { "code": 400, "message": "bad" } });
+        assert_eq!(innertube_search_document(&error), Err("bad".into()));
+    }
+
+    #[test]
+    fn innertube_player_document_reports_its_route() {
+        // The 2026-12-23 harness shape: OK, adaptive formats with no
+        // URLs, one server-ABR URL. SABR is reported, not playable.
+        let adaptive: Vec<Value> = (0..14)
+            .map(|index| json!({ "itag": 140 + index, "mimeType": "audio/mp4", "bitrate": 128000 }))
+            .collect();
+        let mut raw = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "videoId": "jNQXAC9IVRw", "title": "Me at the zoo",
+                "author": "jawed", "channelId": "UC4QobU6STFB0P71PMvOGN5A",
+                "lengthSeconds": "19", "viewCount": "400000000", "isLive": false,
+                "shortDescription": "first video",
+                "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/x.jpg" }] }
+            },
+            "streamingData": {
+                "adaptiveFormats": adaptive,
+                "serverAbrStreamingUrl": "https://rr.example/videoplayback?sabr=1"
+            },
+            "captions": { "playerCaptionsTracklistRenderer": { "captionTracks": [
+                { "baseUrl": "https://www.youtube.com/api/timedtext?v=jNQXAC9IVRw",
+                  "name": { "simpleText": "English" }, "languageCode": "en" }
+            ] } }
+        });
+        let doc = innertube_player_document(&raw).unwrap();
+        assert_eq!(doc["playbackRoute"], "sabr");
+        assert_eq!(doc["authorId"], "UC4QobU6STFB0P71PMvOGN5A");
+        assert_eq!(doc["lengthSeconds"], 19);
+        assert_eq!(doc["adaptiveFormats"], json!([]));
+        assert_eq!(doc["captions"][0]["languageCode"], "en");
+        assert_eq!(
+            doc["serverAbrStreamingUrl"],
+            "https://rr.example/videoplayback?sabr=1"
+        );
+
+        // Direct and ciphered formats route apart; only direct URLs
+        // enter the stream lists screens play from.
+        raw["streamingData"]["formats"] = json!([
+            { "itag": 18, "mimeType": "video/mp4", "height": 360,
+              "qualityLabel": "360p", "url": "https://rr.example/v18" }
+        ]);
+        let doc = innertube_player_document(&raw).unwrap();
+        assert_eq!(doc["playbackRoute"], "direct");
+        assert_eq!(doc["formatStreams"][0]["url"], "https://rr.example/v18");
+        assert_eq!(doc["formatStreams"][0]["type"], "video/mp4");
+
+        raw["streamingData"]["formats"] = json!([
+            { "itag": 18, "mimeType": "video/mp4",
+              "signatureCipher": "s=abc&sp=sig&url=https://rr.example/v18" }
+        ]);
+        let doc = innertube_player_document(&raw).unwrap();
+        assert_eq!(doc["playbackRoute"], "needsDecipher");
+        assert_eq!(doc["cipheredFormatCount"], 1);
+        assert_eq!(doc["formatStreams"], json!([]));
+
+        // Unplayable is a document with its reason; an Innertube
+        // error payload and a shapeless answer are errors.
+        let doc = innertube_player_document(&json!({
+            "playabilityStatus": {
+                "status": "LOGIN_REQUIRED",
+                "reason": "Sign in to confirm you're not a bot"
+            }
+        }))
+        .unwrap();
+        assert_eq!(doc["playbackRoute"], "unplayable");
+        assert_eq!(
+            doc["playabilityReason"],
+            "Sign in to confirm you're not a bot"
+        );
+        assert!(innertube_player_document(&json!({})).is_err());
+        assert_eq!(
+            innertube_player_document(&json!({ "error": { "message": "bad" } })),
+            Err("bad".into())
+        );
     }
 
     struct FakeShell;

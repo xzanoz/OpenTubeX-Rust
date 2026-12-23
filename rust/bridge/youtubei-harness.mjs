@@ -150,15 +150,24 @@ async function loadPackage(envName, bare, subpath = '') {
   const dir = process.env[envName]
   if (!dir) return { mod: await import(bare + subpath), version: null, dir: null }
   let version = null
+  let pkg = {}
   try {
-    version = JSON.parse(await readFile(join(dir, 'package.json'), 'utf8')).version
+    pkg = JSON.parse(await readFile(join(dir, 'package.json'), 'utf8'))
+    version = pkg.version
   } catch { /* version is reporting only */ }
   // Import through the package entry the host would ship: for a dir we
-  // cannot rely on exports resolution from here, so use the known
-  // dist layout of the pinned builds.
-  const entry = subpath
-    ? join(dir, 'dist', 'exports', `${subpath.slice(1)}.js`)
-    : join(dir, 'dist', 'src', 'platform', 'node.js')
+  // cannot rely on exports resolution from here, so read the entry from
+  // package.json (exports/main), falling back to the known dist layout
+  // of the pinned youtubei.js build.
+  const dot = pkg.exports?.['.'] ?? pkg.exports
+  const declared = subpath
+    ? pkg.exports?.[subpath]
+    : (typeof dot === 'string' ? dot : dot?.import ?? dot?.default ?? pkg.main)
+  const entry = declared
+    ? join(dir, typeof declared === 'string' ? declared : declared.import ?? declared.default)
+    : subpath
+      ? join(dir, 'dist', 'exports', `${subpath.slice(1)}.js`)
+      : join(dir, 'dist', 'src', 'platform', 'node.js')
   return { mod: await import(pathToFileURL(entry).href), version, dir }
 }
 
@@ -272,7 +281,13 @@ if (flags.has('--po')) {
       const { JSDOM } = await loadPackage('JSDOM_PATH', 'jsdom').then(r => r.mod)
       const dom = new JSDOM('<!DOCTYPE html><html><head><title></title></head><body></body></html>', {
         url: 'https://www.youtube.com/',
-        referrer: 'https://www.youtube.com/'
+        referrer: 'https://www.youtube.com/',
+        // The BotGuard interpreter is appended as a <script> element;
+        // without this jsdom never executes it and minting fails with
+        // "BotGuard unavailable". Only Google's interpreter runs here,
+        // in this isolated anonymous harness process.
+        runScripts: 'dangerously',
+        pretendToBeVisual: true
       })
       Object.assign(globalThis, {
         window: dom.window,

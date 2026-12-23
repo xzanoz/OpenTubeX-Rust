@@ -27,9 +27,14 @@
 //! returned a page. The PO-token mint failed against a stub window,
 //! which proves nothing about the bridge mint path either way.
 //!
-//! Transport is a local trait, like `invidious::Transport`: the caller
-//! (bridge `execute`, Tauri shell, or a test fake) performs the POST and
-//! hands back raw JSON. Nothing here touches the network.
+//! Transport is a local trait, like `invidious::Transport`: the bridge
+//! `execute` can perform the POST, and [`HttpTransport`] performs it
+//! directly over [`crate::http::Transport`] (ureq on native targets),
+//! so a shell without the bridge session still reaches `/player` and
+//! `/search`. The renderer side of the same wire shape (request spec
+//! plus Invidious-shaped documents, with the Invidious fallback order)
+//! lives in `opentubex-web`'s `data` module, which cannot depend on
+//! this crate yet.
 
 use std::fmt;
 
@@ -242,6 +247,146 @@ impl<T: Transport> Client<T> {
             .post_json(request.endpoint(), &request.body(&self.context))?;
         parse_search_response(&raw)
     }
+}
+
+/// Innertube API root the JS local API posts to
+/// (`https://www.youtube.com/youtubei/v1/player?...` in `local.js`).
+pub const INNERTUBE_BASE_URL: &str = "https://www.youtube.com/youtubei/v1";
+
+/// Real transport: one POST per request over [`crate::http::Transport`]
+/// (ureq native; a shell can supply its own). The session values stay
+/// the bridge's: `api_key` is the session's `INNERTUBE_API_KEY` when it
+/// has one (the endpoint also answers without it), and the client
+/// name/version plus visitor data are read back out of the request
+/// body's `context.client`, so headers and body cannot disagree.
+/// `client_name_id` overrides the numeric `X-Youtube-Client-Name`
+/// header; without it only `WEB` (`"1"`, as the player bridge sends)
+/// is known here and other clients send no such header rather than a
+/// guessed ID.
+pub struct HttpTransport<T: crate::http::Transport> {
+    inner: T,
+    base_url: String,
+    api_key: Option<String>,
+    client_name_id: Option<String>,
+    timeout: Option<std::time::Duration>,
+}
+
+impl<T: crate::http::Transport> HttpTransport<T> {
+    pub fn new(inner: T) -> Self {
+        Self {
+            inner,
+            base_url: INNERTUBE_BASE_URL.to_owned(),
+            api_key: None,
+            client_name_id: None,
+            timeout: None,
+        }
+    }
+
+    /// Session API key, sent as the `key` query parameter like
+    /// youtubei.js does. Empty clears it.
+    pub fn api_key(mut self, api_key: Option<String>) -> Self {
+        self.api_key = api_key.filter(|key| !key.is_empty());
+        self
+    }
+
+    pub fn client_name_id(mut self, id: Option<String>) -> Self {
+        self.client_name_id = id.filter(|id| !id.is_empty());
+        self
+    }
+
+    pub fn timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Point at another Innertube root (tests use loopback).
+    pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into().trim_end_matches('/').to_owned();
+        self
+    }
+
+    fn url(&self, endpoint: &str) -> Result<String> {
+        // Endpoints are this module's own ("/player", "/search");
+        // anything else is a caller bug, not a URL to guess at.
+        if !endpoint.starts_with('/')
+            || endpoint.contains(['?', '#', ' '])
+            || endpoint.contains("..")
+        {
+            return Err(Error::Transport(format!(
+                "bad Innertube endpoint {endpoint:?}"
+            )));
+        }
+        let mut url = format!("{}{endpoint}?prettyPrint=false&alt=json", self.base_url);
+        if let Some(api_key) = &self.api_key {
+            url.push_str("&key=");
+            url.push_str(&percent_encode(api_key));
+        }
+        Ok(url)
+    }
+}
+
+impl<T: crate::http::Transport> Transport for HttpTransport<T> {
+    fn post_json(&self, endpoint: &str, body: &Value) -> Result<Value> {
+        let client = body
+            .get("context")
+            .and_then(|context| context.get("client"));
+        let mut headers: Vec<(String, String)> = vec![
+            ("Accept".into(), "*/*".into()),
+            ("Content-Type".into(), "application/json".into()),
+        ];
+        let name_id = self.client_name_id.clone().or_else(|| {
+            client
+                .and_then(|client| str_field(client, "clientName"))
+                .filter(|name| name == "WEB")
+                .map(|_| "1".to_owned())
+        });
+        if let Some(name_id) = name_id {
+            headers.push(("X-Youtube-Client-Name".into(), name_id));
+        }
+        if let Some(version) = client.and_then(|client| str_field(client, "clientVersion")) {
+            headers.push(("X-Youtube-Client-Version".into(), version));
+        }
+        if let Some(visitor) = client.and_then(|client| str_field(client, "visitorData")) {
+            headers.push(("X-Goog-Visitor-Id".into(), visitor));
+        }
+        let mut request = crate::http::Request::post(self.url(endpoint)?, body.to_string());
+        request.headers = headers;
+        request.timeout = self.timeout;
+        // Fetch semantics from http::Transport: a JSON body comes back
+        // whatever the status, so an Innertube `{error}` payload is
+        // classified by the parsers; only a non-JSON or unreachable
+        // answer is a transport failure here.
+        self.inner
+            .send(&request)
+            .and_then(|response| response.json())
+            .map_err(|error| Error::Transport(error.to_string()))
+    }
+}
+
+/// The native client: ureq transport plus a session context. This is
+/// the whole wiring a Tauri shell needs for player/search; decipher,
+/// PO token and SABR stay bridge work (see module docs).
+pub fn ureq_client(
+    context: ClientContext,
+    api_key: Option<String>,
+) -> Client<HttpTransport<crate::http::UreqTransport>> {
+    Client::new(
+        HttpTransport::new(crate::http::UreqTransport::new()).api_key(api_key),
+        context,
+    )
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1146,6 +1291,168 @@ mod tests {
                 .push((endpoint.to_owned(), body.clone()));
             Ok(self.response.clone())
         }
+    }
+
+    struct FakeHttp {
+        requests: RefCell<Vec<crate::http::Request>>,
+        response: std::result::Result<crate::http::Response, crate::http::Error>,
+    }
+
+    impl crate::http::Transport for FakeHttp {
+        fn send(
+            &self,
+            request: &crate::http::Request,
+        ) -> std::result::Result<crate::http::Response, crate::http::Error> {
+            self.requests.borrow_mut().push(request.clone());
+            self.response.clone()
+        }
+    }
+
+    #[test]
+    fn http_transport_posts_player_and_search_with_session_headers() {
+        let client = Client::new(
+            HttpTransport::new(FakeHttp {
+                requests: RefCell::new(Vec::new()),
+                response: Ok(crate::http::Response {
+                    status: 200,
+                    body: sabr_player_fixture(2).to_string(),
+                }),
+            })
+            .api_key(Some("key/1".into())),
+            context(),
+        );
+        let info = client
+            .video_info(&PlayerRequest::new("jNQXAC9IVRw"))
+            .unwrap();
+        assert!(matches!(info.playback_route(), PlaybackRoute::Sabr { .. }));
+        let requests = client.transport.inner.requests.borrow();
+        assert_eq!(
+            requests[0].url,
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json&key=key%2F1"
+        );
+        assert_eq!(requests[0].method, crate::http::Method::Post);
+        let header = |name: &str| {
+            requests[0]
+                .headers
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(header("Content-Type"), Some("application/json"));
+        assert_eq!(header("X-Youtube-Client-Name"), Some("1"));
+        assert_eq!(header("X-Youtube-Client-Version"), Some("2.20261223.00.00"));
+        assert_eq!(header("X-Goog-Visitor-Id"), Some("visitor-1"));
+        let sent: Value = serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(sent["videoId"], "jNQXAC9IVRw");
+        drop(requests);
+
+        // Search rides the same transport; a JSON error payload on an
+        // error status is classified by the parser, not hidden.
+        let client = Client::new(
+            HttpTransport::new(FakeHttp {
+                requests: RefCell::new(Vec::new()),
+                response: Ok(crate::http::Response {
+                    status: 400,
+                    body: r#"{"error":{"code":400,"message":"bad","status":"INVALID_ARGUMENT"}}"#
+                        .into(),
+                }),
+            }),
+            context(),
+        );
+        assert!(matches!(
+            client.search(&SearchRequest::new("cats")),
+            Err(Error::Api {
+                code: Some(400),
+                ..
+            })
+        ));
+        assert!(client.transport.inner.requests.borrow()[0]
+            .url
+            .contains("/youtubei/v1/search?prettyPrint=false&alt=json"));
+        assert!(!client.transport.inner.requests.borrow()[0]
+            .url
+            .contains("key="));
+
+        // Non-JSON and unreachable answers are transport failures;
+        // a foreign endpoint never becomes a URL.
+        let client = Client::new(
+            HttpTransport::new(FakeHttp {
+                requests: RefCell::new(Vec::new()),
+                response: Err(crate::http::Error::Network("refused".into())),
+            }),
+            context(),
+        );
+        assert!(matches!(
+            client.search(&SearchRequest::new("cats")),
+            Err(Error::Transport(_))
+        ));
+        assert!(matches!(
+            client
+                .transport
+                .post_json("https://evil.example/x", &json!({})),
+            Err(Error::Transport(_))
+        ));
+        assert!(client.transport.inner.requests.borrow().len() == 1);
+    }
+
+    #[test]
+    fn ureq_transport_reaches_a_loopback_innertube() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let body = search_fixture().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut chunk).unwrap();
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some((headers, sent)) = text.split_once("\r\n\r\n") {
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if sent.len() >= length {
+                        break;
+                    }
+                }
+            }
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+        let client = Client::new(
+            HttpTransport::new(crate::http::UreqTransport::new())
+                .base_url(base)
+                .timeout(Some(std::time::Duration::from_secs(5))),
+            context(),
+        );
+        let page = client
+            .search(&SearchRequest::new("big buck bunny"))
+            .unwrap();
+        assert_eq!(page.items.len(), 3);
+        assert_eq!(page.continuation.as_deref(), Some("continuation-1"));
+        let raw = server.join().unwrap();
+        assert!(
+            raw.starts_with("POST /search?prettyPrint=false&alt=json HTTP/1.1"),
+            "{raw}"
+        );
+        assert!(raw.contains(r#""query":"big buck bunny""#), "{raw}");
     }
 
     #[test]

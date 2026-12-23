@@ -637,6 +637,87 @@ test('po-token: validation rejects before any import or mint; no attestation is 
   }), 'po-token/mint-failed') // no window in Node: refuses, never mints here
 })
 
+// BotGuardClient.create must get the object that actually holds the
+// interpreter VM as globalObject: window in a browser, globalThis in
+// the jsdom harness, where window is a separate object and the
+// interpreter lands on globalThis. Mock bgutils-js via data: URLs and
+// a mock interpreter fetch; no network, no real BotGuard.
+test('po-token: globalObject is window, or globalThis when the VM landed there', async () => {
+  const dataUrl = source => `data:text/javascript,${encodeURIComponent(source)}`
+  const bgutilsUrls = {
+    botguard: dataUrl(`
+      export const BotGuardClient = {
+        async create(options) {
+          globalThis.__bgCreateOptions = options
+          return {
+            async snapshot({ webPoSignalOutput }) {
+              webPoSignalOutput.push('signal')
+              return 'botguard-response'
+            }
+          }
+        }
+      }`),
+    utils: dataUrl(`
+      export const GOOG_API_KEY = 'mock-key'
+      export const buildURL = () => 'https://example.invalid/GenerateIT'`),
+    webpo: dataUrl(`
+      export const WebPoMinter = {
+        async create({ integrityToken }, signal) {
+          globalThis.__webPoCreate = [integrityToken, signal]
+          return { mintAsWebsafeString: async videoId => \`token-for-\${videoId}\` }
+        }
+      }`)
+  }
+  const realFetch = globalThis.fetch
+  try {
+    for (const [interpreter, holder] of [
+      ['window.MockBgVm = { vm: true }', 'window'],
+      ['globalThis.MockBgVm = { vm: true }', 'globalThis']
+    ]) {
+      const windowObject = {}
+      globalThis.window = windowObject
+      delete globalThis.MockBgVm
+      globalThis.fetch = async url => url.includes('interpreter')
+        ? { text: async () => interpreter }
+        : { json: async () => ['integrity-token', 3700, 100] }
+      const token = await mintPoToken({
+        bgutilsUrls,
+        videoId: 'vid1',
+        context: { client: { visitorData: 'visitor-1', clientVersion: 'mock' } },
+        initialAttestationData: {
+          R: {
+            bgChallenge: {
+              program: 'mock-program',
+              globalName: 'MockBgVm',
+              interpreterUrl: {
+                privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
+                  'https://example.invalid/interpreter.js'
+              }
+            }
+          }
+        },
+        ytConfig: {}
+      })
+      assert.equal(token, 'token-for-vid1')
+      assert.equal(poTokenValidForSecs(), 3600)
+      assert.deepEqual(globalThis.__webPoCreate, ['integrity-token', ['signal']])
+      const { globalObject, globalName, program } = globalThis.__bgCreateOptions
+      assert.equal(globalName, 'MockBgVm')
+      assert.equal(program, 'mock-program')
+      assert.equal(globalObject, holder === 'window' ? windowObject : globalThis)
+      assert.deepEqual(globalObject.MockBgVm, { vm: true })
+      discardAttestation()
+    }
+  } finally {
+    globalThis.fetch = realFetch
+    delete globalThis.window
+    delete globalThis.MockBgVm
+    delete globalThis.__bgCreateOptions
+    delete globalThis.__webPoCreate
+    discardAttestation()
+  }
+})
+
 // youtubei-harness.mjs --json is the structured mode a Rust consumer
 // parses: one line, versioned, with a derived verdict. Exercised here
 // against a mock library in the pinned dist layout (no network, no

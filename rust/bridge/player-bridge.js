@@ -824,7 +824,10 @@ async function mintPoTokenInner(options = {}) {
   const botGuard = await BotGuardClient.create({
     program: challengeData.bgChallenge.program,
     globalName: challengeData.bgChallenge.globalName,
-    globalObject: window
+    // In a browser window is the global the interpreter ran on; in a
+    // jsdom harness window is a separate object and the interpreter
+    // landed on globalThis. Use whichever actually holds the VM.
+    globalObject: window[challengeData.bgChallenge.globalName] ? window : globalThis
   })
   const webPoSignalOutput = []
   const botGuardResponse = await botGuard.snapshot({ webPoSignalOutput }, 10_000)
