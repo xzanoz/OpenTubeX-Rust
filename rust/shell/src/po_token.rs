@@ -115,7 +115,7 @@ fn try_enqueue(queue: &SyncSender<Job>, job: Job) -> Result<(), String> {
 /// runs these strictly in order, as `enqueueAsyncFunction` did.
 enum Job {
     Generate {
-        args: GenerateArgs,
+        args: Box<GenerateArgs>,
         reply: Sender<Result<String, String>>,
     },
     MintFromAttestation {
@@ -421,7 +421,10 @@ fn worker(app: tauri::AppHandle, receiver: Receiver<Job>, attested: Arc<AtomicBo
             },
         };
         match job {
-            Job::Generate { args, reply } => {
+            Job::Generate {
+                args: Box::new(args),
+                reply,
+            } => {
                 let _ = reply.send(host.generate(&args));
             }
             Job::MintFromAttestation {
