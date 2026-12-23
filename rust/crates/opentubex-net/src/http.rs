@@ -276,6 +276,49 @@ impl UreqTransport {
     }
 }
 
+impl UreqTransport {
+    /// POST raw bytes and read the response body as bytes, refusing
+    /// a body over `cap` bytes. Used by the SABR segment transport;
+    /// error mapping matches [`Transport::send`].
+    pub fn post_bytes_capped(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        timeout: Option<Duration>,
+        cap: usize,
+    ) -> Result<crate::sabr::BytesResponse, crate::sabr::Error> {
+        let mut builder = self.agent.post(url);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let builder = builder.config().timeout_global(timeout).build();
+        let mut response = builder
+            .send(body)
+            .map_err(|error| match map_ureq_error(error) {
+                Error::Timeout => crate::sabr::Error::Timeout,
+                Error::Http { status, .. } => crate::sabr::Error::Http { status },
+                other => crate::sabr::Error::Network(other.to_string()),
+            })?;
+        let status = response.status().as_u16();
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        response
+            .body_mut()
+            .as_reader()
+            .take(cap as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| crate::sabr::Error::Network(error.to_string()))?;
+        if bytes.len() > cap {
+            return Err(crate::sabr::Error::TooLarge);
+        }
+        Ok(crate::sabr::BytesResponse {
+            status,
+            body: bytes,
+        })
+    }
+}
+
 impl Default for UreqTransport {
     fn default() -> Self {
         Self::new()

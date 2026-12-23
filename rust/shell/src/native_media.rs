@@ -28,8 +28,8 @@
 //! Chromecast and FCast discovery, the FCast socket, the CASTv2
 //! codec, and the rustls Chromecast transport live at the end of
 //! this file. The transport runs the device-authentication
-//! challenge exchange, but the certificate-chain and signature
-//! verification behind it is the caller's gate (see
+//! challenge exchange and verifies it against the pinned Cast
+//! roots before handing back a session (see
 //! `ChromecastConnection::connect`); it has not been tested
 //! against physical Chromecast hardware.
 
@@ -1792,14 +1792,15 @@ fn decode_xml_text(text: &str) -> String {
 // challenge exchange, mirroring the helper: TLS itself cannot
 // authenticate the device, so `ChromecastConnection::connect`
 // captures the peer certificate and refuses to hand back a session
-// until the caller's authenticator has verified the challenge
-// response against it (certificate chain to the pinned Cast roots,
-// audio-only certificates refused, RSA signature over nonce plus
-// peer certificate, see `_scripts/go/cast-sender/auth.go`). That
-// verification is not ported yet, so no caller may pass an
-// accept-all authenticator and claim an authenticated session.
-// The transport is proven only against a local rustls server in
-// the unit tests, not against physical Chromecast hardware.
+// until the challenge response verifies against it: the device
+// certificate chains to one of the two pinned Cast roots in
+// `_scripts/go/cast-sender/cast_roots.pem` (the same file the Go
+// helper embeds), audio-only certificates are refused, and the
+// RSA signature covers the nonce plus the peer certificate DER,
+// mirroring `_scripts/go/cast-sender/auth.go`. There is no
+// caller-supplied authenticator to weaken that gate. The
+// transport is proven only against a local rustls server in the
+// unit tests, not against physical Chromecast hardware.
 
 /// Which receiver protocol a discovered device speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2400,8 +2401,8 @@ fn proto_fields(body: &[u8]) -> Option<Vec<(u64, ProtoField<'_>)>> {
 /// The receiver's device-authentication answer (OpenScreen
 /// `cast_channel.proto` `AuthResponse`, as `_scripts/go/cast-sender/
 /// auth.go` reads it). Parsing proves shape only; trust comes from
-/// verifying `signature` and the certificate chain, which is the
-/// authenticator's job in `ChromecastConnection::connect`.
+/// verifying `signature` and the certificate chain in
+/// `verify_cast_device_auth`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CastAuthResponse {
     pub signature: Vec<u8>,
@@ -2475,6 +2476,880 @@ fn validate_auth_response(response: &CastAuthResponse, nonce: &[u8]) -> Result<(
     Ok(())
 }
 
+/// SHA-256, hand-rolled: no hash crate is a direct shell
+/// dependency, and Cast verification needs SHA-1 as well (below).
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for block in padded.chunks(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            *word = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
+            state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7],
+        );
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// SHA-1, only because the Cast PKI signs certificates with
+/// SHA1WithRSA (both pinned roots are sha1WithRSAEncryption) and
+/// legacy receivers sign the challenge with SHA-1; the Go helper
+/// needs a certificate-transparency x509 fork for the same
+/// reason. Never used for anything new.
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut state: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    let bit_len = (data.len() as u64) * 8;
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for block in padded.chunks(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            *word = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) =
+            (state[0], state[1], state[2], state[3], state[4]);
+        for (i, word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5a827999),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for (slot, value) in state.iter_mut().zip([a, b, c, d, e]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Big-endian bytes to little-endian u32 limbs, `limbs` long.
+fn to_limbs(bytes: &[u8], limbs: usize) -> Vec<u32> {
+    let mut out = vec![0u32; limbs];
+    for (i, byte) in bytes.iter().rev().enumerate() {
+        out[i / 4] |= (*byte as u32) << (8 * (i % 4));
+    }
+    out
+}
+
+/// Montgomery multiplication: `a * b / 2^(32*limbs) mod modulus`,
+/// all operands little-endian u32 limbs below the modulus.
+fn mont_mul(a: &[u32], b: &[u32], modulus: &[u32], n0inv: u32) -> Vec<u32> {
+    let n = modulus.len();
+    let mut t = vec![0u32; n + 2];
+    for &b_i in b {
+        let mut carry = 0u64;
+        for j in 0..n {
+            let sum = t[j] as u64 + a[j] as u64 * b_i as u64 + carry;
+            t[j] = sum as u32;
+            carry = sum >> 32;
+        }
+        let mut at = n;
+        while carry != 0 {
+            let sum = t[at] as u64 + carry;
+            t[at] = sum as u32;
+            carry = sum >> 32;
+            at += 1;
+        }
+        let u = t[0].wrapping_mul(n0inv);
+        let mut carry = 0u64;
+        for j in 0..n {
+            let sum = t[j] as u64 + u as u64 * modulus[j] as u64 + carry;
+            t[j] = sum as u32;
+            carry = sum >> 32;
+        }
+        let mut at = n;
+        while carry != 0 {
+            let sum = t[at] as u64 + carry;
+            t[at] = sum as u32;
+            carry = sum >> 32;
+            at += 1;
+        }
+        t.copy_within(1.., 0);
+        t[n + 1] = 0;
+    }
+    let mut result = t[..n].to_vec();
+    // t can reach 2*modulus; subtract once when at or above it.
+    let mut borrow = 0i64;
+    let mut diff = vec![0u32; n];
+    for j in 0..n {
+        let value = result[j] as i64 - modulus[j] as i64 - borrow;
+        diff[j] = value as u32;
+        borrow = if value < 0 { 1 } else { 0 };
+    }
+    if t[n] != 0 || borrow == 0 {
+        result = diff;
+    }
+    result
+}
+
+/// `base^exponent mod modulus` on big-endian byte strings,
+/// returned padded to the modulus length. `None` for an even or
+/// trivial modulus or a base at or above it. Verification only:
+/// the exponent is a public RSA exponent here (the test fixture
+/// signer reuses it with its throwaway private exponent).
+fn rsa_modpow(base: &[u8], exponent: &[u8], modulus: &[u8]) -> Option<Vec<u8>> {
+    let modulus: &[u8] = &modulus[modulus.iter().position(|byte| *byte != 0)?..];
+    if modulus.len() < 2 || modulus[modulus.len() - 1] & 1 == 0 {
+        return None;
+    }
+    let base: &[u8] = match base.iter().position(|byte| *byte != 0) {
+        Some(at) => &base[at..],
+        None => &[],
+    };
+    if base.len() > modulus.len() || (base.len() == modulus.len() && base >= modulus) {
+        return None;
+    }
+    let n = modulus.len().div_ceil(4);
+    let m = to_limbs(modulus, n);
+    // n0inv = -modulus^-1 mod 2^32, by Newton iteration.
+    let mut inv = 1u32;
+    for _ in 0..5 {
+        inv = inv.wrapping_mul(2u32.wrapping_sub(m[0].wrapping_mul(inv)));
+    }
+    let n0inv = inv.wrapping_neg();
+    // R^2 mod modulus, by doubling: R = 2^(32n).
+    let mut r2 = vec![0u32; n];
+    r2[0] = 1;
+    for _ in 0..64 * n {
+        let mut carry = 0u32;
+        for limb in r2.iter_mut() {
+            let next = *limb >> 31;
+            *limb = (*limb << 1) | carry;
+            carry = next;
+        }
+        let mut borrow = 0i64;
+        let mut diff = vec![0u32; n];
+        for j in 0..n {
+            let value = r2[j] as i64 - m[j] as i64 - borrow;
+            diff[j] = value as u32;
+            borrow = if value < 0 { 1 } else { 0 };
+        }
+        if carry != 0 || borrow == 0 {
+            r2 = diff;
+        }
+    }
+    let mut result = mont_mul(&to_limbs(&[1], n), &r2, &m, n0inv);
+    let base_mont = mont_mul(&to_limbs(base, n), &r2, &m, n0inv);
+    for byte in exponent {
+        for bit in (0..8).rev() {
+            result = mont_mul(&result.clone(), &result, &m, n0inv);
+            if (byte >> bit) & 1 == 1 {
+                result = mont_mul(&result, &base_mont, &m, n0inv);
+            }
+        }
+    }
+    let result = mont_mul(&result, &to_limbs(&[1], n), &m, n0inv);
+    let mut out = vec![0u8; modulus.len()];
+    for (i, byte) in out.iter_mut().rev().enumerate() {
+        *byte = (result[i / 4] >> (8 * (i % 4))) as u8;
+    }
+    Some(out)
+}
+
+/// RSASSA-PKCS1-v1_5 verification against an already-computed
+/// digest, with the DigestInfo prefix for `sha256_digest`
+/// selecting SHA-256 over SHA-1. The whole encoded message is
+/// compared, so no padding-oracle shape leaks through early exit.
+fn rsa_pkcs1_verify(
+    modulus: &[u8],
+    exponent: &[u8],
+    signature: &[u8],
+    digest: &[u8],
+    sha256_digest: bool,
+) -> bool {
+    let prefix: &[u8] = if sha256_digest {
+        &[
+            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x01, 0x05, 0x00, 0x04, 0x20,
+        ]
+    } else {
+        &[
+            0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04,
+            0x14,
+        ]
+    };
+    if signature.len() != modulus.len() || modulus.len() < prefix.len() + digest.len() + 11 {
+        return false;
+    }
+    let Some(encoded) = rsa_modpow(signature, exponent, modulus) else {
+        return false;
+    };
+    let mut expected = vec![0xffu8; modulus.len()];
+    expected[0] = 0;
+    expected[1] = 1;
+    let tail = modulus.len() - prefix.len() - digest.len();
+    expected[tail - 1] = 0;
+    expected[tail..tail + prefix.len()].copy_from_slice(prefix);
+    expected[tail + prefix.len()..].copy_from_slice(digest);
+    encoded
+        .iter()
+        .zip(&expected)
+        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
+}
+
+/// One DER TLV: tag byte, content, and the whole encoding.
+struct Der<'a> {
+    tag: u8,
+    content: &'a [u8],
+    full: &'a [u8],
+}
+
+/// Reads one DER TLV with strict length encoding (no indefinite
+/// or non-minimal lengths, no multi-byte tags: X.509 needs none).
+fn der_read(input: &[u8]) -> Option<(Der<'_>, &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    if tag & 0x1f == 0x1f {
+        return None;
+    }
+    let (&first_len, rest) = rest.split_first()?;
+    let (len, rest) = if first_len < 0x80 {
+        (first_len as usize, rest)
+    } else {
+        let count = (first_len & 0x7f) as usize;
+        if count == 0 || count > 4 || rest.len() < count || rest[0] == 0 {
+            return None;
+        }
+        let len = rest[..count]
+            .iter()
+            .fold(0usize, |len, byte| (len << 8) | *byte as usize);
+        if len < 0x80 {
+            return None;
+        }
+        (len, &rest[count..])
+    };
+    if rest.len() < len {
+        return None;
+    }
+    let (content, tail) = rest.split_at(len);
+    Some((
+        Der {
+            tag,
+            content,
+            full: &input[..input.len() - tail.len()],
+        },
+        tail,
+    ))
+}
+
+fn der_children(content: &[u8]) -> Option<Vec<Der<'_>>> {
+    let mut children = Vec::new();
+    let mut rest = content;
+    while !rest.is_empty() {
+        let (child, tail) = der_read(rest)?;
+        children.push(child);
+        rest = tail;
+    }
+    Some(children)
+}
+
+/// OID content bytes (the encoding after the tag and length).
+mod oid {
+    pub const RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+    pub const SHA1_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05];
+    pub const SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+    pub const BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
+    pub const KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
+    pub const CERT_POLICIES: &[u8] = &[0x55, 0x1d, 0x20];
+    /// 1.3.6.1.4.1.11129.2.5.2, the audio-only restriction.
+    pub const AUDIO_ONLY: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x05, 0x02];
+}
+
+/// Unix seconds for a UTCTime (`YYMMDDHHMMSS`) or GeneralizedTime
+/// (`YYYYMMDDHHMMSS`) content, `Z` or a `±HHMM` offset.
+fn der_time(tag: u8, content: &[u8]) -> Option<i64> {
+    let text = std::str::from_utf8(content).ok()?;
+    let digits = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+    let (year, at) = match tag {
+        0x17 => {
+            let year = digits(0..2)?;
+            (if year < 50 { 2000 + year } else { 1900 + year }, 2)
+        }
+        0x18 => (digits(0..4)?, 4),
+        _ => return None,
+    };
+    let (month, day, hour, minute, second) = (
+        digits(at..at + 2)?,
+        digits(at + 2..at + 4)?,
+        digits(at + 4..at + 6)?,
+        digits(at + 6..at + 8)?,
+        digits(at + 8..at + 10)?,
+    );
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let offset = match text.get(at + 10..)? {
+        "Z" => 0,
+        zone if zone.len() == 5 && (zone.starts_with('+') || zone.starts_with('-')) => {
+            let hours: i64 = zone[1..3].parse().ok()?;
+            let minutes: i64 = zone[3..5].parse().ok()?;
+            let total = hours * 3600 + minutes * 60;
+            if zone.starts_with('-') {
+                -total
+            } else {
+                total
+            }
+        }
+        _ => return None,
+    };
+    // Days from civil (Howard Hinnant's algorithm).
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146097 + day_of_era - 719468;
+    Some(days * 86400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+/// The parts of an X.509 certificate Cast verification reads.
+/// Parsing proves shape only; trust comes from the chain check.
+struct CastCert<'a> {
+    der: &'a [u8],
+    tbs: &'a [u8],
+    signature_algorithm: &'a [u8],
+    signature: &'a [u8],
+    issuer: &'a [u8],
+    subject: &'a [u8],
+    not_before: i64,
+    not_after: i64,
+    /// RSA modulus and exponent, leading zero bytes trimmed.
+    rsa: Option<(Vec<u8>, Vec<u8>)>,
+    is_ca: bool,
+    path_len: Option<u32>,
+    /// Key-usage bits, first byte first (bit 0 = digitalSignature
+    /// is the 0x80 bit of the first byte).
+    key_usage: Option<Vec<u8>>,
+    policy_oids: Vec<&'a [u8]>,
+    unknown_critical_extension: bool,
+}
+
+impl<'a> CastCert<'a> {
+    fn parse(der: &'a [u8]) -> Option<Self> {
+        let (outer, tail) = der_read(der)?;
+        if outer.tag != 0x30 || !tail.is_empty() {
+            return None;
+        }
+        let parts = der_children(outer.content)?;
+        if parts.len() != 3 || parts[0].tag != 0x30 || parts[1].tag != 0x30 || parts[2].tag != 0x03
+        {
+            return None;
+        }
+        let signature = match parts[2].content.split_first() {
+            Some((0, signature)) => signature,
+            _ => return None,
+        };
+        let signature_algorithm = der_children(parts[1].content)?
+            .into_iter()
+            .next()
+            .filter(|alg| alg.tag == 0x06)?
+            .content;
+        let fields = der_children(parts[0].content)?;
+        let mut at = 0;
+        if fields.first().is_some_and(|field| field.tag == 0xa0) {
+            at = 1;
+        }
+        // serial, signature, issuer, validity, subject, SPKI.
+        if fields.len() < at + 6 {
+            return None;
+        }
+        let tbs_algorithm = der_children(fields[at + 1].content)?
+            .into_iter()
+            .next()
+            .filter(|alg| alg.tag == 0x06)?
+            .content;
+        if tbs_algorithm != signature_algorithm {
+            return None;
+        }
+        let validity = der_children(fields[at + 3].content)?;
+        if validity.len() != 2 {
+            return None;
+        }
+        let rsa = parse_rsa_spki(&fields[at + 5]);
+        let mut cert = CastCert {
+            der,
+            tbs: parts[0].full,
+            signature_algorithm,
+            signature,
+            issuer: fields[at + 2].full,
+            subject: fields[at + 4].full,
+            not_before: der_time(validity[0].tag, validity[0].content)?,
+            not_after: der_time(validity[1].tag, validity[1].content)?,
+            rsa,
+            is_ca: false,
+            path_len: None,
+            key_usage: None,
+            policy_oids: Vec::new(),
+            unknown_critical_extension: false,
+        };
+        for field in &fields[at + 6..] {
+            if field.tag != 0xa3 {
+                continue;
+            }
+            let (extensions, tail) = der_read(field.content)?;
+            if extensions.tag != 0x30 || !tail.is_empty() {
+                return None;
+            }
+            for extension in der_children(extensions.content)? {
+                cert.read_extension(&extension)?;
+            }
+        }
+        Some(cert)
+    }
+
+    fn read_extension(&mut self, extension: &Der<'a>) -> Option<()> {
+        let fields = der_children(extension.content)?;
+        if fields.len() < 2 || fields[0].tag != 0x06 {
+            return None;
+        }
+        let (critical, value) = if fields.len() == 3 && fields[1].tag == 0x01 {
+            (fields[1].content != [0], &fields[2])
+        } else if fields.len() == 2 {
+            (false, &fields[1])
+        } else {
+            return None;
+        };
+        if value.tag != 0x04 {
+            return None;
+        }
+        match fields[0].content {
+            oid::BASIC_CONSTRAINTS => {
+                let (seq, tail) = der_read(value.content)?;
+                if seq.tag != 0x30 || !tail.is_empty() {
+                    return None;
+                }
+                for field in der_children(seq.content)? {
+                    match field.tag {
+                        0x01 => self.is_ca = field.content != [0],
+                        0x02 => {
+                            self.path_len = Some(
+                                field
+                                    .content
+                                    .iter()
+                                    .fold(0u32, |len, byte| (len << 8) | *byte as u32),
+                            )
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            oid::KEY_USAGE => {
+                let (bits, tail) = der_read(value.content)?;
+                if bits.tag != 0x03 || !tail.is_empty() || bits.content.is_empty() {
+                    return None;
+                }
+                self.key_usage = Some(bits.content[1..].to_vec());
+            }
+            oid::CERT_POLICIES => {
+                let (seq, tail) = der_read(value.content)?;
+                if seq.tag != 0x30 || !tail.is_empty() {
+                    return None;
+                }
+                for policy in der_children(seq.content)? {
+                    let fields = der_children(policy.content)?;
+                    if fields.first().is_some_and(|field| field.tag == 0x06) {
+                        self.policy_oids.push(fields[0].content);
+                    }
+                }
+            }
+            // Recognized but not needed for this check: subject and
+            // authority key ids, SAN, extended key usage (the Go
+            // helper verifies with ExtKeyUsageAny), CRL distribution
+            // points, authority information access. Name constraints
+            // and policy constraints are deliberately absent: a
+            // critical one must fail closed below, not be ignored.
+            [0x55, 0x1d, 0x0e]
+            | [0x55, 0x1d, 0x23]
+            | [0x55, 0x1d, 0x11]
+            | [0x55, 0x1d, 0x25]
+            | [0x55, 0x1d, 0x1f]
+            | [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01] => {}
+            _ if critical => self.unknown_critical_extension = true,
+            _ => {}
+        }
+        Some(())
+    }
+
+    fn valid_at(&self, now: i64) -> bool {
+        self.not_before <= now && now <= self.not_after
+    }
+
+    fn key_usage_bit(&self, bit: usize) -> Option<bool> {
+        self.key_usage.as_ref().map(|usage| {
+            usage
+                .get(bit / 8)
+                .is_some_and(|byte| byte & (0x80 >> (bit % 8)) != 0)
+        })
+    }
+
+    /// Verifies this certificate's signature with the issuer's RSA
+    /// key. Only SHA1WithRSA and SHA256WithRSA occur in the Cast
+    /// PKI; anything else fails closed.
+    fn signed_by(&self, issuer: &CastCert<'_>) -> bool {
+        let Some((modulus, exponent)) = &issuer.rsa else {
+            return false;
+        };
+        if modulus.len() < 256 {
+            return false;
+        }
+        match self.signature_algorithm {
+            oid::SHA256_WITH_RSA => {
+                rsa_pkcs1_verify(modulus, exponent, self.signature, &sha256(self.tbs), true)
+            }
+            oid::SHA1_WITH_RSA => {
+                rsa_pkcs1_verify(modulus, exponent, self.signature, &sha1(self.tbs), false)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// RSA modulus and exponent from a subjectPublicKeyInfo, or `None`
+/// for any other key type (the ephemeral TLS certificate is often
+/// EC; only chain certificates must be RSA).
+fn parse_rsa_spki(spki: &Der<'_>) -> Option<(Vec<u8>, Vec<u8>)> {
+    let fields = der_children(spki.content)?;
+    if fields.len() != 2 || fields[1].tag != 0x03 {
+        return None;
+    }
+    let algorithm = der_children(fields[0].content)?;
+    if algorithm
+        .first()
+        .is_none_or(|alg| alg.content != oid::RSA_ENCRYPTION)
+    {
+        return None;
+    }
+    let key = match fields[1].content.split_first() {
+        Some((0, key)) => key,
+        _ => return None,
+    };
+    let (seq, tail) = der_read(key)?;
+    if seq.tag != 0x30 || !tail.is_empty() {
+        return None;
+    }
+    let integers = der_children(seq.content)?;
+    if integers.len() != 2 || integers.iter().any(|integer| integer.tag != 0x02) {
+        return None;
+    }
+    let trim = |bytes: &[u8]| {
+        bytes[bytes
+            .iter()
+            .position(|byte| *byte != 0)
+            .unwrap_or(bytes.len())..]
+            .to_vec()
+    };
+    let (modulus, exponent) = (trim(integers[0].content), trim(integers[1].content));
+    if modulus.is_empty() || exponent.is_empty() || exponent == [1] {
+        return None;
+    }
+    Some((modulus, exponent))
+}
+
+/// The two pinned Cast trust anchors, shared with the Go helper
+/// so both senders pin the same roots: Cast Root CA and Eureka
+/// Root CA, from OpenScreen's `cast/common/certificate` (see
+/// `_scripts/go/cast-sender/auth.go` and its OpenScreen.LICENSE).
+/// The pin is the exact DER below, not a name: a chain counts
+/// only when it reaches one of these certificates byte for byte.
+const CAST_ROOTS_PEM: &str = include_str!("../../../_scripts/go/cast-sender/cast_roots.pem");
+
+fn pinned_cast_roots() -> Vec<Vec<u8>> {
+    let mut roots = Vec::new();
+    let mut rest = CAST_ROOTS_PEM;
+    while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
+        rest = &rest[start + "-----BEGIN CERTIFICATE-----".len()..];
+        let Some(end) = rest.find("-----END CERTIFICATE-----") else {
+            break;
+        };
+        let mut der = Vec::new();
+        let mut accumulator = 0u32;
+        let mut bits = 0u32;
+        for byte in rest[..end].bytes() {
+            let value = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => continue,
+            };
+            accumulator = (accumulator << 6) | value as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                der.push((accumulator >> bits) as u8);
+            }
+        }
+        roots.push(der);
+        rest = &rest[end..];
+    }
+    roots
+}
+
+/// Builds a chain from `device` through `intermediates` to an
+/// exact pinned root, checking validity windows, CA flags,
+/// key usage, path length, unknown critical extensions, and
+/// every signature on the way. Returns the chain leaf-first, or
+/// `None` when no path to a pinned root verifies: a self-signed
+/// or publicly rooted device certificate never counts.
+fn verify_cast_chain<'a>(
+    device: &'a CastCert<'a>,
+    intermediates: &'a [CastCert<'a>],
+    roots: &'a [CastCert<'a>],
+    now: i64,
+) -> Option<Vec<&'a CastCert<'a>>> {
+    fn build<'a>(
+        current: &'a CastCert<'a>,
+        intermediates: &'a [CastCert<'a>],
+        roots: &'a [CastCert<'a>],
+        now: i64,
+        ca_below: u32,
+        visited: &mut Vec<&'a [u8]>,
+    ) -> Option<Vec<&'a CastCert<'a>>> {
+        if visited.len() > 6 || current.unknown_critical_extension || !current.valid_at(now) {
+            return None;
+        }
+        // A receiver may present the pinned root itself as an
+        // intermediate; reaching it byte for byte ends the chain.
+        if !visited.is_empty() && roots.iter().any(|root| root.der == current.der) {
+            return Some(vec![current]);
+        }
+        visited.push(current.der);
+        let candidates = intermediates
+            .iter()
+            .map(|cert| (cert, false))
+            .chain(roots.iter().map(|cert| (cert, true)));
+        for (issuer, pinned) in candidates {
+            if issuer.subject != current.issuer
+                || visited.contains(&issuer.der)
+                || !issuer.is_ca
+                || issuer.unknown_critical_extension
+                || !issuer.valid_at(now)
+                // A pinned root is trusted by exact DER, so its own
+                // key usage is not consulted (the Eureka root has
+                // none); intermediates must allow certificate
+                // signing when they state a key usage at all.
+                || (!pinned && issuer.key_usage_bit(5) == Some(false))
+                || issuer
+                    .path_len
+                    .is_some_and(|path_len| ca_below + u32::from(current.is_ca) > path_len)
+                || !current.signed_by(issuer)
+            {
+                continue;
+            }
+            if pinned {
+                return Some(vec![current, issuer]);
+            }
+            if let Some(mut chain) = build(
+                issuer,
+                intermediates,
+                roots,
+                now,
+                ca_below + u32::from(current.is_ca),
+                visited,
+            ) {
+                chain.insert(0, current);
+                return Some(chain);
+            }
+        }
+        visited.pop();
+        None
+    }
+    build(device, intermediates, roots, now, 0, &mut Vec::new())
+}
+
+/// The device-authentication verification `_scripts/go/
+/// cast-sender/auth.go` (`verifyReceiver` plus the peer-certificate
+/// window in `authenticateReceiver`) performs, against explicit
+/// roots and time so tests can use a fixture chain.
+///
+/// The peer TLS certificate gets no hostname or IP SAN check:
+/// Cast receivers present an ephemeral self-signed certificate
+/// for a LAN address discovered over mDNS, so there is no name to
+/// check against. Identity comes from the signature over the
+/// peer certificate DER by a device key chaining to a pinned
+/// Cast root, which binds this exact TLS session to that device.
+/// What the peer certificate does get is a validity window: it
+/// must be current and expire within four days, as in the helper,
+/// so a replayed response cannot outlive its TLS certificate by
+/// more than that.
+fn verify_cast_device_auth_with_roots(
+    response: &CastAuthResponse,
+    peer_certificate: &[u8],
+    nonce: &[u8],
+    root_ders: &[&[u8]],
+    now: i64,
+) -> Result<(), String> {
+    let invalid = |what: &str| format!("invalid Cast authentication: {what}");
+    validate_auth_response(response, nonce)?;
+    if response.intermediate_certificates.len() > 8 {
+        return Err(invalid("too many intermediate certificates"));
+    }
+    let peer = CastCert::parse(peer_certificate).ok_or_else(|| invalid("TLS certificate"))?;
+    if !peer.valid_at(now) || peer.not_after > now + 4 * 24 * 3600 {
+        return Err(invalid("TLS certificate validity"));
+    }
+    let device = CastCert::parse(&response.client_auth_certificate)
+        .ok_or_else(|| invalid("device certificate"))?;
+    // The helper's leaf rules: RSA at least 2048 bits, not a CA,
+    // and digitalSignature key usage stated.
+    let Some((modulus, exponent)) = &device.rsa else {
+        return Err(invalid("device signing certificate"));
+    };
+    if modulus.len() < 256 || device.is_ca || device.key_usage_bit(0) != Some(true) {
+        return Err(invalid("device signing certificate"));
+    }
+    let mut intermediates = Vec::new();
+    for der in &response.intermediate_certificates {
+        intermediates
+            .push(CastCert::parse(der).ok_or_else(|| invalid("intermediate certificate"))?);
+    }
+    let mut roots = Vec::new();
+    for der in root_ders {
+        roots.push(CastCert::parse(der).ok_or_else(|| invalid("pinned Cast root"))?);
+    }
+    let chain = verify_cast_chain(&device, &intermediates, &roots, now)
+        .ok_or_else(|| "untrusted Cast device certificate".to_string())?;
+    if chain
+        .iter()
+        .any(|cert| cert.policy_oids.contains(&oid::AUDIO_ONLY))
+    {
+        return Err("Cast certificate is restricted to audio".to_string());
+    }
+    // Older receivers omit the nonce and sign only the TLS
+    // certificate; a returned nonce was already matched against
+    // the fresh challenge by `validate_auth_response`.
+    let mut signed = response.sender_nonce.clone();
+    signed.extend_from_slice(peer_certificate);
+    // The protocol defaults an omitted hash algorithm to SHA-1.
+    let verified = match response.hash_algorithm {
+        Some(1) => rsa_pkcs1_verify(
+            modulus,
+            exponent,
+            &response.signature,
+            &sha256(&signed),
+            true,
+        ),
+        None | Some(0) => rsa_pkcs1_verify(
+            modulus,
+            exponent,
+            &response.signature,
+            &sha1(&signed),
+            false,
+        ),
+        _ => false,
+    };
+    if !verified {
+        return Err(invalid("signature"));
+    }
+    Ok(())
+}
+
+/// Verifies a device-authentication response against the pinned
+/// Cast roots at the current time. This is the gate
+/// `ChromecastConnection::connect` applies before returning a
+/// session; there is no accept-all path.
+pub fn verify_cast_device_auth(
+    response: &CastAuthResponse,
+    peer_certificate: &[u8],
+    nonce: &[u8],
+) -> Result<(), String> {
+    let roots = pinned_cast_roots();
+    let root_ders: Vec<&[u8]> = roots.iter().map(Vec::as_slice).collect();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    verify_cast_device_auth_with_roots(response, peer_certificate, nonce, &root_ders, now)
+}
+
 /// `AuthMessage{challenge{signature_algorithm: 1 (RSASSA_PKCS1v15),
 /// sender_nonce, hash_algorithm: 1 (SHA256)}}`, as the helper sends.
 fn cast_auth_challenge(nonce: &[u8]) -> Vec<u8> {
@@ -2490,12 +3365,16 @@ fn cast_auth_challenge(nonce: &[u8]) -> Vec<u8> {
 }
 
 /// Captures the device's self-signed TLS certificate instead of
-/// verifying it: Cast devices chain to no public root, so the
+/// verifying it at the TLS layer: Cast devices chain to no public
+/// root and present no name for the LAN address, so the
 /// certificate is authenticated afterwards by the device-auth
-/// signature over it, exactly like the Go helper's
-/// `InsecureSkipVerify` plus `authenticateReceiver`. Handshake
-/// signatures are still verified against the presented certificate,
-/// so the peer must hold its private key.
+/// signature over its DER, exactly like the Go helper's
+/// `InsecureSkipVerify` plus `authenticateReceiver`. Accepting
+/// the handshake here grants nothing by itself:
+/// `ChromecastConnection::connect` returns no session until
+/// `verify_cast_device_auth` passes. Handshake signatures are
+/// still verified against the presented certificate, so the peer
+/// must hold its private key.
 #[derive(Debug)]
 struct CastCertCapture {
     peer_certificate: Arc<Mutex<Option<Vec<u8>>>>,
@@ -2538,11 +3417,6 @@ impl rustls::client::danger::ServerCertVerifier for CastCertCapture {
     }
 }
 
-/// The device-authentication gate `ChromecastConnection::connect`
-/// requires: the parsed challenge response, the peer TLS
-/// certificate DER, and the fresh challenge nonce.
-pub type CastAuthenticator = dyn Fn(&CastAuthResponse, &[u8], &[u8]) -> Result<(), String>;
-
 /// A live Chromecast session over rustls: CASTv2 frames in both
 /// directions, heartbeat PINGs answered with PONGs as the Go
 /// helper's transport does. Session rules (CONNECT, receiver and
@@ -2555,23 +3429,30 @@ pub struct ChromecastConnection {
 
 impl ChromecastConnection {
     /// Connects to a discovered Chromecast, runs the TLS handshake
-    /// and the device-authentication challenge exchange, and only
-    /// then returns the session plus the local address that reaches
-    /// the receiver (which the media relay listens on).
-    ///
-    /// `authenticate` is the trust gate and must do what
-    /// `_scripts/go/cast-sender/auth.go` does before returning
-    /// `Ok`: check the peer TLS certificate's validity window,
-    /// verify `response.client_auth_certificate` (with its
-    /// intermediates) chains to the pinned Cast roots, refuse
-    /// audio-only certificates, and verify `response.signature`
-    /// over `nonce` (when echoed) followed by the peer certificate
-    /// DER. That verification is not ported yet; passing an
-    /// accept-all closure would let any LAN peer impersonate the
-    /// receiver, so there is deliberately no default.
-    pub fn connect(
+    /// and the device-authentication challenge exchange, verifies
+    /// the response against the pinned Cast roots
+    /// (`verify_cast_device_auth`), and only then returns the
+    /// session plus the local address that reaches the receiver
+    /// (which the media relay listens on). A LAN peer with a
+    /// self-signed certificate and no Cast device key chaining to
+    /// a pinned root is refused, never handed a session.
+    pub fn connect(device: &CastDevice) -> Result<(Self, IpAddr), String> {
+        let roots = pinned_cast_roots();
+        let root_ders: Vec<&[u8]> = roots.iter().map(Vec::as_slice).collect();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        Self::connect_with_roots(device, &root_ders, now)
+    }
+
+    /// `connect` against explicit roots and time, for the fixture
+    /// chain in the unit tests. Private, so no caller can widen
+    /// the trust anchors.
+    fn connect_with_roots(
         device: &CastDevice,
-        authenticate: &CastAuthenticator,
+        root_ders: &[&[u8]],
+        now: i64,
     ) -> Result<(Self, IpAddr), String> {
         if device.kind != CastKind::Chromecast || device.port == 0 {
             return Err("invalid Cast address".to_string());
@@ -2654,13 +3535,18 @@ impl ChromecastConnection {
             }
             break CastAuthResponse::parse(message.payload_binary.as_deref().unwrap())?;
         };
-        validate_auth_response(&response, &nonce)?;
-        authenticate(&response, &session.peer_certificate, &nonce)?;
+        verify_cast_device_auth_with_roots(
+            &response,
+            &session.peer_certificate,
+            &nonce,
+            root_ders,
+            now,
+        )?;
         Ok((session, local))
     }
 
-    /// The device's TLS certificate DER the authenticator verified
-    /// the challenge signature against.
+    /// The device's TLS certificate DER the challenge signature
+    /// was verified against.
     pub fn peer_certificate_der(&self) -> &[u8] {
         &self.peer_certificate
     }
@@ -2737,25 +3623,156 @@ impl ChromecastConnection {
 mod cast_tests {
     use super::*;
 
-    // A throwaway self-signed EC certificate (CN=chromecast-test)
-    // and its PKCS#8 key, generated for these tests only, so the
-    // loopback server below presents the same shape a Chromecast
-    // does: a certificate chaining to no public root.
-    const TEST_CERT_HEX: &str = concat!(
-        "3082018b30820131a003020102021417875f45fa9fa999a50d945ad88f759721e8ff98300a06082a8648ce3d04030230",
-        "1a3118301606035504030c0f6368726f6d65636173742d746573743020170d3236313232333035353631315a180f3231",
-        "3236313132393035353631315a301a3118301606035504030c0f6368726f6d65636173742d746573743059301306072a",
-        "8648ce3d020106082a8648ce3d030107034200047be08de95ea2eb4339ca7a32d09213559914939008568ee503839be6",
-        "b4a1732f895d05e86341222854b624c9447e8b63556942468aed775155400fee2a887c4ea3533051301d0603551d0e04",
-        "1604145ebf59e79efd1ca0210a5230b89166c01bf4c90e301f0603551d230418301680145ebf59e79efd1ca0210a5230",
-        "b89166c01bf4c90e300f0603551d130101ff040530030101ff300a06082a8648ce3d040302034800304502203e60d37a",
-        "918973314606de8b854910b24527d6040deabafcb14b4312f57a53cb022100b72bec80d63d81b5444e2d8c6294095624",
-        "4a554f1a52f67758622278eaa6ee51",
+    // Fixture Cast chain generated with OpenSSL for these tests
+    // only (throwaway keys): root and intermediate signed with
+    // SHA1WithRSA like the real Cast PKI, device with
+    // SHA256WithRSA, an audio-only variant of the device
+    // certificate, and a two-day self-signed EC peer certificate
+    // shaped like a receiver's ephemeral TLS certificate. The
+    // anchor signatures below are OpenSSL's RSASSA-PKCS1-v1_5
+    // over b"challenge nonce!" plus the peer certificate DER, so
+    // the hand-rolled hash and RSA code is checked against an
+    // outside implementation, not only against itself.
+    // FIXTURE_NOW is one hour after the peer certificate's
+    // notBefore (2026-12-23 07:25:42 UTC); chain certificates
+    // run to 2046.
+    const FIXTURE_NOW: i64 = 1_798_014_342;
+    const FIXTURE_ROOT_HEX: &str = concat!(
+        "30820305308201eda00302010202147e437f21fe20677329e4870261f3256e6ca70180300d06092a864886f70d010105",
+        "050030193117301506035504030c0e54657374204361737420526f6f74301e170d3236313232333037323534375a170d",
+        "3436313231383037323534375a30193117301506035504030c0e54657374204361737420526f6f7430820122300d0609",
+        "2a864886f70d01010105000382010f003082010a02820101008ca9d852bbf994d34a82d966e741604e9dfb83d740d1f8",
+        "088df4d915e80029795833fa7f08d1633847aa017f42cfe121a2f6ee0d7939e9febfae0868148cc553244bc8ad6ee127",
+        "ecbf4327208923870fdac32f4589274267cecb9f629415bbf1fe1c28ad9757d9c2b02f159e90efa2a1b85292a91b8ced",
+        "0bb3f077d1f39e5eaaf9abd79eaba4844330d5a0d5773425dfaad64c51b7e815a2b2f2dc868a77eb8910de0b753886fc",
+        "8928ed639b60316ed5515fa5d49829658a2c3e071812599e493759e22baa5aad26416744f0803f8917e0865d6951aae2",
+        "4672a7ced6fc8ffa7fa2ebe355a6c8b83a14004c70803cbfa925b810fa0f17bb406d3fa76bf16bbcef0203010001a345",
+        "304330120603551d130101ff040830060101ff020102300e0603551d0f0101ff040403020106301d0603551d0e041604",
+        "143291f828536ddec0002c40dbac75e0d08ff1b198300d06092a864886f70d010105050003820101000aa74e7f6a8809",
+        "c552707aeeed15561dda23cb782b18800c783d88e90c4b6ce0edb5cab0dff788473c447708d98867fa0a869dde2100cb",
+        "553e78a6e29e58a0fddc5431b9ff39b0902035b99f0a4cc87e7a890e1d26a4922bd93e18189af3f5c49683ecfc6d8049",
+        "cce4d485879208dceb80e68c810c14d75fdb571d5eed78a5d337a513d1f9ec36eee76069ba2f42b3cfcc729197d8dcc7",
+        "9cb58f40cdb58dd5884c67f511cafe7e341a055c8ede5e62cebbb29955bf9bfd3abc72f56c58f880035165fcdafb6162",
+        "b335b83dd2373717928b576419f02063947ecaeac490b3aa8dab69e9c4150e5ceb44397778597cf5ddba4e621a145230",
+        "fe5191ba570db17f6d",
     );
-    const TEST_KEY_HEX: &str = concat!(
-        "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b02010104208c38a4911164682245ce0ff2",
-        "39c0c2cdd7e9155c420e1d36114b70684e5bac9fa144034200047be08de95ea2eb4339ca7a32d0921355991493900856",
-        "8ee503839be6b4a1732f895d05e86341222854b624c9447e8b63556942468aed775155400fee2a887c4ea353",
+    const FIXTURE_INTERMEDIATE_HEX: &str = concat!(
+        "3082031b30820203a003020102020102300d06092a864886f70d010105050030193117301506035504030c0e54657374",
+        "204361737420526f6f74301e170d3236313232333037323534375a170d3436313231383037323534375a3021311f301d",
+        "06035504030c1654657374204361737420496e7465726d65646961746530820122300d06092a864886f70d0101010500",
+        "0382010f003082010a02820101009d2166004d6e4124bcd1af75b79e9e4d9feec360287f03a7461e1b5fa982a57dde94",
+        "4248f521af3583791079643f25f825eda8b1d5440f61419468b274117b8e1ad44742e865f889cdf89804174a518ef222",
+        "bb1f84b39d1f39cd646c9a998b60f9b55c15057e4a486f5131990a4930fe949d6ee2c344a26f5ba6351ba65512c8aedc",
+        "215aabda56dac081e017c6dd038ad7c1be12de2ce1ba58c8912de771c764adb61157c9a3b0e3a04ec16736955d028cfe",
+        "936da922c6013db326ee4b410c505ceddb4d5bc320a655fcaa6c14d748513a44dacb1a4e39df1f6c5a799193376fd0bb",
+        "6d6253f930a1d3df8f41fe4177dc20d4260ad2d5846561fcb675f024c87f0203010001a366306430120603551d130101",
+        "ff040830060101ff020100300e0603551d0f0101ff040403020106301d0603551d0e041604143ca607f0cdbede95b49b",
+        "a0191fc388ae9000940d301f0603551d230418301680143291f828536ddec0002c40dbac75e0d08ff1b198300d06092a",
+        "864886f70d0101050500038201010073b9ddf5cec52ae9a6bdadad30dd48f9c0823e322acdfa59776e660af8a0afd6af",
+        "3b6b7a30183bb8d46d0e7ac2956cfe5d036b93a929a1343af4cbdf427f440dd3fcfabbb21154907da0181a7f85d6be2b",
+        "740380ac5eb165429d11a14b6f3671a224eba29ba91a1d1d52bf6d413dec24f23bb506b672d13df595269cd230d0c5a9",
+        "56c34b8a1127f499d8ba1afecfc3b2a20f7fc5c60029f1c54849aa0fad10edfb16c2d9d3a84a3330b258b54ef5d2fc73",
+        "b1a327b53db223e9ac6a1107e78f9857ccf0828acb61ed1c2ca2ce3f4a75c229e7c2c4f0dbd3a8815b8c6e3ee08eb38c",
+        "e49d95c376b4b90152f9b254bcde1ccefe17be21ed656d71f17d471e9ad271",
+    );
+    const FIXTURE_DEVICE_HEX: &str = concat!(
+        "30820317308201ffa003020102020103300d06092a864886f70d01010b05003021311f301d06035504030c1654657374",
+        "204361737420496e7465726d656469617465301e170d3236313232333037323534375a170d3436313231383037323534",
+        "375a301b3119301706035504030c105465737420436173742044657669636530820122300d06092a864886f70d010101",
+        "05000382010f003082010a02820101009efdc2dec00cba7810570c209b4cb6f79fefccda5a2e2e2a4a8e87e6422f3a9e",
+        "505e5f2972da5962bb89c1719b6885ab85d06873f77bad8aed9ebbf3db8edf55f256d1fd1d8f47eb36a587d6758d8142",
+        "b38f6537930888d519b50316041bca57a265d619d10a4f5b15fe3848d563ba57189bb969aa9c6a23cdaa7e6e18cf31c6",
+        "e993b031e9471df460948a8ba4e496c8a3302bb3d99d66d14f2debd80976e8fc8c8cd89b915294a6fb57e543ec80f488",
+        "ace94fab8b417345b2790a8b6a3bd71a65a0b9c5162db239fe16a4ad014d1a1c1f5044a0c450bdfe6ebfac7dcfc7b0b8",
+        "f2393b68398b447f99f55fdd7f433911e4ad1c6941171a6da1438cbcc1b79df30203010001a360305e300c0603551d13",
+        "0101ff04023000300e0603551d0f0101ff040403020780301d0603551d0e041604146c4d43cc71f37a436a22de0bbb83",
+        "7d0181e1bbd3301f0603551d230418301680143ca607f0cdbede95b49ba0191fc388ae9000940d300d06092a864886f7",
+        "0d01010b050003820101009bd9c718e736b71c6c75d9380dbb9140453dc3b7dd66a78c08dfedfcaa4f5fa27d41ce925d",
+        "e6562d59cb681a5e8c5bd714de146c79febe1d55b5f6ed1af0beeface40692322981c42a0632677935a7e9b531739563",
+        "372ca5f99f4cce1efbe30673272911f42e7e5052f4fabac9ca0da734e1e86392b8a8a092a3e536c97b6f8000364596c3",
+        "4d279a67daa781dafddd27f11be7ae6d1d2ecb44923b0f01ac92cd1bd95aa007086e45e547be1efa62815829c6c47827",
+        "e02b71830c85ecc67171b640751e90d9fb7276996ffc9d03d6605be1a3744b5965310c2c613c9e8bef440838c99a227f",
+        "72bf96cbb0c6f1962ec7d96b00eb458698e343fb452b0593ce5980",
+    );
+    const FIXTURE_AUDIO_DEVICE_HEX: &str = concat!(
+        "3082033030820218a003020102020104300d06092a864886f70d01010b05003021311f301d06035504030c1654657374",
+        "204361737420496e7465726d656469617465301e170d3236313232333037323534375a170d3436313231383037323534",
+        "375a301b3119301706035504030c105465737420436173742044657669636530820122300d06092a864886f70d010101",
+        "05000382010f003082010a02820101009efdc2dec00cba7810570c209b4cb6f79fefccda5a2e2e2a4a8e87e6422f3a9e",
+        "505e5f2972da5962bb89c1719b6885ab85d06873f77bad8aed9ebbf3db8edf55f256d1fd1d8f47eb36a587d6758d8142",
+        "b38f6537930888d519b50316041bca57a265d619d10a4f5b15fe3848d563ba57189bb969aa9c6a23cdaa7e6e18cf31c6",
+        "e993b031e9471df460948a8ba4e496c8a3302bb3d99d66d14f2debd80976e8fc8c8cd89b915294a6fb57e543ec80f488",
+        "ace94fab8b417345b2790a8b6a3bd71a65a0b9c5162db239fe16a4ad014d1a1c1f5044a0c450bdfe6ebfac7dcfc7b0b8",
+        "f2393b68398b447f99f55fdd7f433911e4ad1c6941171a6da1438cbcc1b79df30203010001a3793077300c0603551d13",
+        "0101ff04023000300e0603551d0f0101ff04040302078030170603551d200410300e300c060a2b06010401d679020502",
+        "301d0603551d0e041604146c4d43cc71f37a436a22de0bbb837d0181e1bbd3301f0603551d230418301680143ca607f0",
+        "cdbede95b49ba0191fc388ae9000940d300d06092a864886f70d01010b0500038201010048d00f04dadb7e87d31af144",
+        "674f6eb92fd4ecce66fd2bf1ed65f84a80a8df03a1d6a37528dff14737d803746ab1e7de8f71d172a7229f96c8209b61",
+        "a7233c3ba7c3eec942ba4fd123204bcb6d97ca51f38a5834ee5f4269a124ecec34a538dede4860a1dc1a77970e137f9f",
+        "0bf1076bf7c84920162048e72e1698d3c72ccb19f616058370c0aeafbf6f61679b1bcdf39a9d8bf5514c1eaefd50cd8a",
+        "32313abe1c4c840550ce4bf4ce5a5eeb3fdd4b78eaf59565c9dd588f4094dcbd7331d64e629216a6b32116d091a731b1",
+        "c332b7d3bd7eea661bf02665d00240d31d7d1b037a83ef0a70dc8d78ecc073099395885b091f55f02ad7c53b717ad3e7",
+        "58135096",
+    );
+    const FIXTURE_DEVICE_KEY_HEX: &str = concat!(
+        "308204bc020100300d06092a864886f70d0101010500048204a6308204a202010002820101009efdc2dec00cba781057",
+        "0c209b4cb6f79fefccda5a2e2e2a4a8e87e6422f3a9e505e5f2972da5962bb89c1719b6885ab85d06873f77bad8aed9e",
+        "bbf3db8edf55f256d1fd1d8f47eb36a587d6758d8142b38f6537930888d519b50316041bca57a265d619d10a4f5b15fe",
+        "3848d563ba57189bb969aa9c6a23cdaa7e6e18cf31c6e993b031e9471df460948a8ba4e496c8a3302bb3d99d66d14f2d",
+        "ebd80976e8fc8c8cd89b915294a6fb57e543ec80f488ace94fab8b417345b2790a8b6a3bd71a65a0b9c5162db239fe16",
+        "a4ad014d1a1c1f5044a0c450bdfe6ebfac7dcfc7b0b8f2393b68398b447f99f55fdd7f433911e4ad1c6941171a6da143",
+        "8cbcc1b79df30203010001028201002e43bc7572202210b6fc8588657884d378c46071778571a497ce72e8438117c722",
+        "aedb7525b939027c7d00ffec8f953a0cb5d0f751e038e730ef1c55412209862a7f2e1ac003c6134173189c84d778f22e",
+        "6aff3295440a012cba5a1c097506c3ca7b64ba5d74691421c9b89a25122092a0940bf79e1066e8653c040f4883de4144",
+        "9ea14f0312cc2f16a739554f75a11339a386c7fbd896854f933631cf96258e854d853e8f879695ccaa472d010fe28c06",
+        "e421c365583300a6700278c06fc041e2bd599b1349005a39fa9b1e8ebd51f3ca1aa41c5a18d04df52493fe19fc6c4b87",
+        "c7053298990c9cc8045ec432c48cdfa15b6083940938e7dcfe11e6859ad36d02818100cd92ea01060ef0b4c258721e50",
+        "145bee046a80258b945c641b0689ea8500e4f2d958d072b44d07fc851d3adf6051b0cc28907bb525e91fa6b133ee8865",
+        "d28e446fbb0a45416755b1eabf7a13461e2f6f8b6354a320a2d5e74badfbd1ec69ca7ea85bf7ebb674d6948530d9d44d",
+        "a201dc8443b6d4629b8021a5465af8e2fb707502818100c5fdac9a685390910af50cbc02ebff28f3cd63d344ad8b9e8a",
+        "b95ec94bc93553ff0f9e757d687b5d2f169ac00aa1de94fc0838e56ef11b16a71b3a6819a946058a9fb57e7d7f9da417",
+        "eb97c6520adb8b40974f7622d08aa1357e2e1851dd766f2d78dde64ef0cca720b30fe0c7e4ace9cf7e81f0a77606a057",
+        "61326da97007c7028180691db147fab812feeacd5cf5010f97fe3a05d726db9b6e2ec5deef109b17dcfa0c872c772a98",
+        "a4f7cb7d29c864b100cd3404c52cd888bee57680ce7cb24c1af1058cc770a843d57ed7413783b97bdfd79297a50490c0",
+        "92cde555be8915f0f659136f8b72dce61b7ef0280d8a507401ada7781479bf3e322382265a881f5060ad02818009a7c1",
+        "4f165f5ce175e35567a5ccd478aecb095f382e2e6ce0df015c57b1cc43f8604e9df42bb0386f1f6f14867036669593e1",
+        "126f429acb9402a3ea87b5d590579e4a3f8ce7384cd44dcced02fb3c91a1e8bf1b47bf5bc358d47a72fd2b0ba7885428",
+        "9e1ea367978ee4ac958da9fd34b9c5b59882d222a8971a4a5746b80be90281807460552244c98ed45c696c1aa2497a3d",
+        "deadfc88f25ff6b3e5c479a9275f7379d6d9a6c30080d836743bb5df11e5c3a6cb3dbd0dd7d0342868ce54e07b95d623",
+        "fa9140382fa66b6dc52d95856dd9253ceb66fd8b7fe57d3d872d7206d80007a5ea3d3daef276d763ebe22ea43a2e7865",
+        "9d426c5e7f78e03fb89d0a31f99a0005",
+    );
+    const FIXTURE_PEER_CERT_HEX: &str = concat!(
+        "3082018a3082012fa0030201020214288fb7ab68cb8954937053d25abea974a83735a4300a06082a8648ce3d04030230",
+        "1a3118301606035504030c0f6368726f6d65636173742d74657374301e170d3236313232333037323534325a170d3236",
+        "313232353037323534325a301a3118301606035504030c0f6368726f6d65636173742d746573743059301306072a8648",
+        "ce3d020106082a8648ce3d0301070342000441a2cb3bd4f1da7ad9990c714805d4556bc28196766e77f296e0e319a30c",
+        "d9a5fc6495c9a8aacb4b786a04fb11d225e9f49f1f37b59f326542261c47c58dd8d4a3533051301d0603551d0e041604",
+        "14d8f2badb79173bdd1f56f96319143895949a6bfb301f0603551d23041830168014d8f2badb79173bdd1f56f9631914",
+        "3895949a6bfb300f0603551d130101ff040530030101ff300a06082a8648ce3d04030203490030460221009a93abfee5",
+        "cc753e5a6810197a1b4473d5f92353d8ac45e5ffdac4934cdb22f3022100b8a08db69a5817655591743485ad3a749c87",
+        "354a704db281fb0180c5fdc3e6e1",
+    );
+    const FIXTURE_PEER_KEY_HEX: &str = concat!(
+        "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b020101042087e6a29a9019baef5a8e0d59",
+        "1ef61de5bbed85c7bc6126fd6002abce2919678da1440342000441a2cb3bd4f1da7ad9990c714805d4556bc28196766e",
+        "77f296e0e319a30cd9a5fc6495c9a8aacb4b786a04fb11d225e9f49f1f37b59f326542261c47c58dd8d4",
+    );
+    const FIXTURE_SIGNATURE_SHA256_HEX: &str = concat!(
+        "786bcaec7bdd8236d109fd5c9f9bc90231200120631751beaa13a5f582b0f7845d52b2d55ece01e20ca527da5d899703",
+        "f13920af73856c6547f112b0cce43c8536a7d5a2d5f5e4f247223368c85260e37e580d3fa56402e00b57f2d88c9bf78f",
+        "cb12a6eaf370ca894c3b16258b0093085b7004e57d1b0cb98cacd17ccf9e0dee37b800be64d2df22fb7ec3e8d4ae0a29",
+        "4e576c6c385c2e4430d6d86710e6544cc25abeabe9ffc071ca3c87775279e9b483e83e3b02bdaa9130761f813e3ef8b2",
+        "d50a9cc7750ab4a6ea80fb425c31c6236d0550f35457ba604cdc06550f8d025aee049f226f32bf98316b5acc45f9e9cd",
+        "54fdaf4c00cdc0cddc0dca7b8a7405cd",
+    );
+    const FIXTURE_SIGNATURE_SHA1_HEX: &str = concat!(
+        "2f4cfddba7fd4cd812a6215cdaca94a205e92496895305948edb1fc70b0d0963a9d4ed9409b6eba118fbd9084e2779c4",
+        "35a6510060c262259d58ca9c6e47464600e5aad7d091cdd06bdc80c099258255b43edecfd84b0a6914e50b2f930e106b",
+        "5cbaec9c062c13a9296aeed456db1d04a6126bab0985267740cdcdd401b0a807448c618bc37af6af8555ee196c8acd02",
+        "1b3894c7e727262d17d830b3f6809122c73335a35f2ac05caaaeaf7038dd05b4872afe8897dbea89f9a4c22b889a1a89",
+        "8f91c343318e4b4dcc4be908b8dd470f3539785a1d16682b66ee78161d1ea6802c5669588473089d468d2aa002e3aeeb",
+        "1aeea23533acc23316df0b87c695e07e",
     );
 
     fn hex_bytes(hex: &str) -> Vec<u8> {
@@ -2770,6 +3787,51 @@ mod cast_tests {
         push_len_field(&mut response, 1, b"test-signature");
         push_len_field(&mut response, 2, b"device-certificate");
         push_len_field(&mut response, 3, b"intermediate-certificate");
+        push_varint(&mut response, 4 << 3);
+        push_varint(&mut response, 1);
+        push_len_field(&mut response, 5, nonce);
+        push_varint(&mut response, 6 << 3);
+        push_varint(&mut response, 1);
+        let mut message = Vec::new();
+        push_len_field(&mut message, 2, &response);
+        message
+    }
+
+    /// Signs `nonce` plus the fixture peer certificate with the
+    /// fixture device key (RSASSA-PKCS1-v1_5, SHA-256), the way a
+    /// receiver answers a fresh challenge whose nonce the test
+    /// cannot know in advance.
+    fn sign_fixture_challenge(nonce: &[u8]) -> Vec<u8> {
+        let key = hex_bytes(FIXTURE_DEVICE_KEY_HEX);
+        let (outer, _) = der_read(&key).unwrap();
+        let fields = der_children(outer.content).unwrap();
+        let (seq, _) = der_read(fields[2].content).unwrap();
+        let integers = der_children(seq.content).unwrap();
+        let (modulus, private_exponent) = (integers[1].content, integers[3].content);
+        let mut signed = nonce.to_vec();
+        signed.extend_from_slice(&hex_bytes(FIXTURE_PEER_CERT_HEX));
+        let digest = sha256(&signed);
+        let prefix: &[u8] = &[
+            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x01, 0x05, 0x00, 0x04, 0x20,
+        ];
+        let mut encoded = vec![0xffu8; 256];
+        encoded[0] = 0;
+        encoded[1] = 1;
+        let tail = 256 - prefix.len() - digest.len();
+        encoded[tail - 1] = 0;
+        encoded[tail..tail + prefix.len()].copy_from_slice(prefix);
+        encoded[tail + prefix.len()..].copy_from_slice(&digest);
+        rsa_modpow(&encoded, private_exponent, modulus).unwrap()
+    }
+
+    /// A device-auth reply carrying the fixture chain and a real
+    /// signature over the challenge nonce.
+    fn signed_auth_response_payload(nonce: &[u8]) -> Vec<u8> {
+        let mut response = Vec::new();
+        push_len_field(&mut response, 1, &sign_fixture_challenge(nonce));
+        push_len_field(&mut response, 2, &hex_bytes(FIXTURE_DEVICE_HEX));
+        push_len_field(&mut response, 3, &hex_bytes(FIXTURE_INTERMEDIATE_HEX));
         push_varint(&mut response, 4 << 3);
         push_varint(&mut response, 1);
         push_len_field(&mut response, 5, nonce);
@@ -2825,7 +3887,7 @@ mod cast_tests {
     /// test certificate, answering the device-auth challenge and,
     /// when `full_session`, one CONNECT plus a heartbeat PING whose
     /// PONG it verifies.
-    fn spawn_cast_receiver(full_session: bool) -> (u16, std::thread::JoinHandle<()>) {
+    fn spawn_cast_receiver(full_session: bool, signed: bool) -> (u16, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
@@ -2840,10 +3902,10 @@ mod cast_tests {
             .with_no_client_auth()
             .with_single_cert(
                 vec![rustls::pki_types::CertificateDer::from(hex_bytes(
-                    TEST_CERT_HEX,
+                    FIXTURE_PEER_CERT_HEX,
                 ))],
                 rustls::pki_types::PrivateKeyDer::Pkcs8(
-                    rustls::pki_types::PrivatePkcs8KeyDer::from(hex_bytes(TEST_KEY_HEX)),
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(hex_bytes(FIXTURE_PEER_KEY_HEX)),
                 ),
             )
             .unwrap();
@@ -2892,7 +3954,11 @@ mod cast_tests {
                 destination_id: "sender-0".to_string(),
                 namespace: CAST_NAMESPACE_DEVICEAUTH.to_string(),
                 payload_utf8: None,
-                payload_binary: Some(auth_response_payload(&nonce)),
+                payload_binary: Some(if signed {
+                    signed_auth_response_payload(&nonce)
+                } else {
+                    auth_response_payload(&nonce)
+                }),
             };
             stream.write_all(&reply.encode_frame()).unwrap();
             stream.flush().unwrap();
@@ -2953,25 +4019,20 @@ mod cast_tests {
 
     #[test]
     fn chromecast_connection_speaks_castv2_over_rustls() {
-        let (port, receiver) = spawn_cast_receiver(true);
-        let (mut connection, local) = ChromecastConnection::connect(
+        // The fixture chain verifies against the fixture root at
+        // fixture time, so the session is handed back.
+        let (port, receiver) = spawn_cast_receiver(true, true);
+        let root = hex_bytes(FIXTURE_ROOT_HEX);
+        let (mut connection, local) = ChromecastConnection::connect_with_roots(
             &loopback_chromecast(port),
-            &|response, peer_certificate, nonce| {
-                // The gate sees exactly what a real authenticator
-                // needs: the captured peer certificate, the fresh
-                // nonce, and the signed response fields.
-                assert_eq!(peer_certificate, hex_bytes(TEST_CERT_HEX).as_slice());
-                assert_eq!(nonce.len(), 16);
-                assert_eq!(response.sender_nonce, nonce);
-                assert_eq!(response.signature, b"test-signature");
-                Ok(())
-            },
+            &[&root],
+            FIXTURE_NOW,
         )
         .unwrap();
         assert_eq!(local, IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(
             connection.peer_certificate_der(),
-            hex_bytes(TEST_CERT_HEX).as_slice()
+            hex_bytes(FIXTURE_PEER_CERT_HEX).as_slice()
         );
 
         connection
@@ -2997,20 +4058,206 @@ mod cast_tests {
     }
 
     #[test]
-    fn chromecast_connection_refuses_when_authenticator_rejects() {
-        let (port, receiver) = spawn_cast_receiver(false);
-        let error = ChromecastConnection::connect(&loopback_chromecast(port), &|_, _, _| {
-            Err("untrusted Cast device certificate".to_string())
-        })
+    fn chromecast_connection_refuses_untrusted_receivers() {
+        let root = hex_bytes(FIXTURE_ROOT_HEX);
+        // A reply with no real device certificate or signature.
+        let (port, receiver) = spawn_cast_receiver(false, false);
+        let error = ChromecastConnection::connect_with_roots(
+            &loopback_chromecast(port),
+            &[&root],
+            FIXTURE_NOW,
+        )
         .err()
         .unwrap();
-        assert_eq!(error, "untrusted Cast device certificate");
+        assert!(error.contains("invalid Cast authentication"), "{error}");
+        receiver.join().unwrap();
+
+        // The fixture chain is self-made: the public entry point
+        // pins the real Cast roots, so it refuses this receiver
+        // even though its signature and chain are consistent.
+        let (port, receiver) = spawn_cast_receiver(false, true);
+        let error = ChromecastConnection::connect(&loopback_chromecast(port))
+            .err()
+            .unwrap();
+        assert!(error.contains("Cast"), "{error}");
         receiver.join().unwrap();
 
         // An FCast device is not a Chromecast session.
         let mut fcast = loopback_chromecast(port);
         fcast.kind = CastKind::Fcast;
-        assert!(ChromecastConnection::connect(&fcast, &|_, _, _| Ok(())).is_err());
+        assert!(ChromecastConnection::connect(&fcast).is_err());
+    }
+
+    #[test]
+    fn cast_device_auth_verification() {
+        // Hash known-answer vectors, so the hand-rolled SHA-1 and
+        // SHA-256 cannot drift together with the RSA check.
+        assert_eq!(
+            sha256(b"abc"),
+            hex_bytes("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+                .as_slice()
+        );
+        assert_eq!(
+            sha1(b"abc"),
+            hex_bytes("a9993e364706816aba3e25717850c26c9cd0d89d").as_slice()
+        );
+
+        let root = hex_bytes(FIXTURE_ROOT_HEX);
+        let peer = hex_bytes(FIXTURE_PEER_CERT_HEX);
+        let nonce = b"challenge nonce!";
+        let response = |signature: Vec<u8>, hash_algorithm: Option<u32>| CastAuthResponse {
+            signature,
+            client_auth_certificate: hex_bytes(FIXTURE_DEVICE_HEX),
+            intermediate_certificates: vec![hex_bytes(FIXTURE_INTERMEDIATE_HEX)],
+            signature_algorithm: Some(1),
+            sender_nonce: nonce.to_vec(),
+            hash_algorithm,
+        };
+        let verify = |response: &CastAuthResponse, peer: &[u8], roots: &[&[u8]], now: i64| {
+            verify_cast_device_auth_with_roots(response, peer, nonce, roots, now)
+        };
+        // OpenSSL anchor signatures: SHA-256, and legacy SHA-1 both
+        // declared and defaulted by omission. The peer certificate
+        // has no SAN for 127.0.0.1 and chains nowhere; it counts
+        // because the device signature covers its DER.
+        verify(
+            &response(hex_bytes(FIXTURE_SIGNATURE_SHA256_HEX), Some(1)),
+            &peer,
+            &[&root],
+            FIXTURE_NOW,
+        )
+        .unwrap();
+        verify(
+            &response(hex_bytes(FIXTURE_SIGNATURE_SHA1_HEX), Some(0)),
+            &peer,
+            &[&root],
+            FIXTURE_NOW,
+        )
+        .unwrap();
+        verify(
+            &response(hex_bytes(FIXTURE_SIGNATURE_SHA1_HEX), None),
+            &peer,
+            &[&root],
+            FIXTURE_NOW,
+        )
+        .unwrap();
+
+        let valid = response(hex_bytes(FIXTURE_SIGNATURE_SHA256_HEX), Some(1));
+        // The same consistent fixture chain against the real
+        // pinned Cast roots is untrusted.
+        let pinned = pinned_cast_roots();
+        let pinned_refs: Vec<&[u8]> = pinned.iter().map(Vec::as_slice).collect();
+        assert_eq!(
+            verify(&valid, &peer, &pinned_refs, FIXTURE_NOW).unwrap_err(),
+            "untrusted Cast device certificate"
+        );
+        // Missing intermediate: no path to the root.
+        let mut missing = valid.clone();
+        missing.intermediate_certificates.clear();
+        assert_eq!(
+            verify(&missing, &peer, &[&root], FIXTURE_NOW).unwrap_err(),
+            "untrusted Cast device certificate"
+        );
+        // Audio-only device certificate, same key and signature.
+        let mut audio = valid.clone();
+        audio.client_auth_certificate = hex_bytes(FIXTURE_AUDIO_DEVICE_HEX);
+        assert_eq!(
+            verify(&audio, &peer, &[&root], FIXTURE_NOW).unwrap_err(),
+            "Cast certificate is restricted to audio"
+        );
+        // Bad challenge signature, wrong nonce, changed TLS
+        // certificate, malformed and empty credentials.
+        let mut bad_signature = valid.clone();
+        bad_signature.signature[0] ^= 1;
+        assert!(verify(&bad_signature, &peer, &[&root], FIXTURE_NOW).is_err());
+        let mut wrong_nonce = valid.clone();
+        wrong_nonce.sender_nonce = b"a different nonce".to_vec();
+        assert!(verify(&wrong_nonce, &peer, &[&root], FIXTURE_NOW).is_err());
+        assert!(verify(
+            &valid,
+            &hex_bytes(FIXTURE_DEVICE_HEX),
+            &[&root],
+            FIXTURE_NOW
+        )
+        .is_err());
+        let mut malformed = valid.clone();
+        malformed.client_auth_certificate = b"invalid".to_vec();
+        assert!(verify(&malformed, &peer, &[&root], FIXTURE_NOW).is_err());
+        let mut empty = valid.clone();
+        empty.signature.clear();
+        empty.client_auth_certificate.clear();
+        empty.intermediate_certificates.clear();
+        assert!(verify(&empty, &peer, &[&root], FIXTURE_NOW).is_err());
+        // Peer certificate expired, and peer certificate valid far
+        // beyond the four-day ephemeral bound.
+        assert!(verify(&valid, &peer, &[&root], FIXTURE_NOW + 3 * 24 * 3600)
+            .unwrap_err()
+            .contains("TLS certificate validity"));
+
+        // Chain-level expiry and a flipped certificate signature,
+        // checked directly because the peer window would mask
+        // them through the full verification.
+        let device_der = hex_bytes(FIXTURE_DEVICE_HEX);
+        let intermediate_der = hex_bytes(FIXTURE_INTERMEDIATE_HEX);
+        let device = CastCert::parse(&device_der).unwrap();
+        let intermediate = CastCert::parse(&intermediate_der).unwrap();
+        let root_cert = CastCert::parse(&root).unwrap();
+        assert!(verify_cast_chain(
+            &device,
+            std::slice::from_ref(&intermediate),
+            std::slice::from_ref(&root_cert),
+            FIXTURE_NOW
+        )
+        .is_some());
+        for now in [
+            FIXTURE_NOW - 2 * 24 * 3600,
+            FIXTURE_NOW + 21 * 365 * 24 * 3600,
+        ] {
+            assert!(verify_cast_chain(
+                &device,
+                std::slice::from_ref(&intermediate),
+                std::slice::from_ref(&root_cert),
+                now
+            )
+            .is_none());
+        }
+        let mut tampered_der = device_der.clone();
+        *tampered_der.last_mut().unwrap() ^= 1;
+        let tampered = CastCert::parse(&tampered_der).unwrap();
+        assert!(verify_cast_chain(
+            &tampered,
+            std::slice::from_ref(&intermediate),
+            std::slice::from_ref(&root_cert),
+            FIXTURE_NOW
+        )
+        .is_none());
+        // Presenting the root itself as an intermediate also
+        // reaches the pin.
+        assert!(verify_cast_chain(
+            &device,
+            &[intermediate, root_cert],
+            std::slice::from_ref(&CastCert::parse(&root).unwrap()),
+            FIXTURE_NOW
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn pinned_cast_roots_are_the_two_google_roots() {
+        let roots = pinned_cast_roots();
+        assert_eq!(roots.len(), 2);
+        let subjects: Vec<String> = roots
+            .iter()
+            .map(|der| {
+                let cert = CastCert::parse(der).unwrap();
+                assert!(cert.is_ca);
+                assert!(cert.valid_at(FIXTURE_NOW));
+                assert_eq!(cert.signature_algorithm, oid::SHA1_WITH_RSA);
+                String::from_utf8_lossy(cert.subject).into_owned()
+            })
+            .collect();
+        assert!(subjects[0].contains("Cast Root CA"), "{subjects:?}");
+        assert!(subjects[1].contains("Eureka Root CA"), "{subjects:?}");
     }
 
     fn dns_name(labels: &[&str]) -> Vec<u8> {

@@ -15,7 +15,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use opentubex_net::http::UreqTransport;
+use opentubex_net::http::{Transport as HttpTransport, UreqTransport};
+use opentubex_net::innertube::{
+    HttpTransport as InnertubeHttpTransport, Transport as InnertubeTransport,
+};
 use opentubex_net::invidious::{InvidiousClient, SearchSettings};
 use opentubex_storage::datastores::{open_datastore, OpenedDatastore};
 use opentubex_storage::{Doc, DocId};
@@ -37,6 +40,11 @@ struct AppState {
     cast_devices: Arc<Mutex<HashMap<String, DlnaDevice>>>,
     selected_cast_device: Arc<Mutex<Option<String>>>,
     active_cast: Arc<Mutex<Option<CastSlot>>>,
+    /// The one Innertube client version for this run: injected by the
+    /// bridge session (or the env override at startup), read by the
+    /// renderer into its `innertubeClientVersion` setting, and stamped
+    /// onto proxied requests. `None` until injected; never invented.
+    innertube_client_version: Arc<Mutex<Option<String>>>,
     /// Menu zoom factor for the main window (1.0 = actual size).
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     zoom: Mutex<f64>,
@@ -328,6 +336,205 @@ fn invidious_get_blocking(
             .map(|results| serde_json::json!({"results": results})),
     };
     result.map_err(|e| e.to_string())
+}
+
+/// Innertube client versions are dotted numerics (`2.20261223.01.00`
+/// for WEB, `5.20260707` and `2.0` for other clients in `local.js`).
+/// Anything else (letters, spaces, header-breaking characters) is not
+/// a session version and is rejected instead of forwarded.
+fn validate_client_version(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    let segments: Vec<&str> = value.split('.').collect();
+    let valid = value.len() <= 32
+        && (2..=5).contains(&segments.len())
+        && segments.iter().all(|segment| {
+            !segment.is_empty() && segment.len() <= 8 && segment.bytes().all(|b| b.is_ascii_digit())
+        });
+    if valid {
+        Ok(value.to_owned())
+    } else {
+        Err(format!("invalid Innertube client version {value:?}"))
+    }
+}
+
+/// The injected client version, or `null` when the bridge session has
+/// not supplied one yet. The renderer copies this into its
+/// `innertubeClientVersion` setting; without it the local backend
+/// stays off and the Invidious fallback applies, as in `data.rs`.
+#[tauri::command]
+fn innertube_client_version(state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
+    state
+        .innertube_client_version
+        .lock()
+        .map(|slot| slot.clone())
+        .map_err(|e| e.to_string())
+}
+
+/// Bridge injection point: the session that created the Innertube
+/// context (`getContext().client.clientVersion`) stores its version
+/// here once, validated, so renderer and proxy read the same value
+/// instead of each carrying their own copy. Returns the stored value.
+#[tauri::command]
+fn innertube_set_client_version(
+    state: tauri::State<'_, AppState>,
+    version: String,
+) -> Result<String, String> {
+    let version = validate_client_version(&version)?;
+    let mut slot = state
+        .innertube_client_version
+        .lock()
+        .map_err(|e| e.to_string())?;
+    *slot = Some(version.clone());
+    Ok(version)
+}
+
+/// The only host the Innertube proxy may reach. The renderer never
+/// supplies a URL, only an allowlisted endpoint name, so this is not
+/// a general-purpose fetch/SSRF surface.
+const INNERTUBE_HOST: &str = "youtubei.googleapis.com";
+const INNERTUBE_BASE_URL: &str = "https://youtubei.googleapis.com/youtubei/v1";
+const MAX_INNERTUBE_REQUEST_BYTES: usize = 256 * 1024;
+const MAX_INNERTUBE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// `player`/`search`, with or without the leading slash the net crate
+/// spells endpoints with. Everything else is rejected.
+fn innertube_endpoint(endpoint: &str) -> Result<&'static str, String> {
+    match endpoint.trim().trim_start_matches('/') {
+        "player" => Ok("/player"),
+        "search" => Ok("/search"),
+        _ => Err(format!("unsupported Innertube endpoint {endpoint:?}")),
+    }
+}
+
+/// Defense in depth on the constructed URL: https, exactly the
+/// allowlisted host (no userinfo, port, suffix lookalike, or
+/// fragment), and only the two endpoint paths under `/youtubei/v1`.
+fn validate_innertube_url(url: &str) -> Result<(), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("Innertube URL must be https: {url:?}"))?;
+    let (authority, path) = rest
+        .split_once('/')
+        .ok_or_else(|| format!("Innertube URL has no path: {url:?}"))?;
+    if authority != INNERTUBE_HOST {
+        return Err(format!("Innertube host not allowed: {authority:?}"));
+    }
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    if path == "youtubei/v1/player" || path == "youtubei/v1/search" {
+        Ok(())
+    } else {
+        Err(format!("Innertube path not allowed: {path:?}"))
+    }
+}
+
+/// Session API keys are opaque `[A-Za-z0-9_-]`; anything else would
+/// break out of the `key` query parameter the net crate builds.
+fn validate_api_key(api_key: Option<String>) -> Result<Option<String>, String> {
+    match api_key {
+        None => Ok(None),
+        Some(key) if key.trim().is_empty() => Ok(None),
+        Some(key)
+            if key.len() <= 128
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+        {
+            Ok(Some(key))
+        }
+        Some(_) => Err("invalid Innertube API key".to_string()),
+    }
+}
+
+/// Stamps the shell's client version into the request body (the net
+/// transport derives the `X-Youtube-Client-Version` header from the
+/// same field, so body and header cannot disagree). Without an
+/// injected version the body's own version must at least be
+/// well-formed; a request with no version at all is rejected rather
+/// than sent to fail upstream.
+fn stamp_client_version(body: &mut Value, injected: Option<&str>) -> Result<(), String> {
+    let client = body
+        .get_mut("context")
+        .and_then(|context| context.get_mut("client"))
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| "Innertube body needs context.client".to_string())?;
+    match injected {
+        Some(version) => {
+            client.insert(
+                "clientVersion".to_string(),
+                Value::String(version.to_owned()),
+            );
+            Ok(())
+        }
+        None => match client.get("clientVersion").and_then(Value::as_str) {
+            Some(version) => validate_client_version(version).map(|_| ()),
+            None => Err("no Innertube client version injected and body carries none".to_string()),
+        },
+    }
+}
+
+/// Bounds the response before the net transport parses it as JSON.
+/// The inner ureq transport still reads the body into memory first;
+/// this caps what is parsed and handed to the renderer.
+struct LimitedTransport(UreqTransport);
+
+impl HttpTransport for LimitedTransport {
+    fn send(
+        &self,
+        request: &opentubex_net::http::Request,
+    ) -> Result<opentubex_net::http::Response, opentubex_net::http::Error> {
+        validate_innertube_url(&request.url).map_err(opentubex_net::http::Error::Network)?;
+        let response = self.0.send(request)?;
+        if response.body.len() > MAX_INNERTUBE_RESPONSE_BYTES {
+            return Err(opentubex_net::http::Error::Network(format!(
+                "Innertube response over {MAX_INNERTUBE_RESPONSE_BYTES} bytes"
+            )));
+        }
+        Ok(response)
+    }
+}
+
+/// CORS-free Innertube POST for the renderer: `endpoint` is `player`
+/// or `search`, `body` the JSON the web crate built
+/// (`innertube_player_request`/`innertube_search_request`), and the
+/// raw Innertube JSON comes back for the same crate to fold. The
+/// shell owns the host, the client version stamp, and the size caps;
+/// decipher, PO token, and SABR stay bridge work.
+#[tauri::command]
+async fn innertube_fetch(
+    state: tauri::State<'_, AppState>,
+    endpoint: String,
+    body: Value,
+    api_key: Option<String>,
+) -> Result<Value, String> {
+    let endpoint = innertube_endpoint(&endpoint)?;
+    let api_key = validate_api_key(api_key)?;
+    if !body.is_object() {
+        return Err("Innertube body must be a JSON object".to_string());
+    }
+    if body.to_string().len() > MAX_INNERTUBE_REQUEST_BYTES {
+        return Err(format!(
+            "Innertube request over {MAX_INNERTUBE_REQUEST_BYTES} bytes"
+        ));
+    }
+    validate_innertube_url(&format!("{INNERTUBE_BASE_URL}{endpoint}"))?;
+    let injected = state
+        .innertube_client_version
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut body = body;
+        stamp_client_version(&mut body, injected.as_deref())?;
+        let transport = InnertubeHttpTransport::new(LimitedTransport(UreqTransport::new()))
+            .base_url(INNERTUBE_BASE_URL)
+            .api_key(api_key)
+            .timeout(Some(Duration::from_secs(30)));
+        transport
+            .post_json(endpoint, &body)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 const MAX_ACTIVE_DOWNLOADS: usize = 4;
@@ -1610,6 +1817,11 @@ pub fn run() {
                 cast_devices: Arc::new(Mutex::new(HashMap::new())),
                 selected_cast_device: Arc::new(Mutex::new(None)),
                 active_cast: Arc::new(Mutex::new(None)),
+                innertube_client_version: Arc::new(Mutex::new(
+                    std::env::var("OPENTUBEX_INNERTUBE_CLIENT_VERSION")
+                        .ok()
+                        .and_then(|value| validate_client_version(&value).ok()),
+                )),
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 zoom: Mutex::new(1.0),
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1625,6 +1837,9 @@ pub fn run() {
             datastore_upsert,
             datastore_remove,
             invidious_get,
+            innertube_client_version,
+            innertube_set_client_version,
+            innertube_fetch,
             download_start,
             download_list,
             download_cancel,
@@ -1810,5 +2025,85 @@ mod tests {
         assert_eq!(next_zoom(3.0, "zoom-in"), Some(3.0));
         assert_eq!(next_zoom(0.25, "zoom-out"), Some(0.25));
         assert_eq!(next_zoom(1.0, "new-tab"), None);
+    }
+    #[test]
+    fn client_version_format() {
+        for good in [
+            "2.20261223.01.00",
+            "5.20260707",
+            "2.0",
+            " 2.20261223.01.00 ",
+        ] {
+            assert!(validate_client_version(good).is_ok(), "{good}");
+        }
+        assert_eq!(
+            validate_client_version(" 2.20261223.01.00 ").unwrap(),
+            "2.20261223.01.00"
+        );
+        for bad in [
+            "",
+            "mock",
+            "2",
+            "2..1",
+            "2.20261223.01.00.1.2",
+            "2.202612230.01.00",
+            "2.20261223.01.00\r\nX-Evil: 1",
+            "2.2026a223.01.00",
+        ] {
+            assert!(validate_client_version(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn innertube_proxy_allowlists_endpoint_and_host() {
+        assert_eq!(innertube_endpoint("player").unwrap(), "/player");
+        assert_eq!(innertube_endpoint("/search").unwrap(), "/search");
+        for bad in [
+            "",
+            "browse",
+            "player/../search",
+            "https://youtubei.googleapis.com/youtubei/v1/player",
+        ] {
+            assert!(innertube_endpoint(bad).is_err(), "{bad}");
+        }
+        assert!(validate_innertube_url(
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false&alt=json"
+        )
+        .is_ok());
+        for bad in [
+            "http://youtubei.googleapis.com/youtubei/v1/player",
+            "https://youtubei.googleapis.com.evil.example/youtubei/v1/player",
+            "https://youtubei.googleapis.com@evil.example/youtubei/v1/player",
+            "https://youtubei.googleapis.com:8443/youtubei/v1/player",
+            "https://www.youtube.com/youtubei/v1/player",
+            "https://youtubei.googleapis.com/youtubei/v1/browse",
+            "https://youtubei.googleapis.com/youtubei/v1/player/extra",
+        ] {
+            assert!(validate_innertube_url(bad).is_err(), "{bad}");
+        }
+        assert_eq!(validate_api_key(None).unwrap(), None);
+        assert_eq!(validate_api_key(Some("  ".into())).unwrap(), None);
+        assert!(validate_api_key(Some("AIzaSyA-1_2".into())).is_ok());
+        assert!(validate_api_key(Some("key&admin=1".into())).is_err());
+    }
+
+    #[test]
+    fn innertube_stamp_uses_injected_version() {
+        let mut body = serde_json::json!({
+            "context": {"client": {"clientName": "WEB", "clientVersion": "9.9"}}
+        });
+        stamp_client_version(&mut body, Some("2.20261223.01.00")).unwrap();
+        assert_eq!(
+            body["context"]["client"]["clientVersion"],
+            "2.20261223.01.00"
+        );
+        // No injection: a well-formed body version passes, a missing
+        // or malformed one does not.
+        stamp_client_version(&mut body, None).unwrap();
+        let mut missing = serde_json::json!({"context": {"client": {"clientName": "WEB"}}});
+        assert!(stamp_client_version(&mut missing, None).is_err());
+        let mut malformed = serde_json::json!({"context": {"client": {"clientVersion": "mock"}}});
+        assert!(stamp_client_version(&mut malformed, None).is_err());
+        assert!(stamp_client_version(&mut serde_json::json!({}), Some("2.0")).is_err());
     }
 }

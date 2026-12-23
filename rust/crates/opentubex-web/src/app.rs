@@ -62,7 +62,12 @@
 //! say they are unavailable in this shell. Watch also mounts the
 //! JS player bridge into `#player-bridge` (see
 //! `mount_player_bridge`); commands sent before the player attaches
-//! queue and flush in order.
+//! queue and flush in order. In the Tauri shell the current
+//! destination is also persisted as a one-tab session through
+//! `tab_session_load`/`tab_session_save`/`tab_session_clear`
+//! (restored at startup per `startupBehavior`, saved on route
+//! change) and `app-menu` events map to renderer actions; both
+//! are no-ops on the plain web.
 
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -222,6 +227,127 @@ pub fn hash_for_destination(destination: &Destination) -> String {
         Destination::About => "#/about".to_owned(),
         Destination::Downloads => "#/downloads".to_owned(),
         Destination::Unknown(hash) => hash.clone(),
+    }
+}
+
+/// The tab session this renderer persists through the shell's
+/// `tab_session_save`: one tab (`main`) holding the current
+/// destination's hash, because this shell renders a single
+/// destination, not a tab strip yet. `None` for an unknown hash,
+/// which is never worth restoring.
+fn tab_session_value(destination: &Destination) -> Option<Value> {
+    if matches!(destination, Destination::Unknown(_)) {
+        return None;
+    }
+    let title = NAV_ITEMS
+        .iter()
+        .find(|(_, target)| target == destination)
+        .map(|(label, _)| *label)
+        .unwrap_or_default();
+    Some(json!({
+        "tabs": [{
+            "id": "main",
+            "url": hash_for_destination(destination),
+            "title": title,
+            "isPinned": false,
+        }],
+        "activeTabId": "main",
+        "closedTabs": [],
+    }))
+}
+
+/// The destination a saved tab session restores: the active tab's
+/// url (hash or bare route path), falling back to the first
+/// restorable tab when `activeTabId` is stale. Incognito tabs and
+/// urls no route matches (external links, junk) never restore,
+/// matching the shell's own sanitizer.
+fn destination_from_tab_session(session: &Value) -> Option<Destination> {
+    let tabs = session.get("tabs")?.as_array()?;
+    let restorable = |tab: &Value| {
+        let incognito = tab
+            .get("isIncognito")
+            .or_else(|| tab.get("incognito"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if incognito {
+            return None;
+        }
+        match destination_from_hash(tab.get("url")?.as_str()?) {
+            Destination::Unknown(_) => None,
+            destination => Some(destination),
+        }
+    };
+    let active = session.get("activeTabId").and_then(Value::as_str);
+    tabs.iter()
+        .find(|tab| tab.get("id").and_then(Value::as_str) == active)
+        .and_then(restorable)
+        .or_else(|| tabs.iter().find_map(restorable))
+}
+
+/// What startup does with the saved tab session, from the
+/// `startupBehavior` setting (default `loadLastActiveTab`, like
+/// `settingsDefaults.js`). With one rendered tab, the three
+/// restore behaviors collapse to restoring the active tab;
+/// `loadLandingPage` opens Home instead and `emptySession`
+/// clears the saved session without restoring it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupTabAction {
+    Restore,
+    Landing,
+    Clear,
+}
+
+fn startup_tab_action(behavior: Option<&str>) -> StartupTabAction {
+    match behavior {
+        Some("loadLandingPage") => StartupTabAction::Landing,
+        Some("emptySession") => StartupTabAction::Clear,
+        _ => StartupTabAction::Restore,
+    }
+}
+
+/// Whether a restored session may replace the startup
+/// destination: only the empty-hash landing placeholder, never a
+/// hash the window was explicitly opened with.
+fn restore_replaces(initial: &Destination) -> bool {
+    matches!(initial, Destination::Route(Route::Default))
+}
+
+/// A renderer action for one `app-menu` event id from the shell.
+/// Window actions (new window, minimize, zoom, fullscreen,
+/// devtools, close window) run in the shell and are never
+/// emitted; ids with no renderer equivalent yet (incognito tab,
+/// next/previous tab with a single tab, inspect element, GPU
+/// internals) map to `None` and are ignored, not faked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MenuAction {
+    Navigate(Destination),
+    HistoryBack,
+    HistoryForward,
+    Reload,
+    RestoreSession,
+}
+
+fn menu_action(id: &str) -> Option<MenuAction> {
+    let route = |route: Route| Some(MenuAction::Navigate(Destination::Route(route)));
+    match id {
+        // A new or closed sole tab lands on Home, like the
+        // Electron tab service replacing its last tab.
+        "new-tab" | "close-tab" | "navigate-home" => route(Route::Home),
+        "navigate-subscriptions" => route(Route::Subscriptions),
+        "navigate-channels" => route(Route::SubscribedChannels),
+        "navigate-trending" => route(Route::Trending),
+        "navigate-popular" => route(Route::Popular),
+        "navigate-playlists" => route(Route::UserPlaylists),
+        "navigate-history" => route(Route::History),
+        "navigate-downloads" => Some(MenuAction::Navigate(Destination::Downloads)),
+        // Preferences and the profile manager both live on the
+        // settings screen in this shell.
+        "preferences" | "profile-manager" => route(Route::RedirectRoot),
+        "history-back" => Some(MenuAction::HistoryBack),
+        "history-forward" => Some(MenuAction::HistoryForward),
+        "reload-tab" => Some(MenuAction::Reload),
+        "reopen-closed-tab" | "reopen-closed-window" => Some(MenuAction::RestoreSession),
+        _ => None,
     }
 }
 
@@ -661,6 +787,81 @@ fn invoke_shell(
          download or cast engine."
             .to_owned(),
     ));
+}
+
+/// Whether the Tauri shell injected `window.__TAURI__`. The tab
+/// session and app-menu wiring check this first so the plain web
+/// build is a true no-op, not a stream of failed invokes.
+#[cfg(target_arch = "wasm32")]
+fn in_tauri_shell() -> bool {
+    tauri_core().is_some()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn in_tauri_shell() -> bool {
+    false
+}
+
+/// Listens for the shell's `app-menu` events
+/// (`window.__TAURI__.event.listen`, payload is the menu item id)
+/// for the app's lifetime, like the `hashchange` listener. No
+/// shell, no listener.
+#[cfg(target_arch = "wasm32")]
+fn listen_app_menu(handler: impl Fn(String) + 'static) {
+    use wasm_bindgen::JsValue;
+    let Some(event) = leptos::web_sys::window()
+        .map(JsValue::from)
+        .and_then(|window| promise::get(&window, "__TAURI__"))
+        .and_then(|tauri| promise::get(&tauri, "event"))
+        .filter(|event| promise::get(event, "listen").is_some())
+    else {
+        return;
+    };
+    let callback = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: JsValue| {
+        if let Some(id) = promise::get(&event, "payload").and_then(|payload| payload.as_string()) {
+            handler(id);
+        }
+    }) as Box<dyn FnMut(JsValue)>);
+    let _ = promise::call(
+        &event,
+        "listen",
+        &[JsValue::from_str("app-menu"), callback.as_ref().clone()],
+    );
+    // The listener lives as long as the app.
+    callback.forget();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn listen_app_menu(_handler: impl Fn(String) + 'static) {}
+
+/// `window.history.back()` / `forward()` / `location.reload()`
+/// for the menu actions the renderer owns; no-ops off wasm.
+fn history_step(forward: bool) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsValue;
+        if let Some(history) = leptos::web_sys::window()
+            .map(JsValue::from)
+            .and_then(|window| promise::get(&window, "history"))
+        {
+            let _ = promise::call(&history, if forward { "forward" } else { "back" }, &[]);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = forward;
+}
+
+fn reload_page() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsValue;
+        if let Some(location) = leptos::web_sys::window()
+            .map(JsValue::from)
+            .and_then(|window| promise::get(&window, "location"))
+        {
+            let _ = promise::call(&location, "reload", &[]);
+        }
+    }
 }
 
 /// Mounts the JS player bridge for one watch page: loads
@@ -3643,6 +3844,85 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         on_hash_change.forget();
     }
 
+    // Tab session + application menu, shell only: on the plain
+    // web `in_tauri_shell` is false and none of this runs.
+    // Startup loads the saved session and restores its active tab
+    // over the empty-hash placeholder (or clears it / opens Home
+    // per `startupBehavior`); saving waits for that load so the
+    // placeholder route cannot overwrite the saved session first.
+    // After that, every route change saves the one-tab session.
+    let session_ready = RwSignal::new(false);
+    if in_tauri_shell() {
+        let behavior = data
+            .get_untracked()
+            .settings
+            .get("startupBehavior")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        match startup_tab_action(behavior.as_deref()) {
+            StartupTabAction::Clear => invoke_shell(
+                "tab_session_clear",
+                json!({}),
+                Box::new(move |_| session_ready.set(true)),
+            ),
+            StartupTabAction::Landing => {
+                session_ready.set(true);
+                navigate.run(Destination::Route(Route::Home));
+            }
+            StartupTabAction::Restore => {
+                let initial = destination.get_untracked();
+                invoke_shell(
+                    "tab_session_load",
+                    json!({}),
+                    Box::new(move |reply| {
+                        session_ready.set(true);
+                        if restore_replaces(&initial) {
+                            if let Some(target) = reply
+                                .ok()
+                                .and_then(|session| destination_from_tab_session(&session))
+                            {
+                                navigate.run(target);
+                            }
+                        }
+                    }),
+                );
+            }
+        }
+        listen_app_menu(move |id| match menu_action(&id) {
+            Some(MenuAction::Navigate(target)) => navigate.run(target),
+            Some(MenuAction::HistoryBack) => history_step(false),
+            Some(MenuAction::HistoryForward) => history_step(true),
+            Some(MenuAction::Reload) => reload_page(),
+            Some(MenuAction::RestoreSession) => invoke_shell(
+                "tab_session_load",
+                json!({}),
+                Box::new(move |reply| {
+                    if let Some(target) = reply
+                        .ok()
+                        .and_then(|session| destination_from_tab_session(&session))
+                    {
+                        navigate.run(target);
+                    }
+                }),
+            ),
+            None => {}
+        });
+    }
+    Effect::new(move |previous: Option<String>| {
+        let current = destination.get();
+        let hash = hash_for_destination(&current);
+        if session_ready.get() && previous.as_deref() != Some(hash.as_str()) {
+            if let Some(session) = tab_session_value(&current) {
+                invoke_shell(
+                    "tab_session_save",
+                    json!({ "session": session }),
+                    Box::new(|_| {}),
+                );
+            }
+        }
+        hash
+    });
+
     view! {
         <div class="app">
             <nav class="side-nav" aria-label="Main">
@@ -3823,6 +4103,154 @@ mod tests {
             })),
             "#/search/a%20b"
         );
+    }
+
+    #[test]
+    fn tab_session_round_trips_and_rejects_unrestorable_tabs() {
+        let session = tab_session_value(&Destination::Route(Route::Watch { id: "abc".into() }))
+            .expect("watch session");
+        assert_eq!(session["activeTabId"], "main");
+        assert_eq!(session["tabs"][0]["url"], "#/watch/abc");
+        assert_eq!(
+            destination_from_tab_session(&session),
+            Some(Destination::Route(Route::Watch { id: "abc".into() }))
+        );
+        // Nav destinations carry their label as the tab title.
+        let session = tab_session_value(&Destination::Downloads).expect("downloads session");
+        assert_eq!(session["tabs"][0]["title"], "Downloads");
+        assert_eq!(
+            destination_from_tab_session(&session),
+            Some(Destination::Downloads)
+        );
+        // An unknown hash is never saved.
+        assert_eq!(
+            tab_session_value(&Destination::Unknown("#/nope".into())),
+            None
+        );
+        // Bare route paths restore; a stale active id falls back
+        // to the first restorable tab, skipping incognito and
+        // external urls.
+        let session = json!({
+            "tabs": [
+                { "id": "secret", "url": "#/history", "isIncognito": true },
+                { "id": "ext", "url": "https://example.com/watch" },
+                { "id": "a", "url": "/subscriptions" },
+            ],
+            "activeTabId": "gone",
+            "closedTabs": [],
+        });
+        assert_eq!(
+            destination_from_tab_session(&session),
+            Some(Destination::Route(Route::Subscriptions))
+        );
+        // The active tab wins when it is restorable.
+        let session = json!({
+            "tabs": [
+                { "id": "a", "url": "#/trending" },
+                { "id": "b", "url": "#/popular" },
+            ],
+            "activeTabId": "b",
+        });
+        assert_eq!(
+            destination_from_tab_session(&session),
+            Some(Destination::Route(Route::Popular))
+        );
+        for bad in [
+            json!(null),
+            json!({}),
+            json!({ "tabs": [] }),
+            json!({ "tabs": [{ "id": "x", "url": "#/nope" }] }),
+            json!({ "tabs": [{ "id": "x" }] }),
+        ] {
+            assert_eq!(destination_from_tab_session(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn startup_behavior_and_restore_gate() {
+        for behavior in [
+            None,
+            Some("loadAllTabs"),
+            Some("restoreTabLoadState"),
+            Some("loadLastActiveTab"),
+            Some("bogus"),
+        ] {
+            assert_eq!(startup_tab_action(behavior), StartupTabAction::Restore);
+        }
+        assert_eq!(
+            startup_tab_action(Some("loadLandingPage")),
+            StartupTabAction::Landing
+        );
+        assert_eq!(
+            startup_tab_action(Some("emptySession")),
+            StartupTabAction::Clear
+        );
+        // Only the empty-hash placeholder is replaced by a restore.
+        assert!(restore_replaces(&Destination::Route(Route::Default)));
+        assert!(!restore_replaces(&Destination::Route(Route::Home)));
+        assert!(!restore_replaces(&Destination::Route(Route::Watch {
+            id: "abc".into()
+        })));
+    }
+
+    #[test]
+    fn menu_ids_map_to_renderer_actions() {
+        let nav = |route: Route| Some(MenuAction::Navigate(Destination::Route(route)));
+        assert_eq!(menu_action("navigate-home"), nav(Route::Home));
+        assert_eq!(menu_action("new-tab"), nav(Route::Home));
+        assert_eq!(menu_action("close-tab"), nav(Route::Home));
+        assert_eq!(
+            menu_action("navigate-subscriptions"),
+            nav(Route::Subscriptions)
+        );
+        assert_eq!(
+            menu_action("navigate-channels"),
+            nav(Route::SubscribedChannels)
+        );
+        assert_eq!(menu_action("navigate-trending"), nav(Route::Trending));
+        assert_eq!(menu_action("navigate-popular"), nav(Route::Popular));
+        assert_eq!(menu_action("navigate-playlists"), nav(Route::UserPlaylists));
+        assert_eq!(menu_action("navigate-history"), nav(Route::History));
+        assert_eq!(
+            menu_action("navigate-downloads"),
+            Some(MenuAction::Navigate(Destination::Downloads))
+        );
+        assert_eq!(menu_action("preferences"), nav(Route::RedirectRoot));
+        assert_eq!(menu_action("profile-manager"), nav(Route::RedirectRoot));
+        assert_eq!(menu_action("history-back"), Some(MenuAction::HistoryBack));
+        assert_eq!(
+            menu_action("history-forward"),
+            Some(MenuAction::HistoryForward)
+        );
+        assert_eq!(menu_action("reload-tab"), Some(MenuAction::Reload));
+        assert_eq!(
+            menu_action("reopen-closed-tab"),
+            Some(MenuAction::RestoreSession)
+        );
+        assert_eq!(
+            menu_action("reopen-closed-window"),
+            Some(MenuAction::RestoreSession)
+        );
+        // Shell-handled and not-yet-renderable ids are ignored.
+        for id in [
+            "new-window",
+            "minimize",
+            "close-window",
+            "toggle-fullscreen",
+            "toggle-devtools",
+            "zoom-in",
+            "zoom-out",
+            "zoom-reset",
+            "new-incognito-tab",
+            "next-tab",
+            "previous-tab",
+            "inspect-element",
+            "gpu-internals",
+            "bogus",
+            "",
+        ] {
+            assert_eq!(menu_action(id), None, "{id}");
+        }
     }
 
     #[test]

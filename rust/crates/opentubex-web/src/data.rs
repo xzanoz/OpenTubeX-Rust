@@ -1353,10 +1353,13 @@ fn decode_entities(text: &str) -> String {
 // shape is spelled here and there), and raw Innertube answers folded
 // into the Invidious-shaped documents the screens already read, so a
 // route renders the same whichever backend answered. Session values
-// (client version, visitor data, API key, PO token) come from the JS
-// bridge session; nothing here invents them. Decipher, PO-token
-// minting and SABR stay bridge work: the player document reports the
-// route instead of hiding it.
+// (visitor data, API key, PO token) come from the JS bridge session;
+// nothing here invents them. The client version is the one value
+// with a pinned fallback ([`innertube_client_version`]), matching
+// youtubei.js, which ships a `Constants.CLIENTS.WEB.VERSION` and
+// only replaces it when a retrieved session says otherwise.
+// Decipher, PO-token minting and SABR stay bridge work: the player
+// document reports the route instead of hiding it.
 
 /// One data backend: the local Innertube API, or the
 /// Invidious-compatible API of an instance/Yattee server.
@@ -1390,6 +1393,44 @@ pub fn api_order(data: &AppData, supports_local: bool) -> Vec<Backend> {
     } else {
         order[..1].to_vec()
     }
+}
+
+/// Pinned fallback client version: `Constants.CLIENTS.WEB.VERSION`
+/// of youtubei.js 18.3.0, the version `package.json` pins
+/// (`^18.3.0`). Bump it with the youtubei.js dependency, the same
+/// place the JS side gets its default from.
+pub const PINNED_INNERTUBE_CLIENT_VERSION: &str = "2.20260623.01.00";
+
+/// A client version the renderer may put on the wire, or `None`:
+/// trimmed, two to five dot-separated numeric segments
+/// (`2.20260623.01.00` for WEB, `21.03.36` for ANDROID, `2.0` for
+/// the playlist-write client). Anything else is rejected whole, so
+/// a carrier value can never smuggle whitespace or a second header
+/// into `X-Youtube-Client-Version`.
+fn valid_innertube_client_version(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let segments: Vec<&str> = value.split('.').collect();
+    let valid = value.len() <= 32
+        && (2..=5).contains(&segments.len())
+        && segments.iter().all(|segment| {
+            !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit())
+        });
+    valid.then_some(value)
+}
+
+/// The one source of truth for the Innertube client version, in
+/// priority order: the `innertubeClientVersion` setting, then the
+/// version the shell/bridge injected from its session
+/// (`getContext()` in `local.js`), then
+/// [`PINNED_INNERTUBE_CLIENT_VERSION`]. Each candidate must pass
+/// [`valid_innertube_client_version`]; an absent or invalid one
+/// falls through to the next source instead of reaching a request.
+pub fn innertube_client_version(setting: Option<&str>, injected: Option<&str>) -> String {
+    setting
+        .and_then(valid_innertube_client_version)
+        .or_else(|| injected.and_then(valid_innertube_client_version))
+        .unwrap_or(PINNED_INNERTUBE_CLIENT_VERSION)
+        .to_owned()
 }
 
 /// Session values from the bridge-created Innertube session
@@ -1437,12 +1478,13 @@ fn innertube_request(context: &InnertubeContext, endpoint: &str, body: Value) ->
     if let Some(name_id) = name_id {
         headers.push(("X-Youtube-Client-Name".to_owned(), name_id));
     }
-    if !context.client_version.is_empty() {
-        headers.push((
-            "X-Youtube-Client-Version".to_owned(),
-            context.client_version.clone(),
-        ));
-    }
+    // The context field is the injected session value; resolving it
+    // here means an empty or invalid carrier still sends the
+    // pinned version instead of no header at all.
+    headers.push((
+        "X-Youtube-Client-Version".to_owned(),
+        innertube_client_version(None, Some(&context.client_version)),
+    ));
     if let Some(visitor) = &context.visitor_data {
         headers.push(("X-Goog-Visitor-Id".to_owned(), visitor.clone()));
     }
@@ -1457,7 +1499,10 @@ fn innertube_context_json(context: &InnertubeContext) -> Value {
     );
     client.insert(
         "clientVersion".into(),
-        Value::String(context.client_version.clone()),
+        Value::String(innertube_client_version(
+            None,
+            Some(&context.client_version),
+        )),
     );
     client.insert("hl".into(), Value::String(context.hl.clone()));
     client.insert("gl".into(), Value::String(context.gl.clone()));
@@ -1540,28 +1585,29 @@ pub fn innertube_request_for_route(
     }
 }
 
-/// The Innertube session the shell/bridge injected into the
-/// settings carrier (`innertubeClientVersion` and friends), or
-/// `None` when it injected none. The client version is the gate:
-/// it is a session value (`getContext()` in `local.js`), never
-/// invented here, so without it the local backend does not exist
-/// for this build and [`route_backend_plan`] falls back to
-/// Invidious exactly like a build without the local API. Client
-/// name, `hl`, and `gl` default to the youtubei.js session
-/// defaults (`WEB`, `en`, `US`); visitor data and the API key
-/// stay absent unless the session supplied them.
+/// The Innertube session from the settings carrier
+/// (`innertubeClientVersion` and friends). Always `Some`: the
+/// client version resolves through [`innertube_client_version`]
+/// (setting, then the pinned youtubei.js default), so the local
+/// backend exists even before the shell/bridge injects a session,
+/// exactly like youtubei.js starting from its `Constants`. A
+/// shell/bridge that holds a live session version passes it to
+/// [`innertube_client_version`] as the injected source when it
+/// builds its context. Client name, `hl`, and `gl` default to
+/// the youtubei.js session defaults (`WEB`, `en`, `US`); visitor
+/// data and the API key stay absent unless the session supplied
+/// them.
 pub fn innertube_context_from_settings(data: &AppData) -> Option<InnertubeContext> {
-    let client_version = data.setting_str("innertubeClientVersion", "").trim();
-    if client_version.is_empty() {
-        return None;
-    }
     let optional = |key: &str| {
         let value = data.setting_str(key, "").trim();
         (!value.is_empty()).then(|| value.to_owned())
     };
     Some(InnertubeContext {
         client_name: optional("innertubeClientName").unwrap_or_else(|| "WEB".to_owned()),
-        client_version: client_version.to_owned(),
+        client_version: innertube_client_version(
+            Some(data.setting_str("innertubeClientVersion", "")),
+            None,
+        ),
         hl: optional("innertubeHl").unwrap_or_else(|| "en".to_owned()),
         gl: optional("innertubeGl").unwrap_or_else(|| "US".to_owned()),
         visitor_data: optional("innertubeVisitorData"),
@@ -1572,13 +1618,13 @@ pub fn innertube_context_from_settings(data: &AppData) -> Option<InnertubeContex
 
 /// Backends to try for one route, in order: [`api_order`] with
 /// the local API supported only where it can actually answer —
-/// a session was injected ([`innertube_context_from_settings`])
-/// and the route is one [`innertube_request_for_route`] builds a
-/// request for (watch, search). Every other route keeps the
+/// the route is one [`innertube_request_for_route`] builds a
+/// request for (watch, search); the client version always
+/// resolves ([`innertube_client_version`]), so no injected
+/// session is required first. Every other route keeps the
 /// Invidious path, whatever the preference says.
 pub fn route_backend_plan(data: &AppData, route: &Route) -> Vec<Backend> {
-    let supports_local = innertube_context_from_settings(data).is_some()
-        && matches!(route, Route::Watch { .. } | Route::Search { .. });
+    let supports_local = matches!(route, Route::Watch { .. } | Route::Search { .. });
     api_order(data, supports_local)
 }
 
@@ -2956,18 +3002,74 @@ mod tests {
     }
 
     #[test]
-    fn innertube_context_and_plan_need_an_injected_session() {
+    fn innertube_client_version_resolves_setting_then_injected_then_pinned() {
+        // Setting beats injection beats the pinned default.
+        assert_eq!(
+            innertube_client_version(Some("2.20261223.01.00"), Some("2.20261222.00.00")),
+            "2.20261223.01.00"
+        );
+        assert_eq!(
+            innertube_client_version(None, Some("2.20261222.00.00")),
+            "2.20261222.00.00"
+        );
+        assert_eq!(
+            innertube_client_version(None, None),
+            PINNED_INNERTUBE_CLIENT_VERSION
+        );
+        // Surrounding whitespace from a carrier is trimmed; other
+        // clients' shapes pass too.
+        assert_eq!(
+            innertube_client_version(Some(" 21.03.36 "), None),
+            "21.03.36"
+        );
+        assert_eq!(innertube_client_version(Some("2.0"), None), "2.0");
+        // Invalid candidates fall through instead of reaching a
+        // request: empty, non-numeric, header injection, and
+        // segment counts outside the client shapes.
+        for invalid in [
+            "",
+            "   ",
+            "latest",
+            "2.20261223.01.00\r\nX-Injected: 1",
+            "2",
+            "2.2026.12.23.01.00",
+            "2..00",
+            "v2.20261223",
+        ] {
+            assert_eq!(
+                innertube_client_version(Some(invalid), None),
+                PINNED_INNERTUBE_CLIENT_VERSION,
+                "{invalid:?}"
+            );
+        }
+        // An invalid setting does not block a valid injection.
+        assert_eq!(
+            innertube_client_version(Some("latest"), Some("1.20250219.01.00")),
+            "1.20250219.01.00"
+        );
+    }
+
+    #[test]
+    fn innertube_context_and_plan_use_the_pinned_version_without_a_session() {
         let watch = Route::Watch { id: "v1".into() };
         let search = Route::Search {
             query: "lofi".into(),
         };
         let mut data = AppData::default();
-        // No session injected: no context, and watch/search keep
-        // the Invidious path even though the JS default preference
-        // is local.
-        assert_eq!(innertube_context_from_settings(&data), None);
-        assert_eq!(route_backend_plan(&data, &watch), [Backend::Invidious]);
-        assert_eq!(route_backend_plan(&data, &search), [Backend::Invidious]);
+        // No session injected: the pinned youtubei.js version
+        // still builds a context, and watch/search plan the local
+        // backend first, the JS default preference.
+        let context = innertube_context_from_settings(&data).unwrap();
+        assert_eq!(context.client_version, PINNED_INNERTUBE_CLIENT_VERSION);
+        assert_eq!(context.visitor_data, None);
+        assert_eq!(route_backend_plan(&data, &watch), [Backend::Local]);
+        assert_eq!(route_backend_plan(&data, &search), [Backend::Local]);
+        // An invalid carrier value resolves to the pinned version
+        // instead of reaching a request.
+        data.settings
+            .insert("innertubeClientVersion".into(), json!("latest"));
+        let context = innertube_context_from_settings(&data).unwrap();
+        assert_eq!(context.client_version, PINNED_INNERTUBE_CLIENT_VERSION);
 
         data.settings
             .insert("innertubeClientVersion".into(), json!("2.20261223.01.00"));
@@ -2975,6 +3077,7 @@ mod tests {
             .insert("innertubeVisitorData".into(), json!("visitor-1"));
         let context = innertube_context_from_settings(&data).unwrap();
         assert_eq!(context.client_name, "WEB");
+        assert_eq!(context.client_version, "2.20261223.01.00");
         assert_eq!(context.hl, "en");
         assert_eq!(context.visitor_data.as_deref(), Some("visitor-1"));
         assert_eq!(context.api_key, None);
@@ -3017,8 +3120,37 @@ mod tests {
         assert!(player
             .headers
             .contains(&("X-Goog-Visitor-Id".into(), "visitor-1".into())));
+        assert!(player
+            .headers
+            .contains(&("X-Youtube-Client-Version".into(), "2.20261223.00.00".into())));
         assert_eq!(player.body["videoId"], "v1");
         assert_eq!(player.body["context"]["client"]["clientName"], "WEB");
+        assert_eq!(
+            player.body["context"]["client"]["clientVersion"],
+            "2.20261223.00.00"
+        );
+
+        // A context whose carrier never filled the version (or
+        // filled it with junk) sends the pinned version in both
+        // the header and the body, on player and search alike.
+        for carrier in ["", "latest"] {
+            let mut bare = innertube_context();
+            bare.client_version = carrier.into();
+            let player = innertube_player_request(&bare, "v1", None, None);
+            assert!(player.headers.contains(&(
+                "X-Youtube-Client-Version".into(),
+                PINNED_INNERTUBE_CLIENT_VERSION.into()
+            )));
+            assert_eq!(
+                player.body["context"]["client"]["clientVersion"],
+                PINNED_INNERTUBE_CLIENT_VERSION
+            );
+            let search = innertube_search_request(&bare, "lofi", None, None).unwrap();
+            assert_eq!(
+                search.body["context"]["client"]["clientVersion"],
+                PINNED_INNERTUBE_CLIENT_VERSION
+            );
+        }
         assert_eq!(
             player.body["serviceIntegrityDimensions"]["poToken"],
             "token-1"

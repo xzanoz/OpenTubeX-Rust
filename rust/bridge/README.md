@@ -354,10 +354,36 @@ For a Rust consumer, `node rust/bridge/youtubei-harness.mjs --json`
 (add `--po` for the mint attempt) prints the same summary as one line
 and nothing else: `schemaVersion: 1`, `kind:
 "opentubex-youtubei-harness"`, `anonymous: true`, the raw `steps`,
-and a derived `verdict` (`videoOk`, `playability`, `streamingMode`,
-`formatsWithUrl`, `formatsWithSignatureCipher`,
-`serverAbrStreamingUrlPresent`, `searchOk`, and `poToken`
-`attempted`/`ok`/`windowStub`). When a token was minted and fed
+and a derived `verdict` (`videoOk`, `playability`,
+`innertubeClientVersion`, `streamingMode`, `formatsWithUrl`,
+`formatsWithSignatureCipher`, `serverAbrStreamingUrlPresent`,
+`searchOk`, and `poToken` `attempted`/`ok`/`windowStub`).
+`serverAbrStreamingUrlPresent` is the SABR route answer: whether a
+`serverAbrStreamingUrl` came back (with `streamingMode` saying
+whether that was the only route); the URL itself is never printed.
+
+The Innertube WEB client version can be pinned per run with
+`--client-version <version>` (or `--client-version=<version>`),
+which wins over the `INNERTUBE_CLIENT_VERSION` env var; unset means
+the youtubei.js library default. youtubei.js 18.3.0 exposes no
+session option for this, so the harness writes the requested version
+into each session's `context.client.clientVersion` right after
+`createExtractor` returns and before any extractor call; that is the
+value youtubei.js reads per request for the WEB client (request body
+context and the `X-Youtube-Client-Version` header; only non-WEB
+clients get overwritten from library constants, and the harness
+never selects one). Session bootstrap inside `Innertube.create`
+(local generation, and player-script retrieval on the with-player
+steps) still runs under the library default. Injection failure
+fails the step instead of silently measuring the default. The
+verdict reports it as `innertubeClientVersion: { requested, source,
+used }`, where `source` is `arg`, `env`, or `library-default`,
+`requested` is null for the default, and `used` is read back from
+the session context after injection (null when no session was
+created); each extractor step also carries its own `clientVersion`.
+`--help` prints usage and `--dry-run` prints the resolved config as
+JSON; neither loads a library or touches the network. Unknown
+options and malformed versions exit 2 instead of running. When a token was minted and fed
 back, `poToken.feedback` carries the same `streamingMode`/counts
 measured on that answer (step `extractor-with-po-token`), so a
 consumer reads the with-token result without re-deriving it; the

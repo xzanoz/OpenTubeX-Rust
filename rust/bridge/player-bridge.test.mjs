@@ -14,9 +14,10 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  BridgeError, OpenTubeXBridge, SABR_MANIFEST_MIME_TYPE, attachPlayer,
-  createExtractor, createPlayer, discardAttestation, emitEvent,
-  mintFromAttestation, mintPoToken, onEvent, poTokenValidForSecs, send
+  BridgeError, OpenTubeXBridge, SABR_MANIFEST_MIME_TYPE, SabrManifestParser,
+  attachPlayer, createExtractor, createPlayer, createSabrSchemePlugin,
+  discardAttestation, emitEvent, mintFromAttestation, mintPoToken, onEvent,
+  poTokenValidForSecs, send, setupSabr
 } from './player-bridge.js'
 
 function mockLibrary({ poHook, createError, basicInfoError } = {}) {
@@ -268,7 +269,8 @@ const SHAKA_URL = 'data:text/javascript,export default undefined'
 function mockShaka({ loadError, attachError, engineError } = {}) {
   const calls = {
     load: [], selectText: [], selectVariant: [], configure: [], filters: [],
-    instances: 0, destroyCount: 0, lastPlayer: null
+    instances: 0, destroyCount: 0, lastPlayer: null,
+    parsers: new Map(), schemes: new Map(), unregistered: []
   }
   class Player extends EventTarget {
     constructor() { super(); calls.instances++; calls.lastPlayer = this }
@@ -315,7 +317,35 @@ function mockShaka({ loadError, attachError, engineError } = {}) {
     retryStreaming() {}
     goToLive() {}
   }
-  return { shaka: { Player, polyfill: { installAll() {} } }, calls }
+  const shaka = {
+    Player,
+    polyfill: { installAll() {} },
+    media: {
+      ManifestParser: {
+        registerParserByMime: (mime, factory) => calls.parsers.set(mime, factory),
+        unregisterParserByMime: mime => {
+          calls.unregistered.push(['parser', mime])
+          calls.parsers.delete(mime)
+        }
+      }
+    },
+    net: {
+      NetworkingEngine: {
+        RequestType: { MANIFEST: 0, SEGMENT: 1 },
+        registerScheme: (scheme, plugin) => calls.schemes.set(scheme, plugin),
+        unregisterScheme: scheme => {
+          calls.unregistered.push(['scheme', scheme])
+          calls.schemes.delete(scheme)
+        }
+      }
+    },
+    util: {
+      AbortableOperation: class {
+        constructor(promise, abort) { this.promise = promise; this.abort = abort }
+      }
+    }
+  }
+  return { shaka, calls }
 }
 
 function fakeVideo() {
@@ -731,14 +761,139 @@ test('loadSabr: data URI manifest, host setup, cleanup lifecycle', async () => {
   }, {
     sabrSetup: data => ({ cleanup: () => cleanups.push(data.scheme) })
   })
-  // sabrData without a host setup is refused, not silently unregistered.
+  // No sabrData: host registered parser+scheme itself, bridge just loads.
   await withMockPlayer({}, async ({ player }) => {
-    await rejectsWithCode(
-      player.loadSabr(manifest, { sabrData }), 'player/invalid-argument')
-    // No sabrData: host registered parser+scheme itself, bridge just loads.
     await player.loadSabr(manifest)
     await player.destroy()
   })
+})
+
+// Bridge-hosted SABR: without a legacy sabrSetup the bridge registers
+// the manifest parser and segment scheme itself, forwards segment
+// requests to the host/Rust callback with the bridge config's
+// innertubeClientVersion injected, and fails honestly
+// (player/sabr-unsupported) when no callback was supplied. Mock Shaka
+// only: no real SABR session or YouTube playback is proven here.
+test('loadSabr hosted: registration, segment forwarding, client version, cleanup', async () => {
+  const manifest = {
+    scheme: 'sabr0', duration: 60,
+    formats: [{ itag: 248, mimeType: 'video/webm', bitrate: 2500000 }],
+    captions: []
+  }
+  const sabrData = {
+    scheme: 'sabr0', url: 'https://example.invalid/sabr?cpn=mock-cpn',
+    poToken: 'mock-token', ustreamerConfig: 'mock-ustreamer-config',
+    clientInfo: { clientName: 1 }
+  }
+  const segmentRequests = []
+  const parsedManifests = []
+  await withMockPlayer({}, async ({ player, calls }) => {
+    attachPlayer(player)
+    try {
+      await send(JSON.stringify({
+        type: 'loadSabr', manifest, sabrData, startTime: 2, autoplay: true
+      }))
+      // Parser by MIME type and scheme plugin registered by the bridge;
+      // the config carrier key never reaches Shaka configure().
+      assert.equal(typeof calls.parsers.get(SABR_MANIFEST_MIME_TYPE), 'function')
+      assert.equal(typeof calls.schemes.get('sabr0'), 'function')
+      assert.deepEqual(calls.configure, [[{ abr: { enabled: true } }]])
+      // The hosted parser delegates manifest building to the callback.
+      const parser = calls.parsers.get(SABR_MANIFEST_MIME_TYPE)()
+      assert.ok(parser instanceof SabrManifestParser)
+      parser.configure({ retryParameters: { maxAttempts: 2 } })
+      const built = await parser.start(
+        `data:${SABR_MANIFEST_MIME_TYPE},${encodeURIComponent(JSON.stringify(manifest))}`,
+        {})
+      assert.deepEqual(built, { builtFrom: 'sabr0' })
+      assert.deepEqual(parsedManifests, [manifest])
+      await parser.stop()
+      // Segment request forwarded plain, client version injected into
+      // clientInfo, the request field and the header; bytes come back
+      // as a Shaka response.
+      const operation = calls.schemes.get('sabr0')(
+        'sabr0://video?formatId=248-0-', { method: 'GET', headers: {} }, 1, () => {})
+      const response = await operation.promise
+      assert.equal(segmentRequests.length, 1)
+      const forwarded = segmentRequests[0]
+      assert.equal(forwarded.scheme, 'sabr0')
+      assert.equal(forwarded.url, sabrData.url)
+      assert.equal(forwarded.innertubeClientVersion, '2.20261223.01.00')
+      assert.deepEqual(forwarded.clientInfo,
+        { clientName: 1, clientVersion: '2.20261223.01.00' })
+      assert.equal(forwarded.headers['X-Youtube-Client-Version'], '2.20261223.01.00')
+      assert.equal(forwarded.poToken, 'mock-token')
+      assert.equal(response.uri, 'sabr0://video?formatId=248-0-')
+      assert.deepEqual([...new Uint8Array(response.data)], [1, 2, 3])
+      // Plain load unregisters scheme and parser.
+      await player.load('https://example.invalid/m.mpd')
+      assert.deepEqual(calls.unregistered,
+        [['scheme', 'sabr0'], ['parser', SABR_MANIFEST_MIME_TYPE]])
+      assert.equal(calls.schemes.size, 0)
+      assert.equal(calls.parsers.size, 0)
+      await player.destroy()
+    } finally {
+      attachPlayer(null)
+    }
+  }, {
+    config: { innertubeClientVersion: '2.20261223.01.00', abr: { enabled: true } },
+    sabrSegmentRequest: async request => {
+      segmentRequests.push(request)
+      return { data: new Uint8Array([1, 2, 3]) }
+    },
+    parseSabrManifest: async manifestData => {
+      parsedManifests.push(manifestData)
+      return { builtFrom: manifestData.scheme }
+    }
+  })
+
+  // No callbacks at all: registration still happens, but the parser
+  // and the scheme plugin reject sabr-unsupported instead of faking a
+  // manifest or an empty segment; unload cleans the registration up.
+  await withMockPlayer({}, async ({ player, calls }) => {
+    await player.loadSabr(manifest, { sabrData })
+    const parser = calls.parsers.get(SABR_MANIFEST_MIME_TYPE)()
+    await rejectsWithCode(
+      parser.start(`data:${SABR_MANIFEST_MIME_TYPE},%7B%7D`, {}),
+      'player/sabr-unsupported')
+    await rejectsWithCode(
+      calls.schemes.get('sabr0')('sabr0://video', {}, 1).promise,
+      'player/sabr-unsupported')
+    await player.unload()
+    assert.deepEqual(calls.unregistered,
+      [['scheme', 'sabr0'], ['parser', SABR_MANIFEST_MIME_TYPE]])
+    await player.destroy()
+  })
+
+  // Standalone setupSabr + createSabrSchemePlugin, per-load version
+  // winning over sabrData's, abort reaching the callback signal.
+  const { shaka, calls } = mockShaka()
+  const hosted = setupSabr(shaka, sabrData, {
+    innertubeClientVersion: '9.9.9',
+    segmentRequest: (request, { signal }) => new Promise((_resolve, reject) => {
+      assert.equal(request.innertubeClientVersion, '9.9.9')
+      signal.addEventListener('abort', () => reject(new Error('host aborted')))
+    })
+  })
+  assert.equal(hosted.sabrData.clientInfo.clientVersion, '9.9.9')
+  const operation = calls.schemes.get('sabr0')('sabr0://audio', {}, 1)
+  operation.abort()
+  await rejectsWithCode(operation.promise, 'player/operation-failed')
+  hosted.cleanup()
+  hosted.cleanup() // idempotent
+  assert.deepEqual(calls.unregistered,
+    [['scheme', 'sabr0'], ['parser', SABR_MANIFEST_MIME_TYPE]])
+  // A shaka build without the registration calls fails coded, and a
+  // segment callback returning nothing is unsupported, not empty data.
+  assert.throws(() => setupSabr({ Player: class {} }, sabrData),
+    error => error.code === 'player/library-invalid')
+  const emptyPlugin = createSabrSchemePlugin(sabrData, {
+    segmentRequest: async () => null
+  })
+  await rejectsWithCode(emptyPlugin('sabr0://video', {}, 1).promise,
+    'player/sabr-unsupported')
+  assert.equal(OpenTubeXBridge.setupSabr, setupSabr)
+  assert.equal(OpenTubeXBridge.SabrManifestParser, SabrManifestParser)
 })
 
 test('emitEvent: type cannot be overridden by detail', () => {
@@ -904,6 +1059,9 @@ test('harness --json: single-line versioned summary, SABR-only verdict', () => {
     assert.deepEqual(summary.verdict, {
       videoOk: true,
       playability: 'OK',
+      innertubeClientVersion: {
+        requested: null, source: 'library-default', used: 'mock'
+      },
       streamingMode: 'sabr-only',
       formatsWithUrl: 0,
       formatsWithSignatureCipher: 0,

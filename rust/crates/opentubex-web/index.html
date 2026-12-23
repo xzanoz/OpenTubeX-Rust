@@ -10,11 +10,23 @@
        NOTE: build-dist.sh generates dist/index.html itself and does not copy
        this meta; the shell is covered by the Tauri header CSP. -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval' 'unsafe-inline'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' https: data: blob: http://localhost:* http://127.0.0.1:*; media-src 'self' https: blob: http://localhost:* http://127.0.0.1:*; connect-src 'self' https: ipc: http://ipc.localhost http://localhost:* http://127.0.0.1:*; font-src 'self'; worker-src 'self' blob:; frame-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- viewport-fit=cover so env(safe-area-inset-*) in styles.css is
+       non-zero on notched phones. Keep this meta and the CSP above in
+       sync with the dist/index.html heredoc in build-dist.sh;
+       `build-dist.sh --verify` fails hard when they drift. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>OpenTubeX</title>
   <link data-trunk rel="css" href="styles.css"/>
   <link data-trunk rel="copy-dir" href="../../../static"/>
   <link data-trunk rel="copy-file" href="../../bridge/player-bridge.js"/>
+  <!-- No static player mount and no Shaka copy here on purpose: Leptos
+       mounts to <body> and WatchShell creates #player-bridge at
+       runtime, and Trunk copy-file cannot rename the patched
+       shaka-player.ui-es2021.js to the ./shaka-player.js the app
+       loads. After a Trunk build run `./build-dist.sh --shaka-only`
+       (CI does), then `./build-dist.sh --verify` before the browser
+       gate; verify fails hard if bridge, Shaka, locales, the bundled
+       instance list, or any index/CSS/JS reference is missing. -->
   <link data-trunk rel="rust" data-wasm-opt="z">
 </head>
 <body></body>

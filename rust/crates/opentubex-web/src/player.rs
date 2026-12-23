@@ -28,6 +28,16 @@
 //! rules, so the host can resync after `createPlayer` resolves or
 //! whenever it polls, without the bridge merging state into events.
 //!
+//! Playback sources come from [`playback_source_from_innertube`]: an
+//! Innertube `/player` document (raw, youtubei.js-parsed, or the
+//! normalized watch document) becomes a SABR manifest source for the
+//! bridge's `loadSabr` command when it carries a host-ful
+//! `serverAbrStreamingUrl` plus adaptive formats with their segment
+//! ranges, a direct/manifest URL fallback when it does not, and an
+//! honest error when neither can play (no host in the SABR URL, no
+//! host `sabrSetup`, unplayable, or no streams at all). The chosen
+//! source is kept on [`Player::source`].
+//!
 //! Commands and events serialize to plain JSON objects
 //! (`{"type":"seek","seconds":12.5}`) with `serde_json`, the same
 //! document style the screens parse, so no extra dependency is needed.
@@ -244,6 +254,17 @@ pub enum BridgeCommand {
         start_time: f64,
         autoplay: bool,
     },
+    /// SABR load: `manifest` is the plain JSON manifest the bridge
+    /// hands Shaka as a `data:application/sabr+json` URI, `sabr_data`
+    /// the `{scheme, url, ...}` stream data its scheme plugin needs
+    /// (the bridge's `loadSabr` command; schemes must match).
+    LoadSabr {
+        video_id: String,
+        manifest: Value,
+        sabr_data: Value,
+        start_time: f64,
+        autoplay: bool,
+    },
     Play,
     Pause,
     Seek {
@@ -282,6 +303,17 @@ impl BridgeCommand {
                 "manifestSrc": manifest_src, "startTime": start_time,
                 "autoplay": autoplay,
             }),
+            Self::LoadSabr {
+                video_id,
+                manifest,
+                sabr_data,
+                start_time,
+                autoplay,
+            } => json!({
+                "type": "loadSabr", "videoId": video_id,
+                "manifest": manifest, "sabrData": sabr_data,
+                "startTime": start_time, "autoplay": autoplay,
+            }),
             Self::Play => json!({ "type": "play" }),
             Self::Pause => json!({ "type": "pause" }),
             Self::Seek { seconds } => json!({ "type": "seek", "seconds": seconds }),
@@ -310,6 +342,13 @@ impl BridgeCommand {
                     .get("manifestSrc")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                start_time: number(doc, "startTime").unwrap_or(0.0),
+                autoplay: flag(doc, "autoplay"),
+            },
+            "loadSabr" => Self::LoadSabr {
+                video_id: text(doc, &["videoId"]),
+                manifest: doc.get("manifest")?.clone(),
+                sabr_data: doc.get("sabrData").cloned().unwrap_or(Value::Null),
                 start_time: number(doc, "startTime").unwrap_or(0.0),
                 autoplay: flag(doc, "autoplay"),
             },
@@ -411,7 +450,7 @@ impl BridgeHost {
     fn enqueue(&mut self, command: BridgeCommand) {
         use BridgeCommand::*;
         match &command {
-            Load { .. } | Stop => self.queue.clear(),
+            Load { .. } | LoadSabr { .. } | Stop => self.queue.clear(),
             Play | Pause => self.queue.retain(|queued| !matches!(queued, Play | Pause)),
             Seek { .. }
             | SetRate { .. }
@@ -769,6 +808,522 @@ impl BridgeEvent {
     }
 }
 
+// ---------------------------------------------------------- SABR source
+
+/// Manifest MIME type the bridge loads SABR under
+/// (`MANIFEST_TYPE_SABR` in `SabrManifestParser.js`).
+pub const SABR_MANIFEST_MIME_TYPE: &str = "application/sabr+json";
+
+/// Itag of the live-caption adaptive format (`SABR_LIVE_CAPTION_ITAG`).
+const SABR_LIVE_CAPTION_ITAG: i64 = 387;
+
+/// A SABR stream ready for the bridge: the manifest JSON
+/// `SabrManifestParser` parses (`{scheme, duration, formats,
+/// captions, liveCaptions, chapters, storyboards}`, the shape
+/// `createLocalSabrManifest` in `Watch.js` builds) plus the
+/// `sabrData` (`{scheme, url, poToken?, ustreamerConfig?,
+/// clientInfo?}`) the host's `sabrSetup` registers the scheme
+/// plugin with. Both carry the same unique `scheme`
+/// (`sabr{n}`, renderer-global in Shaka, so never reused).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SabrSource {
+    pub scheme: String,
+    /// `serverAbrStreamingUrl`, with `cpn` appended when the
+    /// document carried one.
+    pub url: String,
+    pub manifest: Value,
+    pub sabr_data: Value,
+}
+
+impl SabrSource {
+    /// The `data:` URI form of the manifest, as `Watch.js` builds it.
+    pub fn manifest_src(&self) -> String {
+        format!(
+            "data:{SABR_MANIFEST_MIME_TYPE},{}",
+            encode_uri_component(&self.manifest.to_string())
+        )
+    }
+
+    pub fn load_command(&self, video_id: &str, start_time: f64, autoplay: bool) -> BridgeCommand {
+        BridgeCommand::LoadSabr {
+            video_id: video_id.to_owned(),
+            manifest: self.manifest.clone(),
+            sabr_data: self.sabr_data.clone(),
+            start_time,
+            autoplay,
+        }
+    }
+}
+
+/// Where playback actually comes from for one video.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlaybackSource {
+    Sabr(SabrSource),
+    /// A progressive/direct stream URL (muxed format preferred).
+    Direct {
+        url: String,
+        mime_type: Option<String>,
+    },
+    /// A DASH/HLS manifest URL.
+    Manifest {
+        url: String,
+        mime_type: Option<String>,
+    },
+}
+
+impl PlaybackSource {
+    pub fn is_sabr(&self) -> bool {
+        matches!(self, Self::Sabr(_))
+    }
+
+    /// The URL a plain bridge `load` would take; `None` for SABR,
+    /// which must go through `loadSabr` with its `sabrData`.
+    pub fn manifest_src(&self) -> Option<String> {
+        match self {
+            Self::Sabr(_) => None,
+            Self::Direct { url, .. } | Self::Manifest { url, .. } => Some(url.clone()),
+        }
+    }
+
+    pub fn load_command(&self, video_id: &str, start_time: f64, autoplay: bool) -> BridgeCommand {
+        match self {
+            Self::Sabr(sabr) => sabr.load_command(video_id, start_time, autoplay),
+            Self::Direct { .. } | Self::Manifest { .. } => BridgeCommand::Load {
+                video_id: video_id.to_owned(),
+                manifest_src: self.manifest_src(),
+                start_time,
+                autoplay,
+            },
+        }
+    }
+}
+
+fn innertube_list<'a>(
+    doc: &'a Value,
+    streaming: Option<&'a Value>,
+    keys: &[&str],
+) -> Vec<&'a Value> {
+    for holder in [streaming, Some(doc)].into_iter().flatten() {
+        for key in keys {
+            if let Some(list) = holder.get(key).and_then(Value::as_array) {
+                if !list.is_empty() {
+                    return list.iter().collect();
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn first_text(doc: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| doc.get(key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn first_number(doc: &Value, keys: &[&str]) -> Option<f64> {
+    keys.iter()
+        .find_map(|key| number(doc, key))
+        .filter(|value| value.is_finite())
+}
+
+/// Host of an `http(s)://` URL, `None` for a relative or host-less
+/// one (`/videoplayback?...`, `https:///path`): SABR segments are
+/// fetched from that host, so there is nothing honest to build
+/// without it.
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default();
+    (!host.is_empty()).then_some(host)
+}
+
+fn sabr_range(doc: &Value, keys: &[&str]) -> Option<Value> {
+    let range = keys.iter().find_map(|key| doc.get(key))?;
+    let start = number(range, "start")?;
+    let end = number(range, "end")?;
+    (start >= 0.0 && end >= start).then(|| json!({ "start": start, "end": end }))
+}
+
+/// One adaptive format as a SABR manifest format, accepting the raw
+/// `/player` field names, youtubei.js's parsed names, and the
+/// normalized watch document's. Absent fields stay absent (the JS
+/// manifest drops `undefined` the same way). `None` when the format
+/// cannot be a SABR stream: no itag/mime, a text track, or no
+/// init/index segment ranges for the parser to slice.
+fn sabr_manifest_format(format: &Value) -> Option<Value> {
+    let itag = first_number(format, &["itag"])? as i64;
+    let mime_type = first_text(format, &["mimeType", "mime_type", "type"])?;
+    if itag == SABR_LIVE_CAPTION_ITAG
+        || mime_type.starts_with("text/")
+        || flag(format, "has_text")
+        || flag(format, "hasText")
+    {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    let mut put = |key: &str, value: Value| {
+        if !value.is_null() {
+            out.insert(key.to_owned(), value);
+        }
+    };
+    put("itag", json!(itag));
+    put(
+        "lastModified",
+        json!(
+            first_text(format, &["lastModified", "last_modified_ms"]).or_else(|| first_number(
+                format,
+                &["lastModified", "last_modified_ms"]
+            )
+            .map(|value| format!("{}", value as i64)))
+        ),
+    );
+    put("mimeType", json!(mime_type));
+    put("xtags", json!(first_text(format, &["xtags"])));
+    put("bitrate", json!(first_number(format, &["bitrate"])));
+    put(
+        "initRange",
+        sabr_range(format, &["initRange", "init_range"])?,
+    );
+    put(
+        "indexRange",
+        sabr_range(format, &["indexRange", "index_range"])?,
+    );
+    put("width", json!(first_number(format, &["width"])));
+    put("height", json!(first_number(format, &["height"])));
+    put(
+        "frameRate",
+        json!(first_number(format, &["fps", "frameRate", "frame_rate"])),
+    );
+    put(
+        "quality",
+        json!(first_text(format, &["quality", "qualityLabel"])),
+    );
+    put("language", json!(first_text(format, &["language"])));
+    put(
+        "audioSampleRate",
+        json!(first_number(
+            format,
+            &["audioSampleRate", "audio_sample_rate"]
+        )),
+    );
+    put(
+        "audioChannels",
+        json!(first_number(format, &["audioChannels", "audio_channels"])),
+    );
+    for (key, keys) in [
+        ("isDrc", &["isDrc", "is_drc"][..]),
+        ("isVoiceBoost", &["isVoiceBoost", "is_vb"][..]),
+        ("isOriginal", &["isOriginal", "is_original"][..]),
+        ("isDubbed", &["isDubbed", "is_dubbed"][..]),
+        ("isAutoDubbed", &["isAutoDubbed", "is_auto_dubbed"][..]),
+        ("isDescriptive", &["isDescriptive", "is_descriptive"][..]),
+        ("isSecondary", &["isSecondary", "is_secondary"][..]),
+    ] {
+        if let Some(value) = keys
+            .iter()
+            .find_map(|key| format.get(key).and_then(Value::as_bool))
+        {
+            put(key, json!(value));
+        }
+    }
+    put(
+        "spatialAudio",
+        json!(format
+            .get("spatialAudio")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                first_text(format, &["spatialAudioType", "spatial_audio_type"]).is_some()
+            })),
+    );
+    let label = first_text(format, &["label"]).or_else(|| {
+        ["audioTrack", "audio_track"]
+            .iter()
+            .find_map(|key| format.get(key))
+            .and_then(|track| first_text(track, &["displayName", "display_name"]))
+    });
+    put("label", json!(label));
+    if let Some(color) = ["colorInfo", "color_info"]
+        .iter()
+        .find_map(|key| format.get(key))
+    {
+        put(
+            "colorTransferCharacteristics",
+            json!(first_text(
+                color,
+                &["transferCharacteristics", "transfer_characteristics"]
+            )),
+        );
+        put("colorPrimaries", json!(first_text(color, &["primaries"])));
+    }
+    Some(Value::Object(out))
+}
+
+fn sabr_captions(doc: &Value, live: bool) -> Value {
+    if live {
+        // Shaka cannot add external text tracks to a live
+        // presentation; live captions stream inside SABR instead.
+        return json!([]);
+    }
+    let tracks = doc
+        .get("captions")
+        .and_then(|captions| {
+            captions.as_array().cloned().or_else(|| {
+                captions
+                    .get("playerCaptionsTracklistRenderer")
+                    .and_then(|renderer| renderer.get("captionTracks"))
+                    .and_then(Value::as_array)
+                    .cloned()
+            })
+        })
+        .unwrap_or_default();
+    json!(tracks
+        .iter()
+        .filter_map(|track| {
+            let url = first_text(track, &["url", "baseUrl"])?;
+            let language = first_text(track, &["language", "languageCode"]).unwrap_or_default();
+            let label = first_text(track, &["label"]).or_else(|| {
+                let name = track.get("name")?;
+                first_text(name, &["simpleText"]).or_else(|| {
+                    name.get("runs")
+                        .and_then(Value::as_array)
+                        .and_then(|runs| runs.first())
+                        .and_then(|run| first_text(run, &["text"]))
+                })
+            });
+            let mut out = serde_json::Map::new();
+            out.insert(
+                "id".to_owned(),
+                json!(first_text(track, &["id"]).unwrap_or_else(|| language.clone())),
+            );
+            if let Some(label) = label {
+                out.insert("label".to_owned(), json!(label));
+            }
+            if let Some(mime) = first_text(track, &["mimeType", "mime_type"]) {
+                out.insert("mimeType".to_owned(), json!(mime));
+            }
+            out.insert("language".to_owned(), json!(language));
+            out.insert("url".to_owned(), json!(url));
+            Some(Value::Object(out))
+        })
+        .collect::<Vec<_>>())
+}
+
+/// Builds the SABR source from an Innertube document, strictly: any
+/// missing piece is an error naming it, never a manifest that
+/// pretends to play. `sabr_host` is whether the shell supplied the
+/// bridge's `sabrSetup` (the scheme plugin registration); without a
+/// host, SABR cannot start however complete the document is.
+pub fn sabr_source_from_innertube(doc: &Value, sabr_host: bool) -> Result<SabrSource, String> {
+    let streaming = doc
+        .get("streamingData")
+        .or_else(|| doc.get("streaming_data"));
+    let raw_url = streaming
+        .and_then(|data| first_text(data, &["serverAbrStreamingUrl", "server_abr_streaming_url"]))
+        .or_else(|| first_text(doc, &["serverAbrStreamingUrl", "server_abr_streaming_url"]))
+        .ok_or("no SABR streaming URL in the Innertube document")?;
+    if url_host(&raw_url).is_none() {
+        return Err(format!("SABR streaming URL has no host: {raw_url}"));
+    }
+    if !sabr_host {
+        return Err("SABR stream needs a host sabrSetup to register the scheme plugin".to_owned());
+    }
+    let adaptive = innertube_list(doc, streaming, &["adaptiveFormats", "adaptive_formats"]);
+    let formats: Vec<Value> = adaptive
+        .iter()
+        .filter_map(|format| sabr_manifest_format(format))
+        .collect();
+    if formats.is_empty() {
+        return Err(
+            "SABR stream has no adaptive formats with segment ranges to build a manifest from"
+                .to_owned(),
+        );
+    }
+    // `createLocalSabrManifest`: the shortest format duration wins,
+    // a longer PresentationTimeline sticks the player at the end.
+    let duration = adaptive
+        .iter()
+        .filter_map(|format| first_number(format, &["approxDurationMs", "approx_duration_ms"]))
+        .filter(|ms| *ms > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    let duration = if duration.is_finite() {
+        duration / 1000.0
+    } else {
+        first_number(doc, &["lengthSeconds", "duration"])
+            .or_else(|| {
+                doc.get("videoDetails")
+                    .and_then(|details| first_number(details, &["lengthSeconds"]))
+            })
+            .or_else(|| {
+                doc.get("basic_info")
+                    .and_then(|info| first_number(info, &["duration"]))
+            })
+            .unwrap_or(0.0)
+    };
+    let live_target = first_number(doc, &["liveTargetDurationSec"])
+        .or_else(|| streaming.and_then(|data| first_number(data, &["liveTargetDurationSec"])));
+    let live = live_target.is_some()
+        || flag(doc, "liveNow")
+        || doc
+            .get("videoDetails")
+            .is_some_and(|details| flag(details, "isLive"));
+    let live_captions: Vec<Value> = if live {
+        adaptive
+            .iter()
+            .filter(|format| first_number(format, &["itag"]) == Some(SABR_LIVE_CAPTION_ITAG as f64))
+            .map(|format| {
+                let language = first_text(format, &["language"]).unwrap_or_default();
+                json!({
+                    "itag": SABR_LIVE_CAPTION_ITAG,
+                    "lastModified": first_text(format, &["lastModified", "last_modified_ms"]),
+                    "xtags": first_text(format, &["xtags"]),
+                    "label": first_text(format, &["label"]).unwrap_or_else(|| language.clone()),
+                    "language": language,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    static NEXT_SABR_SCHEME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let scheme = format!(
+        "sabr{}",
+        NEXT_SABR_SCHEME.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let url = match first_text(doc, &["cpn"]) {
+        Some(cpn) if !raw_url.contains("cpn=") => format!(
+            "{raw_url}{}cpn={}",
+            if raw_url.contains('?') { "&" } else { "?" },
+            encode_uri_component(&cpn)
+        ),
+        _ => raw_url,
+    };
+    let mut manifest = json!({
+        "scheme": scheme,
+        "duration": duration,
+        "formats": formats,
+        "captions": sabr_captions(doc, live),
+        "liveCaptions": live_captions,
+        "chapters": doc.get("chapters").cloned().unwrap_or_else(|| json!([])),
+        "storyboards": doc.get("storyboards").cloned().unwrap_or_else(|| json!([])),
+    });
+    if let Some(target) = live_target {
+        manifest["live"] = json!({ "targetDurationSec": target });
+    }
+    // Stream data for the scheme plugin; token/config/client info
+    // pass through when the document carries them, the host injects
+    // `mintPoToken` itself (functions cannot cross from Rust).
+    let mut sabr_data = serde_json::Map::new();
+    sabr_data.insert("scheme".to_owned(), json!(scheme));
+    sabr_data.insert("url".to_owned(), json!(url));
+    for key in ["poToken", "ustreamerConfig", "clientInfo"] {
+        let value = doc
+            .get("sabrData")
+            .and_then(|data| data.get(key))
+            .or_else(|| doc.get(key));
+        if let Some(value) = value.filter(|value| !value.is_null()) {
+            sabr_data.insert(key.to_owned(), value.clone());
+        }
+    }
+    Ok(SabrSource {
+        scheme,
+        url,
+        manifest,
+        sabr_data: Value::Object(sabr_data),
+    })
+}
+
+/// The playback source for one Innertube document: SABR first (the
+/// built-in engine's stream), falling back to a direct URL (muxed
+/// format, then DASH/HLS manifest, then an adaptive URL) when SABR
+/// cannot be built, and an honest error when nothing can play —
+/// the SABR error when there was a SABR URL that failed, the
+/// playability reason when Innertube refused, else no streams.
+pub fn playback_source_from_innertube(
+    doc: &Value,
+    sabr_host: bool,
+) -> Result<PlaybackSource, String> {
+    let streaming = doc
+        .get("streamingData")
+        .or_else(|| doc.get("streaming_data"));
+    let status = doc
+        .get("playabilityStatus")
+        .and_then(|playability| first_text(playability, &["status"]))
+        .or_else(|| first_text(doc, &["playabilityStatus"]));
+    if let Some(status) = status.filter(|status| status != "OK") {
+        let reason = doc
+            .get("playabilityStatus")
+            .and_then(|playability| first_text(playability, &["reason"]))
+            .or_else(|| first_text(doc, &["playabilityReason"]));
+        return Err(match reason {
+            Some(reason) => format!("{status}: {reason}"),
+            None => status,
+        });
+    }
+    let sabr_error = match sabr_source_from_innertube(doc, sabr_host) {
+        Ok(sabr) => return Ok(PlaybackSource::Sabr(sabr)),
+        Err(error) => error,
+    };
+    let direct = |formats: Vec<&Value>| {
+        formats
+            .into_iter()
+            .filter_map(|format| {
+                Some((
+                    first_number(format, &["height"]).unwrap_or(0.0),
+                    first_number(format, &["bitrate"]).unwrap_or(0.0),
+                    first_text(format, &["url"])?,
+                    first_text(format, &["mimeType", "mime_type", "type"]),
+                ))
+            })
+            .max_by(|a, b| {
+                (a.0, a.1)
+                    .partial_cmp(&(b.0, b.1))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(_, _, url, mime_type)| PlaybackSource::Direct { url, mime_type })
+    };
+    if let Some(source) = direct(innertube_list(
+        doc,
+        streaming,
+        &["formats", "formatStreams"],
+    )) {
+        return Ok(source);
+    }
+    for (keys, mime) in [
+        (&["dashManifestUrl", "dashUrl"][..], "application/dash+xml"),
+        (&["hlsManifestUrl", "hlsUrl"][..], "application/x-mpegURL"),
+    ] {
+        if let Some(url) = streaming
+            .and_then(|data| first_text(data, keys))
+            .or_else(|| first_text(doc, keys))
+        {
+            return Ok(PlaybackSource::Manifest {
+                url,
+                mime_type: Some(mime.to_owned()),
+            });
+        }
+    }
+    if let Some(source) = direct(innertube_list(
+        doc,
+        streaming,
+        &["adaptiveFormats", "adaptive_formats"],
+    )) {
+        return Ok(source);
+    }
+    Err(sabr_error)
+}
+
 // ------------------------------------------------------------------ player
 
 /// The player: pure state plus decisions, effects returned as commands.
@@ -787,6 +1342,9 @@ pub struct Player {
     stale_ticks: u8,
     pub queue: Vec<QueueItem>,
     pub index: Option<usize>,
+    /// Source of the current load (SABR/direct/manifest), kept so
+    /// the shell can tell a SABR session from a plain URL load.
+    pub source: Option<PlaybackSource>,
     pub current_time: f64,
     pub duration: f64,
     /// Buffered ranges from the last position detail or snapshot.
@@ -819,6 +1377,7 @@ impl Default for Player {
             stale_ticks: 0,
             queue: Vec::new(),
             index: None,
+            source: None,
             current_time: 0.0,
             duration: 0.0,
             buffered: Vec::new(),
@@ -918,6 +1477,7 @@ impl Player {
         // Exact row for queue navigation (a playlist may repeat a video);
         // `None` for a load outside the queue, never a stale index.
         self.index = index;
+        self.source = None;
         self.state = PlayerState::Loading;
         // Updates still reporting the previous video are stale
         // against this start until `loaded` confirms the new media.
@@ -941,6 +1501,61 @@ impl Player {
             start_time: self.current_time,
             autoplay,
         }]
+    }
+
+    /// Loads from a resolved [`PlaybackSource`]: SABR goes out as
+    /// `loadSabr` (manifest + `sabrData`), direct/manifest as a
+    /// plain `load`. The source stays on [`Player::source`].
+    pub fn load_source(
+        &mut self,
+        video_id: &str,
+        source: PlaybackSource,
+        start_time: f64,
+        autoplay: bool,
+    ) -> Vec<BridgeCommand> {
+        if video_id.is_empty() {
+            return Vec::new();
+        }
+        let index = self.queue.iter().position(|item| item.video_id == video_id);
+        let command = source.load_command(video_id, finite(start_time, 0.0).max(0.0), autoplay);
+        self.load_at(video_id, index, source.manifest_src(), start_time, autoplay);
+        self.source = Some(source);
+        vec![command]
+    }
+
+    /// Resolves an Innertube document to a source and loads it,
+    /// refilling the format list from its adaptive formats. On
+    /// failure the player enters `Error` with the honest reason
+    /// (unplayable, SABR without host/host-setup, no streams) and
+    /// no command is issued.
+    pub fn load_from_innertube(
+        &mut self,
+        video_id: &str,
+        doc: &Value,
+        sabr_host: bool,
+        start_time: f64,
+        autoplay: bool,
+    ) -> Result<Vec<BridgeCommand>, String> {
+        match playback_source_from_innertube(doc, sabr_host) {
+            Ok(source) => {
+                let commands = self.load_source(video_id, source, start_time, autoplay);
+                let streaming = doc
+                    .get("streamingData")
+                    .or_else(|| doc.get("streaming_data"));
+                let formats =
+                    innertube_list(doc, streaming, &["adaptiveFormats", "adaptive_formats"])
+                        .into_iter()
+                        .map(Format::from_value)
+                        .collect();
+                self.set_formats(formats);
+                Ok(commands)
+            }
+            Err(error) => {
+                self.source = None;
+                self.state = PlayerState::Error(error.clone());
+                Err(error)
+            }
+        }
     }
 
     pub fn play(&mut self) -> Vec<BridgeCommand> {
@@ -978,6 +1593,7 @@ impl Player {
 
     pub fn stop(&mut self) -> Vec<BridgeCommand> {
         self.state = PlayerState::Idle;
+        self.source = None;
         self.current_time = 0.0;
         self.buffered.clear();
         self.seek_range = None;
@@ -2729,6 +3345,175 @@ mod tests {
         let loaded = BridgeEvent::from_json(&json!({"type": "loaded", "duration": null})).unwrap();
         player.apply_event(loaded);
         assert_eq!(player.duration, 50.0);
+    }
+
+    fn sabr_document() -> Value {
+        json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "videoId": "v1", "lengthSeconds": "100", "isLive": false },
+            "cpn": "cpn-1",
+            "poToken": "token-1",
+            "streamingData": {
+                "serverAbrStreamingUrl": "https://rr.example/videoplayback?sabr=1",
+                "adaptiveFormats": [
+                    { "itag": 137, "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                      "bitrate": 4000000, "width": 1920, "height": 1080, "fps": 30,
+                      "qualityLabel": "1080p", "lastModified": "1700000000000",
+                      "approxDurationMs": "100500",
+                      "initRange": { "start": "0", "end": "740" },
+                      "indexRange": { "start": "741", "end": "2000" } },
+                    { "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                      "bitrate": 128000, "audioSampleRate": "44100", "audioChannels": 2,
+                      "approxDurationMs": "100000",
+                      "audioTrack": { "displayName": "English" },
+                      "initRange": { "start": "0", "end": "600" },
+                      "indexRange": { "start": "601", "end": "1500" } },
+                    { "itag": 387, "mimeType": "text/vtt", "language": "en" }
+                ]
+            },
+            "captions": { "playerCaptionsTracklistRenderer": { "captionTracks": [
+                { "baseUrl": "https://www.youtube.com/api/timedtext?v=v1",
+                  "name": { "simpleText": "English" }, "languageCode": "en" }
+            ] } }
+        })
+    }
+
+    #[test]
+    fn sabr_source_builds_manifest_and_load_command() {
+        let source = playback_source_from_innertube(&sabr_document(), true).unwrap();
+        let PlaybackSource::Sabr(sabr) = &source else {
+            panic!("expected SABR, got {source:?}");
+        };
+        assert!(sabr.scheme.starts_with("sabr"));
+        assert_eq!(
+            sabr.url,
+            "https://rr.example/videoplayback?sabr=1&cpn=cpn-1"
+        );
+        assert_eq!(sabr.manifest["scheme"], sabr.scheme);
+        assert_eq!(sabr.sabr_data["scheme"], sabr.scheme);
+        assert_eq!(sabr.sabr_data["url"], sabr.url);
+        assert_eq!(sabr.sabr_data["poToken"], "token-1");
+        // Shortest format duration; the text format is not a stream.
+        assert_eq!(sabr.manifest["duration"], 100.0);
+        let formats = sabr.manifest["formats"].as_array().unwrap();
+        assert_eq!(formats.len(), 2);
+        assert_eq!(formats[0]["itag"], 137);
+        assert_eq!(formats[0]["frameRate"], 30.0);
+        assert_eq!(formats[0]["quality"], "1080p");
+        assert_eq!(
+            formats[0]["initRange"],
+            json!({ "start": 0.0, "end": 740.0 })
+        );
+        assert_eq!(formats[1]["audioSampleRate"], 44100.0);
+        assert_eq!(formats[1]["label"], "English");
+        assert_eq!(sabr.manifest["captions"][0]["language"], "en");
+        assert!(sabr
+            .manifest_src()
+            .starts_with("data:application/sabr+json,"));
+        assert_eq!(source.manifest_src(), None);
+
+        let command = source.load_command("v1", 5.0, true);
+        let wire = command.to_json();
+        assert_eq!(wire["type"], "loadSabr");
+        assert_eq!(wire["manifest"]["scheme"], wire["sabrData"]["scheme"]);
+        assert_eq!(BridgeCommand::from_json(&wire), Some(command));
+
+        // A queued SABR load supersedes whatever came before it.
+        let mut player = Player::new();
+        player.submit(vec![BridgeCommand::Play]);
+        assert!(player
+            .submit(vec![source.load_command("v1", 0.0, true)])
+            .is_empty());
+        assert_eq!(player.bridge.queued().len(), 1);
+        assert!(matches!(
+            player.bridge.queued()[0],
+            BridgeCommand::LoadSabr { .. }
+        ));
+    }
+
+    #[test]
+    fn sabr_falls_back_to_direct_url_and_errors_honestly_without_one() {
+        // Host-less SABR URL: direct muxed format wins instead.
+        let mut doc = sabr_document();
+        doc["streamingData"]["serverAbrStreamingUrl"] = json!("/videoplayback?sabr=1");
+        doc["streamingData"]["formats"] = json!([
+            { "itag": 18, "mimeType": "video/mp4", "height": 360,
+              "url": "https://rr.example/v18" },
+            { "itag": 22, "mimeType": "video/mp4", "height": 720,
+              "url": "https://rr.example/v22" }
+        ]);
+        assert_eq!(
+            playback_source_from_innertube(&doc, true).unwrap(),
+            PlaybackSource::Direct {
+                url: "https://rr.example/v22".into(),
+                mime_type: Some("video/mp4".into()),
+            }
+        );
+        // Without the direct fallback the error names the problem.
+        doc["streamingData"]
+            .as_object_mut()
+            .unwrap()
+            .remove("formats");
+        let error = playback_source_from_innertube(&doc, true).unwrap_err();
+        assert!(error.contains("no host"), "{error}");
+        // Same for a complete SABR document with no host sabrSetup.
+        let error = playback_source_from_innertube(&sabr_document(), false).unwrap_err();
+        assert!(error.contains("sabrSetup"), "{error}");
+        // Adaptive formats stripped of segment ranges (the normalized
+        // watch document) cannot pose as a SABR manifest.
+        let mut stripped = sabr_document();
+        for format in stripped["streamingData"]["adaptiveFormats"]
+            .as_array_mut()
+            .unwrap()
+        {
+            format.as_object_mut().unwrap().remove("initRange");
+            format.as_object_mut().unwrap().remove("indexRange");
+        }
+        let error = playback_source_from_innertube(&stripped, true).unwrap_err();
+        assert!(error.contains("segment ranges"), "{error}");
+    }
+
+    #[test]
+    fn playback_source_manifest_fallback_and_unplayable() {
+        let doc = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": { "hlsManifestUrl": "https://rr.example/live.m3u8" }
+        });
+        assert_eq!(
+            playback_source_from_innertube(&doc, true)
+                .unwrap()
+                .manifest_src(),
+            Some("https://rr.example/live.m3u8".into())
+        );
+        let doc = json!({
+            "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": "bot check" },
+            "streamingData": { "serverAbrStreamingUrl": "https://rr.example/videoplayback" }
+        });
+        assert_eq!(
+            playback_source_from_innertube(&doc, true).unwrap_err(),
+            "LOGIN_REQUIRED: bot check"
+        );
+    }
+
+    #[test]
+    fn player_load_from_innertube_keeps_source_or_error() {
+        let mut player = Player::new();
+        let commands = player
+            .load_from_innertube("v1", &sabr_document(), true, 0.0, true)
+            .unwrap();
+        assert!(matches!(commands[0], BridgeCommand::LoadSabr { .. }));
+        assert!(player.source.as_ref().is_some_and(PlaybackSource::is_sabr));
+        assert_eq!(player.state, PlayerState::Loading);
+        assert_eq!(player.formats.len(), 3);
+
+        let mut doc = sabr_document();
+        doc["streamingData"]["serverAbrStreamingUrl"] = json!("videoplayback?sabr=1");
+        let error = player
+            .load_from_innertube("v1", &doc, true, 0.0, true)
+            .unwrap_err();
+        assert!(error.contains("no host"), "{error}");
+        assert_eq!(player.state, PlayerState::Error(error));
+        assert_eq!(player.source, None);
     }
 
     #[test]

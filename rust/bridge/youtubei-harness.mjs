@@ -13,9 +13,27 @@
 //   YOUTUBEI_PATH=/path/to/node_modules/youtubei.js \
 //   BGUTILS_PATH=/path/to/node_modules/bgutils-js \
 //     node rust/bridge/youtubei-harness.mjs [videoId] [--po] [--jsdom] [--json]
+//       [--client-version <version>]
 //
 // Without the env vars it tries the bare specifiers 'youtubei.js' /
 // 'bgutils-js' (works if run from a dir whose node_modules has them).
+// --help prints usage and exits; --dry-run prints the resolved config
+// as JSON and exits. Neither loads a library or touches the network.
+//
+// Innertube client version: --client-version <version> (or
+// --client-version=<version>) wins over the INNERTUBE_CLIENT_VERSION
+// env var; unset means the library default. youtubei.js 18.3.0 has
+// no session option for this: the WEB client version is read per
+// request from session.context.client.clientVersion (request body
+// context and the X-Youtube-Client-Version header; only non-WEB
+// clients get their version overwritten from library constants, and
+// this harness never selects one). So the harness writes the
+// requested version into each extractor session's context right
+// after createExtractor returns, before any extractor call, and
+// fails the step if the context will not take it rather than
+// silently measuring the default. Session bootstrap inside
+// Innertube.create (local generation; player-script retrieval when
+// withPlayer) still runs under the library default version.
 // youtubei.js 18 ships no decipher evaluator (its default
 // Platform.shim.eval throws "must provide your own JavaScript
 // evaluator"), so the with-player step passes the native evaluator
@@ -49,10 +67,15 @@
 // "opentubex-youtubei-harness"`, `anonymous: true`) and carries a
 // derived `verdict` next to the raw `steps`, so the consumer does not
 // re-derive policy from step internals: `videoOk` (basic info back
-// with playability OK), `streamingMode` (`direct-urls`, `sabr-only`
+// with playability OK), `innertubeClientVersion` (`requested` version
+// or null, its `source` of `arg`/`env`/`library-default`, and `used`,
+// read back from the session context after injection, null when no
+// session was created), `streamingMode` (`direct-urls`, `sabr-only`
 // when 0 format URLs + 0 signature ciphers + a server-ABR URL,
 // `ciphered-no-url`, `no-urls`, or `unknown` when that step failed),
-// the counts behind it, `searchOk`, and `poToken`
+// the counts behind it including `serverAbrStreamingUrlPresent`
+// (the SABR route: whether a serverAbrStreamingUrl came back, never
+// the URL itself), `searchOk`, and `poToken`
 // (`attempted`/`ok`/`windowStub`, nulls when not attempted or not
 // reached, plus `feedback` when a token was minted and fed back:
 // the same streamingMode/counts measured on that answer). Without
@@ -64,10 +87,94 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createExtractor, mintPoToken, poTokenValidForSecs } from './player-bridge.js'
 
+const USAGE = `Usage: node rust/bridge/youtubei-harness.mjs [videoId] [options]
+
+Anonymous real-library harness for the Innertube extractor + PO-token
+bridge. No account, no cookies. Prints one JSON summary; tokens and
+streaming URLs are never printed, only counts/lengths/presence.
+
+Options:
+  --json                     single-line JSON on stdout, nothing else
+  --po                       also attempt PO-token mint + feedback call
+  --jsdom                    stand up a jsdom window for --po minting
+  --client-version <version> Innertube WEB client version to inject
+                             into each session context (wins over the
+                             INNERTUBE_CLIENT_VERSION env var; unset
+                             means the youtubei.js library default)
+  --dry-run                  print resolved config as JSON, exit 0
+  --help                     print this usage, exit 0
+
+Env: YOUTUBEI_PATH, BGUTILS_PATH, JSDOM_PATH (package dirs),
+INNERTUBE_CLIENT_VERSION. Exit 0: harness ran (steps may have
+failed). Exit 2: bad arguments or the library could not be loaded.`
+
 const args = process.argv.slice(2)
-const flags = new Set(args.filter(a => a.startsWith('--')))
-const videoId = args.find(a => !a.startsWith('--')) ?? 'jNQXAC9IVRw' // "Me at the zoo", public
+const flags = new Set()
+let videoId = null
+let argClientVersion = null
+let argError = null
+for (let i = 0; i < args.length; i++) {
+  const a = args[i]
+  if (a === '--client-version') {
+    argClientVersion = args[++i] ?? null
+    if (argClientVersion == null) argError ??= '--client-version needs a version value'
+  } else if (a.startsWith('--client-version=')) {
+    argClientVersion = a.slice('--client-version='.length)
+  } else if (['--json', '--po', '--jsdom', '--dry-run', '--help'].includes(a)) {
+    flags.add(a)
+  } else if (a.startsWith('--')) {
+    // A typo'd flag must not silently measure the wrong thing.
+    argError ??= `unknown option: ${a}`
+  } else if (videoId == null) {
+    videoId = a
+  } else {
+    argError ??= `unexpected argument: ${a}`
+  }
+}
+videoId ??= 'jNQXAC9IVRw' // "Me at the zoo", public
 const jsonMode = flags.has('--json')
+
+const requestedClientVersion = argClientVersion ?? process.env.INNERTUBE_CLIENT_VERSION ?? null
+const clientVersionSource = argClientVersion != null
+  ? 'arg'
+  : process.env.INNERTUBE_CLIENT_VERSION != null ? 'env' : 'library-default'
+if (!argError && requestedClientVersion != null &&
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(requestedClientVersion)) {
+  argError = `invalid Innertube client version: ${JSON.stringify(requestedClientVersion)}`
+}
+
+if (flags.has('--help')) {
+  console.log(USAGE)
+  process.exit(0)
+}
+if (argError) {
+  if (jsonMode) {
+    console.log(JSON.stringify({
+      schemaVersion: 1, kind: 'opentubex-youtubei-harness', anonymous: true,
+      error: argError
+    }))
+  } else {
+    console.error(`${argError}\n\n${USAGE}`)
+  }
+  process.exit(2)
+}
+if (flags.has('--dry-run')) {
+  console.log(JSON.stringify({
+    schemaVersion: 1,
+    kind: 'opentubex-youtubei-harness',
+    anonymous: true,
+    dryRun: true,
+    videoId,
+    po: flags.has('--po'),
+    jsdom: flags.has('--jsdom'),
+    innertubeClientVersion: { requested: requestedClientVersion, source: clientVersionSource }
+  }, null, jsonMode ? 0 : 2))
+  process.exit(0)
+}
+
+// Read back from the first session context after injection; stays
+// null when no session was ever created (e.g. library load failed).
+let usedClientVersion = null
 
 const summary = {
   schemaVersion: 1,
@@ -75,6 +182,7 @@ const summary = {
   anonymous: true,
   videoId,
   node: process.version,
+  innertubeClientVersion: { requested: requestedClientVersion, source: clientVersionSource },
   steps: {}
 }
 
@@ -100,6 +208,11 @@ function buildVerdict(steps) {
   return {
     videoOk: !!(noPlayer?.ok && noPlayer.playability === 'OK'),
     playability: withPlayer?.playability ?? noPlayer?.playability ?? null,
+    innertubeClientVersion: {
+      requested: requestedClientVersion,
+      source: clientVersionSource,
+      used: usedClientVersion
+    },
     streamingMode: streamingModeOf(withPlayer),
     formatsWithUrl: measured?.formatsWithUrl ?? null,
     formatsWithSignatureCipher: measured?.formatsWithSignatureCipher ?? null,
@@ -245,9 +358,31 @@ summary.library = {
   exports: Object.keys(youtubei.mod).filter(k => /innertube|platform|cache/i.test(k))
 }
 
+// Every session the harness creates goes through here so the
+// requested client version is injected into its context before the
+// first call (see header). Injection failure fails the step: a run
+// that silently measured the library default would read as a result
+// for the requested version.
+async function makeExtractor(options) {
+  const extractor = await createExtractor(options)
+  const client = extractor.getContext()?.client
+  if (requestedClientVersion != null) {
+    if (!client || typeof client !== 'object') {
+      throw new Error('session context has no client object to inject clientVersion into')
+    }
+    client.clientVersion = requestedClientVersion
+    if (client.clientVersion !== requestedClientVersion) {
+      throw new Error(
+        `clientVersion injection did not stick (context still ${client.clientVersion})`)
+    }
+  }
+  usedClientVersion ??= client?.clientVersion ?? null
+  return extractor
+}
+
 let context = null
 await step('extractor-no-player', async () => {
-  const extractor = await createExtractor({ library: youtubei.mod })
+  const extractor = await makeExtractor({ library: youtubei.mod })
   context = extractor.getContext()
   const info = await extractor.getBasicInfo(videoId)
   return {
@@ -275,9 +410,10 @@ const evalShim = data => {
 }
 
 await step('extractor-with-player', async () => {
-  const extractor = await createExtractor({ library: youtubei.mod, withPlayer: true, evalShim })
+  const extractor = await makeExtractor({ library: youtubei.mod, withPlayer: true, evalShim })
   const info = await extractor.getBasicInfo(videoId)
   return {
+    clientVersion: extractor.getContext()?.client?.clientVersion ?? null,
     evalShim: 'native-function',
     evalCalls,
     signatureTimestamp: extractor.getSignatureTimestamp() ?? null,
@@ -286,9 +422,12 @@ await step('extractor-with-player', async () => {
 })
 
 await step('search', async () => {
-  const extractor = await createExtractor({ library: youtubei.mod })
+  const extractor = await makeExtractor({ library: youtubei.mod })
   const page = await extractor.search('big buck bunny')
-  return { pageKeys: page && typeof page === 'object' ? Object.keys(page).slice(0, 10) : null }
+  return {
+    clientVersion: extractor.getContext()?.client?.clientVersion ?? null,
+    pageKeys: page && typeof page === 'object' ? Object.keys(page).slice(0, 10) : null
+  }
 })
 
 if (flags.has('--po')) {
@@ -393,11 +532,12 @@ if (flags.has('--po')) {
     // Same measurement as extractor-with-player; whichever way
     // YouTube answers, direct URLs or still SABR, is the result.
     await step('extractor-with-po-token', async () => {
-      const extractor = await createExtractor({
+      const extractor = await makeExtractor({
         library: youtubei.mod, withPlayer: true, evalShim, poToken: mintedToken
       })
       const info = await extractor.getBasicInfo(videoId, { poToken: mintedToken })
       return {
+        clientVersion: extractor.getContext()?.client?.clientVersion ?? null,
         evalShim: 'native-function',
         evalCalls,
         signatureTimestamp: extractor.getSignatureTimestamp() ?? null,

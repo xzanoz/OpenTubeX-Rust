@@ -9,6 +9,7 @@ pub mod http;
 pub mod innertube;
 pub mod invidious;
 pub mod rss;
+pub mod sabr;
 pub mod sponsorblock;
 
 /// The real transport also serves the Invidious client: a non-2xx JSON
@@ -38,5 +39,21 @@ impl invidious::Transport for http::UreqTransport {
                 json,
             })
         }
+    }
+}
+
+/// Binary SABR transport over the same ureq agent: POST bytes, read
+/// the body as bytes capped at the SABR response budget so a hostile
+/// or broken endpoint cannot grow memory without bound. Any HTTP
+/// status is a response, matching `http::Transport`.
+impl sabr::BytesTransport for http::UreqTransport {
+    fn post_bytes(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        timeout: Option<std::time::Duration>,
+    ) -> Result<sabr::BytesResponse, sabr::Error> {
+        self.post_bytes_capped(url, headers, body, timeout, sabr::MAX_SABR_RESPONSE_BYTES)
     }
 }

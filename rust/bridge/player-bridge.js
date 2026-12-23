@@ -25,8 +25,12 @@ const VIDEO_EVENTS = [
 // YouTube SABR (server ABR) has no DASH/HLS manifest and Shaka has no
 // built-in SABR parser: the app feeds Shaka a JSON manifest under this
 // MIME type (SabrManifestParser) and serves segments through a custom
-// scheme plugin (SabrSchemePlugin). Neither plugin is bundled here;
-// the host supplies them through options.sabrSetup (see loadSabr).
+// scheme plugin (SabrSchemePlugin). The bridge hosts that registration
+// itself (setupSabr below); building the Shaka manifest and fetching a
+// real SABR segment stay with the host/Rust callbacks it forwards to,
+// because the googlevideo protocol code is not bundled here. Without a
+// callback the hosted plugins fail with player/sabr-unsupported instead
+// of inventing a manifest or an empty segment.
 export const SABR_MANIFEST_MIME_TYPE = 'application/sabr+json'
 
 async function importDefault(url, globalName) {
@@ -92,7 +96,8 @@ const positionView = video => ({
  * Codes: extractor/* (library-missing, library-invalid, init-failed,
  * invalid-argument, po-token-failed, request-failed, no-player),
  * player/* (library-missing, library-invalid, invalid-argument,
- * init-failed, operation-failed, destroyed), po-token/* (invalid-argument,
+ * init-failed, operation-failed, destroyed, sabr-unsupported),
+ * po-token/* (invalid-argument,
  * library-missing, library-invalid, challenge-failed, mint-failed),
  * bridge/* (invalid-argument, no-player).
  */
@@ -122,6 +127,248 @@ function requireNonEmptyString(value, name, code) {
 function requireFunction(value, name, code) {
   if (value != null && typeof value !== 'function') {
     throw invalidArgument(`${name} must be a function`, code)
+  }
+}
+
+// --- SABR hosting: SabrManifestParser + SabrSchemePlugin registration ---
+//
+// Rust hands over plain sabrData ({ scheme, url, poToken,
+// ustreamerConfig, clientInfo }) and the JSON manifest; the bridge
+// registers a manifest parser for SABR_MANIFEST_MIME_TYPE and a scheme
+// plugin for sabrData.scheme on the shaka instance it was given, and
+// unregisters both on cleanup. The two pieces that need the real
+// protocol are callbacks, never reimplemented here:
+//   parseManifest(manifestData, { uri, config, playerInterface })
+//     -> a shaka.extern.Manifest (or supply sabrManifestParser, a
+//     factory for a real parser class, instead)
+//   segmentRequest(request, { signal, progressUpdated })
+//     -> segment bytes / { data, uri?, headers?, timeMs? }
+//     (or supply sabrSchemePlugin, a ready Shaka scheme plugin)
+// A legacy options.sabrSetup still wins over all of this in loadSabr.
+
+const sabrUnsupported = message => bridgeFail('player/sabr-unsupported', message)
+
+// The Innertube client version is a session value Rust injects through
+// the bridge config (options.innertubeClientVersion, or the same key in
+// options.config, mirroring the innertubeClientVersion settings
+// carrier); it is never invented here. It fills
+// sabrData.clientInfo.clientVersion (an explicit bridge-config value
+// wins over the session data) and rides on every forwarded segment
+// request as the
+// X-Youtube-Client-Version header, as the BotGuard request does.
+function withClientVersion(sabrData, innertubeClientVersion) {
+  const version = innertubeClientVersion ?? sabrData.innertubeClientVersion ??
+    sabrData.clientInfo?.clientVersion ?? null
+  if (version != null) {
+    requireNonEmptyString(version, 'innertubeClientVersion', 'player/invalid-argument')
+  }
+  const enriched = { ...sabrData }
+  if (version) {
+    enriched.innertubeClientVersion = version
+    enriched.clientInfo = { ...(sabrData.clientInfo ?? {}), clientVersion: version }
+  }
+  return enriched
+}
+
+function decodeSabrManifestData(uri) {
+  const prefix = `data:${SABR_MANIFEST_MIME_TYPE},`
+  if (typeof uri !== 'string' || !uri.startsWith(prefix)) return null
+  return JSON.parse(decodeURIComponent(uri.slice(prefix.length)))
+}
+
+/**
+ * Thin Shaka manifest parser for the SABR JSON manifest. It decodes
+ * the data: URI Rust built (or fetches the manifest through Shaka's
+ * networking engine), validates the shape, and delegates building the
+ * Shaka manifest to parseManifest. With no delegate it rejects
+ * player/sabr-unsupported: a segment scheme alone cannot invent
+ * variants, segment indexes or a presentation timeline.
+ */
+export class SabrManifestParser {
+  constructor({ manifestData = null, parseManifest = null } = {}) {
+    this._manifestData = manifestData
+    this._parseManifest = parseManifest
+    this._config = null
+  }
+
+  configure(config) { this._config = config }
+  banLocation() {}
+  onInitialVariantChosen() {}
+  setMediaElement() {}
+
+  async start(uri, playerInterface = {}) {
+    let manifestData = this._manifestData ?? decodeSabrManifestData(uri)
+    if (manifestData == null && playerInterface.networkingEngine) {
+      const type = playerInterface.networkingEngine.constructor?.RequestType?.MANIFEST ??
+        globalThis.shaka?.net?.NetworkingEngine?.RequestType?.MANIFEST
+      const response = await playerInterface.networkingEngine.request(type, {
+        uris: [uri], method: 'GET', retryParameters: this._config?.retryParameters
+      }).promise
+      const text = typeof response.data === 'string'
+        ? response.data
+        : new TextDecoder().decode(response.data)
+      manifestData = JSON.parse(text)
+    }
+    if (!manifestData || typeof manifestData !== 'object' ||
+        !Array.isArray(manifestData.formats) || manifestData.formats.length === 0) {
+      throw invalidArgument('SABR manifest must carry a non-empty formats array',
+        'player/invalid-argument')
+    }
+    if (!this._parseManifest) {
+      throw sabrUnsupported(
+        `SABR manifest for scheme ${manifestData.scheme ?? '(unknown)'} received, ` +
+        'but no host/Rust manifest parser was supplied ' +
+        '(options.sabrManifestParser, options.parseSabrManifest or options.sabrSetup)')
+    }
+    return this._parseManifest(manifestData, {
+      uri, config: this._config, playerInterface
+    })
+  }
+
+  stop() {
+    this._config = null
+    return Promise.resolve()
+  }
+}
+
+async function segmentDataBuffer(result, uri) {
+  const data = result?.data ?? result
+  if (data instanceof ArrayBuffer) return data
+  if (ArrayBuffer.isView(data)) {
+    return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
+  }
+  if (typeof data === 'string') return new TextEncoder().encode(data).buffer
+  if (Array.isArray(data)) return new Uint8Array(data).buffer
+  if (typeof result?.arrayBuffer === 'function') return result.arrayBuffer()
+  throw sabrUnsupported(`SABR segment request for ${uri} returned no segment data`)
+}
+
+/**
+ * The bridge's Shaka scheme plugin for one SABR stream. Every segment
+ * request Shaka makes on sabrData.scheme is forwarded as plain data
+ * to segmentRequest (the host/Rust callback) with the SABR session
+ * inputs and the injected client version; the callback's bytes become
+ * the Shaka response. Without a callback each request rejects
+ * player/sabr-unsupported. Returns a Shaka AbortableOperation when
+ * the shaka instance provides one, else a plain { promise, abort }.
+ */
+export function createSabrSchemePlugin(sabrData, {
+  segmentRequest = null, innertubeClientVersion = null, shaka = null
+} = {}) {
+  const data = withClientVersion(sabrData, innertubeClientVersion)
+  return (uri, request, requestType, progressUpdated) => {
+    const controller = new AbortController()
+    let rejectAbort
+    const aborted = new Promise((_resolve, reject) => { rejectAbort = reject })
+    const promise = (async () => {
+      if (!segmentRequest) {
+        throw sabrUnsupported(
+          `SABR segment request on scheme ${data.scheme} has no host/Rust ` +
+          'segment callback (options.sabrSegmentRequest or options.sabrSetup)')
+      }
+      const startedAt = Date.now()
+      const headers = { ...(request?.headers ?? {}) }
+      if (data.innertubeClientVersion) {
+        headers['X-Youtube-Client-Version'] = data.innertubeClientVersion
+      }
+      let result
+      try {
+        result = await Promise.race([
+          segmentRequest({
+            scheme: data.scheme,
+            uri,
+            url: data.url,
+            method: request?.method ?? 'GET',
+            headers,
+            body: request?.body ?? null,
+            requestType: requestType ?? null,
+            innertubeClientVersion: data.innertubeClientVersion ?? null,
+            clientInfo: data.clientInfo ?? null,
+            poToken: data.poToken ?? null,
+            ustreamerConfig: data.ustreamerConfig ?? null,
+            sabrData: data
+          }, { signal: controller.signal, progressUpdated }),
+          aborted
+        ])
+      } catch (error) {
+        if (error instanceof BridgeError) throw error
+        throw bridgeFail('player/operation-failed',
+          'SABR segment request failed', error)
+      }
+      if (result == null) {
+        throw sabrUnsupported(`SABR segment request for ${uri} returned nothing`)
+      }
+      return {
+        uri: result.uri ?? uri,
+        originalUri: uri,
+        data: await segmentDataBuffer(result, uri),
+        headers: result.headers ?? {},
+        timeMs: result.timeMs ?? (Date.now() - startedAt),
+        fromCache: false
+      }
+    })()
+    const abort = () => {
+      controller.abort()
+      rejectAbort(bridgeFail('player/operation-failed', 'SABR segment request aborted'))
+    }
+    const AbortableOperation = shaka?.util?.AbortableOperation
+    return typeof AbortableOperation === 'function'
+      ? new AbortableOperation(promise, abort)
+      : { promise, abort }
+  }
+}
+
+/**
+ * Registers the SABR manifest parser and scheme plugin for sabrData
+ * on `shaka` and returns { cleanup, scheme, sabrData } with the
+ * client version injected. cleanup unregisters both (when the shaka
+ * build exposes the unregister calls) and is idempotent.
+ * Options: segmentRequest, parseManifest, sabrManifestParser (parser
+ * factory), sabrSchemePlugin (ready scheme plugin), manifestData
+ * (the JSON manifest, so the parser need not decode the data: URI),
+ * innertubeClientVersion.
+ */
+export function setupSabr(shaka, sabrData, options = {}) {
+  const {
+    segmentRequest = null, parseManifest = null, sabrManifestParser = null,
+    sabrSchemePlugin = null, manifestData = null, innertubeClientVersion = null
+  } = options ?? {}
+  for (const [value, name] of [
+    [segmentRequest, 'sabrSegmentRequest'], [parseManifest, 'parseSabrManifest'],
+    [sabrManifestParser, 'sabrManifestParser'], [sabrSchemePlugin, 'sabrSchemePlugin']
+  ]) {
+    requireFunction(value, name, 'player/invalid-argument')
+  }
+  const registerParser = shaka?.media?.ManifestParser?.registerParserByMime
+  const registerScheme = shaka?.net?.NetworkingEngine?.registerScheme
+  if (typeof registerParser !== 'function' || typeof registerScheme !== 'function') {
+    throw bridgeFail('player/library-invalid',
+      'shaka build has no ManifestParser.registerParserByMime / ' +
+      'NetworkingEngine.registerScheme for SABR hosting')
+  }
+  const data = withClientVersion(sabrData, innertubeClientVersion)
+  const parserFactory = sabrManifestParser ??
+    (() => new SabrManifestParser({ manifestData, parseManifest }))
+  registerParser.call(shaka.media.ManifestParser, SABR_MANIFEST_MIME_TYPE, parserFactory)
+  try {
+    registerScheme.call(shaka.net.NetworkingEngine, data.scheme,
+      sabrSchemePlugin ?? createSabrSchemePlugin(data, { segmentRequest, shaka }))
+  } catch (error) {
+    shaka.media.ManifestParser.unregisterParserByMime?.(SABR_MANIFEST_MIME_TYPE)
+    throw bridgeFail('player/operation-failed', 'SABR scheme registration failed', error)
+  }
+  let cleanedUp = false
+  return {
+    scheme: data.scheme,
+    sabrData: data,
+    cleanup() {
+      if (cleanedUp) return
+      cleanedUp = true
+      try { shaka.net.NetworkingEngine.unregisterScheme?.(data.scheme) } catch { /* gone */ }
+      try {
+        shaka.media.ManifestParser.unregisterParserByMime?.(SABR_MANIFEST_MIME_TYPE)
+      } catch { /* gone */ }
+    }
   }
 }
 
@@ -159,14 +406,30 @@ function requireFunction(value, name, code) {
  * @param {Function} [options.responseFilter] shaka networking response filter,
  *   supplied by Rust: (type, response) => void | Promise<void>
  * @param {number} [options.timeupdateIntervalMs] timeupdate throttle, default 250; 0 disables
- * @param {Function} [options.sabrSetup] host SABR plugin setup, called by
- *   loadSabr as (sabrData, { shaka, player, getManifest, video }) before
- *   the manifest loads; it registers the SABR manifest parser
- *   (shaka.media.ManifestParser.registerParserByMime) and the segment
- *   scheme (shaka.net.NetworkingEngine.registerScheme) on the shaka
- *   instance handed to it, and may return a cleanup function or an
- *   object with cleanup(). The bridge runs that cleanup on the next
- *   load/loadSabr, on unload, on destroy, and when the SABR load fails.
+ * @param {Function} [options.sabrSetup] legacy host SABR plugin setup,
+ *   called by loadSabr as (sabrData, { shaka, player, getManifest,
+ *   video }) before the manifest loads; it registers the parser and
+ *   scheme itself and may return a cleanup function or an object with
+ *   cleanup(). When present it wins over the hosted registration below.
+ * @param {Function} [options.sabrSegmentRequest] host/Rust SABR segment
+ *   callback for the bridge-hosted scheme plugin:
+ *   (request, { signal, progressUpdated }) => bytes | { data, ... }.
+ *   Without it (and without sabrSchemePlugin/sabrSetup) segment
+ *   requests reject player/sabr-unsupported.
+ * @param {Function} [options.parseSabrManifest] host/Rust manifest
+ *   builder for the bridge-hosted SabrManifestParser:
+ *   (manifestData, { uri, config, playerInterface }) => shaka manifest.
+ * @param {Function} [options.sabrManifestParser] factory for a real
+ *   SABR manifest parser class, registered by MIME type as-is.
+ * @param {Function} [options.sabrSchemePlugin] ready Shaka scheme
+ *   plugin, registered for sabrData.scheme as-is.
+ * @param {string} [options.innertubeClientVersion] Innertube session
+ *   client version from the bridge config; also read from
+ *   options.config.innertubeClientVersion (stripped before Shaka
+ *   configure). Injected into sabrData.clientInfo.clientVersion and
+ *   into forwarded segment requests. The bridge runs the
+ *   SABR cleanup on the next load/loadSabr, on unload, on destroy, and
+ *   when the SABR load fails.
  */
 const playersByVideo = new WeakMap()
 
@@ -191,8 +454,17 @@ export function createPlayer(options = {}) {
 async function createPlayerOnce(options, forget) {
   const {
     shakaUrl, video, config, onEvent, requestFilter, responseFilter,
-    sabrSetup, timeupdateIntervalMs = 250
+    sabrSetup, sabrSegmentRequest, parseSabrManifest, sabrManifestParser,
+    sabrSchemePlugin, innertubeClientVersion, timeupdateIntervalMs = 250
   } = options ?? {}
+  // Bridge config carrier, not a Shaka configure key: keep it out of
+  // player.configure() below.
+  const bridgeClientVersion = innertubeClientVersion ??
+    config?.innertubeClientVersion ?? null
+  if (bridgeClientVersion != null) {
+    requireNonEmptyString(bridgeClientVersion, 'innertubeClientVersion',
+      'player/invalid-argument')
+  }
   requireNonEmptyString(shakaUrl, 'shakaUrl', 'player/invalid-argument')
   if (!video || typeof video.addEventListener !== 'function' ||
       typeof video.removeEventListener !== 'function' ||
@@ -203,6 +475,10 @@ async function createPlayerOnce(options, forget) {
   requireFunction(requestFilter, 'requestFilter', 'player/invalid-argument')
   requireFunction(responseFilter, 'responseFilter', 'player/invalid-argument')
   requireFunction(sabrSetup, 'sabrSetup', 'player/invalid-argument')
+  requireFunction(sabrSegmentRequest, 'sabrSegmentRequest', 'player/invalid-argument')
+  requireFunction(parseSabrManifest, 'parseSabrManifest', 'player/invalid-argument')
+  requireFunction(sabrManifestParser, 'sabrManifestParser', 'player/invalid-argument')
+  requireFunction(sabrSchemePlugin, 'sabrSchemePlugin', 'player/invalid-argument')
   if (typeof timeupdateIntervalMs !== 'number' ||
       !Number.isFinite(timeupdateIntervalMs) || timeupdateIntervalMs < 0) {
     throw invalidArgument('timeupdateIntervalMs must be a finite number >= 0',
@@ -222,7 +498,10 @@ async function createPlayerOnce(options, forget) {
     shaka.polyfill?.installAll()
     player = new shaka.Player()
     await player.attach(video)
-    if (config) player.configure(config)
+    if (config) {
+      const { innertubeClientVersion: _bridgeOnly, ...shakaConfig } = config
+      if (Object.keys(shakaConfig).length) player.configure(shakaConfig)
+    }
   } catch (error) {
     try { await player?.destroy() } catch { /* already failing */ }
     throw bridgeFail('player/init-failed', 'Shaka player init failed', error)
@@ -318,13 +597,24 @@ async function createPlayerOnce(options, forget) {
      * the app's createLocalSabrManifest does. `sabrData` is the plain
      * stream data for the scheme plugin ({ scheme, url, poToken,
      * ustreamerConfig, clientInfo }); functions such as mintPoToken
-     * cannot cross from Rust, so the host sabrSetup injects its own.
-     * Without sabrData the host must already have registered the parser
-     * and scheme itself. This only wires the plugins up: whether the
+     * cannot cross from Rust, so the host injects its own. With
+     * sabrData the bridge registers the manifest parser and the
+     * segment scheme itself (setupSabr), forwarding to the
+     * sabrSegmentRequest / parseSabrManifest callbacks from
+     * createPlayer, overridable per load here; a legacy sabrSetup
+     * still registers everything itself instead. The bridge config's
+     * innertubeClientVersion (or a per-load one) is injected into
+     * sabrData.clientInfo and forwarded segment requests. Without
+     * sabrData the host must already have registered the parser and
+     * scheme itself. This only wires the plugins up: whether the
      * SABR session then plays is Shaka's and YouTube's answer, and no
      * test here proves real YouTube playback.
      */
-    async loadSabr(manifest, { startTime = null, sabrData = null } = {}) {
+    async loadSabr(manifest, {
+      startTime = null, sabrData = null, sabrSegmentRequest: loadSegmentRequest,
+      parseSabrManifest: loadParseManifest,
+      innertubeClientVersion: loadClientVersion
+    } = {}) {
       const bad = message => invalidArgument(message, 'player/invalid-argument')
       if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
         throw bad('manifest must be an object')
@@ -342,18 +632,27 @@ async function createPlayerOnce(options, forget) {
         if (sabrData.scheme !== manifest.scheme) {
           throw bad('sabrData.scheme must match manifest.scheme')
         }
-        if (!sabrSetup) {
-          throw bad('sabrData needs options.sabrSetup to register the SABR scheme plugin')
-        }
       }
+      requireFunction(loadSegmentRequest, 'sabrSegmentRequest', 'player/invalid-argument')
+      requireFunction(loadParseManifest, 'parseSabrManifest', 'player/invalid-argument')
       assertAlive()
       teardownSabr()
       if (sabrData != null) {
+        const clientVersion = loadClientVersion ?? bridgeClientVersion
         try {
-          sabrCleanup = await sabrSetup(sabrData, {
-            shaka, player, video,
-            getManifest: () => player.getManifest?.() ?? null
-          }) ?? null
+          sabrCleanup = sabrSetup
+            ? await sabrSetup(withClientVersion(sabrData, clientVersion), {
+              shaka, player, video,
+              getManifest: () => player.getManifest?.() ?? null
+            }) ?? null
+            : setupSabr(shaka, sabrData, {
+              segmentRequest: loadSegmentRequest ?? sabrSegmentRequest,
+              parseManifest: loadParseManifest ?? parseSabrManifest,
+              sabrManifestParser,
+              sabrSchemePlugin,
+              manifestData: manifest,
+              innertubeClientVersion: clientVersion
+            })
         } catch (error) {
           if (error instanceof BridgeError) throw error
           throw bridgeFail('player/operation-failed', 'SABR setup failed', error)
@@ -1069,9 +1368,12 @@ export async function send(json) {
       return loaded
     }
     case 'loadSabr': {
+      // Callbacks cannot cross as JSON: segment/manifest callbacks are
+      // createPlayer options; only the client version rides along here.
       const loaded = await player.loadSabr(command.manifest, {
         startTime: command.startTime ?? 0,
-        sabrData: command.sabrData ?? null
+        sabrData: command.sabrData ?? null,
+        innertubeClientVersion: command.innertubeClientVersion ?? undefined
       })
       if (command.autoplay) await player.play()
       return loaded
@@ -1110,7 +1412,8 @@ export async function send(json) {
 }
 
 export const OpenTubeXBridge = {
-  BridgeError, SABR_MANIFEST_MIME_TYPE, createPlayer, createExtractor,
+  BridgeError, SABR_MANIFEST_MIME_TYPE, SabrManifestParser,
+  createSabrSchemePlugin, setupSabr, createPlayer, createExtractor,
   mintPoToken, mintFromAttestation, poTokenValidForSecs, discardAttestation,
   attachPlayer, onEvent, emitEvent, send
 }
