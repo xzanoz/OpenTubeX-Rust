@@ -12,8 +12,17 @@ description = "Tauri 2 shell for the OpenTubeX Rust migration"
 #   cargo build --manifest-path rust/shell/Cargo.toml
 [workspace]
 
+# Tauri mobile (Android/iOS) loads the shell as a library, not the
+# desktop binary: Android needs the cdylib, iOS the staticlib, and
+# rlib keeps the crate usable from Rust (tests, the desktop bin).
+# The entry point is `run()` in src/lib.rs.
+[lib]
+name = "opentubex_shell_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
 [dependencies]
 tauri = { version = "2", features = [] }
+opentubex-core = { path = "../crates/opentubex-core" }
 opentubex-storage = { path = "../crates/opentubex-storage" }
 opentubex-net = { path = "../crates/opentubex-net" }
 serde_json = { version = "1", features = ["preserve_order"] }

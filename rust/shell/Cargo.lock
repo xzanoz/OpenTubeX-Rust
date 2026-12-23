@@ -2165,6 +2165,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "opentubex-core"
+version = "0.1.0"
+
+[[package]]
 name = "opentubex-net"
 version = "0.1.0"
 dependencies = [
@@ -2177,6 +2181,7 @@ name = "opentubex-shell"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.4",
+ "opentubex-core",
  "opentubex-net",
  "opentubex-storage",
  "serde_json",

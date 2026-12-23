@@ -11,5 +11,6 @@ pub mod components;
 pub mod data;
 pub mod i18n;
 pub mod model;
+pub mod persist;
 pub mod player;
 pub mod screens;

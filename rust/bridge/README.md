@@ -182,7 +182,9 @@ arguments (`extractor/invalid-argument`) and wrap failures as
 
 `player-bridge.test.mjs` covers this surface against mock youtubei.js
 and shaka-player libraries plus a fake media element
-(`node --test rust/bridge/player-bridge.test.mjs`, 18 tests). The real
+(`node --test rust/bridge/player-bridge.test.mjs`, 20 tests, including
+the harness `--json` mode below against a mock library in the pinned
+dist layout). The real
 youtubei.js/bgutils-js builds were exercised anonymously in Node on
 2026-12-23; see "Node harness live result" below. Browser playback
 with the shipped builds is still unproven.
@@ -307,6 +309,26 @@ stub window fingerprint is refused an integrity token; it does not
 prove the bridge mint path is broken, and it does not prove it works.
 jsdom was not installed for this run because it has not been
 security-scanned yet; do not install it unscanned to chase this.
+
+For a Rust consumer, `node rust/bridge/youtubei-harness.mjs --json`
+(add `--po` for the mint attempt) prints the same summary as one line
+and nothing else: `schemaVersion: 1`, `kind:
+"opentubex-youtubei-harness"`, `anonymous: true`, the raw `steps`,
+and a derived `verdict` (`videoOk`, `playability`, `streamingMode`,
+`formatsWithUrl`, `formatsWithSignatureCipher`,
+`serverAbrStreamingUrlPresent`, `searchOk`, and `poToken`
+`attempted`/`ok`/`windowStub`). `streamingMode` is `direct-urls`,
+`sabr-only` (only when 0 format URLs, 0 signature ciphers, and a
+server-ABR URL were all measured), `ciphered-no-url`, `no-urls`, or
+`unknown` when the with-player step failed; unattempted PO minting
+reports nulls, not a failure. Exit 0 means the harness ran (steps may
+have failed and say so); exit 2 means the library could not load, and
+the JSON still says so. Tokens and streaming URLs are never printed,
+only counts, lengths, and presence flags. Without `--json` the same
+object is pretty-printed for a human. This is a diagnostic data path
+for the local Innertube backend, not a playback path: it proves what
+an anonymous session gets, it does not mint a usable token or return
+playable URLs by itself.
 
 Next steps, in order:
 

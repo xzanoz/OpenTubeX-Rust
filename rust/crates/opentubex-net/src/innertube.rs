@@ -1,0 +1,1169 @@
+//! Local Innertube backend types and response parsing, phase 4/7 of the
+//! Rust migration. This is the Rust side of the local API whose session
+//! the JS side creates in `src/renderer/helpers/api/local.js`
+//! (`createInnertube`) and whose bridge surface is documented in
+//! `rust/bridge/README.md`.
+//!
+//! Boundary, decided 2026-12-22 and confirmed by the anonymous Node
+//! harness run of 2026-12-23 (`rust/bridge/youtubei-harness.mjs`):
+//!
+//! Rust owns, here: request bodies for `/player` and `/search`, parsing
+//! the raw (unparsed, `parse: false`) Innertube JSON into plain types,
+//! and classifying what came back — direct format URLs, ciphered formats
+//! awaiting decipher, or a SABR-only answer.
+//!
+//! The thin JS bridge keeps: session creation (visitor data, API key,
+//! client build), retrieving the player script and deciphering with it
+//! (signature cipher, `n` parameter, manifest and server-ABR URLs),
+//! PO-token minting through BotGuard in an isolated webview, and running
+//! the SABR protocol into Shaka. None of that is reimplemented here;
+//! this module only carries the values across (`po_token`,
+//! `signature_timestamp`, `server_abr_streaming_url`) and says which
+//! bridge step a response still needs.
+//!
+//! The harness result this encodes: a public video answered playability
+//! `OK` with 14 adaptive formats, 0 direct URLs, and a
+//! `serverAbrStreamingUrl` — SABR-only without a PO token. Search
+//! returned a page. The PO-token mint failed against a stub window,
+//! which proves nothing about the bridge mint path either way.
+//!
+//! Transport is a local trait, like `invidious::Transport`: the caller
+//! (bridge `execute`, Tauri shell, or a test fake) performs the POST and
+//! hands back raw JSON. Nothing here touches the network.
+
+use std::fmt;
+
+use serde_json::{json, Map, Value};
+
+/// Innertube client identities the local API switches between
+/// (`client_type` in `local.js`, per-call `client:` overrides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientKind {
+    Web,
+    VisionOs,
+    YtMusic,
+}
+
+impl ClientKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClientKind::Web => "WEB",
+            ClientKind::VisionOs => "VISIONOS",
+            ClientKind::YtMusic => "YTMUSIC",
+        }
+    }
+}
+
+/// The `context.client` block every Innertube request carries. The values
+/// come from the bridge-created session (`getContext()`); Rust only
+/// serializes them. `visitor_data` links requests to that session, so it
+/// stays optional and is never invented here.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientContext {
+    pub client: ClientKind,
+    pub client_version: String,
+    /// Content language (`hl`), e.g. `"en"`.
+    pub hl: String,
+    /// Content region (`gl`), e.g. `"US"`.
+    pub gl: String,
+    pub visitor_data: Option<String>,
+}
+
+impl ClientContext {
+    pub fn to_json(&self) -> Value {
+        let mut client = Map::new();
+        client.insert("clientName".into(), json!(self.client.as_str()));
+        client.insert("clientVersion".into(), json!(self.client_version));
+        client.insert("hl".into(), json!(self.hl));
+        client.insert("gl".into(), json!(self.gl));
+        if let Some(visitor_data) = &self.visitor_data {
+            client.insert("visitorData".into(), json!(visitor_data));
+        }
+        json!({ "client": client })
+    }
+}
+
+/// One `/player` request. `po_token` and `signature_timestamp` are
+/// bridge products (BotGuard mint, retrieved player script); without a
+/// PO token YouTube may answer SABR-only, which [`VideoInfo`] reports
+/// instead of hiding.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerRequest {
+    pub video_id: String,
+    pub po_token: Option<String>,
+    pub signature_timestamp: Option<u64>,
+}
+
+impl PlayerRequest {
+    pub fn new(video_id: impl Into<String>) -> Self {
+        Self {
+            video_id: video_id.into(),
+            po_token: None,
+            signature_timestamp: None,
+        }
+    }
+
+    pub fn endpoint(&self) -> &'static str {
+        "/player"
+    }
+
+    pub fn body(&self, context: &ClientContext) -> Value {
+        let mut body = Map::new();
+        body.insert("context".into(), context.to_json());
+        body.insert("videoId".into(), json!(self.video_id));
+        // Same checks local.js passes on every /player execute.
+        body.insert("racyCheckOk".into(), json!(true));
+        body.insert("contentCheckOk".into(), json!(true));
+        if let Some(signature_timestamp) = self.signature_timestamp {
+            body.insert(
+                "playbackContext".into(),
+                json!({ "contentPlaybackContext": {
+                    "signatureTimestamp": signature_timestamp
+                } }),
+            );
+        }
+        if let Some(po_token) = &self.po_token {
+            body.insert(
+                "serviceIntegrityDimensions".into(),
+                json!({ "poToken": po_token }),
+            );
+        }
+        Value::Object(body)
+    }
+}
+
+/// One `/search` request. `params` is the opaque encoded filter string
+/// youtubei.js builds from the filter set; Rust carries it, the bridge
+/// (or a future Rust encoder) produces it. A continuation request
+/// carries only the token, no query or params.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchRequest {
+    pub query: String,
+    pub params: Option<String>,
+    pub continuation: Option<String>,
+}
+
+impl SearchRequest {
+    pub fn new(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            params: None,
+            continuation: None,
+        }
+    }
+
+    pub fn continuation(token: impl Into<String>) -> Self {
+        Self {
+            query: String::new(),
+            params: None,
+            continuation: Some(token.into()),
+        }
+    }
+
+    pub fn endpoint(&self) -> &'static str {
+        "/search"
+    }
+
+    pub fn body(&self, context: &ClientContext) -> Value {
+        let mut body = Map::new();
+        body.insert("context".into(), context.to_json());
+        if let Some(continuation) = &self.continuation {
+            body.insert("continuation".into(), json!(continuation));
+        } else {
+            body.insert("query".into(), json!(self.query));
+            if let Some(params) = &self.params {
+                body.insert("params".into(), json!(params));
+            }
+        }
+        Value::Object(body)
+    }
+}
+
+/// Performs one Innertube POST and returns the raw response JSON. The
+/// bridge's `execute(endpoint, payload)` is the production impl; tests
+/// use a fake, so nothing here calls the network.
+pub trait Transport {
+    fn post_json(&self, endpoint: &str, body: &Value) -> Result<Value>;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Error {
+    /// The transport itself failed (network, bridge rejection).
+    Transport(String),
+    /// Innertube answered with its `{ error: { code, message, status } }`
+    /// shape instead of a payload.
+    Api {
+        code: Option<u64>,
+        message: String,
+        status: Option<String>,
+    },
+    /// JSON arrived but is not the response shape this module parses.
+    InvalidResponse(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Transport(message) => write!(f, "Innertube transport failed: {message}"),
+            Error::Api { message, .. } => write!(f, "Innertube error: {message}"),
+            Error::InvalidResponse(message) => {
+                write!(f, "unexpected Innertube response: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// The local backend: a session context plus a transport. Parsing and
+/// classification are pure functions below; this only joins them.
+pub struct Client<T: Transport> {
+    transport: T,
+    context: ClientContext,
+}
+
+impl<T: Transport> Client<T> {
+    pub fn new(transport: T, context: ClientContext) -> Self {
+        Self { transport, context }
+    }
+
+    pub fn video_info(&self, request: &PlayerRequest) -> Result<VideoInfo> {
+        let raw = self
+            .transport
+            .post_json(request.endpoint(), &request.body(&self.context))?;
+        parse_player_response(&raw)
+    }
+
+    pub fn search(&self, request: &SearchRequest) -> Result<SearchPage> {
+        let raw = self
+            .transport
+            .post_json(request.endpoint(), &request.body(&self.context))?;
+        parse_search_response(&raw)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Playability {
+    /// Raw status string: `OK`, `LOGIN_REQUIRED`, `UNPLAYABLE`, ...
+    pub status: String,
+    pub reason: Option<String>,
+}
+
+impl Playability {
+    pub fn is_ok(&self) -> bool {
+        self.status == "OK"
+    }
+
+    /// The bot-check answer, which a PO token or a different client may
+    /// clear; distinct from a genuinely unplayable video.
+    pub fn is_login_required(&self) -> bool {
+        self.status == "LOGIN_REQUIRED"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Thumbnail {
+    pub url: String,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoDetails {
+    pub video_id: String,
+    pub title: String,
+    pub author: String,
+    pub channel_id: String,
+    pub length_seconds: Option<u64>,
+    pub view_count: Option<u64>,
+    pub is_live: bool,
+    pub short_description: Option<String>,
+    pub thumbnails: Vec<Thumbnail>,
+}
+
+/// Where a format's stream address stands. `Ciphered` and the manifest
+/// URLs are bridge decipher work; `Absent` on every format plus a
+/// server-ABR URL is the SABR-only answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatUrl {
+    Direct,
+    Ciphered,
+    Absent,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Format {
+    pub itag: u64,
+    pub mime_type: String,
+    pub bitrate: Option<u64>,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub fps: Option<u64>,
+    pub quality_label: Option<String>,
+    pub audio_quality: Option<String>,
+    pub approx_duration_ms: Option<u64>,
+    pub content_length: Option<u64>,
+    pub url: Option<String>,
+    pub signature_cipher: Option<String>,
+}
+
+impl Format {
+    pub fn url_state(&self) -> FormatUrl {
+        if self.url.is_some() {
+            FormatUrl::Direct
+        } else if self.signature_cipher.is_some() {
+            FormatUrl::Ciphered
+        } else {
+            FormatUrl::Absent
+        }
+    }
+
+    pub fn is_audio_only(&self) -> bool {
+        self.mime_type.starts_with("audio/")
+    }
+
+    pub fn has_video(&self) -> bool {
+        self.mime_type.starts_with("video/")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StreamingData {
+    pub expires_in_seconds: Option<u64>,
+    pub dash_manifest_url: Option<String>,
+    pub hls_manifest_url: Option<String>,
+    /// SABR entry point. Present (after bridge decipher) when formats
+    /// carry no URLs of their own; feeding it to Shaka through the SABR
+    /// scheme is bridge/app work, not parsing.
+    pub server_abr_streaming_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaptionTrack {
+    pub base_url: String,
+    pub language_code: String,
+    pub name: String,
+    /// `asr` for auto-generated captions, absent for manual ones.
+    pub kind: Option<String>,
+    pub is_translatable: bool,
+}
+
+/// What playback can do with a [`VideoInfo`] as parsed, before any
+/// bridge step. This is the decision the harness result forces: SABR
+/// is a route, not an error, and it needs a PO token for attestation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlaybackRoute {
+    /// At least one format has a direct URL.
+    Direct,
+    /// No direct URL, but ciphered formats the bridge can decipher
+    /// with the retrieved player script.
+    NeedsDecipher,
+    /// No format URLs at all; only the server-ABR streaming URL.
+    Sabr { server_abr_streaming_url: String },
+    /// Only a DASH/HLS manifest URL (live streams answer this way).
+    Manifest,
+    /// Playability is not `OK`; see [`Playability::reason`].
+    Unplayable,
+    /// Playable on paper but no stream address of any kind came back.
+    NoStreams,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoInfo {
+    pub playability: Playability,
+    pub details: Option<VideoDetails>,
+    pub formats: Vec<Format>,
+    pub adaptive_formats: Vec<Format>,
+    pub streaming: StreamingData,
+    pub captions: Vec<CaptionTrack>,
+}
+
+impl VideoInfo {
+    pub fn all_formats(&self) -> impl Iterator<Item = &Format> {
+        self.formats.iter().chain(&self.adaptive_formats)
+    }
+
+    pub fn direct_url_count(&self) -> usize {
+        self.all_formats()
+            .filter(|format| format.url_state() == FormatUrl::Direct)
+            .count()
+    }
+
+    pub fn playback_route(&self) -> PlaybackRoute {
+        if !self.playability.is_ok() {
+            return PlaybackRoute::Unplayable;
+        }
+        if self.direct_url_count() > 0 {
+            return PlaybackRoute::Direct;
+        }
+        if self
+            .all_formats()
+            .any(|format| format.url_state() == FormatUrl::Ciphered)
+        {
+            return PlaybackRoute::NeedsDecipher;
+        }
+        if let Some(url) = &self.streaming.server_abr_streaming_url {
+            return PlaybackRoute::Sabr {
+                server_abr_streaming_url: url.clone(),
+            };
+        }
+        if self.streaming.dash_manifest_url.is_some() || self.streaming.hls_manifest_url.is_some() {
+            return PlaybackRoute::Manifest;
+        }
+        PlaybackRoute::NoStreams
+    }
+}
+
+/// Parse a raw `/player` response (`parse: false` through the bridge).
+pub fn parse_player_response(raw: &Value) -> Result<VideoInfo> {
+    check_api_error(raw)?;
+    let playability = raw
+        .get("playabilityStatus")
+        .ok_or_else(|| Error::InvalidResponse("missing playabilityStatus".into()))?;
+    let streaming = raw.get("streamingData");
+    Ok(VideoInfo {
+        playability: Playability {
+            status: str_field(playability, "status").unwrap_or_default(),
+            reason: str_field(playability, "reason"),
+        },
+        details: raw.get("videoDetails").map(parse_video_details),
+        formats: parse_formats(streaming.and_then(|data| data.get("formats"))),
+        adaptive_formats: parse_formats(streaming.and_then(|data| data.get("adaptiveFormats"))),
+        streaming: StreamingData {
+            expires_in_seconds: streaming.and_then(|data| u64_field(data, "expiresInSeconds")),
+            dash_manifest_url: streaming.and_then(|data| str_field(data, "dashManifestUrl")),
+            hls_manifest_url: streaming.and_then(|data| str_field(data, "hlsManifestUrl")),
+            server_abr_streaming_url: streaming
+                .and_then(|data| str_field(data, "serverAbrStreamingUrl")),
+        },
+        captions: parse_captions(raw),
+    })
+}
+
+fn parse_video_details(details: &Value) -> VideoDetails {
+    VideoDetails {
+        video_id: str_field(details, "videoId").unwrap_or_default(),
+        title: str_field(details, "title").unwrap_or_default(),
+        author: str_field(details, "author").unwrap_or_default(),
+        channel_id: str_field(details, "channelId").unwrap_or_default(),
+        length_seconds: u64_field(details, "lengthSeconds"),
+        view_count: u64_field(details, "viewCount"),
+        is_live: details
+            .get("isLive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        short_description: str_field(details, "shortDescription"),
+        thumbnails: details
+            .get("thumbnail")
+            .and_then(|thumbnail| thumbnail.get("thumbnails"))
+            .map(parse_thumbnails)
+            .unwrap_or_default(),
+    }
+}
+
+fn parse_formats(formats: Option<&Value>) -> Vec<Format> {
+    let Some(formats) = formats.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    formats
+        .iter()
+        .filter_map(|format| {
+            Some(Format {
+                itag: u64_field(format, "itag")?,
+                mime_type: str_field(format, "mimeType").unwrap_or_default(),
+                bitrate: u64_field(format, "bitrate"),
+                width: u64_field(format, "width"),
+                height: u64_field(format, "height"),
+                fps: u64_field(format, "fps"),
+                quality_label: str_field(format, "qualityLabel"),
+                audio_quality: str_field(format, "audioQuality"),
+                approx_duration_ms: u64_field(format, "approxDurationMs"),
+                content_length: u64_field(format, "contentLength"),
+                url: str_field(format, "url"),
+                signature_cipher: str_field(format, "signatureCipher"),
+            })
+        })
+        .collect()
+}
+
+fn parse_captions(raw: &Value) -> Vec<CaptionTrack> {
+    let Some(tracks) = raw
+        .get("captions")
+        .and_then(|captions| captions.get("playerCaptionsTracklistRenderer"))
+        .and_then(|renderer| renderer.get("captionTracks"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    tracks
+        .iter()
+        .filter_map(|track| {
+            Some(CaptionTrack {
+                base_url: str_field(track, "baseUrl")?,
+                language_code: str_field(track, "languageCode").unwrap_or_default(),
+                name: track.get("name").map(text_of).unwrap_or_default(),
+                kind: str_field(track, "kind"),
+                is_translatable: track
+                    .get("isTranslatable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SearchItem {
+    Video {
+        video_id: String,
+        title: String,
+        author: String,
+        channel_id: Option<String>,
+        duration_seconds: Option<u64>,
+        view_count: Option<u64>,
+        published_text: Option<String>,
+        is_live: bool,
+        thumbnails: Vec<Thumbnail>,
+    },
+    Channel {
+        channel_id: String,
+        title: String,
+        subscriber_count_text: Option<String>,
+        thumbnails: Vec<Thumbnail>,
+    },
+    Playlist {
+        playlist_id: String,
+        title: String,
+        video_count: Option<u64>,
+        thumbnails: Vec<Thumbnail>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchPage {
+    pub items: Vec<SearchItem>,
+    /// Token for the next page, fed back as
+    /// [`SearchRequest::continuation`].
+    pub continuation: Option<String>,
+    pub estimated_results: Option<u64>,
+}
+
+/// Parse a raw `/search` response, first page or continuation. Item
+/// renderers are collected wherever they sit in the tree: the first
+/// page nests them under `twoColumnSearchResultsRenderer`, a
+/// continuation under `onResponseReceivedCommands`, and both shapes
+/// keep moving upstream.
+pub fn parse_search_response(raw: &Value) -> Result<SearchPage> {
+    check_api_error(raw)?;
+    let mut page = SearchPage {
+        items: Vec::new(),
+        continuation: None,
+        estimated_results: u64_field(raw, "estimatedResults"),
+    };
+    collect_search_items(raw, &mut page);
+    Ok(page)
+}
+
+fn collect_search_items(value: &Value, page: &mut SearchPage) {
+    match value {
+        Value::Object(map) => {
+            if let Some(renderer) = map.get("videoRenderer") {
+                if let Some(item) = parse_search_video(renderer) {
+                    page.items.push(item);
+                }
+                return;
+            }
+            if let Some(renderer) = map.get("channelRenderer") {
+                if let Some(item) = parse_search_channel(renderer) {
+                    page.items.push(item);
+                }
+                return;
+            }
+            if let Some(renderer) = map.get("playlistRenderer") {
+                if let Some(item) = parse_search_playlist(renderer) {
+                    page.items.push(item);
+                }
+                return;
+            }
+            if let Some(renderer) = map.get("continuationItemRenderer") {
+                page.continuation = renderer
+                    .get("continuationEndpoint")
+                    .and_then(|endpoint| endpoint.get("continuationCommand"))
+                    .and_then(|command| str_field(command, "token"))
+                    .or_else(|| page.continuation.take());
+                return;
+            }
+            for child in map.values() {
+                collect_search_items(child, page);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_search_items(child, page);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_search_video(renderer: &Value) -> Option<SearchItem> {
+    let badges_live = renderer
+        .get("badges")
+        .and_then(Value::as_array)
+        .is_some_and(|badges| {
+            badges.iter().any(|badge| {
+                badge
+                    .get("metadataBadgeRenderer")
+                    .and_then(|badge| str_field(badge, "style"))
+                    .is_some_and(|style| style.contains("LIVE"))
+            })
+        });
+    Some(SearchItem::Video {
+        video_id: str_field(renderer, "videoId")?,
+        title: renderer.get("title").map(text_of).unwrap_or_default(),
+        author: renderer.get("ownerText").map(text_of).unwrap_or_default(),
+        channel_id: renderer
+            .get("ownerText")
+            .and_then(|owner| owner.get("runs"))
+            .and_then(Value::as_array)
+            .and_then(|runs| runs.first())
+            .and_then(|run| run.get("navigationEndpoint"))
+            .and_then(|endpoint| endpoint.get("browseEndpoint"))
+            .and_then(|browse| str_field(browse, "browseId")),
+        duration_seconds: renderer
+            .get("lengthText")
+            .map(text_of)
+            .and_then(|text| parse_duration(&text)),
+        view_count: renderer
+            .get("viewCountText")
+            .map(text_of)
+            .and_then(|text| parse_count(&text)),
+        published_text: renderer.get("publishedTimeText").map(text_of),
+        is_live: badges_live,
+        thumbnails: renderer
+            .get("thumbnail")
+            .and_then(|thumbnail| thumbnail.get("thumbnails"))
+            .map(parse_thumbnails)
+            .unwrap_or_default(),
+    })
+}
+
+fn parse_search_channel(renderer: &Value) -> Option<SearchItem> {
+    Some(SearchItem::Channel {
+        channel_id: str_field(renderer, "channelId")?,
+        title: renderer.get("title").map(text_of).unwrap_or_default(),
+        subscriber_count_text: renderer.get("subscriberCountText").map(text_of),
+        thumbnails: renderer
+            .get("thumbnail")
+            .and_then(|thumbnail| thumbnail.get("thumbnails"))
+            .map(parse_thumbnails)
+            .unwrap_or_default(),
+    })
+}
+
+fn parse_search_playlist(renderer: &Value) -> Option<SearchItem> {
+    Some(SearchItem::Playlist {
+        playlist_id: str_field(renderer, "playlistId")?,
+        title: renderer.get("title").map(text_of).unwrap_or_default(),
+        video_count: u64_field(renderer, "videoCount"),
+        thumbnails: renderer
+            .get("thumbnails")
+            .and_then(Value::as_array)
+            .and_then(|groups| groups.first())
+            .and_then(|group| group.get("thumbnails"))
+            .map(parse_thumbnails)
+            .unwrap_or_default(),
+    })
+}
+
+/// The JSON summary `rust/bridge/youtubei-harness.mjs` prints, reduced
+/// to the fields a routing decision reads. Lengths and counts only,
+/// matching the harness: tokens and streaming URLs never appear in it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HarnessSummary {
+    pub video_id: String,
+    pub playability: Option<String>,
+    pub title: Option<String>,
+    pub formats: usize,
+    pub adaptive_formats: usize,
+    pub formats_with_url: usize,
+    pub formats_with_signature_cipher: usize,
+    pub server_abr_streaming_url_length: usize,
+    pub search_ok: bool,
+    /// `Some(true)` when a PO token was minted, `Some(false)` when the
+    /// mint step ran and failed, `None` when it was not attempted.
+    pub po_token_minted: Option<bool>,
+    /// The mint ran against a stub window, so its failure says nothing
+    /// about the bridge mint path.
+    pub po_token_window_stub: bool,
+}
+
+impl HarnessSummary {
+    /// Playable, no direct URLs, no ciphers to decipher, server-ABR
+    /// URL present: YouTube answered SABR-only, so playback needs the
+    /// SABR route plus a PO token from a real window.
+    pub fn sabr_only(&self) -> bool {
+        self.playability.as_deref() == Some("OK")
+            && self.formats_with_url == 0
+            && self.formats_with_signature_cipher == 0
+            && self.server_abr_streaming_url_length > 0
+    }
+}
+
+pub fn parse_harness_summary(raw: &Value) -> HarnessSummary {
+    let steps = raw.get("steps");
+    let with_player = steps.and_then(|steps| steps.get("extractor-with-player"));
+    let no_player = steps.and_then(|steps| steps.get("extractor-no-player"));
+    let mint = steps.and_then(|steps| steps.get("po-token-mint"));
+    let count = |step: Option<&Value>, field: &str| {
+        step.and_then(|step| step.get(field))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize
+    };
+    HarnessSummary {
+        video_id: str_field(raw, "videoId").unwrap_or_default(),
+        playability: with_player
+            .and_then(|step| str_field(step, "playability"))
+            .or_else(|| no_player.and_then(|step| str_field(step, "playability"))),
+        title: no_player.and_then(|step| str_field(step, "title")),
+        formats: count(with_player, "formats"),
+        adaptive_formats: count(with_player, "adaptiveFormats"),
+        formats_with_url: count(with_player, "formatsWithUrl"),
+        formats_with_signature_cipher: count(with_player, "formatsWithSignatureCipher"),
+        server_abr_streaming_url_length: count(with_player, "serverAbrStreamingUrlLength"),
+        search_ok: steps
+            .and_then(|steps| steps.get("search"))
+            .and_then(|step| step.get("ok"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        po_token_minted: mint
+            .and_then(|step| step.get("ok"))
+            .and_then(Value::as_bool),
+        po_token_window_stub: mint
+            .and_then(|step| step.get("windowStub"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+fn check_api_error(raw: &Value) -> Result<()> {
+    if let Some(error) = raw.get("error") {
+        return Err(Error::Api {
+            code: u64_field(error, "code"),
+            message: str_field(error, "message").unwrap_or_default(),
+            status: str_field(error, "status"),
+        });
+    }
+    Ok(())
+}
+
+fn str_field(value: &Value, field: &str) -> Option<String> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// Innertube sends most numbers as strings (`"lengthSeconds": "19"`);
+/// accept both shapes.
+fn u64_field(value: &Value, field: &str) -> Option<u64> {
+    match value.get(field)? {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.parse().ok(),
+        _ => None,
+    }
+}
+
+/// Innertube text is `{ simpleText }` or `{ runs: [{ text }] }`.
+fn text_of(value: &Value) -> String {
+    if let Some(text) = value.get("simpleText").and_then(Value::as_str) {
+        return text.to_owned();
+    }
+    value
+        .get("runs")
+        .and_then(Value::as_array)
+        .map(|runs| {
+            runs.iter()
+                .filter_map(|run| run.get("text").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_thumbnails(thumbnails: &Value) -> Vec<Thumbnail> {
+    let Some(thumbnails) = thumbnails.as_array() else {
+        return Vec::new();
+    };
+    thumbnails
+        .iter()
+        .filter_map(|thumbnail| {
+            Some(Thumbnail {
+                url: str_field(thumbnail, "url")?,
+                width: u64_field(thumbnail, "width"),
+                height: u64_field(thumbnail, "height"),
+            })
+        })
+        .collect()
+}
+
+/// `"3:33"` / `"1:02:03"` to seconds; anything else is not a duration.
+fn parse_duration(text: &str) -> Option<u64> {
+    let mut seconds = 0u64;
+    for part in text.trim().split(':') {
+        seconds = seconds * 60 + part.parse::<u64>().ok()?;
+    }
+    Some(seconds)
+}
+
+/// Leading number of `"1,234 views"`; abbreviated counts (`"1.2M"`)
+/// stay unparsed rather than guessed.
+fn parse_count(text: &str) -> Option<u64> {
+    let digits: String = text
+        .trim()
+        .chars()
+        .take_while(|char| char.is_ascii_digit() || *char == ',')
+        .filter(|char| *char != ',')
+        .collect();
+    digits.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn context() -> ClientContext {
+        ClientContext {
+            client: ClientKind::Web,
+            client_version: "2.20261223.00.00".into(),
+            hl: "en".into(),
+            gl: "US".into(),
+            visitor_data: Some("visitor-1".into()),
+        }
+    }
+
+    /// The harness answer shape: playability OK, adaptive formats with
+    /// neither url nor signatureCipher, one server-ABR URL.
+    fn sabr_player_fixture(adaptive_count: usize) -> Value {
+        let adaptive: Vec<Value> = (0..adaptive_count)
+            .map(|index| {
+                json!({
+                    "itag": 140 + index,
+                    "mimeType": if index % 2 == 0 {
+                        "audio/mp4; codecs=\"mp4a.40.2\""
+                    } else {
+                        "video/webm; codecs=\"vp9\""
+                    },
+                    "bitrate": 128000,
+                    "approxDurationMs": "19000"
+                })
+            })
+            .collect();
+        json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "videoId": "jNQXAC9IVRw",
+                "title": "Me at the zoo",
+                "author": "jawed",
+                "channelId": "UC4QobU6STFB0P71PMvOGN5A",
+                "lengthSeconds": "19",
+                "viewCount": "400000000",
+                "isLive": false,
+                "thumbnail": { "thumbnails": [
+                    { "url": "https://i.ytimg.com/vi/jNQXAC9IVRw/default.jpg",
+                      "width": 120, "height": 90 }
+                ] }
+            },
+            "streamingData": {
+                "expiresInSeconds": "21540",
+                "adaptiveFormats": adaptive,
+                "serverAbrStreamingUrl": "https://rr.example/videoplayback?sabr=1"
+            },
+            "captions": { "playerCaptionsTracklistRenderer": { "captionTracks": [
+                { "baseUrl": "https://www.youtube.com/api/timedtext?v=jNQXAC9IVRw",
+                  "name": { "simpleText": "English" },
+                  "languageCode": "en", "isTranslatable": true }
+            ] } }
+        })
+    }
+
+    #[test]
+    fn sabr_only_answer_routes_to_sabr() {
+        // 14 adaptive formats, 0 direct URLs: the 2026-12-23 harness run.
+        let info = parse_player_response(&sabr_player_fixture(14)).unwrap();
+        assert!(info.playability.is_ok());
+        assert_eq!(info.adaptive_formats.len(), 14);
+        assert_eq!(info.direct_url_count(), 0);
+        assert!(info
+            .adaptive_formats
+            .iter()
+            .all(|format| format.url_state() == FormatUrl::Absent));
+        assert_eq!(
+            info.playback_route(),
+            PlaybackRoute::Sabr {
+                server_abr_streaming_url: "https://rr.example/videoplayback?sabr=1".into()
+            }
+        );
+        let details = info.details.unwrap();
+        assert_eq!(details.title, "Me at the zoo");
+        assert_eq!(details.length_seconds, Some(19));
+        assert_eq!(details.view_count, Some(400_000_000));
+        assert_eq!(info.streaming.expires_in_seconds, Some(21540));
+        assert_eq!(info.captions.len(), 1);
+        assert_eq!(info.captions[0].language_code, "en");
+    }
+
+    #[test]
+    fn direct_and_ciphered_formats_route_apart() {
+        let mut raw = sabr_player_fixture(0);
+        raw["streamingData"]["formats"] = json!([
+            { "itag": 18, "mimeType": "video/mp4", "width": 640, "height": 360,
+              "qualityLabel": "360p", "url": "https://rr.example/v18" }
+        ]);
+        let info = parse_player_response(&raw).unwrap();
+        assert_eq!(info.direct_url_count(), 1);
+        assert_eq!(info.playback_route(), PlaybackRoute::Direct);
+        assert!(info.formats[0].has_video());
+
+        raw["streamingData"]["formats"] = json!([
+            { "itag": 18, "mimeType": "video/mp4",
+              "signatureCipher": "s=abc&sp=sig&url=https://rr.example/v18" }
+        ]);
+        let info = parse_player_response(&raw).unwrap();
+        assert_eq!(info.formats[0].url_state(), FormatUrl::Ciphered);
+        assert_eq!(info.playback_route(), PlaybackRoute::NeedsDecipher);
+    }
+
+    #[test]
+    fn unplayable_and_api_error_are_distinct() {
+        let raw = json!({
+            "playabilityStatus": {
+                "status": "LOGIN_REQUIRED",
+                "reason": "Sign in to confirm you're not a bot"
+            }
+        });
+        let info = parse_player_response(&raw).unwrap();
+        assert!(info.playability.is_login_required());
+        assert_eq!(info.playback_route(), PlaybackRoute::Unplayable);
+        assert!(info.details.is_none());
+
+        let raw = json!({ "error": {
+            "code": 400, "message": "Invalid request", "status": "INVALID_ARGUMENT"
+        } });
+        assert_eq!(
+            parse_player_response(&raw),
+            Err(Error::Api {
+                code: Some(400),
+                message: "Invalid request".into(),
+                status: Some("INVALID_ARGUMENT".into())
+            })
+        );
+        assert!(matches!(
+            parse_player_response(&json!({})),
+            Err(Error::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn player_request_body_carries_bridge_values_only_when_present() {
+        let plain = PlayerRequest::new("jNQXAC9IVRw").body(&context());
+        assert_eq!(plain["videoId"], "jNQXAC9IVRw");
+        assert_eq!(plain["context"]["client"]["clientName"], "WEB");
+        assert_eq!(plain["context"]["client"]["visitorData"], "visitor-1");
+        assert!(plain.get("serviceIntegrityDimensions").is_none());
+        assert!(plain.get("playbackContext").is_none());
+
+        let attested = PlayerRequest {
+            video_id: "jNQXAC9IVRw".into(),
+            po_token: Some("token-1".into()),
+            signature_timestamp: Some(20000),
+        }
+        .body(&context());
+        assert_eq!(attested["serviceIntegrityDimensions"]["poToken"], "token-1");
+        assert_eq!(
+            attested["playbackContext"]["contentPlaybackContext"]["signatureTimestamp"],
+            20000
+        );
+    }
+
+    fn search_fixture() -> Value {
+        json!({
+            "estimatedResults": "12345",
+            "contents": { "twoColumnSearchResultsRenderer": {
+                "primaryContents": { "sectionListRenderer": { "contents": [
+                    { "itemSectionRenderer": { "contents": [
+                        { "videoRenderer": {
+                            "videoId": "aqz-KE-bpKQ",
+                            "title": { "runs": [{ "text": "Big Buck Bunny" }] },
+                            "ownerText": { "runs": [{
+                                "text": "Blender",
+                                "navigationEndpoint": { "browseEndpoint": {
+                                    "browseId": "UCSMOQeBJ2RAnuFungnQOxLg"
+                                } }
+                            }] },
+                            "lengthText": { "simpleText": "10:34" },
+                            "viewCountText": { "simpleText": "1,234,567 views" },
+                            "publishedTimeText": { "simpleText": "16 years ago" },
+                            "thumbnail": { "thumbnails": [
+                                { "url": "https://i.ytimg.com/vi/aqz-KE-bpKQ/default.jpg",
+                                  "width": 120, "height": 90 }
+                            ] }
+                        } },
+                        { "channelRenderer": {
+                            "channelId": "UCSMOQeBJ2RAnuFungnQOxLg",
+                            "title": { "simpleText": "Blender" },
+                            "subscriberCountText": { "simpleText": "1.2M subscribers" }
+                        } },
+                        { "playlistRenderer": {
+                            "playlistId": "PL123",
+                            "title": { "simpleText": "Open movies" },
+                            "videoCount": "12"
+                        } }
+                    ] } },
+                    { "continuationItemRenderer": {
+                        "continuationEndpoint": { "continuationCommand": {
+                            "token": "continuation-1"
+                        } }
+                    } }
+                ] } }
+            } }
+        })
+    }
+
+    #[test]
+    fn search_page_parses_items_and_continuation() {
+        let page = parse_search_response(&search_fixture()).unwrap();
+        assert_eq!(page.estimated_results, Some(12345));
+        assert_eq!(page.continuation.as_deref(), Some("continuation-1"));
+        assert_eq!(page.items.len(), 3);
+        match &page.items[0] {
+            SearchItem::Video {
+                video_id,
+                title,
+                author,
+                channel_id,
+                duration_seconds,
+                view_count,
+                ..
+            } => {
+                assert_eq!(video_id, "aqz-KE-bpKQ");
+                assert_eq!(title, "Big Buck Bunny");
+                assert_eq!(author, "Blender");
+                assert_eq!(channel_id.as_deref(), Some("UCSMOQeBJ2RAnuFungnQOxLg"));
+                assert_eq!(*duration_seconds, Some(634));
+                assert_eq!(*view_count, Some(1_234_567));
+            }
+            other => panic!("expected video, got {other:?}"),
+        }
+        assert!(matches!(&page.items[1], SearchItem::Channel { .. }));
+        match &page.items[2] {
+            SearchItem::Playlist { video_count, .. } => {
+                assert_eq!(*video_count, Some(12));
+            }
+            other => panic!("expected playlist, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_continuation_response_and_request() {
+        let raw = json!({
+            "onResponseReceivedCommands": [{
+                "appendContinuationItemsAction": { "continuationItems": [
+                    { "itemSectionRenderer": { "contents": [
+                        { "videoRenderer": {
+                            "videoId": "eRsGy_F2vJk",
+                            "title": { "simpleText": "Sintel" },
+                            "lengthText": { "simpleText": "14:48" }
+                        } }
+                    ] } },
+                    { "continuationItemRenderer": {
+                        "continuationEndpoint": { "continuationCommand": {
+                            "token": "continuation-2"
+                        } }
+                    } }
+                ] }
+            }]
+        });
+        let page = parse_search_response(&raw).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.continuation.as_deref(), Some("continuation-2"));
+
+        let body = SearchRequest::continuation("continuation-2").body(&context());
+        assert_eq!(body["continuation"], "continuation-2");
+        assert!(body.get("query").is_none());
+        assert!(body.get("params").is_none());
+
+        let mut request = SearchRequest::new("big buck bunny");
+        request.params = Some("EgIQAQ==".into());
+        let body = request.body(&context());
+        assert_eq!(body["query"], "big buck bunny");
+        assert_eq!(body["params"], "EgIQAQ==");
+    }
+
+    #[test]
+    fn harness_summary_reads_the_2026_12_23_result() {
+        let raw = json!({
+            "videoId": "jNQXAC9IVRw",
+            "steps": {
+                "extractor-no-player": {
+                    "ok": true, "playability": "OK", "title": "Me at the zoo",
+                    "formats": 0, "adaptiveFormats": 14
+                },
+                "extractor-with-player": {
+                    "ok": true, "playability": "OK", "formats": 0,
+                    "adaptiveFormats": 14, "formatsWithUrl": 0,
+                    "formatsWithSignatureCipher": 0,
+                    "serverAbrStreamingUrlLength": 512
+                },
+                "search": { "ok": true },
+                "po-token-mint": {
+                    "ok": false, "windowStub": true,
+                    "errors": [{ "message": "Could not get integrity token" }]
+                }
+            }
+        });
+        let summary = parse_harness_summary(&raw);
+        assert_eq!(summary.adaptive_formats, 14);
+        assert_eq!(summary.formats_with_url, 0);
+        assert!(summary.search_ok);
+        assert_eq!(summary.po_token_minted, Some(false));
+        assert!(summary.po_token_window_stub);
+        assert!(summary.sabr_only());
+    }
+
+    struct FakeTransport {
+        calls: RefCell<Vec<(String, Value)>>,
+        response: Value,
+    }
+
+    impl Transport for FakeTransport {
+        fn post_json(&self, endpoint: &str, body: &Value) -> Result<Value> {
+            self.calls
+                .borrow_mut()
+                .push((endpoint.to_owned(), body.clone()));
+            Ok(self.response.clone())
+        }
+    }
+
+    #[test]
+    fn client_joins_request_and_parser_without_network() {
+        let client = Client::new(
+            FakeTransport {
+                calls: RefCell::new(Vec::new()),
+                response: sabr_player_fixture(14),
+            },
+            context(),
+        );
+        let info = client
+            .video_info(&PlayerRequest::new("jNQXAC9IVRw"))
+            .unwrap();
+        assert!(matches!(info.playback_route(), PlaybackRoute::Sabr { .. }));
+        let calls = client.transport.calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "/player");
+        assert_eq!(calls[0].1["videoId"], "jNQXAC9IVRw");
+    }
+}

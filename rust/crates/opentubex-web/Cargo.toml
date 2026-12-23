@@ -8,6 +8,7 @@ description = "Leptos/WASM renderer for the OpenTubeX Rust migration"
 
 [dependencies]
 leptos = { version = "0.7", features = ["csr"] }
+opentubex-core = { path = "../opentubex-core" }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

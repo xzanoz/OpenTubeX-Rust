@@ -3,8 +3,9 @@
 //! route parsing mirroring `src/renderer/router/index.js`, and the
 //! [`DataSource`] trait the shell implements (Tauri commands on
 //! desktop/mobile, fetch on web). Screens consume plain models; the
-//! shell owns storage and networking, so this module has no I/O and
-//! no dependencies beyond `serde_json`.
+//! shell owns storage and networking, so this module has no I/O;
+//! pure logic already ported to `opentubex-core` is reused from
+//! there instead of duplicated here.
 
 use serde_json::{Map, Value};
 
@@ -15,7 +16,7 @@ use crate::screens::library::{
 
 /// `MAIN_PROFILE_ID` in `src/constants.js`: the built-in profile
 /// holding every subscription unless a profile is `separate`.
-pub const MAIN_PROFILE_ID: &str = "allChannels";
+pub use opentubex_core::profile_switching::MAIN_PROFILE_ID;
 
 // ---- routing ----
 
@@ -967,6 +968,12 @@ pub fn merge_page_items(existing: &mut Vec<Value>, next: &[Value]) -> usize {
 // caller does not cache it as "no data" (the JS caches only a 404
 // or a parsed answer).
 
+use opentubex_core::sponsor_block_settings::cleanup_url;
+use opentubex_core::sponsorblock::{
+    branding_url, encode_uri_component, error_message, prefix_cache_key, thumbnail_url,
+    video_labels_url,
+};
+
 use crate::player::{
     correction_from_branding, segments_from_skip_response, Correction, SponsorSegment,
 };
@@ -999,10 +1006,7 @@ fn sponsor_base(data: &AppData, key: &str, default: &str) -> Option<String> {
         Some(Value::String(value)) => value.trim(),
         Some(_) => return None,
     };
-    let cleaned = raw
-        .trim_end_matches('/')
-        .strip_suffix("/api")
-        .unwrap_or(raw.trim_end_matches('/'));
+    let cleaned = cleanup_url(raw);
     let host = cleaned
         .strip_prefix("https://")
         .or_else(|| cleaned.strip_prefix("http://"))?;
@@ -1037,33 +1041,9 @@ pub fn dearrow_branding_request(data: &AppData, hash_prefix: &str) -> Option<Fet
     }
     let base = sponsor_base(data, "sponsorBlockUrl", DEFAULT_SPONSOR_BLOCK_URL)?;
     Some(FetchRequest {
-        url: format!("{base}/api/branding/{hash_prefix}"),
-        cache_key: format!("{base}:{hash_prefix}"),
+        url: branding_url(&base, hash_prefix),
+        cache_key: prefix_cache_key(&base, hash_prefix),
     })
-}
-
-/// `encodeURIComponent`: everything but alphanumerics and
-/// `-_.!~*'()` is percent-encoded.
-fn encode_uri_component(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'-'
-            | b'_'
-            | b'.'
-            | b'!'
-            | b'~'
-            | b'*'
-            | b'\''
-            | b'('
-            | b')' => out.push(byte as char),
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
 }
 
 /// The SponsorBlock segments request (`sponsorBlockSkipSegments`):
@@ -1131,15 +1111,7 @@ pub fn dearrow_thumbnail_request(
         "deArrowThumbnailGeneratorUrl",
         DEFAULT_DE_ARROW_THUMBNAIL_URL,
     )?;
-    let mut url = format!("{base}/api/v1/getThumbnail?videoID={video_id}");
-    if let Some(timestamp) = timestamp {
-        // JS number-to-string: integers carry no decimal point.
-        if timestamp.fract() == 0.0 && timestamp.abs() < 1e21 {
-            url.push_str(&format!("&time={}", timestamp as i64));
-        } else {
-            url.push_str(&format!("&time={timestamp}"));
-        }
-    }
+    let url = thumbnail_url(&base, video_id, timestamp);
     Some(FetchRequest {
         cache_key: url.clone(),
         url,
@@ -1210,8 +1182,8 @@ pub fn sponsor_video_label_request(data: &AppData, hash_prefix: &str) -> Option<
     }
     let base = sponsor_base(data, "sponsorBlockUrl", DEFAULT_SPONSOR_BLOCK_URL)?;
     Some(FetchRequest {
-        url: format!("{base}/api/videoLabels/{hash_prefix}"),
-        cache_key: format!("{base}:{hash_prefix}"),
+        url: video_labels_url(&base, hash_prefix),
+        cache_key: prefix_cache_key(&base, hash_prefix),
     })
 }
 
@@ -1295,14 +1267,10 @@ pub fn thumbnail_response(status: u16, final_url: &str) -> Option<String> {
 /// `<`, stays as it is. An empty body yields no message.
 fn sponsor_error_message(body: &str, status: u16, status_text: &str) -> String {
     let body = body.trim();
-    if body.is_empty() {
-        return String::new();
-    }
-    if let Some(title) = html_title(body) {
-        if !title.is_empty() {
-            return title;
-        }
-    }
+    let title = html_title(body).unwrap_or_default();
+    // Page detection stays local: it is broader than core's
+    // `body_has_page_markup` (any element markup counts, not only
+    // html/head/body), and narrowing it would change behavior.
     let is_page = body.starts_with("<!") || body.contains("<!--") || {
         let bytes = body.as_bytes();
         bytes.iter().enumerate().any(|(index, byte)| {
@@ -1316,11 +1284,7 @@ fn sponsor_error_message(body: &str, status: u16, status_text: &str) -> String {
                 }
         })
     };
-    if is_page {
-        format!("HTTP {status} {status_text}").trim().to_owned()
-    } else {
-        body.to_owned()
-    }
+    error_message(body, &title, is_page, status, status_text)
 }
 
 /// The decoded text of the first `<title>` element, if any.

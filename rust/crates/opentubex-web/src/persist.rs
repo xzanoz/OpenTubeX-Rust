@@ -1,0 +1,335 @@
+//! Web persistence: settings, subscriptions (inside profiles), and
+//! watch history survive a reload through `localStorage`.
+//!
+//! One JSON document under [`STORAGE_KEY`], shaped like the storage
+//! documents [`AppData::from_values`] already reads:
+//! `{"version":1,"activeProfileId":…,"profiles":[…],"settings":{…},
+//! "history":[…]}`. Playlists are not persisted: the web state only
+//! holds summaries, and writing those back would drop the videos a
+//! fuller store keeps.
+//!
+//! Safety rules, in order: a document from a newer schema is left
+//! untouched and saving is disabled for the session, so an old build
+//! never clobbers newer data; a corrupt document is copied to
+//! [`CORRUPT_KEY`] before defaults replace it; a quota failure on
+//! save retries once with history trimmed to the newest
+//! [`HISTORY_QUOTA_KEEP`] entries, then gives up silently. Storage
+//! access itself can throw (blocked cookies, private mode), so every
+//! call goes through `Reflect` and treats errors as "no storage",
+//! like the rest of the shell, because the `web-sys` `Storage`
+//! feature is not enabled. On the host both entry points are no-ops.
+
+use serde_json::{json, Value};
+
+use crate::data::AppData;
+
+/// The `localStorage` key holding the persisted web state.
+pub const STORAGE_KEY: &str = "opentubex-web-state";
+/// Where a corrupt document is preserved before defaults replace it.
+pub const CORRUPT_KEY: &str = "opentubex-web-state.corrupt";
+/// Current schema version. Version 0 is the same document without
+/// the `version` field; it loads as-is and the next save rewrites
+/// it as the current version.
+pub const SCHEMA_VERSION: u64 = 1;
+/// History entries kept when a full save hits the storage quota.
+pub const HISTORY_QUOTA_KEEP: usize = 200;
+
+/// What a stored document turned out to be.
+#[derive(Debug, PartialEq)]
+pub enum LoadOutcome {
+    /// Decoded state, ready to render.
+    Loaded(Box<AppData>),
+    /// Unparseable, or a field has the wrong type. The caller
+    /// preserves the raw text under [`CORRUPT_KEY`] and starts
+    /// from defaults.
+    Corrupt,
+    /// Written by a newer schema. The caller must not save over it.
+    Future(u64),
+}
+
+/// Serializes the persisted slice of `data` as a current-version
+/// document.
+pub fn encode(data: &AppData) -> String {
+    document(data, None)
+}
+
+/// Like [`encode`], with history trimmed to the newest
+/// [`HISTORY_QUOTA_KEEP`] entries, for the quota retry. Settings
+/// and subscriptions are never trimmed: they are the state the
+/// user cannot rebuild by watching again.
+pub fn encode_trimmed(data: &AppData) -> String {
+    document(data, Some(HISTORY_QUOTA_KEEP))
+}
+
+fn document(data: &AppData, history_keep: Option<usize>) -> String {
+    let mut history: Vec<&crate::screens::library::HistoryEntry> = data.history.iter().collect();
+    if let Some(keep) = history_keep {
+        if history.len() > keep {
+            history.sort_by_key(|entry| std::cmp::Reverse(entry.time_watched_ms));
+            history.truncate(keep);
+        }
+    }
+    json!({
+        "version": SCHEMA_VERSION,
+        "activeProfileId": data.active_profile_id,
+        "profiles": data.profiles_to_values(),
+        "settings": Value::Object(data.settings.clone()),
+        "history": history.iter().map(|entry| json!({
+            "videoId": entry.video_id,
+            "title": entry.title,
+            "author": entry.author,
+            "authorId": entry.author_id,
+            "timeWatched": entry.time_watched_ms,
+            "isWatched": entry.is_watched,
+        })).collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+/// Decodes a stored document. Missing fields fall back to defaults
+/// (a partial document still holds real user data), but a field
+/// present with the wrong type is corruption, not a default:
+/// silently emptying it would let the next save erase the original.
+pub fn decode(raw: &str) -> LoadOutcome {
+    let Ok(doc) = serde_json::from_str::<Value>(raw) else {
+        return LoadOutcome::Corrupt;
+    };
+    let Some(doc) = doc.as_object() else {
+        return LoadOutcome::Corrupt;
+    };
+    match doc.get("version") {
+        None => {}
+        Some(version) => match version.as_u64() {
+            Some(version) if version > SCHEMA_VERSION => return LoadOutcome::Future(version),
+            Some(_) => {}
+            None => return LoadOutcome::Corrupt,
+        },
+    }
+    let array = |key: &str| match doc.get(key) {
+        None => Some(Vec::new()),
+        Some(Value::Array(items)) => Some(items.clone()),
+        Some(_) => None,
+    };
+    let (Some(profiles), Some(history)) = (array("profiles"), array("history")) else {
+        return LoadOutcome::Corrupt;
+    };
+    let settings = match doc.get("settings") {
+        None => Value::Null,
+        Some(settings @ Value::Object(_)) => settings.clone(),
+        Some(_) => return LoadOutcome::Corrupt,
+    };
+    let active_profile_id = match doc.get("activeProfileId") {
+        None => "",
+        Some(Value::String(id)) => id.as_str(),
+        Some(_) => return LoadOutcome::Corrupt,
+    };
+    LoadOutcome::Loaded(Box::new(AppData::from_values(
+        &profiles,
+        active_profile_id,
+        settings,
+        &history,
+        &[],
+    )))
+}
+
+/// Loads persisted state at startup. Returns the state (if any) and
+/// whether saving is allowed: `false` only for a newer-schema
+/// document, which this build must not overwrite.
+#[cfg(target_arch = "wasm32")]
+pub fn load() -> (Option<AppData>, bool) {
+    let Some(raw) = storage_get(STORAGE_KEY) else {
+        return (None, true);
+    };
+    match decode(&raw) {
+        LoadOutcome::Loaded(data) => (Some(*data), true),
+        LoadOutcome::Corrupt => {
+            // Preserve the first corrupt copy only; later ones are
+            // most likely this session's own defaults gone wrong.
+            if storage_get(CORRUPT_KEY).is_none() {
+                let _ = storage_set(CORRUPT_KEY, &raw);
+            }
+            (None, true)
+        }
+        LoadOutcome::Future(_) => (None, false),
+    }
+}
+
+/// Host stub: no `localStorage`, defaults render, saves are no-ops.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load() -> (Option<AppData>, bool) {
+    (None, true)
+}
+
+/// Saves `encoded` (from [`encode`]), retrying once with trimmed
+/// history when the write fails, quota being the usual cause.
+/// Returns whether anything was stored; failure never panics and
+/// the in-memory state keeps working for the session.
+#[cfg(target_arch = "wasm32")]
+pub fn save_encoded(encoded: &str, data: &AppData) -> bool {
+    storage_set(STORAGE_KEY, encoded)
+        || (data.history.len() > HISTORY_QUOTA_KEEP
+            && storage_set(STORAGE_KEY, &encode_trimmed(data)))
+}
+
+/// Host stub: nothing to save to.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_encoded(_encoded: &str, _data: &AppData) -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+fn storage() -> Option<wasm_bindgen::JsValue> {
+    use leptos::web_sys::js_sys::Reflect;
+    use wasm_bindgen::JsValue;
+    let window = leptos::web_sys::window().map(JsValue::from)?;
+    // The getter itself throws when storage is blocked.
+    let storage = Reflect::get(&window, &JsValue::from_str("localStorage")).ok()?;
+    (!storage.is_null() && !storage.is_undefined()).then_some(storage)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn storage_get(key: &str) -> Option<String> {
+    use leptos::web_sys::js_sys::{Function, Reflect};
+    use wasm_bindgen::{JsCast, JsValue};
+    let storage = storage()?;
+    let get_item = Reflect::get(&storage, &JsValue::from_str("getItem"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    get_item
+        .call1(&storage, &JsValue::from_str(key))
+        .ok()?
+        .as_string()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn storage_set(key: &str, value: &str) -> bool {
+    use leptos::web_sys::js_sys::{Function, Reflect};
+    use wasm_bindgen::{JsCast, JsValue};
+    let Some(storage) = storage() else {
+        return false;
+    };
+    let Ok(set_item) = Reflect::get(&storage, &JsValue::from_str("setItem"))
+        .and_then(|function| function.dyn_into::<Function>().map_err(|_| JsValue::NULL))
+    else {
+        return false;
+    };
+    set_item
+        .call2(&storage, &JsValue::from_str(key), &JsValue::from_str(value))
+        .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> AppData {
+        let mut data = AppData::from_values(
+            &[json!({
+                "_id": "allChannels", "name": "All Channels",
+                "subscriptions": [{"id": "UC1", "name": "Chan", "thumbnail": "t.png"}],
+            })],
+            "allChannels",
+            json!({"currentLocale": "id-ID", "autoplay": true, "volume": 80}),
+            &[json!({
+                "videoId": "v1", "title": "Title", "author": "Chan",
+                "authorId": "UC1", "timeWatched": 1_700_000_000_000_i64,
+                "isWatched": true,
+            })],
+            &[],
+        );
+        data.settings.insert(
+            "defaultInvidiousInstance".into(),
+            json!("https://inv.example"),
+        );
+        data
+    }
+
+    #[test]
+    fn round_trip_keeps_settings_subscriptions_and_history() {
+        let data = sample();
+        let LoadOutcome::Loaded(loaded) = decode(&encode(&data)) else {
+            panic!("own document must decode");
+        };
+        assert_eq!(*loaded, data);
+        assert!(loaded.is_subscribed("UC1"));
+        // Unmodeled subscription fields survive the round trip.
+        assert_eq!(
+            loaded.active_profile().subscriptions[0]["thumbnail"],
+            json!("t.png")
+        );
+    }
+
+    #[test]
+    fn legacy_document_without_version_loads_and_migrates_on_save() {
+        let raw = json!({
+            "activeProfileId": "allChannels",
+            "profiles": [{"_id": "allChannels", "subscriptions": [{"id": "UC2"}]}],
+            "settings": {"autoplay": false},
+            "history": [],
+        })
+        .to_string();
+        let LoadOutcome::Loaded(loaded) = decode(&raw) else {
+            panic!("legacy document must decode");
+        };
+        assert!(loaded.is_subscribed("UC2"));
+        let rewritten: Value = serde_json::from_str(&encode(&loaded)).unwrap();
+        assert_eq!(rewritten["version"], json!(SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn newer_schema_is_left_alone() {
+        let raw = json!({"version": SCHEMA_VERSION + 1, "settings": {}}).to_string();
+        assert_eq!(decode(&raw), LoadOutcome::Future(SCHEMA_VERSION + 1));
+    }
+
+    #[test]
+    fn corrupt_documents_are_not_defaults() {
+        for raw in [
+            "not json",
+            "[1,2]",
+            r#"{"version":"1"}"#,
+            r#"{"profiles":"oops"}"#,
+            r#"{"settings":[1]}"#,
+            r#"{"history":{}}"#,
+            r#"{"activeProfileId":7}"#,
+        ] {
+            assert_eq!(decode(raw), LoadOutcome::Corrupt, "{raw}");
+        }
+    }
+
+    #[test]
+    fn partial_document_keeps_what_it_has() {
+        let LoadOutcome::Loaded(loaded) = decode(r#"{"settings":{"volume":42}}"#) else {
+            panic!("partial document must decode");
+        };
+        assert_eq!(loaded.setting("volume"), Some(&json!(42)));
+        assert_eq!(loaded.profiles.len(), 1);
+        assert!(loaded.history.is_empty());
+    }
+
+    #[test]
+    fn trimmed_save_keeps_newest_history_and_all_settings() {
+        let mut data = sample();
+        data.history = (0..HISTORY_QUOTA_KEEP + 50)
+            .map(|index| crate::screens::library::HistoryEntry {
+                video_id: format!("v{index}"),
+                title: String::new(),
+                author: String::new(),
+                author_id: String::new(),
+                time_watched_ms: index as i64,
+                is_watched: false,
+            })
+            .collect();
+        let LoadOutcome::Loaded(loaded) = decode(&encode_trimmed(&data)) else {
+            panic!("trimmed document must decode");
+        };
+        assert_eq!(loaded.history.len(), HISTORY_QUOTA_KEEP);
+        assert_eq!(
+            loaded.history[0].video_id,
+            format!("v{}", HISTORY_QUOTA_KEEP + 49)
+        );
+        assert!(loaded.is_subscribed("UC1"));
+        assert_eq!(loaded.setting("volume"), Some(&json!(80)));
+    }
+}

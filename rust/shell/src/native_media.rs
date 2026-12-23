@@ -20,7 +20,9 @@
 //! unguessable token path, only the discovered device's address may
 //! fetch it, and GET/HEAD/Range are forwarded to the one validated
 //! media URL (redirects revalidated per hop, non-public upstream
-//! addresses refused, connects pinned to the validated addresses).
+//! addresses refused, connects pinned to the validated addresses,
+//! and googlevideo playback hops carry the youtube.com referrer
+//! the Electron shell's cast relay sends).
 //! There is no audio mux here, and a device that
 //! was not discovered is an error, never a pretend success.
 
@@ -375,7 +377,7 @@ pub fn download_http(
             return Err("cancelled".to_string());
         }
         let response = if current.is_https() {
-            open_https(&current, "GET", None, None)?
+            open_https(&current, "GET", &[], None)?
         } else {
             open_http(&current, "GET", &[], None, None)?
         };
@@ -950,8 +952,9 @@ fn fetch_upstream(
         if let Some(range) = range {
             headers.push(("Range", range));
         }
+        push_youtube_media_headers(&current, &mut headers);
         let response = if current.is_https() {
-            open_https(&current, method, range, Some(addresses))?
+            open_https(&current, method, &headers, Some(addresses))?
         } else {
             open_http(&current, method, &headers, None, Some(&addresses))?
         };
@@ -965,6 +968,19 @@ fn fetch_upstream(
         return Ok(response);
     }
     Err(format!("too many redirects (more than {MAX_REDIRECTS})"))
+}
+
+/// The headers the Electron shell adds per hop for YouTube media
+/// (`castIpc.js`): googlevideo playback URLs are served for a
+/// youtube.com referrer, so the relay must name one or the cast
+/// gets refused upstream. Scoped to the exact host suffix and
+/// path, so a redirect elsewhere never carries them.
+fn push_youtube_media_headers<'a>(url: &ParsedUrl, headers: &mut Vec<(&'a str, &'a str)>) {
+    let path = url.path_query.split('?').next().unwrap_or("");
+    if url.host.to_ascii_lowercase().ends_with(".googlevideo.com") && path == "/videoplayback" {
+        headers.push(("Referer", "https://www.youtube.com/"));
+        headers.push(("Origin", "https://www.youtube.com"));
+    }
 }
 
 /// Resolves the upstream host once, refusing non-public addresses
@@ -1303,7 +1319,7 @@ impl ureq::unversioned::resolver::Resolver for PinnedResolver {
 fn open_https(
     url: &ParsedUrl,
     method: &str,
-    range: Option<&str>,
+    headers: &[(&str, &str)],
     pinned: Option<Vec<SocketAddr>>,
 ) -> Result<HttpResponse, String> {
     let config = ureq::Agent::config_builder()
@@ -1335,8 +1351,8 @@ fn open_https(
     .header("User-Agent", "OpenTubeX")
     .header("Accept", "*/*")
     .header("Accept-Encoding", "identity");
-    if let Some(range) = range {
-        request = request.header("Range", range);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
     }
     let response = request.call().map_err(|error| match error {
         // BadUri echoes the URL, which can carry a signed query.
@@ -2160,6 +2176,41 @@ mod tests {
                 continue;
             }
             assert_eq!(parse_range(bad), None, "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn youtube_media_headers_match_cast_ipc_scope() {
+        let headers_for = |url: &str| {
+            let mut headers = Vec::new();
+            push_youtube_media_headers(&parse_http_url(url).unwrap(), &mut headers);
+            headers
+        };
+        // The Electron shell's cast relay names a youtube.com
+        // referrer for googlevideo playback, query included.
+        assert_eq!(
+            headers_for("https://rr1---sn-a.googlevideo.com/videoplayback?itag=22&sig=x"),
+            [
+                ("Referer", "https://www.youtube.com/"),
+                ("Origin", "https://www.youtube.com"),
+            ]
+        );
+        // Host case does not matter; the apex, lookalike hosts,
+        // and other paths get nothing, so a redirect away from
+        // googlevideo never carries the headers with it.
+        assert_eq!(
+            headers_for("https://RR1.GOOGLEVIDEO.COM/videoplayback").len(),
+            2
+        );
+        for url in [
+            "https://googlevideo.com/videoplayback",
+            "https://evilgooglevideo.com/videoplayback",
+            "https://rr1.googlevideo.com.attacker.example/videoplayback",
+            "https://rr1.googlevideo.com/videoplayback/extra",
+            "https://rr1.googlevideo.com/other?next=/videoplayback",
+            "https://example.com/videoplayback",
+        ] {
+            assert!(headers_for(url).is_empty(), "headers leaked to {url}");
         }
     }
 

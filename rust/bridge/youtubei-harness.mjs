@@ -12,7 +12,7 @@
 //   npm install --ignore-scripts youtubei.js@18.3.0 bgutils-js@4.0.3
 //   YOUTUBEI_PATH=/path/to/node_modules/youtubei.js \
 //   BGUTILS_PATH=/path/to/node_modules/bgutils-js \
-//     node rust/bridge/youtubei-harness.mjs [videoId] [--po] [--jsdom]
+//     node rust/bridge/youtubei-harness.mjs [videoId] [--po] [--jsdom] [--json]
 //
 // Without the env vars it tries the bare specifiers 'youtubei.js' /
 // 'bgutils-js' (works if run from a dir whose node_modules has them).
@@ -35,6 +35,20 @@
 // printed in full, only lengths/counts. Exit 0 means the harness ran
 // (individual steps may have failed and say so); exit 2 means the real
 // library could not be loaded at all.
+//
+// --json is the mode for a Rust (or any programmatic) consumer: the
+// same summary as a single line on stdout, nothing else printed. The
+// shape is versioned (`schemaVersion: 1`, `kind:
+// "opentubex-youtubei-harness"`, `anonymous: true`) and carries a
+// derived `verdict` next to the raw `steps`, so the consumer does not
+// re-derive policy from step internals: `videoOk` (basic info back
+// with playability OK), `streamingMode` (`direct-urls`, `sabr-only`
+// when 0 format URLs + 0 signature ciphers + a server-ABR URL,
+// `ciphered-no-url`, `no-urls`, or `unknown` when that step failed),
+// the counts behind it, `searchOk`, and `poToken`
+// (`attempted`/`ok`/`windowStub`, nulls when not attempted or not
+// reached). Without --json the same object is pretty-printed for a
+// human. Bump schemaVersion on any field removal or meaning change.
 
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -44,8 +58,61 @@ import { createExtractor, mintPoToken, poTokenValidForSecs } from './player-brid
 const args = process.argv.slice(2)
 const flags = new Set(args.filter(a => a.startsWith('--')))
 const videoId = args.find(a => !a.startsWith('--')) ?? 'jNQXAC9IVRw' // "Me at the zoo", public
+const jsonMode = flags.has('--json')
 
-const summary = { videoId, node: process.version, steps: {} }
+const summary = {
+  schemaVersion: 1,
+  kind: 'opentubex-youtubei-harness',
+  anonymous: true,
+  videoId,
+  node: process.version,
+  steps: {}
+}
+
+// The verdict is derived only from what the steps measured; a failed
+// or unattempted step stays unknown/null instead of reading as a
+// negative result. In particular `sabr-only` needs all three measured
+// facts (0 URLs, 0 ciphers, server-ABR URL present): 0 URLs alone
+// could just be undeciphered ciphers.
+function buildVerdict(steps) {
+  const noPlayer = steps['extractor-no-player']
+  const withPlayer = steps['extractor-with-player']
+  const po = steps['po-token-mint']
+  const measured = withPlayer?.ok ? withPlayer : null
+  const formatsWithUrl = measured?.formatsWithUrl ?? null
+  const formatsWithSignatureCipher = measured?.formatsWithSignatureCipher ?? null
+  const serverAbrStreamingUrlPresent = measured
+    ? measured.serverAbrStreamingUrlLength > 0
+    : null
+  const streamingMode = !measured
+    ? 'unknown'
+    : formatsWithUrl > 0
+      ? 'direct-urls'
+      : serverAbrStreamingUrlPresent && formatsWithSignatureCipher === 0
+        ? 'sabr-only'
+        : formatsWithSignatureCipher > 0
+          ? 'ciphered-no-url'
+          : 'no-urls'
+  return {
+    videoOk: !!(noPlayer?.ok && noPlayer.playability === 'OK'),
+    playability: withPlayer?.playability ?? noPlayer?.playability ?? null,
+    streamingMode,
+    formatsWithUrl,
+    formatsWithSignatureCipher,
+    serverAbrStreamingUrlPresent,
+    searchOk: !!steps.search?.ok,
+    poToken: {
+      attempted: !!po,
+      ok: po ? !!po.ok : null,
+      windowStub: po?.windowStub ?? null
+    }
+  }
+}
+
+function emit() {
+  summary.verdict = buildVerdict(summary.steps)
+  console.log(jsonMode ? JSON.stringify(summary) : JSON.stringify(summary, null, 2))
+}
 
 function errView(error) {
   const chain = []
@@ -100,7 +167,7 @@ try {
   youtubei = await loadPackage('YOUTUBEI_PATH', 'youtubei.js')
 } catch (error) {
   summary.library = errView(error)
-  console.log(JSON.stringify(summary, null, 2))
+  emit()
   process.exit(2)
 }
 summary.library = {
@@ -258,4 +325,4 @@ if (flags.has('--po')) {
   })
 }
 
-console.log(JSON.stringify(summary, null, 2))
+emit()

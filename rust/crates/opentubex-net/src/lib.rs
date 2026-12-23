@@ -6,6 +6,7 @@
 //! crate is the Rust logic around them.
 
 pub mod http;
+pub mod innertube;
 pub mod invidious;
 pub mod rss;
 pub mod sponsorblock;

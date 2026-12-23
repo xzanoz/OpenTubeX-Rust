@@ -1,9 +1,11 @@
 //! Application shell: hash routing and the side navigation frame.
 //!
 //! Routes come from [`crate::data::parse_route`]; screens render
-//! from the [`AppData`] the shell hands in (default state until the
-//! shell supplies storage). Parameterized routes (search, channel,
-//! playlist, watch) fetch their document from the configured
+//! from the [`AppData`] the shell hands in; without a shell, the
+//! web build persists settings, subscriptions, and history in
+//! `localStorage` (see [`crate::persist`]). Parameterized routes
+//! (search, channel, playlist, watch) fetch their document from
+//! the configured
 //! Invidious instance (`defaultInvidiousInstance` setting): through
 //! the Tauri shell's allowlisted `invidious_get` command when
 //! running in Tauri (its allowlist covers search, channels,
@@ -3218,11 +3220,33 @@ pub fn App() -> impl IntoView {
 }
 
 /// The application: side navigation plus the routed screen.
-/// `data` is the shell-supplied state; without it the default
-/// (main profile only) state renders.
+/// `data` is the shell-supplied state, and the shell then owns
+/// persistence. Without it the web build loads settings,
+/// subscriptions, and history from `localStorage` (see
+/// [`crate::persist`]) and saves them back on every change, so a
+/// reload keeps the user's state; a newer-schema document disables
+/// saving instead of being overwritten.
 #[component]
 pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
-    let data = RwSignal::new(data.unwrap_or_default());
+    let (initial, persist_enabled) = match data {
+        Some(data) => (data, false),
+        None => {
+            let (loaded, save_allowed) = crate::persist::load();
+            (loaded.unwrap_or_default(), save_allowed)
+        }
+    };
+    let data = RwSignal::new(initial);
+    if persist_enabled {
+        // Save on change, skipping rewrites of the same document.
+        // The first run also migrates a legacy document forward.
+        Effect::new(move |previous: Option<String>| {
+            let encoded = data.with(crate::persist::encode);
+            if previous.as_deref() != Some(encoded.as_str()) {
+                data.with_untracked(|data| crate::persist::save_encoded(&encoded, data));
+            }
+            encoded
+        });
+    }
     // Screen labels read through i18n. The built-in en/id tables
     // render first; the effect below loads the real locale YAML
     // in the background at startup and reloads it whenever

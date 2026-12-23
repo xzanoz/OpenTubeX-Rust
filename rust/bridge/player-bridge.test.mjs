@@ -8,6 +8,11 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   BridgeError, OpenTubeXBridge, attachPlayer, createExtractor, createPlayer,
   discardAttestation, emitEvent, mintFromAttestation, mintPoToken, onEvent,
@@ -630,4 +635,85 @@ test('po-token: validation rejects before any import or mint; no attestation is 
     bgutilsUrls: nowhere, videoId: 'vid1', context: {},
     initialAttestationData: { R: {} }, ytConfig: {}
   }), 'po-token/mint-failed') // no window in Node: refuses, never mints here
+})
+
+// youtubei-harness.mjs --json is the structured mode a Rust consumer
+// parses: one line, versioned, with a derived verdict. Exercised here
+// against a mock library in the pinned dist layout (no network, no
+// real youtubei.js): playability OK, adaptive formats with neither
+// url nor signature_cipher, and a server-ABR URL, i.e. the SABR-only
+// shape the anonymous live run measured.
+test('harness --json: single-line versioned summary, SABR-only verdict', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opentubex-harness-'))
+  try {
+    mkdirSync(join(dir, 'dist', 'src', 'platform'), { recursive: true })
+    writeFileSync(join(dir, 'package.json'), '{"version":"0.0.0-mock"}')
+    writeFileSync(join(dir, 'dist', 'src', 'platform', 'node.js'), `
+      export const Platform = { shim: {} }
+      export const Innertube = {
+        async create() {
+          return {
+            session: {
+              context: { client: { clientVersion: 'mock', visitorData: 'v' } },
+              player: { signature_timestamp: 1, decipher: async url => url }
+            },
+            async getBasicInfo(videoId) {
+              return {
+                playability_status: { status: 'OK' },
+                basic_info: { id: videoId, title: 'Mock', author: 'Mock' },
+                streaming_data: {
+                  formats: [],
+                  adaptive_formats: [{ itag: 140 }, { itag: 248 }],
+                  server_abr_streaming_url: 'https://example.invalid/sabr?sig=secret'
+                }
+              }
+            },
+            async search() { return { page: { contents: [] } } }
+          }
+        }
+      }
+    `)
+    const harness = join(dirname(fileURLToPath(import.meta.url)), 'youtubei-harness.mjs')
+    const run = spawnSync(process.execPath, [harness, '--json'], {
+      encoding: 'utf8',
+      env: { ...process.env, YOUTUBEI_PATH: dir }
+    })
+    assert.equal(run.status, 0, run.stderr)
+    assert.equal(run.stdout.trim().split('\n').length, 1)
+    assert.ok(!run.stdout.includes('example.invalid'), 'streaming URLs are never printed')
+    const summary = JSON.parse(run.stdout)
+    assert.equal(summary.schemaVersion, 1)
+    assert.equal(summary.kind, 'opentubex-youtubei-harness')
+    assert.equal(summary.anonymous, true)
+    assert.deepEqual(summary.verdict, {
+      videoOk: true,
+      playability: 'OK',
+      streamingMode: 'sabr-only',
+      formatsWithUrl: 0,
+      formatsWithSignatureCipher: 0,
+      serverAbrStreamingUrlPresent: true,
+      searchOk: true,
+      poToken: { attempted: false, ok: null, windowStub: null }
+    })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('harness --json: unloadable library still emits structured JSON, exit 2', () => {
+  const harness = join(dirname(fileURLToPath(import.meta.url)), 'youtubei-harness.mjs')
+  const run = spawnSync(process.execPath, [harness, '--json'], {
+    encoding: 'utf8',
+    env: { ...process.env, YOUTUBEI_PATH: join(tmpdir(), 'opentubex-no-such-library') }
+  })
+  assert.equal(run.status, 2, run.stderr)
+  const summary = JSON.parse(run.stdout)
+  assert.equal(summary.schemaVersion, 1)
+  assert.equal(summary.library.ok, false)
+  // Nothing was measured, so the verdict says unknown, not a negative.
+  assert.equal(summary.verdict.videoOk, false)
+  assert.equal(summary.verdict.streamingMode, 'unknown')
+  assert.equal(summary.verdict.formatsWithUrl, null)
+  assert.deepEqual(summary.verdict.poToken,
+    { attempted: false, ok: null, windowStub: null })
 })
