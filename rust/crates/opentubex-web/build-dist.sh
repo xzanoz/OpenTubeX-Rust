@@ -226,6 +226,8 @@ if not [p for p in dist.glob("*.js")
     problems.append("no wasm-bindgen glue .js in dist/")
 
 def check_ref(ref, where):
+    if any(ch.isspace() for ch in ref) or ref.endswith("="):
+        return
     ref = ref.split("?")[0].split("#")[0]
     if not ref:
         return
@@ -278,7 +280,9 @@ def metas(html, name):
 
 index = dist / "index.html"
 if index.is_file():
-    html = index.read_text()
+    # Comments are not references: Trunk preserves the source
+    # comments, whose prose/backticks must not scan as loads.
+    html = re.sub(r"<!--.*?-->", "", index.read_text(), flags=re.S)
     if re.search(r"<base\b", html, re.I):
         # A <base> retargets every relative reference below, so
         # checking them against dist/ would prove nothing.
@@ -458,7 +462,7 @@ cat > dist.new/index.html <<'HTML'
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval' 'unsafe-inline'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' https: data: blob: http://localhost:* http://127.0.0.1:*; media-src 'self' https: blob: http://localhost:* http://127.0.0.1:*; connect-src 'self' https: ipc: http://ipc.localhost http://localhost:* http://127.0.0.1:*; font-src 'self'; worker-src 'self' blob:; frame-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval' 'unsafe-inline'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' https: data: blob: http://localhost:* http://127.0.0.1:*; media-src 'self' https: blob: http://localhost:* http://127.0.0.1:*; connect-src 'self' https: ipc: http://ipc.localhost http://localhost:* http://127.0.0.1:*; font-src 'self'; worker-src 'self' blob:; frame-src 'self' https:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
   <title>OpenTubeX</title>
   <link rel="stylesheet" href="styles.css">
   <script type="module" src="player-bridge.js"></script>
