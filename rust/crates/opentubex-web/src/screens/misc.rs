@@ -49,6 +49,11 @@ pub fn format_count(count: i64) -> String {
         return count.to_string();
     };
     let rounded = format!("{value:.1}");
+    // 999_999 rounds to 1000.0K; promote instead of rendering that.
+    if rounded.trim_start_matches('-') == "1000.0" && suffix != "B" {
+        let next = if suffix == "K" { "M" } else { "B" };
+        return format!("{}1{next}", if count < 0 { "-" } else { "" });
+    }
     format!("{}{suffix}", rounded.strip_suffix(".0").unwrap_or(&rounded))
 }
 
@@ -191,7 +196,8 @@ impl SettingDef {
     }
 }
 
-/// Settings of one panel, optionally narrowed by a label/key search.
+/// Settings of one panel; a non-empty label/key search looks
+/// across every panel, like the Vue settings search.
 pub fn filter_settings<'a>(
     defs: &'a [SettingDef],
     panel: &str,
@@ -199,7 +205,7 @@ pub fn filter_settings<'a>(
 ) -> Vec<&'a SettingDef> {
     let query = query.trim().to_lowercase();
     defs.iter()
-        .filter(|def| def.panel == panel)
+        .filter(|def| query.is_empty() && def.panel == panel || !query.is_empty())
         .filter(|def| {
             query.is_empty()
                 || def.label.to_lowercase().contains(&query)
@@ -222,34 +228,60 @@ pub struct InvidiousInstance {
     pub url: String,
 }
 
-/// Normalizes a typed instance address with the same rules as
-/// `invidious_instance` in `data.rs` (which reads it back from
-/// `AppData`): http(s) only, credentials stripped, trailing slashes
-/// removed, no whitespace, non-empty host. `None` when invalid.
+/// Normalizes a typed instance address: http(s) only (any case,
+/// stored lowercase), credentials stripped, trailing slashes
+/// removed, no whitespace/query/fragment, valid host and port.
+/// Stricter than `invidious_instance` in `data.rs`, which reads
+/// stored values back; the picker never saves what that rejects.
+/// `None` when invalid.
 pub fn normalize_invidious_instance(raw: &str) -> Option<String> {
     let raw = raw.trim();
+    // Query/fragment/backslash would corrupt the API paths the
+    // shell appends to this address; whitespace/control too.
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) || raw.contains(['?', '#', '\\']) {
+        return None;
+    }
     let (scheme, rest) = raw.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
     if scheme != "https" && scheme != "http" {
         return None;
     }
-    // Strip any userinfo: `user:password@host` keeps only the host.
-    let rest = match rest.split_once('/') {
-        Some((authority, path)) => {
-            let host = authority.rsplit('@').next().unwrap_or(authority);
-            format!("{host}/{path}")
-        }
-        None => rest.rsplit('@').next().unwrap_or(rest).to_owned(),
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, String::new()),
     };
-    let instance = format!("{scheme}://{}", rest.trim_end_matches('/'));
-    let host = instance
-        .split("://")
-        .nth(1)
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or_default();
-    if host.is_empty() || instance.chars().any(char::is_whitespace) {
+    // Strip any userinfo: `user:password@host` keeps only the host.
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return None;
+        }
+        (format!("[{host}]"), tail.strip_prefix(':'))
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host.to_owned(), Some(port)),
+            None => (authority.to_owned(), None),
+        }
+    };
+    if host.trim_matches(['[', ']']).is_empty()
+        || host.contains(['[', ']']) && !host.starts_with('[')
+    {
         return None;
     }
-    Some(instance)
+    if let Some(port) = port {
+        if port.parse::<u16>().map_or(true, |port| port == 0) {
+            return None;
+        }
+    }
+    let authority = match port {
+        Some(port) => format!("{}:{port}", host.to_ascii_lowercase()),
+        None => host.to_ascii_lowercase(),
+    };
+    Some(format!(
+        "{scheme}://{authority}{}",
+        path.trim_end_matches('/')
+    ))
 }
 
 /// Parses an instance list document in any shape the app already
@@ -479,6 +511,17 @@ impl InvidiousInstancesState {
     }
 }
 
+/// Picker shows on its panel, or when a settings search names it
+/// (including plurals and the stored key) from any panel.
+pub fn invidious_picker_visible(panel: &str, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    query.is_empty() && panel == "advanced"
+        || !query.is_empty()
+            && ("invidious instance defaultinvidiousinstance".contains(&query)
+                || query.contains("invidious")
+                || query.contains("instance"))
+}
+
 #[component]
 pub fn Settings(
     defs: Vec<SettingDef>,
@@ -531,11 +574,11 @@ pub fn Settings(
     let (panel, set_panel) = signal(SETTINGS_PANELS[0].0.to_owned());
     let (query, set_query) = signal(String::new());
 
-    // First time the picker panel shows, ask the shell for the
-    // public list. Only `panel` is tracked: an error stays put
+    // First time the picker shows, ask the shell for the public
+    // list. Panel/query are tracked, state is not: an error stays
     // until the retry button, never an automatic refetch loop.
     Effect::new(move |_| {
-        if panel.get() == "advanced"
+        if invidious_picker_visible(&panel.get(), &query.get())
             && matches!(
                 instances_state.get_untracked(),
                 InvidiousInstancesState::Idle
@@ -580,8 +623,11 @@ pub fn Settings(
                         let pressed_id = id.clone();
                         view! {
                             <button
+                                type="button"
                                 class:active=move || panel.get() == active_id
-                                aria-pressed=move || (panel.get() == pressed_id).to_string()
+                                aria-current=move || {
+                                    (panel.get() == pressed_id).then_some("true")
+                                }
                                 on:click=move |_| set_panel.set(id.clone())
                             >
                                 {settings_panel_label(&id, title)}
@@ -600,11 +646,7 @@ pub fn Settings(
                     // `defaultInvidiousInstance` through `apply`, the
                     // same save path as every other row; an invalid
                     // address saves nothing and shows an error.
-                    let picker = (panel.get() == "advanced"
-                        && (query_text.trim().is_empty()
-                            || "invidious instance"
-                                .contains(&query_text.trim().to_lowercase())))
-                    .then(|| {
+                    let picker = invidious_picker_visible(&panel.get(), &query_text).then(|| {
                         let raw = all
                             .iter()
                             .find(|def| def.key == INVIDIOUS_INSTANCE_KEY)
@@ -612,8 +654,8 @@ pub fn Settings(
                             .unwrap_or_default()
                             .trim()
                             .to_owned();
-                        let current =
-                            normalize_invidious_instance(&raw).unwrap_or(raw);
+                        let normalized = normalize_invidious_instance(&raw);
+                        let current = normalized.clone().unwrap_or_default();
                         // Public list first (already sorted), then
                         // any list the defs carried, then the
                         // current value so it always stays
@@ -681,7 +723,7 @@ pub fn Settings(
                                                         stroke-linejoin="round"
                                                     />
                                                 </svg>
-                                                {tr("Global.Retry", "Retry")}
+                                                {tr("Video.Retry Now", "Retry now")}
                                             </button>
                                         }
                                     })}
@@ -717,7 +759,10 @@ pub fn Settings(
                             _ => view! { <span></span> }.into_any(),
                         };
                         let selected = current.clone();
-                        let typed = current.clone();
+                        // An invalid stored address stays editable
+                        // in the text field but is never offered
+                        // back as a selectable, savable option.
+                        let typed = if current.is_empty() { raw.clone() } else { current.clone() };
                         let status = (!current.is_empty()).then(|| {
                             tr_format(
                                 "Settings.General Settings.The currently set default instance is {instance}",
@@ -766,13 +811,25 @@ pub fn Settings(
                                         .collect_view()}
                                 </select>
                                 <input
-                                    type="text"
+                                    type="url"
+                                    inputmode="url"
+                                    autocomplete="off"
+                                    spellcheck="false"
                                     list="invidious-instances"
                                     placeholder="https://your-instance.example"
-                                    aria-label=tr(
-                                        "Settings.General Settings.Current Invidious Instance",
-                                        "Invidious instance",
+                                    aria-label=format!(
+                                        "{} URL",
+                                        tr(
+                                            "Settings.General Settings.Current Invidious Instance",
+                                            "Invidious instance",
+                                        )
                                     )
+                                    aria-invalid=move || instance_error.get().to_string()
+                                    aria-describedby=move || {
+                                        instance_error
+                                            .get()
+                                            .then_some("invidious-instance-error")
+                                    }
                                     prop:value=typed
                                     on:change=move |ev| {
                                         let value = event_target_value(&ev);
@@ -808,7 +865,11 @@ pub fn Settings(
                                 {move || {
                                     instance_error.get().then(|| {
                                         view! {
-                                            <p class="setting-error" role="alert">
+                                            <p
+                                                class="setting-error"
+                                                id="invidious-instance-error"
+                                                role="alert"
+                                            >
                                                 {tr(
                                                     "Settings.General Settings.Yattee Server.Errors.Invalid URL",
                                                     "Enter the server URL, starting with https:// or http://.",
@@ -835,7 +896,7 @@ pub fn Settings(
                             })
                             .collect();
                     if rows.is_empty() && picker.is_none() {
-                        return view! { <p class="empty">{tr("Settings.No Settings Found", "No Settings")}</p> }.into_any();
+                        return view! { <p class="empty" role="status">{tr("Settings.No Settings Found", "No Settings")}</p> }.into_any();
                     }
                     let rows_view = rows.into_iter()
                         .map(|def| {
@@ -944,7 +1005,7 @@ impl SearchResultItem {
     /// `type` is `"video"` (default), `"channel"` or `"playlist"`; the id
     /// comes from `videoId` / `authorId` / `playlistId` (or plain `id`).
     pub fn from_value(doc: &Value) -> Self {
-        let kind = match text(doc, "type").as_str() {
+        let kind = match text(doc, "type").trim().to_lowercase().as_str() {
             "channel" => SearchKind::Channel,
             "playlist" => SearchKind::Playlist,
             _ => SearchKind::Video,
@@ -964,9 +1025,9 @@ impl SearchResultItem {
         }
         Self {
             kind,
-            id,
-            title,
-            subtitle: text(doc, "author"),
+            id: id.trim().to_owned(),
+            title: title.trim().to_owned(),
+            subtitle: text(doc, "author").trim().to_owned(),
         }
     }
 }
@@ -1032,7 +1093,7 @@ pub fn SearchResults(
                 }
             })}
             {if items.is_empty() {
-                view! { <p class="empty">{tr("Search Filters.No results", "No results")}</p> }.into_any()
+                view! { <p class="empty" role="status">{tr("CommandPalette.No Results", "No matching results")}</p> }.into_any()
             } else {
                 view! {
                     <ul>
@@ -1051,6 +1112,7 @@ pub fn SearchResults(
                                 view! {
                                     <li>
                                         <button
+                                            type="button"
                                             class="search-result"
                                             data-kind=kind
                                             on:click=move |_| {
@@ -1184,6 +1246,7 @@ pub fn ChannelHeader(
                     }
                 })}
             <button
+                type="button"
                 class="subscribe"
                 aria-pressed=info.is_subscribed.to_string()
                 on:click=move |_| {
@@ -1192,13 +1255,16 @@ pub fn ChannelHeader(
                     }
                 }
             >
+                <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16">
+                    <path d="M8 1.5a4.5 4.5 0 0 1 4.5 4.5c0 3 .8 4.2 1.5 5h-12C2.7 10.2 3.5 9 3.5 6A4.5 4.5 0 0 1 8 1.5ZM6.7 13.5a1.4 1.4 0 0 0 2.6 0" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
                 {if info.is_subscribed {
                     tr("Comments.Subscribed", "Subscribed")
                 } else {
                     tr("Channel.Subscribe", "Subscribe")
                 }}
             </button>
-            <nav class="channel-tabs" role="tablist" aria-label=tr("Channel.Channel tabs", "Channel tabs")>
+            <nav class="channel-tabs" aria-label=tr("Channel.Channel tabs", "Channel tabs")>
                 {tabs
                     .into_iter()
                     .map(|tab| {
@@ -1210,9 +1276,9 @@ pub fn ChannelHeader(
                         let selected = tab == current;
                         view! {
                             <button
-                                role="tab"
+                                type="button"
                                 class:active=selected
-                                aria-selected=selected.to_string()
+                                aria-current=selected.then_some("true")
                                 on:click=move |_| {
                                     if let Some(on_tab) = on_tab {
                                         on_tab.run(tab.clone());
@@ -1341,6 +1407,7 @@ pub fn PlaylistHeader(
             {first_playable.map(|video_id| {
                 view! {
                     <button
+                        type="button"
                         class="play-all"
                         on:click=move |_| {
                             if let Some(on_play) = on_play {
@@ -1348,6 +1415,9 @@ pub fn PlaylistHeader(
                             }
                         }
                     >
+                        <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16">
+                            <path d="M4 2.5v11l9-5.5Z" fill="currentColor" />
+                        </svg>
                         {tr("User Playlists.Play all", "Play all")}
                     </button>
                 }
@@ -1373,6 +1443,7 @@ pub fn PlaylistList(
                     view! {
                         <li>
                             <button
+                                type="button"
                                 class="playlist-item"
                                 class:current=is_current
                                 aria-current=is_current.then_some("true")
@@ -1386,7 +1457,7 @@ pub fn PlaylistList(
                                 <span class="item-index">{index + 1}</span>
                                 <span class="item-title">
                                     {if item.unavailable {
-                                        tr("Video.Unavailable video", "Unavailable video")
+                                        tr("Removed Videos.Statuses.Unavailable", "No longer available")
                                     } else {
                                         item.title.clone()
                                     }}
@@ -1462,7 +1533,13 @@ pub fn WatchShell(
     view! {
         <section class="watch">
             <div id="player-bridge" class="player-bridge" data-video-id=info.video_id.clone()></div>
-            <h2 class="watch-title">{info.title}</h2>
+            {(!info.title.trim().is_empty())
+                .then(|| view! { <h2 class="watch-title">{info.title.clone()}</h2> })}
+            {(!info.author.trim().is_empty()
+                || info.view_count.is_some()
+                || info.like_count.is_some())
+            .then(|| {
+                view! {
             <p class="watch-meta">
                 {info.author}
                 {info.view_count.map(|views| {
@@ -1488,6 +1565,8 @@ pub fn WatchShell(
                     )
                 })}
             </p>
+                }
+            })}
             {(!info.description.is_empty())
                 .then(|| {
                     view! {
@@ -1596,12 +1675,26 @@ mod tests {
             "autoplay"
         );
         assert!(filter_settings(&defs, "privacy", "").is_empty());
+        // A search looks across panels, not only the open one.
+        assert_eq!(filter_settings(&defs, "privacy", "theme")[0].key, "theme");
+        assert!(invidious_picker_visible("advanced", ""));
+        assert!(!invidious_picker_visible("general", ""));
+        assert!(invidious_picker_visible("general", "Invidious instances"));
+        assert!(invidious_picker_visible(
+            "general",
+            "defaultInvidiousInstance"
+        ));
+        assert!(!invidious_picker_visible("general", "theme"));
     }
 
     #[test]
     fn invidious_instance_validation_matches_data_rs() {
         assert_eq!(
             normalize_invidious_instance(" https://user:secret@inv.example/// ").as_deref(),
+            Some("https://inv.example")
+        );
+        assert_eq!(
+            normalize_invidious_instance("HTTPS://INV.Example/").as_deref(),
             Some("https://inv.example")
         );
         assert_eq!(
@@ -1614,6 +1707,14 @@ mod tests {
             "ftp://inv.example",
             "https://",
             "https://a b",
+            "https://inv.example?next=/api",
+            "https://inv.example#frag",
+            "https://?query",
+            "https://:8080",
+            "https://inv.example:99999",
+            "https://inv.example:abc",
+            "https://[::1]xyz",
+            "https://inv.example\\@evil.example",
         ] {
             assert_eq!(normalize_invidious_instance(bad), None, "{bad}");
         }
@@ -1825,6 +1926,12 @@ mod tests {
         assert_eq!(count_by_kind(&items), (1, 1, 1));
         assert_eq!(items[1].title, "Chan");
         assert!(search_results_from_value(&json!(null)).is_empty());
+        // Whitespace-only ids/titles are incomplete rows too.
+        assert!(search_results_from_value(&json!([
+            {"type": "video", "videoId": " ", "title": "One"},
+            {"type": "video", "videoId": "a", "title": "  "}
+        ]))
+        .is_empty());
     }
 
     #[test]
@@ -1851,6 +1958,9 @@ mod tests {
         assert_eq!(format_count(12_345), "12.3K");
         assert_eq!(format_count(1_200_000), "1.2M");
         assert_eq!(format_count(2_000_000_000), "2B");
+        // Rounding must promote, never render "1000K".
+        assert_eq!(format_count(999_999), "1M");
+        assert_eq!(format_count(-999_999), "-1M");
         assert_eq!(format_duration(0), "0:00");
         assert_eq!(format_duration(65), "1:05");
         assert_eq!(format_duration(3661), "1:01:01");

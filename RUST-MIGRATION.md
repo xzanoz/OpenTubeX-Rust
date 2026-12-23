@@ -26,13 +26,16 @@ This is a phase report, not "full Rust done". As of 2026-12-23:
   screens with parameters (search, channel, playlist, watch) fetch real
   Invidious documents from the configured instance, with loading, error,
   and empty states. Labels read through i18n (195 keys) with locale YAML
-  loading and reload when the Settings locale changes. Lists paginate
+  loading, base-language fallback (`es` under `es-AR`), and reload
+  when the Settings locale changes. Fetch results are generation-
+  stamped so stale route, comments, channel-search, and Load-more
+  responses cannot overwrite newer state. Lists paginate
   with "Load more", including comments, hashtag, and channel community
   continuation pages; the channel screen has community and
   channel-search tabs wired end to end; Settings fetches the public
   Invidious instance list for its picker with the JavaScript store's
   15-second timeout, CORS filter on plain web, and bundled
-  `static/invidious-instances.json` fallback (122 web tests). A local
+  `static/invidious-instances.json` fallback (146 web tests). A local
   release `dist` can be rebuilt without Trunk by
   `rust/crates/opentubex-web/build-dist.sh` for the real-browser
   fetch, locale, and phone-layout gate; that gate has not passed yet.
@@ -45,16 +48,17 @@ This is a phase report, not "full Rust done". As of 2026-12-23:
   over http and https, DLNA discovery, and a local casting media proxy
   (unguessable token path, discovered-device address only, GET/HEAD/
   Range forwarded to the one validated media URL, upstream addresses
-  resolved once, checked, and pinned per redirect hop). CI runs the
-  shell tests on Ubuntu, Windows, and macOS with the real Trunk dist
-  embedded and the shell lockfile committed; no physical DLNA device
+  resolved once, checked, and pinned per redirect hop). CI runs shell clippy and tests on Ubuntu, Windows, and macOS with
+  the real Trunk dist embedded and the shell lockfile committed;
+  the Tauri global is exposed so the renderer can reach shell
+  commands instead of falling back to web behavior; no physical DLNA device
   or audio mux is proven. First green shell build 2026-12-23 (run 51177968978,
   Ubuntu CI).
 - **Thin JS bridge (phase 7): started.** `rust/bridge/player-bridge.js`
   is the one documented bridge (Shaka Player, Innertube/youtubei.js
   extractor, PO-token/BotGuard hook); the Rust player state machine,
   queue, quality, caption, and SponsorBlock logic sits around it. The
-  extractor surface is mock-tested 9/9
+  bridge surface is mock-tested 15/15
   (`rust/bridge/player-bridge.test.mjs`), and a browser-gate harness is
   ready but has not been run yet. The youtubei.js and PO-token paths
   have not been exercised against the real libraries or live YouTube.
@@ -65,8 +69,8 @@ This is a phase report, not "full Rust done". As of 2026-12-23:
 
 | Platform | Proven so far | Not yet proven / not done |
 | --- | --- | --- |
-| Web | Release WASM (1.2 MB) rendered in Camoucat at 390x844: Home with CSS and bottom navigation, hash routes to History and Subscriptions, no console errors. Parameterized screens fetch real Invidious documents; i18n (195 keys, locale YAML, reload), "Load more" pagination, channel community/search tabs, comments/hashtag/community pagination, and the public-instance picker fetch with timeout and bundled fallback are implemented with 122 web tests. A public DASH manifest played through the bridge with real shaka-player 5.3.7 in Camoucat. | Live-browser check on a real phone including the player; the browser-gate harness run; youtubei.js/PO-token against the real libraries and live YouTube; yt.nazuaf.com switch-over; load measurement against the current build. |
-| Desktop | Tauri shell builds green in Ubuntu CI (run 51177968978) with datastore and Invidious commands, a strict Invidious route allowlist, native downloads over http and https, DLNA discovery, and a local casting media proxy. CI runs shell tests on Ubuntu, Windows, and macOS with the real Trunk dist embedded. | A packaged desktop app exercised end to end in a real browser/webview with the Leptos frontend and player; casting on a physical DLNA device; audio mux. |
+| Web | Release WASM (1.2 MB) rendered in Camoucat at 390x844: Home with CSS and bottom navigation, hash routes to History and Subscriptions, no console errors. Parameterized screens fetch real Invidious documents; i18n (195 keys, locale YAML, reload), "Load more" pagination, channel community/search tabs, comments/hashtag/community pagination, and the public-instance picker fetch with timeout and bundled fallback are implemented with 146 web tests. A public DASH manifest played through the bridge with real shaka-player 5.3.7 in Camoucat. | Live-browser check on a real phone including the player; the browser-gate harness run; youtubei.js/PO-token against the real libraries and live YouTube; yt.nazuaf.com switch-over; load measurement against the current build. |
+| Desktop | Tauri shell builds green in Ubuntu CI (run 51177968978) with datastore and Invidious commands, a strict Invidious route allowlist, native downloads over http and https, DLNA discovery, and a local casting media proxy. CI runs shell clippy and tests on Ubuntu, Windows, and macOS with the real Trunk dist embedded. | A packaged desktop app exercised end to end in a real browser/webview with the Leptos frontend and player; casting on a physical DLNA device; audio mux. |
 | Android | Nothing Rust-side yet; the existing Java/Capacitor shell remains authoritative. | Any Tauri Android build, emulator or device run, and parity of downloads, casting, and playback there. |
 | iOS | Nothing Rust-side yet; the existing Swift shell remains authoritative. | Any Tauri iOS build, simulator or device run, and parity of downloads, casting, and playback there. |
 | tvOS | Nothing Rust-side yet; the existing Swift tvOS shell remains authoritative. | Any Tauri tvOS build or run, and whether Tauri covers tvOS at all; parity there is unproven. |
@@ -78,7 +82,7 @@ This is a phase report, not "full Rust done". As of 2026-12-23:
   phone (mobile layout included), and run the ready browser-gate
   harness. Green `cargo` runs and the Camoucat check do not close this.
 - **Real extractor libraries:** exercise youtubei.js and the PO-token
-  path against the real libraries and live YouTube; mock tests (9/9)
+  path against the real libraries and live YouTube; mock tests (15/15)
   do not close this.
 - **yt.nazuaf.com switch-over:** only after the live-browser gate above;
   it has not been pointed at the Rust build yet.
@@ -206,7 +210,7 @@ below keep the app working at every point.
    the bridge (currentTime advancing, 50 variant tracks, full event
    stream, no console errors). The extractor surface (host-global youtubei.js, getBasicInfo with
    deciphered DASH/HLS/format URLs, optional PO-token hook, coded
-   BridgeError) is implemented and mock-tested 9/9 in
+   BridgeError) is implemented and mock-tested 15/15 in
    rust/bridge/player-bridge.test.mjs; youtubei.js/PO-token paths are
    not yet exercised against the real libraries or live YouTube. A
    browser-gate harness for the bridge is ready but has not been run

@@ -15,9 +15,12 @@ pub fn available_locale_codes<'a>(file_names: impl IntoIterator<Item = &'a str>)
         .into_iter()
         .filter_map(|name| {
             let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-            let stem = base
+            let lower = base.to_ascii_lowercase();
+            let stem_len = lower
                 .strip_suffix(".yaml")
-                .or_else(|| base.strip_suffix(".yml"))?;
+                .or_else(|| lower.strip_suffix(".yml"))?
+                .len();
+            let stem = &base[..stem_len];
             (!stem.is_empty()).then(|| stem.to_owned())
         })
         .collect();
@@ -60,6 +63,57 @@ pub fn resolve_locale_code(code: &str, available: &[String]) -> String {
     }
 }
 
+/// Fallback chain after `code`, mirroring `fallbackLocale` in
+/// `src/renderer/i18n/index.js` plus the base catalog composition:
+/// `es-AR` -> `es` -> `en-US`, `pt-BR` -> `pt` -> `en-US`, anything
+/// else -> `en-US`, and `en-US` itself -> nothing.
+pub fn fallback_chain(code: &str) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut current = code.trim().replace('_', "-");
+    while let Some(next) = fallback_code(&current) {
+        chain.push(next.to_owned());
+        current = next.to_owned();
+    }
+    chain
+}
+
+/// [`load_locale`] with the base-language catalog in the chain
+/// (`es-AR` falls back to `es`, then English), for shells that fetch
+/// `fallback_chain` texts. A missing/blank base text is skipped.
+pub fn load_locale_with_base(
+    code: &str,
+    english_yaml: &str,
+    base_yaml: Option<&str>,
+    chosen_yaml: Option<&str>,
+) -> Locale {
+    let base = base_yaml.filter(|text| !text.trim().is_empty());
+    let base_code = fallback_chain(code).into_iter().next();
+    // The chosen file failed but its base language arrived
+    // (`es-AR` missing, `es` present): the base catalog is the
+    // active locale, still falling back to English.
+    if chosen_yaml.is_none_or(|text| text.trim().is_empty()) {
+        if let (Some(text), Some(base_code)) = (base, base_code.as_deref()) {
+            if base_code != DEFAULT_LOCALE {
+                return Locale::from_yaml(base_code, text)
+                    .with_fallback(Locale::from_yaml(DEFAULT_LOCALE, english_yaml));
+            }
+        }
+    }
+    let locale = load_locale(code, english_yaml, chosen_yaml);
+    match (locale.fallback.is_some(), base, base_code) {
+        (true, Some(text), Some(base_code)) if base_code != DEFAULT_LOCALE => {
+            let english = locale.fallback.expect("checked above");
+            Locale {
+                fallback: Some(Box::new(
+                    Locale::from_yaml(&base_code, text).with_fallback(*english),
+                )),
+                ..locale
+            }
+        }
+        _ => locale,
+    }
+}
+
 /// Whether a settings change needs a fresh YAML load: yes on the
 /// first load (`previous_resolved` is `None`) and whenever the
 /// resolved code changes. Edits that resolve to the same code
@@ -79,8 +133,8 @@ pub fn locale_fetch_is_current(requested_resolved: Option<&str>, fetched_resolve
 /// Builds the active [`Locale`] from the `en-US.yaml` text and, when
 /// the resolved code is not English, that locale's YAML text. The
 /// chosen locale falls back to English for untranslated keys (the
-/// Vue renderer's `default: ['en-US']` chain; intermediate parents
-/// such as `es` for `es-AR` are not loaded). `system`, empty, and
+/// Vue renderer's `default: ['en-US']` chain; use
+/// [`load_locale_with_base`] to add the `es` parent of `es-AR`). `system`, empty, and
 /// English codes, or a missing/blank chosen text, yield plain
 /// English; resolving an unknown code to a fetchable one is
 /// [`resolve_locale_code`]'s job, before any fetch.
@@ -113,6 +167,20 @@ pub fn locale_after_fetch(
 ) -> Locale {
     match english_yaml {
         Some(english) => load_locale(code, english, chosen_yaml),
+        None => Locale::builtin(DEFAULT_LOCALE).expect("en-US builtin"),
+    }
+}
+
+/// [`locale_after_fetch`] with the base-language catalog in the
+/// chain, for shells that fetch `fallback_chain` texts too.
+pub fn locale_after_fetch_with_base(
+    code: &str,
+    english_yaml: Option<&str>,
+    base_yaml: Option<&str>,
+    chosen_yaml: Option<&str>,
+) -> Locale {
+    match english_yaml {
+        Some(english) => load_locale_with_base(code, english, base_yaml, chosen_yaml),
         None => Locale::builtin(DEFAULT_LOCALE).expect("en-US builtin"),
     }
 }
@@ -254,5 +322,35 @@ History:
         let locale = locale_after_fetch("id", Some(EN), Some(ID));
         assert_eq!(locale.code, "id");
         assert_eq!(locale.t("History.History"), "Riwayat");
+    }
+    #[test]
+    fn base_locale_sits_between_chosen_and_english() {
+        assert_eq!(fallback_chain("es-AR"), ["es", "en-US"]);
+        assert_eq!(fallback_chain("pt-BR"), ["pt", "en-US"]);
+        assert_eq!(fallback_chain("id"), ["en-US"]);
+        assert!(fallback_chain("en-US").is_empty());
+        let locale = load_locale_with_base(
+            "es-AR",
+            EN,
+            Some("History:\n  History: Historial\nColor Picker:\n  Hue: Tono\n"),
+            Some("History:\n  History: Historial AR\n"),
+        );
+        assert_eq!(locale.t("History.History"), "Historial AR");
+        // Missing in es-AR, present in the es base catalog.
+        assert_eq!(locale.t("Color Picker.Hue"), "Tono");
+        // Missing in both, present in English.
+        assert_eq!(
+            locale.t("Global.Counts.View Count"),
+            "1 view | {count} views"
+        );
+        // Chosen file missing: the base catalog becomes active.
+        let locale =
+            load_locale_with_base("es-AR", EN, Some("History:\n  History: Historial\n"), None);
+        assert_eq!(locale.code, "es");
+        assert_eq!(locale.t("History.History"), "Historial");
+        assert_eq!(
+            locale.t("Global.Counts.View Count"),
+            "1 view | {count} views"
+        );
     }
 }

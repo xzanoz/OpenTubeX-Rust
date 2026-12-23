@@ -2,12 +2,50 @@
 //! `src/renderer/components/FtListVideo/FtListVideo.vue` (thumbnail,
 //! duration overlay, title, channel, view count). Menus, hover
 //! preview, SponsorBlock and DeArrow stay out until their screens
-//! need them; clicking a card reports the video id to the caller.
+//! need them.
+//!
+//! The thumbnail and title are one real anchor to the hash route
+//! (`#/watch/<id>`), so keyboard focus/Enter, middle-click,
+//! long-press and copy-link all work without a caller callback;
+//! the channel name is a second anchor to `#/channel/<id>` when an
+//! author id is known. A card without a video id renders inert:
+//! no focusable element that goes nowhere. `on_open`, when given,
+//! still fires on click for callers that track opens, but it no
+//! longer gates navigation.
 
 use leptos::prelude::*;
 
+use crate::data::Route;
 use crate::i18n::{tr, tr_count};
 use crate::model::VideoItem;
+
+/// Hash-route href for a video, percent-encoded by [`Route`], or
+/// `None` when there is no id to open.
+pub fn watch_href(video_id: &str) -> Option<String> {
+    (!video_id.is_empty()).then(|| {
+        format!(
+            "#{}",
+            Route::Watch {
+                id: video_id.to_owned()
+            }
+            .to_path()
+        )
+    })
+}
+
+/// Hash-route href for a channel, or `None` without an author id.
+pub fn channel_href(author_id: &str) -> Option<String> {
+    (!author_id.is_empty()).then(|| {
+        format!(
+            "#{}",
+            Route::Channel {
+                id: author_id.to_owned(),
+                tab: None
+            }
+            .to_path()
+        )
+    })
+}
 
 /// Formats a duration like `formatDurationAsTimestamp` in
 /// `src/renderer/helpers/utils.js`: `m:ss`, `h:mm:ss`, and
@@ -168,40 +206,73 @@ pub fn VideoCard(
     video: VideoItem,
     #[prop(optional)] on_open: Option<Callback<String>>,
 ) -> impl IntoView {
-    let video_id = video.video_id.clone();
-    let open = move || {
-        if let Some(on_open) = on_open {
-            on_open.run(video_id.clone());
-        }
-    };
-    let open_click = open.clone();
-    let thumbnail = thumbnail_url(&video.video_id, video.is_short);
+    let href = watch_href(&video.video_id);
+    let channel = channel_href(&video.author_id);
     let overlay = duration_overlay(&video);
     let views = view_count_label(&video);
-    let title = video.title.clone();
-    view! {
-        <article
-            class="ft-list-video ft-list-item"
-            role="button"
-            tabindex="0"
-            aria-label=title
-            on:click=move |_| open_click()
-            on:keydown=move |event: leptos::ev::KeyboardEvent| {
-                if event.key() == "Enter" || event.key() == " " {
-                    event.prevent_default();
-                    open();
-                }
+    // An empty title would leave the link without an accessible
+    // name; the id is real data and identifies the target.
+    let title = if video.title.is_empty() {
+        video.video_id.clone()
+    } else {
+        video.title.clone()
+    };
+    let author = if video.author.is_empty() {
+        video.author_id.clone()
+    } else {
+        video.author.clone()
+    };
+    let thumbnail = (!video.video_id.is_empty()).then(|| {
+        view! {
+            <img
+                class="thumbnailImage"
+                src=thumbnail_url(&video.video_id, video.is_short)
+                alt=""
+                loading="lazy"
+                decoding="async"
+            />
+        }
+    });
+    let head = view! {
+        <div class="videoThumbnail">
+            {thumbnail}
+            {overlay.map(|(text, class)| view! {
+                <div class=class>{text}</div>
+            })}
+        </div>
+        <div class="info">
+            <h3 class="h3Title">{title}</h3>
+        </div>
+    };
+    let head = match href {
+        Some(href) => {
+            let video_id = video.video_id.clone();
+            view! {
+                <a
+                    class="ft-list-video ft-list-item"
+                    href=href
+                    on:click=move |_| {
+                        if let Some(on_open) = on_open {
+                            on_open.run(video_id.clone());
+                        }
+                    }
+                >
+                    {head}
+                </a>
             }
-        >
-            <div class="videoThumbnail">
-                <img class="thumbnailImage" src=thumbnail alt=""/>
-                {overlay.map(|(text, class)| view! {
-                    <div class=class>{text}</div>
-                })}
-            </div>
+            .into_any()
+        }
+        None => view! { <div class="ft-list-video ft-list-item">{head}</div> }.into_any(),
+    };
+    let channel_line = (!author.is_empty()).then(|| match channel {
+        Some(href) => view! { <a class="channelName" href=href>{author}</a> }.into_any(),
+        None => view! { <p class="channelName">{author}</p> }.into_any(),
+    });
+    view! {
+        <article>
+            {head}
             <div class="info">
-                <h3 class="h3Title">{video.title}</h3>
-                <p class="channelName">{video.author}</p>
+                {channel_line}
                 {views.map(|text| view! {
                     <p class="videoInfo"><span class="viewCount">{text}</span></p>
                 })}
@@ -269,6 +340,23 @@ mod tests {
         assert_eq!(format_view_count(1_200_000_000), "1.2B");
         // Rounds up into the next unit instead of showing 1000K.
         assert_eq!(format_view_count(999_950), "1M");
+    }
+
+    #[test]
+    fn hrefs_are_real_hash_routes_and_empty_ids_have_none() {
+        assert_eq!(
+            watch_href("dQw4w9WgXcQ").as_deref(),
+            Some("#/watch/dQw4w9WgXcQ")
+        );
+        assert_eq!(channel_href("UCabc").as_deref(), Some("#/channel/UCabc"));
+        // Ids from storage/API documents are not trusted to be
+        // route-safe; a slash or hash must not forge extra segments.
+        assert_eq!(
+            watch_href("a/b#c d").as_deref(),
+            Some("#/watch/a%2Fb%23c%20d")
+        );
+        assert_eq!(watch_href(""), None);
+        assert_eq!(channel_href(""), None);
     }
 
     #[test]

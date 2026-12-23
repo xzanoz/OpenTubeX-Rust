@@ -70,9 +70,10 @@ Mirrors what `FtShakaVideoPlayer.vue` uses. Resolves to a handle:
 - Quality: `getVariantTracks()`, `selectVariantTrack(id, clearBuffer?)`,
   `setAutoQuality(enabled)` (ABR on/off)
 - Audio: `getAudioTracks()`, `selectAudioTrack(id)`
-- Captions: `getTextTracks()`, `selectTextTrack(id | null)`,
-  `addTextTrack(url, language, kind?, mimeType?, label?)`,
-  `setSubtitleDelay(seconds)`
+- Captions: `getTextTracks()`, `selectTextTrack(id | null)` (returns
+  `false` for an unknown id without touching the active track; `null`
+  turns captions off), `addTextTrack(url, language, kind?, mimeType?,
+  label?)`, `setSubtitleDelay(seconds)`
 - `configure(pathOrConfig, value?)`, `getConfiguration()`, `getStats()`
   for the Shaka config the renderer set (ABR restrictions, streaming,
   text displayer). Values are decided in Rust.
@@ -89,6 +90,12 @@ networking `retry` (same error detail), and video element events
 prefixed `video:` (`play`, `pause`, `playing`, `waiting`, `ended`,
 `seeking`, `seeked`, `timeupdate`, `ratechange`, `volumechange`,
 `loadedmetadata`, `error`).
+
+Failures reject with `BridgeError` codes `player/invalid-argument`,
+`player/library-missing` (the `shakaUrl` import failed),
+`player/library-invalid` (no `shaka.Player`), `player/init-failed`
+(polyfill/`attach`/`configure`; the half-built player is destroyed) and
+`player/operation-failed` (`load`/`unload`/`destroy`/`addTextTrack`).
 
 Not in the bridge: the Shaka UI overlay and controls (Rust renders its
 own), caption styling policy, quality/caption/audio choice policy,
@@ -160,13 +167,17 @@ load), `extractor/library-invalid` (a library without
 session), `extractor/invalid-argument`, `extractor/po-token-failed`
 (the hook threw), `extractor/request-failed` (`execute`, `decipher`
 and `getBasicInfo` failures), and `extractor/no-player` (deciphering
-without a retrieved player script).
+without a retrieved player script). The page methods (`search`,
+`getChannel`, `getPlaylist`, `getComments`, `getHashtag`, `getPost`,
+`resolveURL`, `getSearchSuggestions`, `translate`) validate their
+arguments (`extractor/invalid-argument`) and wrap failures as
+`extractor/request-failed` the same way.
 
-`player-bridge.test.mjs` covers this surface against a mock
-youtubei.js library (`node --test rust/bridge/player-bridge.test.mjs`).
-It does not exercise the real youtubei.js or YouTube; that still needs
-a live check with the shipped library build before the extractor is
-relied on in the app.
+`player-bridge.test.mjs` covers this surface against mock youtubei.js
+and shaka-player libraries plus a fake media element
+(`node --test rust/bridge/player-bridge.test.mjs`, 15 tests). It does
+not exercise the real libraries or YouTube; that still needs a live
+check with the shipped builds before the bridge is relied on in the app.
 
 Not in the bridge: parsing/normalizing any Innertube payload, feed and
 comment shaping, watch-page scraping policy, client fallback policy
@@ -185,9 +196,30 @@ state, mirroring `src/main/poTokenGenerator.js`:
 - `poTokenValidForSecs()`: attestation lifetime from the last run.
 - `discardAttestation()`: drop it (e.g. after a proxy/IP change).
 
+Failures reject with `BridgeError` codes `po-token/invalid-argument`
+(checked before any import, so a bad call never starts a BotGuard run),
+`po-token/library-missing`, `po-token/library-invalid`,
+`po-token/challenge-failed` and `po-token/mint-failed` (including
+running without a `window`). `mintFromAttestation` validates its
+`videoId` the same way and still resolves `null` when there is no
+attestation; it never starts a mint on its own.
+
 Not in the bridge: session isolation, queueing, expiry timers, proxy
 routing, and deciding when a token is needed. The host (Rust/Tauri)
 owns those, as the Electron main process did.
+
+### Rust command channel: `attachPlayer(player | null)`, `onEvent(handler | null)`, `emitEvent(type, detail)`, `send(json)`
+
+The `opentubex-web` player state machine talks to the bridge in JSON
+strings: commands (`load`, `play`, `pause`, `seek`, `setRate`,
+`setVolume`, `setQuality`, `setCaption`, `stop`, mirroring
+`BridgeCommand` in `player.rs`) go in through `send`, events come out
+through the `onEvent` handler as one JSON string each. `send` applies
+`muted` with `setVolume`, honors `autoplay` on `load`, matches caption
+label and language together when both are given, and resolves `false`
+when a quality/caption pick matches no track. Malformed JSON, unknown
+commands and bad fields reject as `bridge/invalid-argument`; sending
+with nothing attached rejects as `bridge/no-player`.
 
 ## Browser gate harness (`test-harness.html`)
 
@@ -212,7 +244,13 @@ console open, and:
    failures), then runs one real Innertube search through the bridge
    handle. The session summary, the raw search payload summary, or the
    error exactly as returned appear on the page and in the console.
-2. Click **Check bgutils loads (no mint)**. It imports the three
+2. Click **Check player error surface (no playback)**. It calls
+   `createPlayer` with a deliberately missing shaka URL and checks the
+   rejection is a `BridgeError` with code `player/library-missing`.
+   It does not load the real shaka-player or play anything; the app
+   supplies the shipped build as `shakaUrl`, and real playback still
+   needs the browser gate with that build.
+3. Click **Check bgutils loads (no mint)**. It imports the three
    bgutils-js `4.0.3` subpaths `mintPoToken` expects
    (`https://esm.sh/bgutils-js@4.0.3/botguard`, `.../utils`,
    `.../webpo`) and reports whether `BotGuardClient`, `buildURL` /

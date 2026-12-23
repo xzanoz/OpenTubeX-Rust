@@ -24,8 +24,9 @@
 //! - Duplicate video ids collapse to the first occurrence, like the
 //!   collaboration dedupe in `getSubscriptionVideosFeed`.
 //!
-//! `crate::components::video_card::VideoList` takes one prop,
-//! `videos: Vec<VideoItem>` (verified against worker A's file).
+//! Cards are real hash-route anchors (see `video_card`), and a
+//! Home channel-group heading links to that channel when its id
+//! is known; day-group headings stay plain text.
 //!
 //! Not ported: Home section layout/customizer and shelves,
 //! Subscriptions tabs (shorts/live/posts/new/feeds/platforms),
@@ -34,7 +35,7 @@
 
 use leptos::prelude::*;
 
-use crate::components::video_card::VideoList;
+use crate::components::video_card::{channel_href, VideoList};
 use crate::i18n::tr;
 use crate::model::VideoItem;
 
@@ -55,6 +56,9 @@ pub enum FeedStatus {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FeedGroup {
     pub label: String,
+    /// Channel page for channel groups; `None` for day groups and
+    /// for channels without an id.
+    pub href: Option<String>,
     pub videos: Vec<VideoItem>,
 }
 
@@ -120,6 +124,7 @@ pub fn group_by_day(
     days.sort_by_key(|(day, _)| std::cmp::Reverse(*day));
     days.into_iter()
         .map(|(day, videos)| FeedGroup {
+            href: None,
             label: match day {
                 Some(day) if day == today => tr("Search Filters.Time.Today", "Today"),
                 Some(day) if day == today - 1 => tr("Global.Yesterday", "Yesterday"),
@@ -148,6 +153,7 @@ pub fn group_by_channel(videos: Vec<VideoItem>) -> Vec<FeedGroup> {
             None => channels.push((
                 key,
                 FeedGroup {
+                    href: channel_href(&video.author_id),
                     label: if video.author.is_empty() {
                         tr("Stats.Unknown channel", "Unknown channel")
                     } else {
@@ -179,9 +185,13 @@ fn FeedBody(groups: Vec<FeedGroup>, status: FeedStatus, empty_message: String) -
         groups
             .into_iter()
             .map(|group| {
+                let heading = match group.href {
+                    Some(href) => view! { <a href=href>{group.label}</a> }.into_any(),
+                    None => view! { {group.label} }.into_any(),
+                };
                 view! {
                     <section class="feed-group">
-                        <h3>{group.label}</h3>
+                        <h3>{heading}</h3>
                         <VideoList videos=group.videos/>
                     </section>
                 }
@@ -333,6 +343,8 @@ mod tests {
         );
         assert_eq!(groups[0].videos.len(), 2);
         assert_eq!(groups[0].videos[1].video_id, "4");
+        assert_eq!(groups[0].href.as_deref(), Some("#/channel/chan-a"));
+        assert_eq!(groups[3].href, None);
     }
 
     #[test]

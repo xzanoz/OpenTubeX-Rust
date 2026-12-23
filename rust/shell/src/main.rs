@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::net::UdpSocket;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,7 +28,7 @@ use native_media::{DlnaDevice, MediaProxy};
 
 struct AppState {
     data_dir: PathBuf,
-    opened: Mutex<Vec<OpenedDatastore>>,
+    opened: Arc<Mutex<Vec<OpenedDatastore>>>,
     downloads: Arc<Mutex<Vec<Arc<DownloadJob>>>>,
     next_download_id: AtomicU64,
     cast_devices: Arc<Mutex<HashMap<String, DlnaDevice>>>,
@@ -40,7 +40,9 @@ struct AppState {
 /// interleave with a half-started cast; `Active` owns the media
 /// proxy, which stops with the cast.
 enum CastSlot {
-    Starting,
+    Starting {
+        device_id: String,
+    },
     Active {
         device_id: String,
         proxy: MediaProxy,
@@ -84,13 +86,14 @@ impl DownloadJob {
 /// Runs `f` on the named catalog datastore, opening it on first use.
 /// Unknown names are rejected by the storage catalog.
 fn with_datastore<T>(
-    state: &AppState,
+    data_dir: &Path,
+    opened: &Mutex<Vec<OpenedDatastore>>,
     name: &str,
     f: impl FnOnce(&mut OpenedDatastore) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut opened = state.opened.lock().map_err(|e| e.to_string())?;
+    let mut opened = opened.lock().map_err(|e| e.to_string())?;
     if !opened.iter().any(|entry| entry.spec.name == name) {
-        let entry = open_datastore(&state.data_dir, name).map_err(|e| e.to_string())?;
+        let entry = open_datastore(data_dir, name).map_err(|e| e.to_string())?;
         opened.push(entry);
     }
     let entry = opened
@@ -114,17 +117,26 @@ fn doc_id(value: &Value) -> Result<DocId, String> {
     }
 }
 
+// Datastore commands are async with the SQLite work on
+// `spawn_blocking`: a synchronous command runs on the main thread,
+// where a find-all or a write would stall the window.
 #[tauri::command]
-fn datastore_documents(
+async fn datastore_documents(
     state: tauri::State<'_, AppState>,
     name: String,
 ) -> Result<Vec<Value>, String> {
-    with_datastore(&state, &name, |entry| {
-        entry
-            .store
-            .find(&serde_json::json!({}))
-            .map_err(|e| e.to_string())
+    let data_dir = state.data_dir.clone();
+    let opened = Arc::clone(&state.opened);
+    tauri::async_runtime::spawn_blocking(move || {
+        with_datastore(&data_dir, &opened, &name, |entry| {
+            entry
+                .store
+                .find(&serde_json::json!({}))
+                .map_err(|e| e.to_string())
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Inserts or replaces one document, returning the stored document.
@@ -132,60 +144,73 @@ fn datastore_documents(
 /// Child rows are not split out here, matching the storage CRUD layer:
 /// an existing document's `has_children` flag and child rows are kept.
 #[tauri::command]
-fn datastore_upsert(
+async fn datastore_upsert(
     state: tauri::State<'_, AppState>,
     name: String,
     doc: Value,
 ) -> Result<Value, String> {
-    with_datastore(&state, &name, |entry| {
-        let object = doc
-            .as_object()
-            .ok_or_else(|| "Documents must be objects".to_string())?;
-        match object.get("_id") {
-            None | Some(Value::Null) => entry.store.insert(&doc).map_err(|e| e.to_string()),
-            Some(value) => {
-                let id = doc_id(value)?;
-                let has_children = entry
-                    .store
-                    .get(&id)
-                    .map_err(|e| e.to_string())?
-                    .map(|existing| existing.has_children)
-                    .unwrap_or(false);
-                entry
-                    .store
-                    .upsert(
-                        &id,
-                        &Doc {
-                            data: doc.to_string(),
-                            has_children,
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
-                Ok(doc)
+    let data_dir = state.data_dir.clone();
+    let opened = Arc::clone(&state.opened);
+    tauri::async_runtime::spawn_blocking(move || {
+        with_datastore(&data_dir, &opened, &name, |entry| {
+            let object = doc
+                .as_object()
+                .ok_or_else(|| "Documents must be objects".to_string())?;
+            match object.get("_id") {
+                None | Some(Value::Null) => entry.store.insert(&doc).map_err(|e| e.to_string()),
+                Some(value) => {
+                    let id = doc_id(value)?;
+                    let has_children = entry
+                        .store
+                        .get(&id)
+                        .map_err(|e| e.to_string())?
+                        .map(|existing| existing.has_children)
+                        .unwrap_or(false);
+                    entry
+                        .store
+                        .upsert(
+                            &id,
+                            &Doc {
+                                data: doc.to_string(),
+                                has_children,
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                    Ok(doc)
+                }
             }
-        }
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Removes one document and its child rows. Returns whether it existed.
 /// `id` is a string or a number; the two stay distinct.
 #[tauri::command]
-fn datastore_remove(
+async fn datastore_remove(
     state: tauri::State<'_, AppState>,
     name: String,
     id: Value,
 ) -> Result<bool, String> {
     let id = doc_id(&id)?;
-    with_datastore(&state, &name, |entry| {
-        entry.store.remove(&id).map_err(|e| e.to_string())
+    let data_dir = state.data_dir.clone();
+    let opened = Arc::clone(&state.opened);
+    tauri::async_runtime::spawn_blocking(move || {
+        with_datastore(&data_dir, &opened, &name, |entry| {
+            entry.store.remove(&id).map_err(|e| e.to_string())
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Read-only Invidious calls for the renderer, allowlisted by `path`:
 /// `"popular"` (the default), `"search?q=..."` and
 /// `"search/suggestions"` (search text in `q` or the `query`
 /// argument), `"videos/<videoId>"`, `"channels/<channelId>"` with an
-/// optional `videos`/`shorts`/`streams`/`playlists` tab, and
+/// optional `videos`/`shorts`/`streams`/`playlists`/`community`
+/// tab or `search`, `"comments/<videoId>"`, `"hashtag/<tag>"`, and
 /// `"playlists/<playlistId>"`. Anything else is rejected instead of
 /// being forwarded to the instance; see `invidious_route`. The
 /// blocking transport runs off the main thread.
@@ -209,7 +234,7 @@ fn invidious_get_blocking(
 ) -> Result<Value, String> {
     let instance = check_instance(instance)?;
     let route = parse_route(path, query)?;
-    let client = InvidiousClient::new(UreqTransport::new(), instance);
+    let client = InvidiousClient::new(UreqTransport::new(), &instance);
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
@@ -418,13 +443,16 @@ async fn cast_discover(state: tauri::State<'_, AppState>) -> Result<Vec<Value>, 
     // Replace, never accumulate: a device seen once keeps its
     // address in the map otherwise, and after DHCP reassigns that
     // address `cast_start` would trust (and the proxy would allow)
-    // whatever host now holds it. The active cast's device is kept
-    // even if it missed this discovery round, so `cast_stop` can
-    // still reach it.
+    // whatever host now holds it. The starting/active cast's device
+    // entry is kept as-is, overriding this round's sighting, so
+    // `cast_stop` reaches the exact host `cast_start` sent Play to
+    // even if it missed this round or its address moved since.
     let active_id = match active_cast.lock() {
         Ok(active) => match &*active {
-            Some(CastSlot::Active { device_id, .. }) => Some(device_id.clone()),
-            _ => None,
+            Some(CastSlot::Starting { device_id }) | Some(CastSlot::Active { device_id, .. }) => {
+                Some(device_id.clone())
+            }
+            None => None,
         },
         Err(_) => None,
     };
@@ -435,7 +463,7 @@ async fn cast_discover(state: tauri::State<'_, AppState>) -> Result<Vec<Value>, 
         .map(|device| (device.id.clone(), device))
         .collect();
     if let Some(device) = active_device {
-        known.entry(device.id.clone()).or_insert(device);
+        known.insert(device.id.clone(), device);
     }
     Ok(list)
 }
@@ -529,7 +557,9 @@ async fn cast_start(
         if active.is_some() {
             return Err("already casting; stop the current cast first".to_string());
         }
-        *active = Some(CastSlot::Starting);
+        *active = Some(CastSlot::Starting {
+            device_id: device.id.clone(),
+        });
     }
     let started = start_cast(&device, &media_url, &title).await;
     match started {
@@ -612,7 +642,7 @@ async fn cast_stop(state: tauri::State<'_, AppState>) -> Result<Value, String> {
         let mut active = active_cast.lock().map_err(|e| e.to_string())?;
         match &*active {
             None => return Err("no active cast to stop".to_string()),
-            Some(CastSlot::Starting) => {
+            Some(CastSlot::Starting { .. }) => {
                 return Err("cast is still starting; try again in a moment".to_string())
             }
             Some(CastSlot::Active { .. }) => active.take(),
@@ -669,7 +699,7 @@ fn main() {
             std::fs::create_dir_all(&data_dir).expect("create app data dir");
             app.manage(AppState {
                 data_dir,
-                opened: Mutex::new(Vec::new()),
+                opened: Arc::new(Mutex::new(Vec::new())),
                 downloads: Arc::new(Mutex::new(Vec::new())),
                 next_download_id: AtomicU64::new(0),
                 cast_devices: Arc::new(Mutex::new(HashMap::new())),

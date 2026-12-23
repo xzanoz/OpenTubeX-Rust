@@ -69,59 +69,64 @@ pub enum Route {
 
 /// Parses a hash-history path (`#/watch/abc`, `/watch/abc?t=1`) into
 /// a route, percent-decoding parameters like vue-router does.
-/// Returns `None` for unknown paths, missing parameters, and extra
-/// segments, where Vue would match nothing.
+/// Static segments match case-insensitively and one trailing slash
+/// is allowed (vue-router's `sensitive: false`, `strict: false`
+/// defaults, which `router/index.js` does not override); parameters
+/// keep their case, so a channel tab keeps the spelling the URL
+/// used. `&` stays inside a parameter (only `?` starts the query
+/// and `#` the fragment). Returns `None` for unknown paths,
+/// missing parameters, empty segments, and extra segments, where
+/// Vue would match nothing.
 pub fn parse_route(path: &str) -> Option<Route> {
     let path = path.strip_prefix('#').unwrap_or(path);
-    let path = path.split(['?', '&']).next().unwrap_or(path);
-    let segments: Vec<String> = path
-        .trim_matches('/')
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .map(percent_decode)
-        .collect();
-    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
-    Some(match segments.as_slice() {
-        [] => Route::Default,
-        ["home"] => Route::Home,
-        ["subscriptions"] => Route::Subscriptions,
-        ["subscribedchannels"] => Route::SubscribedChannels,
-        ["trending"] => Route::Trending,
-        ["popular"] => Route::Popular,
-        ["userplaylists"] => Route::UserPlaylists,
-        ["history"] => Route::History,
-        ["stats"] => Route::Stats,
-        ["notes"] => Route::Notes,
-        ["removed-videos"] => Route::RemovedVideos,
-        ["settings"] | ["settings", "profile"] | ["downloads"] | ["about"] => Route::RedirectRoot,
-        ["external-media"] => Route::ExternalMedia,
-        ["external-channel"] => Route::ExternalChannel,
-        ["external-playlist"] => Route::ExternalPlaylist,
-        ["external-category"] => Route::ExternalCategory,
-        ["twitch"] => Route::Twitch,
-        ["search", query] => Route::Search {
-            query: (*query).to_owned(),
-        },
-        ["playlist", id] => Route::Playlist {
-            id: (*id).to_owned(),
-        },
-        ["channel", id] => Route::Channel {
-            id: (*id).to_owned(),
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    if path.contains("//") {
+        return None;
+    }
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let segments: Vec<String> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').map(percent_decode).collect()
+    };
+    if segments.iter().any(|segment| segment.is_empty()) {
+        return None;
+    }
+    let head = segments.first().map(|segment| segment.to_ascii_lowercase());
+    let param = |index: usize| segments[index].clone();
+    Some(match (head.as_deref(), segments.len()) {
+        (None, 0) => Route::Default,
+        (Some("home"), 1) => Route::Home,
+        (Some("subscriptions"), 1) => Route::Subscriptions,
+        (Some("subscribedchannels"), 1) => Route::SubscribedChannels,
+        (Some("trending"), 1) => Route::Trending,
+        (Some("popular"), 1) => Route::Popular,
+        (Some("userplaylists"), 1) => Route::UserPlaylists,
+        (Some("history"), 1) => Route::History,
+        (Some("stats"), 1) => Route::Stats,
+        (Some("notes"), 1) => Route::Notes,
+        (Some("removed-videos"), 1) => Route::RemovedVideos,
+        (Some("settings"), 1) | (Some("downloads"), 1) | (Some("about"), 1) => Route::RedirectRoot,
+        (Some("settings"), 2) if segments[1].eq_ignore_ascii_case("profile") => Route::RedirectRoot,
+        (Some("external-media"), 1) => Route::ExternalMedia,
+        (Some("external-channel"), 1) => Route::ExternalChannel,
+        (Some("external-playlist"), 1) => Route::ExternalPlaylist,
+        (Some("external-category"), 1) => Route::ExternalCategory,
+        (Some("twitch"), 1) => Route::Twitch,
+        (Some("search"), 2) => Route::Search { query: param(1) },
+        (Some("playlist"), 2) => Route::Playlist { id: param(1) },
+        (Some("channel"), 2) => Route::Channel {
+            id: param(1),
             tab: None,
         },
-        ["channel", id, tab] => Route::Channel {
-            id: (*id).to_owned(),
-            tab: Some((*tab).to_owned()),
+        (Some("channel"), 3) => Route::Channel {
+            id: param(1),
+            tab: Some(param(2)),
         },
-        ["watch", id] => Route::Watch {
-            id: (*id).to_owned(),
-        },
-        ["hashtag", tag] => Route::Hashtag {
-            tag: (*tag).to_owned(),
-        },
-        ["post", id] => Route::Post {
-            id: (*id).to_owned(),
-        },
+        (Some("watch"), 2) => Route::Watch { id: param(1) },
+        (Some("hashtag"), 2) => Route::Hashtag { tag: param(1) },
+        (Some("post"), 2) => Route::Post { id: param(1) },
         _ => return None,
     })
 }
@@ -431,34 +436,95 @@ impl AppData {
 
 /// The configured Invidious instance (`defaultInvidiousInstance`
 /// setting), normalized like `normalizeInvidiousInstanceUrl` in
-/// `src/apiBackends.js`: credentials stripped (they live in their
-/// own setting), trailing slashes removed. `None` when unset or not
-/// an http(s) URL, which the shell shows as a configuration error
-/// instead of guessing an instance.
+/// `src/apiBackends.js` (the JS `URL` parser lowercases scheme and
+/// host and drops the default port): credentials stripped (they
+/// live in their own setting), trailing slashes removed, and any
+/// query/fragment dropped like `normalizeYatteeServerUrl`, since
+/// either would corrupt every `{instance}/api/v1/...` URL built
+/// from it. `None` when unset or not an http(s) URL with a host
+/// and a valid port, which the shell shows as a configuration
+/// error instead of guessing an instance.
 pub fn invidious_instance(data: &AppData) -> Option<String> {
     let raw = data.setting_str("defaultInvidiousInstance", "").trim();
+    if raw.chars().any(|c| c.is_whitespace() || c == '\\') {
+        return None;
+    }
+    let raw = raw.split(['?', '#']).next().unwrap_or(raw);
     let (scheme, rest) = raw.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
     if scheme != "https" && scheme != "http" {
         return None;
     }
-    // Strip any userinfo: `user:password@host` keeps only the host.
-    let rest = match rest.split_once('/') {
-        Some((authority, path)) => {
-            let host = authority.rsplit('@').next().unwrap_or(authority);
-            format!("{host}/{path}")
-        }
-        None => rest.rsplit('@').next().unwrap_or(rest).to_owned(),
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, path.trim_end_matches('/')),
+        None => (rest, ""),
     };
-    let instance = format!("{scheme}://{}", rest.trim_end_matches('/'));
-    let host = instance
-        .split("://")
-        .nth(1)
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or_default();
-    if host.is_empty() || instance.chars().any(char::is_whitespace) {
+    // Strip any userinfo: `user:password@host` keeps only the host.
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = split_authority(authority)?;
+    if host.is_empty() {
         return None;
     }
-    Some(instance)
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let authority = match port {
+        Some(port) if port != default_port => format!("{}:{port}", host.to_ascii_lowercase()),
+        _ => host.to_ascii_lowercase(),
+    };
+    Some(if path.is_empty() {
+        format!("{scheme}://{authority}")
+    } else {
+        format!("{scheme}://{authority}/{path}")
+    })
+}
+
+/// Splits an authority into host and port, rejecting a port that
+/// is not a number in range (the JS `URL` parser throws on those).
+/// Bracketed IPv6 hosts keep their brackets.
+fn split_authority(authority: &str) -> Option<(&str, Option<u16>)> {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        let port = match rest {
+            "" => None,
+            _ => Some(rest.strip_prefix(':')?),
+        };
+        // Rebuild the bracketed host from the original slice.
+        (&authority[..host.len() + 2], port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    let port = match port {
+        // `host:` with an empty port is the default port to `URL`.
+        Some("") | None => None,
+        Some(port) => Some(port.parse::<u16>().ok()?),
+    };
+    Some((host, port))
+}
+
+/// The Invidious endpoint for a channel tab the screens use
+/// (`SUPPORTED_CHANNEL_TABS` in `Channel.vue`), or `None` for
+/// home/about/search and unknown tabs, which fetch no tab
+/// document. The API calls the live tab `streams`
+/// (`getInvidiousChannelLive`); releases, shows, podcasts and
+/// courses answer `{playlists: [...]}` like the playlists tab.
+fn channel_tab_endpoint(tab: Option<&str>) -> Option<&'static str> {
+    Some(match tab? {
+        "videos" => "videos",
+        "shorts" => "shorts",
+        "live" => "streams",
+        "playlists" => "playlists",
+        "community" => "community",
+        "releases" => "releases",
+        "shows" => "shows",
+        "podcasts" => "podcasts",
+        "courses" => "courses",
+        _ => return None,
+    })
 }
 
 /// Invidious API URLs a parameterized route fetches, mirroring
@@ -469,7 +535,9 @@ pub fn invidious_instance(data: &AppData) -> Option<String> {
 /// home/about read everything from the channel document. The
 /// hashtag route fetches page 1 of `getHashtagInvidious`, with the
 /// tag lowercased like `Hashtag.vue` (hashtag pages only exist in
-/// lowercase). Empty for routes that need no fetch. Channel search
+/// lowercase). The post route fetches `getInvidiousCommunityPost`
+/// without a `ucid`, which instances resolve from the post ID
+/// themselves. Empty for routes that need no fetch. Channel search
 /// is not a route (its query is not in [`Route`]); see
 /// [`channel_search_url`].
 pub fn route_api_urls(instance: &str, route: &Route) -> Vec<String> {
@@ -480,6 +548,7 @@ pub fn route_api_urls(instance: &str, route: &Route) -> Vec<String> {
         }
         Route::Watch { id } => vec![format!("{base}/videos/{}", percent_encode(id))],
         Route::Playlist { id } => vec![format!("{base}/playlists/{}", percent_encode(id))],
+        Route::Post { id } => vec![format!("{base}/post/{}", percent_encode(id))],
         Route::Hashtag { tag } => {
             vec![format!(
                 "{base}/hashtag/{}?page=1",
@@ -488,17 +557,7 @@ pub fn route_api_urls(instance: &str, route: &Route) -> Vec<String> {
         }
         Route::Channel { id, tab } => {
             let channel = format!("{base}/channels/{}", percent_encode(id));
-            // Tab names as the screens use them; the API calls the
-            // live tab `streams` (see `get_channel_info` in net).
-            let tab_endpoint = match tab.as_deref() {
-                Some("videos") => Some("videos"),
-                Some("shorts") => Some("shorts"),
-                Some("live") => Some("streams"),
-                Some("playlists") => Some("playlists"),
-                Some("community") => Some("community"),
-                _ => None,
-            };
-            match tab_endpoint {
+            match channel_tab_endpoint(tab.as_deref()) {
                 Some(endpoint) => vec![channel.clone(), format!("{channel}/{endpoint}")],
                 None => vec![channel],
             }
@@ -525,7 +584,11 @@ fn widest_image_url(value: Option<&Value>) -> String {
         Some(Value::String(url)) => url.clone(),
         Some(Value::Array(images)) => images
             .iter()
-            .max_by_key(|image| image.get("width").and_then(Value::as_i64).unwrap_or(0))
+            .max_by(|a, b| {
+                let width =
+                    |image: &Value| image.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+                width(a).total_cmp(&width(b))
+            })
             .and_then(|image| image.get("url"))
             .and_then(Value::as_str)
             .unwrap_or_default()
@@ -539,7 +602,9 @@ fn widest_image_url(value: Option<&Value>) -> String {
 /// arrays flattened to the strings `ChannelInfo::from_value`
 /// expects, tab names mapped back to screen names, and the tab
 /// rows (or `latestVideos` on home) under `tabItems`, deduplicated
-/// by ID; `continuation` on the merged document is the tab page's
+/// by ID, with releases/shows/podcasts/courses rows flagged
+/// `isAlbum`/`isShow`/`isPodcast`/`isCourse` like their JS
+/// getters; `continuation` on the merged document is the tab page's
 /// token, or absent on the last page. A hashtag document keeps its
 /// raw `results` and gains `hashtag`, the same rows deduplicated
 /// under `videos` (the key `HashtagInfo::from_value` reads), and
@@ -605,7 +670,7 @@ pub fn merge_route_documents(route: &Route, mut docs: Vec<Value>) -> Result<Valu
             }
         }
     }
-    let rows = match &tab_doc {
+    let mut rows = match &tab_doc {
         // Tab endpoints answer `{videos: [...]}`,
         // `{playlists: [...]}` or, for community,
         // `{comments: [...]}`; channel search answers a bare
@@ -617,6 +682,25 @@ pub fn merge_route_documents(route: &Route, mut docs: Vec<Value>) -> Result<Valu
             .cloned()
             .unwrap_or_default(),
     };
+    // `getInvidiousChannelReleases` and its siblings flag every
+    // playlist row with the tab's kind.
+    let flag = match route {
+        Route::Channel { tab, .. } => match tab.as_deref() {
+            Some("releases") => Some("isAlbum"),
+            Some("shows") => Some("isShow"),
+            Some("podcasts") => Some("isPodcast"),
+            Some("courses") => Some("isCourse"),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(flag) = flag {
+        for row in &mut rows {
+            if let Some(row) = row.as_object_mut() {
+                row.insert(flag.to_owned(), Value::Bool(true));
+            }
+        }
+    }
     let mut items = Vec::new();
     merge_page_items(&mut items, &rows);
     object.insert("tabItems".to_owned(), Value::Array(items));
@@ -656,14 +740,14 @@ pub fn continuation_from_document(doc: &Value) -> Option<String> {
 }
 
 /// The next-page URL for a route whose endpoint paginates by
-/// continuation token: channel tabs (`videos`, `shorts`, `live`,
-/// `playlists`, `community`, the tab names the screens use).
-/// `None` for an empty token and for every other route: search,
-/// playlist and hashtag paginate by page number instead (see
-/// [`paged_route_url`]), watch comments need a sort order (see
-/// [`comments_next_page_url`]), and the rest fetch one document.
-/// The channel `sort_by` the JS API can pass is not part of
-/// [`Route`], so a sorted tab cannot page through this yet.
+/// continuation token: every channel tab with its own endpoint
+/// (see [`channel_tab_endpoint`]). `None` for an empty token and
+/// for every other route: search, playlist and hashtag paginate
+/// by page number instead (see [`paged_route_url`]), watch
+/// comments need a sort order (see [`comments_next_page_url`]),
+/// and the rest fetch one document. The channel `sort_by` the JS
+/// API can pass is not part of [`Route`], so a sorted tab cannot
+/// page through this yet.
 pub fn next_page_url(instance: &str, route: &Route, continuation: &str) -> Option<String> {
     if continuation.is_empty() {
         return None;
@@ -671,17 +755,7 @@ pub fn next_page_url(instance: &str, route: &Route, continuation: &str) -> Optio
     let Route::Channel { id, tab } = route else {
         return None;
     };
-    // Same tab mapping as `route_api_urls`; the JS calls the
-    // community endpoint by that name
-    // (`invidiousGetCommunityPosts`).
-    let endpoint = match tab.as_deref() {
-        Some("videos") => "videos",
-        Some("shorts") => "shorts",
-        Some("live") => "streams",
-        Some("playlists") => "playlists",
-        Some("community") => "community",
-        _ => return None,
-    };
+    let endpoint = channel_tab_endpoint(tab.as_deref())?;
     Some(format!(
         "{instance}/api/v1/channels/{}/{endpoint}?continuation={}",
         percent_encode(id),
@@ -796,43 +870,69 @@ pub fn paged_route_url(instance: &str, route: &Route, page: u32) -> Option<Strin
 /// endpoint used: `videos` (channel tabs, playlist), `playlists`,
 /// `comments` (video comments, raw community posts), `posts`
 /// (parsed community posts), `results` (hashtag), or the document
-/// itself when it is a bare array (search, channel search).
-/// Empty when none of those is an array.
+/// itself when it is a bare array (search, channel search). An
+/// empty array under an earlier key does not shadow rows under a
+/// later one. Empty when none of those is an array.
 pub fn page_items(doc: &Value) -> &[Value] {
+    let mut empty: &[Value] = &[];
     for key in ["videos", "playlists", "comments", "posts", "results"] {
         if let Some(items) = doc.get(key).and_then(Value::as_array) {
-            return items;
+            if !items.is_empty() {
+                return items;
+            }
+            empty = items;
         }
     }
-    doc.as_array().map_or(&[], Vec::as_slice)
+    if let Some(items) = doc.as_array() {
+        return items;
+    }
+    empty
 }
 
-/// The identity an item deduplicates by, tagged with its field so
+/// The identity an item deduplicates by, tagged with its kind so
 /// a video and a playlist sharing an ID string stay distinct.
-/// Field order matters: a video row also carries `authorId`, and
-/// only hashtag rows fall through to `url`. `None` when the
-/// row carries no known ID; such rows are never treated as duplicates.
+/// The row's `type` decides which field is its ID: a video row
+/// also carries `authorId`, and keying an ID-less video on it
+/// would collapse every video from that channel into one.
+/// Untyped rows (comments, channel tab rows) fall back to field
+/// order, with `authorId` only when no video/playlist ID field
+/// is present at all. `None` when the row carries no known ID;
+/// such rows are never treated as duplicates.
 fn page_item_id(item: &Value) -> Option<String> {
-    // A community post's raw ID is `commentId` and its parsed ID
-    // (`parseInvidiousCommunityData`) is `postId`, same value:
-    // canonicalize both so a post dedupes across the two shapes.
-    for key in ["commentId", "postId"] {
-        if let Some(id) = item
-            .get(key)
+    let field = |key: &str| {
+        item.get(key)
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
-        {
-            return Some(format!("comment:{id}"));
-        }
+    };
+    // A community post's raw ID is `commentId` and its parsed ID
+    // (`parseInvidiousCommunityData`, type `community`) is
+    // `postId`, same value: canonicalize both so a post dedupes
+    // across the two shapes.
+    let comment = || {
+        field("commentId")
+            .or_else(|| field("postId"))
+            .map(|id| format!("comment:{id}"))
+    };
+    match item.get("type").and_then(Value::as_str) {
+        Some("video" | "shortVideo") => field("videoId").map(|id| format!("videoId:{id}")),
+        Some("playlist") => field("playlistId").map(|id| format!("playlistId:{id}")),
+        Some("channel") => field("authorId").map(|id| format!("authorId:{id}")),
+        Some("hashtag") => field("url")
+            .map(|id| format!("url:{id}"))
+            .or_else(|| field("title").map(|id| format!("hashtag:{id}"))),
+        Some("community") => comment(),
+        _ => comment()
+            .or_else(|| field("videoId").map(|id| format!("videoId:{id}")))
+            .or_else(|| field("playlistId").map(|id| format!("playlistId:{id}")))
+            .or_else(|| {
+                if item.get("videoId").is_none() && item.get("playlistId").is_none() {
+                    field("authorId").map(|id| format!("authorId:{id}"))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| field("url").map(|id| format!("url:{id}"))),
     }
-    ["videoId", "playlistId", "authorId", "url"]
-        .iter()
-        .find_map(|key| {
-            item.get(key)
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-                .map(|id| format!("{key}:{id}"))
-        })
 }
 
 /// Appends one fetched page to the rows already shown, skipping
@@ -842,14 +942,14 @@ fn page_item_id(item: &Value) -> Option<String> {
 /// the page brought nothing new, which the caller can treat as
 /// the end alongside a missing continuation token.
 pub fn merge_page_items(existing: &mut Vec<Value>, next: &[Value]) -> usize {
-    let mut seen: Vec<String> = existing.iter().filter_map(page_item_id).collect();
+    let mut seen: std::collections::HashSet<String> =
+        existing.iter().filter_map(page_item_id).collect();
     let mut added = 0;
     for item in next {
         if let Some(id) = page_item_id(item) {
-            if seen.contains(&id) {
+            if !seen.insert(id) {
                 continue;
             }
-            seen.push(id);
         }
         existing.push(item.clone());
         added += 1;
@@ -1508,6 +1608,131 @@ mod tests {
         let next = json!({"posts": [{"postId": "p1"}, {"postId": "p2"}]});
         assert_eq!(merge_page_items(&mut rows, page_items(&next)), 1);
         assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn route_parsing_matches_vue_router_defaults() {
+        // Case-insensitive static segments, parameters keep case.
+        assert_eq!(parse_route("/HOME/"), Some(Route::Home));
+        assert_eq!(
+            parse_route("/Watch/AbC"),
+            Some(Route::Watch { id: "AbC".into() })
+        );
+        assert_eq!(parse_route("/Settings/Profile"), Some(Route::RedirectRoot));
+        assert_eq!(
+            parse_route("/channel/UC1/VIDEOS"),
+            Some(Route::Channel {
+                id: "UC1".into(),
+                tab: Some("VIDEOS".into())
+            })
+        );
+        // `&` is part of the parameter; `?` and `#` end the path.
+        assert_eq!(
+            parse_route("/search/a&b"),
+            Some(Route::Search {
+                query: "a&b".into()
+            })
+        );
+        assert_eq!(
+            parse_route("/watch/abc#t=1"),
+            Some(Route::Watch { id: "abc".into() })
+        );
+        // Empty segments match nothing in Vue.
+        assert_eq!(parse_route("//home"), None);
+        assert_eq!(parse_route("/channel//videos"), None);
+        assert_eq!(parse_route("/home//"), None);
+    }
+
+    #[test]
+    fn invidious_instance_rejects_broken_authorities() {
+        let mut data = AppData::default();
+        let set = |data: &mut AppData, value: &str| {
+            data.settings
+                .insert("defaultInvidiousInstance".into(), json!(value));
+            invidious_instance(data)
+        };
+        // URL normalization: scheme/host lowercase, default port
+        // dropped, query/fragment dropped, path case kept.
+        assert_eq!(
+            set(&mut data, "HTTPS://User:secret@INV.Example:443/Path/?x=1#y").as_deref(),
+            Some("https://inv.example/Path")
+        );
+        assert_eq!(
+            set(&mut data, "http://[::1]:3000/").as_deref(),
+            Some("http://[::1]:3000")
+        );
+        for bad in [
+            "https://:3000",
+            "https://inv.example:abc",
+            "https://inv.example:99999",
+            "https://inv.example\\@evil.example",
+        ] {
+            assert_eq!(set(&mut data, bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn playlist_kind_tabs_and_post_route_fetch() {
+        let instance = "https://inv.example";
+        for (tab, flag) in [
+            ("releases", "isAlbum"),
+            ("shows", "isShow"),
+            ("podcasts", "isPodcast"),
+            ("courses", "isCourse"),
+        ] {
+            let route = Route::Channel {
+                id: "UC1".into(),
+                tab: Some(tab.into()),
+            };
+            assert_eq!(
+                route_api_urls(instance, &route),
+                [
+                    "https://inv.example/api/v1/channels/UC1".to_owned(),
+                    format!("https://inv.example/api/v1/channels/UC1/{tab}"),
+                ]
+            );
+            assert_eq!(
+                next_page_url(instance, &route, "t").as_deref(),
+                Some(
+                    format!("https://inv.example/api/v1/channels/UC1/{tab}?continuation=t")
+                        .as_str()
+                )
+            );
+            let merged = merge_route_documents(
+                &route,
+                vec![
+                    json!({"authorId": "UC1"}),
+                    json!({"playlists": [{"playlistId": "PL1"}], "continuation": "next"}),
+                ],
+            )
+            .unwrap();
+            assert_eq!(merged["tabItems"][0][flag], json!(true), "{tab}");
+            assert_eq!(continuation_from_document(&merged).as_deref(), Some("next"));
+        }
+        assert_eq!(
+            route_api_urls(instance, &Route::Post { id: "Ugkx1".into() }),
+            ["https://inv.example/api/v1/post/Ugkx1"]
+        );
+    }
+
+    #[test]
+    fn dedupe_never_keys_on_the_wrong_id_field() {
+        // ID-less videos from one channel are distinct rows, not
+        // duplicates of each other via authorId.
+        let mut rows = vec![json!({"type": "video", "videoId": "", "authorId": "UC1"})];
+        let next = json!([
+            {"type": "video", "videoId": "", "authorId": "UC1"},
+            {"type": "channel", "authorId": "UC1"},
+            {"type": "channel", "authorId": "UC1"}
+        ]);
+        assert_eq!(merge_page_items(&mut rows, page_items(&next)), 2);
+
+        // An empty earlier key does not shadow later rows.
+        assert_eq!(
+            page_items(&json!({"videos": [], "playlists": [{"playlistId": "PL1"}]})).len(),
+            1
+        );
+        assert!(page_items(&json!({"videos": []})).is_empty());
     }
 
     struct FakeShell;

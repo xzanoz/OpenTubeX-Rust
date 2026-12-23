@@ -38,6 +38,25 @@ fn number(doc: &Value, key: &str) -> Option<f64> {
     })
 }
 
+/// A named field, or the scalar `value` a bridge forwards when it
+/// relays a `FtShakaVideoPlayer` emit verbatim (`timeupdate(currentTime)`,
+/// `volume-updated(volume)`, `video-quality-updated("720")`, ...).
+fn number_or_value(doc: &Value, key: &str) -> Option<f64> {
+    number(doc, key).or_else(|| number(doc, "value"))
+}
+
+fn text_or_value(doc: &Value, keys: &[&str]) -> String {
+    let named = text(doc, keys);
+    if !named.is_empty() {
+        return named;
+    }
+    match doc.get("value") {
+        Some(Value::String(value)) => value.clone(),
+        Some(Value::Number(value)) => value.to_string(),
+        _ => String::new(),
+    }
+}
+
 fn flag(doc: &Value, key: &str) -> bool {
     doc.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
@@ -105,18 +124,27 @@ impl Format {
     pub fn from_value(doc: &Value) -> Self {
         let quality_label = text(doc, &["qualityLabel", "quality"]);
         let mime_type = text(doc, &["mimeType", "type"]);
-        // `720p60` style labels carry the height when the field is absent.
-        let label_height = quality_label
-            .trim_end_matches(|c: char| c.is_ascii_alphabetic())
-            .parse::<u32>()
-            .ok()
-            .filter(|_| quality_label.contains('p'));
+        // `720p60` style labels carry height and fps when fields are absent.
+        let (label_height, label_fps) = match quality_label.split_once('p') {
+            Some((height, fps)) => (
+                height.trim().parse::<u32>().ok(),
+                fps.trim()
+                    .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == ' ')
+                    .parse::<u32>()
+                    .ok(),
+            ),
+            None => (None, None),
+        };
+        // Negative or non-finite numbers are absent, never wrapped casts.
+        let positive = |key: &str| number(doc, key).filter(|n| n.is_finite() && *n > 0.0);
         Self {
-            itag: number(doc, "itag").map(|n| n as i64),
-            height: number(doc, "height").map(|n| n as u32).or(label_height),
-            width: number(doc, "width").map(|n| n as u32),
-            fps: number(doc, "fps").map(|n| n as u32),
-            bitrate: number(doc, "bitrate").map(|n| n as u64),
+            itag: number(doc, "itag")
+                .filter(|n| n.is_finite())
+                .map(|n| n as i64),
+            height: positive("height").map(|n| n as u32).or(label_height),
+            width: positive("width").map(|n| n as u32),
+            fps: positive("fps").map(|n| n as u32).or(label_fps),
+            bitrate: positive("bitrate").map(|n| n as u64),
             audio_only: flag(doc, "audioOnly") || mime_type.starts_with("audio/"),
             quality_label,
             mime_type,
@@ -305,20 +333,41 @@ impl BridgeCommand {
 /// emits; parsing accepts both those kebab-case names and camelCase.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeEvent {
-    Loaded { duration: f64 },
+    Loaded {
+        duration: f64,
+    },
     Play,
     Playing,
     Pause,
     Waiting,
-    TimeUpdate { current_time: f64, duration: f64 },
+    TimeUpdate {
+        current_time: f64,
+        duration: f64,
+    },
     Ended,
-    Error { message: String },
+    Error {
+        message: String,
+    },
     Seeking,
-    Seeked { current_time: f64 },
-    RateChanged { rate: f64 },
-    VolumeChanged { volume: f64, muted: bool },
-    QualityChanged { quality_label: String },
-    CaptionsChanged { label: Option<String> },
+    Seeked {
+        current_time: f64,
+    },
+    RateChanged {
+        rate: f64,
+    },
+    VolumeChanged {
+        volume: f64,
+        muted: bool,
+    },
+    QualityChanged {
+        quality_label: String,
+    },
+    /// `label: None` with `enabled: true` is the JS boolean emit:
+    /// subtitles are on, track unnamed, keep the current selection.
+    CaptionsChanged {
+        label: Option<String>,
+        enabled: bool,
+    },
     SkipToNext,
     SkipToPrev,
 }
@@ -350,8 +399,8 @@ impl BridgeEvent {
             Self::QualityChanged { quality_label } => {
                 json!({ "type": "qualityChanged", "qualityLabel": quality_label })
             }
-            Self::CaptionsChanged { label } => {
-                json!({ "type": "captionsChanged", "label": label })
+            Self::CaptionsChanged { label, enabled } => {
+                json!({ "type": "captionsChanged", "label": label, "enabled": enabled })
             }
             Self::SkipToNext => json!({ "type": "skipToNext" }),
             Self::SkipToPrev => json!({ "type": "skipToPrev" }),
@@ -361,20 +410,22 @@ impl BridgeEvent {
     pub fn from_json(doc: &Value) -> Option<Self> {
         Some(match text(doc, &["type"]).as_str() {
             "loaded" => Self::Loaded {
-                duration: number(doc, "duration").unwrap_or(0.0),
+                duration: number(doc, "duration")
+                    .or_else(|| doc.get("value").and_then(|v| number(v, "duration")))
+                    .unwrap_or(0.0),
             },
             "play" => Self::Play,
             "playing" => Self::Playing,
             "pause" => Self::Pause,
             "waiting" => Self::Waiting,
             "timeupdate" | "timeUpdate" => Self::TimeUpdate {
-                current_time: number(doc, "currentTime")?,
+                current_time: number_or_value(doc, "currentTime")?,
                 duration: number(doc, "duration").unwrap_or(0.0),
             },
             "ended" => Self::Ended,
             "error" => Self::Error {
                 message: {
-                    let message = text(doc, &["message", "error"]);
+                    let message = text_or_value(doc, &["message", "error"]);
                     if message.is_empty() {
                         "playback error".to_owned()
                     } else {
@@ -384,21 +435,27 @@ impl BridgeEvent {
             },
             "seeking" => Self::Seeking,
             "seeked" => Self::Seeked {
-                current_time: number(doc, "currentTime").unwrap_or(0.0),
+                current_time: number_or_value(doc, "currentTime").unwrap_or(0.0),
             },
             "playback-rate-updated" | "rateChanged" => Self::RateChanged {
-                rate: number(doc, "rate")?,
+                rate: number_or_value(doc, "rate")?,
             },
             "volume-updated" | "volumeChanged" => Self::VolumeChanged {
-                volume: number(doc, "volume")?,
+                volume: number_or_value(doc, "volume")?,
                 muted: flag(doc, "muted"),
             },
             "video-quality-updated" | "qualityChanged" => Self::QualityChanged {
-                quality_label: text(doc, &["qualityLabel", "quality"]),
+                quality_label: text_or_value(doc, &["qualityLabel", "quality"]),
             },
-            "subtitles-state-updated" | "captionsChanged" => Self::CaptionsChanged {
-                label: doc.get("label").and_then(Value::as_str).map(str::to_owned),
-            },
+            "subtitles-state-updated" | "captionsChanged" => {
+                let label = doc.get("label").and_then(Value::as_str).map(str::to_owned);
+                let enabled = doc
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .or_else(|| doc.get("value").and_then(Value::as_bool))
+                    .unwrap_or_else(|| label.is_some());
+                Self::CaptionsChanged { label, enabled }
+            }
             "skip-to-next" | "skipToNext" => Self::SkipToNext,
             "skip-to-prev" | "skipToPrev" => Self::SkipToPrev,
             _ => return None,
@@ -466,7 +523,9 @@ impl Player {
 
     /// Replaces the queue, keeping `current_id` current when present.
     pub fn set_queue(&mut self, queue: Vec<QueueItem>, current_id: &str) {
-        self.index = queue.iter().position(|item| item.video_id == current_id);
+        self.index = (!current_id.is_empty())
+            .then(|| queue.iter().position(|item| item.video_id == current_id))
+            .flatten();
         self.queue = queue;
     }
 
@@ -480,12 +539,24 @@ impl Player {
         start_time: f64,
         autoplay: bool,
     ) -> Vec<BridgeCommand> {
+        let index = self.queue.iter().position(|item| item.video_id == video_id);
+        self.load_at(video_id, index, manifest_src, start_time, autoplay)
+    }
+
+    fn load_at(
+        &mut self,
+        video_id: &str,
+        index: Option<usize>,
+        manifest_src: Option<String>,
+        start_time: f64,
+        autoplay: bool,
+    ) -> Vec<BridgeCommand> {
         if video_id.is_empty() {
             return Vec::new();
         }
-        if let Some(index) = self.queue.iter().position(|item| item.video_id == video_id) {
-            self.index = Some(index);
-        }
+        // Exact row for queue navigation (a playlist may repeat a video);
+        // `None` for a load outside the queue, never a stale index.
+        self.index = index;
         self.state = PlayerState::Loading;
         self.current_time = finite(start_time, 0.0).max(0.0);
         self.duration = 0.0;
@@ -529,7 +600,7 @@ impl Player {
     }
 
     pub fn toggle(&mut self) -> Vec<BridgeCommand> {
-        if self.state == PlayerState::Playing {
+        if matches!(self.state, PlayerState::Playing | PlayerState::Buffering) {
             self.pause()
         } else {
             self.play()
@@ -582,8 +653,7 @@ impl Player {
 
     fn load_index(&mut self, index: usize) -> Vec<BridgeCommand> {
         let video_id = self.queue[index].video_id.clone();
-        self.index = Some(index);
-        self.load(&video_id, None, 0.0, true)
+        self.load_at(&video_id, Some(index), None, 0.0, true)
     }
 
     /// Next playable queue row, skipping unavailable ones; no wrap.
@@ -681,10 +751,14 @@ impl Player {
     }
 
     pub fn select_quality_label(&mut self, label: &str) -> Vec<BridgeCommand> {
+        // Same label can repeat (codecs); highest bitrate wins.
         match self
             .formats
             .iter()
-            .position(|format| format.quality_label == label)
+            .enumerate()
+            .filter(|(_, format)| format.quality_label == label)
+            .max_by_key(|(_, format)| format.bitrate)
+            .map(|(index, _)| index)
         {
             Some(index) => self.select_format(Some(index)),
             None => Vec::new(),
@@ -701,13 +775,18 @@ impl Player {
     /// Exact language match first, then a same-prefix match (`en`
     /// finds `en-US` and the reverse).
     pub fn preferred_caption(&self, language: &str) -> Option<usize> {
-        let wanted = language.to_ascii_lowercase();
+        let wanted = language.trim().to_ascii_lowercase().replace('_', "-");
+        if wanted.is_empty() {
+            return None;
+        }
+        let normalize =
+            |track: &CaptionTrack| track.language.trim().to_ascii_lowercase().replace('_', "-");
         self.captions
             .iter()
-            .position(|track| track.language.to_ascii_lowercase() == wanted)
+            .position(|track| normalize(track) == wanted)
             .or_else(|| {
                 self.captions.iter().position(|track| {
-                    let have = track.language.to_ascii_lowercase();
+                    let have = normalize(track);
                     have.starts_with(&format!("{wanted}-"))
                         || wanted.starts_with(&format!("{have}-"))
                 })
@@ -766,12 +845,27 @@ impl Player {
         }
     }
 
+    /// End of the chain of overlapping/contiguous auto-skip segments
+    /// starting at `seconds`, so one seek clears them all instead of
+    /// landing inside the next segment and flashing a frame of it.
+    fn auto_skip_chain_end(&self, seconds: f64) -> Option<f64> {
+        let mut end = self.segment_at(seconds, true)?.end;
+        loop {
+            // Probe just inside the current end: a segment starting
+            // exactly there is contiguous and joins the chain.
+            match self.segment_at(end, true).map(|s| s.end) {
+                Some(next) if next > end => end = next,
+                _ => return Some(end),
+            }
+        }
+    }
+
     fn sponsor_skip(&mut self) -> Vec<BridgeCommand> {
         if self.state != PlayerState::Playing {
             return Vec::new();
         }
-        match self.segment_at(self.current_time, true).map(|s| s.end) {
-            // Seeking to the segment end leaves it (end is exclusive),
+        match self.auto_skip_chain_end(self.current_time) {
+            // Seeking to the chain end leaves it (end is exclusive),
             // so a later timeupdate inside it means the user went back
             // on purpose and auto-skip applies again.
             Some(end) if end > self.current_time + 0.01 => self.seek(end),
@@ -880,15 +974,34 @@ impl Player {
                 Vec::new()
             }
             BridgeEvent::QualityChanged { quality_label } => {
-                self.selected_format = self
-                    .formats
-                    .iter()
-                    .position(|format| format.quality_label == quality_label);
+                // The JS player emits a bare height ("720") or "auto",
+                // never a "720p" label; accept all three shapes.
+                self.selected_format = if quality_label == "auto" || quality_label.is_empty() {
+                    None
+                } else if let Ok(height) = quality_label.parse::<u32>() {
+                    self.formats
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, format)| format.height == Some(height))
+                        .max_by_key(|(_, format)| format.bitrate)
+                        .map(|(index, _)| index)
+                } else {
+                    self.formats
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, format)| format.quality_label == quality_label)
+                        .max_by_key(|(_, format)| format.bitrate)
+                        .map(|(index, _)| index)
+                };
                 Vec::new()
             }
-            BridgeEvent::CaptionsChanged { label } => {
-                self.selected_caption = label
-                    .and_then(|label| self.captions.iter().position(|track| track.label == label));
+            BridgeEvent::CaptionsChanged { label, enabled } => {
+                if !enabled {
+                    self.selected_caption = None;
+                } else if let Some(label) = label {
+                    self.selected_caption =
+                        self.captions.iter().position(|track| track.label == label);
+                }
                 Vec::new()
             }
             BridgeEvent::SkipToNext => self.next(),
@@ -1145,6 +1258,7 @@ mod tests {
         );
         player.apply_event(BridgeEvent::CaptionsChanged {
             label: Some("English (US)".into()),
+            enabled: true,
         });
         assert_eq!(player.selected_caption, Some(2));
     }
@@ -1250,5 +1364,154 @@ mod tests {
         assert!(!player.seeking && player.current_time == 8.0);
         player.apply_event(BridgeEvent::SkipToNext);
         assert_eq!(player.current().unwrap().video_id, "b");
+    }
+    #[test]
+    fn duplicate_queue_rows_and_external_load_keep_index() {
+        let mut player = Player::new();
+        player.set_queue(queue(&["a", "b", "a"]), "a");
+        player.load("a", None, 0.0, true);
+        player.next();
+        assert_eq!(player.index, Some(1));
+        player.next();
+        assert_eq!(player.index, Some(2)); // second "a", not back to first
+        assert!(!player.has_next());
+        // Loading a video outside the queue clears the stale index.
+        player.load("outside", None, 0.0, true);
+        assert_eq!(player.index, None);
+        assert!(player.current().is_none());
+        // Empty current id never matches an empty queue row.
+        player.set_queue(queue(&[""]), "");
+        assert_eq!(player.index, None);
+    }
+
+    #[test]
+    fn format_label_fps_and_bad_numbers() {
+        let format = Format::from_value(&json!({"qualityLabel": "720p60", "bitrate": 3000}));
+        assert_eq!(format.height, Some(720));
+        assert_eq!(format.fps, Some(60));
+        let bad = Format::from_value(&json!({"qualityLabel": "360p", "height": -1, "bitrate": -5}));
+        assert_eq!(bad.height, Some(360)); // negative field ignored, label wins
+        assert_eq!(bad.bitrate, None);
+    }
+
+    #[test]
+    fn quality_label_best_bitrate_and_bridge_height_sync() {
+        let mut player = playing_player();
+        player.set_formats(
+            [
+                json!({"itag": 136, "qualityLabel": "720p", "height": 720, "bitrate": 1500}),
+                json!({"itag": 22, "qualityLabel": "720p", "height": 720, "bitrate": 2500}),
+                json!({"itag": 137, "qualityLabel": "1080p", "height": 1080, "bitrate": 4000}),
+            ]
+            .iter()
+            .map(Format::from_value)
+            .collect(),
+        );
+        // Same label twice: highest bitrate wins, wherever it sits.
+        assert_eq!(player.select_quality_label("720p").len(), 1);
+        assert_eq!(player.selected_format, Some(1));
+        // FtShakaVideoPlayer emits bare heights and "auto", not labels.
+        player.apply_event(BridgeEvent::QualityChanged {
+            quality_label: "1080".into(),
+        });
+        assert_eq!(player.selected_format, Some(2));
+        player.apply_event(BridgeEvent::QualityChanged {
+            quality_label: "auto".into(),
+        });
+        assert_eq!(player.selected_format, None);
+    }
+
+    #[test]
+    fn caption_empty_language_never_matches() {
+        let mut player = playing_player();
+        player.set_captions(vec![CaptionTrack::default()]);
+        assert_eq!(player.preferred_caption(""), None);
+        assert_eq!(player.preferred_caption("en"), None);
+    }
+
+    #[test]
+    fn toggle_while_buffering_pauses() {
+        let mut player = playing_player();
+        player.apply_event(BridgeEvent::Waiting);
+        assert_eq!(player.state, PlayerState::Buffering);
+        assert_eq!(player.toggle(), [BridgeCommand::Pause]);
+    }
+
+    #[test]
+    fn sponsorblock_chains_overlapping_segments() {
+        let mut player = playing_player();
+        player.set_segments(
+            [
+                json!({"category": "sponsor", "segment": [10.0, 20.0]}),
+                json!({"category": "sponsor", "segment": [18.0, 30.0]}),
+                json!({"category": "sponsor", "segment": [30.0, 35.0]}),
+            ]
+            .iter()
+            .map(SponsorSegment::from_value)
+            .collect(),
+            vec!["sponsor".into()],
+        );
+        // One seek past the whole chain, not a seek per segment.
+        assert_eq!(
+            player.apply_event(BridgeEvent::TimeUpdate {
+                current_time: 12.0,
+                duration: 100.0
+            }),
+            [BridgeCommand::Seek { seconds: 35.0 }]
+        );
+    }
+
+    #[test]
+    fn ft_scalar_emit_payloads_parse() {
+        // FtShakaVideoPlayer emits scalars: timeupdate(currentTime),
+        // volume-updated(volume), video-quality-updated("720"|"auto"),
+        // subtitles-state-updated(bool). A bridge forwarding them as
+        // {"type": ..., "value": ...} must parse.
+        assert_eq!(
+            BridgeEvent::from_json(&json!({"type": "timeupdate", "value": 4.5})),
+            Some(BridgeEvent::TimeUpdate {
+                current_time: 4.5,
+                duration: 0.0
+            })
+        );
+        assert_eq!(
+            BridgeEvent::from_json(&json!({"type": "volume-updated", "value": 0.5})),
+            Some(BridgeEvent::VolumeChanged {
+                volume: 0.5,
+                muted: false
+            })
+        );
+        assert_eq!(
+            BridgeEvent::from_json(&json!({"type": "playback-rate-updated", "value": 1.5})),
+            Some(BridgeEvent::RateChanged { rate: 1.5 })
+        );
+        assert_eq!(
+            BridgeEvent::from_json(&json!({"type": "video-quality-updated", "value": "720"})),
+            Some(BridgeEvent::QualityChanged {
+                quality_label: "720".into()
+            })
+        );
+        assert_eq!(
+            BridgeEvent::from_json(&json!({"type": "seeked", "value": 9.0})),
+            Some(BridgeEvent::Seeked { current_time: 9.0 })
+        );
+        // Subtitles on with no track named keeps the current selection;
+        // off clears it.
+        let mut player = playing_player();
+        player.set_captions(vec![CaptionTrack {
+            label: "English".into(),
+            language: "en".into(),
+            url: String::new(),
+        }]);
+        player.select_caption(Some(0));
+        let on = BridgeEvent::from_json(&json!({"type": "subtitles-state-updated", "value": true}))
+            .unwrap();
+        player.apply_event(on);
+        assert_eq!(player.selected_caption, Some(0));
+        let off =
+            BridgeEvent::from_json(&json!({"type": "subtitles-state-updated", "value": false}))
+                .unwrap();
+        player.apply_event(off);
+        assert_eq!(player.selected_caption, None);
     }
 }

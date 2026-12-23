@@ -162,8 +162,20 @@ fn parse_port(text: &str) -> Option<u16> {
 /// relative) against `base`, returning a validated absolute URL.
 /// `..` segments clamp at the root instead of escaping it.
 pub fn resolve_url(base: &ParsedUrl, reference: &str) -> Result<String, String> {
-    let reference = reference.trim();
-    if reference.contains("://") {
+    // A fragment is client-side only and never sent on the wire.
+    let reference = reference.trim().split('#').next().unwrap_or("");
+    // Absolute only when the scheme leads: a relative reference
+    // may carry "://" inside its path or query.
+    let absolute = reference.split_once("://").is_some_and(|(scheme, _)| {
+        scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    if absolute {
         return parse_http_url(reference).map(|url| url.render());
     }
     if let Some(rest) = reference.strip_prefix("//") {
@@ -247,7 +259,19 @@ pub fn sanitize_file_name(requested: Option<&str>, url: &ParsedUrl) -> String {
     };
     let extension = extension.map(|ext| format!(".{ext}")).unwrap_or_default();
     let budget = MAX_FILE_NAME_CHARS.saturating_sub(extension.chars().count());
-    let stem: String = stem.chars().take(budget).collect();
+    // Cap bytes too: a multibyte stem under the char cap can still
+    // exceed the 255-byte component limit (the .part suffix and a
+    // uniqueness suffix need room as well).
+    let byte_budget = 240usize.saturating_sub(extension.len());
+    let mut stem_bytes = 0usize;
+    let stem: String = stem
+        .chars()
+        .take(budget)
+        .take_while(|c| {
+            stem_bytes += c.len_utf8();
+            stem_bytes <= byte_budget
+        })
+        .collect();
     let stem = stem.trim_end_matches(['.', ' ']);
     let stem = if stem.is_empty() { "download" } else { stem };
     format!("{stem}{extension}")
@@ -301,20 +325,27 @@ fn percent_decode(value: &str) -> String {
 }
 
 /// `name`, or `stem (1).ext`, `stem (2).ext`, ... — the first variant
-/// `exists` rejects. Never returns a taken name while one is free.
-pub fn unique_file_name(name: &str, exists: impl Fn(&str) -> bool) -> String {
+/// `exists` rejects, or `None` when every variant is taken (the
+/// caller must fail instead of retrying a taken name forever).
+pub fn unique_file_name(name: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
     if !exists(name) {
-        return name.to_string();
+        return Some(name.to_string());
     }
     let (stem, extension) = split_extension(name);
     let extension = extension.map(|ext| format!(".{ext}")).unwrap_or_default();
-    for number in 1..10_000 {
-        let candidate = format!("{stem} ({number}){extension}");
+    for number in 1..=10_000 {
+        let suffix = format!(" ({number}){extension}");
+        // Keep the variant inside the same byte cap as the name.
+        let mut stem = stem;
+        while stem.len() + suffix.len() > 240 {
+            stem = &stem[..stem.char_indices().next_back().map(|(i, _)| i).unwrap_or(0)];
+        }
+        let candidate = format!("{stem}{suffix}");
         if !exists(&candidate) {
-            return candidate;
+            return Some(candidate);
         }
     }
-    format!("{stem} (10000){extension}")
+    None
 }
 
 #[derive(Debug)]
@@ -374,9 +405,19 @@ fn write_download(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<Downloaded, String> {
-    let total = response.content_length();
+    // Chunked framing wins over a stray Content-Length, which
+    // then describes nothing and must not fake a truncation.
+    let chunked = response
+        .header("transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    let total = if chunked {
+        None
+    } else {
+        response.content_length()
+    };
     let taken = |name: &str| dir.join(name).exists() || dir.join(format!(".{name}.part")).exists();
-    let final_name = unique_file_name(file_name, taken);
+    let final_name = unique_file_name(file_name, taken)
+        .ok_or_else(|| "no free file name for the download".to_string())?;
     let part_path = dir.join(format!(".{final_name}.part"));
     let mut file = OpenOptions::new()
         .write(true)
@@ -407,13 +448,21 @@ fn write_download(
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                candidate = unique_file_name(file_name, taken);
+                match unique_file_name(file_name, taken) {
+                    Some(next) => candidate = next,
+                    None => {
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err("no free file name for the download".to_string());
+                    }
+                }
             }
             Err(_) if !final_path.exists() => {
                 // Filesystem without hard links: the name is still
                 // free, so rename cannot overwrite anything.
-                std::fs::rename(&part_path, &final_path)
-                    .map_err(|e| format!("cannot finish download: {e}"))?;
+                if let Err(error) = std::fs::rename(&part_path, &final_path) {
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(format!("cannot finish download: {error}"));
+                }
                 return Ok(Downloaded {
                     path: final_path,
                     bytes,
@@ -474,14 +523,32 @@ pub fn http_request(
     body: Option<&[u8]>,
     max_body: usize,
 ) -> Result<(u16, Vec<u8>), String> {
+    http_request_deadline(method, url, headers, body, max_body, READ_TIMEOUT)
+}
+
+fn http_request_deadline(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    max_body: usize,
+    budget: Duration,
+) -> Result<(u16, Vec<u8>), String> {
     let parsed = parse_http_url(url)?;
     if parsed.is_https() {
         return Err("device URLs must be plain http on the local network".to_string());
     }
     let mut response = open_http(&parsed, method, headers, body, None)?;
+    // Device bodies are small (a description or a SOAP reply), so
+    // the whole body gets one budget: trickling bytes must not
+    // hold the caller past it.
+    let deadline = Instant::now() + budget;
     let mut out = Vec::new();
     let mut buffer = [0u8; 16 * 1024];
     loop {
+        if Instant::now() >= deadline {
+            return Err("device response timed out".to_string());
+        }
         let read = response
             .body
             .read(&mut buffer)
@@ -674,7 +741,13 @@ fn media_token() -> String {
             chunk.copy_from_slice(&hash.to_le_bytes()[..chunk.len()]);
         }
     }
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bytes
+        .iter()
+        .fold(String::with_capacity(48), |mut out, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
 }
 
 /// One proxy connection: only GET/HEAD on the token path from the
@@ -888,7 +961,6 @@ fn fetch_upstream(
         if let Some(range) = range {
             headers.push(("Range", range));
         }
-        headers.push(("Accept-Encoding", "identity"));
         let response = if current.is_https() {
             open_https(&current, method, range, Some(addresses))?
         } else {
@@ -947,22 +1019,56 @@ fn is_non_public(ip: IpAddr) -> bool {
                 // Benchmarking 198.18.0.0/15 and reserved 240.0.0.0/4.
                 || (v4.octets()[0] == 198 && (18..20).contains(&v4.octets()[1]))
                 || v4.octets()[0] >= 240
+                // IETF special 192.0.0.0/24 (incl. the NAT64/DNS64
+                // discovery addresses) and the deprecated 6to4
+                // relay anycast 192.88.99.0/24.
+                || (v4.octets()[0] == 192 && v4.octets()[1] == 0 && v4.octets()[2] == 0)
+                || v4.octets()[..3] == [192, 88, 99]
         }
         IpAddr::V6(v6) => {
+            let s = v6.segments();
+            // Transition addresses embed an IPv4 that decides
+            // where the packet really goes: NAT64 well-known
+            // 64:ff9b::/96, 6to4 2002::/16, and IPv4-translated
+            // ::ffff:0:0/96. A public embedded address stays
+            // allowed (DNS64 synthesizes NAT64 for public hosts
+            // on IPv6-only networks); a private one is refused
+            // like the plain IPv4.
+            let embedded = if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                Some((s[6], s[7]))
+            } else if s[0] == 0x2002 {
+                Some((s[1], s[2]))
+            } else if s[..6] == [0, 0, 0, 0, 0xffff, 0] {
+                Some((s[6], s[7]))
+            } else {
+                None
+            };
+            if let Some((hi, lo)) = embedded {
+                let v4 =
+                    std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+                return is_non_public(IpAddr::V4(v4));
+            }
             v6.is_loopback()
                 || v6.is_multicast()
                 || v6.is_unspecified()
                 // Unique-local fc00::/7, link-local fe80::/10, and
                 // the deprecated site-local fec0::/10.
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                || (v6.segments()[0] & 0xffc0) == 0xfec0
-                // Documentation 2001:db8::/32 and discard 100::/64.
-                || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8)
-                || (v6.segments()[0] == 0x0100
-                    && v6.segments()[1] == 0
-                    && v6.segments()[2] == 0
-                    && v6.segments()[3] == 0)
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfec0
+                // Documentation 2001:db8::/32 and 3fff::/20,
+                // discard 100::/64, SRv6 SIDs 5f00::/16.
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || (s[0] == 0x3fff && s[1] >> 12 == 0)
+                || s[0] == 0x5f00
+                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+                // Local-use NAT64 64:ff9b:1::/48 (the embedded
+                // IPv4 is not at a fixed offset), Teredo
+                // 2001::/32, and IPv4-compatible ::/96: no
+                // legitimate media host resolves to these.
+                || s[..3] == [0x64, 0xff9b, 1]
+                || (s[0] == 0x2001 && s[1] == 0)
+                || s[..6] == [0; 6]
         }
     }
 }
@@ -1126,8 +1232,10 @@ fn open_http(
         .set_read_timeout(Some(READ_TIMEOUT))
         .and_then(|()| stream.set_write_timeout(Some(CONNECT_TIMEOUT)))
         .map_err(|e| e.to_string())?;
+    // Identity encoding, like the HTTPS client: a gzipped body
+    // saved or relayed as-is would corrupt the media file.
     let mut request = format!(
-        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: OpenTubeX\r\nAccept: */*\r\nConnection: close\r\n",
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: OpenTubeX\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         url.path_query, url.authority
     );
     for (name, value) in headers {
@@ -1146,7 +1254,10 @@ fn open_http(
         .map_err(|e| format!("cannot send request: {e}"))?;
 
     let mut reader = BufReader::new(stream);
-    let (status, response_headers) = read_headers(&mut reader)?;
+    // The whole head within READ_TIMEOUT: the per-read socket
+    // timeout alone lets a peer trickle one byte at a time and
+    // hold a download or proxy handler open indefinitely.
+    let (status, response_headers) = read_headers(&mut reader, Instant::now() + READ_TIMEOUT)?;
     let chunked = response_headers
         .get("transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
@@ -1212,6 +1323,12 @@ fn open_https(
         .proxy(None)
         .timeout_resolve(Some(CONNECT_TIMEOUT))
         .timeout_connect(Some(CONNECT_TIMEOUT))
+        // Total budgets, not just per-read: a trickled request or
+        // response head must end like the plain client's does.
+        // No body budget: a large download may legitimately take
+        // longer than READ_TIMEOUT in total.
+        .timeout_send_request(Some(CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(READ_TIMEOUT))
         .timeout_per_read(Some(READ_TIMEOUT))
         .build();
     let agent = match pinned {
@@ -1255,7 +1372,10 @@ fn open_https(
     })
 }
 
-fn read_headers(reader: &mut impl BufRead) -> Result<(u16, HashMap<String, String>), String> {
+fn read_headers(
+    reader: &mut impl BufRead,
+    deadline: Instant,
+) -> Result<(u16, HashMap<String, String>), String> {
     let mut total = 0usize;
     let mut line = String::new();
     let read_line = |reader: &mut dyn BufRead, line: &mut String, total: &mut usize| {
@@ -1263,7 +1383,7 @@ fn read_headers(reader: &mut impl BufRead) -> Result<(u16, HashMap<String, Strin
             reader,
             line,
             MAX_HEADER_BYTES - (*total).min(MAX_HEADER_BYTES),
-            None,
+            Some(deadline),
         )
         .map_err(|e| format!("cannot read response: {e}"))?;
         *total += read;
@@ -1314,7 +1434,10 @@ impl<R: BufRead> ChunkedReader<R> {
 
     fn read_chunk_size(&mut self) -> std::io::Result<()> {
         let mut line = String::new();
-        if read_line_bounded(&mut self.inner, &mut line, MAX_HEADER_BYTES, None)? == 0 {
+        // One deadline for the size line and any trailers, so a
+        // trickling peer cannot stretch them past READ_TIMEOUT.
+        let deadline = Instant::now() + READ_TIMEOUT;
+        if read_line_bounded(&mut self.inner, &mut line, MAX_HEADER_BYTES, Some(deadline))? == 0 {
             return Err(truncated());
         }
         let size = line.trim().split(';').next().unwrap_or("");
@@ -1328,7 +1451,7 @@ impl<R: BufRead> ChunkedReader<R> {
                     &mut self.inner,
                     &mut line,
                     MAX_HEADER_BYTES - trailer_bytes.min(MAX_HEADER_BYTES),
-                    None,
+                    Some(deadline),
                 )?;
                 trailer_bytes += read;
                 if read == 0 || line == "\r\n" || line == "\n" {
@@ -1496,10 +1619,11 @@ pub fn escape_xml(value: &str) -> String {
 
 /// One AVTransport SOAP envelope, as `createAvTransportBody` builds.
 pub fn avtransport_body(service_type: &str, action: &str, fields: &[(&str, &str)]) -> String {
-    let arguments: String = fields
-        .iter()
-        .map(|(name, value)| format!("<{name}>{}</{name}>", escape_xml(value)))
-        .collect();
+    let arguments: String = fields.iter().fold(String::new(), |mut out, (name, value)| {
+        use std::fmt::Write as _;
+        let _ = write!(out, "<{name}>{}</{name}>", escape_xml(value));
+        out
+    });
     format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
          <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
@@ -1533,7 +1657,7 @@ fn tag_text(xml: &str, name: &str) -> Option<String> {
     tag_blocks(xml, name)
         .into_iter()
         .next()
-        .map(|inner| decode_xml_text(inner))
+        .map(decode_xml_text)
 }
 
 /// Inner XML of every `<name>...</name>` element (any prefix).
@@ -1695,6 +1819,12 @@ mod tests {
             "http://192.168.1.5:9000/c"
         );
         assert!(resolve_url(&base, "ftp://evil.example/c").is_err());
+        // A relative reference whose query carries a URL is still
+        // relative; a fragment is never sent to the server.
+        assert_eq!(
+            resolve_url(&base, "/redir?u=http://cdn.example/v.mp4#t=3").unwrap(),
+            "http://192.168.1.5:8080/redir?u=http://cdn.example/v.mp4"
+        );
     }
 
     #[test]
@@ -1714,17 +1844,28 @@ mod tests {
         let capped = sanitize_file_name(Some(&long), &url);
         assert_eq!(capped.chars().count(), 180);
         assert!(capped.ends_with(".mp4"));
+        // Multibyte names must also fit a filesystem component
+        // (255 bytes), with room for the .part suffix.
+        let capped = sanitize_file_name(Some(&format!("{}.mp4", "é".repeat(300))), &url);
+        assert!(capped.len() <= 240, "{} bytes", capped.len());
+        assert!(capped.ends_with(".mp4"));
     }
 
     #[test]
     fn unique_names_never_collide() {
         let taken = ["a.mp4", "a (1).mp4"];
         assert_eq!(
-            unique_file_name("a.mp4", |name| taken.contains(&name)),
-            "a (2).mp4"
+            unique_file_name("a.mp4", |name| taken.contains(&name)).as_deref(),
+            Some("a (2).mp4")
         );
-        assert_eq!(unique_file_name("b", |_| false), "b");
-        assert_eq!(unique_file_name("b", |name| name == "b"), "b (1)");
+        assert_eq!(unique_file_name("b", |_| false).as_deref(), Some("b"));
+        assert_eq!(
+            unique_file_name("b", |name| name == "b").as_deref(),
+            Some("b (1)")
+        );
+        // Every variant taken is a failure, not a taken name the
+        // caller would retry forever.
+        assert_eq!(unique_file_name("b", |_| true), None);
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1831,6 +1972,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read(&done.path).unwrap(), b"hello world");
+
+        // Chunked wins over a stray Content-Length: the length
+        // must not make a complete chunked body look truncated.
+        let both = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\
+                      Content-Length: 999\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+            .to_vec();
+        let base = serve(vec![both]);
+        let mut totals = Vec::new();
+        let done = download_http(
+            &format!("{base}/both"),
+            &dir,
+            "both.txt",
+            &cancel,
+            &mut |_, total| totals.push(total),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&done.path).unwrap(), b"hello");
+        assert_eq!(totals.last(), Some(&None));
 
         // Error status: no file, no .part left behind.
         let base = serve(vec![
@@ -1954,6 +2113,34 @@ mod tests {
         assert_eq!(body, b"0123456789");
         let base = serve(vec![ok_response(b"0123456789")]);
         assert!(http_request("GET", &format!("{base}/d"), &[], None, 4).is_err());
+
+        // A body trickled past its total budget is a timeout,
+        // not a slow success.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" && line != "\n"
+                {
+                    line.clear();
+                }
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0");
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = stream.write_all(b"123456789");
+            }
+        });
+        let error = http_request_deadline(
+            "GET",
+            &format!("http://127.0.0.1:{port}/d"),
+            &[],
+            None,
+            64,
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
     }
 
     #[test]
@@ -2043,10 +2230,31 @@ mod tests {
             "100::1",
             "::ffff:127.0.0.1",
             "::ffff:0.0.0.1",
+            // Transition addresses embedding a private IPv4:
+            // NAT64 well-known and local-use, 6to4, Teredo,
+            // IPv4-compatible, and IPv4-translated.
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::7f00:1",
+            "2002:7f00:1::",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "::7f00:1",
+            "::ffff:0:7f00:1",
+            "192.0.0.170",
+            "192.88.99.1",
+            "5f00::1",
+            "3fff::1",
         ] {
             assert!(is_non_public(ip.parse().unwrap()), "{ip} allowed");
         }
-        for ip in ["8.8.8.8", "203.0.113.1", "2606:4700:4700::1111"] {
+        for ip in [
+            "8.8.8.8",
+            "203.0.113.1",
+            "2606:4700:4700::1111",
+            // NAT64/6to4 embedding a public IPv4 stay reachable
+            // (DNS64 on IPv6-only networks synthesizes the first).
+            "64:ff9b::808:808",
+            "2002:808:808::",
+        ] {
             // 203.0.113.0/24 is documentation space and counts as
             // non-public; only the truly public ones must pass.
             if ip == "203.0.113.1" {
@@ -2103,7 +2311,12 @@ mod tests {
             )
             .into_bytes(),
         ));
-        assert!(read_headers(&mut reader).is_err());
+        assert!(read_headers(&mut reader, Instant::now() + READ_TIMEOUT).is_err());
+        // A head that misses its deadline fails even when the
+        // bytes are already there: trickling cannot stretch it.
+        let mut reader =
+            std::io::BufReader::new(std::io::Cursor::new(b"HTTP/1.1 200 OK\r\n\r\n".to_vec()));
+        assert!(read_headers(&mut reader, Instant::now() - Duration::from_secs(1)).is_err());
         // And a chunk-size line that never ends.
         let mut chunked = ChunkedReader::new(std::io::BufReader::new(std::io::Cursor::new(vec![
                 b'f';
@@ -2205,6 +2418,7 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert!(seen[0].starts_with("GET /v.mp4?sig=1 "), "{}", seen[0]);
         assert!(seen[0].contains("Range: bytes=10-19"), "{}", seen[0]);
+        assert!(seen[0].contains("Accept-Encoding: identity"), "{}", seen[0]);
         assert!(seen[1].starts_with("HEAD /v.mp4?sig=1 "), "{}", seen[1]);
         drop(seen);
 

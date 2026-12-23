@@ -106,10 +106,25 @@ impl Locale {
 
     /// Message for a dotted key, following the fallback chain.
     pub fn get(&self, key: &str) -> Option<&str> {
+        self.get_with_code(key).map(|(_, value)| value)
+    }
+
+    /// Like [`Locale::get`], plus the code of the locale that supplied
+    /// the message (plural rules belong to that locale, not the
+    /// requested one). Empty values count as missing, matching
+    /// `localeComposition.js`: vue-i18n does not fall back from `''`,
+    /// so untranslated keys are stored empty in many locale files.
+    fn get_with_code(&self, key: &str) -> Option<(&str, &str)> {
         self.messages
             .get(key)
             .map(String::as_str)
-            .or_else(|| self.fallback.as_deref().and_then(|next| next.get(key)))
+            .filter(|value| !value.is_empty())
+            .map(|value| (self.code.as_str(), value))
+            .or_else(|| {
+                self.fallback
+                    .as_deref()
+                    .and_then(|next| next.get_with_code(key))
+            })
     }
 
     /// Message for a dotted key, or the key itself when untranslated.
@@ -140,13 +155,13 @@ impl Locale {
     /// `count`; `{count}` renders as `display` (compact forms like
     /// `14K` included). `fallback` is the old English template.
     pub fn count_or(&self, key: &str, fallback: &str, count: i64, display: &str) -> String {
-        let template = self.get_or(key, fallback);
-        let picked = match template.split_once(" | ") {
-            Some((singular, _)) if count == 1 => singular,
-            Some((_, plural)) => plural,
-            None => template,
-        };
-        interpolate(picked, &[("count", display)])
+        let (code, template) = self
+            .get_with_code(key)
+            .unwrap_or((DEFAULT_LOCALE, fallback));
+        interpolate(
+            select_plural_form(code, template, count),
+            &[("count", display)],
+        )
     }
 }
 
@@ -247,6 +262,160 @@ pub fn parse_active_locales(json: &str) -> Vec<String> {
     codes
 }
 
+/// Picks the `a | b | c` form for `count`, mirroring
+/// `src/renderer/i18n/plurals.js`: when the message carries exactly
+/// one form per CLDR plural category of `code` (in zero/one/two/few/
+/// many/other order), the category of `|count|` picks the form;
+/// otherwise vue-i18n's built-in rule applies (`singular | plural`,
+/// and `zero | singular | plural` for three forms).
+pub fn select_plural_form<'a>(code: &str, template: &'a str, count: i64) -> &'a str {
+    let forms: Vec<&str> = template.split(" | ").collect();
+    if forms.len() == 1 {
+        return template;
+    }
+    let categories = plural_categories(code);
+    if forms.len() == categories.len() {
+        let category = plural_category(code, count.unsigned_abs());
+        if let Some(index) = categories.iter().position(|known| *known == category) {
+            return forms[index];
+        }
+    }
+    match forms.len() {
+        2 => forms[usize::from(count != 1)],
+        3 => {
+            forms[match count {
+                0 => 0,
+                1 => 1,
+                _ => 2,
+            }]
+        }
+        _ => forms[if count == 1 { 0 } else { forms.len() - 1 }],
+    }
+}
+
+/// CLDR plural categories used by integer counts in `code`, in the
+/// order translations write them (sampled like `plurals.js`, so
+/// fraction-only categories are absent). Unknown languages get the
+/// common `one | other` pair.
+fn plural_categories(code: &str) -> &'static [&'static str] {
+    match language_of(code) {
+        "ar" | "cy" => &["zero", "one", "two", "few", "many", "other"],
+        "br" => &["one", "two", "few", "many", "other"],
+        "sl" => &["one", "two", "few", "other"],
+        "be" | "pl" | "ru" | "uk" => &["one", "few", "many"],
+        "ca" | "es" | "fr" | "it" | "pt" => &["one", "many", "other"],
+        "cs" | "hr" | "lt" | "ro" | "sk" | "sr" => &["one", "few", "other"],
+        "he" => &["one", "two", "other"],
+        "id" | "ja" | "ko" | "vi" | "zh" => &["other"],
+        _ => &["one", "other"],
+    }
+}
+
+fn language_of(code: &str) -> &str {
+    code.split(['-', '_']).next().unwrap_or(code)
+}
+
+/// CLDR integer plural category of `n` for the languages in
+/// [`plural_categories`]; everything else is `one` for 1.
+fn plural_category(code: &str, n: u64) -> &'static str {
+    let (mod10, mod100) = (n % 10, n % 100);
+    let millions = n != 0 && n % 1_000_000 == 0;
+    match language_of(code) {
+        "ar" => match n {
+            0 => "zero",
+            1 => "one",
+            2 => "two",
+            _ if (3..=10).contains(&mod100) => "few",
+            _ if (11..=99).contains(&mod100) => "many",
+            _ => "other",
+        },
+        "cy" => match n {
+            0 => "zero",
+            1 => "one",
+            2 => "two",
+            3 => "few",
+            6 => "many",
+            _ => "other",
+        },
+        "br" => {
+            if mod10 == 1 && !matches!(mod100, 11 | 71 | 91) {
+                "one"
+            } else if mod10 == 2 && !matches!(mod100, 12 | 72 | 92) {
+                "two"
+            } else if matches!(mod10, 3 | 4 | 9)
+                && !(10..=19).contains(&mod100)
+                && !(70..=79).contains(&mod100)
+                && !(90..=99).contains(&mod100)
+            {
+                "few"
+            } else if millions {
+                "many"
+            } else {
+                "other"
+            }
+        }
+        "sl" => match mod100 {
+            1 => "one",
+            2 => "two",
+            3 | 4 => "few",
+            _ => "other",
+        },
+        "he" => match n {
+            1 => "one",
+            2 => "two",
+            _ => "other",
+        },
+        "be" | "ru" | "uk" | "hr" | "sr" => {
+            if mod10 == 1 && mod100 != 11 {
+                "one"
+            } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+                "few"
+            } else if matches!(language_of(code), "hr" | "sr") {
+                "other"
+            } else {
+                "many"
+            }
+        }
+        "pl" => {
+            if n == 1 {
+                "one"
+            } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+                "few"
+            } else {
+                "many"
+            }
+        }
+        "cs" | "sk" => match n {
+            1 => "one",
+            2..=4 => "few",
+            _ => "other",
+        },
+        "lt" => {
+            if mod10 == 1 && !(11..=19).contains(&mod100) {
+                "one"
+            } else if (2..=9).contains(&mod10) && !(11..=19).contains(&mod100) {
+                "few"
+            } else {
+                "other"
+            }
+        }
+        "ro" => {
+            if n == 1 {
+                "one"
+            } else if n == 0 || (1..=19).contains(&mod100) {
+                "few"
+            } else {
+                "other"
+            }
+        }
+        "fr" | "pt" if n <= 1 => "one",
+        "ca" | "es" | "fr" | "it" | "pt" if millions => "many",
+        "id" | "ja" | "ko" | "vi" | "zh" => "other",
+        _ if n == 1 => "one",
+        _ => "other",
+    }
+}
+
 /// Replaces `{name}` placeholders with values from `vars`; unknown
 /// placeholders are left as written.
 pub fn interpolate(template: &str, vars: &[(&str, &str)]) -> String {
@@ -286,8 +455,9 @@ pub fn parse_yaml_messages(text: &str) -> BTreeMap<String, String> {
     let mut stack: Vec<(usize, String)> = Vec::new();
     // Last scalar written, for plain values folded onto following lines.
     let mut last: Option<(usize, String)> = None;
-    // Open block scalar: (key indent, dotted key, folded with spaces).
-    let mut block: Option<(usize, String, bool)> = None;
+    // Open block scalar: (key indent, dotted key, folded, strip final
+    // newline, block indent once known, pending blank lines).
+    let mut block: Option<(usize, String, bool, bool, Option<usize>, usize)> = None;
     // Quoted scalar not yet closed on its first line: (dotted key, quote).
     let mut pending_quote: Option<(String, char)> = None;
 
@@ -296,37 +466,69 @@ pub fn parse_yaml_messages(text: &str) -> BTreeMap<String, String> {
         let indent = line.len() - line.trim_start_matches(' ').len();
         let content = &line[indent..];
 
-        if let Some((key_indent, key, folded)) = &block {
+        if let Some((key_indent, key, folded, strip, block_indent, blanks)) = &mut block {
             if content.is_empty() {
-                if let Some(value) = messages.get_mut(key) {
-                    value.push('\n');
-                }
+                *blanks += 1;
                 continue;
             }
             if indent > *key_indent {
+                let base = *block_indent.get_or_insert(indent);
+                let text = if indent >= base {
+                    &line[base..]
+                } else {
+                    content
+                };
                 if let Some(value) = messages.get_mut(key) {
-                    if !value.is_empty() && !value.ends_with('\n') {
-                        value.push(if *folded { ' ' } else { '\n' });
+                    if value.is_empty() {
+                        // Leading blank lines survive as newlines.
+                        for _ in 0..*blanks {
+                            value.push('\n');
+                        }
+                    } else if *blanks > 0 {
+                        // Folded: one blank line is one newline.
+                        // Literal: blank lines add their own newline.
+                        let newlines = if *folded { *blanks } else { *blanks + 1 };
+                        for _ in 0..newlines {
+                            value.push('\n');
+                        }
+                    } else if *folded && indent <= base {
+                        value.push(' ');
+                    } else {
+                        value.push('\n');
                     }
-                    value.push_str(content.trim());
+                    value.push_str(text.trim_end());
                 }
+                *blanks = 0;
                 continue;
             }
-            if let Some(value) = messages.get_mut(key) {
-                *value = value.trim_end_matches('\n').to_owned();
+            // Dedent ends the block; clip chomping (`|`, `>`) keeps
+            // exactly one trailing newline, strip (`|-`, `>-`) none.
+            if !*strip {
+                if let Some(value) = messages.get_mut(key) {
+                    if !value.is_empty() && !value.ends_with('\n') {
+                        value.push('\n');
+                    }
+                }
             }
             block = None;
         }
 
         if let Some((dotted, quote)) = &pending_quote {
-            if !content.is_empty() {
+            if content.is_empty() {
+                // A blank line inside a quoted scalar is a newline.
                 if let Some(value) = messages.get_mut(dotted) {
-                    value.push(' ');
-                    value.push_str(content.trim());
-                    if let Some((parsed, _)) = read_quoted(value, *quote) {
-                        *value = parsed;
-                        pending_quote = None;
+                    if !value.ends_with('\n') {
+                        value.push('\n');
                     }
+                }
+            } else if let Some(value) = messages.get_mut(dotted) {
+                if !value.ends_with('\n') {
+                    value.push(' ');
+                }
+                value.push_str(content.trim());
+                if let Some((parsed, _)) = read_quoted(value, *quote) {
+                    *value = parsed;
+                    pending_quote = None;
                 }
             }
             continue;
@@ -360,9 +562,16 @@ pub fn parse_yaml_messages(text: &str) -> BTreeMap<String, String> {
         if value.is_empty() {
             stack.push((indent, key));
             last = None;
-        } else if value == "|" || value == ">" || value == "|-" || value == ">-" {
+        } else if matches!(value, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
             messages.insert(dotted.clone(), String::new());
-            block = Some((indent, dotted, value.starts_with('>')));
+            block = Some((
+                indent,
+                dotted,
+                value.starts_with('>'),
+                value.ends_with('-'),
+                None,
+                0,
+            ));
             last = None;
         } else {
             let quote = value.chars().next().filter(|c| *c == '\'' || *c == '"');
@@ -373,6 +582,15 @@ pub fn parse_yaml_messages(text: &str) -> BTreeMap<String, String> {
             } else {
                 messages.insert(dotted.clone(), unquote(value));
                 last = Some((indent, dotted));
+            }
+        }
+    }
+    if let Some((_, key, _, strip, _, _)) = &block {
+        if !strip {
+            if let Some(value) = messages.get_mut(key) {
+                if !value.is_empty() && !value.ends_with('\n') {
+                    value.push('\n');
+                }
             }
         }
     }
@@ -482,7 +700,10 @@ Wrapped: 'first part
             locale.get("Folded"),
             Some("A download is still running. Restart anyway?")
         );
-        assert_eq!(locale.get("Block"), Some("First line\nSecond: with colon"));
+        assert_eq!(
+            locale.get("Block"),
+            Some("First line\nSecond: with colon\n")
+        );
         assert_eq!(locale.get("Wrapped"), Some("first part second part"));
         assert_eq!(locale.get("History"), None);
     }
@@ -605,5 +826,101 @@ Wrapped: 'first part
         );
         assert!(ACTIVE_LOCALES.contains(&"id"));
         assert_eq!(ACTIVE_LOCALES.first(), Some(&DEFAULT_LOCALE));
+    }
+    #[test]
+    fn plural_forms_follow_cldr_then_vue_default() {
+        // Three forms in Polish are one | few | many, not zero | one | other.
+        let pl = Locale::from_yaml(
+            "pl",
+            "Votes: '{count} glos | {count} glosy | {count} glosow'\n",
+        );
+        assert_eq!(pl.count_or("Votes", "x", 1, "1"), "1 glos");
+        assert_eq!(pl.count_or("Votes", "x", 2, "2"), "2 glosy");
+        assert_eq!(pl.count_or("Votes", "x", 5, "5"), "5 glosow");
+        assert_eq!(pl.count_or("Votes", "x", 22, "22"), "22 glosy");
+        assert_eq!(pl.count_or("Votes", "x", 12, "12"), "12 glosow");
+        assert_eq!(pl.count_or("Votes", "x", 0, "0"), "0 glosow");
+        // English three forms keep vue-i18n's zero | singular | plural.
+        let en = Locale::from_yaml("en-US", "Soon: 'now | {count} second | {count} seconds'\n");
+        assert_eq!(en.count_or("Soon", "x", 0, "0"), "now");
+        assert_eq!(en.count_or("Soon", "x", 1, "1"), "1 second");
+        assert_eq!(en.count_or("Soon", "x", 3, "3"), "3 seconds");
+        // Indonesian has one CLDR category, so two forms use the
+        // built-in singular | plural rule (real id.yaml shape).
+        let id = Locale::from_yaml("id", "Views: '1 ditonton | {count} ditonton'\n");
+        assert_eq!(id.count_or("Views", "x", 1, "1"), "1 ditonton");
+        assert_eq!(id.count_or("Views", "x", 2, "2"), "2 ditonton");
+        // A message supplied by the English fallback uses English
+        // rules even under a Polish locale.
+        let pl_en = Locale::from_yaml("pl", "Other: x\n").with_fallback(en);
+        assert_eq!(pl_en.count_or("Soon", "x", 0, "0"), "now");
+    }
+
+    #[test]
+    fn empty_translation_falls_back() {
+        let af = Locale::from_yaml("af", "Search: ''\nHome: Tuis\n")
+            .with_fallback(Locale::from_yaml("en-US", "Search: Search\nHome: Home\n"));
+        assert_eq!(af.t("Search"), "Search");
+        assert_eq!(af.t("Home"), "Tuis");
+    }
+
+    #[test]
+    fn block_scalar_blank_lines_and_chomping() {
+        let locale = Locale::from_yaml(
+            "en-US",
+            "Literal: |\n  one\n\n  two\nStrip: |-\n  one\n\n  two\nFolded: >-\n  one\n\n  two\nNext: done\n",
+        );
+        assert_eq!(locale.get("Literal"), Some("one\n\ntwo\n"));
+        assert_eq!(locale.get("Strip"), Some("one\n\ntwo"));
+        assert_eq!(locale.get("Folded"), Some("one\ntwo"));
+        assert_eq!(locale.get("Next"), Some("done"));
+    }
+
+    #[test]
+    fn real_locale_files_parse() {
+        // Counts and strings from the shipped files (PyYAML-verified).
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../static/locales");
+        let read = |code: &str| {
+            std::fs::read_to_string(format!("{dir}/{code}.yaml"))
+                .unwrap_or_else(|e| panic!("read {code}.yaml: {e}"))
+        };
+        let en = Locale::from_yaml("en-US", &read("en-US"));
+        assert_eq!(en.messages.len(), 4670);
+        assert_eq!(
+            en.get("Global.Counts.View Count"),
+            Some("1 view | {count} views")
+        );
+        let id = Locale::from_yaml("id", &read("id")).with_fallback(en.clone());
+        assert_eq!(id.messages.len(), 1024);
+        assert_eq!(id.t("History.History"), "Riwayat");
+        assert_eq!(id.t("Locale Name"), "Bahasa Indonesia");
+        let de = Locale::from_yaml("de-DE", &read("de-DE"));
+        assert_eq!(de.messages.len(), 4707);
+        let pl = Locale::from_yaml("pl", &read("pl"));
+        assert_eq!(pl.messages.len(), 1824);
+        assert_eq!(
+            pl.get("Channel.Posts.votes"),
+            Some("{votes} g\u{142}os | {votes} g\u{142}osy | {votes} g\u{142}os\u{f3}w")
+        );
+        // af.yaml stores untranslated keys empty; they must fall back.
+        let af = Locale::from_yaml("af", &read("af")).with_fallback(en);
+        assert_eq!(af.t("Search Filters.Search Results"), "Search Results");
+        // Every active locale file parses to a non-trivial catalog
+        // with no leftover quote or block-scalar markers as values.
+        for code in ACTIVE_LOCALES {
+            let locale = Locale::from_yaml(code, &read(code));
+            assert!(
+                locale.messages.len() > 400,
+                "{code}: {}",
+                locale.messages.len()
+            );
+            assert!(
+                locale
+                    .messages
+                    .values()
+                    .all(|v| !matches!(v.as_str(), "|" | ">" | "|-" | ">-")),
+                "{code} has an unparsed block scalar"
+            );
+        }
     }
 }

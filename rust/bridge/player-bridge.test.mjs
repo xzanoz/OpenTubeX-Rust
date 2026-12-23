@@ -8,7 +8,11 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { BridgeError, OpenTubeXBridge, createExtractor } from './player-bridge.js'
+import {
+  BridgeError, OpenTubeXBridge, attachPlayer, createExtractor, createPlayer,
+  discardAttestation, emitEvent, mintFromAttestation, mintPoToken, onEvent,
+  poTokenValidForSecs, send
+} from './player-bridge.js'
 
 function mockLibrary({ poHook, createError, basicInfoError } = {}) {
   const calls = { create: [], getBasicInfo: [], poHook: [] }
@@ -28,6 +32,14 @@ function mockLibrary({ poHook, createError, basicInfoError } = {}) {
       if (createError) throw createError
       return {
         session,
+        search: async query => ({ page: { kind: 'search', query } }),
+        getChannel: async id => ({ page: { kind: 'channel', id } }),
+        getPlaylist: async () => { throw new Error('HTTP 404') },
+        getComments: async (id, sortBy) => ({ page: { kind: 'comments', id, sortBy } }),
+        getHashtag: async tag => ({ page: { kind: 'hashtag', tag } }),
+        getPost: async id => ({ page: { kind: 'post', id } }),
+        getSearchSuggestions: async query => [`${query} one`],
+        interact: { translate: async (text, lang) => `${text}->${lang}` },
         async getBasicInfo(videoId, options) {
           calls.getBasicInfo.push([videoId, options])
           if (basicInfoError) throw basicInfoError
@@ -200,4 +212,212 @@ test('decipher without a retrieved player is a structured error', async () => {
 test('surface is exported on OpenTubeXBridge', () => {
   assert.equal(OpenTubeXBridge.createExtractor, createExtractor)
   assert.equal(OpenTubeXBridge.BridgeError, BridgeError)
+})
+
+// --- Player surface, against a mock shaka global + fake media element ---
+// The data: URL stands in for the shipped shaka build; importDefault
+// falls back to the global exactly as with the UMD build in a browser.
+const SHAKA_URL = 'data:text/javascript,export default undefined'
+
+function mockShaka({ loadError, attachError } = {}) {
+  const calls = { load: [], selectText: [], selectVariant: [], configure: [], filters: [] }
+  class Player extends EventTarget {
+    async attach(video) { this.video = video; if (attachError) throw attachError }
+    configure(...args) { calls.configure.push(args) }
+    getNetworkingEngine() {
+      const engine = new EventTarget()
+      engine.registerRequestFilter = fn => calls.filters.push(['request', fn])
+      engine.registerResponseFilter = fn => calls.filters.push(['response', fn])
+      return engine
+    }
+    async load(url, startTime, mimeType) {
+      calls.load.push([url, startTime, mimeType])
+      if (loadError) throw loadError
+    }
+    async unload() {}
+    async destroy() { calls.destroyed = true }
+    seekRange() { return { start: 0, end: 100 } }
+    isLive() { return false }
+    isDynamic() { return true }
+    isBuffering() { return false }
+    getManifestType() { return 'dash' }
+    getVariantTracks() {
+      return [
+        { id: 1, active: true, height: 720, bandwidth: 1000 },
+        { id: 2, active: false, height: 360, bandwidth: 500 }
+      ]
+    }
+    selectVariantTrack(track) { calls.selectVariant.push(track.id) }
+    getAudioTracks() { return [{ id: 7, active: true, language: 'en' }] }
+    selectAudioTrack() {}
+    getTextTracks() {
+      return [
+        { id: 11, active: false, language: 'en', label: 'English' },
+        { id: 12, active: false, language: 'id', label: 'Indonesia' }
+      ]
+    }
+    selectTextTrack(track) { calls.selectText.push(track?.id ?? null) }
+    async addTextTrackAsync(url, language) { return { id: 13, language, label: url } }
+    getConfiguration() { return {} }
+    getStats() { return {} }
+    retryStreaming() {}
+    goToLive() {}
+  }
+  return { shaka: { Player, polyfill: { installAll() {} } }, calls }
+}
+
+function fakeVideo() {
+  const video = new EventTarget()
+  Object.assign(video, {
+    currentTime: 5, duration: 100, paused: true, ended: false, seeking: false,
+    readyState: 4, volume: 0.8, muted: false, playbackRate: 1, loop: false,
+    videoWidth: 1280, videoHeight: 720, error: null,
+    buffered: { length: 1, start: () => 0, end: () => 50 },
+    play: async () => { video.paused = false },
+    pause: () => { video.paused = true }
+  })
+  return video
+}
+
+async function withMockPlayer(options, fn) {
+  const { shaka, calls } = mockShaka(options)
+  const video = fakeVideo()
+  const events = []
+  globalThis.shaka = shaka
+  try {
+    const player = await createPlayer({
+      shakaUrl: SHAKA_URL, video,
+      onEvent: (type, detail) => events.push([type, detail]),
+      requestFilter: () => {}
+    })
+    return await fn({ player, video, calls, events })
+  } finally {
+    delete globalThis.shaka
+  }
+}
+
+test('player: state, tracks, events, unknown caption id is a no-op', async () => {
+  await withMockPlayer({}, async ({ player, video, calls, events }) => {
+    assert.equal(player.getState().manifestType, 'dash')
+    assert.deepEqual(player.getState().buffered, [{ start: 0, end: 50 }])
+    assert.equal(player.getVariantTracks()[0].height, 720)
+    assert.equal(player.selectVariantTrack(99), false)
+    assert.equal(player.selectVariantTrack(2), true)
+    // Regression: an unknown caption id used to selectTextTrack(null),
+    // silently turning captions off.
+    assert.equal(player.selectTextTrack(99), false)
+    assert.deepEqual(calls.selectText, [])
+    assert.equal(player.selectTextTrack(12), true)
+    assert.equal(player.selectTextTrack(null), true)
+    assert.deepEqual(calls.selectText, [12, null])
+    assert.equal(calls.filters.length, 1)
+    video.dispatchEvent(new Event('play'))
+    assert.deepEqual(events.at(-1), ['video:play', {}])
+    await player.destroy()
+    assert.equal(calls.destroyed, true)
+  })
+})
+
+test('player: coded errors for bad args, missing/invalid library, init, load', async () => {
+  await rejectsWithCode(createPlayer(), 'player/invalid-argument')
+  await rejectsWithCode(
+    createPlayer({ shakaUrl: SHAKA_URL, video: {} }), 'player/invalid-argument')
+  await rejectsWithCode(
+    createPlayer({ shakaUrl: 'node:no-such-module-xyz', video: fakeVideo() }),
+    'player/library-missing')
+  delete globalThis.shaka
+  await rejectsWithCode(
+    createPlayer({ shakaUrl: SHAKA_URL, video: fakeVideo() }), 'player/library-invalid')
+  const attachFails = mockShaka({ attachError: new Error('no MSE') })
+  globalThis.shaka = attachFails.shaka
+  try {
+    await rejectsWithCode(
+      createPlayer({ shakaUrl: SHAKA_URL, video: fakeVideo() }), 'player/init-failed')
+    assert.equal(attachFails.calls.destroyed, true)
+  } finally {
+    delete globalThis.shaka
+  }
+  await withMockPlayer({ loadError: new Error('HTTP 403') }, async ({ player }) => {
+    await rejectsWithCode(player.load(''), 'player/invalid-argument')
+    await rejectsWithCode(player.load('https://example.invalid/m.mpd'),
+      'player/operation-failed')
+  })
+})
+
+test('extractor page methods: raw page out, coded failures, arg checks', async () => {
+  const { library } = mockLibrary()
+  const extractor = await createExtractor({ library })
+  assert.deepEqual(await extractor.search('lofi'), { kind: 'search', query: 'lofi' })
+  assert.deepEqual(await extractor.getComments('vid1', 'TOP_COMMENTS'),
+    { kind: 'comments', id: 'vid1', sortBy: 'TOP_COMMENTS' })
+  assert.deepEqual(await extractor.getSearchSuggestions('lo'), ['lo one'])
+  assert.equal(await extractor.translate('halo', 'en'), 'halo->en')
+  await rejectsWithCode(extractor.getPlaylist('pl1'), 'extractor/request-failed')
+  await rejectsWithCode(extractor.search(''), 'extractor/invalid-argument')
+  await rejectsWithCode(extractor.getChannel(), 'extractor/invalid-argument')
+  await rejectsWithCode(extractor.translate('halo', ''), 'extractor/invalid-argument')
+  await rejectsWithCode(extractor.resolveURL(''), 'extractor/invalid-argument')
+})
+
+test('send: routes Rust commands, applies muted, coded failures', async () => {
+  attachPlayer(null)
+  await rejectsWithCode(send('{"type":"play"}'), 'bridge/no-player')
+  await withMockPlayer({}, async ({ player, video, calls }) => {
+    attachPlayer(player)
+    try {
+      await rejectsWithCode(send('not json'), 'bridge/invalid-argument')
+      await rejectsWithCode(send('{"type":"nope"}'), 'bridge/invalid-argument')
+      await rejectsWithCode(send('{"type":"load"}'), 'bridge/invalid-argument')
+      await rejectsWithCode(send('{"type":"seek","seconds":"x"}'), 'bridge/invalid-argument')
+      await send(JSON.stringify({
+        type: 'load', manifestSrc: 'https://example.invalid/m.mpd',
+        startTime: 3, autoplay: true
+      }))
+      assert.deepEqual(calls.load, [['https://example.invalid/m.mpd', 3, undefined]])
+      assert.equal(video.paused, false)
+      await send('{"type":"setVolume","volume":2,"muted":true}')
+      assert.equal(video.volume, 1)
+      assert.equal(video.muted, true)
+      assert.equal(await send('{"type":"setQuality","qualityLabel":"360p"}'), true)
+      assert.deepEqual(calls.selectVariant, [2])
+      assert.equal(await send('{"type":"setQuality","qualityLabel":"2160p"}'), false)
+      // Label and language must both match when both are given.
+      assert.equal(await send('{"type":"setCaption","label":"English","language":"id"}'), false)
+      assert.equal(await send('{"type":"setCaption","language":"id"}'), true)
+      assert.deepEqual(calls.selectText, [12])
+    } finally {
+      attachPlayer(null)
+    }
+  })
+})
+
+test('emitEvent: type cannot be overridden by detail', () => {
+  const seen = []
+  onEvent(json => seen.push(JSON.parse(json)))
+  try {
+    emitEvent('loaded', { type: 'forged', duration: 9 })
+    assert.deepEqual(seen, [{ type: 'loaded', duration: 9 }])
+  } finally {
+    onEvent(null)
+  }
+})
+
+test('po-token: validation rejects before any import or mint; no attestation is null', async () => {
+  discardAttestation()
+  assert.equal(poTokenValidForSecs(), 0)
+  assert.equal(await mintFromAttestation('vid1'), null)
+  await rejectsWithCode(mintFromAttestation(''), 'po-token/invalid-argument')
+  // bgutilsUrls point nowhere: reaching the import would change the code,
+  // so invalid-argument proves validation ran first and nothing minted.
+  const nowhere = { botguard: 'node:nope-a', utils: 'node:nope-b', webpo: 'node:nope-c' }
+  await rejectsWithCode(mintPoToken({ bgutilsUrls: nowhere }),
+    'po-token/invalid-argument')
+  await rejectsWithCode(mintPoToken({
+    bgutilsUrls: nowhere, videoId: 'vid1', context: {},
+    initialAttestationData: {}, ytConfig: {}
+  }), 'po-token/invalid-argument')
+  await rejectsWithCode(mintPoToken({
+    bgutilsUrls: nowhere, videoId: 'vid1', context: {},
+    initialAttestationData: { R: {} }, ytConfig: {}
+  }), 'po-token/mint-failed') // no window in Node: refuses, never mints here
 })

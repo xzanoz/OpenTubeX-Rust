@@ -232,13 +232,19 @@ pub fn parse_route(path: Option<&str>, query: Option<&str>) -> Result<Route, Str
 
 /// Validates the instance base URL: http(s), a host, no userinfo,
 /// query, fragment, whitespace, or `..` path segment. A path prefix
-/// (instance served under a subpath) stays allowed.
-pub fn check_instance(instance: &str) -> Result<&str, String> {
+/// (instance served under a subpath) stays allowed. The scheme is
+/// case-insensitive (as in URLs) and returned lowercased.
+pub fn check_instance(instance: &str) -> Result<String, String> {
     let instance = instance.trim().trim_end_matches('/');
     check_text(instance)?;
-    let rest = instance
-        .strip_prefix("https://")
-        .or_else(|| instance.strip_prefix("http://"))
+    let (scheme, rest) = ["https://", "http://"]
+        .into_iter()
+        .find_map(|scheme| {
+            instance
+                .get(..scheme.len())
+                .filter(|head| head.eq_ignore_ascii_case(scheme))
+                .map(|_| (scheme, &instance[scheme.len()..]))
+        })
         .ok_or_else(|| format!("invalid Invidious instance: {instance}"))?;
     let (authority, path) = match rest.split_once('/') {
         Some((authority, path)) => (authority, path),
@@ -264,7 +270,7 @@ pub fn check_instance(instance: &str) -> Result<&str, String> {
     {
         return Err(format!("invalid Invidious instance: {instance}"));
     }
-    Ok(instance)
+    Ok(format!("{scheme}{rest}"))
 }
 
 /// `host`, `host:port`, `[ipv6]`, or `[ipv6]:port` with a plain
@@ -446,11 +452,15 @@ impl Params {
         match self.get("continuation") {
             None => Ok(None),
             Some("") => Ok(None),
+            // Tokens are base64-shaped and can carry `/` and `+`
+            // (the web renderer percent-encodes them into the path,
+            // e.g. `tok%2F1%2B2%3D`); the net client re-encodes the
+            // token as a query value, so neither can escape the route.
             Some(value)
                 if value.len() <= MAX_CONTINUATION_LEN
                     && !value.contains("..")
                     && value.chars().all(|c| {
-                        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '=' | '.')
+                        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '=' | '.' | '/' | '+')
                     }) =>
             {
                 Ok(Some(value.to_string()))
@@ -632,6 +642,29 @@ mod tests {
                 ..
             })
         ));
+        // Base64-shaped tokens carry `/` and `+`; the web renderer
+        // percent-encodes them (`tok%2F1%2B2%3D`) and the shell
+        // must accept what the web build already sends.
+        assert_eq!(
+            parse_route(
+                Some("channels/UCabc/videos?continuation=tok%2F1%2B2%3D"),
+                None
+            ),
+            Ok(Route::ChannelTab {
+                id: "UCabc".to_string(),
+                tab: Tab::Videos,
+                continuation: Some("tok/1+2=".to_string()),
+                sort_by: None,
+            })
+        );
+        assert_eq!(
+            parse_route(Some("comments/abc123?continuation=tok%2F1"), None),
+            Ok(Route::Comments {
+                id: "abc123".to_string(),
+                continuation: Some("tok/1".to_string()),
+                sort_newest: true,
+            })
+        );
     }
 
     #[test]
@@ -685,11 +718,17 @@ mod tests {
     fn instance_validation() {
         assert_eq!(
             check_instance("https://invidious.example/"),
-            Ok("https://invidious.example")
+            Ok("https://invidious.example".to_string())
         );
         assert_eq!(
             check_instance("http://localhost:3000/invidious"),
-            Ok("http://localhost:3000/invidious")
+            Ok("http://localhost:3000/invidious".to_string())
+        );
+        // URL schemes are case-insensitive; a user-typed instance
+        // must not fail for capitalization alone.
+        assert_eq!(
+            check_instance("HTTPS://invidious.example"),
+            Ok("https://invidious.example".to_string())
         );
         for instance in [
             "invidious.example",

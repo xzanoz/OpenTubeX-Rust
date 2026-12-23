@@ -50,6 +50,45 @@ function errorView(error) {
 }
 
 /**
+ * Structured bridge failure. `code` is stable for Rust to match on;
+ * JSON.stringify yields exactly { name, code, message }.
+ * Codes: extractor/* (library-missing, library-invalid, init-failed,
+ * invalid-argument, po-token-failed, request-failed, no-player),
+ * player/* (library-missing, library-invalid, invalid-argument,
+ * init-failed, operation-failed), po-token/* (invalid-argument,
+ * library-missing, library-invalid, challenge-failed, mint-failed),
+ * bridge/* (invalid-argument, no-player).
+ */
+export class BridgeError extends Error {
+  constructor(code, message, cause) {
+    super(message, cause === undefined ? undefined : { cause })
+    this.name = 'BridgeError'
+    this.code = code
+  }
+
+  toJSON() {
+    return { name: this.name, code: this.code, message: this.message }
+  }
+}
+
+const bridgeFail = (code, message, cause) => new BridgeError(
+  code, cause?.message ? `${message}: ${cause.message}` : message, cause)
+
+const invalidArgument = (message, code = 'extractor/invalid-argument') => bridgeFail(code, message)
+
+function requireNonEmptyString(value, name, code) {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw invalidArgument(`${name} must be a non-empty string`, code)
+  }
+}
+
+function requireFunction(value, name, code) {
+  if (value != null && typeof value !== 'function') {
+    throw invalidArgument(`${name} must be a function`, code)
+  }
+}
+
+/**
  * Creates a Shaka player bound to a <video> element.
  * Mirrors the surface FtShakaVideoPlayer.vue uses; policy stays in Rust.
  * @param {object} options
@@ -63,12 +102,36 @@ function errorView(error) {
  * @param {Function} [options.responseFilter] shaka networking response filter,
  *   supplied by Rust: (type, response) => void | Promise<void>
  */
-export async function createPlayer({ shakaUrl, video, config, onEvent, requestFilter, responseFilter }) {
-  const shaka = await importDefault(shakaUrl, 'shaka')
-  shaka.polyfill?.installAll()
-  const player = new shaka.Player()
-  await player.attach(video)
-  if (config) player.configure(config)
+export async function createPlayer(options = {}) {
+  const { shakaUrl, video, config, onEvent, requestFilter, responseFilter } = options ?? {}
+  requireNonEmptyString(shakaUrl, 'shakaUrl', 'player/invalid-argument')
+  if (!video || typeof video.addEventListener !== 'function' ||
+      typeof video.removeEventListener !== 'function' ||
+      typeof video.play !== 'function' || typeof video.pause !== 'function') {
+    throw invalidArgument('video must be a media element', 'player/invalid-argument')
+  }
+  requireFunction(onEvent, 'onEvent', 'player/invalid-argument')
+  requireFunction(requestFilter, 'requestFilter', 'player/invalid-argument')
+  requireFunction(responseFilter, 'responseFilter', 'player/invalid-argument')
+  let shaka
+  try {
+    shaka = await importDefault(shakaUrl, 'shaka')
+  } catch (error) {
+    throw bridgeFail('player/library-missing', `Could not load shaka-player from ${shakaUrl}`, error)
+  }
+  if (typeof shaka?.Player !== 'function') {
+    throw bridgeFail('player/library-invalid', `Module at ${shakaUrl} has no shaka.Player`)
+  }
+  let player
+  try {
+    shaka.polyfill?.installAll()
+    player = new shaka.Player()
+    await player.attach(video)
+    if (config) player.configure(config)
+  } catch (error) {
+    try { await player?.destroy() } catch { /* already failing */ }
+    throw bridgeFail('player/init-failed', 'Shaka player init failed', error)
+  }
 
   const emit = (type, detail = {}) => { try { onEvent?.(type, detail) } catch { /* Rust side gone */ } }
   const disposers = []
@@ -96,11 +159,28 @@ export async function createPlayer({ shakaUrl, video, config, onEvent, requestFi
 
   return {
     /** Load a DASH/HLS manifest (or a progressive file). startTime in seconds. */
-    load: (url, startTime = null, mimeType = undefined) => player.load(url, startTime, mimeType),
-    unload: () => player.unload(),
+    async load(url, startTime = null, mimeType = undefined) {
+      requireNonEmptyString(url, 'url', 'player/invalid-argument')
+      try {
+        return await player.load(url, startTime, mimeType)
+      } catch (error) {
+        throw bridgeFail('player/operation-failed', 'Shaka load failed', error)
+      }
+    },
+    async unload() {
+      try {
+        return await player.unload()
+      } catch (error) {
+        throw bridgeFail('player/operation-failed', 'Shaka unload failed', error)
+      }
+    },
     async destroy() {
       disposers.forEach(dispose => dispose())
-      await player.destroy()
+      try {
+        await player.destroy()
+      } catch (error) {
+        throw bridgeFail('player/operation-failed', 'Shaka destroy failed', error)
+      }
     },
 
     play: () => video.play(),
@@ -158,13 +238,26 @@ export async function createPlayer({ shakaUrl, video, config, onEvent, requestFi
     },
 
     getTextTracks: () => player.getTextTracks().map(textView),
-    /** id null turns captions off. */
+    /** id null turns captions off. Unknown id is a no-op returning
+     *  false; it must not fall through to selectTextTrack(null). */
     selectTextTrack(id) {
-      player.selectTextTrack(id == null ? null : byId(player.getTextTracks(), id))
+      if (id == null) {
+        player.selectTextTrack(null)
+        return true
+      }
+      const track = byId(player.getTextTracks(), id)
+      if (track) player.selectTextTrack(track)
+      return !!track
     },
     /** Adds an external caption track; resolves to its plain view. */
     async addTextTrack(url, language, kind = 'subtitles', mimeType = 'text/vtt', label = '') {
-      return textView(await player.addTextTrackAsync(url, language, kind, mimeType, null, label))
+      requireNonEmptyString(url, 'url', 'player/invalid-argument')
+      requireNonEmptyString(language, 'language', 'player/invalid-argument')
+      try {
+        return textView(await player.addTextTrackAsync(url, language, kind, mimeType, null, label))
+      } catch (error) {
+        throw bridgeFail('player/operation-failed', 'Shaka addTextTrack failed', error)
+      }
     },
     setSubtitleDelay: seconds => player.configure('textDisplayer.subtitleDelay', seconds),
 
@@ -174,37 +267,6 @@ export async function createPlayer({ shakaUrl, video, config, onEvent, requestFi
     configure: (pathOrConfig, value) => player.configure(pathOrConfig, value),
     getConfiguration: () => player.getConfiguration(),
     getStats: () => player.getStats()
-  }
-}
-
-/**
- * Structured bridge failure. `code` is stable for Rust to match on;
- * JSON.stringify yields exactly { name, code, message }.
- * Codes: extractor/library-missing, extractor/library-invalid,
- * extractor/init-failed, extractor/invalid-argument,
- * extractor/po-token-failed, extractor/request-failed,
- * extractor/no-player.
- */
-export class BridgeError extends Error {
-  constructor(code, message, cause) {
-    super(message, cause === undefined ? undefined : { cause })
-    this.name = 'BridgeError'
-    this.code = code
-  }
-
-  toJSON() {
-    return { name: this.name, code: this.code, message: this.message }
-  }
-}
-
-const bridgeFail = (code, message, cause) => new BridgeError(
-  code, cause?.message ? `${message}: ${cause.message}` : message, cause)
-
-const invalidArgument = message => bridgeFail('extractor/invalid-argument', message)
-
-function requireNonEmptyString(value, name) {
-  if (typeof value !== 'string' || !value.trim()) {
-    throw invalidArgument(`${name} must be a non-empty string`)
   }
 }
 
@@ -412,6 +474,28 @@ export async function createExtractor(options = {}) {
     }
   }
 
+  const pageCall = async (name, argName, arg, call) => {
+    requireNonEmptyString(arg, argName)
+    let result
+    try {
+      result = await call()
+    } catch (error) {
+      throw bridgeFail('extractor/request-failed', `${name} failed`, error)
+    }
+    if (result == null) {
+      throw bridgeFail('extractor/request-failed', `${name} returned nothing`)
+    }
+    return result.page ?? null
+  }
+  const plainCall = async (name, argName, arg, call) => {
+    requireNonEmptyString(arg, argName)
+    try {
+      return await call()
+    } catch (error) {
+      throw bridgeFail('extractor/request-failed', `${name} failed`, error)
+    }
+  }
+
   return {
     execute,
     decipher,
@@ -480,15 +564,29 @@ export async function createExtractor(options = {}) {
     // The remaining local.js entry points. youtubei.js parses them into
     // node trees; the bridge returns only the raw page payload underneath
     // so the parsing that matters happens in Rust.
-    search: async (query, options) => (await innertube.search(query, options)).page,
-    getChannel: async channelId => (await innertube.getChannel(channelId)).page,
-    getPlaylist: async playlistId => (await innertube.getPlaylist(playlistId)).page,
-    getComments: async (videoId, sortBy) => (await innertube.getComments(videoId, sortBy)).page,
-    getHashtag: async hashtag => (await innertube.getHashtag(hashtag)).page,
-    getPost: async postId => (await innertube.getPost(postId)).page,
-    resolveURL: url => execute('/navigation/resolve_url', { url }),
-    getSearchSuggestions: query => innertube.getSearchSuggestions(query),
-    translate: (text, targetLanguage) => innertube.interact.translate(text, targetLanguage)
+    search: (query, options) => pageCall('search', 'query', query,
+      () => innertube.search(query, options)),
+    getChannel: channelId => pageCall('getChannel', 'channelId', channelId,
+      () => innertube.getChannel(channelId)),
+    getPlaylist: playlistId => pageCall('getPlaylist', 'playlistId', playlistId,
+      () => innertube.getPlaylist(playlistId)),
+    getComments: (videoId, sortBy) => pageCall('getComments', 'videoId', videoId,
+      () => innertube.getComments(videoId, sortBy)),
+    getHashtag: hashtag => pageCall('getHashtag', 'hashtag', hashtag,
+      () => innertube.getHashtag(hashtag)),
+    getPost: postId => pageCall('getPost', 'postId', postId,
+      () => innertube.getPost(postId)),
+    resolveURL: async url => {
+      requireNonEmptyString(url, 'url')
+      return execute('/navigation/resolve_url', { url })
+    },
+    getSearchSuggestions: query => plainCall('getSearchSuggestions', 'query', query,
+      () => innertube.getSearchSuggestions(query)),
+    translate: async (text, targetLanguage) => {
+      requireNonEmptyString(targetLanguage, 'targetLanguage')
+      return plainCall('translate', 'text', text,
+        () => innertube.interact.translate(text, targetLanguage))
+    }
   }
 }
 
@@ -530,17 +628,45 @@ async function poRequest(deadline, url, init, read) {
  * @param {object} options.ytConfig watch page yt config (BotGuard reads EVENT_ID)
  * @returns {Promise<string>} the PO token; later tokens via mintFromAttestation()
  */
-export async function mintPoToken({ bgutilsUrls, videoId, context, initialAttestationData, ytConfig }) {
-  const [{ BotGuardClient }, { buildURL, GOOG_API_KEY }, { WebPoMinter }] = await Promise.all([
-    import(/* @vite-ignore */ bgutilsUrls.botguard),
-    import(/* @vite-ignore */ bgutilsUrls.utils),
-    import(/* @vite-ignore */ bgutilsUrls.webpo)
-  ])
+async function mintPoTokenInner(options = {}) {
+  const { bgutilsUrls, videoId, context, initialAttestationData, ytConfig } = options ?? {}
+  const poInvalid = message => invalidArgument(message, 'po-token/invalid-argument')
+  requireNonEmptyString(videoId, 'videoId', 'po-token/invalid-argument')
+  for (const key of ['botguard', 'utils', 'webpo']) {
+    requireNonEmptyString(bgutilsUrls?.[key], `bgutilsUrls.${key}`, 'po-token/invalid-argument')
+  }
+  if (!context || typeof context !== 'object') throw poInvalid('context must be an object')
+  if (!initialAttestationData?.R || typeof initialAttestationData.R !== 'object') {
+    throw poInvalid('initialAttestationData.R must be an object')
+  }
+  if (!ytConfig || typeof ytConfig !== 'object') throw poInvalid('ytConfig must be an object')
+  if (typeof window === 'undefined') {
+    throw bridgeFail('po-token/mint-failed',
+      'PO-token minting needs a window in an isolated webview/session')
+  }
+  let botguardMod, utilsMod, webpoMod
+  try {
+    [botguardMod, utilsMod, webpoMod] = await Promise.all([
+      import(/* @vite-ignore */ bgutilsUrls.botguard),
+      import(/* @vite-ignore */ bgutilsUrls.utils),
+      import(/* @vite-ignore */ bgutilsUrls.webpo)
+    ])
+  } catch (error) {
+    throw bridgeFail('po-token/library-missing', 'Could not load bgutils-js', error)
+  }
+  const { BotGuardClient } = botguardMod ?? {}
+  const { buildURL, GOOG_API_KEY } = utilsMod ?? {}
+  const { WebPoMinter } = webpoMod ?? {}
+  if (typeof BotGuardClient?.create !== 'function' || typeof buildURL !== 'function' ||
+      GOOG_API_KEY == null || typeof WebPoMinter?.create !== 'function') {
+    throw bridgeFail('po-token/library-invalid',
+      'bgutils-js modules are missing BotGuardClient, buildURL/GOOG_API_KEY or WebPoMinter')
+  }
   const deadline = Date.now() + PO_RUN_BUDGET_MS
   const requestKey = 'O43z0dpjhgX20SCx4KAo'
 
   let challengeData = initialAttestationData.R
-  if (!challengeData.bgChallenge) throw new Error('Failed to get BotGuard challenge')
+  if (!challengeData.bgChallenge) throw bridgeFail('po-token/challenge-failed', 'Failed to get BotGuard challenge')
   let interpreterUrl = challengeData.bgChallenge.interpreterUrl?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue
 
   if (!interpreterUrl) {
@@ -562,13 +688,13 @@ export async function mintPoToken({ bgutilsUrls, videoId, context, initialAttest
         if (!response.ok) throw new Error(`Request to ${response.url} failed with status ${response.status}\n${await response.text()}`)
         return response.json()
       })
-    if (!challengeData.bgChallenge) throw new Error('Failed to get BotGuard challenge')
+    if (!challengeData.bgChallenge) throw bridgeFail('po-token/challenge-failed', 'Failed to get BotGuard challenge')
     interpreterUrl = challengeData.bgChallenge.interpreterUrl.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue
   }
   if (interpreterUrl.startsWith('//')) interpreterUrl = `https:${interpreterUrl}`
 
   const interpreterJavascript = await poRequest(deadline, interpreterUrl, {}, response => response.text())
-  if (!interpreterJavascript) throw new Error('Could not load VM.')
+  if (!interpreterJavascript) throw bridgeFail('po-token/challenge-failed', 'Could not load BotGuard interpreter')
   window.yt = { config_: ytConfig }
   // eslint-disable-next-line no-new-func
   new Function(interpreterJavascript)()
@@ -591,16 +717,36 @@ export async function mintPoToken({ bgutilsUrls, videoId, context, initialAttest
     },
     body: JSON.stringify([requestKey, botGuardResponse])
   }, r => r.json())
-  if (typeof response[0] !== 'string') throw new Error('Could not get integrity token')
+  if (typeof response[0] !== 'string') throw bridgeFail('po-token/mint-failed', 'Could not get integrity token')
 
   poMinter = await WebPoMinter.create({ integrityToken: response[0] }, webPoSignalOutput)
-  poValidForSecs = response[1] - (response[2] ?? 0)
+  poValidForSecs = Math.max(0, Number(response[1]) - (Number(response[2]) || 0)) || 0
   return poMinter.mintAsWebsafeString(videoId)
+}
+
+/**
+ * mintPoTokenInner with every failure coded: plain errors from the
+ * BotGuard run, its requests or the interpreter become
+ * po-token/mint-failed instead of leaking raw.
+ */
+export async function mintPoToken(options = {}) {
+  try {
+    return await mintPoTokenInner(options)
+  } catch (error) {
+    if (error instanceof BridgeError) throw error
+    throw bridgeFail('po-token/mint-failed', 'PO-token minting failed', error)
+  }
 }
 
 /** Mints from the current attestation without a BotGuard run; null if none. */
 export async function mintFromAttestation(videoId) {
-  return poMinter ? poMinter.mintAsWebsafeString(videoId) : null
+  requireNonEmptyString(videoId, 'videoId', 'po-token/invalid-argument')
+  if (!poMinter) return null
+  try {
+    return await poMinter.mintAsWebsafeString(videoId)
+  } catch (error) {
+    throw bridgeFail('po-token/mint-failed', 'Minting from attestation failed', error)
+  }
 }
 
 /** Seconds the current attestation stays valid, from the last mintPoToken. */
@@ -618,29 +764,70 @@ export function discardAttestation() {
 let attachedPlayer = null
 let eventHandler = null
 
+/** Binds the player send() routes to; null detaches. */
 export function attachPlayer(player) {
-  attachedPlayer = player
+  if (player != null && typeof player !== 'object') {
+    throw invalidArgument('player must be an object or null', 'bridge/invalid-argument')
+  }
+  attachedPlayer = player ?? null
 }
 
+/** Registers the Rust event sink (one JSON string per event); null clears. */
 export function onEvent(handler) {
-  eventHandler = handler
+  requireFunction(handler, 'handler', 'bridge/invalid-argument')
+  eventHandler = handler ?? null
 }
 
-export function emitEvent(type, detail) {
-  if (eventHandler) eventHandler(JSON.stringify({ type, ...detail }))
+export function emitEvent(type, detail = {}) {
+  requireNonEmptyString(type, 'type', 'bridge/invalid-argument')
+  if (eventHandler) eventHandler(JSON.stringify({ ...detail, type }))
 }
 
+const bridgeInvalid = message => invalidArgument(message, 'bridge/invalid-argument')
+
+function requireFinite(value, name) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw bridgeInvalid(`${name} must be a finite number`)
+  }
+  return value
+}
+
+/**
+ * Routes one Rust command JSON string to the attached player.
+ * Commands mirror BridgeCommand in opentubex-web player.rs. Unknown
+ * commands, malformed JSON and a missing player reject with BridgeError
+ * (bridge/invalid-argument, bridge/no-player); a quality/caption pick
+ * that matches no track resolves false instead of silently doing nothing.
+ */
 export async function send(json) {
-  const command = JSON.parse(json)
+  let command
+  try {
+    command = JSON.parse(json)
+  } catch (error) {
+    throw bridgeFail('bridge/invalid-argument', 'Bridge command is not valid JSON', error)
+  }
+  if (!command || typeof command.type !== 'string') {
+    throw bridgeInvalid('Bridge command needs a string type')
+  }
   const player = attachedPlayer
-  if (!player) throw new Error('No player attached to the bridge')
+  if (!player) throw bridgeFail('bridge/no-player', 'No player attached to the bridge')
   switch (command.type) {
-    case 'load': return player.load(command.manifestSrc, command.startTime ?? 0)
+    case 'load': {
+      requireNonEmptyString(command.manifestSrc, 'manifestSrc', 'bridge/invalid-argument')
+      const loaded = await player.load(command.manifestSrc, command.startTime ?? 0)
+      if (command.autoplay) await player.play()
+      return loaded
+    }
     case 'play': return player.play()
     case 'pause': return player.pause()
-    case 'seek': return player.seek(command.seconds)
-    case 'setRate': return player.setPlaybackRate(command.rate)
-    case 'setVolume': return player.setVolume(command.volume, command.muted)
+    case 'seek': return player.seek(requireFinite(command.seconds, 'seconds'))
+    case 'setRate': return player.setPlaybackRate(requireFinite(command.rate, 'rate'))
+    case 'setVolume': {
+      const volume = Math.min(1, Math.max(0, requireFinite(command.volume, 'volume')))
+      player.setVolume(volume)
+      if (typeof command.muted === 'boolean') player.setMuted(command.muted)
+      return undefined
+    }
     case 'setQuality': {
       if (command.itag == null && command.qualityLabel == null) {
         return player.setAutoQuality(true)
@@ -648,18 +835,19 @@ export async function send(json) {
       const track = player.getVariantTracks().find(t =>
         (command.itag != null && t.id === command.itag) ||
         (command.qualityLabel != null && `${t.height}p` === command.qualityLabel))
-      return track ? player.selectVariantTrack(track.id) : undefined
+      return track ? player.selectVariantTrack(track.id) : false
     }
     case 'setCaption': {
       if (command.label == null && command.language == null) {
         return player.selectTextTrack(null)
       }
       const track = player.getTextTracks().find(t =>
-        t.label === command.label || t.language === command.language)
-      return track ? player.selectTextTrack(track.id) : undefined
+        (command.label == null || t.label === command.label) &&
+        (command.language == null || t.language === command.language))
+      return track ? player.selectTextTrack(track.id) : false
     }
     case 'stop': return player.unload()
-    default: throw new Error(`Unknown bridge command: ${command.type}`)
+    default: throw bridgeInvalid(`Unknown bridge command: ${command.type}`)
   }
 }
 

@@ -476,22 +476,69 @@ fn shell_path_for_api_url(instance: &str, url: &str) -> Option<String> {
 
 type RouteFetchCache = RwSignal<Option<(String, FetchState)>>;
 
+/// Every fetch attempt gets a fresh generation stamped onto its
+/// cache key. The base key (instance plus route, comments video,
+/// or channel search) says what the entry is for; the stamp says
+/// which attempt wrote it. Completion callbacks compare the whole
+/// stamped key, so a slow earlier attempt (navigating A to B back
+/// to A, Retry, re-running the same channel search) finishing
+/// after a newer one started is dropped instead of overwriting
+/// the newer state with its stale result or error. The separator
+/// is a control character no base key carries (route paths are
+/// percent-encoded, instances reject whitespace, and the search
+/// input is one line), so a query ending in digits cannot alias
+/// another attempt's stamp.
+static FETCH_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn stamped_fetch_key(base: &str) -> String {
+    let generation = FETCH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{base}\u{1}{generation}")
+}
+
+/// Whether a stamped cache key belongs to `base`, any generation.
+fn fetch_key_matches(cached_key: &str, base: &str) -> bool {
+    match cached_key.rsplit_once('\u{1}') {
+        Some((cached_base, generation))
+            if !generation.is_empty() && generation.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            cached_base == base
+        }
+        _ => cached_key == base,
+    }
+}
+
+fn route_cache_key(instance: &str, route: &Route) -> String {
+    format!("{instance}|{}", route.to_path())
+}
+
+fn comments_cache_key(instance: &str, video_id: &str) -> String {
+    format!("{instance}|comments:{video_id}")
+}
+
+/// Base key of the cache entry Load more pages. A watch route's
+/// paginated entry is its comments (the video document itself has
+/// no next page), so it keys like [`comments_fetch`], not like
+/// the watch route fetch.
+fn load_more_cache_key(instance: &str, route: &Route) -> String {
+    match route {
+        Route::Watch { id } => comments_cache_key(instance, id),
+        _ => route_cache_key(instance, route),
+    }
+}
+
 /// The fetch state for a parameterized route, starting the fetch
 /// on first sight of its key. Reading the cache subscribes the
 /// caller, so completion re-renders the screen; a matching key
 /// (re-render, subscribe toggle, back navigation) never refetches.
 fn route_fetch(cache: RouteFetchCache, route: &Route, snapshot: &AppData) -> FetchState {
     let instance = invidious_instance(snapshot);
-    let key = format!(
-        "{}|{}",
-        instance.as_deref().unwrap_or_default(),
-        route.to_path()
-    );
+    let base = route_cache_key(instance.as_deref().unwrap_or_default(), route);
     if let Some((cached_key, state)) = cache.get() {
-        if cached_key == key {
+        if fetch_key_matches(&cached_key, &base) {
             return state;
         }
     }
+    let key = stamped_fetch_key(&base);
     let Some(instance) = instance else {
         let state = FetchState::Error(
             "No Invidious instance is configured. Set defaultInvidiousInstance in Settings."
@@ -512,15 +559,13 @@ fn route_fetch(cache: RouteFetchCache, route: &Route, snapshot: &AppData) -> Fet
 /// comments continuation.
 fn comments_fetch(cache: RouteFetchCache, video_id: &str, snapshot: &AppData) -> FetchState {
     let instance = invidious_instance(snapshot);
-    let key = format!(
-        "{}|comments:{video_id}",
-        instance.as_deref().unwrap_or_default()
-    );
+    let base = comments_cache_key(instance.as_deref().unwrap_or_default(), video_id);
     if let Some((cached_key, state)) = cache.get() {
-        if cached_key == key {
+        if fetch_key_matches(&cached_key, &base) {
             return state;
         }
     }
+    let key = stamped_fetch_key(&base);
     let Some(instance) = instance else {
         let state = FetchState::Error(
             "No Invidious instance is configured. Set defaultInvidiousInstance in Settings."
@@ -655,7 +700,7 @@ fn run_channel_search(
     }
     let Some(instance) = instance else {
         cache.set(Some((
-            channel_search_key("", &channel_id, &query),
+            stamped_fetch_key(&channel_search_key("", &channel_id, &query)),
             query,
             FetchState::Error(
                 "No Invidious instance is configured. Set defaultInvidiousInstance in Settings."
@@ -664,7 +709,7 @@ fn run_channel_search(
         )));
         return;
     };
-    let key = channel_search_key(&instance, &channel_id, &query);
+    let key = stamped_fetch_key(&channel_search_key(&instance, &channel_id, &query));
     cache.set(Some((key.clone(), query.clone(), FetchState::Loading)));
     let Some(url) = channel_search_api_url(&instance, &channel_id, &query, 1) else {
         return;
@@ -718,7 +763,7 @@ fn load_more_channel_search(
     let mut request = None;
     cache.update(|cached| {
         if let Some((key, query, FetchState::Ready(page))) = cached {
-            if *key == channel_search_key(&instance, &channel_id, query) {
+            if fetch_key_matches(key, &channel_search_key(&instance, &channel_id, query)) {
                 if let Some(next) = begin_load_more(page) {
                     request = Some((key.clone(), query.clone(), next));
                 }
@@ -889,16 +934,18 @@ fn start_route_fetch(key: String, _route: Route, _instance: String, cache: Route
 /// this route's page awaiting that same next page, so a late
 /// answer never lands on another route.
 fn load_more(cache: RouteFetchCache, route: Route, instance: String) {
-    let key = format!("{instance}|{}", route.to_path());
-    let mut next = None;
+    let base = load_more_cache_key(&instance, &route);
+    let mut attempt = None;
     cache.update(|cached| {
         if let Some((cached_key, FetchState::Ready(page))) = cached {
-            if *cached_key == key {
-                next = begin_load_more(page);
+            if fetch_key_matches(cached_key, &base) {
+                if let Some(next) = begin_load_more(page) {
+                    attempt = Some((cached_key.clone(), next));
+                }
             }
         }
     });
-    let Some(next) = next else {
+    let Some((key, next)) = attempt else {
         return;
     };
     let Some(url) = next_page_api_url(&instance, &route, &next) else {
@@ -1385,12 +1432,14 @@ fn tauri_invidious_all(
 }
 
 /// Resolved locale code plus the YAML URLs to fetch for it:
-/// `en-US.yaml` first, then the chosen locale's file when it is
-/// not English. Resolution runs against the active-locale codes
-/// baked into [`crate::i18n::ACTIVE_LOCALES`], so `id-ID` loads
-/// `id.yaml` and unknown/`system` codes load plain English.
+/// `en-US.yaml` first, then the base-language file when the
+/// fallback chain has an active one (`es` for `es-AR`), then the
+/// chosen locale's file when it is not English. Resolution runs
+/// against the active-locale codes baked into
+/// [`crate::i18n::ACTIVE_LOCALES`], so `id-ID` loads `id.yaml`
+/// and unknown/`system` codes load plain English.
 fn locale_yaml_urls(code: &str) -> (String, Vec<String>) {
-    use crate::i18n::locale_load::{locale_file_name, resolve_locale_code};
+    use crate::i18n::locale_load::{fallback_chain, locale_file_name, resolve_locale_code};
     let available: Vec<String> = crate::i18n::ACTIVE_LOCALES
         .iter()
         .map(|code| (*code).to_owned())
@@ -1401,6 +1450,11 @@ fn locale_yaml_urls(code: &str) -> (String, Vec<String>) {
         locale_file_name(crate::i18n::DEFAULT_LOCALE)
     )];
     if resolved != crate::i18n::DEFAULT_LOCALE {
+        if let Some(base) = fallback_chain(&resolved).into_iter().next() {
+            if base != crate::i18n::DEFAULT_LOCALE && available.contains(&base) {
+                urls.push(format!("static/locales/{}", locale_file_name(&base)));
+            }
+        }
         urls.push(format!("static/locales/{}", locale_file_name(&resolved)));
     }
     (resolved, urls)
@@ -1432,7 +1486,7 @@ fn builtin_locale(code: &str) -> crate::i18n::Locale {
 /// built-in `en-US`. Never blocks the first paint.
 #[cfg(target_arch = "wasm32")]
 fn load_locale_yaml(code: String, requested: RwSignal<Option<String>>) {
-    use crate::i18n::locale_load::{locale_after_fetch, locale_fetch_is_current};
+    use crate::i18n::locale_load::{locale_after_fetch_with_base, locale_fetch_is_current};
     let (resolved, mut urls) = locale_yaml_urls(&code);
     requested.set(Some(resolved.clone()));
     let english_url = urls.remove(0);
@@ -1444,21 +1498,41 @@ fn load_locale_yaml(code: String, requested: RwSignal<Option<String>>) {
         Box::new(move |english| {
             let english = english.ok();
             let has_english = english.is_some();
-            let apply = move |chosen: Option<String>| {
+            let apply = move |base: Option<String>, chosen: Option<String>| {
                 if !locale_fetch_is_current(requested.get_untracked().as_deref(), &resolved) {
                     return;
                 }
-                let locale = locale_after_fetch(&resolved, english.as_deref(), chosen.as_deref());
+                let locale = locale_after_fetch_with_base(
+                    &resolved,
+                    english.as_deref(),
+                    base.as_deref(),
+                    chosen.as_deref(),
+                );
                 match &owner {
                     Some(owner) => owner.with(|| crate::i18n::set_locale(locale)),
                     None => crate::i18n::set_locale(locale),
                 };
             };
-            match (has_english, urls.into_iter().next()) {
-                (true, Some(chosen_url)) => {
-                    fetch_text(chosen_url, Box::new(move |chosen| apply(chosen.ok())));
+            // Remaining URLs are [chosen] or [base, chosen].
+            match (has_english, urls.len()) {
+                (true, 2) => {
+                    let chosen_url = urls.remove(1);
+                    let base_url = urls.remove(0);
+                    fetch_text(
+                        base_url,
+                        Box::new(move |base| {
+                            fetch_text(
+                                chosen_url,
+                                Box::new(move |chosen| apply(base.ok(), chosen.ok())),
+                            );
+                        }),
+                    );
                 }
-                _ => apply(None),
+                (true, 1) => {
+                    let chosen_url = urls.remove(0);
+                    fetch_text(chosen_url, Box::new(move |chosen| apply(None, chosen.ok())));
+                }
+                _ => apply(None, None),
             }
         }),
     );
@@ -1657,7 +1731,13 @@ fn render_destination(
                 };
                 match route_fetch(fetch_cache, &route, &snapshot) {
                     FetchState::Loading => loading_note("search results").into_any(),
-                    FetchState::Error(message) => error_note(&message).into_any(),
+                    FetchState::Error(message) => view! {
+                        <div>
+                            {error_note(&message)}
+                            {retry_view(fetch_cache)}
+                        </div>
+                    }
+                    .into_any(),
                     FetchState::Ready(page) => view! {
                         <div>
                         <SearchResults
@@ -1770,10 +1850,13 @@ fn render_destination(
                         } else if searching {
                             let instance = invidious_instance(&snapshot);
                             let cached = channel_search_cache.get().filter(|(key, query, _)| {
-                                *key == channel_search_key(
-                                    instance.as_deref().unwrap_or_default(),
-                                    &id,
-                                    query,
+                                fetch_key_matches(
+                                    key,
+                                    &channel_search_key(
+                                        instance.as_deref().unwrap_or_default(),
+                                        &id,
+                                        query,
+                                    ),
                                 )
                             });
                             let (query, results, loading, error, has_more) = match &cached {
@@ -1931,7 +2014,13 @@ fn render_destination(
                 let route = Route::Playlist { id: id.clone() };
                 match route_fetch(fetch_cache, &route, &snapshot) {
                     FetchState::Loading => loading_note("playlist videos").into_any(),
-                    FetchState::Error(message) => error_note(&message).into_any(),
+                    FetchState::Error(message) => view! {
+                        <div>
+                            {error_note(&message)}
+                            {retry_view(fetch_cache)}
+                        </div>
+                    }
+                    .into_any(),
                     FetchState::Ready(page) => {
                         let (mut info, _) = playlist_from_value(&page.doc);
                         let items: Vec<VideoRow> =
@@ -1991,6 +2080,7 @@ fn render_destination(
                     FetchState::Error(message) => view! {
                         <div>
                             {error_note(&message)}
+                            {retry_view(fetch_cache)}
                             <WatchShell
                                 info=WatchInfo { video_id: id, ..Default::default() }
                                 queue=Vec::new()
@@ -2473,11 +2563,29 @@ mod tests {
                 ]
             )
         );
+        // Regional locales fetch their active base language too.
         assert_eq!(
             locale_yaml_urls("es-AR").1,
             [
                 "static/locales/en-US.yaml".to_owned(),
+                "static/locales/es.yaml".to_owned(),
                 "static/locales/es-AR.yaml".to_owned()
+            ]
+        );
+        assert_eq!(
+            locale_yaml_urls("pt-BR").1,
+            [
+                "static/locales/en-US.yaml".to_owned(),
+                "static/locales/pt.yaml".to_owned(),
+                "static/locales/pt-BR.yaml".to_owned()
+            ]
+        );
+        // No active `fr` catalog, so fr-FR fetches no base file.
+        assert_eq!(
+            locale_yaml_urls("fr-FR").1,
+            [
+                "static/locales/en-US.yaml".to_owned(),
+                "static/locales/fr-FR.yaml".to_owned()
             ]
         );
         // system/unknown/English load the English file only.
@@ -2788,5 +2896,45 @@ mod tests {
         assert_eq!(page.items.len(), 2);
         assert_eq!(page.next, None);
         assert_eq!(page.load_error, None);
+    }
+
+    #[test]
+    fn stamped_fetch_keys_drop_stale_attempts_and_page_comments() {
+        // A re-fetch of the same route (Retry, A to B back to A,
+        // the same channel search again) stamps a new key, so the
+        // earlier attempt's completion no longer matches the cache
+        // entry and cannot overwrite the newer state; both stamps
+        // still belong to the same base for the no-refetch check.
+        let base = route_cache_key(
+            "https://inv.example",
+            &Route::Search {
+                query: "x#5".into(),
+            },
+        );
+        let first = stamped_fetch_key(&base);
+        let second = stamped_fetch_key(&base);
+        assert_ne!(first, second);
+        assert!(fetch_key_matches(&first, &base));
+        assert!(fetch_key_matches(&second, &base));
+        // A different base never matches, digits in the query or not.
+        let other = route_cache_key("https://inv.example", &Route::Search { query: "x".into() });
+        assert!(!fetch_key_matches(&first, &other));
+        assert!(!fetch_key_matches(&stamped_fetch_key(&other), &base));
+        // Comments Load more must look up the comments entry, not
+        // the watch route entry, or the button pages nothing.
+        let watch = Route::Watch { id: "v1".into() };
+        assert_eq!(
+            load_more_cache_key("https://inv.example", &watch),
+            comments_cache_key("https://inv.example", "v1")
+        );
+        assert_ne!(
+            load_more_cache_key("https://inv.example", &watch),
+            route_cache_key("https://inv.example", &watch)
+        );
+        let search = Route::Search { query: "q".into() };
+        assert_eq!(
+            load_more_cache_key("https://inv.example", &search),
+            route_cache_key("https://inv.example", &search)
+        );
     }
 }

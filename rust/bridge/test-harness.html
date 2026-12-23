@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OpenTubeX bridge browser gate: youtubei.js extractor + bgutils load check</title>
+<title>OpenTubeX bridge browser gate: youtubei.js extractor, player error surface, bgutils load check</title>
 <style>
   body { font-family: system-ui, sans-serif; margin: 1rem; max-width: 60rem; }
   label { display: block; margin: 0.75rem 0 0.25rem; }
@@ -48,6 +48,18 @@
 <button id="run" type="button">Run extractor + one real search</button>
 <p id="verdict" aria-live="polite">Not run yet.</p>
 
+<h2>Shaka player (error surface only, no playback)</h2>
+<p>
+  Calls <code>createPlayer</code> with a deliberately missing shaka URL
+  and checks the rejection is a <code>BridgeError</code> coded
+  <code>player/library-missing</code>. It does <strong>not</strong> load
+  the real shaka-player and does <strong>not</strong> play anything: the
+  app supplies the shipped build as <code>shakaUrl</code>, and real
+  playback is unproven until the browser gate runs with that build.
+</p>
+<button id="player" type="button">Check player error surface (no playback)</button>
+<p id="player-verdict" aria-live="polite">Not checked yet.</p>
+
 <h2>PO token / bgutils (load check only, no minting)</h2>
 <p>
   Checks that the three bgutils-js <code>4.0.3</code> subpath builds the
@@ -64,7 +76,7 @@
 <pre id="log"></pre>
 
 <script type="module">
-import { createExtractor, BridgeError } from './player-bridge.js'
+import { createExtractor, createPlayer, BridgeError } from './player-bridge.js'
 
 const logEl = document.getElementById('log')
 const verdictEl = document.getElementById('verdict')
@@ -141,6 +153,36 @@ document.getElementById('run').addEventListener('click', async (event) => {
       'returned. CORS, bot check, or CDN failure are all possible causes; ' +
       'the error text decides which.'
     verdictEl.className = 'fail'
+  } finally {
+    button.disabled = false
+  }
+})
+
+document.getElementById('player').addEventListener('click', async (event) => {
+  const button = event.currentTarget
+  const verdict = document.getElementById('player-verdict')
+  button.disabled = true
+  verdict.textContent = 'Checking...'
+  verdict.className = ''
+  try {
+    await createPlayer({
+      shakaUrl: './missing-shaka-player.js',
+      video: document.createElement('video')
+    })
+    log('player check: createPlayer unexpectedly succeeded with a missing shaka URL')
+    verdict.textContent = 'player: unexpected success with a missing shaka URL. See log.'
+    verdict.className = 'fail'
+  } catch (error) {
+    if (error instanceof BridgeError && error.code === 'player/library-missing') {
+      log(`player check OK: rejected as ${JSON.stringify(error)} (no playback attempted)`)
+      verdict.textContent = 'player: missing shaka URL rejected with coded ' +
+        'player/library-missing. Real shaka playback was not tested.'
+      verdict.className = 'pass'
+    } else {
+      logError('player error surface', error)
+      verdict.textContent = 'player: rejection was not the expected coded error. See log.'
+      verdict.className = 'fail'
+    }
   } finally {
     button.disabled = false
   }

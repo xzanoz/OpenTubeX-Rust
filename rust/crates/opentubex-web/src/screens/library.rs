@@ -6,6 +6,15 @@
 //! search, sorting preferences, and navigation. History groups by
 //! local day (newest first, like the Vue default
 //! `latest_played_first`); channels sort by name.
+//!
+//! Rows are real hash-route anchors (`#/watch/<id>`,
+//! `#/playlist/<id>`, `#/channel/<id>`) so keyboard, middle-click
+//! and mobile long-press work without shell callbacks. Each screen
+//! takes an optional `status` (default ready): loading/error show
+//! above any rows already present, and replace the empty message
+//! when there are none, matching the feed screens. Duplicate ids
+//! collapse to the first record (newest, for history), like the
+//! keyed storage documents these lists come from.
 
 use serde_json::Value;
 
@@ -113,6 +122,8 @@ pub fn group_history_by_day(
     utc_offset_minutes: i64,
 ) -> Vec<HistoryDay> {
     entries.sort_by(|a, b| b.time_watched_ms.cmp(&a.time_watched_ms));
+    let mut seen = std::collections::HashSet::new();
+    entries.retain(|entry| seen.insert(entry.video_id.clone()));
     let today = day_index(now_ms, utc_offset_minutes);
     let mut days: Vec<HistoryDay> = Vec::new();
     for entry in entries {
@@ -167,9 +178,10 @@ impl PlaylistSummary {
 /// Parses playlist documents in the order given; the shell applies
 /// the user's sort preference (`sortUserPlaylists` in the Vue view).
 pub fn playlists_from_values(docs: &[Value]) -> Vec<PlaylistSummary> {
+    let mut seen = std::collections::HashSet::new();
     docs.iter()
         .map(PlaylistSummary::from_value)
-        .filter(|playlist| !playlist.id.is_empty())
+        .filter(|playlist| !playlist.id.is_empty() && seen.insert(playlist.id.clone()))
         .collect()
 }
 
@@ -180,6 +192,19 @@ pub fn video_count_label(count: usize) -> String {
         count as i64,
         &count.to_string(),
     )
+}
+
+/// Hash-route href for a playlist, or `None` without an id.
+pub fn playlist_href(playlist_id: &str) -> Option<String> {
+    (!playlist_id.is_empty()).then(|| {
+        format!(
+            "#{}",
+            crate::data::Route::Playlist {
+                id: playlist_id.to_owned()
+            }
+            .to_path()
+        )
+    })
 }
 
 /// One subscribed channel as the grid shows it.
@@ -217,10 +242,11 @@ pub fn sort_channels_by_name(channels: &mut [ChannelSummary]) {
 /// Parses channel documents, dropping records without an ID, in
 /// name order.
 pub fn channels_from_values(docs: &[Value]) -> Vec<ChannelSummary> {
+    let mut seen = std::collections::HashSet::new();
     let mut channels: Vec<ChannelSummary> = docs
         .iter()
         .map(ChannelSummary::from_value)
-        .filter(|channel| !channel.id.is_empty())
+        .filter(|channel| !channel.id.is_empty() && seen.insert(channel.id.clone()))
         .collect();
     sort_channels_by_name(&mut channels);
     channels
@@ -229,6 +255,37 @@ pub fn channels_from_values(docs: &[Value]) -> Vec<ChannelSummary> {
 // ---- components ----
 
 use leptos::prelude::*;
+
+use super::home::FeedStatus;
+use crate::components::video_card::{channel_href, thumbnail_url, watch_href};
+
+/// Loading/error note above rows that are already present.
+fn status_banner(status: &FeedStatus, has_rows: bool) -> Option<AnyView> {
+    match status {
+        FeedStatus::Error(message) => {
+            Some(view! { <p class="feed-error" role="alert">{message.clone()}</p> }.into_any())
+        }
+        FeedStatus::Loading if has_rows => Some(
+            view! { <p class="feed-loading" role="status">{tr("Global.Loading", "Loading…")}</p> }
+                .into_any(),
+        ),
+        _ => None,
+    }
+}
+
+/// Whole body when there are no rows: loading and error replace
+/// the empty message instead of stacking with it.
+fn empty_body(status: &FeedStatus, empty_message: String) -> AnyView {
+    match status {
+        FeedStatus::Loading => {
+            view! { <p class="feed-loading" role="status">{tr("Global.Loading", "Loading…")}</p> }
+                .into_any()
+        }
+        // The banner above already carries the error.
+        FeedStatus::Error(_) => ().into_any(),
+        FeedStatus::Ready => view! { <p class="feed-empty">{empty_message}</p> }.into_any(),
+    }
+}
 
 /// Watch history grouped by day. `on_remove` receives the video ID
 /// of the entry the viewer asked to delete; without it no remove
@@ -239,29 +296,71 @@ pub fn History(
     now_ms: i64,
     utc_offset_minutes: i64,
     #[prop(optional)] on_remove: Option<Callback<String>>,
+    #[prop(default = FeedStatus::Ready)] status: FeedStatus,
 ) -> impl IntoView {
     let days = group_history_by_day(entries, now_ms, utc_offset_minutes);
-    view! {
-        <section class="history">
-            <h2>{tr("History.History", "History")}</h2>
-            {if days.is_empty() {
-                view! { <p class="empty">{tr(
-                            "History.Your history list is currently empty.",
-                            "Your history list is currently empty.",
-                        )}</p> }.into_any()
-            } else {
-                days.into_iter().map(|day| {
-                    let entries = day.entries.into_iter().map(|entry| {
+    let banner = status_banner(&status, !days.is_empty());
+    let body = if days.is_empty() {
+        empty_body(
+            &status,
+            tr(
+                "History.Your history list is currently empty.",
+                "Your history list is currently empty.",
+            ),
+        )
+    } else {
+        days.into_iter()
+            .map(|day| {
+                let entries = day
+                    .entries
+                    .into_iter()
+                    .map(|entry| {
                         let video_id = entry.video_id.clone();
                         let remove_label = tr_format(
                             "History.Remove from history",
                             "Remove {title} from history",
                             &[("title", &entry.title)],
                         );
+                        let title = if entry.title.is_empty() {
+                            entry.video_id.clone()
+                        } else {
+                            entry.title.clone()
+                        };
+                        let author = if entry.author.is_empty() {
+                            entry.author_id.clone()
+                        } else {
+                            entry.author.clone()
+                        };
+                        let author_line =
+                            (!author.is_empty()).then(|| match channel_href(&entry.author_id) {
+                                Some(href) => {
+                                    view! { <a class="author" href=href>{author}</a> }.into_any()
+                                }
+                                None => view! { <span class="author">{author}</span> }.into_any(),
+                            });
                         view! {
                             <li class="history-entry">
-                                <span class="title">{entry.title}</span>
-                                <span class="author">{entry.author}</span>
+                                // Same target as the title link below;
+                                // keep one tab stop per entry.
+                                <a
+                                    href=watch_href(&entry.video_id)
+                                    tabindex="-1"
+                                    aria-hidden="true"
+                                >
+                                    <div class="videoThumbnail">
+                                        <img
+                                            class="thumbnailImage"
+                                            src=thumbnail_url(&entry.video_id, false)
+                                            alt=""
+                                            loading="lazy"
+                                            decoding="async"
+                                        />
+                                    </div>
+                                </a>
+                                <span class="info">
+                                    <a class="title" href=watch_href(&entry.video_id)>{title}</a>
+                                    {author_line}
+                                </span>
                                 {on_remove.map(|on_remove| view! {
                                     <button
                                         type="button"
@@ -273,72 +372,127 @@ pub fn History(
                                 })}
                             </li>
                         }
-                    }).collect_view();
-                    view! {
-                        <section class="history-day">
-                            <h3>{day.label}</h3>
-                            <ul>{entries}</ul>
-                        </section>
-                    }
-                }).collect_view().into_any()
-            }}
+                    })
+                    .collect_view();
+                view! {
+                    <section class="history-day">
+                        <h3>{day.label}</h3>
+                        <ul>{entries}</ul>
+                    </section>
+                }
+            })
+            .collect_view()
+            .into_any()
+    };
+    view! {
+        <section class="history">
+            <h2>{tr("History.History", "History")}</h2>
+            {banner}
+            {body}
         </section>
     }
 }
 
 /// The viewer's playlists with their video counts, in given order.
 #[component]
-pub fn UserPlaylists(playlists: Vec<PlaylistSummary>) -> impl IntoView {
-    view! {
-        <section class="user-playlists">
-            <h2>{tr("Playlists", "Playlists")}</h2>
-            {if playlists.is_empty() {
-                view! { <p class="empty">{tr("User Playlists.No playlists yet", "No playlists yet.")}</p> }.into_any()
-            } else {
-                view! {
-                    <ul>
-                        {playlists.into_iter().map(|playlist| view! {
-                            <li class="playlist">
-                                <span class="name">{playlist.name}</span>
+pub fn UserPlaylists(
+    playlists: Vec<PlaylistSummary>,
+    #[prop(default = FeedStatus::Ready)] status: FeedStatus,
+) -> impl IntoView {
+    let banner = status_banner(&status, !playlists.is_empty());
+    let body = if playlists.is_empty() {
+        empty_body(
+            &status,
+            tr("User Playlists.No playlists yet", "No playlists yet."),
+        )
+    } else {
+        view! {
+            <ul>
+                {playlists.into_iter().map(|playlist| {
+                    let name = if playlist.name.is_empty() {
+                        playlist.id.clone()
+                    } else {
+                        playlist.name.clone()
+                    };
+                    view! {
+                        <li class="playlist-item">
+                            <a class="info" href=playlist_href(&playlist.id)>
+                                <span class="name">{name}</span>
                                 <span class="video-count">
                                     {video_count_label(playlist.video_count)}
                                 </span>
-                            </li>
-                        }).collect_view()}
-                    </ul>
-                }.into_any()
-            }}
+                            </a>
+                        </li>
+                    }
+                }).collect_view()}
+            </ul>
+        }
+        .into_any()
+    };
+    view! {
+        <section class="user-playlists">
+            <h2>{tr("Playlists", "Playlists")}</h2>
+            {banner}
+            {body}
         </section>
     }
 }
 
 /// Subscribed channels as a grid, always in name order.
 #[component]
-pub fn SubscribedChannels(channels: Vec<ChannelSummary>) -> impl IntoView {
+pub fn SubscribedChannels(
+    channels: Vec<ChannelSummary>,
+    #[prop(default = FeedStatus::Ready)] status: FeedStatus,
+) -> impl IntoView {
     let mut channels = channels;
     sort_channels_by_name(&mut channels);
-    view! {
-        <section class="subscribed-channels">
-            <h2>{tr("Channels.Channels", "Channels")}</h2>
-            {if channels.is_empty() {
-                view! { <p class="empty">{tr("Channels.No subscribed channels yet", "No subscribed channels yet.")}</p> }.into_any()
-            } else {
-                view! {
-                    <ul class="channel-grid">
-                        {channels.into_iter().map(|channel| view! {
-                            <li class="channel">
+    let banner = status_banner(&status, !channels.is_empty());
+    let body = if channels.is_empty() {
+        empty_body(
+            &status,
+            tr(
+                "Channels.No subscribed channels yet",
+                "No subscribed channels yet.",
+            ),
+        )
+    } else {
+        view! {
+            <ul class="channel-grid">
+                {channels.into_iter().map(|channel| {
+                    let name = if channel.name.is_empty() {
+                        channel.id.clone()
+                    } else {
+                        channel.name.clone()
+                    };
+                    view! {
+                        <li>
+                            <a class="channel" href=channel_href(&channel.id)>
                                 {channel.thumbnail.map(|src| view! {
-                                    <img class="thumbnail" src=src alt=""/>
+                                    <img
+                                        class="channel-avatar"
+                                        src=src
+                                        alt=""
+                                        loading="lazy"
+                                        decoding="async"
+                                    />
                                 })}
-                                <span class="name">{channel.name}</span>
+                                <span class="name">{name}</span>
                                 {channel.handle.map(|handle| view! {
                                     <span class="handle">{handle}</span>
                                 })}
-                            </li>
-                        }).collect_view()}
-                    </ul>
-                }.into_any()
-            }}
+                            </a>
+                        </li>
+                    }
+                }).collect_view()}
+            </ul>
+        }
+        .into_any()
+    };
+    view! {
+        <section class="subscribed-channels">
+            <h2>{tr("Channels.Channels", "Channels")}</h2>
+            {banner}
+            {body}
         </section>
     }
 }
@@ -400,6 +554,32 @@ mod tests {
     }
 
     #[test]
+    fn history_duplicates_collapse_to_newest() {
+        let now = 1_700_000_000_000;
+        let days = group_history_by_day(
+            vec![
+                entry("dup", now - DAY_MS),
+                entry("other", now),
+                entry("dup", now),
+            ],
+            now,
+            0,
+        );
+        let ids: Vec<&str> = days
+            .iter()
+            .flat_map(|day| day.entries.iter().map(|entry| entry.video_id.as_str()))
+            .collect();
+        assert_eq!(ids, ["other", "dup"]);
+    }
+
+    #[test]
+    fn playlist_href_is_a_real_hash_route() {
+        assert_eq!(playlist_href("PLabc").as_deref(), Some("#/playlist/PLabc"));
+        assert_eq!(playlist_href("a/b").as_deref(), Some("#/playlist/a%2Fb"));
+        assert_eq!(playlist_href(""), None);
+    }
+
+    #[test]
     fn iso_date_covers_epoch_and_leap_day() {
         assert_eq!(iso_date(0), "1970-01-01");
         assert_eq!(iso_date(11_016), "2000-02-29");
@@ -416,6 +596,7 @@ mod tests {
             json!({ "_id": "p2", "playlistName": "Empty", "videos": [] }),
             json!({ "playlistName": "no id", "videos": [{}] }),
             json!({ "id": "p3", "name": "Bookmarked", "videoCount": 7 }),
+            json!({ "_id": "p1", "playlistName": "Duplicate", "videos": [] }),
         ];
         let playlists = playlists_from_values(&docs);
         let names: Vec<&str> = playlists.iter().map(|p| p.name.as_str()).collect();
@@ -435,6 +616,7 @@ mod tests {
             json!({ "id": "UC1", "name": "Apple", "thumbnail": "a.png" }),
             json!({ "id": "UC3", "name": "apple", "avatar": "b.png" }),
             json!({ "name": "no id" }),
+            json!({ "id": "UC1", "name": "Duplicate" }),
         ];
         let channels = channels_from_values(&docs);
         let ids: Vec<&str> = channels.iter().map(|c| c.id.as_str()).collect();

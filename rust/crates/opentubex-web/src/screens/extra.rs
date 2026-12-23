@@ -381,8 +381,29 @@ pub fn hashtag_stats_text(info: &HashtagInfo) -> String {
     parts.join(" • ")
 }
 
-/// Hashtag page: heading, counts, Videos/Shorts tabs (Shorts only
-/// when the shell supplied any), fetch-more for the active tab.
+/// Fetch-more button state: hidden without a next page or without
+/// a callback to run (a dead control), disabled while a page is
+/// already loading so pagination cannot double-fire.
+pub fn fetch_more_state(has_more: bool, has_callback: bool, loading: bool) -> Option<bool> {
+    (has_more && has_callback).then_some(loading)
+}
+
+/// Arrow keys move between the two hashtag tabs (Hashtag.vue
+/// `focusTab`); other keys keep the current tab.
+pub fn hashtag_arrow_tab(current: &str, key: &str) -> Option<&'static str> {
+    match (current, key) {
+        ("videos", "ArrowRight") | ("shorts", "ArrowLeft") => Some(if current == "videos" {
+            "shorts"
+        } else {
+            "videos"
+        }),
+        _ => None,
+    }
+}
+
+/// Hashtag page: heading, counts, Videos/Shorts tabs (only when
+/// the shell supplied shorts, as Hashtag.vue), fetch-more for the
+/// active tab.
 #[component]
 pub fn Hashtag(
     info: HashtagInfo,
@@ -392,51 +413,87 @@ pub fn Hashtag(
     let (tab, set_tab) = signal("videos".to_owned());
     let stats = hashtag_stats_text(&info);
     let has_shorts = !info.shorts.is_empty();
-    let has_more = info.has_more;
+    let fetch_more = fetch_more_state(
+        info.has_more,
+        on_fetch_more.is_some(),
+        matches!(status, FeedStatus::Loading),
+    );
     let (videos, shorts) = (info.videos, info.shorts);
+    let arrow = move |event: leptos::ev::KeyboardEvent| {
+        if let Some(next) = hashtag_arrow_tab(&tab.get(), &event.key()) {
+            event.prevent_default();
+            set_tab.set(next.to_owned());
+        }
+    };
     view! {
         <section class="hashtagPage">
-            <h2>{info.tag}</h2>
+            <h2 id="hashtagHeading">{info.tag}</h2>
             {(!stats.is_empty()).then(|| view! { <p class="hashtagStats">{stats}</p> })}
-            <div role="tablist" aria-label=tr("Hashtag.Hashtag", "Hashtag")>
-                <button
-                    role="tab"
-                    aria-selected=move || (tab.get() == "videos").to_string()
-                    on:click=move |_| set_tab.set("videos".to_owned())
-                >
-                    {tr("Global.Videos", "Videos")}
-                </button>
-                {has_shorts.then(|| {
-                    view! {
+            {has_shorts.then(|| {
+                view! {
+                    <div role="tablist" aria-labelledby="hashtagHeading">
                         <button
+                            id="hashtagVideosTab"
                             role="tab"
+                            aria-controls="hashtagPanel"
+                            aria-selected=move || (tab.get() == "videos").to_string()
+                            on:click=move |_| set_tab.set("videos".to_owned())
+                            on:keydown=arrow
+                        >
+                            {tr("Global.Videos", "Videos")}
+                        </button>
+                        <button
+                            id="hashtagShortsTab"
+                            role="tab"
+                            aria-controls="hashtagPanel"
                             aria-selected=move || (tab.get() == "shorts").to_string()
                             on:click=move |_| set_tab.set("shorts".to_owned())
+                            on:keydown=arrow
                         >
                             {tr("Global.Shorts", "Shorts")}
                         </button>
-                    }
-                })}
-            </div>
-            {move || {
-                let items = if tab.get() == "shorts" {
-                    shorts.clone()
-                } else {
-                    videos.clone()
-                };
-                feed_body(
-                    items,
-                    &status,
-                    tr("Hashtag.No videos for this hashtag", "No videos for this hashtag"),
-                )
-            }}
-            {has_more.then(|| {
-                view! {
-                    <button on:click=move |_| {
-                        if let Some(on_fetch_more) = on_fetch_more {
-                            on_fetch_more.run(tab.get());
+                    </div>
+                }
+            })}
+            <div
+                id="hashtagPanel"
+                role=has_shorts.then_some("tabpanel")
+                aria-labelledby=move || {
+                    has_shorts.then(|| {
+                        if tab.get() == "shorts" {
+                            "hashtagShortsTab"
+                        } else {
+                            "hashtagVideosTab"
                         }
-                    }>
+                    })
+                }
+            >
+                {move || {
+                    let items = if tab.get() == "shorts" {
+                        shorts.clone()
+                    } else {
+                        videos.clone()
+                    };
+                    feed_body(
+                        items,
+                        &status,
+                        tr(
+                            "Hashtag.This hashtag does not currently have any videos",
+                            "This hashtag does not currently have any videos",
+                        ),
+                    )
+                }}
+            </div>
+            {fetch_more.map(|disabled| {
+                view! {
+                    <button
+                        disabled=disabled
+                        on:click=move |_| {
+                            if let Some(on_fetch_more) = on_fetch_more {
+                                on_fetch_more.run(tab.get());
+                            }
+                        }
+                    >
                         {tr("Search Filters.Fetch more results", "Fetch more results")}
                     </button>
                 }
@@ -2326,15 +2383,22 @@ fn download_row(
             {(!availability.is_empty())
                 .then(|| view! { <span class="downloadAvailability">{availability}</span> })}
             {shows_progress.then(|| {
-                view! {
-                    <progress
-                        max="100"
-                        prop:value=percent
-                        aria-valuetext=format_download_percent(percent)
-                        data-indeterminate=indeterminate
-                    >
-                        {format_download_percent(percent)}
-                    </progress>
+                // No value while indeterminate: a set value makes
+                // assistive tech announce a percentage the transfer
+                // does not have (preparing/processing/live).
+                if indeterminate {
+                    view! { <progress max="100" data-indeterminate=true></progress> }.into_any()
+                } else {
+                    view! {
+                        <progress
+                            max="100"
+                            prop:value=percent
+                            aria-valuetext=format_download_percent(percent)
+                        >
+                            {format_download_percent(percent)}
+                        </progress>
+                    }
+                    .into_any()
                 }
             })}
             {(!summary.is_empty()).then(|| view! { <span>{summary}</span> })}
@@ -2389,7 +2453,7 @@ fn download_row(
                 .map(|action| {
                     view! {
                         <button
-                            disabled=!action.enabled
+                            disabled=!action.enabled || on_action.is_none()
                             on:click=move |_| {
                                 if let Some(on_action) = on_action {
                                     on_action.run((id, action.id.to_owned()));
@@ -2420,6 +2484,7 @@ pub fn Downloads(
     if downloads.is_empty() {
         return view! {
             <section class="downloadsPage">
+                <h2>{tr("Settings.Download Settings.Download Settings", "Downloads")}</h2>
                 <p role="status">{tr("Downloads.No Downloads", "No downloads yet")}</p>
             </section>
         }
@@ -2461,11 +2526,14 @@ pub fn Downloads(
                     .into_iter()
                     .map(|action| {
                         view! {
-                            <button on:click=move |_| {
-                                if let Some(on_bulk) = on_bulk {
-                                    on_bulk.run(action.to_owned());
+                            <button
+                                disabled=on_bulk.is_none()
+                                on:click=move |_| {
+                                    if let Some(on_bulk) = on_bulk {
+                                        on_bulk.run(action.to_owned());
+                                    }
                                 }
-                            }>
+                            >
                                 {download_action_label(action)}
                             </button>
                         }
@@ -3398,6 +3466,7 @@ pub fn CastMenu(
                             <li>
                                 <button
                                     disabled=row.disabled || row.value.is_empty()
+                                        || on_choose.is_none()
                                     aria-pressed=row.active
                                     on:click=move |_| {
                                         if let Some(on_choose) = on_choose {
@@ -3413,7 +3482,7 @@ pub fn CastMenu(
                     .collect_view()}
             </ul>
             <button
-                disabled=refreshing || refresh_targets.is_empty()
+                disabled=refreshing || refresh_targets.is_empty() || on_choose.is_none()
                 on:click=move |_| {
                     if let Some(on_choose) = on_choose {
                         for protocol in &refresh_targets {
@@ -4218,34 +4287,53 @@ pub fn Post(
         }
         (PostStatus::Unsupported, _) => view! {
             <p role="status">
-                {tr(
-                    "Post.Unsupported backend",
-                    "This page is not supported by the selected backend",
+                {tr_format(
+                    "Yattee Server.Unsupported page",
+                    "This page is not available with the Yattee server. Turn on “{fallbackSetting}” to load it with the local API.",
+                    &[(
+                        "fallbackSetting",
+                        &tr(
+                            "Settings.General Settings.Fallback to Non-Preferred Backend on Failure",
+                            "Fallback to non-preferred backend on failure",
+                        ),
+                    )],
                 )}
             </p>
         }
         .into_any(),
-        (PostStatus::NotFound, _) => {
-            view! { <p role="status">{tr("Post.Post unavailable", "Post unavailable")}</p> }
-                .into_any()
+        (PostStatus::NotFound, _) => view! {
+            <p role="status">
+                {tr(
+                    "Channel.Posts.Post unavailable",
+                    "This post was deleted or does not exist",
+                )}
+            </p>
         }
+        .into_any(),
         (PostStatus::Failed, _) => view! {
             <div>
-                <p role="alert">{tr("Post.Failed to load post", "Failed to load post")}</p>
-                <button on:click=move |_| {
-                    if let Some(on_retry) = on_retry {
-                        on_retry.run(());
+                <p role="alert">
+                    {tr("Channel.Posts.Post Load Error", "The post could not be loaded.")}
+                </p>
+                {on_retry.map(|on_retry| {
+                    view! {
+                        <button on:click=move |_| on_retry.run(())>
+                            {tr("User Playlists.SinglePlaylistView.Retry", "Retry")}
+                        </button>
                     }
-                }>
-                    {tr("Storage Startup Error.Retry", "Retry")}
-                </button>
+                })}
             </div>
         }
         .into_any(),
-        (PostStatus::Ready, None) => {
-            view! { <p class="empty">{tr("Post.Post unavailable", "Post unavailable")}</p> }
-                .into_any()
+        (PostStatus::Ready, None) => view! {
+            <p class="empty">
+                {tr(
+                    "Channel.Posts.Post unavailable",
+                    "This post was deleted or does not exist",
+                )}
+            </p>
         }
+        .into_any(),
         (PostStatus::Ready, Some(post)) => {
             let counts = [
                 post.like_count.map(|count| {
@@ -4535,13 +4623,16 @@ fn channel_community_view(
                         .into_any()
                 }
             }}
-            {has_more.then(|| {
+            {fetch_more_state(has_more, on_fetch_more.is_some(), loading).map(|disabled| {
                 view! {
-                    <button on:click=move |_| {
-                        if let Some(on_fetch_more) = on_fetch_more {
-                            on_fetch_more.run(());
+                    <button
+                        disabled=disabled
+                        on:click=move |_| {
+                            if let Some(on_fetch_more) = on_fetch_more {
+                                on_fetch_more.run(());
+                            }
                         }
-                    }>
+                    >
                         {tr("Search Filters.Fetch more results", "Fetch more results")}
                     </button>
                 }
@@ -5004,6 +5095,7 @@ fn channel_search_view(
                                         <li>
                                             <button
                                                 class="search-result"
+                                                disabled=on_open.is_none()
                                                 data-kind=row.kind.clone()
                                                 on:click=move |_| {
                                                     if let Some(on_open) = on_open {
@@ -5052,13 +5144,16 @@ fn channel_search_view(
                         .into_any()
                 }
             }}
-            {has_more.then(|| {
+            {fetch_more_state(has_more, on_fetch_more.is_some(), loading).map(|disabled| {
                 view! {
-                    <button on:click=move |_| {
-                        if let Some(on_fetch_more) = on_fetch_more {
-                            on_fetch_more.run(());
+                    <button
+                        disabled=disabled
+                        on:click=move |_| {
+                            if let Some(on_fetch_more) = on_fetch_more {
+                                on_fetch_more.run(());
+                            }
                         }
-                    }>
+                    >
                         {tr("Search Filters.Fetch more results", "Fetch more results")}
                     </button>
                 }
@@ -5352,6 +5447,24 @@ mod tests {
         assert!(info.has_more);
         assert_eq!(normalize_hashtag(" #x "), "#x");
         assert_eq!(hashtag_stats_text(&HashtagInfo::default()), "");
+    }
+
+    #[test]
+    fn fetch_more_hidden_without_callback_disabled_while_loading() {
+        // No next page or no callback: no dead button at all.
+        assert_eq!(fetch_more_state(false, true, false), None);
+        assert_eq!(fetch_more_state(true, false, false), None);
+        // A page already loading disables it against double-fire.
+        assert_eq!(fetch_more_state(true, true, true), Some(true));
+        assert_eq!(fetch_more_state(true, true, false), Some(false));
+    }
+
+    #[test]
+    fn hashtag_arrow_keys_switch_tabs() {
+        assert_eq!(hashtag_arrow_tab("videos", "ArrowRight"), Some("shorts"));
+        assert_eq!(hashtag_arrow_tab("shorts", "ArrowLeft"), Some("videos"));
+        assert_eq!(hashtag_arrow_tab("videos", "ArrowLeft"), None);
+        assert_eq!(hashtag_arrow_tab("shorts", "Enter"), None);
     }
 
     #[test]
