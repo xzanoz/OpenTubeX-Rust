@@ -251,18 +251,37 @@ through the `onEvent` handler as one JSON string each. `send` applies
 label and language together when both are given, and resolves `false`
 when a quality/caption pick matches no track. Malformed JSON, unknown
 commands and bad fields reject as `bridge/invalid-argument`; sending
-with nothing attached rejects as `bridge/no-player`.
+with nothing attached rejects as `bridge/no-player`. The one
+exception is `{"type":"browserGate","sampleMs":2000}` (also
+`window.OpenTubeXBridge.browserGate({ sampleMs: 2000 })`): the
+phone-plus-player gate report below, which runs even with no player
+attached so a broken attach still reports. Its `passed` is always
+`false`, its verdict tops out at
+`live-playback-observed-manual-pending`, its SABR part is an offline
+mock labeled `countsAsLivePlayback: false`, and its six
+`manual:*` checks (tap play, seek, quality/captions,
+fullscreen/rotate, background/foreground, a real SABR video watched
+at least 60 seconds) are listed in `manualPending` for a human.
 
 ## Browser gate harness (`test-harness.html`)
 
 The mock tests above do not exercise a real browser. This gate is the
 phone-viewport plus player check the parent runs before the web build
 is called browser-verified. Preparing this page is not passing it:
-every checklist item on the page starts as **not run**, and only an
-actual run in a real browser (phone-sized viewport, for example
-360x740 or 390x844 with touch enabled, console open) changes that.
-Record the browser, viewport, date, and the page log with the result;
-a green Node test or a `curl` 200 is not a browser pass.
+automated items start as **not run**, human items start as
+**manual-pending**, and only an actual run in a real browser
+(phone-sized viewport, for example 360x740 or 390x844 with touch
+enabled, console open) changes the automated ones. The gate JSON
+(`window.__bridgeGate` on the harness page) always carries
+`"passed": false`, a `verdict` that tops out at
+`automated-observed-manual-pending`, and `manualPending` naming
+every human item still owed; no button, run-all, or console call
+flips `passed`, and the page refuses to mark a manual item itself.
+Only human evidence the parent records outside the page closes the
+gate. Record the browser, device or emulation (an emulated viewport
+is not a real phone; say which it was), viewport, date, and the page
+log with the result; a green Node test or a `curl` 200 is not a
+browser pass.
 
 ### Serve the dist and the harness from one origin
 
@@ -283,76 +302,143 @@ there):
 - Harness: `http://127.0.0.1:8765/rust/bridge/test-harness.html`
 - App dist: `http://127.0.0.1:8765/rust/crates/opentubex-web/dist/`
 
+Parent run, exact order (the harness page repeats this as its
+runbook):
+
+1. Set the phone viewport with touch and open the console before
+   running anything.
+2. On the harness page tap **Run automated gate checks**, then run
+   the extractor and bgutils buttons separately (outside run-all).
+   Copy the gate JSON on the page, or in that page's console:
+   `copy(JSON.stringify(window.__bridgeGate, null, 2))`. Confirm
+   `passed` is `false` and read `manualPending`; a full automated
+   count is not a gate pass.
+3. In the dist app at the same phone viewport, open a watch page,
+   let the player load, tap play, then in that page's console run
+   `await window.OpenTubeXBridge.browserGate({ sampleMs: 2000 })`
+   and copy the returned JSON whole. Running it on the harness page
+   instead proves nothing about the app. Its `passed` is also
+   always `false`.
+4. Do every `manual-pending` item by hand (checklist below),
+   screenshot where it says screenshot, and record each outcome
+   with the two JSON blocks.
+
 ### Checklist (what each item proves, and what it does not)
 
 Run top to bottom on the harness page; the checklist at its top tracks
-each item as not run / pass / FAIL with the log as evidence.
+each item as not run / manual-pending / pass / FAIL with the log as
+evidence. **Run automated gate checks** runs items 1-5 and 8 in
+order and judges item 9 last; items 6 and 7 are separate buttons;
+items 10-12 are human only and stay `manual-pending` in the JSON.
 
 1. **Check phone viewport + overflow.** Reports inner size, pixel
    ratio, touch points, `navigator.language(s)`, and whether the page
    scrolls sideways. Passes only at a phone width (<= 480 CSS px)
-   with no horizontal overflow. It checks this page, not the app:
-   the dist app itself still needs the manual screenshot pass below.
-2. **Check dist assets + locales.** HEADs `index.html`, `styles.css`,
-   `player-bridge.js`, `shaka-player.js`, `opentubex-web_bg.wasm`,
-   and `static/invidious-instances.json` in the dist, then fetches
-   `static/locales/en-US.yaml` and `static/locales/id.yaml` and
-   checks each carries a `Locale Name:` and real content. Reachable
+   with the single expected viewport meta, touch points, and no
+   horizontal overflow, so a narrow desktop window cannot earn it.
+   It checks this page, not the app.
+2. **Check dist assets + locales.** Fetches `dist/index.html`,
+   requires its single CSP meta (no wildcard script source) and
+   single viewport meta and no `<base>`, derives every local
+   reference the index names (fixed names on the no-Trunk path,
+   hashed names under Trunk; a reference outside `dist/` fails),
+   requires a referenced `.css`, `.js`, and `.wasm`, then HEADs
+   those plus `player-bridge.js`, `shaka-player.js`, and
+   `static/invidious-instances.json`, and fetches
+   `static/locales/en-US.yaml` and `static/locales/id.yaml`
+   (each must carry a `Locale Name:` and real content). Reachable
    files only; it does not prove the app boots or renders.
-3. **Real fetch: one Invidious search.** Picks the first CORS https
-   instance from the bundled `static/invidious-instances.json` and
-   GETs `/api/v1/search?q=lofi&type=video` cross-origin, reporting
-   HTTP status and result count. Instance down, CORS refusal, and
-   rate limits are recorded as FAIL with the exact answer, never
-   rounded up to a pass; if the bundled instance is dead, that is a
-   finding about the bundle, and the app's own instance fallback
-   still needs its manual check in the dist app.
-4. **Play public Shaka stream (muted).** Loads the shipped
-   `dist/shaka-player.js` through the bridge `createPlayer`, plays
-   the public Shaka demo DASH asset
+3. **Bundled instance list.** The same button fetches
+   `static/invidious-instances.json`, requires it to parse as a
+   non-empty list, and requires CORS https entries in it.
+4. **Real fetch: one Invidious search.** Picks the first CORS https
+   instance from the bundled list and GETs
+   `/api/v1/search?q=lofi&type=video` cross-origin, reporting HTTP
+   status and result count. Instance down, CORS refusal, and rate
+   limits are recorded as FAIL with the exact answer, never rounded
+   up to a pass; if the bundled instance is dead, that is a finding
+   about the bundle, and the app's own instance fallback still needs
+   its manual check in the dist app.
+5. **Play public Shaka stream (muted), then SABR mock.** The stream
+   check loads the shipped `dist/shaka-player.js` through the bridge
+   `createPlayer`, plays the public Shaka demo DASH asset
    (`https://storage.googleapis.com/shaka-demo-assets/angel-one/dash.mpd`)
    muted, and passes only when `currentTime` actually advances past
-   0.5s with variant tracks present. Proves Shaka + bridge + MSE in
-   that browser. Proves nothing about YouTube, SABR, or PO tokens.
-5. **Check SABR mock wiring.** Registers the bridge SABR manifest
-   parser and scheme plugin on a fake Shaka registry, forwards one
-   segment request to a mock callback (checking the
-   `X-Youtube-Client-Version` header and the returned bytes), checks
-   the parser rejects with `player/sabr-unsupported` instead of
-   inventing a manifest without a host delegate, and checks cleanup
-   unregisters both. Mock only: no network, no real SABR manifest,
-   segment, or token.
-6. **Run extractor + one real search.** Imports `./player-bridge.js`,
-   calls `createExtractor({ youtubeiUrl })` with the real
-   youtubei.js `18.3.0` from `https://esm.sh/youtubei.js@18.3.0/web`
-   (the web platform entry; a jsDelivr alternative,
+   0.5s with variant tracks present; the live `getState()`/tracks
+   JSON is shown on the page and in the gate JSON. Proves Shaka +
+   bridge + MSE in that browser; nothing about YouTube, SABR, or PO
+   tokens. The SABR mock registers the bridge manifest parser and
+   scheme plugin on a fake Shaka registry, forwards one segment
+   request to a mock callback (checking the
+   `X-Youtube-Client-Version` header and returned bytes), checks the
+   parser rejects with `player/sabr-unsupported` instead of
+   inventing a manifest without a host delegate, re-registers with a
+   mock manifest delegate plus a raw init/index document and checks
+   the `requestInitIndex` slices and the scheme plugin's `&init`
+   answer, and checks cleanup unregisters both. Mock only: no
+   network, no real SABR manifest, segment, or token.
+6. **Run extractor + one real search** (separate button). Imports
+   `./player-bridge.js`, calls `createExtractor({ youtubeiUrl })`
+   with the real youtubei.js `18.3.0` from
+   `https://esm.sh/youtubei.js@18.3.0/web` (a jsDelivr alternative,
    `https://cdn.jsdelivr.net/npm/youtubei.js@18.3.0/+esm`, is
-   selectable on the page to tell CDN failures from library
-   failures), then runs one real Innertube search through the bridge
-   handle. The session summary, the raw search payload summary, or
-   the error exactly as returned appear on the page and in the
-   console.
-7. **Check player error surface (no playback).** Calls
-   `createPlayer` with a deliberately missing shaka URL and checks
-   the rejection is a `BridgeError` with code
-   `player/library-missing`. The public-stream item above is the
-   playback evidence; this one only pins the error shape.
-8. **Check bgutils loads (no mint).** Imports the three bgutils-js
-   `4.0.3` subpaths `mintPoToken` expects
+   selectable to tell CDN failures from library failures), then runs
+   one real Innertube search; an empty payload is a FAIL, not a
+   pass. The session summary, raw payload summary, or the error
+   exactly as returned appear on the page and in the console.
+7. **Check bgutils loads (no mint)** (separate button). Imports the
+   three bgutils-js `4.0.3` subpaths `mintPoToken` expects
    (`https://esm.sh/bgutils-js@4.0.3/botguard`, `.../utils`,
    `.../webpo`) and reports whether `BotGuardClient`, `buildURL` /
    `GOOG_API_KEY`, and `WebPoMinter` are present. It does not run
    BotGuard or mint a token; minting needs the isolated session
    described above, which this page is not.
-9. **Manual, human only.** Open the dist app at the same phone
-   viewport, screenshot it, and check layout, tap targets, scrolling,
-   locale rendering, and one real in-app fetch (search/feed) plus
-   opening a video. The harness cannot check the app for you, and
-   this item stays "not run" on the page until a human records it.
+8. **Check player error surface (no playback).** Calls
+   `createPlayer` with a deliberately missing shaka URL and checks
+   the rejection is a `BridgeError` with code
+   `player/library-missing`. The public-stream item above is the
+   playback evidence; this one only pins the error shape.
+9. **Clean load.** Judged last by run-all, and only after the dist,
+   fetch, Shaka, and player-error checks actually ran (an empty
+   problem list before anything loaded is a FAIL, not a pass): no
+   CSP violations and no same-origin resource answering 4xx/5xx
+   while the gate ran, the deliberate missing-Shaka import excluded
+   by name.
+10. **Manual: dist app + console `browserGate`.** Open the dist app
+    at the same phone viewport, screenshot it, and check layout, tap
+    targets, scrolling, locale rendering, and one real in-app fetch
+    (search/feed) plus opening a video. On the watch page, tap
+    play, then run
+    `await window.OpenTubeXBridge.browserGate({ sampleMs: 2000 })`
+    in that page's console and copy the whole JSON. The harness
+    cannot check the app for you.
+11. **Manual: external route and `loadExternal`.** In the dist app
+    at phone width open
+    `#/external-media?url=<percent-encoded direct media or embed page URL>`
+    and confirm the external player actually mounts, the
+    original-page link is present, and nothing overflows
+    horizontally; screenshot it. Separately, the bridge
+    `loadExternal` command (external/embed URL sent from Rust
+    through `send`) is not exercised by this page or by the
+    Shaka/SABR checks; it stays `manual-pending` until a run
+    actually drives it through the bridge.
+12. **Manual: the six player items.** Tap play (video moves, audio
+    audible), seek forward/back, switch quality and captions,
+    fullscreen and rotate, background and return, and watch a real
+    YouTube video through SABR for at least 60 seconds noting any
+    `sabr:attestation-*` / `sabr:error` / player error event. These
+    mirror the `manual:*` checks in the console `browserGate`
+    report; the SABR mock proves none of them.
 
-Not covered by this gate at all: real YouTube/SABR playback, PO-token
-minting inside the app, the Tauri webview, and Android/iOS. Do not
-report those as verified from a green run here.
+Not covered by this gate at all: PO-token minting inside the app,
+the Tauri webview, and Android/iOS; proxy settings and proxied
+playback are likewise outside it, so no pass here says anything
+about a proxy. Real YouTube/SABR playback is covered only by the
+manual 60-second watch in item 12, never by the automated checks or
+the SABR mock. Do not report any of those as verified from a green
+automated run here, and never report the gate itself as passed from
+the JSON alone: `passed` is `false` by design until the parent
+records the manual evidence.
 
 Expected failure modes that say nothing about the bridge itself:
 YouTube rejecting cross-origin Innertube calls from a

@@ -18,17 +18,23 @@ on:
 permissions:
   contents: read
 
-# A newer push supersedes a queued or running run for the same
-# branch instead of lining up behind it. This matters most for
-# the macOS jobs (shell matrix, ios): macOS runners queue the
-# longest, and timeout-minutes only bounds execution once a job
-# starts, not time spent waiting for a runner. head_ref is only
-# set on pull_request events and ref_name is the branch on push,
-# so a PR run and a push run for the same branch share one group
-# and cancel each other instead of both queueing for macOS.
+# One run per branch at a time. head_ref is only set on
+# pull_request events and ref_name is the branch on push, so a
+# PR run and a push run for the same branch share one group
+# instead of both queueing for macOS. Pull request runs cancel
+# in progress: a newer commit makes the old result worthless.
+# Push runs do not: with batch pushes landing minutes apart,
+# cancel-in-progress cancelled the slow-queuing macOS jobs
+# (shell matrix, ios) on every push, so they never finished and
+# their status stayed unknown. A push run now runs to
+# completion; at most one newer run waits pending, and a
+# pending run replaced by an even newer push is cancelled
+# before it starts, which costs no runner minutes.
+# timeout-minutes only bounds execution once a job starts, not
+# time spent waiting for a runner.
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust:
@@ -62,8 +68,11 @@ jobs:
       - run: cargo fmt --all --check
         timeout-minutes: 5
       - run: cargo clippy --locked --all-targets -- -D warnings
+        timeout-minutes: 15
       - run: cargo test --locked
+        timeout-minutes: 15
       - run: cargo check --locked -p opentubex-web --target wasm32-unknown-unknown
+        timeout-minutes: 10
 
   # Real Trunk build of the Leptos renderer. The dist is uploaded so
   # the shell matrix below embeds the actual frontend instead of a
@@ -196,7 +205,7 @@ jobs:
   #                    dangerousInsecureTransportProtocol stays
   #                    unset.
   shell:
-    needs: web
+    needs: [rust, web]
     strategy:
       fail-fast: false
       matrix:
@@ -230,9 +239,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/shell/target
-          key: shell-cargo-${{ runner.os }}-${{ hashFiles('rust/shell/Cargo.lock') }}
-          restore-keys: shell-cargo-${{ runner.os }}-
+          key: shell-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock') }}
+          restore-keys: shell-cargo-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo fmt --manifest-path rust/shell/Cargo.toml --check
+        timeout-minutes: 5
       - name: Download real frontendDist from the web job
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -333,6 +343,7 @@ jobs:
       # so the android/ios jobs below do not assert it yet.
       - name: Verify opentubex:// scheme claim in bundle
         shell: bash
+        timeout-minutes: 5
         run: |
           node -e "const d=require('./rust/shell/tauri.conf.json').plugins['deep-link'];if(!d.desktop.schemes.includes('opentubex'))process.exit(1);if(!d.mobile.some(m=>m.scheme.includes('opentubex')))process.exit(1)"
           case "${{ runner.os }}" in
@@ -378,13 +389,14 @@ jobs:
   # Window::request_user_attention, which only exists in the
   # #[cfg(desktop)] impl) must stay cfg-gated in the shell or
   # the cargo check step fails with E0599 on mobile targets.
-  # The iOS job below is still continue-on-error on purpose and
-  # that is recorded here, not hidden: it has not been verified
-  # green yet, and an iOS runner cancelled while queued must not
-  # turn the whole run red for that known, tracked gap. Remove
-  # it once the job is green. Its step summary repeats that it
-  # is a probe, not a gate, so a green workflow run is never
-  # read as "iOS builds".
+  # The iOS job below is a hard gate on push too: no
+  # continue-on-error. It was a probe while queued macOS runs
+  # kept being cancelled by the next push; the concurrency
+  # group above now lets a push run finish, so an iOS failure
+  # here is a real signal and turns the run red instead of
+  # being recorded and ignored. It stays push-only to save
+  # scarce macOS runners on pull requests, which the status
+  # job at the end reports as skipped, not passed.
   #
   # tvOS has no Tauri target: Tauri's platform list is Windows,
   # macOS, Linux, iOS/iPadOS, and Android (checked against the
@@ -411,7 +423,7 @@ jobs:
   #     + APPLE_API_KEY_PATH for automatic management. The
   #     simulator build below needs none of it.
   android:
-    needs: web
+    needs: [rust, web]
     runs-on: ubuntu-latest
     # dtolnay below installs stable plus the Android target on
     # stable, but steps whose working directory is rust/shell
@@ -444,8 +456,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/shell/target
-          key: android-cargo-${{ hashFiles('rust/shell/Cargo.lock') }}
-          restore-keys: android-cargo-
+          key: android-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock') }}
+          restore-keys: android-cargo-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -475,6 +487,7 @@ jobs:
       # script fail later with a bare "No such file".
       - name: Point Android tooling at the runner SDK, NDK and JDK 17
         shell: bash
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           test -n "${ANDROID_HOME:-}"
@@ -559,20 +572,19 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   ios:
-    needs: web
-    # Push only, like ios.yml: this job is a continue-on-error
-    # probe, not a gate, so on pull requests it would only queue
-    # against the shell macOS leg for the same scarce runners.
+    needs: [rust, web]
+    # Push only, like ios.yml: on pull requests this job would
+    # only queue against the shell macOS leg for the same scarce
+    # runners. Skipped on a PR is reported as skipped by the
+    # status job, never as passed. On push it is a hard gate.
     if: github.event_name == 'push'
-    continue-on-error: true
     runs-on: macos-latest
     env:
       # Same as android: rust/rust-toolchain.toml pins 1.85 for the
       # workspace crates, but shell deps need newer rustc.
       RUSTUP_TOOLCHAIN: stable
-    # Shorter than android on purpose: this job is a probe while
-    # the shell has no mobile library (see above), and a hung
-    # macOS job holds a scarce runner. Queue time is bounded by
+    # Shorter than android on purpose: a hung macOS job holds a
+    # scarce runner. Queue time is bounded by
     # the workflow concurrency group, not by this timeout; the
     # per-step timeouts below release the runner sooner when a
     # single step hangs, and the cargo cache (registry plus
@@ -590,8 +602,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/shell/target
-          key: ios-cargo-${{ hashFiles('rust/shell/Cargo.lock') }}
-          restore-keys: ios-cargo-
+          key: ios-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock') }}
+          restore-keys: ios-cargo-${{ runner.os }}-${{ runner.arch }}-
       - name: Download real frontendDist from the web job
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -653,9 +665,8 @@ jobs:
         run: |
           cargo tauri ios init
           cargo tauri ios build --debug --target aarch64-sim --no-sign
-      # error, not warn: inside this probe a build that produced
-      # no .app must still fail the job, or the probe proves
-      # nothing even when it runs.
+      # error, not warn: a build that produced no .app must fail
+      # the job, or a green run proves nothing.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: opentubex-shell-ios-simulator
@@ -667,7 +678,7 @@ jobs:
         run: |
           {
             echo "## iOS (Tauri)"
-            echo "Probe only: this job is continue-on-error and push-only, so a green workflow does not mean iOS builds."
+            echo "Hard gate on push, skipped on pull requests: a green push run means this simulator build passed; a green PR run says nothing about iOS."
             echo "When it runs: cargo check for aarch64-apple-ios plus an unsigned simulator build (aarch64-sim, --no-sign)."
             echo "Not covered: device build, signing, IPA, TestFlight/App Store, simulator or device run."
           } >> "$GITHUB_STEP_SUMMARY"
@@ -705,3 +716,61 @@ jobs:
             echo "The native Swift app in tvos/ remains the only tvOS build; its tests run in tvos.yml, not here."
             echo "This job is a check that those facts stay true. It is not tvOS coverage."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # One place that states what actually ran. Needs every job
+  # above and runs even when some failed (!cancelled() keeps it
+  # from running after a manual/concurrency cancellation, where
+  # the run is already marked cancelled). It fails if any job
+  # failed or was cancelled, or was skipped for any reason other
+  # than iOS on a pull request, so a green status job can be
+  # trusted as the single required check. It adds no coverage of
+  # its own and never turns a red job green.
+  status:
+    needs: [rust, web, shell, android, ios, tvos]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RUST_RESULT: ${{ needs.rust.result }}
+      WEB_RESULT: ${{ needs.web.result }}
+      SHELL_RESULT: ${{ needs.shell.result }}
+      ANDROID_RESULT: ${{ needs.android.result }}
+      IOS_RESULT: ${{ needs.ios.result }}
+      TVOS_RESULT: ${{ needs.tvos.result }}
+      EVENT_NAME: ${{ github.event_name }}
+    steps:
+      - name: Summarize job results and fail on any gap
+        shell: bash
+        run: |
+          set -uo pipefail
+          fail=0
+          {
+            echo "## Rust workflow status"
+            echo "| Job | Result |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          check() {
+            echo "| $1 | $2 |" >> "$GITHUB_STEP_SUMMARY"
+            case "$2" in
+              success) ;;
+              skipped)
+                if [ "$1" = "ios" ] && [ "$EVENT_NAME" != "push" ]; then
+                  echo "ios skipped on $EVENT_NAME: expected, not iOS coverage" >> "$GITHUB_STEP_SUMMARY"
+                else
+                  echo "::error::$1 was skipped"
+                  fail=1
+                fi
+                ;;
+              *)
+                echo "::error::$1 result: $2"
+                fail=1
+                ;;
+            esac
+          }
+          check rust "$RUST_RESULT"
+          check web "$WEB_RESULT"
+          check shell "$SHELL_RESULT"
+          check android "$ANDROID_RESULT"
+          check ios "$IOS_RESULT"
+          check tvos "$TVOS_RESULT"
+          exit "$fail"

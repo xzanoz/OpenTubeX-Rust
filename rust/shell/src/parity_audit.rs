@@ -500,7 +500,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// (lib.rs build_main_window, config create flag off).
 pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P0", "Tray, dock, and taskbar media controls",
-     "tray_set_background_refresh/tray_cancel_closing registered in rust/shell/src/lib.rs generate_handler but no invoke in rust/crates/opentubex-web/src, so background-refresh tray retention and cancel-closing never fire."),
+     "tray_set_background_refresh now invoked by renderer feed fetch transitions (app.rs refcount); tray_cancel_closing still has no renderer invoke, so cancel-closing never fires."),
     ("P1", "Session, permissions, proxy, and request hooks",
      "macOS proxy starts direct with a log line: macos-proxy feature absent from rust/shell/Cargo.toml (lib.rs build_main_window cfg branch); proxy_enable/disable cannot retarget open windows (creation-time proxy_url only)."),
     ("P1", "Deep links (opentubex://)",

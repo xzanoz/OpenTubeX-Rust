@@ -9,6 +9,7 @@ pub mod http;
 pub mod innertube;
 pub mod invidious;
 pub mod rss;
+pub mod rumble_text;
 pub mod sabr;
 pub mod sponsorblock;
 pub mod ump;

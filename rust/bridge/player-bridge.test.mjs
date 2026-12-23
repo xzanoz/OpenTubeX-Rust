@@ -834,6 +834,57 @@ test('loadSabr: data URI manifest, host setup, cleanup lifecycle', async () => {
   })
 })
 
+// Superseded SABR loads must not tear the newer stream down: Shaka
+// aborts the interrupted player.load, and that late rejection used to
+// run teardownCurrentStream() against the registration the newer
+// loadSabr had just made (scheme unregistered mid-playback). The same
+// ordering hole let a slow legacy sabrSetup resume after a plain load
+// and load SABR over it. Mock Shaka only; no playback is proven.
+test('loadSabr: superseded load cannot unregister or override the newer stream', async () => {
+  const manifest = {
+    scheme: 'sabr0', duration: 60,
+    formats: [{ itag: 248, mimeType: 'video/webm', bitrate: 2500000 }],
+    captions: []
+  }
+  const sabrData = { scheme: 'sabr0', url: 'https://example.invalid/sabr' }
+  await withMockPlayer({}, async ({ player, calls }) => {
+    let rejectFirstLoad
+    let loads = 0
+    calls.lastPlayer.load = () => ++loads === 1
+      ? new Promise((_resolve, reject) => { rejectFirstLoad = reject })
+      : Promise.resolve()
+    const first = player.loadSabr(manifest, { sabrData })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await player.loadSabr(manifest, { sabrData })
+    assert.ok(calls.schemes.has('sabr0'))
+    const unregisteredBefore = calls.unregistered.length
+    rejectFirstLoad(new Error('OPERATION_ABORTED'))
+    await rejectsWithCode(first, 'player/operation-failed')
+    assert.ok(calls.schemes.has('sabr0'), 'newer scheme still registered')
+    assert.ok(calls.parsers.has(SABR_MANIFEST_MIME_TYPE), 'newer parser still registered')
+    assert.equal(calls.unregistered.length, unregisteredBefore)
+    await player.destroy()
+  })
+
+  // Slow legacy setup superseded by a plain load: its cleanup runs,
+  // it rejects, and it never reaches player.load.
+  let releaseSetup
+  const cleanups = []
+  await withMockPlayer({}, async ({ player, calls }) => {
+    const stale = player.loadSabr(manifest, { sabrData })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await player.load('https://example.invalid/m.mpd')
+    releaseSetup({ cleanup: () => cleanups.push('stale') })
+    await rejectsWithCode(stale, 'player/operation-failed')
+    assert.deepEqual(cleanups, ['stale'])
+    assert.deepEqual(calls.load.map(([url]) => url),
+      ['https://example.invalid/m.mpd'])
+    await player.destroy()
+  }, {
+    sabrSetup: () => new Promise(resolve => { releaseSetup = resolve })
+  })
+})
+
 // Bridge-hosted SABR: without a legacy sabrSetup the bridge registers
 // the manifest parser and segment scheme itself, forwards segment
 // requests to the host/Rust callback with the bridge config's

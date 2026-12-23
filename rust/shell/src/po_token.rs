@@ -33,8 +33,23 @@
 //! without printing or storing it, and only refreshes the
 //! attestation. A failed timer re-mint retries on a bounded
 //! backoff (30s, 60s, 120s, then gives up until the next
-//! generate); an explicit discard cancels the timer, and a
+//! generate); any discard cancels the timer and drops those
+//! arguments, so a stale or pending attestation can never
+//! resurrect itself under the old proxy (only a backoff retry
+//! already in flight survives the expiry discard), and a
 //! generate the caller saw fail arms no hidden retry.
+//!
+//! Result handling never trusts the webview slot blindly: each
+//! mint carries a generation id the poll must match, so a stale
+//! result from an earlier mint cannot satisfy a later request,
+//! a synchronous bridge throw settles as an error instead of a
+//! 30-second timeout, and the slot is cleared once read so the
+//! token does not sit in the live attestation window. Errors
+//! never echo a proxy or module URL (either can carry a
+//! password), and the token-bearing types have no `Debug` that
+//! prints their contents. A panicking job is caught, answered
+//! with an error, and the worker keeps serving the queue
+//! instead of leaving every caller waiting forever.
 //!
 //! Isolation, mirroring the Electron partition: a hidden,
 //! unfocusable window on the core data URL, `incognito(true)`, a
@@ -86,6 +101,12 @@ const REMINT_MIN_LIFETIME_MS: i64 = 30_000;
 /// Timer re-mint failures retried before giving up until the
 /// next generate arms the timer again.
 const REMINT_MAX_FAILURES: u32 = 3;
+/// Longest attestation lifetime the host trusts from the bridge.
+/// A bogus or hostile `validForSecs` must not keep one
+/// attestation (and its window) alive effectively forever; a
+/// day is far beyond a real integrity token, and expiring early
+/// only costs one more BotGuard run.
+const MAX_VALID_FOR_SECS: f64 = 86_400.0;
 /// How long a fresh minting window gets to load the bridge
 /// initialization script before the mint script is evaluated.
 /// Evaluating first would throw on the missing `__poBridge`
@@ -171,8 +192,10 @@ enum Job {
 
 /// A validated generate request. Values stay plain JSON and are
 /// re-serialized into the mint script, so nothing from the
-/// renderer runs as code in the isolated window.
-#[derive(Debug, Clone)]
+/// renderer runs as code in the isolated window. No `Debug`:
+/// the context and attestation data carry session identifiers
+/// that must not reach a log or panic message.
+#[derive(Clone)]
 struct GenerateArgs {
     video_id: String,
     context: Value,
@@ -184,8 +207,9 @@ struct GenerateArgs {
 
 /// The live attestation the worker reuses: the proxy it was made
 /// under and when it expires. The window itself is looked up by
-/// label, so a window closed elsewhere reads as not open.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// label, so a window closed elsewhere reads as not open. No
+/// `Debug`: the proxy URL can carry a password.
+#[derive(Clone, PartialEq, Eq)]
 struct Attestation {
     proxy_url: Option<String>,
     started_at_ms: i64,
@@ -262,6 +286,21 @@ fn remint_retry(failures: u32, now_ms: i64) -> Option<Remint> {
     })
 }
 
+/// What survives the expiry discard: only a backoff retry that
+/// already failed once, with the arguments it retries from. A
+/// first firing missed past expiry, and a retry whose arguments
+/// are gone, die with the attestation instead of re-minting
+/// from stale arguments.
+fn preserved_retry(
+    remint: Option<Remint>,
+    last_args: Option<GenerateArgs>,
+) -> (Option<Remint>, Option<GenerateArgs>) {
+    match (remint, last_args) {
+        (Some(remint), Some(args)) if remint.failures > 0 => (Some(remint), Some(args)),
+        _ => (None, None),
+    }
+}
+
 /// Delay until the worker must wake on its own: whichever comes
 /// first, the timer re-mint or releasing an expired attestation
 /// even if no other video needs a token (the source's expiry
@@ -324,27 +363,41 @@ fn now_ms() -> i64 {
 
 /// Only the initial blank/data page may load; BotGuard needs
 /// fetches, not navigation, and nothing in that window may wander
-/// to a real site with the session.
+/// to a real site with the session. The data page must be the
+/// exact core page (in either its written or URL-canonical
+/// form), not any `data:text/html` document a script in the
+/// window tries to navigate to.
 fn navigation_allowed(url: &str) -> bool {
-    url == "about:blank" || url.starts_with("data:text/html")
+    url == "about:blank"
+        || url == policy::VIEW_DATA_URL
+        || tauri::Url::parse(policy::VIEW_DATA_URL).is_ok_and(|parsed| parsed.as_str() == url)
 }
 
 /// Tauri's `proxy_url` accepts `http://` and `socks5://` only,
 /// narrower than Electron's proxy rules; anything else is refused
 /// here instead of silently minting over the wrong route, which
-/// would attest the wrong IP.
+/// would attest the wrong IP. The URL is canonicalized so the
+/// attestation's proxy comparison is not fooled by spelling
+/// (`http://host:8080` vs `http://host:8080/`), a path, query,
+/// or fragment is refused instead of silently ignored, and no
+/// error echoes the URL: it can carry a proxy password.
 fn validate_proxy(proxy_url: Option<String>) -> Result<Option<String>, String> {
     let Some(proxy_url) = proxy_url.filter(|url| !url.trim().is_empty()) else {
         return Ok(None);
     };
     let parsed = tauri::Url::parse(proxy_url.trim())
-        .map_err(|_| format!("invalid PO token proxy URL: {proxy_url:?}"))?;
+        .map_err(|_| "invalid PO token proxy URL".to_string())?;
     if !matches!(parsed.scheme(), "http" | "socks5") {
-        return Err(format!(
-            "PO token proxy must be http:// or socks5://: {proxy_url:?}"
-        ));
+        return Err("PO token proxy must be http:// or socks5://".to_string());
     }
-    Ok(Some(proxy_url.trim().to_string()))
+    if parsed.host_str().is_none()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        return Err("PO token proxy URL must be scheme://host[:port]".to_string());
+    }
+    Ok(Some(parsed.to_string()))
 }
 
 fn require_object(value: &Value, name: &str) -> Result<(), String> {
@@ -405,8 +458,10 @@ fn validate_bgutils_urls(urls: &Value) -> Result<Value, String> {
             .map(str::trim)
             .filter(|url| !url.is_empty())
             .ok_or_else(|| format!("bgutilsUrls.{key} must be a non-empty string"))?;
-        let parsed = tauri::Url::parse(raw)
-            .map_err(|_| format!("bgutilsUrls.{key} must be a valid URL: {raw:?}"))?;
+        // Errors never echo the URL: a refused one can carry a
+        // password, and it must not ride back to the renderer.
+        let parsed =
+            tauri::Url::parse(raw).map_err(|_| format!("bgutilsUrls.{key} must be a valid URL"))?;
         let local = matches!(parsed.scheme(), "tauri" | "asset")
             || parsed.host_str() == Some("tauri.localhost");
         if !(parsed.scheme() == "https" || local)
@@ -415,7 +470,7 @@ fn validate_bgutils_urls(urls: &Value) -> Result<Value, String> {
             || (parsed.scheme() == "https" && parsed.host_str().is_none())
         {
             return Err(format!(
-                "bgutilsUrls.{key} must be an https:// or app-local URL: {raw:?}"
+                "bgutilsUrls.{key} must be an https:// or app-local URL"
             ));
         }
         validated.insert(key.to_string(), Value::String(raw.to_string()));
@@ -469,8 +524,14 @@ fn bridge_script() -> String {
 
 /// Script that starts a full BotGuard mint and stores the outcome
 /// on `window.__poTokenResult` for the worker to poll. Arguments
-/// cross as one re-serialized JSON value.
-fn generate_script(args: &GenerateArgs) -> String {
+/// cross as one re-serialized JSON value. Every result carries
+/// the mint's generation `id`, so the poll can tell this mint's
+/// outcome from a stale slot an earlier mint left behind, and
+/// the call goes through `Promise.resolve().then(...)` so a
+/// synchronous throw (a missing bridge, say) settles as an
+/// error result instead of leaving the slot pending until the
+/// generate timeout.
+fn generate_script(args: &GenerateArgs, id: u64) -> String {
     let payload = serde_json::json!({
         "bgutilsUrls": args.bgutils_urls,
         "videoId": args.video_id,
@@ -479,33 +540,36 @@ fn generate_script(args: &GenerateArgs) -> String {
         "ytConfig": args.yt_config,
     });
     format!(
-        "window.__poTokenResult={{status:'pending'}};\
-         window.__poBridge.mintPoToken({payload})\
+        "window.__poTokenResult={{status:'pending',id:{id}}};\
+         Promise.resolve()\
+         .then(function(){{return window.__poBridge.mintPoToken({payload});}})\
          .then(function(token){{window.__poTokenResult=\
-         {{status:'ok',token:token,\
+         {{status:'ok',id:{id},token:token,\
          validForSecs:window.__poBridge.poTokenValidForSecs()}};}})\
          .catch(function(error){{window.__poTokenResult=\
-         {{status:'error',code:(error&&error.code)||null,\
+         {{status:'error',id:{id},code:(error&&error.code)||null,\
          message:String((error&&error.message)||error)}};}});"
     )
 }
 
-/// Script that mints from the live attestation, same result slot.
-fn mint_from_attestation_script(video_id: &str) -> String {
+/// Script that mints from the live attestation, same result slot
+/// and generation-id discipline.
+fn mint_from_attestation_script(video_id: &str, id: u64) -> String {
     let video_id = serde_json::to_string(video_id).unwrap_or_else(|_| "\"\"".to_string());
     format!(
-        "window.__poTokenResult={{status:'pending'}};\
-         window.__poBridge.mintFromAttestation({video_id})\
+        "window.__poTokenResult={{status:'pending',id:{id}}};\
+         Promise.resolve()\
+         .then(function(){{return window.__poBridge.mintFromAttestation({video_id});}})\
          .then(function(token){{window.__poTokenResult=\
-         {{status:'ok',token:token}};}})\
+         {{status:'ok',id:{id},token:token}};}})\
          .catch(function(error){{window.__poTokenResult=\
-         {{status:'error',code:(error&&error.code)||null,\
+         {{status:'error',id:{id},code:(error&&error.code)||null,\
          message:String((error&&error.message)||error)}};}});"
     )
 }
 
 /// One poll of the result slot.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum MintPoll {
     Pending,
     /// Token is `None` when the bridge had no attestation.
@@ -516,11 +580,34 @@ enum MintPoll {
     Failed(String),
 }
 
+/// The token itself is never printed, even in a test failure or
+/// a panic message.
+impl std::fmt::Debug for MintPoll {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MintPoll::Pending => f.write_str("Pending"),
+            MintPoll::Done {
+                token,
+                valid_for_secs,
+            } => f
+                .debug_struct("Done")
+                .field("token", &token.as_ref().map(|_| "<redacted>"))
+                .field("valid_for_secs", valid_for_secs)
+                .finish(),
+            MintPoll::Failed(message) => f.debug_tuple("Failed").field(message).finish(),
+        }
+    }
+}
+
 /// Parses what `eval_with_callback` hands back for
 /// `JSON.stringify(window.__poTokenResult||null)`: the result is
 /// JSON-serialized once by the webview, so a string payload is
-/// parsed again; a direct object is accepted as-is.
-fn parse_mint_result(raw: &str) -> MintPoll {
+/// parsed again; a direct object is accepted as-is. A result
+/// whose generation id is not `expected_id` is a stale slot
+/// from another mint and reads as pending, never as this
+/// mint's token. An empty token is no token, and the lifetime
+/// is capped at [`MAX_VALID_FOR_SECS`].
+fn parse_mint_result(raw: &str, expected_id: u64) -> MintPoll {
     let outer: Value = match serde_json::from_str(raw) {
         Ok(value) => value,
         Err(_) => return MintPoll::Pending,
@@ -532,16 +619,21 @@ fn parse_mint_result(raw: &str) -> MintPoll {
         },
         other => other.clone(),
     };
+    if value.get("id").and_then(Value::as_u64) != Some(expected_id) {
+        return MintPoll::Pending;
+    }
     match value.get("status").and_then(Value::as_str) {
         Some("ok") => MintPoll::Done {
             token: value
                 .get("token")
                 .and_then(Value::as_str)
+                .filter(|token| !token.trim().is_empty())
                 .map(str::to_string),
             valid_for_secs: value
                 .get("validForSecs")
                 .and_then(Value::as_f64)
                 .filter(|secs| secs.is_finite() && *secs >= 0.0)
+                .map(|secs| secs.min(MAX_VALID_FOR_SECS))
                 .unwrap_or(0.0),
         },
         Some("error") => {
@@ -559,6 +651,39 @@ fn parse_mint_result(raw: &str) -> MintPoll {
     }
 }
 
+/// A clone of a job's reply channel, kept outside the job so a
+/// panicking job can still be answered with an error instead of
+/// leaving its caller waiting on a reply that never comes.
+enum Reply {
+    Generate(Sender<Result<String, String>>),
+    Mint(Sender<Result<Option<String>, String>>),
+    Discard(Sender<Result<(), String>>),
+}
+
+impl Reply {
+    fn send_error(self, message: String) {
+        match self {
+            Reply::Generate(reply) => {
+                let _ = reply.send(Err(message));
+            }
+            Reply::Mint(reply) => {
+                let _ = reply.send(Err(message));
+            }
+            Reply::Discard(reply) => {
+                let _ = reply.send(Err(message));
+            }
+        }
+    }
+}
+
+fn job_reply(job: &Job) -> Reply {
+    match job {
+        Job::Generate { reply, .. } => Reply::Generate(reply.clone()),
+        Job::MintFromAttestation { reply, .. } => Reply::Mint(reply.clone()),
+        Job::Discard { reply } => Reply::Discard(reply.clone()),
+    }
+}
+
 /// The queue owner. Runs jobs one at a time, wakes at attestation
 /// expiry to release the window, and keeps the shared `attested`
 /// flag in step with the attestation it holds.
@@ -570,24 +695,34 @@ fn worker(app: tauri::AppHandle, receiver: Receiver<Job>, attested: Arc<AtomicBo
         attestation: None,
         last_args: None,
         remint: None,
+        next_mint_id: 0,
     };
     loop {
         let job = match wake_delay_ms(host.attestation.as_ref(), host.remint.as_ref(), now_ms()) {
             Some(delay) => match receiver.recv_timeout(Duration::from_millis(delay as u64)) {
                 Ok(job) => job,
                 Err(RecvTimeoutError::Timeout) => {
-                    match wake_action(host.attestation.as_ref(), host.remint.as_ref(), now_ms()) {
-                        WakeAction::Remint => host.timer_remint(),
-                        WakeAction::DiscardExpired => {
-                            // A missed first firing dies with its
-                            // attestation; a backoff retry survives.
-                            if host.remint.is_some_and(|remint| remint.failures == 0) {
-                                host.remint = None;
-                                host.last_args = None;
+                    // A panicking timer wake must not kill the
+                    // queue: drop the attestation and keep serving.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        match wake_action(host.attestation.as_ref(), host.remint.as_ref(), now_ms())
+                        {
+                            WakeAction::Remint => host.timer_remint(),
+                            WakeAction::DiscardExpired => {
+                                // A missed first firing dies with
+                                // its attestation; a backoff retry
+                                // survives the discard.
+                                let (remint, last_args) =
+                                    preserved_retry(host.remint.take(), host.last_args.take());
+                                host.discard();
+                                host.remint = remint;
+                                host.last_args = last_args;
                             }
-                            host.discard();
+                            WakeAction::Wait => {}
                         }
-                        WakeAction::Wait => {}
+                    }));
+                    if outcome.is_err() {
+                        host.discard();
                     }
                     continue;
                 }
@@ -598,7 +733,8 @@ fn worker(app: tauri::AppHandle, receiver: Receiver<Job>, attested: Arc<AtomicBo
                 Err(_) => break,
             },
         };
-        match job {
+        let reply = job_reply(&job);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
             Job::Generate { args, reply } => {
                 let _ = reply.send(host.generate(&args));
             }
@@ -614,11 +750,16 @@ fn worker(app: tauri::AppHandle, receiver: Receiver<Job>, attested: Arc<AtomicBo
             Job::Discard { reply } => {
                 // An explicit discard (proxy/IP change) also
                 // cancels the timer: its arguments are stale.
-                host.remint = None;
-                host.last_args = None;
                 host.discard();
                 let _ = reply.send(Ok(()));
             }
+        }));
+        if outcome.is_err() {
+            // The host may be mid-mint; start from nothing and
+            // answer honestly instead of hanging the caller and
+            // every job queued behind it.
+            host.discard();
+            reply.send_error("PO token worker recovered from an internal error".to_string());
         }
     }
 }
@@ -632,6 +773,9 @@ struct Host {
     /// the timer can re-attest; cleared with the timer.
     last_args: Option<GenerateArgs>,
     remint: Option<Remint>,
+    /// Generation id of the last mint script evaluated; the poll
+    /// only accepts a result carrying the id it issued.
+    next_mint_id: u64,
 }
 
 impl Host {
@@ -685,21 +829,20 @@ impl Host {
         // The error is dropped with the token: nothing from a
         // background run is printed, and the next generate
         // reports its own failure to its caller.
+        // `attest` discards first, which cancels the timer and
+        // drops the kept arguments; restore them only while a
+        // timer (first firing or backoff retry) is armed again.
         match self.attest(&args) {
-            Ok(_token) => match &self.attestation {
-                Some(attestation) => {
-                    self.remint = arm_remint(attestation, now_ms());
-                    if self.remint.is_none() {
-                        self.last_args = None;
-                    }
-                }
-                None => self.last_args = None,
-            },
+            Ok(_token) => {
+                self.remint = self
+                    .attestation
+                    .as_ref()
+                    .and_then(|attestation| arm_remint(attestation, now_ms()));
+                self.last_args = self.remint.map(|_| args);
+            }
             Err(_) => {
                 self.remint = remint_retry(remint.failures, now_ms());
-                if self.remint.is_none() {
-                    self.last_args = None;
-                }
+                self.last_args = self.remint.map(|_| args);
             }
         }
     }
@@ -751,28 +894,46 @@ impl Host {
                 self.discard();
                 None
             }
-            MintPlan::Mint => match self.eval_mint(&mint_from_attestation_script(video_id)) {
-                Ok(MintPoll::Done { token, .. }) => {
-                    if token.is_none() {
-                        self.discard();
+            MintPlan::Mint => {
+                let id = self.next_id();
+                match self.eval_mint(&mint_from_attestation_script(video_id, id), id) {
+                    Ok(MintPoll::Done { token, .. }) => {
+                        if token.is_none() {
+                            self.discard();
+                        }
+                        token
                     }
-                    token
+                    _ => {
+                        self.discard();
+                        None
+                    }
                 }
-                _ => {
-                    self.discard();
-                    None
-                }
-            },
+            }
         }
+    }
+
+    /// Next mint generation id; never zero, so a slot without an
+    /// id can never match.
+    fn next_id(&mut self) -> u64 {
+        self.next_mint_id = self.next_mint_id.wrapping_add(1).max(1);
+        self.next_mint_id
     }
 
     /// Drops the attestation and its window, clearing the session
     /// so the next run starts from nothing, as `cleanupSession`
-    /// did. Best-effort: a failed clear only means the next
-    /// attestation reuses some session data, and the data
-    /// directory removal below is retried before the next build.
+    /// did. Also cancels the timer re-mint and drops its kept
+    /// arguments, whichever path discarded: a stale, pending, or
+    /// failed attestation must not resurrect itself later under
+    /// the old proxy and context. Callers that re-arm (generate,
+    /// the timer itself, the expiry backoff) restore what they
+    /// still need after discarding. Best-effort: a failed clear
+    /// only means the next attestation reuses some session data,
+    /// and the data directory removal below is retried before
+    /// the next build.
     fn discard(&mut self) {
         self.attestation = None;
+        self.remint = None;
+        self.last_args = None;
         self.attested.store(false, Ordering::Relaxed);
         clear_and_close(&self.app);
     }
@@ -835,10 +996,11 @@ impl Host {
         // The attestation's lifetime starts during the run, so
         // count it from before the mint script is evaluated.
         let started_at = now_ms();
+        let id = self.next_id();
         let outcome = window
-            .eval(generate_script(args))
+            .eval(generate_script(args, id))
             .map_err(|e| e.to_string())
-            .and_then(|()| self.poll_result());
+            .and_then(|()| self.poll_result(id));
         match outcome {
             Ok(MintPoll::Done {
                 token: Some(token),
@@ -911,17 +1073,22 @@ impl Host {
     /// Evaluates a mint script in the live window and polls its
     /// result slot until it settles or the generation timeout
     /// passes; bgutils-js can leave a snapshot pending forever.
-    fn eval_mint(&self, script: &str) -> Result<MintPoll, String> {
+    fn eval_mint(&self, script: &str, id: u64) -> Result<MintPoll, String> {
         use tauri::Manager;
         let window = self
             .app
             .get_webview_window(WINDOW_LABEL)
             .ok_or_else(|| "PO token window is gone".to_string())?;
         window.eval(script).map_err(|e| e.to_string())?;
-        self.poll_result()
+        self.poll_result(id)
     }
 
-    fn poll_result(&self) -> Result<MintPoll, String> {
+    /// Polls for the result of mint generation `id` only. Once
+    /// the outcome is read (or the timeout passes) the slot is
+    /// cleared, so the token does not stay readable in a window
+    /// whose attestation lives on; a late completion writes its
+    /// old id, which the next mint's poll ignores.
+    fn poll_result(&self, id: u64) -> Result<MintPoll, String> {
         use tauri::Manager;
         let deadline =
             std::time::Instant::now() + Duration::from_millis(policy::GENERATE_TIMEOUT_MS);
@@ -940,12 +1107,16 @@ impl Host {
                 )
                 .map_err(|e| e.to_string())?;
             if let Ok(raw) = receiver.recv_timeout(POLL_INTERVAL) {
-                match parse_mint_result(&raw) {
+                match parse_mint_result(&raw, id) {
                     MintPoll::Pending => {}
-                    settled => return Ok(settled),
+                    settled => {
+                        let _ = window.eval("window.__poTokenResult=null");
+                        return Ok(settled);
+                    }
                 }
             }
             if std::time::Instant::now() >= deadline {
+                let _ = window.eval("window.__poTokenResult=null");
                 return Ok(MintPoll::Pending);
             }
             std::thread::sleep(POLL_INTERVAL);
@@ -1236,6 +1407,15 @@ mod tests {
     fn navigation_stays_on_the_blank_page() {
         assert!(navigation_allowed("about:blank"));
         assert!(navigation_allowed(policy::VIEW_DATA_URL));
+        // The URL-canonical spelling of the same page is allowed.
+        let canonical = tauri::Url::parse(policy::VIEW_DATA_URL)
+            .expect("core data URL parses")
+            .to_string();
+        assert!(navigation_allowed(&canonical));
+        // Any other data document is not the initial page.
+        assert!(!navigation_allowed(
+            "data:text/html,<script>evil()</script>"
+        ));
         assert!(!navigation_allowed("https://www.youtube.com/"));
         assert!(!navigation_allowed("https://example.invalid/"));
         assert!(!navigation_allowed("file:///etc/passwd"));
@@ -1245,16 +1425,49 @@ mod tests {
     fn proxy_must_be_http_or_socks5() {
         assert_eq!(validate_proxy(None), Ok(None));
         assert_eq!(validate_proxy(Some("  ".to_string())), Ok(None));
+        // Canonicalized, so spelling cannot fake a proxy change
+        // or hide a real one from the attestation comparison.
         assert_eq!(
             validate_proxy(Some("http://127.0.0.1:8080".to_string())),
-            Ok(Some("http://127.0.0.1:8080".to_string()))
+            validate_proxy(Some(" http://127.0.0.1:8080/ ".to_string()))
         );
-        assert_eq!(
-            validate_proxy(Some("socks5://127.0.0.1:1080".to_string())),
-            Ok(Some("socks5://127.0.0.1:1080".to_string()))
-        );
+        assert!(validate_proxy(Some("socks5://127.0.0.1:1080".to_string())).is_ok());
         assert!(validate_proxy(Some("https://127.0.0.1:8080".to_string())).is_err());
         assert!(validate_proxy(Some("not a url".to_string())).is_err());
+        // A path, query, or fragment would be silently ignored by
+        // the webview; refuse it instead of minting over a route
+        // the caller did not describe.
+        assert!(validate_proxy(Some("http://127.0.0.1:8080/path".to_string())).is_err());
+        assert!(validate_proxy(Some("http://127.0.0.1:8080/?x=1".to_string())).is_err());
+        assert!(validate_proxy(Some("socks5://127.0.0.1:1080#x".to_string())).is_err());
+        // Errors never echo the URL: it can carry a password.
+        let error = validate_proxy(Some("https://user:secret@127.0.0.1:8080".to_string()))
+            .expect_err("https proxy refused");
+        assert!(!error.contains("secret"), "{error}");
+    }
+
+    #[test]
+    fn expiry_discard_keeps_only_a_backoff_retry() {
+        let first = Remint {
+            due_at_ms: 1_200,
+            failures: 0,
+        };
+        let retry = Remint {
+            due_at_ms: 1_200,
+            failures: 1,
+        };
+        // A first firing missed past expiry dies with its
+        // attestation; a backoff retry keeps its arguments.
+        let (remint, args) = preserved_retry(Some(first), Some(valid_args()));
+        assert_eq!(remint, None);
+        assert!(args.is_none());
+        let (remint, args) = preserved_retry(Some(retry), Some(valid_args()));
+        assert_eq!(remint, Some(retry));
+        assert!(args.is_some());
+        // A retry without arguments cannot re-mint from nothing.
+        let (remint, args) = preserved_retry(Some(retry), None);
+        assert_eq!(remint, None);
+        assert!(args.is_none());
     }
 
     #[test]
@@ -1328,6 +1541,10 @@ mod tests {
             assert!(validate_bgutils_urls(&urls(bad)).is_err(), "{bad}");
         }
         assert!(validate_bgutils_urls(&serde_json::json!([])).is_err());
+        // The refusal never echoes the credential-bearing URL.
+        let error = validate_bgutils_urls(&urls("https://user:secret@example.invalid/b.js"))
+            .expect_err("credential URL refused");
+        assert!(!error.contains("secret"), "{error}");
     }
 
     #[test]
@@ -1369,34 +1586,61 @@ mod tests {
     fn mint_scripts_reserialize_arguments() {
         let mut args = valid_args();
         args.video_id = "x\";evil();//".to_string();
-        let script = generate_script(&args);
+        let script = generate_script(&args, 7);
         assert!(script.contains("window.__poBridge.mintPoToken({"));
         // The quote is escaped inside the JSON payload, not code.
         assert!(script.contains("\\\";evil();//"));
         assert!(!script.contains("\"x\";evil()"));
-        let from_attestation = mint_from_attestation_script("a\"b");
+        // The generation id rides every result, and a synchronous
+        // bridge throw settles through the catch, not a timeout.
+        assert!(script.contains("{status:'pending',id:7}"));
+        assert!(script.contains("{status:'ok',id:7,token:token,"));
+        assert!(script.contains("{status:'error',id:7,"));
+        assert!(script.contains("Promise.resolve()"));
+        let from_attestation = mint_from_attestation_script("a\"b", 8);
         assert!(from_attestation.contains("mintFromAttestation(\"a\\\"b\")"));
+        assert!(from_attestation.contains("{status:'pending',id:8}"));
+        assert!(from_attestation.contains("Promise.resolve()"));
     }
 
     #[test]
     fn mint_result_parsing() {
-        assert_eq!(parse_mint_result("null"), MintPoll::Pending);
+        assert_eq!(parse_mint_result("null", 1), MintPoll::Pending);
         assert_eq!(
-            parse_mint_result("\"{\\\"status\\\":\\\"pending\\\"}\""),
+            parse_mint_result("\"{\\\"status\\\":\\\"pending\\\",\\\"id\\\":1}\"", 1),
             MintPoll::Pending
         );
         assert_eq!(
             parse_mint_result(
-                "\"{\\\"status\\\":\\\"ok\\\",\\\"token\\\":\\\"abc\\\",\\\"validForSecs\\\":3600}\""
+                "\"{\\\"status\\\":\\\"ok\\\",\\\"id\\\":1,\\\"token\\\":\\\"abc\\\",\\\"validForSecs\\\":3600}\"",
+                1
             ),
             MintPoll::Done {
                 token: Some("abc".to_string()),
                 valid_for_secs: 3600.0,
             }
         );
-        // No attestation in the bridge resolves a null token.
+        // A stale slot from an earlier mint, or one with no id,
+        // never satisfies this mint's poll.
         assert_eq!(
-            parse_mint_result("{\"status\":\"ok\",\"token\":null}"),
+            parse_mint_result("{\"status\":\"ok\",\"id\":1,\"token\":\"stale\"}", 2),
+            MintPoll::Pending
+        );
+        assert_eq!(
+            parse_mint_result("{\"status\":\"ok\",\"token\":\"stale\"}", 1),
+            MintPoll::Pending
+        );
+        // No attestation in the bridge resolves a null token, and
+        // an empty token is no token, not a successful mint.
+        assert_eq!(
+            parse_mint_result("{\"status\":\"ok\",\"id\":1,\"token\":null}", 1),
+            MintPoll::Done {
+                token: None,
+                valid_for_secs: 0.0,
+            }
+        );
+        assert_eq!(
+            parse_mint_result("{\"status\":\"ok\",\"id\":1,\"token\":\"  \"}", 1),
             MintPoll::Done {
                 token: None,
                 valid_for_secs: 0.0,
@@ -1404,19 +1648,40 @@ mod tests {
         );
         assert_eq!(
             parse_mint_result(
-                "{\"status\":\"error\",\"code\":\"po-token/mint-failed\",\"message\":\"boom\"}"
+                "{\"status\":\"error\",\"id\":1,\"code\":\"po-token/mint-failed\",\"message\":\"boom\"}",
+                1
             ),
             MintPoll::Failed("po-token/mint-failed: boom".to_string())
         );
-        // Garbage and a bogus lifetime never settle as success.
-        assert_eq!(parse_mint_result("not json"), MintPoll::Pending);
+        // Garbage never settles, a bogus lifetime reads as zero,
+        // and a huge one is capped instead of attesting forever.
+        assert_eq!(parse_mint_result("not json", 1), MintPoll::Pending);
         assert_eq!(
-            parse_mint_result("{\"status\":\"ok\",\"token\":\"t\",\"validForSecs\":-5}"),
+            parse_mint_result(
+                "{\"status\":\"ok\",\"id\":1,\"token\":\"t\",\"validForSecs\":-5}",
+                1
+            ),
             MintPoll::Done {
                 token: Some("t".to_string()),
                 valid_for_secs: 0.0,
             }
         );
+        assert_eq!(
+            parse_mint_result(
+                "{\"status\":\"ok\",\"id\":1,\"token\":\"t\",\"validForSecs\":1e15}",
+                1
+            ),
+            MintPoll::Done {
+                token: Some("t".to_string()),
+                valid_for_secs: MAX_VALID_FOR_SECS,
+            }
+        );
+        // Debug output never carries the token.
+        let done = MintPoll::Done {
+            token: Some("secret-token".to_string()),
+            valid_for_secs: 1.0,
+        };
+        assert!(!format!("{done:?}").contains("secret-token"));
     }
 
     #[test]

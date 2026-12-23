@@ -26,10 +26,12 @@ use opentubex_storage::datastores::{open_datastore, OpenedDatastore};
 use opentubex_storage::{Doc, DocId};
 use serde_json::Value;
 
+mod bilibili_proxy;
 mod invidious_route;
 pub mod native_media;
 pub mod parity_audit;
 mod po_token;
+mod soundcloud;
 mod tray;
 mod ytdlp;
 use invidious_route::{check_instance, parse_route, Route, Tab};
@@ -3489,6 +3491,7 @@ pub fn run() {
                 }
             }
             app.manage(po_token::PoTokenState::new());
+            app.manage(soundcloud::SoundCloudState::new());
             app.manage(AppState {
                 data_dir,
                 opened: Arc::new(Mutex::new(Vec::new())),
@@ -3636,6 +3639,8 @@ pub fn run() {
             tray::proxy_enable,
             tray::proxy_disable,
             tray::proxy_state,
+            soundcloud::soundcloud_client_id,
+            bilibili_proxy::bilibili_fetch,
         ])
         .run(context)
         .expect("error while running OpenTubeX shell");

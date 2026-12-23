@@ -1926,15 +1926,26 @@ async function createPlayerOnce(options, forget) {
     video.addEventListener(type, handler)
     disposers.push(() => video.removeEventListener(type, handler))
   }
-  const teardownCurrentStream = (reason = 'load') => {
-    cancelAutoplayCountdown(reason)
-    const cleanup = sabrCleanup
-    sabrCleanup = null
-    externalSource = null
+  // Bumped by every teardown, so a load still awaiting its setup or
+  // Shaka's player.load can tell it was superseded by a newer
+  // load/loadSabr/loadExternal, unload or destroy. Without it the
+  // stale load's late rejection (Shaka aborts the interrupted load)
+  // tore down the newer stream's SABR registration, and a slow
+  // legacy sabrSetup resumed and loaded over the newer stream.
+  let streamGeneration = 0
+  const runStreamCleanup = cleanup => {
     try {
       if (typeof cleanup === 'function') cleanup()
       else cleanup?.cleanup?.()
     } catch { /* scheme already gone; the next load surfaces real errors */ }
+  }
+  const teardownCurrentStream = (reason = 'load') => {
+    streamGeneration++
+    cancelAutoplayCountdown(reason)
+    const cleanup = sabrCleanup
+    sabrCleanup = null
+    externalSource = null
+    runStreamCleanup(cleanup)
   }
 
   const api = {
@@ -1980,11 +1991,16 @@ async function createPlayerOnce(options, forget) {
       const source = resolveExternalSource(url, { kind, embed, mimeType })
       assertAlive()
       teardownCurrentStream()
+      const generation = streamGeneration
       try {
         await player.load(url, startTime, source.mimeType)
       } catch (error) {
         if (error instanceof BridgeError) throw error
         throw bridgeFail('player/operation-failed', 'Shaka external load failed', error)
+      }
+      if (generation !== streamGeneration) {
+        throw bridgeFail('player/operation-failed',
+          'External load superseded by a newer load, unload or destroy')
       }
       externalSource = source
       return { ...source }
@@ -2049,10 +2065,13 @@ async function createPlayerOnce(options, forget) {
       requireFunction(loadOnSabrEvent, 'onSabrEvent', 'player/invalid-argument')
       assertAlive()
       teardownCurrentStream()
+      const generation = streamGeneration
+      const superseded = () => generation !== streamGeneration
       if (sabrData != null) {
         const clientVersion = loadClientVersion ?? bridgeClientVersion
+        let cleanup
         try {
-          sabrCleanup = sabrSetup
+          cleanup = sabrSetup
             ? await sabrSetup(withClientVersion(sabrData, clientVersion), {
               shaka, player, video,
               getManifest: () => player.getManifest?.() ?? null,
@@ -2090,12 +2109,29 @@ async function createPlayerOnce(options, forget) {
           if (error instanceof BridgeError) throw error
           throw bridgeFail('player/operation-failed', 'SABR setup failed', error)
         }
+        if (superseded()) {
+          // A newer load/unload/destroy owns the player now; undo
+          // only this setup and never reach player.load.
+          runStreamCleanup(cleanup)
+          assertAlive()
+          throw bridgeFail('player/operation-failed',
+            'SABR load superseded by a newer load, unload or destroy')
+        }
+        sabrCleanup = cleanup
       }
       const uri = `data:${SABR_MANIFEST_MIME_TYPE},${encodeURIComponent(JSON.stringify(manifest))}`
       try {
-        return await player.load(uri, startTime, SABR_MANIFEST_MIME_TYPE)
+        const loaded = await player.load(uri, startTime, SABR_MANIFEST_MIME_TYPE)
+        if (superseded()) {
+          throw bridgeFail('player/operation-failed',
+            'SABR load superseded by a newer load, unload or destroy')
+        }
+        return loaded
       } catch (error) {
-        teardownCurrentStream()
+        // Only the current stream's failure tears its registration
+        // down; a superseded load's late rejection must not
+        // unregister the newer stream.
+        if (!superseded()) teardownCurrentStream()
         if (error instanceof BridgeError) throw error
         throw bridgeFail('player/operation-failed', 'Shaka SABR load failed', error)
       }

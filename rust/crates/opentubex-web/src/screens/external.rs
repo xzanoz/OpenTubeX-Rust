@@ -294,6 +294,18 @@ pub fn categories_from_value(doc: &Value) -> Vec<ExternalCategory> {
         .unwrap_or_default()
 }
 
+pub fn channels_from_value(doc: &Value) -> Vec<ExternalChannel> {
+    doc.as_array()
+        .map(|items| items.iter().map(ExternalChannel::from_value).collect())
+        .unwrap_or_default()
+}
+
+pub fn playlists_from_value(doc: &Value) -> Vec<ExternalPlaylist> {
+    doc.as_array()
+        .map(|items| items.iter().map(ExternalPlaylist::from_value).collect())
+        .unwrap_or_default()
+}
+
 // ---------------------------------------------------------------- hrefs
 
 /// Percent-encode one query value; everything outside the unreserved
@@ -1448,6 +1460,194 @@ fn item_list(items: Vec<ExternalItem>, empty: String, status: &FeedStatus) -> An
     }
 }
 
+/// One card in a mixed external list: a video/track/clip, a
+/// channel, or a playlist. Each kind navigates to its own route;
+/// a card that cannot name its target (no URL, no platform/id)
+/// renders inert instead of linking somewhere wrong. In
+/// particular a playlist card never falls back to the media
+/// route, which would try to play the playlist page.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExternalCard {
+    Item(ExternalItem),
+    Channel(ExternalChannel),
+    Playlist(ExternalPlaylist),
+}
+
+impl ExternalCard {
+    /// The route a click on this card opens.
+    pub fn href(&self) -> Option<String> {
+        match self {
+            Self::Item(item) => item.play_href(),
+            Self::Channel(channel) => external_channel_href(&channel.platform, &channel.id),
+            Self::Playlist(playlist) => external_playlist_href(&playlist.platform, &playlist.id),
+        }
+    }
+
+    /// One `{kind, item|channel|playlist}` result, the shape the
+    /// platform search answers use; an unknown kind or a missing
+    /// member drops the card.
+    pub fn from_value(doc: &Value) -> Option<Self> {
+        match doc.get("kind").and_then(Value::as_str)? {
+            "item" => doc
+                .get("item")
+                .map(|item| Self::Item(ExternalItem::from_value(item))),
+            "channel" => doc
+                .get("channel")
+                .map(|channel| Self::Channel(ExternalChannel::from_value(channel))),
+            "playlist" => doc
+                .get("playlist")
+                .map(|playlist| Self::Playlist(ExternalPlaylist::from_value(playlist))),
+            _ => None,
+        }
+    }
+}
+
+pub fn cards_from_value(doc: &Value) -> Vec<ExternalCard> {
+    doc.as_array()
+        .map(|items| items.iter().filter_map(ExternalCard::from_value).collect())
+        .unwrap_or_default()
+}
+
+fn card_thumb(href: &Option<String>, src: &str, label: &str, class: &'static str) -> AnyView {
+    if src.is_empty() {
+        return ().into_any();
+    }
+    let thumb = view! { <img class=class src=src.to_owned() alt="" loading="lazy" /> };
+    match href {
+        Some(href) => view! {
+            <a href=href.clone() aria-label=label.to_owned()>{thumb}</a>
+        }
+        .into_any(),
+        None => thumb.into_any(),
+    }
+}
+
+fn card_heading(href: Option<String>, title: String) -> AnyView {
+    view! {
+        <h3 class="externalItemTitle">
+            {match href {
+                Some(href) => view! { <a href=href>{title}</a> }.into_any(),
+                None => view! { <span>{title}</span> }.into_any(),
+            }}
+        </h3>
+    }
+    .into_any()
+}
+
+/// One channel card: avatar and name open the channel page.
+#[component]
+pub fn ExternalChannelCard(channel: ExternalChannel) -> impl IntoView {
+    let href = external_channel_href(&channel.platform, &channel.id);
+    let title = if channel.name.is_empty() {
+        platform_name(&channel.platform).to_owned()
+    } else {
+        channel.name.clone()
+    };
+    view! {
+        <article class="externalItemCard externalChannelCard">
+            {card_thumb(&href, &channel.avatar, &title, "externalAvatar")}
+            {card_heading(href, title)}
+            <p class="externalPlatform">{platform_name(&channel.platform).to_owned()}</p>
+            {channel.follower_count.map(|followers| view! {
+                <p class="externalItemMeta">
+                    {format!("{} {}", format_count(followers), tr("Channel.Followers", "followers"))}
+                </p>
+            })}
+        </article>
+    }
+}
+
+/// One playlist card: thumbnail and title open the playlist page,
+/// the author opens its channel.
+#[component]
+pub fn ExternalPlaylistCard(playlist: ExternalPlaylist) -> impl IntoView {
+    let href = external_playlist_href(&playlist.platform, &playlist.id);
+    let channel = external_channel_href(&playlist.platform, &playlist.channel_id);
+    let title = if playlist.title.is_empty() {
+        tr("Global.Untitled", "Untitled")
+    } else {
+        playlist.title.clone()
+    };
+    view! {
+        <article class="externalItemCard externalPlaylistCard">
+            {card_thumb(&href, &playlist.thumbnail, &title, "externalThumb")}
+            {card_heading(href, title)}
+            {(!playlist.author.is_empty()).then(|| {
+                let author = playlist.author.clone();
+                match channel {
+                    Some(href) => view! {
+                        <p class="externalItemAuthor"><a href=href>{author}</a></p>
+                    }.into_any(),
+                    None => view! { <p class="externalItemAuthor">{author}</p> }.into_any(),
+                }
+            })}
+            {playlist.item_count.map(|count| view! {
+                <p class="externalItemMeta">
+                    {format!("{} {}", format_count(count), tr("Global.Videos", "videos"))}
+                </p>
+            })}
+        </article>
+    }
+}
+
+/// The card for one mixed-list entry, whichever kind it is.
+#[component]
+pub fn ExternalCardView(card: ExternalCard) -> impl IntoView {
+    match card {
+        ExternalCard::Item(item) => view! { <ExternalItemCard item=item /> }.into_any(),
+        ExternalCard::Channel(channel) => {
+            view! { <ExternalChannelCard channel=channel /> }.into_any()
+        }
+        ExternalCard::Playlist(playlist) => {
+            view! { <ExternalPlaylistCard playlist=playlist /> }.into_any()
+        }
+    }
+}
+
+/// Mixed cards, or the empty state once settled; same honesty
+/// rule as [`item_list`]: while loading or after an error with
+/// nothing loaded the status alone speaks, and cards already
+/// loaded stay visible under either status.
+fn card_list(cards: Vec<ExternalCard>, empty: String, status: &FeedStatus) -> AnyView {
+    if cards.is_empty() {
+        if *status == FeedStatus::Ready {
+            view! { <p class="externalEmpty" role="status">{empty}</p> }.into_any()
+        } else {
+            ().into_any()
+        }
+    } else {
+        view! {
+            <ul class="externalItemList">
+                {cards.into_iter().map(|card| view! {
+                    <li><ExternalCardView card=card /></li>
+                }).collect_view()}
+            </ul>
+        }
+        .into_any()
+    }
+}
+
+/// A standalone mixed external list (search or browse results)
+/// with its loading/error/empty states. Screens that already
+/// render their own status use the same cards through
+/// `card_list` instead, so the status never speaks twice.
+#[component]
+pub fn ExternalCardList(
+    cards: Vec<ExternalCard>,
+    #[prop(default = FeedStatus::Ready)] status: FeedStatus,
+    #[prop(optional)] on_retry: Option<Callback<()>>,
+    // Platform named in the load-error text; empty names none.
+    #[prop(default = String::new())] platform: String,
+) -> impl IntoView {
+    let busy = (status == FeedStatus::Loading).to_string();
+    view! {
+        <section class="externalCardList" aria-busy=busy>
+            {status_view(&status, &platform, on_retry)}
+            {card_list(cards, empty_text(), &status)}
+        </section>
+    }
+}
+
 /// "Open on {platform}" (`Platforms.Open Website`), the original
 /// page one anchor away; nothing without a URL.
 fn original_link(url: &str, platform: &str) -> Option<impl IntoView> {
@@ -1480,6 +1680,11 @@ pub fn ExternalChannelScreen(
     // Present only when the shell can load another tab; without it
     // no tab bar renders, rather than tabs that do nothing.
     #[prop(optional)] on_tab: Option<Callback<String>>,
+    // Playlists/channels for tabs that list those instead of
+    // videos (the playlists tab); empty when the shell only
+    // loaded items, which keeps the old rendering unchanged.
+    #[prop(default = Vec::new())] playlists: Vec<ExternalPlaylist>,
+    #[prop(default = Vec::new())] channels: Vec<ExternalChannel>,
 ) -> impl IntoView {
     let heading = if channel.name.is_empty() {
         platform_name(&channel.platform).to_owned()
@@ -1537,7 +1742,16 @@ pub fn ExternalChannelScreen(
                 }
             })}
             {status_view(&status, &channel.platform, on_retry)}
-            {item_list(items, empty_text(), &status)}
+            {card_list(
+                items
+                    .into_iter()
+                    .map(ExternalCard::Item)
+                    .chain(playlists.into_iter().map(ExternalCard::Playlist))
+                    .chain(channels.into_iter().map(ExternalCard::Channel))
+                    .collect(),
+                empty_text(),
+                &status,
+            )}
         </section>
     }
 }
@@ -3015,5 +3229,69 @@ mod tests {
             twitch_redeem_plan("7", unlock, "", "", "tx3"),
             Err("The reward needs an emote")
         );
+    }
+
+    #[test]
+    fn card_mapping_routes_each_kind_to_its_own_page() {
+        let cards = cards_from_value(&json!([
+            { "kind": "item", "item": {
+                "platform": "dailymotion", "id": "x1",
+                "url": "https://www.dailymotion.com/video/x1", "title": "Clip",
+            } },
+            { "kind": "channel", "channel": {
+                "platform": "twitch", "id": "some one", "name": "Some One",
+            } },
+            { "kind": "playlist", "playlist": {
+                "platform": "peertube", "id": "pl@host.example", "title": "List",
+                "url": "https://host.example/w/p/pl",
+            } },
+            { "kind": "category", "category": { "platform": "twitch", "id": "g1" } },
+            { "kind": "item" },
+            { "item": { "platform": "twitch", "id": "v1" } },
+        ]));
+        let hrefs: Vec<_> = cards.iter().map(ExternalCard::href).collect();
+        assert_eq!(
+            hrefs,
+            [
+                Some(
+                    "#/external-media?url=https%3A%2F%2Fwww.dailymotion.com%2Fvideo%2Fx1"
+                        .to_owned()
+                ),
+                Some("#/external-channel?platform=twitch&id=some%20one".to_owned()),
+                // A playlist opens its playlist page, never the
+                // media route for its page URL.
+                Some("#/external-playlist?platform=peertube&id=pl%40host.example".to_owned()),
+            ]
+        );
+        assert!(matches!(cards[0], ExternalCard::Item(_)));
+        assert!(matches!(cards[1], ExternalCard::Channel(_)));
+        assert!(matches!(cards[2], ExternalCard::Playlist(_)));
+    }
+
+    #[test]
+    fn card_without_a_target_renders_inert() {
+        // No URL to play, no platform/id to open: no link at all
+        // rather than a guessed route.
+        assert_eq!(ExternalCard::Item(ExternalItem::default()).href(), None);
+        assert_eq!(
+            ExternalCard::Channel(ExternalChannel {
+                platform: "twitch".to_owned(),
+                ..Default::default()
+            })
+            .href(),
+            None
+        );
+        assert_eq!(
+            ExternalCard::Playlist(ExternalPlaylist {
+                id: "pl1".to_owned(),
+                url: "https://example.org/playlist/pl1".to_owned(),
+                ..Default::default()
+            })
+            .href(),
+            None
+        );
+        assert_eq!(cards_from_value(&json!({ "kind": "item" })), []);
+        assert_eq!(playlists_from_value(&json!(null)), []);
+        assert_eq!(channels_from_value(&json!("nope")), []);
     }
 }

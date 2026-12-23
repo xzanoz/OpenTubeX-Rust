@@ -26,13 +26,54 @@
 <p>
   This page is the checklist, not the verdict: every item starts as
   <strong>not run</strong> and only the button or the human running the
-  gate can change it. Nothing here has passed until it was actually run
+  gate can change it. The gate JSON always carries
+  <code>"passed": false</code>: no button, run-all, or console call on
+  this page can flip it, because the manual items below stay
+  <code>manual-pending</code> until a human does them on the phone and
+  the parent records that evidence outside this page. Nothing here
+  has passed until it was actually run
   in a real browser at a phone-sized viewport (for example 360x740 or
   390x844, touch enabled) and the log below says so. Serve the
   repository root over <code>http://127.0.0.1</code> (see README.md,
   "Browser gate harness") so this page and the web
   <code>dist/</code> share one origin.
 </p>
+
+<h2>Parent runbook (exact order)</h2>
+<ol>
+  <li>Build and verify the dist, then serve the repository root (not
+    this folder, not <code>file://</code>): see README.md, "Browser
+    gate harness", for the exact commands. Open this harness at
+    <code>http://127.0.0.1:8765/rust/bridge/test-harness.html</code>
+    and the app at
+    <code>http://127.0.0.1:8765/rust/crates/opentubex-web/dist/</code>,
+    same origin, console open.</li>
+  <li>Set a phone viewport with touch (360x740 or 390x844) before
+    running anything, and record browser, device or emulation,
+    viewport, and date with the evidence. An emulated viewport is
+    not a real phone; say which one it was.</li>
+  <li>On this page tap <strong>Run automated gate checks</strong>,
+    then run the extractor and bgutils buttons separately (they are
+    outside run-all). Copy the gate JSON under the button, or in
+    this page's console:
+    <code>copy(JSON.stringify(window.__bridgeGate, null, 2))</code>.
+    Check <code>passed</code> is <code>false</code> and read
+    <code>manualPending</code>; a full automated count is not a
+    gate pass.</li>
+  <li>In the dist app at the same phone viewport, open a watch page,
+    let the player load, tap play, then in that page's console run
+    <code>await window.OpenTubeXBridge.browserGate({ sampleMs: 2000 })</code>
+    and copy the returned JSON whole. Its <code>passed</code> is
+    also always <code>false</code> and its verdict tops out at
+    <code>live-playback-observed-manual-pending</code>; running it
+    on this harness page instead proves nothing about the app.</li>
+  <li>Do every <code>manual-pending</code> item in the checklist
+    below by hand (dist-app screenshot, external route,
+    <code>loadExternal</code>, and the six player items), screenshot
+    where it says screenshot, and record each outcome with the two
+    JSON blocks. Only that recorded human evidence can close the
+    gate; this page never does.</li>
+</ol>
 
 <h2>Gate checklist</h2>
 <ul id="checklist">
@@ -62,7 +103,7 @@
   <li>Bridge <code>loadExternal</code> command (external/embed URL
     sent from Rust through <code>send</code>): this page does not
     exercise it, and the Shaka/SABR checks above do not cover it:
-    <span id="check-load-external" class="todo">not run</span></li>
+    <span id="check-load-external" class="todo">manual-pending</span></li>
   <li>Real youtubei.js extractor + one Innertube search:
     <span id="check-extractor" class="todo">not run</span></li>
   <li>Player error surface (missing Shaka URL, no playback):
@@ -71,7 +112,7 @@
     <span id="check-bgutils" class="todo">not run</span></li>
   <li>Manual, human only: open the dist app itself at phone width,
     screenshot it, check layout, tap targets, and scrolling:
-    <span class="todo">not run (this page cannot check it)</span></li>
+    <span id="check-manual-dist-app" class="todo">manual-pending (this page cannot check it)</span></li>
   <li>Manual, human only: external route mount. In the dist app at
     phone width open
     <code>#/external-media?url=&lt;percent-encoded direct media or
@@ -82,7 +123,33 @@
     horizontally; screenshot it. This is the app route mounting its
     player, separate from the bridge <code>loadExternal</code>
     command above, and this page cannot run it:
-    <span id="check-external-route" class="todo">not run (manual)</span></li>
+    <span id="check-external-route" class="todo">manual-pending</span></li>
+  <li>Manual, human only: in the dist app watch page at phone width,
+    tap play, then run
+    <code>await window.OpenTubeXBridge.browserGate({ sampleMs: 2000 })</code>
+    in that page's console and copy the whole JSON (its
+    <code>passed</code> stays <code>false</code> by design):
+    <span id="check-browser-gate-console" class="todo">manual-pending</span></li>
+  <li>Manual, human only: tap play on the watch page, video moves
+    and audio is audible:
+    <span id="check-manual:tap-play" class="todo">manual-pending</span></li>
+  <li>Manual, human only: seek forward and back, position settles
+    and playback resumes without a stuck spinner:
+    <span id="check-manual:seek" class="todo">manual-pending</span></li>
+  <li>Manual, human only: switch quality and captions, the picked
+    track applies and captions render at phone width:
+    <span id="check-manual:quality-caption" class="todo">manual-pending</span></li>
+  <li>Manual, human only: fullscreen and rotate both ways, controls
+    reachable, nothing clipped or overflowing:
+    <span id="check-manual:fullscreen-rotate" class="todo">manual-pending</span></li>
+  <li>Manual, human only: background the browser/app and return,
+    playback state sane, no frozen frame:
+    <span id="check-manual:background-foreground" class="todo">manual-pending</span></li>
+  <li>Manual, human only: watch a real YouTube video through SABR
+    for at least 60 seconds, noting any
+    <code>sabr:attestation-*</code>, <code>sabr:error</code>, or
+    player error event; the SABR mock above does not prove this:
+    <span id="check-manual:real-sabr-video" class="todo">manual-pending</span></li>
   <li>Not covered by this gate at all: real YouTube/SABR playback,
     PO-token minting in the app, Tauri webview, Android/iOS. Proxy
     settings and proxied playback are likewise not part of this
@@ -98,17 +165,19 @@
   <code>not-run</code>, <code>pass</code>, or <code>fail</code> in the
   gate JSON; nothing is a pass until it ran. The extractor and
   bgutils checks stay manual below, and <code>loadExternal</code>
-  stays <code>not-run</code> (nothing here sends that command),
+  stays <code>manual-pending</code> (nothing here sends that command),
   (CDN + real Innertube), the manual dist-app screenshot item, and
   the manual external-route mount item above can never be run by
   this page. Proxy behavior is not checked here at all. Every
   result lands in the checklist, the log, and the machine-readable summary under it
-  (also <code>window.__bridgeGate</code> in the console), so whoever
+  (also <code>window.__bridgeGate</code> in the console;
+  <code>passed</code> in it is always <code>false</code> and
+  <code>manualPending</code> lists what a human still owes), so whoever
   runs the gate can copy one JSON block as the evidence.
 </p>
 <button id="run-all" type="button">Run automated gate checks</button>
 <p id="run-all-verdict" aria-live="polite">Not run yet.</p>
-<pre id="gate-json">{"schemaVersion":1,"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"not-run"},"external-route":{"status":"not-run"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"}},"player":null,"sabr":null}</pre>
+<pre id="gate-json">{"schemaVersion":1,"passed":false,"verdict":"manual-pending","manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","manual:real-sabr-video"],"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"manual-pending"},"external-route":{"status":"manual-pending"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"},"manual-dist-app":{"status":"manual-pending"},"browser-gate-console":{"status":"manual-pending"},"manual:tap-play":{"status":"manual-pending"},"manual:seek":{"status":"manual-pending"},"manual:quality-caption":{"status":"manual-pending"},"manual:fullscreen-rotate":{"status":"manual-pending"},"manual:background-foreground":{"status":"manual-pending"},"manual:real-sabr-video":{"status":"manual-pending"}},"player":null,"sabr":null}</pre>
 
 <h2>Environment</h2>
 <pre id="env">reading...</pre>
@@ -270,21 +339,35 @@ log(`bridge module loaded: createExtractor is ${typeof createExtractor}, ` +
   `window.OpenTubeXBridge is ${typeof window.OpenTubeXBridge}`)
 
 // Machine-readable gate result: the checklist for humans, this for
-// whoever (or whatever) records the run. Every check starts as
-// status "not-run" and only a check that actually ran may change it
-// to "pass" or "fail"; there is no other way to earn a pass here.
-// 'load-external' and 'external-route' are listed so the JSON says
-// not-run out loud: no button on this page sends that bridge
-// command or mounts the dist app's external-media route, so
-// nothing may ever setCheck either here. They only earn a verdict
-// in a run that actually drives loadExternal through the bridge,
-// or a human opening the route in the dist app at phone width.
+// whoever (or whatever) records the run. Automated checks start as
+// "not-run" and only a check that actually ran may change it to
+// "pass" or "fail". Manual checks start as "manual-pending" and
+// setCheck refuses them outright: no button sends loadExternal,
+// mounts the dist app or its external-media route, runs browserGate
+// in the dist app, or taps/seeks/rotates on a phone, so nothing on
+// this page may ever earn those a verdict. gate.passed is therefore
+// always false here (publishGate forces it back even if the console
+// mutated it); only human evidence recorded by the parent outside
+// this page can close the gate.
+const MANUAL_IDS = ['load-external', 'external-route',
+  'manual-dist-app', 'browser-gate-console', 'manual:tap-play',
+  'manual:seek', 'manual:quality-caption',
+  'manual:fullscreen-rotate', 'manual:background-foreground',
+  'manual:real-sabr-video']
 const CHECK_IDS = ['viewport', 'dist', 'locale', 'instance', 'clean',
   'fetch', 'shaka', 'sabr', 'load-external', 'external-route',
-  'extractor', 'player-error', 'bgutils']
+  'extractor', 'player-error', 'bgutils', 'manual-dist-app',
+  'browser-gate-console', 'manual:tap-play', 'manual:seek',
+  'manual:quality-caption', 'manual:fullscreen-rotate',
+  'manual:background-foreground', 'manual:real-sabr-video']
 const gate = {
   schemaVersion: 1,
-  checks: Object.fromEntries(CHECK_IDS.map(id => [id, { status: 'not-run' }])),
+  passed: false,
+  verdict: 'manual-pending',
+  manualPending: [...MANUAL_IDS],
+  checks: Object.fromEntries(CHECK_IDS.map(id => [id, {
+    status: MANUAL_IDS.includes(id) ? 'manual-pending' : 'not-run'
+  }])),
   player: null,
   sabr: null,
   loadProblems: []
@@ -292,6 +375,15 @@ const gate = {
 window.__bridgeGate = gate
 
 function publishGate () {
+  gate.passed = false
+  gate.manualPending = MANUAL_IDS.filter(
+    id => gate.checks[id].status === 'manual-pending')
+  const automated = CHECK_IDS.filter(id => !MANUAL_IDS.includes(id))
+  gate.verdict = CHECK_IDS.some(id => gate.checks[id].status === 'fail')
+    ? 'blocked-manual-pending'
+    : automated.every(id => gate.checks[id].status === 'pass')
+      ? 'automated-observed-manual-pending'
+      : 'manual-pending'
   gate.updatedAt = new Date().toISOString()
   gate.viewport = { innerWidth, innerHeight, devicePixelRatio }
   const statuses = CHECK_IDS.map(id => gate.checks[id].status)
@@ -299,6 +391,7 @@ function publishGate () {
     pass: statuses.filter(s => s === 'pass').length,
     fail: statuses.filter(s => s === 'fail').length,
     notRun: statuses.filter(s => s === 'not-run').length,
+    manualPending: statuses.filter(s => s === 'manual-pending').length,
     total: CHECK_IDS.length
   }
   document.getElementById('gate-json').textContent =
@@ -306,6 +399,10 @@ function publishGate () {
 }
 
 function setCheck (id, ok, text) {
+  if (MANUAL_IDS.includes(id)) {
+    log(`refused setCheck(${id}): manual-pending items are human-only`)
+    return
+  }
   const el = document.getElementById(`check-${id}`)
   el.textContent = text ?? (ok ? 'pass (see log)' : 'FAIL (see log)')
   el.className = ok ? 'pass' : 'fail'
@@ -354,6 +451,15 @@ try {
     'the clean check then rests on CSP + resource errors only')
 }
 function evaluateClean () {
+  // An empty problem list before anything loaded proves nothing:
+  // only judge clean-load after the loading checks actually ran.
+  const ran = ['dist', 'fetch', 'shaka', 'player-error'].every(
+    id => ['pass', 'fail'].includes(gate.checks[id].status))
+  if (!ran) {
+    setCheck('clean', false,
+      'FAIL: clean-load not evaluated; run the automated gate first')
+    return false
+  }
   const ok = gate.loadProblems.length === 0
   setCheck('clean', ok,
     ok ? 'pass: no CSP violations, no same-origin 4xx/5xx observed'
@@ -845,10 +951,14 @@ document.getElementById('run').addEventListener('click', async (event) => {
 
     log(`search(${JSON.stringify(query)}) via the bridge handle ...`)
     const page = await extractor.search(query)
+    if (!page || typeof page !== 'object' || !Object.keys(page).length) {
+      throw new Error('search returned an empty payload; not a pass')
+    }
     log('search OK, raw page payload summary:')
     log(summarize(page))
-    verdictEl.textContent = 'PASS: real youtubei.js loaded, extractor created, ' +
-      'one real Innertube search returned a payload. See log/console.'
+    verdictEl.textContent = 'extractor check pass: real youtubei.js loaded, ' +
+      'one real Innertube search returned a payload. The gate itself ' +
+      'is still manual-pending (passed: false). See log/console.'
     verdictEl.className = 'pass'
     setCheck('extractor', true)
     console.log('[bridge-gate] search raw page payload:', page)
@@ -946,7 +1056,7 @@ document.getElementById('bgutils').addEventListener('click', async (event) => {
 // checklist entry to be (re)written. It adds no verdict of its own
 // beyond counting what the checks reported; a timeout is a FAIL
 // entry, never a pass. Extractor, bgutils, load-external (never
-// sent by this page, stays not-run), the manual dist-app
+// sent by this page, stays manual-pending), the manual dist-app
 // screenshot, and the manual external-route mount stay outside
 // it, as the page text says.
 document.getElementById('run-all').addEventListener('click', async (event) => {
@@ -989,12 +1099,12 @@ document.getElementById('run-all').addEventListener('click', async (event) => {
     'fetch', 'shaka', 'sabr', 'player-error']
   const passed = ids.filter(id => gate.checks[id]?.ok).length
   const ok = passed === ids.length
-  verdict.textContent = `automated gate: ${passed}/${ids.length} checks passed. ` +
-    'Extractor, bgutils, loadExternal (not-run), the manual ' +
-    'dist-app screenshot, and the manual external-route mount ' +
-    'are not included; proxy behavior is not checked at all. ' +
-    'Copy the gate JSON above as the evidence.'
-  verdict.className = ok ? 'pass' : 'fail'
+  verdict.textContent = `automated checks: ${passed}/${ids.length} passed. ` +
+    'That is not a gate pass: passed stays false and ' +
+    `manualPending (${gate.manualPending.join(', ')}) plus the ` +
+    'extractor and bgutils buttons are still owed; proxy behavior ' +
+    'is not checked at all. Copy the gate JSON above as evidence.'
+  verdict.className = ok ? '' : 'fail'
   log(`run-all: done, ${passed}/${ids.length} passed`)
   publishGate()
   button.disabled = false

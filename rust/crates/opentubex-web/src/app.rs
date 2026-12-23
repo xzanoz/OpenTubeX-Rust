@@ -1244,6 +1244,66 @@ fn tray_shell_command(key: &str, value: &Value) -> Option<(&'static str, Value)>
     }
 }
 
+/// Whether a route fetch refreshes the subscription feeds:
+/// Home and Subscriptions both read every subscribed channel,
+/// so either one running is a background subscription refresh
+/// the tray should outlive the windows for.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn refreshes_subscriptions(route: &Route) -> bool {
+    matches!(route, Route::Home | Route::Subscriptions)
+}
+
+/// One subscription refresh starting or finishing against the
+/// count already running: the new count, plus the tray state
+/// to invoke when this crosses between none and some. Overlapping
+/// refreshes (navigating Home to Subscriptions mid-fetch, a
+/// retry) invoke nothing, so the tray is told once at the first
+/// start and once at the last finish, never spammed per fetch.
+/// A finish with nothing running (a stray settle) changes
+/// nothing instead of underflowing.
+fn tray_refresh_transition(active: u32, started: bool) -> (u32, Option<bool>) {
+    if started {
+        (active + 1, (active == 0).then_some(true))
+    } else if active <= 1 {
+        (0, (active == 1).then_some(false))
+    } else {
+        (active - 1, None)
+    }
+}
+
+/// Subscription refreshes this renderer has in flight, for
+/// [`tray_refresh_transition`].
+static TRAY_REFRESH_ACTIVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Tells the shell tray a subscription refresh started or
+/// finished (`tray_set_background_refresh`), so the icon stays
+/// as the way back in while feeds refresh without windows.
+/// Only the none-to-some and some-to-none transitions invoke;
+/// on the plain web there is no tray, so the invoke is skipped
+/// entirely and this is a true no-op.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn note_tray_background_refresh(started: bool) {
+    let mut transition = None;
+    let _ = TRAY_REFRESH_ACTIVE.fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |active| {
+            let (next, change) = tray_refresh_transition(active, started);
+            transition = change;
+            Some(next)
+        },
+    );
+    if let Some(refreshing) = transition {
+        if in_tauri_shell() {
+            invoke_shell(
+                "tray_set_background_refresh",
+                json!({ "refreshing": refreshing }),
+                Box::new(|_| {}),
+            );
+        }
+    }
+}
+
 /// One channel's RSS feed URL for a backend (`useRssFeeds`):
 /// YouTube's channel feed on the local backend
 /// (`getChannelVideosLocalRSS`), the instance's
@@ -3720,8 +3780,19 @@ fn start_route_fetch(
     trending_tab: String,
     cache: RouteFetchCache,
 ) {
+    // A subscription refresh keeps the tray while it runs,
+    // even if every window hides meanwhile; the settle below
+    // releases it, whether or not this attempt still owns the
+    // cache entry (navigating away does not cancel the fetch).
+    let tray_refresh = refreshes_subscriptions(&route);
+    if tray_refresh {
+        note_tray_background_refresh(true);
+    }
     let done_route = route.clone();
     let done: Box<dyn FnOnce(Result<Value, String>)> = Box::new(move |result| {
+        if tray_refresh {
+            note_tray_background_refresh(false);
+        }
         if cache
             .get_untracked()
             .is_some_and(|(cached_key, _)| cached_key == key)
@@ -7048,6 +7119,22 @@ mod tests {
         // nothing; the plain web skips the invoke in the caller.
         assert_eq!(tray_shell_command("useRssFeeds", &json!(true)), None);
         assert_eq!(tray_shell_command("useTrayIcon", &json!("yes")), None);
+    }
+
+    #[test]
+    fn tray_background_refresh_invokes_only_on_transitions() {
+        // First start and last finish invoke; overlaps and a
+        // stray finish invoke nothing.
+        assert_eq!(tray_refresh_transition(0, true), (1, Some(true)));
+        assert_eq!(tray_refresh_transition(1, true), (2, None));
+        assert_eq!(tray_refresh_transition(2, false), (1, None));
+        assert_eq!(tray_refresh_transition(1, false), (0, Some(false)));
+        assert_eq!(tray_refresh_transition(0, false), (0, None));
+        // Only the feed routes count as subscription refreshes.
+        assert!(refreshes_subscriptions(&Route::Home));
+        assert!(refreshes_subscriptions(&Route::Subscriptions));
+        assert!(!refreshes_subscriptions(&Route::Trending));
+        assert!(!refreshes_subscriptions(&Route::Popular));
     }
 
     #[test]

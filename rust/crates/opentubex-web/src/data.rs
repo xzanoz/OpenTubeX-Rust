@@ -3723,6 +3723,203 @@ impl ExternalPage {
     }
 }
 
+/// Which platform shape a card came from, so a screen can pick
+/// its meta line (duration/views, item count, viewers) without
+/// re-matching the result it was built from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalCardKind {
+    Item,
+    Channel,
+    Playlist,
+    Category,
+}
+
+/// One external card, the display shape list screens render:
+/// title, thumbnail, duration, channel, and the hash route the
+/// card opens, flattened from any [`ExternalResult`] so item,
+/// channel, playlist, and category rows share one component.
+/// `href`/`channel_href`/`category_href` carry the `#` prefix
+/// the screens' anchors use; the underlying route is the
+/// member's `route_path`. An empty title stays empty (the
+/// screen owns the localized "Untitled"), an empty thumbnail
+/// renders no image, and `duration_seconds` is `None` for
+/// kinds without one and for items the platform did not time;
+/// a live item keeps its reported duration beside `is_live`,
+/// leaving the screen to hide it like `ExternalItemCard` does.
+/// Counts truncate to whole numbers, the way the screens'
+/// `format_count`/`format_duration` inputs already do.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternalCard {
+    pub kind: ExternalCardKind,
+    pub platform: String,
+    pub id: String,
+    /// Deduplication key, the result's own ([`ExternalResult::key`]).
+    pub key: String,
+    pub title: String,
+    pub thumbnail: String,
+    pub duration_seconds: Option<i64>,
+    /// Author name for items/playlists, the channel's own name
+    /// for a channel card, empty for a category.
+    pub channel_name: String,
+    pub channel_id: String,
+    /// Hash route of the channel page; `None` without a
+    /// channel ID, where the name renders inert.
+    pub channel_href: Option<String>,
+    pub category: String,
+    pub category_href: Option<String>,
+    /// Hash route this card opens: media, channel, playlist,
+    /// or category page.
+    pub href: String,
+    /// The original page on the platform.
+    pub url: String,
+    pub view_count: Option<i64>,
+    pub item_count: Option<i64>,
+    pub viewer_count: Option<i64>,
+    pub is_live: bool,
+}
+
+impl ExternalCard {
+    pub fn from_result(result: &ExternalResult) -> Self {
+        let channel_href = |platform: &str, channel_id: &str| {
+            (!channel_id.is_empty()).then(|| {
+                format!(
+                    "#{}",
+                    ExternalTarget::Channel {
+                        platform: platform.to_owned(),
+                        id: channel_id.to_owned(),
+                        tab: None,
+                    }
+                    .to_path()
+                )
+            })
+        };
+        let whole = |count: Option<f64>| count.map(|count| count as i64);
+        let mut card = Self {
+            kind: ExternalCardKind::Item,
+            platform: String::new(),
+            id: String::new(),
+            key: result.key(),
+            title: String::new(),
+            thumbnail: String::new(),
+            duration_seconds: None,
+            channel_name: String::new(),
+            channel_id: String::new(),
+            channel_href: None,
+            category: String::new(),
+            category_href: None,
+            href: String::new(),
+            url: String::new(),
+            view_count: None,
+            item_count: None,
+            viewer_count: None,
+            is_live: false,
+        };
+        match result {
+            ExternalResult::Item(item) => {
+                card.platform = item.platform.clone();
+                card.id = item.id.clone();
+                card.title = item.title.clone();
+                card.thumbnail = item.thumbnail.clone();
+                card.duration_seconds = whole(item.duration_seconds);
+                card.channel_name = item.author.clone();
+                card.channel_id = item.channel_id.clone();
+                card.channel_href = channel_href(&item.platform, &item.channel_id);
+                card.category = item.category.clone();
+                card.category_href = (!item.category_id.is_empty()).then(|| {
+                    format!(
+                        "#{}",
+                        ExternalTarget::Category {
+                            platform: item.platform.clone(),
+                            id: item.category_id.clone(),
+                            tab: None,
+                        }
+                        .to_path()
+                    )
+                });
+                card.href = format!("#{}", item.route_path());
+                card.url = item.url.clone();
+                card.view_count = whole(item.view_count);
+                card.is_live = item.is_live;
+            }
+            ExternalResult::Channel(channel) => {
+                card.kind = ExternalCardKind::Channel;
+                card.platform = channel.platform.clone();
+                card.id = channel.id.clone();
+                card.title = channel.name.clone();
+                card.thumbnail = channel.avatar.clone();
+                card.channel_name = channel.name.clone();
+                card.channel_id = channel.id.clone();
+                card.href = format!("#{}", channel.route_path());
+                card.channel_href = Some(card.href.clone());
+                card.url = channel.url.clone();
+            }
+            ExternalResult::Playlist(playlist) => {
+                card.kind = ExternalCardKind::Playlist;
+                card.platform = playlist.platform.clone();
+                card.id = playlist.id.clone();
+                card.title = playlist.title.clone();
+                card.thumbnail = playlist.thumbnail.clone();
+                card.channel_name = playlist.author.clone();
+                card.channel_id = playlist.channel_id.clone();
+                card.channel_href = channel_href(&playlist.platform, &playlist.channel_id);
+                card.href = format!("#{}", playlist.route_path());
+                card.url = playlist.url.clone();
+                card.item_count = whole(playlist.item_count);
+            }
+            ExternalResult::Category(category) => {
+                card.kind = ExternalCardKind::Category;
+                card.platform = category.platform.clone();
+                card.id = category.id.clone();
+                card.title = category.name.clone();
+                card.thumbnail = category.thumbnail.clone();
+                card.href = format!("#{}", category.route_path());
+                card.url = category.url.clone();
+                card.viewer_count = whole(category.viewer_count);
+            }
+        }
+        card
+    }
+}
+
+impl ExternalPage {
+    /// This page as cards, in page order.
+    pub fn cards(&self) -> Vec<ExternalCard> {
+        self.results.iter().map(ExternalCard::from_result).collect()
+    }
+}
+
+/// Cards for one fetched external document, whichever shape
+/// [`external_document`] answered with: a search page's
+/// `results` (parsed and deduplicated as an [`ExternalPage`]),
+/// or a channel/playlist/category/Twitch page's `items` plus
+/// its `categories`. Rows the platform models reject (unknown
+/// platform, empty ID, non-https page address) drop out, and
+/// repeats keep the first, like a page. The header document
+/// (`channel`/`playlist`/`category`) is not a card.
+pub fn external_cards_from_document(doc: &Value) -> Vec<ExternalCard> {
+    if doc.get("results").is_some_and(Value::is_array) {
+        return ExternalPage::from_value(doc).cards();
+    }
+    let mut cards: Vec<ExternalCard> = Vec::new();
+    let mut push = |result: ExternalResult| {
+        let card = ExternalCard::from_result(&result);
+        if !cards.iter().any(|kept| kept.key == card.key) {
+            cards.push(card);
+        }
+    };
+    if let Some(items) = doc.get("items").and_then(Value::as_array) {
+        for item in items.iter().filter_map(ExternalItem::from_value) {
+            push(ExternalResult::Item(item));
+        }
+    }
+    if let Some(categories) = doc.get("categories").and_then(Value::as_array) {
+        for category in categories.iter().filter_map(ExternalCategory::from_value) {
+            push(ExternalResult::Category(category));
+        }
+    }
+    cards
+}
+
 /// Where an external route points, with the query values the
 /// views read (`route.query.platform`/`id`/`tab`/`url`/
 /// `timestamp`, and TwitchPage's `tab`/`query`), which
@@ -9020,6 +9217,145 @@ mod tests {
             })
         );
         assert!(parse_external_target("/home").is_none());
+    }
+
+    #[test]
+    fn external_cards_flatten_every_result_kind() {
+        let item = ExternalCard::from_result(
+            &ExternalResult::from_value(&json!({
+                "kind": "item", "item": {
+                    "platform": "twitch", "id": "123", "url": "https://www.twitch.tv/videos/123",
+                    "title": "Stream", "author": "Chan", "channelId": "some chan",
+                    "thumbnail": "https://img.example/t.jpg", "duration": 3661.9,
+                    "viewCount": 42.7, "isLive": true,
+                    "category": "Game", "categoryId": "game one"
+                }
+            }))
+            .unwrap(),
+        );
+        assert_eq!(item.kind, ExternalCardKind::Item);
+        assert_eq!(item.title, "Stream");
+        assert_eq!(item.thumbnail, "https://img.example/t.jpg");
+        // Whole seconds/views; a live item keeps both facts.
+        assert_eq!(item.duration_seconds, Some(3661));
+        assert_eq!(item.view_count, Some(42));
+        assert!(item.is_live);
+        assert_eq!(item.channel_name, "Chan");
+        assert_eq!(
+            item.channel_href.as_deref(),
+            Some("#/external-channel?platform=twitch&id=some%20chan")
+        );
+        assert_eq!(
+            item.category_href.as_deref(),
+            Some("#/external-category?platform=twitch&id=game%20one")
+        );
+        assert_eq!(
+            item.href,
+            "#/external-media?url=https%3A%2F%2Fwww.twitch.tv%2Fvideos%2F123"
+        );
+        assert_eq!(item.url, "https://www.twitch.tv/videos/123");
+
+        let channel = ExternalCard::from_result(
+            &ExternalResult::from_value(&json!({
+                "kind": "channel", "channel": {
+                    "platform": "odysee", "id": "c1", "name": "Chan",
+                    "url": "https://odysee.com/@c", "avatar": "https://img.example/a.jpg"
+                }
+            }))
+            .unwrap(),
+        );
+        assert_eq!(channel.kind, ExternalCardKind::Channel);
+        assert_eq!(channel.title, "Chan");
+        assert_eq!(channel.thumbnail, "https://img.example/a.jpg");
+        assert_eq!(channel.duration_seconds, None);
+        assert_eq!(channel.href, "#/external-channel?platform=odysee&id=c1");
+        assert_eq!(channel.channel_href.as_deref(), Some(channel.href.as_str()));
+
+        // No channel ID: the author name has nowhere to link.
+        let playlist = ExternalCard::from_result(
+            &ExternalResult::from_value(&json!({
+                "kind": "playlist", "playlist": {
+                    "platform": "soundcloud", "id": "p1", "title": "Set",
+                    "url": "https://soundcloud.com/c/sets/p1", "author": "Chan",
+                    "thumbnail": "http://img.example/p.jpg", "itemCount": 9
+                }
+            }))
+            .unwrap(),
+        );
+        assert_eq!(playlist.kind, ExternalCardKind::Playlist);
+        assert_eq!(playlist.item_count, Some(9));
+        assert_eq!(playlist.channel_href, None);
+        // A non-https thumbnail drops to empty, not a broken image.
+        assert_eq!(playlist.thumbnail, "");
+        assert_eq!(
+            playlist.href,
+            "#/external-playlist?platform=soundcloud&id=p1"
+        );
+
+        let category = ExternalCard::from_result(
+            &ExternalResult::from_value(&json!({
+                "kind": "category", "category": {
+                    "platform": "twitch", "id": "game", "name": "Game",
+                    "url": "https://www.twitch.tv/directory/game",
+                    "thumbnail": "https://img.example/g.jpg", "viewerCount": 100
+                }
+            }))
+            .unwrap(),
+        );
+        assert_eq!(category.kind, ExternalCardKind::Category);
+        assert_eq!(category.title, "Game");
+        assert_eq!(category.viewer_count, Some(100));
+        assert_eq!(category.channel_name, "");
+        assert_eq!(category.href, "#/external-category?platform=twitch&id=game");
+        // Kinds sharing an ID string keep distinct keys.
+        assert_ne!(channel.key, category.key);
+    }
+
+    #[test]
+    fn external_cards_from_fetched_documents() {
+        // Channel/Twitch shape: header is not a card, invalid
+        // and repeated rows drop, categories follow items.
+        let cards = external_cards_from_document(&json!({
+            "channel": {"platform": "twitch", "id": "chan", "name": "Chan",
+                        "url": "https://www.twitch.tv/chan"},
+            "items": [
+                {"platform": "twitch", "id": "1", "title": "One",
+                 "url": "https://www.twitch.tv/videos/1", "duration": 60},
+                {"platform": "twitch", "id": "1", "title": "Repeat",
+                 "url": "https://www.twitch.tv/videos/1"},
+                {"platform": "nope", "id": "2", "url": "https://x.example/v"},
+                {"platform": "twitch", "id": "3", "url": "http://www.twitch.tv/videos/3"}
+            ],
+            "categories": [
+                {"platform": "twitch", "id": "game", "name": "Game",
+                 "url": "https://www.twitch.tv/directory/game"}
+            ]
+        }));
+        assert_eq!(
+            cards
+                .iter()
+                .map(|card| card.title.as_str())
+                .collect::<Vec<_>>(),
+            ["One", "Game"]
+        );
+        assert_eq!(cards[0].duration_seconds, Some(60));
+
+        // Search shape goes through the page parser/dedup.
+        let cards = external_cards_from_document(&json!({
+            "results": [
+                {"kind": "channel", "channel": {
+                    "platform": "odysee", "id": "c1", "name": "C",
+                    "url": "https://odysee.com/@c"}},
+                {"kind": "channel", "channel": {
+                    "platform": "odysee", "id": "c1", "name": "C again",
+                    "url": "https://odysee.com/@c"}}
+            ],
+            "continuation": "next"
+        }));
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].kind, ExternalCardKind::Channel);
+        assert!(external_cards_from_document(&json!({})).is_empty());
+        assert!(external_cards_from_document(&Value::Null).is_empty());
     }
 
     #[test]
