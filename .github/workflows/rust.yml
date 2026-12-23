@@ -174,6 +174,10 @@ jobs:
             bundles: app,dmg
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      # Steps with working-directory rust/shell would otherwise pick
+      # rust/rust-toolchain.toml (1.85); shell deps need newer rustc.
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Tauri Linux dependencies
@@ -436,6 +440,10 @@ jobs:
     needs: web
     continue-on-error: true
     runs-on: macos-latest
+    env:
+      # Same as android: rust/rust-toolchain.toml pins 1.85 for the
+      # workspace crates, but shell deps need newer rustc.
+      RUSTUP_TOOLCHAIN: stable
     # Shorter than android on purpose: this job is a probe while
     # the shell has no mobile library (see above), and a hung
     # macOS job holds a scarce runner. Queue time is bounded by

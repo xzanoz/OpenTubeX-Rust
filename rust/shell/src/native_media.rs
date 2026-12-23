@@ -2148,34 +2148,44 @@ impl FcastConnection {
         if let Some(packet) = self.queued.pop_front() {
             return Ok(Some(packet));
         }
-        let _ = self.stream.set_read_timeout(Some(timeout));
+        let deadline = std::time::Instant::now() + timeout;
         let mut buffer = [0u8; 8192];
-        match self.stream.read(&mut buffer) {
-            Ok(0) => Err("FCast receiver disconnected".to_string()),
-            Ok(len) => {
-                let packets = self
-                    .reader
-                    .push(&buffer[..len])
-                    .map_err(|e| e.to_string())?;
-                for (opcode, body) in packets {
-                    let value = match body {
-                        None => None,
-                        Some(bytes) => Some(
-                            serde_json::from_slice(&bytes)
-                                .map_err(|_| "FCast receiver disconnected".to_string())?,
-                        ),
-                    };
-                    self.queued.push_back((opcode, value));
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let _ = self.stream.set_read_timeout(Some(remaining));
+            match self.stream.read(&mut buffer) {
+                Ok(0) => return Err("FCast receiver disconnected".to_string()),
+                Ok(len) => {
+                    let packets = self
+                        .reader
+                        .push(&buffer[..len])
+                        .map_err(|e| e.to_string())?;
+                    for (opcode, body) in packets {
+                        let value = match body {
+                            None => None,
+                            Some(bytes) => Some(
+                                serde_json::from_slice(&bytes)
+                                    .map_err(|_| "FCast receiver disconnected".to_string())?,
+                            ),
+                        };
+                        self.queued.push_back((opcode, value));
+                    }
+                    if let Some(packet) = self.queued.pop_front() {
+                        return Ok(Some(packet));
+                    }
+                    // Partial packet: keep reading until the deadline.
                 }
-                Ok(self.queued.pop_front())
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Ok(None);
+                }
+                Err(_) => return Err("FCast receiver disconnected".to_string()),
             }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                Ok(None)
-            }
-            Err(_) => Err("FCast receiver disconnected".to_string()),
         }
     }
 }
