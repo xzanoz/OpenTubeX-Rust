@@ -76,7 +76,7 @@ pub fn timeout_error(url: &str) -> String {
 }
 
 /// What the challenge data says to do next.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ChallengeStep {
     /// An interpreter URL is already present; load it.
     LoadInterpreter(String),
@@ -91,6 +91,18 @@ pub enum ChallengeStep {
     /// `TypeError` from calling `startsWith` on `undefined`, not the
     /// missing-challenge error.
     MissingInterpreterUrl,
+}
+
+impl std::fmt::Debug for ChallengeStep {
+    /// The interpreter URL is a trusted-resource URL; never print it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ChallengeStep::LoadInterpreter(_) => f.write_str("LoadInterpreter(<redacted>)"),
+            ChallengeStep::FetchChallenge => f.write_str("FetchChallenge"),
+            ChallengeStep::MissingChallenge => f.write_str("MissingChallenge"),
+            ChallengeStep::MissingInterpreterUrl => f.write_str("MissingInterpreterUrl"),
+        }
+    }
 }
 
 /// The first look at `initialAttestationData.R`: no challenge throws,
@@ -193,6 +205,17 @@ pub fn integrity_token(first: Option<&str>) -> Result<&str, &'static str> {
 /// A missing third element counts as zero; `NaN` propagates.
 pub fn po_token_valid_for_secs(total: f64, elapsed: Option<f64>) -> f64 {
     total - elapsed.unwrap_or(0.0)
+}
+
+/// [`po_token_valid_for_secs`] for keeping an attestation: `None`
+/// when the raw response values give a non-finite or non-positive
+/// lifetime (missing/non-numeric elements arrive as `NaN` from the
+/// caller), instead of JavaScript's `NaN` expiry that no
+/// `now >= expiresAt` check ever trips. The caller still caps the
+/// lifetime when computing expiry.
+pub fn po_token_valid_for_secs_checked(total: f64, elapsed: Option<f64>) -> Option<f64> {
+    let valid = po_token_valid_for_secs(total, elapsed);
+    (valid.is_finite() && valid > 0.0).then_some(valid)
 }
 
 #[cfg(test)]
@@ -311,5 +334,33 @@ mod tests {
         assert_eq!(po_token_valid_for_secs(3600.0, Some(120.0)), 3480.0);
         assert_eq!(po_token_valid_for_secs(3600.0, None), 3600.0);
         assert!(po_token_valid_for_secs(f64::NAN, None).is_nan());
+    }
+    #[test]
+    fn checked_validity_rejects_raw_garbage() {
+        assert_eq!(
+            po_token_valid_for_secs_checked(3600.0, Some(120.0)),
+            Some(3480.0)
+        );
+        assert_eq!(po_token_valid_for_secs_checked(3600.0, None), Some(3600.0));
+        // Missing/non-numeric response elements, elapsed past total,
+        // and infinities keep no attestation.
+        for (total, elapsed) in [
+            (f64::NAN, None),
+            (3600.0, Some(f64::NAN)),
+            (120.0, Some(120.0)),
+            (120.0, Some(3600.0)),
+            (f64::INFINITY, None),
+            (-1.0, None),
+        ] {
+            assert_eq!(po_token_valid_for_secs_checked(total, elapsed), None);
+        }
+    }
+
+    #[test]
+    fn debug_never_prints_the_interpreter_url() {
+        let step = initial_challenge_step(true, Some("//cdn.example/secret-path.js"));
+        let shown = format!("{step:?}");
+        assert_eq!(shown, "LoadInterpreter(<redacted>)");
+        assert!(!shown.contains("secret"), "{shown}");
     }
 }

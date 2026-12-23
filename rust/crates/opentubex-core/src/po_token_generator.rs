@@ -156,10 +156,20 @@ pub fn generate_timeout_message() -> String {
 /// How the session proxy is set before an attestation: the given
 /// proxy, or back to the system route when disabled (the session
 /// outlives proxy changes).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ProxyConfig {
     Rules(String),
     System,
+}
+
+impl std::fmt::Debug for ProxyConfig {
+    /// A proxy URL can carry credentials; never print it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProxyConfig::Rules(_) => f.write_str("Rules(<redacted>)"),
+            ProxyConfig::System => f.write_str("System"),
+        }
+    }
 }
 
 pub fn proxy_config(proxy_url: Option<&str>) -> ProxyConfig {
@@ -188,10 +198,24 @@ pub fn attestation_stale(
     attestation_proxy != proxy_url || now_ms >= expires_at_ms || !view_open
 }
 
+/// Longest attestation lifetime kept, however long the raw
+/// `validForSecs` claims: a hostile or broken response must not pin
+/// one attestation (and its session) for years. A day is far above
+/// any real integrity-token lifetime, so parity is unaffected.
+pub const MAX_VALID_FOR_SECS: f64 = 24.0 * 60.0 * 60.0;
+
 /// Attestation expiry: its lifetime starts during the BotGuard run,
-/// so it counts from before the run started.
+/// so it counts from before the run started. A non-finite or
+/// non-positive lifetime is already expired (`i64::MIN`, so every
+/// stale/keep check rejects it, where JavaScript's `NaN` expiry
+/// would pass `now >= expiresAt`); an over-long one is capped at
+/// [`MAX_VALID_FOR_SECS`] and the addition saturates.
 pub fn expires_at_ms(started_at_ms: i64, valid_for_secs: f64) -> i64 {
-    started_at_ms + (valid_for_secs * 1000.0) as i64
+    if !valid_for_secs.is_finite() || valid_for_secs <= 0.0 {
+        return i64::MIN;
+    }
+    let capped_ms = (valid_for_secs.min(MAX_VALID_FOR_SECS) * 1000.0) as i64;
+    started_at_ms.saturating_add(capped_ms)
 }
 
 /// Whether the view is kept as the live attestation (with an expiry
@@ -200,9 +224,10 @@ pub fn keep_attestation(expires_at_ms: i64, now_ms: i64) -> bool {
     expires_at_ms > now_ms
 }
 
-/// Delay until the expiry timer releases the view.
+/// Delay until the expiry timer releases the view; never negative
+/// (a past expiry fires at once, as `setTimeout` treats it).
 pub fn expiry_delay_ms(expires_at_ms: i64, now_ms: i64) -> i64 {
-    expires_at_ms - now_ms
+    expires_at_ms.saturating_sub(now_ms).max(0)
 }
 
 /// What happens to a minted token and its attestation. Every token
@@ -243,6 +268,202 @@ pub fn closes_views_with_window(other_windows_open: usize) -> bool {
 /// view after the last app window closed, so it needs a window.
 pub fn can_attest(app_window_count: usize) -> bool {
     app_window_count > 0
+}
+
+/// Mints allowed from one attestation before it is refreshed. The
+/// source mints without limit until expiry; the cap bounds how long
+/// one BotGuard run (and its session) serves, at a count no normal
+/// viewing session reaches inside one attestation lifetime.
+pub const MAX_MINTS_PER_ATTESTATION: u32 = 128;
+
+/// Refresh this long before expiry: a mint may take the whole
+/// [`GENERATE_TIMEOUT_MS`], so starting one closer than that to
+/// expiry could finish against a dead attestation.
+pub const REFRESH_MARGIN_MS: i64 = GENERATE_TIMEOUT_MS as i64;
+
+/// Why a mint from the current attestation was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MintRefusal {
+    /// Nothing attested yet (first run pending or none kept): the
+    /// from-attestation path resolves `null` at once.
+    Unavailable,
+    /// Kept attestation discarded; run BotGuard again.
+    Refresh(RefreshReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshReason {
+    ProxyChanged,
+    Expired,
+    ExpiringSoon,
+    ViewClosed,
+    MintCapReached,
+    UntrustedToken,
+}
+
+/// The raw attestation state machine: the source's `firstTime` flag
+/// plus the one kept attestation (proxy, expiry, mint count), with
+/// the view, timers, and queue left to the caller. It stores no
+/// token and its `Debug` never prints the proxy URL, which can
+/// carry credentials. `generation` identifies the kept attestation
+/// so a stale expiry timer cannot discard a newer one (the source
+/// compares the view object for the same check).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AttestationState {
+    first_time: bool,
+    proxy_url: Option<String>,
+    expires_at_ms: Option<i64>,
+    mint_count: u32,
+    generation: u64,
+}
+
+impl Default for AttestationState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for AttestationState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttestationState")
+            .field("first_time", &self.first_time)
+            .field("has_proxy", &self.proxy_url.is_some())
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("mint_count", &self.mint_count)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl AttestationState {
+    pub fn new() -> Self {
+        Self {
+            first_time: true,
+            proxy_url: None,
+            expires_at_ms: None,
+            mint_count: 0,
+            generation: 0,
+        }
+    }
+
+    /// A full generation was requested: `firstTime` clears (and the
+    /// caller runs the shared init) on the first one only.
+    /// Returns whether this was that first request.
+    pub fn begin_generate(&mut self) -> bool {
+        let first = self.first_time;
+        self.first_time = false;
+        first
+    }
+
+    pub fn has_attestation(&self) -> bool {
+        self.expires_at_ms.is_some()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn mint_count(&self) -> u32 {
+        self.mint_count
+    }
+
+    /// Record a finished BotGuard run. Kept only while unexpired
+    /// (the source's `expiresAt > Date.now()`); otherwise any kept
+    /// attestation is discarded and the caller closes the view.
+    /// Returns the generation to arm the expiry timer with, and
+    /// its delay, when kept.
+    pub fn record_attestation(
+        &mut self,
+        proxy_url: Option<&str>,
+        started_at_ms: i64,
+        valid_for_secs: f64,
+        now_ms: i64,
+    ) -> Option<(u64, i64)> {
+        let expires = expires_at_ms(started_at_ms, valid_for_secs);
+        if !keep_attestation(expires, now_ms) {
+            self.discard();
+            return None;
+        }
+        self.first_time = false;
+        self.proxy_url = proxy_url.map(str::to_owned);
+        self.expires_at_ms = Some(expires);
+        self.mint_count = 0;
+        self.generation = self.generation.wrapping_add(1);
+        Some((self.generation, expiry_delay_ms(expires, now_ms)))
+    }
+
+    /// Decide one mint from the kept attestation, consuming a mint
+    /// slot on success. A stale, expiring, or capped attestation
+    /// is discarded here, so the caller re-attests instead of
+    /// minting against it; `Unavailable` discards nothing.
+    pub fn take_mint_slot(
+        &mut self,
+        proxy_url: Option<&str>,
+        now_ms: i64,
+        view_open: bool,
+    ) -> Result<(), MintRefusal> {
+        if !can_mint_from_attestation(self.first_time, self.has_attestation()) {
+            return Err(MintRefusal::Unavailable);
+        }
+        let expires = self.expires_at_ms.expect("kept attestation has expiry");
+        let reason = if self.proxy_url.as_deref() != proxy_url {
+            Some(RefreshReason::ProxyChanged)
+        } else if now_ms >= expires {
+            Some(RefreshReason::Expired)
+        } else if !view_open {
+            Some(RefreshReason::ViewClosed)
+        } else if self.mint_count >= MAX_MINTS_PER_ATTESTATION {
+            Some(RefreshReason::MintCapReached)
+        } else if expires.saturating_sub(now_ms) <= REFRESH_MARGIN_MS {
+            Some(RefreshReason::ExpiringSoon)
+        } else {
+            None
+        };
+        match reason {
+            Some(reason) => {
+                self.discard();
+                Err(MintRefusal::Refresh(reason))
+            }
+            None => {
+                self.mint_count += 1;
+                Ok(())
+            }
+        }
+    }
+
+    /// Apply [`token_outcome`] to a minted token: an untrusted one
+    /// discards the attestation it came from.
+    pub fn record_token(&mut self, is_attested: bool, from_attestation_path: bool) -> TokenOutcome {
+        let outcome = token_outcome(is_attested, from_attestation_path);
+        if outcome != TokenOutcome::Keep {
+            self.discard();
+        }
+        outcome
+    }
+
+    /// The expiry timer fired: discard only if it was armed for the
+    /// attestation still kept. Returns whether it discarded.
+    pub fn expiry_timer_fired(&mut self, generation: u64) -> bool {
+        if self.has_attestation() && generation == self.generation {
+            self.discard();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Discard the kept attestation (idempotent); the caller closes
+    /// the view and clears the session when this returns `true`.
+    pub fn discard(&mut self) -> bool {
+        let had = self.has_attestation();
+        self.proxy_url = None;
+        self.expires_at_ms = None;
+        self.mint_count = 0;
+        if had {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        had
+    }
 }
 
 #[cfg(test)]
@@ -339,5 +560,118 @@ mod tests {
             generate_timeout_message(),
             "PO token generation timed out after 30000ms"
         );
+    }
+    #[test]
+    fn expiry_rejects_invalid_and_caps_absurd_lifetimes() {
+        // JavaScript NaN expiry would pass `now >= expiresAt`; here
+        // every invalid lifetime is already expired.
+        for valid in [f64::NAN, f64::INFINITY, 0.0, -60.0] {
+            let expires = expires_at_ms(1_000, valid);
+            assert!(attestation_stale(None, None, 1_000, expires, true));
+            assert!(!keep_attestation(expires, 1_000));
+            assert_eq!(expiry_delay_ms(expires, 1_000), 0);
+        }
+        assert_eq!(
+            expires_at_ms(0, 10.0 * MAX_VALID_FOR_SECS),
+            (MAX_VALID_FOR_SECS * 1000.0) as i64
+        );
+        // No overflow panic at the clock's edge.
+        assert_eq!(expires_at_ms(i64::MAX, 60.0), i64::MAX);
+        assert_eq!(expiry_delay_ms(1_000, 2_000), 0);
+    }
+
+    #[test]
+    fn state_machine_parity_with_the_source() {
+        let mut state = AttestationState::new();
+        // First run pending: from-attestation mint is unavailable.
+        assert_eq!(
+            state.take_mint_slot(None, 0, true),
+            Err(MintRefusal::Unavailable)
+        );
+        assert!(state.begin_generate());
+        assert!(!state.begin_generate());
+        assert_eq!(
+            state.take_mint_slot(None, 0, true),
+            Err(MintRefusal::Unavailable)
+        );
+        // Kept while unexpired; timer armed for its generation.
+        let (generation, delay) = state
+            .record_attestation(Some("http://proxy"), 0, 3600.0, 1_000)
+            .expect("kept");
+        assert_eq!(delay, 3_599_000);
+        assert_eq!(
+            state.take_mint_slot(Some("http://proxy"), 2_000, true),
+            Ok(())
+        );
+        assert_eq!(state.mint_count(), 1);
+        // A stale timer for another generation discards nothing.
+        assert!(!state.expiry_timer_fired(generation + 1));
+        assert!(state.has_attestation());
+        // Untrusted token discards; discard is idempotent.
+        assert_eq!(
+            state.record_token(false, true),
+            TokenOutcome::DiscardAndResolveNull
+        );
+        assert!(!state.has_attestation());
+        assert!(!state.discard());
+        // Already-expired run is not kept.
+        assert_eq!(state.record_attestation(None, 0, 1.0, 2_000), None);
+        assert!(!state.has_attestation());
+    }
+
+    #[test]
+    fn state_machine_refresh_reasons() {
+        let kept = |state: &mut AttestationState| {
+            state.record_attestation(None, 0, 3600.0, 0).expect("kept")
+        };
+        let mut state = AttestationState::new();
+        kept(&mut state);
+        assert_eq!(
+            state.take_mint_slot(Some("http://other"), 0, true),
+            Err(MintRefusal::Refresh(RefreshReason::ProxyChanged))
+        );
+        kept(&mut state);
+        assert_eq!(
+            state.take_mint_slot(None, 0, false),
+            Err(MintRefusal::Refresh(RefreshReason::ViewClosed))
+        );
+        kept(&mut state);
+        // Inside the refresh margin (== one mint timeout) and at expiry.
+        assert_eq!(
+            state.take_mint_slot(None, 3_600_000 - REFRESH_MARGIN_MS, true),
+            Err(MintRefusal::Refresh(RefreshReason::ExpiringSoon))
+        );
+        kept(&mut state);
+        assert_eq!(
+            state.take_mint_slot(None, 3_600_000, true),
+            Err(MintRefusal::Refresh(RefreshReason::Expired))
+        );
+        // Mint cap: exactly MAX mints, then refresh.
+        kept(&mut state);
+        for _ in 0..MAX_MINTS_PER_ATTESTATION {
+            assert_eq!(state.take_mint_slot(None, 0, true), Ok(()));
+        }
+        assert_eq!(
+            state.take_mint_slot(None, 0, true),
+            Err(MintRefusal::Refresh(RefreshReason::MintCapReached))
+        );
+        assert!(!state.has_attestation());
+        // Expiry timer for the kept generation discards it.
+        let (generation, _) = kept(&mut state);
+        assert!(state.expiry_timer_fired(generation));
+        assert!(!state.has_attestation());
+    }
+
+    #[test]
+    fn debug_never_prints_the_proxy() {
+        let mut state = AttestationState::new();
+        state.record_attestation(Some("http://user:secret@proxy:8080"), 0, 3600.0, 0);
+        let shown = format!(
+            "{state:?} {:?}",
+            proxy_config(Some("http://user:secret@proxy"))
+        );
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(!shown.contains("@proxy"), "{shown}");
+        assert!(shown.contains("has_proxy: true"), "{shown}");
     }
 }

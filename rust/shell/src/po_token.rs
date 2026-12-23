@@ -11,8 +11,14 @@
 //! Caller boundary: the coordinator registers `mod po_token;`,
 //! manages one [`PoTokenState`], and adds the three commands to
 //! `generate_handler!`. The renderer supplies the session context,
-//! attestation data, yt config, and the shipped bgutils-js URLs,
-//! exactly as the Electron renderer supplied the first three. No
+//! attestation data, and yt config, exactly as the Electron
+//! renderer did. It does not choose what code runs in the
+//! minting window: the bgutils-js URLs are the shell's, injected
+//! as `window.OpenTubeXHost.bgutilsUrls` by the initialization
+//! script and filled in here when the renderer omits them; a
+//! renderer-supplied URL is accepted only when it is exactly the
+//! pinned build or the canonical app-local asset for that module
+//! (see `validate_bgutils_urls`). No
 //! capability entry is wanted for the `po-token` window: it must
 //! keep no core permissions, and results come back by polling
 //! `eval_with_callback`, never by IPC from that window. The
@@ -62,7 +68,19 @@
 //! discard. The queue is bounded; a full queue is an error, not
 //! unbounded waiting.
 //!
-//! Honest limits, not hidden: Tauri exposes no session header
+//! Honest limits, not hidden: no bgutils-js bundle is vendored
+//! in this repo yet (only the `bgutils-js` dependency declaration
+//! and its lockfile integrity), so the pinned URLs still load
+//! the exact 4.0.3 build from esm.sh at mint time; that is a
+//! remote-code dependency the pin only narrows, not removes.
+//! Once a scanned 4.0.3 build is vendored into the frontend dist
+//! as `bgutils/botguard.js`, `bgutils/utils.js`, and
+//! `bgutils/webpo.js` (the trunk copy-file route the bridge and
+//! Shaka already take), the defaults switch to the app-local
+//! asset URLs `validate_bgutils_urls` already accepts, with no
+//! renderer change. Whether either source's dynamic `import()`
+//! passes CORS from the data-page origin is unproven until run
+//! in the packaged app. Tauri exposes no session header
 //! rewrite, so the Electron referer/CORS injection, permission
 //! handlers, and spellchecker switch have no equivalent here;
 //! whether the bridge's fetches pass CORS from the data-page
@@ -440,40 +458,80 @@ fn validate_generate(
     })
 }
 
-/// The bgutils-js module URLs, validated before they reach the
-/// bridge's dynamic `import()` in the isolated window. Only
-/// `https://` (the shipped CDN build) and the app's own local
-/// schemes (`tauri://`, `asset://`, `tauri.localhost`) may load
-/// code there; `data:`, `blob:`, `file:`, plain `http://`, and
-/// credential-bearing URLs are refused, so a compromised
-/// renderer cannot run arbitrary code in the minting session.
-/// Returns a fresh object with exactly the three keys, trimmed,
-/// so nothing extra is forwarded.
+/// The bgutils-js build this shell pins: the version
+/// `package.json` declares and `pnpm-lock.yaml` locks, the same
+/// build the bridge harness loads. Bumping it is a deliberate
+/// shell change (with the vendored bundle, once there is one),
+/// never a renderer choice.
+const BGUTILS_VERSION: &str = "4.0.3";
+/// The three bgutils-js subpath modules, in bridge order.
+const BGUTILS_KEYS: [&str; 3] = ["botguard", "utils", "webpo"];
+
+/// The shell's own bgutils-js URLs for one module: the pinned
+/// CDN build until a scanned bundle is vendored into the
+/// frontend dist, then the app-local asset below.
+fn pinned_bgutils_url(key: &str) -> String {
+    format!("https://esm.sh/bgutils-js@{BGUTILS_VERSION}/{key}")
+}
+
+/// The canonical app-local asset URLs for one module, once the
+/// bundle is vendored as `bgutils/<key>.js` in the frontend
+/// dist: `tauri://localhost` serves the embedded assets, and
+/// `http://tauri.localhost` is its Windows/Android spelling.
+/// (`asset://` is not one: the shell does not enable Tauri's
+/// `protocol-asset` feature, so it would load nothing.)
+fn local_bgutils_urls(key: &str) -> [String; 2] {
+    [
+        format!("tauri://localhost/bgutils/{key}.js"),
+        format!("http://tauri.localhost/bgutils/{key}.js"),
+    ]
+}
+
+/// The bgutils-js module URLs, settled before they reach the
+/// bridge's dynamic `import()` in the isolated window. The
+/// renderer does not pick code for that window: a missing or
+/// `null` key takes the shell's pinned URL, and a supplied one
+/// is accepted only as exactly that pinned URL or the canonical
+/// app-local asset for the same module. Any other host, version,
+/// path, query, fragment, credential, or scheme (`data:`,
+/// `blob:`, `file:`, plain `http://` elsewhere) is refused, so
+/// a compromised renderer cannot run arbitrary or swapped code
+/// in the minting session. Returns a fresh object with exactly
+/// the three keys, so nothing extra is forwarded.
 fn validate_bgutils_urls(urls: &Value) -> Result<Value, String> {
+    if !urls.is_object() && !urls.is_null() {
+        return Err("bgutilsUrls must be an object".to_string());
+    }
     let mut validated = serde_json::Map::new();
-    for key in ["botguard", "utils", "webpo"] {
-        let raw = urls
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .ok_or_else(|| format!("bgutilsUrls.{key} must be a non-empty string"))?;
-        // Errors never echo the URL: a refused one can carry a
-        // password, and it must not ride back to the renderer.
-        let parsed =
-            tauri::Url::parse(raw).map_err(|_| format!("bgutilsUrls.{key} must be a valid URL"))?;
-        let local = matches!(parsed.scheme(), "tauri" | "asset")
-            || parsed.host_str() == Some("tauri.localhost");
-        if !(parsed.scheme() == "https" || local)
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || (parsed.scheme() == "https" && parsed.host_str().is_none())
-        {
-            return Err(format!(
-                "bgutilsUrls.{key} must be an https:// or app-local URL"
-            ));
-        }
-        validated.insert(key.to_string(), Value::String(raw.to_string()));
+    for key in BGUTILS_KEYS {
+        let pinned = pinned_bgutils_url(key);
+        let url = match urls.get(key) {
+            None | Some(Value::Null) => pinned,
+            Some(value) => {
+                let raw = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                    .ok_or_else(|| format!("bgutilsUrls.{key} must be a non-empty string"))?;
+                // Errors never echo the URL: a refused one can
+                // carry a password, and it must not ride back
+                // to the renderer. Comparing the parsed,
+                // canonical form keeps spelling tricks
+                // (default ports, dot segments, case) from
+                // smuggling a different URL past the pin.
+                let parsed = tauri::Url::parse(raw)
+                    .map_err(|_| format!("bgutilsUrls.{key} must be a valid URL"))?;
+                let canonical = parsed.to_string();
+                if canonical != pinned && !local_bgutils_urls(key).contains(&canonical) {
+                    return Err(format!(
+                        "bgutilsUrls.{key} must be the pinned bgutils-js \
+                         {BGUTILS_VERSION} build or its app-local asset"
+                    ));
+                }
+                canonical
+            }
+        };
+        validated.insert(key.to_string(), Value::String(url));
     }
     Ok(Value::Object(validated))
 }
@@ -518,8 +576,23 @@ fn expose_bridge(source: &str) -> String {
     script
 }
 
+/// The initialization script for the minting window: the bridge
+/// plus the shell's own bgutils-js URLs injected as
+/// `window.OpenTubeXHost.bgutilsUrls`, the bridge's documented
+/// host fallback, frozen so page code cannot repoint it. The
+/// generate payload carries the same validated URLs, so the
+/// injection is the fallback, not a second source of truth.
 fn bridge_script() -> String {
-    expose_bridge(include_str!("../../bridge/player-bridge.js"))
+    let urls = serde_json::Value::Object(
+        BGUTILS_KEYS
+            .iter()
+            .map(|key| (key.to_string(), pinned_bgutils_url(key).into()))
+            .collect(),
+    );
+    format!(
+        "window.OpenTubeXHost=Object.freeze({{bgutilsUrls:Object.freeze({urls})}});\n{}",
+        expose_bridge(include_str!("../../bridge/player-bridge.js"))
+    )
 }
 
 /// Script that starts a full BotGuard mint and stores the outcome
@@ -1269,9 +1342,9 @@ mod tests {
             serde_json::json!({"R": {"bgChallenge": {}}}),
             serde_json::json!({"EVENT_ID": "x"}),
             serde_json::json!({
-                "botguard": "https://example.invalid/botguard.js",
-                "utils": "https://example.invalid/utils.js",
-                "webpo": "https://example.invalid/webpo.js",
+                "botguard": "https://esm.sh/bgutils-js@4.0.3/botguard",
+                "utils": "https://esm.sh/bgutils-js@4.0.3/utils",
+                "webpo": "https://esm.sh/bgutils-js@4.0.3/webpo",
             }),
             None,
         )
@@ -1485,9 +1558,9 @@ mod tests {
             )
         };
         let urls = serde_json::json!({
-            "botguard": "https://example.invalid/botguard.js",
-            "utils": "https://example.invalid/utils.js",
-            "webpo": "https://example.invalid/webpo.js",
+            "botguard": "https://esm.sh/bgutils-js@4.0.3/botguard",
+            "utils": "https://esm.sh/bgutils-js@4.0.3/utils",
+            "webpo": "https://esm.sh/bgutils-js@4.0.3/webpo",
         });
         let initial = serde_json::json!({"R": {}});
         assert!(bad("", serde_json::json!({}), initial.clone(), urls.clone()).is_err());
@@ -1499,17 +1572,27 @@ mod tests {
             urls.clone()
         )
         .is_err());
-        assert!(bad(
+        // A missing module takes the shell's pinned URL; the
+        // renderer never has to (or gets to) choose the code.
+        let defaulted = bad(
             "v",
             serde_json::json!({}),
             initial,
-            serde_json::json!({"botguard": "https://example.invalid/b.js", "utils": "https://example.invalid/u.js"})
+            serde_json::json!({"botguard": "tauri://localhost/bgutils/botguard.js"}),
         )
-        .is_err());
+        .expect("missing keys default to the pin");
+        assert_eq!(
+            defaulted.bgutils_urls["botguard"],
+            "tauri://localhost/bgutils/botguard.js"
+        );
+        assert_eq!(
+            defaulted.bgutils_urls["webpo"],
+            "https://esm.sh/bgutils-js@4.0.3/webpo"
+        );
     }
 
     #[test]
-    fn bgutils_urls_only_load_https_or_app_local_code() {
+    fn bgutils_urls_are_the_shells_pin_or_its_local_asset() {
         let urls = |botguard: &str| {
             serde_json::json!({
                 "botguard": botguard,
@@ -1518,33 +1601,56 @@ mod tests {
                 "extra": "https://example.invalid/extra.js",
             })
         };
-        // Shipped CDN and app-local builds pass, trimmed, with
-        // extra keys dropped instead of forwarded.
+        // The pinned build and the canonical app-local asset
+        // pass, trimmed, with extra keys dropped, not forwarded.
         let ok = validate_bgutils_urls(&urls(" https://esm.sh/bgutils-js@4.0.3/botguard "))
-            .expect("https");
+            .expect("pinned");
         assert_eq!(ok["botguard"], "https://esm.sh/bgutils-js@4.0.3/botguard");
         assert!(ok.get("extra").is_none());
         assert!(validate_bgutils_urls(&urls("tauri://localhost/bgutils/botguard.js")).is_ok());
         assert!(validate_bgutils_urls(&urls("http://tauri.localhost/bgutils/botguard.js")).is_ok());
-        // Anything that would run other code in the isolated
-        // session is refused before enqueueing.
+        // Omitted entirely, the shell injects its own pin.
+        let defaulted = validate_bgutils_urls(&Value::Null).expect("null defaults");
+        assert_eq!(defaulted["utils"], "https://esm.sh/bgutils-js@4.0.3/utils");
+        // Anything else would run other code in the isolated
+        // session and is refused before enqueueing: another
+        // host, another version, a swapped module, a query or
+        // credential riding the pinned host, a lookalike local
+        // asset, or a scheme that loads inline or local files.
         for bad in [
+            "https://example.invalid/botguard.js",
+            "https://esm.sh/bgutils-js@4.0.2/botguard",
+            "https://esm.sh/bgutils-js/botguard",
+            "https://esm.sh/bgutils-js@4.0.3/utils",
+            "https://esm.sh/bgutils-js@4.0.3/botguard?x=1",
+            "https://esm.sh/bgutils-js@4.0.3/botguard#x",
+            "https://user:pass@esm.sh/bgutils-js@4.0.3/botguard",
+            "https://esm.sh:8443/bgutils-js@4.0.3/botguard",
+            "tauri://localhost/bgutils/utils.js",
+            "tauri://localhost/other/botguard.js",
+            "asset://localhost/bgutils/botguard.js",
+            "ftp://tauri.localhost/bgutils/botguard.js",
             "data:text/javascript,evil()",
             "blob:https://example.invalid/id",
             "file:///etc/passwd",
             "javascript:evil()",
             "http://example.invalid/botguard.js",
-            "https://user:pass@example.invalid/botguard.js",
             "not a url",
             "",
         ] {
             assert!(validate_bgutils_urls(&urls(bad)).is_err(), "{bad}");
         }
         assert!(validate_bgutils_urls(&serde_json::json!([])).is_err());
+        assert!(validate_bgutils_urls(&serde_json::json!({"botguard": 1})).is_err());
         // The refusal never echoes the credential-bearing URL.
-        let error = validate_bgutils_urls(&urls("https://user:secret@example.invalid/b.js"))
+        let error = validate_bgutils_urls(&urls("https://user:secret@esm.sh/b.js"))
             .expect_err("credential URL refused");
         assert!(!error.contains("secret"), "{error}");
+        // The initialization script injects the same pin as the
+        // bridge's host fallback, frozen against repointing.
+        let script = bridge_script();
+        assert!(script.contains("window.OpenTubeXHost=Object.freeze({bgutilsUrls:Object.freeze("));
+        assert!(script.contains("\"botguard\":\"https://esm.sh/bgutils-js@4.0.3/botguard\""));
     }
 
     #[test]

@@ -77,6 +77,67 @@ Mirrors what `FtShakaVideoPlayer.vue` uses. Resolves to a handle:
   the resolved hook as `ctx.sabrUmpRequest`), and with no hook at all
   segment requests reject `player/sabr-unsupported` naming the
   injection points.
+
+  The hook contract is plain data in, raw bytes out. Each segment
+  request calls `sabrUmpRequest(request, { signal, progressUpdated })`
+  with `{ scheme, uri, formatId, format, isInit, streamKind,
+  sequenceNumber, startTimeMs, resolution, videoFormatId, url,
+  method, headers, body, requestType, innertubeClientVersion,
+  clientInfo, poToken, ustreamerConfig, sabrData }` (the session
+  inputs from `sabrData`, plus `X-Youtube-Client-Version` in
+  `headers` when a client version is known). It resolves to the raw
+  UMP response for one `VideoPlaybackAbrRequest` POST, as bytes or
+  `{ data, uri?, headers?, timeMs? }`; the bridge extracts the wanted
+  init/media segment, caches complete segments sent ahead in the same
+  response, and reports session signals (`sabr:attestation-pending`,
+  `sabr:attestation-required`, `sabr:stream-protection`,
+  `sabr:redirect`, `sabr:reload-player`, `sabr:error`, `sabr:backoff`)
+  through `onEvent` with no URL or token in the detail. Redirect,
+  backoff, playback-cookie and context state stay with the hook: a
+  response carrying no complete wanted segment rejects
+  `player/operation-failed` naming the session answer, and the host
+  applies it and retries its POST. `options.sabrSegmentRequest` is
+  the alternative for a host that already extracts segments; it wins
+  over `sabrUmpRequest` and resolves to finished segment bytes.
+
+  Plain web versus shell differs only in who injects the hook. The
+  Tauri shell injects `window.OpenTubeXHost.sabrUmpRequest` into every
+  renderer (`ump_host_injection_script` in `rust/shell/src/lib.rs`):
+  it forwards the request object to the shell `sabr_ump_request`
+  command, which owns the POST, the googlevideo host allowlist and
+  the size caps, and returns the raw UMP as a `Uint8Array`. An
+  already-injected hook wins over the shell script, `window.__TAURI__`
+  is resolved at call time, and the shell wrapper takes only the
+  request, so bridge aborts reject the Shaka operation without
+  cancelling the shell POST already in flight. The plain web build
+  ships no injector: with no `setSabrUmpRequest(fn)`, no
+  `window.OpenTubeXHost.sabrUmpRequest` and no explicit option, the
+  manifest still registers but every segment request rejects
+  `player/sabr-unsupported`. A non-function injected value rejects
+  the same way, naming the bad injection. `setSabrUmpRequest(fn)`
+  wins over `window.OpenTubeXHost.sabrUmpRequest` when both exist.
+
+  VOD segment references are host-measured plain data, not parsed
+  here. The bridge parser is VOD-only (a live manifest rejects
+  `player/sabr-unsupported`) and never parses an MP4 `sidx` box or
+  WebM Cues out of the init/index document. Each format supplies
+  either measured `format.segments` (`[{ startTime, endTime,
+  sequenceNumber?, startTimeMs? }]`, seconds) or a
+  `segmentDurationSec`/`targetDurationSec` the bridge tiles into
+  estimated references; with neither, the format rejects
+  `player/sabr-unsupported` instead of inventing reference times.
+  The measured list is what Rust builds from the raw init response:
+  `InitIndex` in `opentubex-net` slices `initRange`/`indexRange`
+  (inclusive byte ranges) and parses the index, `sidx` references for
+  MP4 and CuePoints for WebM, into segment sequence/start/end times
+  (`InitIndex::apply_to`); `vod_segment_layout` in the web crate
+  validates the container kind and ranges from the raw format. The
+  raw init/index document itself reaches the bridge as
+  `sabrData.initIndexDocuments` (base64 `data`/`dataBase64` so it
+  crosses JSON, or raw bytes in-process) or through
+  `options.sabrInitIndexRequest`; the scheme plugin answers Shaka
+  `&init` requests from it, and with no document source and no hook
+  the init request rejects instead of inventing bytes.
 - `play()`, `pause()`, `seek(seconds)`, `setVolume(v)`, `setMuted(b)`,
   `setPlaybackRate(rate)`, `setLoop(b)`, `retryStreaming()`, `goToLive()`
 - `getState()`: `currentTime`, `duration`, `paused`, `ended`, `seeking`,
@@ -198,7 +259,7 @@ arguments (`extractor/invalid-argument`) and wrap failures as
 
 `player-bridge.test.mjs` covers this surface against mock youtubei.js,
 shaka-player and bgutils-js libraries plus a fake media element
-(`node --test rust/bridge/player-bridge.test.mjs`, 26 tests, including
+(`node --test rust/bridge/player-bridge.test.mjs`, 41 tests, including
 the harness `--json` mode below against a mock library in the pinned
 dist layout, and the PO-token `globalObject` fallback described
 below). The real youtubei.js/bgutils-js builds were exercised
@@ -216,6 +277,45 @@ Port of `src/botGuardScript.js`: fetches the BotGuard challenge if
 needed, runs the interpreter, snapshots, exchanges for an integrity
 token, and mints a content-bound PO token. The minter is kept in module
 state, mirroring `src/main/poTokenGenerator.js`:
+
+`bgutilsUrls` (`{ botguard, utils, webpo }`) resolves per key: an
+explicit option wins, a missing key falls back to the host injection
+`window.OpenTubeXHost.bgutilsUrls`, and all three must end up
+non-empty strings or the call rejects `po-token/invalid-argument`
+before any import. Who injects depends on the host. The Tauri shell
+injects a frozen `window.OpenTubeXHost.bgutilsUrls` (the pinned
+bgutils-js 4.0.3 esm.sh subpaths) only into its isolated minting
+window, and the generate payload carries the same shell-validated
+URLs, so the injection is a fallback there, not a second source. The
+shell renderer gets no `bgutilsUrls` injection, and the plain web
+dist bundles no bgutils-js build: on those surfaces the URLs must
+arrive on the watch document or through the settings carrier
+(`sabr_mint_request` in the web crate merges document, then settings,
+then any host injection per key), and with no source the mint request
+is not built at all rather than inventing a URL. No bgutils-js build
+is vendored in the repo yet, so the shell pin still loads remote code
+from esm.sh at mint time.
+
+`initialAttestationData` is the raw watch-page attestation (the
+`window.ytAtN(...)` object a shell/bridge merge lifted; a bare
+`/player` answer does not carry it), passed verbatim. The bridge
+requires `initialAttestationData.R` to be an object with
+`R.bgChallenge`. When the challenge carries an interpreter URL
+(`bgChallenge.interpreterUrl`, protocol-relative URLs pinned to
+HTTPS), the bridge loads it directly and `program`/`globalName` run
+it. When it carries none, the bridge refreshes the challenge itself:
+one POST to
+`https://www.youtube.com/youtubei/v1/att/get?prettyPrint=false&alt=json`
+with `{ engagementType: 'ENGAGEMENT_TYPE_UNBOUND', eacrToken:
+initialAttestationData.T, context }`, visitor/client-version headers
+from `context.client`, and `credentials: 'omit'`; a non-OK answer or
+a refreshed challenge still missing the interpreter URL rejects
+`po-token/challenge-failed` with the status only, never the response
+body. Rust validates the same shape earlier (`raw_attestation` in the
+web crate names the missing piece: no `R.bgChallenge`, an interpreter
+URL without `program`/`globalName`, or neither URL nor `T` token),
+and malformed attestation stays absent from the watch document
+instead of reaching the mint.
 
 - `mintFromAttestation(videoId)`: mint from the current attestation
   without a new BotGuard run; `null` when there is none.
@@ -629,23 +729,39 @@ SABR playback, as far as this VM has actually proven it:
   stayed 2, attestation pending, in both segment runs, so media
   withholding after about a minute and token refresh over a long
   session are still open), and sustained segment-by-segment
-  playback past the first response. Auto quality stays unavailable
+  playback past the first response. The shell wiring exists on paper
+  (`sabrUmpRequest` injection plus `sabr_ump_request`, the isolated
+  minting window with its pinned bgutils-js injection), but no real
+  mint or SABR/UMP playback has been observed in a packaged desktop
+  build, and whether the bgutils-js dynamic imports and BotGuard
+  fetches pass CORS from the minting window's data-page origin is
+  unproven until run there. On the plain web there is no UMP hook
+  and no bundled bgutils-js, so SABR segment requests reject
+  `player/sabr-unsupported` and no mint request is built until a
+  host supplies both. The phone gate above is likewise unrun: no
+  real-phone or phone-viewport browser run, and none of its six
+  manual items (tap play, seek, quality/captions, fullscreen/rotate,
+  background/foreground, a real SABR video watched at least 60
+  seconds), has been recorded, so `passed` stays `false` and real
+  playback on a phone is unproven. Auto quality stays unavailable
   on SABR streams, as in the current app. Direct format URLs should
   not be expected from an anonymous WEB session, token or not,
   based on the runs above.
 
 Next steps, in order:
 
-1. Wire `serverAbrStreamingUrl` plus the minted PO token into the
-   SABR path above in the app shell and play it through Shaka; the
-   harness segment fetch is done, playback is the remaining
-   evidence. In the app, minting still belongs in the isolated
-   Tauri webview with no user data, mirroring
-   `src/main/poTokenGenerator.js` and `src/botGuardScript.js`; the
-   jsdom run is a harness check, not the app's minting home.
-2. Keep the browser gate above for the web build: Node success does
-   not cover CORS, the eval CSP the decipher evaluator needs, or
-   Shaka playback.
+1. Play a real SABR video through Shaka in the packaged shell (the
+   wiring and the harness segment fetch are done; observed playback,
+   a fully attested session, and token refresh over a long session
+   are the remaining evidence), and decide the plain-web source for
+   the UMP hook and bgutils-js builds. In the app, minting still
+   belongs in the isolated Tauri webview with no user data,
+   mirroring `src/main/poTokenGenerator.js` and
+   `src/botGuardScript.js`; the jsdom run is a harness check, not
+   the app's minting home.
+2. Run the browser/phone gate above for the web build and record
+   the manual items: Node success does not cover CORS, the eval CSP
+   the decipher evaluator needs, Shaka playback, or a real phone.
 
 ## What must not enter the bridge
 

@@ -68,8 +68,12 @@
 //! On `wasm32` the thin binding at the bottom forwards command JSON to
 //! `window.OpenTubeXBridge.send` and parses event JSON strings from
 //! `window.OpenTubeXBridge.onEvent`; the bridge object must exist
-//! before either is called. No `js-sys` is required for that; add it
-//! only if the bridge later needs DOM access from Rust.
+//! before either is called. It also serves the plain-web side of
+//! the SABR UMP hook ([`SabrUmpHost`]): the shell injects
+//! `window.OpenTubeXHost.sabrUmpRequest`, the plain browser has no
+//! host and gets an honest unsupported error instead of a direct
+//! fetch that would only fail CORS, and request/response are
+//! validated before anything crosses.
 
 use serde_json::{json, Value};
 
@@ -716,6 +720,234 @@ pub fn po_token_mint_error(error: &Value) -> String {
         (false, true) => code,
         (true, false) => message,
         (true, true) => "PO token minting failed".to_owned(),
+    }
+}
+
+/// Largest bridge `sabrUmpRequest` JSON accepted, the shell's
+/// `MAX_SABR_REQUEST_JSON_BYTES` cap: a real request (session URL,
+/// format, token and config strings, the nested `sabrData` copy) is
+/// a few kilobytes.
+pub const MAX_SABR_UMP_REQUEST_JSON_BYTES: usize = 1024 * 1024;
+
+/// Largest raw UMP answer accepted from the host hook, the net
+/// crate's `MAX_SABR_RESPONSE_BYTES`: one response supplies one
+/// requested segment. Checked before the bytes are copied out of
+/// the JS typed array, so an oversized answer is refused, not
+/// duplicated first.
+pub const MAX_SABR_UMP_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Whether this page carries the host's SABR UMP hook. The Tauri
+/// shell injects `window.OpenTubeXHost.sabrUmpRequest` (forwarding
+/// to its `sabr_ump_request` command, which owns the POST); the
+/// plain web build has no shell, so normally nothing is injected
+/// there. Detection is per call, like the bridge's own resolution:
+/// a hook injected after load still counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SabrUmpHost {
+    /// `window.OpenTubeXHost.sabrUmpRequest` is a function.
+    Present,
+    /// Something is injected under that name, but it is not a
+    /// function: a broken host, reported as such instead of being
+    /// mistaken for the plain web.
+    NotAFunction,
+    /// No host hook on this page (the plain browser).
+    Absent,
+}
+
+impl SabrUmpHost {
+    /// Classifies a probe of `window.OpenTubeXHost.sabrUmpRequest`:
+    /// whether the property holds a non-null value, and whether
+    /// that value is callable. A throwing getter probes as absent,
+    /// as in the bridge.
+    pub fn from_probe(present: bool, is_function: bool) -> Self {
+        match (present, is_function) {
+            (_, true) => Self::Present,
+            (true, false) => Self::NotAFunction,
+            (false, false) => Self::Absent,
+        }
+    }
+
+    /// The honest failure for a request this page cannot serve, or
+    /// `None` when the hook can. Without a host there is no direct
+    /// browser fallback to attempt: the UMP POST belongs to a host
+    /// (the shell command, an extension, a proxy the page was
+    /// served with), and firing it at the session URL from the
+    /// page would only manufacture a CORS failure that looks like
+    /// a network problem. So nothing is sent, and the error says
+    /// exactly that.
+    pub fn error(self) -> Option<String> {
+        match self {
+            Self::Present => None,
+            Self::NotAFunction => Some(
+                "window.OpenTubeXHost.sabrUmpRequest is injected but is not a function".to_owned(),
+            ),
+            Self::Absent => Some(
+                "SABR segment request has no host callback: \
+                 window.OpenTubeXHost.sabrUmpRequest is not injected on this page, \
+                 so no segment request was sent"
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+/// The SABR endpoint allowlist, the net crate's `validate_sabr_url`
+/// rule restated for the renderer: `https` on a `*.googlevideo.com`
+/// host, no userinfo, no non-443 port, bounded length. The request
+/// body the host builds carries the PO token, so a request naming
+/// any other endpoint never crosses to the hook. The error never
+/// echoes the URL; its query is session material.
+fn validate_sabr_ump_url(url: &str) -> Result<(), String> {
+    let reject = || "SABR UMP request url is not an https googlevideo URL".to_owned();
+    if url.len() > 8 * 1024
+        || url
+            .bytes()
+            .any(|byte| byte <= b' ' || byte == b'\\' || byte == 0x7f)
+    {
+        return Err(reject());
+    }
+    let rest = url
+        .get(..8)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+        .ok_or_else(reject)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') || authority.contains('[') {
+        return Err(reject());
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if port.is_some_and(|port| port != "443") || host.len() > 253 {
+        return Err(reject());
+    }
+    let host = host.to_ascii_lowercase();
+    let node = host.strip_suffix(".googlevideo.com").ok_or_else(reject)?;
+    if node.is_empty()
+        || !node.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err(reject());
+    }
+    Ok(())
+}
+
+/// Validates one bridge `sabrUmpRequest` plain-data request before
+/// it crosses to the host hook, mirroring the shell command's
+/// checks and the net crate's `UmpHostRequest::from_bridge_json`
+/// minimum: a JSON object under the size cap, a SABR endpoint URL
+/// (`url`, falling back to the nested `sabrData.url` copy the
+/// bridge also forwards), and a format (`format.itag`, or the
+/// `itag-lastModified-xtags` `formatId` string). Failures name the
+/// field, never its value: the URL and token are session material.
+pub fn validate_sabr_ump_request(request: &Value) -> Result<(), String> {
+    if !request.is_object() {
+        return Err("SABR UMP request must be a JSON object".to_owned());
+    }
+    if request.to_string().len() > MAX_SABR_UMP_REQUEST_JSON_BYTES {
+        return Err(format!(
+            "SABR UMP request over {MAX_SABR_UMP_REQUEST_JSON_BYTES} bytes"
+        ));
+    }
+    let field = |name: &str| {
+        request
+            .get(name)
+            .filter(|value| !value.is_null())
+            .or_else(|| {
+                request
+                    .get("sabrData")
+                    .and_then(|data| data.get(name))
+                    .filter(|value| !value.is_null())
+            })
+    };
+    let url = field("url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.trim().is_empty())
+        .ok_or_else(|| "SABR UMP request has no url".to_owned())?;
+    validate_sabr_ump_url(url)?;
+    let format_ok = match request.get("format").filter(|value| value.is_object()) {
+        Some(format) => format
+            .get("itag")
+            .and_then(Value::as_i64)
+            .is_some_and(|itag| i32::try_from(itag).is_ok()),
+        None => request
+            .get("formatId")
+            .and_then(Value::as_str)
+            .and_then(|format_id| format_id.split('-').next())
+            .and_then(|itag| itag.parse::<i32>().ok())
+            .is_some(),
+    };
+    if !format_ok {
+        return Err("SABR UMP request has no format".to_owned());
+    }
+    Ok(())
+}
+
+/// Whether a raw UMP answer of `len` bytes can be accepted: an
+/// empty answer carries no segment (the bridge's "returned
+/// nothing"), and an oversized one is refused before copying.
+pub fn validate_sabr_ump_response_len(len: usize) -> Result<(), String> {
+    if len == 0 {
+        return Err("SABR UMP host returned no data".to_owned());
+    }
+    if len > MAX_SABR_UMP_RESPONSE_BYTES {
+        return Err(format!(
+            "SABR UMP response over {MAX_SABR_UMP_RESPONSE_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+/// Raw UMP bytes out of a host hook resolution that crossed as
+/// plain JSON: a byte array (the form a Tauri IPC answer takes
+/// before the shell's injection script wraps it), or the bridge's
+/// `{data}` wrapper around one. Every entry must be a byte; typed
+/// arrays and `ArrayBuffer`s are read in the wasm binding, which
+/// checks the length before copying. Anything else is an honest
+/// failure, never a guessed segment.
+pub fn sabr_ump_response_from_value(value: &Value) -> Result<Vec<u8>, String> {
+    let bytes = match value {
+        Value::Array(_) => Some(value),
+        Value::Object(_) => value.get("data").filter(|data| data.is_array()),
+        _ => None,
+    }
+    .and_then(Value::as_array)
+    .ok_or_else(|| "SABR UMP host returned no data".to_owned())?;
+    validate_sabr_ump_response_len(bytes.len())?;
+    bytes
+        .iter()
+        .map(|byte| {
+            byte.as_u64()
+                .and_then(|byte| u8::try_from(byte).ok())
+                .ok_or_else(|| "SABR UMP host returned non-byte data".to_owned())
+        })
+        .collect()
+}
+
+/// The message a failed host hook call carries: the shell's error
+/// string as-is, the bridge's `BridgeError` JSON (`{name, code,
+/// message}`) as `code: message`, anything else a plain failure.
+/// Neither side puts the session URL or token in an error, and
+/// this adds nothing of its own beyond the fallback.
+pub fn sabr_ump_error(error: &Value) -> String {
+    if let Some(text) = error.as_str().filter(|text| !text.is_empty()) {
+        return text.to_owned();
+    }
+    let code = text(error, &["code"]);
+    let message = text(error, &["message"]);
+    match (code.is_empty(), message.is_empty()) {
+        (false, false) => format!("{code}: {message}"),
+        (false, true) => code,
+        (true, false) => message,
+        (true, true) => "SABR UMP host request failed".to_owned(),
     }
 }
 
@@ -5386,9 +5618,11 @@ pub fn skip_segments_url(base: &str, hash_prefix: &str, categories: &[&str]) -> 
 pub mod bridge {
     use super::{
         po_token_from_value, po_token_mint_error, po_token_mint_route, presentation_apply_error,
-        BridgeCommand, BridgeEvent, PoTokenMintRequest, PoTokenMintRoute, PresentationMode,
+        sabr_ump_error, sabr_ump_response_from_value, validate_sabr_ump_request,
+        validate_sabr_ump_response_len, BridgeCommand, BridgeEvent, PoTokenMintRequest,
+        PoTokenMintRoute, PresentationMode, SabrUmpHost,
     };
-    use leptos::web_sys::js_sys::{Function, Object, Reflect, JSON};
+    use leptos::web_sys::js_sys::{ArrayBuffer, Function, Object, Reflect, Uint8Array, JSON};
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen]
@@ -5760,6 +5994,159 @@ pub mod bridge {
                 }
             }
             Err(message) => done(Err(message)),
+        }
+    }
+
+    /// `window.OpenTubeXHost` when the host shell injected it as an
+    /// object (or function); `None` on the plain web, and a
+    /// throwing getter counts as not injected, as in the bridge.
+    fn open_tubex_host() -> Option<JsValue> {
+        let window = leptos::web_sys::window().map(JsValue::from)?;
+        let host = Reflect::get(&window, &JsValue::from_str("OpenTubeXHost")).ok()?;
+        (host.is_object() || host.is_function()).then_some(host)
+    }
+
+    /// Whether this page carries the host's SABR UMP hook, probed
+    /// fresh on every call: the shell injects
+    /// `window.OpenTubeXHost.sabrUmpRequest`, a hook injected after
+    /// load still counts, and the plain web probes
+    /// [`SabrUmpHost::Absent`].
+    pub fn sabr_ump_host() -> SabrUmpHost {
+        let Some(host) = open_tubex_host() else {
+            return SabrUmpHost::Absent;
+        };
+        match Reflect::get(&host, &JsValue::from_str("sabrUmpRequest")) {
+            Ok(hook) => {
+                SabrUmpHost::from_probe(!hook.is_null() && !hook.is_undefined(), hook.is_function())
+            }
+            Err(_) => SabrUmpHost::Absent,
+        }
+    }
+
+    /// Raw UMP bytes out of a host hook resolution: a `Uint8Array`
+    /// (the shell injection script's answer), an `ArrayBuffer`, the
+    /// bridge's `{data}` wrapper around either, or a plain byte
+    /// array. The length is checked before `to_vec` copies, so an
+    /// oversized answer is refused, not duplicated. Other typed
+    /// array views are refused rather than element-copied into
+    /// different bytes than the host sent.
+    fn sabr_ump_bytes(value: &JsValue) -> Result<Vec<u8>, String> {
+        if let Ok(bytes) = value.clone().dyn_into::<Uint8Array>() {
+            validate_sabr_ump_response_len(bytes.length() as usize)?;
+            return Ok(bytes.to_vec());
+        }
+        if let Ok(buffer) = value.clone().dyn_into::<ArrayBuffer>() {
+            let bytes = Uint8Array::new(&buffer);
+            validate_sabr_ump_response_len(bytes.length() as usize)?;
+            return Ok(bytes.to_vec());
+        }
+        if value.is_object() {
+            if let Ok(data) = Reflect::get(value, &JsValue::from_str("data")) {
+                if !data.is_null() && !data.is_undefined() {
+                    return sabr_ump_bytes(&data);
+                }
+            }
+        }
+        to_json_value(value).map_or_else(
+            || Err("SABR UMP host returned no data".to_owned()),
+            |value| sabr_ump_response_from_value(&value),
+        )
+    }
+
+    /// Serves one bridge `sabrUmpRequest` plain-data request,
+    /// handing the raw UMP bytes (or the honest failure) to `done`
+    /// exactly once. The request is validated first, so a bad one
+    /// never crosses to the hook. With a host hook injected it is
+    /// called with the host object as `this`, as the bridge calls
+    /// it, and its promise (or direct answer) must carry the UMP
+    /// bytes. Without one, the plain-web answer: no direct fetch
+    /// is attempted, because the UMP POST belongs to a host and
+    /// firing it from the page would only manufacture a CORS
+    /// failure; `done` gets [`SabrUmpHost::error`] instead.
+    pub fn sabr_ump_request(
+        request: &serde_json::Value,
+        done: Box<dyn FnOnce(Result<Vec<u8>, String>)>,
+    ) {
+        if let Err(message) = validate_sabr_ump_request(request) {
+            done(Err(message));
+            return;
+        }
+        let host = open_tubex_host();
+        let hook = host
+            .as_ref()
+            .and_then(|host| Reflect::get(host, &JsValue::from_str("sabrUmpRequest")).ok());
+        let probed = match &hook {
+            Some(hook) => {
+                SabrUmpHost::from_probe(!hook.is_null() && !hook.is_undefined(), hook.is_function())
+            }
+            None => SabrUmpHost::Absent,
+        };
+        if let Some(message) = probed.error() {
+            done(Err(message));
+            return;
+        }
+        let (Some(host), Some(hook)) = (host, hook) else {
+            done(Err(SabrUmpHost::Absent
+                .error()
+                .expect("absent host has an error")));
+            return;
+        };
+        let Ok(hook) = hook.dyn_into::<Function>() else {
+            done(Err(SabrUmpHost::NotAFunction
+                .error()
+                .expect("non-function hook has an error")));
+            return;
+        };
+        let answer = JSON::parse(&request.to_string())
+            .map_err(|_| "SABR UMP request could not start".to_owned())
+            .and_then(|request| {
+                hook.call1(&host, &request).map_err(|error| {
+                    to_json_value(&error).map_or_else(
+                        || "SABR UMP host request failed".to_owned(),
+                        |error| sabr_ump_error(&error),
+                    )
+                })
+            });
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(message) => {
+                done(Err(message));
+                return;
+            }
+        };
+        // A promise settles through `done`; a direct answer (a
+        // synchronous host) is converted now.
+        let then = Reflect::get(&answer, &JsValue::from_str("then"))
+            .ok()
+            .and_then(|then| then.dyn_into::<Function>().ok());
+        let Some(then) = then else {
+            done(sabr_ump_bytes(&answer));
+            return;
+        };
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));
+        let slot_ok = slot.clone();
+        let on_ok = Closure::once_into_js(move |value: JsValue| {
+            if let Some(done) = slot_ok.borrow_mut().take() {
+                done(sabr_ump_bytes(&value));
+            }
+            JsValue::UNDEFINED
+        });
+        let slot_err = slot.clone();
+        let on_err = Closure::once_into_js(move |error: JsValue| {
+            if let Some(done) = slot_err.borrow_mut().take() {
+                done(Err(to_json_value(&error).map_or_else(
+                    || "SABR UMP host request failed".to_owned(),
+                    |error| sabr_ump_error(&error),
+                )));
+            }
+            JsValue::UNDEFINED
+        });
+        if then.call2(&answer, &on_ok, &on_err).is_err() {
+            // Attaching failed before either callback could fire,
+            // so `done` is still in the slot.
+            if let Some(done) = slot.borrow_mut().take() {
+                done(Err("SABR UMP host request could not start".to_owned()));
+            }
         }
     }
 
@@ -7609,6 +7996,123 @@ mod tests {
         );
         assert_eq!(po_token_mint_error(&json!(null)), "PO token minting failed");
         assert_eq!(po_token_mint_error(&json!("")), "PO token minting failed");
+    }
+
+    #[test]
+    fn sabr_ump_host_probe_and_honest_plain_web_fallback() {
+        assert_eq!(SabrUmpHost::from_probe(true, true), SabrUmpHost::Present);
+        assert_eq!(
+            SabrUmpHost::from_probe(true, false),
+            SabrUmpHost::NotAFunction
+        );
+        assert_eq!(SabrUmpHost::from_probe(false, false), SabrUmpHost::Absent);
+        assert_eq!(SabrUmpHost::Present.error(), None);
+        // A broken injection is not the plain web, and neither
+        // failure pretends a request was sent or blames CORS.
+        let broken = SabrUmpHost::NotAFunction.error().unwrap();
+        assert!(broken.contains("is not a function"), "{broken}");
+        let absent = SabrUmpHost::Absent.error().unwrap();
+        assert!(absent.contains("no host callback"), "{absent}");
+        assert!(absent.contains("no segment request was sent"), "{absent}");
+        assert!(!absent.contains("CORS"), "{absent}");
+    }
+
+    #[test]
+    fn sabr_ump_request_validation_mirrors_the_shell() {
+        let good = json!({
+            "url": "https://rr1---sn-example.googlevideo.com/videoplayback?expire=1",
+            "format": { "itag": 140, "lastModified": "1700000000", "xtags": "" },
+            "isInit": true, "streamKind": "audio",
+        });
+        assert_eq!(validate_sabr_ump_request(&good), Ok(()));
+        // The nested sabrData copy supplies the URL, and the
+        // formatId string supplies the format.
+        assert_eq!(
+            validate_sabr_ump_request(&json!({
+                "formatId": "251-1700000000-",
+                "sabrData": { "url": "https://rr1---sn-example.googlevideo.com/videoplayback" },
+            })),
+            Ok(())
+        );
+        for bad in [
+            json!(null),
+            json!("request"),
+            json!({ "format": { "itag": 140 } }),
+            json!({ "url": "https://rr1---sn-example.googlevideo.com/v" }),
+            json!({ "url": "https://rr1---sn-example.googlevideo.com/v", "format": {} }),
+            json!({ "url": "https://rr1---sn-example.googlevideo.com/v", "formatId": "x-1-" }),
+        ] {
+            assert!(validate_sabr_ump_request(&bad).is_err(), "{bad}");
+        }
+        // Only the https googlevideo endpoint may receive the
+        // token-bearing request; the error never echoes the URL.
+        for url in [
+            "http://rr1---sn-example.googlevideo.com/videoplayback",
+            "https://example.com/videoplayback",
+            "https://googlevideo.com/videoplayback",
+            "https://user@rr1---sn-example.googlevideo.com/videoplayback",
+            "https://rr1---sn-example.googlevideo.com:8443/videoplayback",
+            "https://rr1---sn-example.googlevideo.com.evil.example/videoplayback",
+        ] {
+            let error = validate_sabr_ump_request(&json!({
+                "url": url, "format": { "itag": 140 },
+            }))
+            .unwrap_err();
+            assert!(!error.contains(url), "{error}");
+            assert!(!error.contains("evil"), "{error}");
+        }
+        let oversized = json!({
+            "url": "https://rr1---sn-example.googlevideo.com/videoplayback",
+            "format": { "itag": 140 },
+            "padding": "x".repeat(MAX_SABR_UMP_REQUEST_JSON_BYTES),
+        });
+        assert!(validate_sabr_ump_request(&oversized)
+            .unwrap_err()
+            .contains("over"));
+    }
+
+    #[test]
+    fn sabr_ump_response_validation_and_errors() {
+        assert_eq!(
+            sabr_ump_response_from_value(&json!([1, 2, 255])).unwrap(),
+            [1, 2, 255]
+        );
+        assert_eq!(
+            sabr_ump_response_from_value(&json!({ "data": [9] })).unwrap(),
+            [9]
+        );
+        for bad in [
+            json!(null),
+            json!([]),
+            json!({ "data": [] }),
+            json!([256]),
+            json!([-1]),
+            json!([1.5]),
+            json!("bytes"),
+            json!({ "data": "bytes" }),
+        ] {
+            assert!(sabr_ump_response_from_value(&bad).is_err(), "{bad}");
+        }
+        assert!(validate_sabr_ump_response_len(0).is_err());
+        assert_eq!(validate_sabr_ump_response_len(1), Ok(()));
+        assert_eq!(
+            validate_sabr_ump_response_len(MAX_SABR_UMP_RESPONSE_BYTES),
+            Ok(())
+        );
+        assert!(validate_sabr_ump_response_len(MAX_SABR_UMP_RESPONSE_BYTES + 1).is_err());
+        assert_eq!(
+            sabr_ump_error(&json!("SABR UMP host needs the Tauri shell")),
+            "SABR UMP host needs the Tauri shell"
+        );
+        assert_eq!(
+            sabr_ump_error(&json!({
+                "name": "BridgeError",
+                "code": "player/sabr-unsupported",
+                "message": "no host callback",
+            })),
+            "player/sabr-unsupported: no host callback"
+        );
+        assert_eq!(sabr_ump_error(&json!(null)), "SABR UMP host request failed");
     }
 
     #[test]

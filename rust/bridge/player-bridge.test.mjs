@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url'
 import {
   BridgeError, OpenTubeXBridge, SABR_MANIFEST_MIME_TYPE, SabrManifestParser,
   attachPlayer, createExtractor, createPlayer, createSabrInitIndexResolver,
-  createSabrSchemePlugin, parseSabrUmpResponse,
+  createSabrSchemePlugin, parseSabrUmpResponse, parseSabrSegmentIndex,
   browserGate, cancelPoTokenRemint, discardAttestation, emitEvent, mintFromAttestation,
   mintPoToken, onEvent, poTokenValidForSecs, schedulePoTokenRemint, send,
   setSabrUmpRequest, setupSabr,
@@ -1373,6 +1373,161 @@ test('loadSabr minimal parser + UMP hook: manifest, extraction, cache, honest er
   assert.throws(() => parseSabrUmpResponse(new Uint8Array([20, 5, 1])),
     error => error.code === 'player/operation-failed')
   assert.equal(OpenTubeXBridge.parseSabrUmpResponse, parseSabrUmpResponse)
+})
+
+// VOD segment lists derived from the init/index document itself:
+// MP4 sidx for the audio format, WebM cues for the video format, with
+// no format.segments and no segmentDurationSec estimate to lean on.
+// Hand-built index bytes + mock Shaka only; no real SABR session,
+// decoding, or playback is proven.
+test('SABR VOD segments from sidx/cues: derivation, fallback, honest errors', async () => {
+  const u32 = value => [(value >>> 24) & 255, (value >>> 16) & 255,
+    (value >>> 8) & 255, value & 255]
+  const u16 = value => [(value >>> 8) & 255, value & 255]
+  const sidx = (version, timescale, earliest, refs) => {
+    const body = [
+      version, 0, 0, 0, ...u32(1), ...u32(timescale),
+      ...(version === 0 ? u32(earliest) : [...u32(0), ...u32(earliest)]),
+      ...(version === 0 ? u32(0) : [...u32(0), ...u32(0)]),
+      ...u16(0), ...u16(refs.length),
+      ...refs.flatMap(([size, duration]) => [...u32(size), ...u32(duration), ...u32(0x80000000)])
+    ]
+    return [...u32(body.length + 8), ...new TextEncoder().encode('sidx'), ...body]
+  }
+  const ebml = (id, payload) => [...id, 0x80 | payload.length, ...payload]
+  const ebmlUint = value => {
+    const bytes = []
+    do { bytes.unshift(value & 255); value = Math.floor(value / 256) } while (value > 0)
+    return bytes
+  }
+  const float64 = value => {
+    const view = new DataView(new ArrayBuffer(8))
+    view.setFloat64(0, value)
+    return [...new Uint8Array(view.buffer)]
+  }
+  const webmInit = [
+    ...ebml([0x1a, 0x45, 0xdf, 0xa3], [0x42, 0x86, 0x81, 0x01]),
+    0x18, 0x53, 0x80, 0x67, 0xff, // Segment, unknown size
+    ...ebml([0x15, 0x49, 0xa9, 0x66], [
+      ...ebml([0x2a, 0xd7, 0xb1], ebmlUint(1000000)),
+      ...ebml([0x44, 0x89], float64(12000))
+    ])
+  ]
+  const segmentOffset = ebml([0x1a, 0x45, 0xdf, 0xa3], [0, 0, 0, 0]).length + 5
+  const cuePoint = (time, cluster) => ebml([0xbb], [
+    ...ebml([0xb3], ebmlUint(time)),
+    ...ebml([0xb7], [
+      ...ebml([0x87], ebmlUint(1)),
+      ...ebml([0xf1], ebmlUint(cluster))
+    ])
+  ])
+  const cues = ebml([0x1c, 0x53, 0xbb, 0x6b],
+    [...cuePoint(0, 1000), ...cuePoint(4000, 3000), ...cuePoint(8000, 6000)])
+
+  // Pure derivation: sidx v1 earliest time, cues byte ranges.
+  const v1 = parseSabrSegmentIndex({
+    mimeType: 'audio/mp4', indexOffset: 100,
+    indexData: new Uint8Array(sidx(1, 90000, 90000, [[50, 450000], [60, 630000]]))
+  })
+  assert.deepEqual(v1.map(r => [r.startTime, r.endTime, r.sequenceNumber, r.startTimeMs]),
+    [[1, 6, 1, 1000], [6, 13, 2, 6000]])
+  assert.equal(v1[0].startByte, 100 + sidx(1, 90000, 90000, [[50, 450000], [60, 630000]]).length)
+  assert.equal(v1[1].endByte, v1[1].startByte + 59)
+  const fromCues = parseSabrSegmentIndex({
+    mimeType: 'video/webm', initData: new Uint8Array(webmInit),
+    indexData: new Uint8Array(cues), duration: 99
+  })
+  assert.deepEqual(fromCues.map(r => [r.startTime, r.endTime]),
+    [[0, 4], [4, 8], [8, 12]]) // Info duration ends the last cue
+  assert.deepEqual(fromCues.map(r => [r.startByte, r.endByte]), [
+    [segmentOffset + 1000, segmentOffset + 2999],
+    [segmentOffset + 3000, segmentOffset + 5999],
+    [segmentOffset + 6000, null]
+  ])
+  assert.equal(OpenTubeXBridge.parseSabrSegmentIndex, parseSabrSegmentIndex)
+  // Malformed indexes reject by name instead of estimating.
+  for (const bad of [
+    { mimeType: 'audio/mp4', indexData: new Uint8Array(sidx(0, 0, 0, [[10, 10]])) },
+    { mimeType: 'audio/mp4', indexData: new Uint8Array([0, 0, 0, 8, 102, 116, 121, 112]) },
+    { mimeType: 'video/webm', initData: new Uint8Array(webmInit),
+      indexData: new Uint8Array(cues.slice(0, -3)) }
+  ]) {
+    assert.throws(() => parseSabrSegmentIndex(bad),
+      error => error.code === 'player/sabr-unsupported')
+  }
+
+  // Manifest integration: neither format carries segments or an
+  // estimate; the documents alone build the segment indexes.
+  const mp4Init = [...u32(16), ...new TextEncoder().encode('ftyp'), 0, 0, 0, 0, 0, 0, 0, 0]
+  const mp4Index = sidx(0, 1000, 0, [[100, 5000], [140, 7000]])
+  const documentFor = (itag, init, index) => ({
+    itag,
+    data: Buffer.from([...init, ...index]).toString('base64'),
+    initRange: { start: 0, end: init.length - 1 },
+    indexRange: { start: init.length, end: init.length + index.length - 1 }
+  })
+  const manifest = {
+    scheme: 'sabr0', duration: 12,
+    formats: [
+      { itag: 140, lastModified: '1700000000000', bitrate: 128000,
+        mimeType: 'audio/mp4; codecs="mp4a.40.2"', language: 'en', isOriginal: true,
+        initRange: { start: 0, end: mp4Init.length - 1 },
+        indexRange: { start: mp4Init.length, end: mp4Init.length + mp4Index.length - 1 } },
+      { itag: 248, lastModified: '1700000000000', bitrate: 2500000,
+        mimeType: 'video/webm; codecs="vp9"', width: 1920, height: 1080,
+        initRange: { start: 0, end: webmInit.length - 1 },
+        indexRange: { start: webmInit.length, end: webmInit.length + cues.length - 1 } }
+    ]
+  }
+  const { shaka } = mockShaka()
+  const parser = new SabrManifestParser({
+    manifestData: manifest, shaka,
+    initIndexDocuments: [documentFor(140, mp4Init, mp4Index),
+      documentFor(248, webmInit, cues)]
+  })
+  parser.configure({})
+  const built = await parser.start('data:application/sabr+json,%7B%7D', {})
+  const { audio, video } = built.variants[0]
+  await audio.createSegmentIndex()
+  await video.createSegmentIndex()
+  const audioRefs = audio.segmentIndex.references
+  assert.deepEqual(audioRefs.map(r => [r.startTime, r.endTime]), [[0, 5], [5, 12]])
+  assert.equal(audioRefs[0].startByte, mp4Init.length + mp4Index.length)
+  assert.equal(audioRefs[1].endByte, audioRefs[1].startByte + 139)
+  assert.equal(audioRefs[0].appendEnd, 12)
+  assert.ok(audioRefs[1].getUris()[0].includes('&sq=2&startTimeMs=5000'))
+  assert.deepEqual([...new Uint8Array(audioRefs[0].initSegmentReference.initData)],
+    mp4Init)
+  const videoRefs = video.segmentIndex.references
+  assert.deepEqual(videoRefs.map(r => [r.startTime, r.endTime]), [[0, 4], [4, 8], [8, 12]])
+  assert.ok(videoRefs[2].getUris()[0].includes('&sq=3&startTimeMs=8000'))
+  assert.equal(videoRefs[2].endByte, null)
+  await parser.stop()
+
+  // A garbage index with an estimate falls back to the estimate; the
+  // same garbage without one rejects instead of inventing segments.
+  const garbage = [documentFor(140, mp4Init, [1, 2, 3, 4]),
+    documentFor(248, webmInit, [1, 2, 3, 4])]
+  const estimated = new SabrManifestParser({
+    manifestData: { ...manifest, segmentDurationSec: 6 }, shaka,
+    initIndexDocuments: garbage
+  })
+  estimated.configure({})
+  const estimatedBuilt = await estimated.start('data:application/sabr+json,%7B%7D', {})
+  await estimatedBuilt.variants[0].video.createSegmentIndex()
+  assert.deepEqual(
+    estimatedBuilt.variants[0].video.segmentIndex.references
+      .map(r => [r.startTime, r.endTime]),
+    [[0, 6], [6, 12]])
+  await estimated.stop()
+  const bare = new SabrManifestParser({
+    manifestData: manifest, shaka, initIndexDocuments: garbage
+  })
+  bare.configure({})
+  const bareBuilt = await bare.start('data:application/sabr+json,%7B%7D', {})
+  await rejectsWithCode(bareBuilt.variants[0].audio.createSegmentIndex(),
+    'player/sabr-unsupported')
+  await bare.stop()
 })
 
 // Host injection: the Rust host creates the player with only

@@ -13,14 +13,19 @@
 //! SoundCloud/Rumble/Bilibili fetch plans, shell
 //! `soundcloud_client_id`/`bilibili_fetch` commands, tray
 //! background-refresh invoke, PO webview host, SABR UMP host
-//! injection, mobile CI gates).
+//! injection, mobile CI gates), and `3a5adbb` (P0 only: the
+//! bgutils injection, plain-web `sabrUmpRequest`, attestation
+//! `/att/get`, and VOD segment status of the Innertube/SABR
+//! item and `NEXT_GAPS`; the other items stand as audited at
+//! `76f5cad` and were not re-audited).
 //!
 //! This module is documentation plus the pure decisions the wiring
 //! uses (`menu_spec`, `menu_item_visible`, `tauri_accelerator`,
 //! `classify_launch_args`). Nothing here calls Tauri, the OS, or
 //! the network.
 //!
-//! Headline finding, refreshed at `76f5cad`: the shell wires the
+//! Headline finding, refreshed at `76f5cad` and, for the SABR
+//! P0s, at `3a5adbb`: the shell wires the
 //! application menu, multi-window tab hosts with per-window
 //! tab-session persistence, the tray with per-window submenus
 //! (rebuilt on signature change; Tauri replaces a tray menu on
@@ -34,9 +39,16 @@
 //! retroactively), renderer power-save calls on play/pause,
 //! the tray background-refresh invoke, external fetch plans
 //! and embed playback, the SABR UMP host hook, and mobile
-//! build gates. What remains, ranked P0-P3 in `NEXT_GAPS`:
-//! two wired shell paths the renderer never triggers (the
-//! isolated PO webview commands and `tray_cancel_closing`), tray media
+//! build gates. Since `76f5cad` the renderer also triggers
+//! the PO mint (`po_token_generate` in the shell, the bridge
+//! `mintPoToken` on the plain web) and `tray_cancel_closing`,
+//! so neither is a P0 any more. What remains, ranked P0-P3
+//! in `NEXT_GAPS`: the SABR mint has no shipped inputs (no
+//! bgutils-js source is injected or bundled, and nothing
+//! fetches the watch page's attestation data, so the
+//! `/att/get` fallback in the bridge is unreachable in a
+//! shipped build), the plain web has no `sabrUmpRequest`
+//! host and rejects SABR segments, tray media
 //! items/new-window/selectable icons/quit confirmation, menu
 //! locale/shortcut overrides/blocked-window rule, session
 //! user-agent/webRequest/spellchecker, cast power-save hold,
@@ -49,7 +61,10 @@
 //! playback itself is not shell parity.
 //!
 //! Tauri facts checked against Context7 (`/tauri-apps/tauri`,
-//! 2026-12-23): menus are built in `setup` (`MenuBuilder`,
+//! 2026-12-23, injection rechecked 2026-12-24): renderer
+//! injection is `WebviewWindowBuilder::initialization_script`
+//! (runs before the page loads) or `eval` on the window;
+//! menus are built in `setup` (`MenuBuilder`,
 //! `app.set_menu`), a webview proxy is creation-time only
 //! (`WebviewWindowBuilder::proxy_url` / static `WindowConfig`
 //! `proxy_url`, `http://` or `socks5://` only, no bypass list,
@@ -224,13 +239,11 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      thumbnail toolbar, or quit confirmation. \
                      tray_set_background_refresh is invoked by \
                      the renderer feed-fetch transitions \
-                     (app.rs refcount); tray_cancel_closing is \
-                     registered but no opentubex-web code \
-                     invokes it, so cancel-closing never fires.",
+                     (app.rs refcount), and tray_cancel_closing \
+                     is invoked from the renderer close flow \
+                     (app.rs note_tray_cancel_closing).",
         status: ParityStatus::Partial,
-        next_step: "P0: call tray_cancel_closing from the \
-                    renderer quit/close flow. \
-                    Media items need the media-session state \
+        next_step: "Media items need the media-session state \
                     the renderer owns; new-window needs lib.rs \
                     to expose window creation to tray.rs; \
                     selectable icons need the SET_TRAY_ICON \
@@ -441,38 +454,108 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     ParityItem {
         area: "Innertube and SABR data path",
         electron: "Renderer youtubei.js with PO token generation in \
-                   an isolated partition (poTokenGenerator.js).",
-        shell_rust: "innertube_fetch/client-version commands and a \
-                     page-load injection; SABR init/index/ranges/\
-                     segments in opentubex-net. The UMP host is \
-                     wired end to end on paper: lib.rs injects \
-                     window.OpenTubeXHost.sabrUmpRequest into \
-                     every renderer, it invokes the registered \
-                     sabr_ump_request command, and the bridge \
-                     resolves that hook at segment-request time \
-                     (player-bridge.js). The isolated PO webview \
-                     host also exists (po_token.rs: hidden \
-                     incognito window, own data directory, \
-                     navigation denied, remint timers with capped \
-                     retries) and its po_token_generate/\
-                     po_token_mint_from_attestation/\
-                     po_token_discard_attestation commands are \
-                     registered, but no opentubex-web code \
-                     invokes them and Player::\
-                     po_token_mint_command has no caller outside \
-                     player.rs tests, so no mint is ever \
-                     requested. A real mint and UMP playback are \
-                     unproven in a desktop build; there is no \
-                     Electron partition session, referer/CORS \
-                     header rewrite, or copied user agent.",
+                   an isolated partition: src/botGuardScript.js \
+                   bundles bgutils-js (^4.0.3 in package.json) \
+                   and src/main/poTokenGenerator.js runs it \
+                   there; the renderer scrapes the watch/home \
+                   page for window.ytAtN attestation data and \
+                   yt config (src/renderer/helpers/api/\
+                   local.js), and botGuardScript falls back to \
+                   POST youtubei/v1/att/get only when the \
+                   attestation carries no interpreter URL.",
+        shell_rust: "Mint dispatch is wired: the watch tick \
+                     (opentubex-web screens/misc.rs \
+                     sabr_tick_commands) services mint \
+                     decisions through Player::\
+                     po_token_mint_command, and mint_po_token \
+                     invokes the shell po_token_generate \
+                     (po_token.rs isolated webview, remint \
+                     timers) in Tauri or the bridge \
+                     mintPoToken in the page itself on the \
+                     plain web, never falling back from a \
+                     failed shell mint to the renderer. But \
+                     the mint has no shipped inputs. (1) \
+                     bgutils inject: the bridge and renderer \
+                     read window.OpenTubeXHost.bgutilsUrls \
+                     per key (player-bridge.js mintPoToken, \
+                     app.rs host_bgutils_urls/\
+                     bgutils_urls_config, settings carrier \
+                     first), yet lib.rs \
+                     renderer_injection_script injects only \
+                     the Innertube client version, \
+                     sabrUmpRequest, and the context-menu \
+                     hook, dist bundles no bgutils-js (only \
+                     player-bridge.js and shaka-player.js), \
+                     and no settings screen writes the \
+                     carrier, so BgutilsUrls::new fails and \
+                     sabr_mint_request stays None unless a \
+                     build or user configures all three \
+                     https/app-local URLs by hand (validated \
+                     in po_token.rs and player.rs). (2) \
+                     Attestation /att/get: the bridge port \
+                     keeps Electron's shape, requiring \
+                     initialAttestationData.R and ytConfig \
+                     and POSTing youtubei/v1/att/get \
+                     (credentials omit, status-only errors) \
+                     only when bgChallenge has no \
+                     interpreterUrl, but nothing fetches \
+                     ytAtN/ytcfg: data.rs \
+                     innertube_player_document only passes \
+                     through fields a raw answer already \
+                     carries, which a bare /player answer \
+                     does not, so that fallback is \
+                     unreachable in a shipped build. (3) \
+                     sabrUmpRequest plain web: lib.rs \
+                     injects the hook into every shell \
+                     renderer, forwarding to the registered \
+                     sabr_ump_request (net UmpHost, https \
+                     allowlist for youtubei/googlevideo, \
+                     size caps, anonymous POST); the plain \
+                     web gets no injection and no fetch \
+                     fallback, so bridge segment requests \
+                     reject player/sabr-unsupported and \
+                     plain-web minting runs BotGuard in the \
+                     page, not an isolated session. (4) VOD \
+                     segments: the bridge builds a minimal \
+                     VOD manifest from explicit format \
+                     segments or a segmentDurationSec \
+                     estimate (no MP4/WebM index byte \
+                     parsing, live manifests rejected), \
+                     extracts init/media segments from raw \
+                     UMP answers, and caches sent-ahead \
+                     segments; net ump.rs builds the \
+                     protobuf request, retries handshake \
+                     answers up to 8 attempts with backoff \
+                     capped at 30 s, and the shell learns \
+                     the audio/video pair in prepare_ump_host \
+                     (video before audio errors instead of \
+                     inventing a format). A harness fetched \
+                     real segments (ump.rs header), but no \
+                     real mint or SABR playback is proven \
+                     in a desktop build or the browser gate; \
+                     bufferedRanges are not player-accurate, \
+                     RELOAD_PLAYER_RESPONSE is an error, \
+                     and there is no Electron partition \
+                     session, referer/CORS header rewrite, \
+                     or copied user agent.",
         status: ParityStatus::Partial,
-        next_step: "P0: dispatch a mint from the renderer (shell \
-                    po_token_* commands or the bridge command) \
-                    and feed the token into the SABR session. \
-                    P1: real mint + UMP playback proof needs the \
-                    browser gate and a desktop build; do not \
-                    claim SABR parity from segment unit tests \
-                    alone.",
+        next_step: "P0: ship a bgutils-js source (bundle the \
+                    three subpath builds into dist and inject \
+                    window.OpenTubeXHost.bgutilsUrls from \
+                    lib.rs, or a settings screen for the \
+                    carrier) and fetch the watch page's \
+                    ytAtN/ytcfg so initialAttestationData \
+                    reaches sabr_mint_request; until both \
+                    land no shipped build mints. P0 plain \
+                    web: decide a sabrUmpRequest host for \
+                    it (a proxy the page may POST through) \
+                    or keep the honest sabr-unsupported \
+                    rejection and say so in the UI. P1: \
+                    prove a real mint plus VOD segment \
+                    playback in the browser gate and a \
+                    desktop build, and cover live manifests \
+                    and segment-index parsing; do not claim \
+                    SABR parity from segment unit tests.",
     },
     ParityItem {
         area: "External routes (Twitch and friends)",
@@ -575,20 +658,23 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     },
 ];
 
-/// The remaining gaps at HEAD `76f5cad`, ranked P0 (wired shell
-/// behavior the renderer never triggers) through P3 (polish and
-/// dedupe). Each entry is (priority, area in `PARITY_AUDIT`,
-/// file evidence), in priority order. Closed since `ab8ee9d`
-/// and therefore absent: the tray background-refresh invoke
-/// (opentubex-web app.rs), external fetch plans/cards/embed,
-/// the SABR UMP host injection, and the mobile CI build gates;
-/// what is left of each is the untriggered or unproven half
-/// named below.
+/// The remaining gaps at HEAD `3a5adbb`, ranked P0 (SABR
+/// playback cannot start in a shipped build) through P3
+/// (polish and dedupe). Each entry is (priority, area in
+/// `PARITY_AUDIT`, file evidence), in priority order. Only
+/// the P0s and the Innertube P1 were refreshed at `3a5adbb`;
+/// the rest stand as audited at `76f5cad`. Closed since
+/// `76f5cad` and therefore absent: the renderer PO-mint
+/// dispatch (opentubex-web screens/misc.rs, player.rs) and
+/// the tray_cancel_closing invoke (app.rs); what is left of
+/// the mint is its missing inputs, named below.
 pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P0", "Innertube and SABR data path",
-     "po_token_generate/po_token_mint_from_attestation/po_token_discard_attestation registered in rust/shell/src/lib.rs with the isolated webview host in rust/shell/src/po_token.rs, but no opentubex-web code invokes them and Player::po_token_mint_command (rust/crates/opentubex-web/src/player.rs) has no caller outside its tests: no PO mint is ever requested."),
-    ("P0", "Tray, dock, and taskbar media controls",
-     "tray_set_background_refresh now invoked by renderer feed fetch transitions (app.rs refcount); tray_cancel_closing still has no renderer invoke, so cancel-closing never fires."),
+     "bgutilsUrls has no shipped source: renderer_injection_script in rust/shell/src/lib.rs injects no window.OpenTubeXHost.bgutilsUrls, rust/crates/opentubex-web/dist bundles no bgutils-js, and no settings screen writes the carrier app.rs bgutils_urls_config reads, so sabr_mint_request stays None and no mint is requested in a shipped build."),
+    ("P0", "Innertube and SABR data path",
+     "initialAttestationData/ytConfig have no fetcher: innertube_player_document in rust/crates/opentubex-web/src/data.rs only passes through raw-carried fields a bare /player answer lacks, so the bridge youtubei/v1/att/get fallback (rust/bridge/player-bridge.js mintPoToken) is unreachable and no attestation ever reaches the mint."),
+    ("P0", "Innertube and SABR data path",
+     "sabrUmpRequest exists only in the shell (ump_host_injection_script and sabr_ump_request in rust/shell/src/lib.rs); the plain web has no injected hook and no fetch fallback, so bridge segment requests reject player/sabr-unsupported (rust/bridge/player-bridge.js) and plain-web BotGuard would run in the page, not an isolated session."),
     ("P1", "Session, permissions, proxy, and request hooks",
      "macOS proxy starts direct with a log line: macos-proxy feature absent from rust/shell/Cargo.toml (lib.rs build_main_window cfg branch); proxy_enable/disable cannot retarget open windows (creation-time proxy_url only)."),
     ("P1", "Deep links (opentubex://)",
@@ -598,7 +684,7 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P1", "RSS conditional refresh",
      "refresh_rss_feed in rust/crates/opentubex-net/src/rss.rs has no caller in opentubex-web or the shell outside its own tests."),
     ("P1", "Innertube and SABR data path",
-     "UMP host wired on paper (sabrUmpRequest injection and sabr_ump_request in rust/shell/src/lib.rs, hook resolution in rust/bridge/player-bridge.js) and remint timers in rust/shell/src/po_token.rs, but no proven real mint or SABR/UMP playback in a desktop build."),
+     "VOD segments only: the bridge manifest parser (rust/bridge/player-bridge.js buildMinimalSabrManifest) rejects live manifests and needs explicit segments or segmentDurationSec instead of parsing segment indexes, net UmpHost (rust/crates/opentubex-net/src/ump.rs) reports attestation-pending and errors on RELOAD_PLAYER_RESPONSE, and no real mint or SABR/UMP playback is proven in a desktop build or the browser gate."),
     ("P1", "External routes (Twitch and friends)",
      "SoundCloud channels by permalink, Odysee channels by name, Bilibili series, and non-Twitch categories return not-wired errors in external_fetch_requests (rust/crates/opentubex-web/src/data.rs); Twitch chat/rewards/account unmodeled; embed playback unproven on a desktop build."),
     ("P1", "Mobile (Android/iOS)",
@@ -1262,9 +1348,11 @@ mod tests {
                 "no {priority} gap listed"
             );
         }
-        // The P0s after the SoundCloud/Bilibili renderer wiring,
-        // in rank order: the two wired shell paths no renderer
-        // code triggers. If one gets its caller, this list
+        // The P0s at 3a5adbb, in rank order: the three missing
+        // SABR inputs/hosts. The mint dispatch and
+        // tray_cancel_closing invokes landed, so neither is
+        // P0 any more; if a bgutils source, an attestation
+        // fetcher, or a plain-web UMP host lands, this list
         // must shrink with it.
         let p0: Vec<&str> = NEXT_GAPS
             .iter()
@@ -1275,27 +1363,22 @@ mod tests {
             p0,
             [
                 "Innertube and SABR data path",
-                "Tray, dock, and taskbar media controls",
+                "Innertube and SABR data path",
+                "Innertube and SABR data path",
             ]
         );
-        for (area, needle) in [
-            ("Innertube and SABR data path", "po_token_generate"),
-            (
-                "Tray, dock, and taskbar media controls",
-                "tray_cancel_closing",
-            ),
-        ] {
+        for needle in ["bgutilsUrls", "att/get", "sabrUmpRequest"] {
             let gap = NEXT_GAPS
                 .iter()
-                .find(|gap| gap.0 == "P0" && gap.1 == area)
-                .unwrap_or_else(|| panic!("{area} P0 listed"));
+                .find(|gap| gap.0 == "P0" && gap.2.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} P0 listed"));
             assert!(
-                gap.2.contains(needle) && gap.2.contains("no"),
-                "{area} P0 evidence must name the untriggered {needle}"
+                gap.2.contains("no"),
+                "{needle} P0 evidence must name what is missing"
             );
         }
         // External, Innertube, and mobile are partial, never
-        // wired, until the P0 callers and device proof land.
+        // wired, until the P0 inputs and device proof land.
         for area in [
             "External routes (Twitch and friends)",
             "Innertube and SABR data path",
@@ -1316,7 +1399,9 @@ mod tests {
                 !item.shell_rust.contains("not yet registered")
                     && !item.shell_rust.contains("not yet in lib.rs")
                     && !item.shell_rust.contains("never reaches it")
-                    && !item.shell_rust.contains("tray_set_background_refresh and"),
+                    && !item.shell_rust.contains("tray_set_background_refresh and")
+                    && !item.shell_rust.contains("no mint is ever")
+                    && !item.shell_rust.contains("cancel-closing never fires"),
                 "{} still claims closed work is missing",
                 item.area
             );

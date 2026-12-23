@@ -5,6 +5,7 @@
 //! and PO token stay in the thin JS bridge decided 2026-12-22; this
 //! crate is the Rust logic around them.
 
+pub mod attestation;
 pub mod http;
 pub mod innertube;
 pub mod invidious;

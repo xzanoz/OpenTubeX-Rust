@@ -2130,6 +2130,179 @@ fn search_short_lockup_row(renderer: &Value) -> Option<Value> {
     }))
 }
 
+/// Raw attestation data a shell/bridge merge lifted from the watch
+/// page's `window.ytAtN(...)`, validated the way the mint reads it
+/// (`src/botGuardScript.js`): `R.bgChallenge` must exist, and either
+/// it carries an interpreter URL (then `program` and `globalName`
+/// run it) or the mint refreshes the challenge through
+/// `/youtubei/v1/att/get` with the `T` eacr token. The verbatim
+/// value rides along for the mint; nothing here mints or invents a
+/// token.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawAttestation {
+    /// The `initialAttestationData` value, verbatim.
+    pub data: Value,
+    /// `R.bgChallenge.interpreterUrl` unwrapped, `https:` filled in
+    /// for a protocol-relative URL like the mint does; `None` when
+    /// the challenge must be refreshed first.
+    pub interpreter_url: Option<String>,
+}
+
+impl RawAttestation {
+    /// Whether the mint must refresh the challenge through
+    /// `/att/get` (with `T`) before it can run BotGuard.
+    pub fn needs_challenge_refresh(&self) -> bool {
+        self.interpreter_url.is_none()
+    }
+}
+
+/// Validate raw `initialAttestationData`, naming the missing piece
+/// instead of letting the mint fail on it later. An empty `R` or a
+/// `bgChallenge` with neither an interpreter URL nor a `T` token to
+/// refresh it is refused here.
+pub fn raw_attestation(value: &Value) -> Result<RawAttestation, String> {
+    let challenge = value
+        .get("R")
+        .filter(|data| data.is_object())
+        .and_then(|data| data.get("bgChallenge"))
+        .filter(|challenge| challenge.is_object())
+        .ok_or("initialAttestationData has no R.bgChallenge object")?;
+    let interpreter_url = challenge
+        .get("interpreterUrl")
+        .and_then(|url| url.get("privateDoNotAccessOrElseTrustedResourceUrlWrappedValue"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| match url.strip_prefix("//") {
+            Some(rest) => format!("https://{rest}"),
+            None => url.to_owned(),
+        });
+    if interpreter_url.is_some() {
+        for field in ["program", "globalName"] {
+            if innertube_str(challenge, field).is_none() {
+                return Err(format!(
+                    "initialAttestationData R.bgChallenge has an interpreterUrl but no {field}"
+                ));
+            }
+        }
+    } else if innertube_str(value, "T").is_none() {
+        return Err(
+            "initialAttestationData R.bgChallenge has no interpreterUrl and no T token to refresh it"
+                .to_owned(),
+        );
+    }
+    Ok(RawAttestation {
+        data: value.clone(),
+        interpreter_url,
+    })
+}
+
+/// One inclusive byte range of a VOD format (`initRange` /
+/// `indexRange` in the raw `/player` answer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VodSegmentRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl VodSegmentRange {
+    /// Bytes the range covers, both ends included.
+    pub fn byte_len(&self) -> u64 {
+        self.end - self.start + 1
+    }
+
+    fn to_json(self) -> Value {
+        serde_json::json!({ "start": self.start, "end": self.end })
+    }
+}
+
+/// Which segment index a VOD format's index range holds, by
+/// container: an MP4 `sidx` box or WebM cues, the two parsers
+/// `createVodMediaSegmentIndex` in `SabrManifestParser.js` picks
+/// between (ported in core `mp4_segment_index_parser` /
+/// `webm_segment_index_parser`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VodSegmentIndexKind {
+    Sidx,
+    Cues,
+}
+
+/// A VOD format's segment layout: where its init segment and its
+/// segment index sit in the file the SABR init request returns.
+/// The player slices both ranges out of that buffer and hands the
+/// index bytes to the parser [`VodSegmentIndexKind`] names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VodSegmentLayout {
+    pub kind: VodSegmentIndexKind,
+    pub init: VodSegmentRange,
+    pub index: VodSegmentRange,
+}
+
+impl VodSegmentLayout {
+    /// The init and index bytes of `buffer`, or an error naming
+    /// the range the buffer is too short for. The JS slices
+    /// silently truncate, which surfaces later as a parser error
+    /// on bytes that were never the index.
+    pub fn slice<'a>(&self, buffer: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), String> {
+        let cut = |name: &str, range: VodSegmentRange| {
+            let (start, end) = (range.start as usize, range.end as usize);
+            buffer.get(start..=end).ok_or_else(|| {
+                format!(
+                    "VOD {name} range {}-{} exceeds the {}-byte init response",
+                    range.start,
+                    range.end,
+                    buffer.len()
+                )
+            })
+        };
+        Ok((cut("init", self.init)?, cut("index", self.index)?))
+    }
+}
+
+fn vod_segment_range(format: &Value, field: &str) -> Result<VodSegmentRange, String> {
+    let range = format
+        .get(field)
+        .ok_or_else(|| format!("VOD format has no {field}"))?;
+    let offset = |name: &str| {
+        innertube_u64(range, name)
+            .ok_or_else(|| format!("VOD format {field}.{name} is not a byte offset"))
+    };
+    let (start, end) = (offset("start")?, offset("end")?);
+    if end < start {
+        return Err(format!(
+            "VOD format {field} ends at {end} before it starts at {start}"
+        ));
+    }
+    Ok(VodSegmentRange { start, end })
+}
+
+/// The segment layout of one raw adaptive format, or an error
+/// naming why it cannot be a VOD SABR stream: no usable
+/// init/index ranges, or a container whose segment index is
+/// neither `sidx` nor cues. Ranges accept the string offsets
+/// Innertube sends and the numeric ones the normalized document
+/// carries.
+pub fn vod_segment_layout(format: &Value) -> Result<VodSegmentLayout, String> {
+    let mime = innertube_str(format, "mimeType")
+        .or_else(|| innertube_str(format, "type"))
+        .unwrap_or_default();
+    let container = mime.split(';').next().unwrap_or_default().trim();
+    let kind = if container.ends_with("/mp4") {
+        VodSegmentIndexKind::Sidx
+    } else if container.ends_with("/webm") {
+        VodSegmentIndexKind::Cues
+    } else {
+        return Err(format!(
+            "VOD format mimeType {mime:?} has no sidx or cues segment index"
+        ));
+    };
+    Ok(VodSegmentLayout {
+        kind,
+        init: vod_segment_range(format, "initRange")?,
+        index: vod_segment_range(format, "indexRange")?,
+    })
+}
+
 /// A raw `/player` answer as the watch document the screens read:
 /// Invidious field names (`authorId`, `lengthSeconds`, `liveNow`,
 /// `formatStreams`, `adaptiveFormats` with `type`/`url`/
@@ -2150,7 +2323,8 @@ fn search_short_lockup_row(renderer: &Value) -> Option<Value> {
 /// carries it (a shell/bridge merge of the watch page's
 /// `window.ytAtN(...)` attestation and `ytcfg`, which a bare
 /// `/player` answer does not contain): `initialAttestationData`
-/// only with an object `R`, plus object `ytConfig` and `context`,
+/// only when [`raw_attestation`] accepts it, plus object
+/// `ytConfig` and `context`,
 /// under the names `sabr_mint_request` reads. `bgutilsUrls` is
 /// the app's own config, never YouTube's: the caller passes the
 /// configured bgutils-js builds (`bgutils_urls`, from the
@@ -2209,15 +2383,18 @@ pub fn innertube_player_document(
     };
     // Adaptive rows also carry the SABR manifest fields
     // (`player::sabr_source_from_innertube` reads them): a format
-    // with init/index ranges but no URL is a SABR stream, not a
-    // direct one, so it enters the list without posing as direct
-    // (the route below counts only rows with a URL).
+    // with a valid VOD segment layout but no URL is a SABR stream,
+    // not a direct one, so it enters the list without posing as
+    // direct (the route below counts only rows with a URL). Ranges
+    // are normalized to numeric offsets; a format whose ranges do
+    // not validate keeps no ranges instead of junk the manifest
+    // builder would only refuse later.
     let adaptive_rows: Vec<Value> = adaptive
         .iter()
         .filter_map(|format| {
             let url = innertube_str(format, "url");
-            let (init_range, index_range) = (format.get("initRange"), format.get("indexRange"));
-            if url.is_none() && !(init_range.is_some() && index_range.is_some()) {
+            let layout = vod_segment_layout(format).ok();
+            if url.is_none() && layout.is_none() {
                 return None;
             }
             Some(serde_json::json!({
@@ -2234,8 +2411,8 @@ pub fn innertube_player_document(
                 "approxDurationMs": innertube_u64(format, "approxDurationMs"),
                 "lastModified": innertube_str(format, "lastModified"),
                 "xtags": innertube_str(format, "xtags"),
-                "initRange": init_range.cloned(),
-                "indexRange": index_range.cloned(),
+                "initRange": layout.map(|layout| layout.init.to_json()),
+                "indexRange": layout.map(|layout| layout.index.to_json()),
                 "audioSampleRate": innertube_u64(format, "audioSampleRate"),
                 "audioChannels": innertube_u64(format, "audioChannels"),
                 "language": innertube_str(format, "language"),
@@ -2313,12 +2490,13 @@ pub fn innertube_player_document(
         "playbackRoute": route,
     });
     // Mint data the raw answer already carries, verbatim; the
-    // attestation needs the object `R` the mint validates.
+    // attestation must pass the mint's own shape check
+    // ([`raw_attestation`]), not just carry an object `R`.
     if let Some(attestation) = raw
         .get("initialAttestationData")
-        .filter(|data| data.get("R").is_some_and(Value::is_object))
+        .and_then(|data| raw_attestation(data).ok())
     {
-        doc["initialAttestationData"] = attestation.clone();
+        doc["initialAttestationData"] = attestation.data;
     }
     for key in ["ytConfig", "context"] {
         if let Some(value) = raw.get(key).filter(|value| value.is_object()) {
@@ -9028,8 +9206,9 @@ mod tests {
         let rows = doc["adaptiveFormats"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows[0]["url"].is_null());
-        assert_eq!(rows[0]["initRange"]["end"], "740");
-        assert_eq!(rows[0]["indexRange"]["start"], "741");
+        // String offsets normalize to numbers the manifest reads.
+        assert_eq!(rows[0]["initRange"], json!({ "start": 0, "end": 740 }));
+        assert_eq!(rows[0]["indexRange"], json!({ "start": 741, "end": 2000 }));
         assert_eq!(rows[0]["lastModified"], "1700000000000");
         assert_eq!(rows[0]["approxDurationMs"], 100500);
         assert_eq!(rows[1]["audioSampleRate"], 44100);
@@ -9147,6 +9326,116 @@ mod tests {
             innertube_player_document(&json!({ "error": { "message": "bad" } }), None),
             Err("bad".into())
         );
+    }
+
+    #[test]
+    fn raw_attestation_matches_what_the_mint_reads() {
+        // Direct challenge: interpreter URL unwrapped, protocol
+        // filled in, program and globalName present.
+        let direct = json!({ "R": { "bgChallenge": {
+            "interpreterUrl": {
+                "privateDoNotAccessOrElseTrustedResourceUrlWrappedValue":
+                    "//www.youtube.com/js/bg.js" },
+            "program": "p", "globalName": "g" } }, "T": "eacr" });
+        let attestation = raw_attestation(&direct).unwrap();
+        assert_eq!(
+            attestation.interpreter_url.as_deref(),
+            Some("https://www.youtube.com/js/bg.js")
+        );
+        assert!(!attestation.needs_challenge_refresh());
+        assert_eq!(attestation.data, direct);
+
+        // No interpreter URL yet: refreshable through /att/get
+        // with the T token, the shape the watch page ships.
+        let refreshable = json!({ "R": { "bgChallenge": { "program": "p" } }, "T": "eacr" });
+        let attestation = raw_attestation(&refreshable).unwrap();
+        assert!(attestation.needs_challenge_refresh());
+
+        // Everything the mint would refuse is refused here, named.
+        for (value, missing) in [
+            (json!({}), "R.bgChallenge"),
+            (json!({ "R": {} }), "R.bgChallenge"),
+            (json!({ "R": { "bgChallenge": {} } }), "no T token"),
+            (
+                json!({ "R": { "bgChallenge": {
+                    "interpreterUrl": {
+                        "privateDoNotAccessOrElseTrustedResourceUrlWrappedValue":
+                            "https://example.invalid/bg.js" },
+                    "globalName": "g" } } }),
+                "no program",
+            ),
+            (
+                json!({ "R": { "bgChallenge": {
+                    "interpreterUrl": {
+                        "privateDoNotAccessOrElseTrustedResourceUrlWrappedValue":
+                            "https://example.invalid/bg.js" },
+                    "program": "p" } } }),
+                "no globalName",
+            ),
+        ] {
+            let error = raw_attestation(&value).unwrap_err();
+            assert!(error.contains(missing), "{error}");
+        }
+    }
+
+    #[test]
+    fn vod_segment_layout_validates_ranges_and_index_kind() {
+        let mp4 = json!({
+            "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+            "initRange": { "start": "0", "end": "740" },
+            "indexRange": { "start": 741, "end": 2000 }
+        });
+        let layout = vod_segment_layout(&mp4).unwrap();
+        assert_eq!(layout.kind, VodSegmentIndexKind::Sidx);
+        assert_eq!(layout.init.byte_len(), 741);
+        assert_eq!(layout.index.byte_len(), 1260);
+
+        let webm = json!({
+            "mimeType": "audio/webm; codecs=\"opus\"",
+            "initRange": { "start": 0, "end": 99 },
+            "indexRange": { "start": 100, "end": 199 }
+        });
+        assert_eq!(
+            vod_segment_layout(&webm).unwrap().kind,
+            VodSegmentIndexKind::Cues
+        );
+
+        // Slicing names the range a short buffer cannot cover.
+        let buffer = vec![0u8; 1000];
+        let error = layout.slice(&buffer).unwrap_err();
+        assert!(error.contains("index range 741-2000"), "{error}");
+        let buffer = vec![0u8; 2001];
+        let (init, index) = layout.slice(&buffer).unwrap();
+        assert_eq!((init.len(), index.len()), (741, 1260));
+
+        for (format, missing) in [
+            (
+                json!({ "mimeType": "video/mp4",
+                        "indexRange": { "start": 0, "end": 1 } }),
+                "no initRange",
+            ),
+            (
+                json!({ "mimeType": "video/mp4",
+                        "initRange": { "start": 10, "end": 9 },
+                        "indexRange": { "start": 0, "end": 1 } }),
+                "before it starts",
+            ),
+            (
+                json!({ "mimeType": "video/mp4",
+                        "initRange": { "start": "x", "end": 9 },
+                        "indexRange": { "start": 0, "end": 1 } }),
+                "not a byte offset",
+            ),
+            (
+                json!({ "mimeType": "application/x-mpegURL",
+                        "initRange": { "start": 0, "end": 9 },
+                        "indexRange": { "start": 10, "end": 19 } }),
+                "no sidx or cues",
+            ),
+        ] {
+            let error = vod_segment_layout(&format).unwrap_err();
+            assert!(error.contains(missing), "{error}");
+        }
     }
 
     struct FakeShell;

@@ -148,7 +148,8 @@ function requireFunction(value, name, code) {
 // plugin for sabrData.scheme on the shaka instance it was given, and
 // unregisters both on cleanup. The minimal parser builds the Shaka
 // VOD manifest itself (variants, timeline, segment references from
-// format.segments or a segment duration); the pieces that need the
+// format.segments, the init/index document's sidx/cues, or a segment
+// duration estimate); the pieces that need the
 // real session are host hooks, never reimplemented here:
 //   umpRequest(request, { signal, progressUpdated })
 //     -> the raw UMP response bytes / { data, headers?, timeMs? } for
@@ -550,9 +551,10 @@ const SABR_REJECTED_AUDIO_XTAGS = 'CgcKAnZiEgEx'
 // startTimeMs? }], seconds) the host/Rust side measured, or estimated
 // references every segmentDurationSec (format or manifest level; the
 // SABR server returns the segment containing startTimeMs, as the
-// app's live window relies on). Null when neither is supplied: the
-// bridge does not parse MP4/WebM segment indexes out of the init/index
-// document, so it cannot invent reference times.
+// app's live window relies on). Null when neither is supplied; then
+// createSegmentIndex derives the references from the init/index
+// document's segment index (parseSabrSegmentIndex below) or rejects
+// player/sabr-unsupported instead of inventing reference times.
 function sabrSegmentReferences(format, manifestData) {
   if (Array.isArray(format.segments) && format.segments.length > 0) {
     const references = []
@@ -590,6 +592,271 @@ function sabrSegmentReferences(format, manifestData) {
   return references
 }
 
+// --- VOD segment index parsing: MP4 sidx / WebM cues ---
+//
+// Mirrors the app's Mp4SegmentIndexParser / WebmSegmentIndexParser
+// (themselves adapted from Shaka's DASH parsers) without needing a
+// shaka build: plain bytes in, plain references out
+// ([{ startTime, endTime, sequenceNumber, startTimeMs, startByte,
+// endByte }], seconds; endByte null for the last WebM cue, whose
+// byte end the cues do not state). Malformed or unsupported indexes
+// throw player/sabr-unsupported naming the defect; nothing is
+// estimated here.
+
+function sabrIndexBytes(data, name) {
+  if (data instanceof ArrayBuffer) return new Uint8Array(data)
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+  }
+  if (Array.isArray(data)) return new Uint8Array(data)
+  throw sabrUnsupported(`SABR segment index ${name} is not bytes`)
+}
+
+const sabrIndexFail = message =>
+  sabrUnsupported(`SABR segment index ${message}`)
+
+function parseMp4Sidx(bytes, indexOffset) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  // Top-level box scan: indexData normally starts at the sidx box,
+  // but a whole init+index document carries ftyp/moov before it.
+  let boxStart = -1
+  let boxSize = 0
+  for (let pos = 0; pos + 8 <= bytes.length;) {
+    let size = view.getUint32(pos)
+    const type = String.fromCharCode(...bytes.subarray(pos + 4, pos + 8))
+    let header = 8
+    if (size === 1) {
+      if (pos + 16 > bytes.length) break
+      size = Number(view.getBigUint64(pos + 8))
+      header = 16
+    } else if (size === 0) {
+      size = bytes.length - pos
+    }
+    if (!Number.isSafeInteger(size) || size < header || pos + size > bytes.length) {
+      throw sabrIndexFail(`has a truncated ${type || '(unnamed)'} box`)
+    }
+    if (type === 'sidx') { boxStart = pos; boxSize = size; break }
+    pos += size
+  }
+  if (boxStart < 0) throw sabrIndexFail('carries no sidx box')
+  const end = boxStart + boxSize
+  let pos = boxStart + 8
+  const need = count => {
+    if (pos + count > end) throw sabrIndexFail('sidx box is truncated')
+  }
+  const uint32 = () => { need(4); const value = view.getUint32(pos); pos += 4; return value }
+  const uint64 = () => {
+    need(8)
+    const value = Number(view.getBigUint64(pos)); pos += 8
+    if (!Number.isSafeInteger(value)) throw sabrIndexFail('sidx value exceeds 53 bits')
+    return value
+  }
+  need(4)
+  const version = bytes[pos]
+  pos += 4 // version + flags
+  if (version > 1) throw sabrIndexFail(`sidx version ${version} is not supported`)
+  uint32() // reference_ID
+  const timescale = uint32()
+  if (timescale === 0) throw sabrIndexFail('sidx timescale is 0')
+  let startTime = (version === 0 ? uint32() : uint64()) / timescale
+  const firstOffset = version === 0 ? uint32() : uint64()
+  need(4)
+  pos += 2 // reserved
+  const referenceCount = view.getUint16(pos); pos += 2
+  if (referenceCount === 0) throw sabrIndexFail('sidx carries no references')
+  let startByte = indexOffset + boxStart + boxSize + firstOffset
+  const references = []
+  for (let i = 0; i < referenceCount; i++) {
+    const chunk = uint32()
+    if (chunk & 0x80000000) {
+      throw sabrIndexFail('hierarchical sidx references are not supported')
+    }
+    const referenceSize = chunk & 0x7fffffff
+    const duration = uint32() / timescale
+    uint32() // startsWithSap / sapType / sapDelta
+    if (referenceSize === 0 || duration <= 0) {
+      throw sabrIndexFail(`sidx reference ${i + 1} has no size or duration`)
+    }
+    references.push({
+      startTime, endTime: startTime + duration,
+      sequenceNumber: i + 1, startTimeMs: Math.round(startTime * 1000),
+      startByte, endByte: startByte + referenceSize - 1
+    })
+    startTime += duration
+    startByte += referenceSize
+  }
+  return references
+}
+
+// Minimal EBML reader: element headers only, payloads stay in place.
+// Unknown-size elements (the WebM Segment) run to the buffer end, as
+// in the app's EbmlParser; a known size past the end is truncation
+// unless clamp is set (scanning a partial init segment).
+function ebmlElement(bytes, pos, end, clamp = false) {
+  if (pos >= end) return null
+  const vintWidth = first => {
+    if (first === 0) throw sabrIndexFail('has an invalid EBML vint')
+    return 8 - Math.floor(Math.log2(first))
+  }
+  const idWidth = vintWidth(bytes[pos])
+  if (idWidth > 4 || pos + idWidth >= end) {
+    throw sabrIndexFail('has a truncated EBML element header')
+  }
+  let id = 0
+  for (let i = 0; i < idWidth; i++) id = 256 * id + bytes[pos + i]
+  const sizePos = pos + idWidth
+  const sizeWidth = vintWidth(bytes[sizePos])
+  if (sizePos + sizeWidth > end) {
+    throw sabrIndexFail('has a truncated EBML element header')
+  }
+  let size = bytes[sizePos] & (0xff >> sizeWidth)
+  let unknown = size === (0xff >> sizeWidth)
+  for (let i = 1; i < sizeWidth; i++) {
+    size = 256 * size + bytes[sizePos + i]
+    unknown = unknown && bytes[sizePos + i] === 0xff
+  }
+  if (!Number.isSafeInteger(size)) throw sabrIndexFail('EBML element size exceeds 53 bits')
+  const dataStart = sizePos + sizeWidth
+  let dataEnd = unknown ? end : dataStart + size
+  if (dataEnd > end) {
+    if (!clamp) throw sabrIndexFail('has a truncated EBML element')
+    dataEnd = end
+  }
+  return { id, dataStart, dataEnd }
+}
+
+function ebmlUint(bytes, element) {
+  const length = element.dataEnd - element.dataStart
+  if (length === 0 || length > 8 ||
+      (length === 8 && bytes[element.dataStart] & 0xe0)) {
+    throw sabrIndexFail('has an out-of-range EBML integer')
+  }
+  let value = 0
+  for (let pos = element.dataStart; pos < element.dataEnd; pos++) {
+    value = 256 * value + bytes[pos]
+  }
+  return value
+}
+
+const EBML = {
+  header: 0x1a45dfa3, segment: 0x18538067, info: 0x1549a966,
+  timestampScale: 0x2ad7b1, duration: 0x4489, cues: 0x1c53bb6b,
+  cuePoint: 0xbb, cueTime: 0xb3, cueTrackPositions: 0xb7,
+  cueClusterPosition: 0xf1
+}
+
+function parseWebmCues(initBytes, cueBytes, initOffset, fallbackDuration) {
+  // Init segment: EBML header, then Segment holding Info with the
+  // timestamp scale and (usually) the duration the last cue ends at.
+  let element = ebmlElement(initBytes, 0, initBytes.length, true)
+  if (element?.id !== EBML.header) throw sabrIndexFail('init data is not WebM (no EBML header)')
+  element = ebmlElement(initBytes, element.dataEnd, initBytes.length, true)
+  if (element?.id !== EBML.segment) throw sabrIndexFail('WebM init data carries no Segment element')
+  const segmentOffset = initOffset + element.dataStart
+  let timecodeScale = 1000000 / 1000000000 // default: milliseconds
+  let duration = null
+  for (let pos = element.dataStart; pos < element.dataEnd;) {
+    let child
+    try { child = ebmlElement(initBytes, pos, element.dataEnd, true) } catch { break }
+    if (!child) break
+    if (child.id === EBML.info) {
+      for (let at = child.dataStart; at < child.dataEnd;) {
+        const field = ebmlElement(initBytes, at, child.dataEnd)
+        if (!field) break
+        if (field.id === EBML.timestampScale) {
+          timecodeScale = ebmlUint(initBytes, field) / 1000000000
+        } else if (field.id === EBML.duration) {
+          const length = field.dataEnd - field.dataStart
+          const view = new DataView(
+            initBytes.buffer, initBytes.byteOffset + field.dataStart, length)
+          if (length === 4) duration = view.getFloat32(0)
+          else if (length === 8) duration = view.getFloat64(0)
+          else throw sabrIndexFail('WebM Duration is not a 32/64-bit float')
+        }
+        at = field.dataEnd
+      }
+      break
+    }
+    pos = child.dataEnd
+  }
+  if (timecodeScale <= 0) throw sabrIndexFail('WebM timestamp scale is 0')
+  duration = duration == null ? fallbackDuration : duration * timecodeScale
+  if (!Number.isFinite(duration) || duration <= 0) {
+    throw sabrIndexFail('WebM cues carry no duration for the last segment')
+  }
+  const cues = ebmlElement(cueBytes, 0, cueBytes.length)
+  if (cues?.id !== EBML.cues) throw sabrIndexFail('index data is not a WebM Cues element')
+  const points = []
+  for (let pos = cues.dataStart; pos < cues.dataEnd;) {
+    const point = ebmlElement(cueBytes, pos, cues.dataEnd)
+    if (!point) break
+    pos = point.dataEnd
+    if (point.id !== EBML.cuePoint) continue
+    let time = null
+    let clusterPosition = null
+    for (let at = point.dataStart; at < point.dataEnd;) {
+      const field = ebmlElement(cueBytes, at, point.dataEnd)
+      if (!field) break
+      at = field.dataEnd
+      if (field.id === EBML.cueTime) time = ebmlUint(cueBytes, field) * timecodeScale
+      else if (field.id === EBML.cueTrackPositions) {
+        for (let inner = field.dataStart; inner < field.dataEnd;) {
+          const track = ebmlElement(cueBytes, inner, field.dataEnd)
+          if (!track) break
+          inner = track.dataEnd
+          if (track.id === EBML.cueClusterPosition) {
+            clusterPosition = ebmlUint(cueBytes, track)
+          }
+        }
+      }
+    }
+    if (time == null || clusterPosition == null) {
+      throw sabrIndexFail('WebM cue point lacks CueTime or CueClusterPosition')
+    }
+    points.push({ time, startByte: segmentOffset + clusterPosition })
+  }
+  if (points.length === 0) throw sabrIndexFail('WebM cues carry no cue points')
+  return points.map((point, index) => {
+    const next = points[index + 1]
+    const endTime = next ? next.time : duration
+    if (point.time < 0 || endTime <= point.time ||
+        (next && next.startByte <= point.startByte)) {
+      throw sabrIndexFail('WebM cue points are not strictly increasing')
+    }
+    return {
+      startTime: point.time, endTime,
+      sequenceNumber: index + 1, startTimeMs: Math.round(point.time * 1000),
+      startByte: point.startByte, endByte: next ? next.startByte - 1 : null
+    }
+  })
+}
+
+/**
+ * Derives the VOD segment list for one format from its init/index
+ * document: MP4 sidx (indexData) or WebM cues (indexData + the init
+ * segment's Info). indexOffset/initOffset are the stream bytes
+ * indexData[0]/initData[0] sit at (the format's indexRange/initRange
+ * starts), so startByte/endByte are stream-absolute. duration (the
+ * manifest's, seconds) ends the last WebM cue when the init Info
+ * carries none. Throws player/sabr-unsupported on a malformed or
+ * unsupported index; never estimates.
+ */
+export function parseSabrSegmentIndex({
+  mimeType = null, initData = null, indexData = null,
+  indexOffset = 0, initOffset = 0, duration = null
+} = {}) {
+  const indexBytes = sabrIndexBytes(indexData, 'indexData')
+  if (indexBytes.length === 0) throw sabrIndexFail('index data is empty')
+  const webm = typeof mimeType === 'string'
+    ? mimeType.includes('webm')
+    : indexBytes.length >= 4 &&
+      indexBytes[0] === 0x1c && indexBytes[1] === 0x53 &&
+      indexBytes[2] === 0xbb && indexBytes[3] === 0x6b
+  if (!webm) return parseMp4Sidx(indexBytes, indexOffset)
+  return parseWebmCues(
+    sabrIndexBytes(initData, 'initData'), indexBytes, initOffset, duration)
+}
+
 function sabrStreamBase(format, id, type, codecs) {
   return {
     type,
@@ -618,11 +885,13 @@ function sabrStreamBase(format, id, type, codecs) {
 /**
  * Minimal VOD Shaka manifest from the SABR JSON manifest, mirroring
  * the app's SabrManifestParser shapes (stream/variant fields, segment
- * URI form) without its live window, storyboards or segment-index
- * byte parsing. Segment references come from sabrSegmentReferences;
- * a format without them, a live manifest, or a shaka build without
- * the media classes rejects player/sabr-unsupported naming what the
- * host must supply instead.
+ * URI form) without its live window or storyboards. Segment
+ * references come from format.segments, else the init/index
+ * document's sidx/cues (parseSabrSegmentIndex, in createSegmentIndex
+ * where the document is fetched), else a segment-duration estimate;
+ * a format with none of those, a live manifest, or a shaka build
+ * without the media classes rejects player/sabr-unsupported naming
+ * what the host must supply instead.
  */
 async function buildMinimalSabrManifest(manifestData, {
   shaka, config, requestInitIndex, hasInitIndexSource
@@ -686,12 +955,14 @@ async function buildMinimalSabrManifest(manifestData, {
         `SABR format itag ${format.itag ?? '(unknown)'} carries no codecs ` +
         'in its mimeType, so Shaka cannot be told what to decode')
     }
+    const explicit = Array.isArray(format.segments) && format.segments.length > 0
     const references = sabrSegmentReferences(format, manifestData)
-    if (!references) {
+    if (!references && !hasInitIndexSource) {
       throw sabrUnsupported(
         `SABR format itag ${format.itag ?? '(unknown)'} carries no segment ` +
         'references: supply format.segments or segmentDurationSec in the ' +
-        'manifest, or a host parser (options.parseSabrManifest)')
+        'manifest, init/index documents for its sidx/cues, or a host ' +
+        'parser (options.parseSabrManifest)')
     }
     const isAudio = format.mimeType.startsWith('audio/')
     const stream = sabrStreamBase(format, currentId++, isAudio ? 'audio' : 'video', codecs)
@@ -737,11 +1008,42 @@ async function buildMinimalSabrManifest(manifestData, {
       // without them (or if that fetch fails) Shaka asks the scheme
       // plugin for `&init`, which surfaces the real error there.
       let initData = null
+      let segmentReferences = references
+      let appendWindowEnd = Infinity
       if (hasInitIndexSource) {
+        let doc = null
         try {
-          const doc = await requestInitIndex(format)
+          doc = await requestInitIndex(format)
           initData = doc.initData ?? doc.data ?? null
         } catch { /* the &init request below reports it */ }
+        // The document's own sidx/cues outrank the duration estimate
+        // (explicit format.segments still win); a document that does
+        // not parse falls back to the estimate when there is one.
+        if (doc && !explicit) {
+          try {
+            segmentReferences = parseSabrSegmentIndex({
+              mimeType: stream.mimeType,
+              initData: doc.initData ?? doc.data,
+              indexData: doc.indexData ?? doc.data,
+              indexOffset: doc.indexData
+                ? doc.indexRange?.start ?? format.indexRange?.start ?? doc.offset ?? 0
+                : doc.offset ?? 0,
+              initOffset: doc.initData
+                ? doc.initRange?.start ?? format.initRange?.start ?? doc.offset ?? 0
+                : doc.offset ?? 0,
+              duration
+            })
+            appendWindowEnd = duration
+          } catch (error) {
+            if (!segmentReferences) throw error
+          }
+        }
+      }
+      if (!segmentReferences) {
+        throw sabrUnsupported(
+          `SABR format itag ${format.itag ?? '(unknown)'} segment references ` +
+          'could not be derived: no format.segments, no segmentDurationSec ' +
+          'estimate, and no usable sidx/cues in its init/index document')
       }
       const initRange = sabrRangeView(format.initRange, 'initRange')
       const initReference = new media.InitSegmentReference(
@@ -760,17 +1062,18 @@ async function buildMinimalSabrManifest(manifestData, {
         null, initData, null)
       initReference.mimeType = stream.mimeType
       initReference.codecs = stream.codecs
-      const segmentReferences = references.map(reference => {
+      const shakaReferences = segmentReferences.map(reference => {
         const uri = `${baseUrl}&sq=${reference.sequenceNumber}` +
           `&startTimeMs=${reference.startTimeMs}`
         const segmentReference = new media.SegmentReference(
           reference.startTime, reference.endTime, () => [uri],
-          0, null, initReference, 0, 0, Infinity)
+          reference.startByte ?? 0, reference.endByte ?? null,
+          initReference, 0, 0, appendWindowEnd)
         segmentReference.mimeType = stream.mimeType
         segmentReference.codecs = stream.codecs
         return segmentReference
       })
-      stream.segmentIndex = new media.SegmentIndex(segmentReferences)
+      stream.segmentIndex = new media.SegmentIndex(shakaReferences)
     }
     stream.closeSegmentIndex = () => {
       stream.segmentIndex?.release?.()
@@ -3959,6 +4262,7 @@ export async function send(json) {
 export const OpenTubeXBridge = {
   BridgeError, SABR_MANIFEST_MIME_TYPE, SabrManifestParser,
   createSabrSchemePlugin, createSabrInitIndexResolver, parseSabrUmpResponse,
+  parseSabrSegmentIndex,
   setupSabr, setSabrUmpRequest,
   createPlayer, createExtractor,
   mintPoToken, mintFromAttestation, poTokenValidForSecs, discardAttestation,
