@@ -8,13 +8,22 @@
 //! notification plugin is registered, `setup` runs in the builder
 //! setup hook, and finished downloads call `notify`.
 //!
-//! The context menu mirrors Electron's `defaultMenu()` for the
-//! shell's single window (`main`): a submenu named after the
-//! window title holding Show/Hide and Close, a separator, Show
-//! All Windows / Hide All Windows, and Quit. Left click toggles
-//! the window; the menu stays on right click. Show/Hide All act
-//! on every shell window (tab hosts included), only on windows
-//! that are not shown / are shown, like Electron.
+//! The context menu mirrors Electron's `defaultMenu()`: one
+//! submenu per shell window (`main` first, then tab hosts),
+//! named after the window title and holding Show/Hide and
+//! Close, a separator, Show All Windows / Hide All Windows
+//! when they would do something, and Quit. Left click toggles
+//! the main window (else the first tab host); the menu stays
+//! on right click. The menu is rebuilt when its signature
+//! changes (window set, titles, shown state), like Electron's
+//! `refreshMenu`: Tauri's `TrayIcon::set_menu` replaces the
+//! menu on every platform, Linux included (only removing it
+//! with `None` is unsupported there), and the signature check
+//! keeps an unchanged menu from interrupting an open
+//! StatusNotifier menu on Plasma, Electron's reason for the
+//! same check. Tauri has no title-changed window event, so a
+//! title reaches the menu at the next refresh (right click,
+//! focus, hide/show, window open/close) instead of at once.
 //!
 //! Preferences (`useTrayIcon`, `hideToTrayOnClose`,
 //! `hideToTrayOnMinimize`, defaults true/false/false from
@@ -103,16 +112,15 @@
 //! that is destroyed releases its hold, like Electron's
 //! `stopPowerSaveBlockerForWindow` on close.
 //!
-//! Not ported, because there is no media session yet and Linux
-//! tray menus cannot be replaced once set: per-window submenus
-//! beyond `main`, the media items, the new-window item (needs
-//! lib.rs window creation), selectable/monochrome tray icons,
-//! and translated labels (English until the shell reads the
-//! locale setting). Quit exits immediately; Electron routes it
-//! through the renderer's quit confirmation. Show/Hide All are
-//! always present but enabled only when they would do
-//! something; Electron adds them conditionally instead, which
-//! would mean rebuilding the menu on every state change.
+//! Not ported: the media items (no media session reaches the
+//! shell yet), the new-window item (window creation is
+//! `lib.rs`'s private `open_app_window`; the renderer ignores
+//! an emitted `new-window` app-menu id, so the item would be
+//! dead), selectable/monochrome tray icons (`SET_TRAY_ICON`
+//! needs a registered command plus the icon cache), and
+//! translated labels (English until the shell reads the
+//! locale setting). Quit exits immediately; Electron routes
+//! it through the renderer's quit confirmation.
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::collections::HashSet;
@@ -121,17 +129,15 @@ use std::sync::Mutex;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
+    menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Manager, WebviewWindow, WindowEvent,
 };
 use tauri_plugin_notification::{NotificationExt, PermissionState};
 
-/// Menu item ids, also the pure-logic keys below.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-const TOGGLE_ID: &str = "tray-toggle";
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-const CLOSE_ID: &str = "tray-close";
+/// Menu item ids, also the pure-logic keys below. Per-window
+/// items carry the window label: `tray-toggle:<label>` and
+/// `tray-close:<label>`, Electron's `window-<id>` submenu ids.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const SHOW_ALL_ID: &str = "tray-show-all";
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -219,23 +225,30 @@ impl ResolvedPreferences {
 #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 /// What a tray interaction asks for. Kept pure so the mapping is
 /// testable without a running tray.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum TrayAction {
-    Show,
-    Hide,
     ShowAll,
     HideAll,
+    /// Left click: toggle `main`, else the first tab host.
     Toggle,
-    CloseWindow,
+    /// One window submenu's Show/Hide item.
+    ToggleWindow(String),
+    /// One window submenu's Close item.
+    CloseWindow(String),
     Quit,
 }
 
 #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
-/// Menu id to action; foreign ids (other menus) do nothing.
+/// Menu id to action; foreign ids (other menus) and per-window
+/// ids naming a non-shell window do nothing.
 fn action_for_menu_id(id: &str) -> Option<TrayAction> {
+    if let Some(label) = id.strip_prefix("tray-toggle:") {
+        return renderer_window(label).then(|| TrayAction::ToggleWindow(label.to_string()));
+    }
+    if let Some(label) = id.strip_prefix("tray-close:") {
+        return renderer_window(label).then(|| TrayAction::CloseWindow(label.to_string()));
+    }
     match id {
-        "tray-toggle" => Some(TrayAction::Toggle),
-        "tray-close" => Some(TrayAction::CloseWindow),
         "tray-show-all" => Some(TrayAction::ShowAll),
         "tray-hide-all" => Some(TrayAction::HideAll),
         "tray-quit" => Some(TrayAction::Quit),
@@ -251,43 +264,80 @@ fn is_shown(visible: bool, minimized: bool, hidden_to_tray: bool) -> bool {
 }
 
 #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
-/// Electron adds Show All only when some window is not shown and
-/// Hide All only when some window is shown; here both items stay
-/// present and their enabled state follows the same rule over
-/// every window, not just `main`. States are
-/// (visible, minimized, hidden_to_tray).
-fn show_all_enabled(states: &[(bool, bool, bool)]) -> bool {
-    states
-        .iter()
-        .any(|&(visible, minimized, hidden)| !is_shown(visible, minimized, hidden))
+/// Electron adds Show All only when some window is not shown
+/// and Hide All only when some window is shown.
+fn show_all_present(entries: &[TrayWindowEntry]) -> bool {
+    entries.iter().any(|entry| !entry.shown)
 }
 
 #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
-fn hide_all_enabled(states: &[(bool, bool, bool)]) -> bool {
-    states
-        .iter()
-        .any(|&(visible, minimized, hidden)| is_shown(visible, minimized, hidden))
+fn hide_all_present(entries: &[TrayWindowEntry]) -> bool {
+    entries.iter().any(|entry| entry.shown)
 }
 
 #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 /// Left click and the submenu item toggle like Electron's
 /// `toggleWindow`: a shown window hides, anything else shows.
-fn resolve_toggle(visible: bool, minimized: bool, hidden_to_tray: bool) -> TrayAction {
-    if is_shown(visible, minimized, hidden_to_tray) {
-        TrayAction::Hide
-    } else {
-        TrayAction::Show
-    }
+fn toggle_hides(visible: bool, minimized: bool, hidden_to_tray: bool) -> bool {
+    is_shown(visible, minimized, hidden_to_tray)
 }
 
+/// One window's tray submenu, as data: the shell window label,
+/// the menu title (Electron's stripped window title), and
+/// whether it is shown, which picks the Show/Hide label.
 #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
-/// The submenu toggle label, Electron's Show/Hide choice.
-fn toggle_label(visible: bool, minimized: bool, hidden_to_tray: bool) -> &'static str {
-    if is_shown(visible, minimized, hidden_to_tray) {
-        "Hide"
-    } else {
-        "Show"
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrayWindowEntry {
+    label: String,
+    title: String,
+    shown: bool,
+}
+
+/// The tray menu's window entries from raw window state
+/// (label, title, visible, minimized, hidden_to_tray):
+/// shell windows only (the isolated `po-token` window never
+/// appears), `main` first, then tab hosts by number, like
+/// Electron's TabManager window order.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn tray_window_entries(
+    windows: impl IntoIterator<Item = (String, String, bool, bool, bool)>,
+) -> Vec<TrayWindowEntry> {
+    let mut entries: Vec<TrayWindowEntry> = windows
+        .into_iter()
+        .filter(|(label, ..)| renderer_window(label))
+        .map(
+            |(label, title, visible, minimized, hidden)| TrayWindowEntry {
+                title: window_menu_label(&title).to_string(),
+                shown: is_shown(visible, minimized, hidden),
+                label,
+            },
+        )
+        .collect();
+    entries.sort_by_key(|entry| {
+        if entry.label == "main" {
+            (0, 0)
+        } else {
+            (
+                1,
+                entry
+                    .label
+                    .strip_prefix("window-")
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .unwrap_or(u64::MAX),
+            )
+        }
+    });
+    entries
+}
+
+/// What the built menu shows, for Electron's signature check:
+/// replacing an identical menu interrupts the open
+/// StatusNotifier menu on Plasma, so `refresh` rebuilds only
+/// when this changes. Show/Hide All presence follows from the
+/// entries, so it needs no separate term.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn tray_menu_signature(entries: &[TrayWindowEntry]) -> String {
+    format!("{entries:?}")
 }
 
 #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
@@ -748,14 +798,12 @@ fn next_use_tray_icon(current: bool, requested: Option<bool>) -> bool {
     requested.unwrap_or(!current)
 }
 
-/// Menu handles kept so labels and enabled state can follow the
-/// window without rebuilding the menu.
+/// Signature of the menu currently on the tray, so `refresh`
+/// rebuilds only when what it shows changed.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-struct TrayMenu {
-    window_submenu: Submenu<tauri::Wry>,
-    toggle: MenuItem<tauri::Wry>,
-    show_all: MenuItem<tauri::Wry>,
-    hide_all: MenuItem<tauri::Wry>,
+#[derive(Default)]
+struct TrayMenuState {
+    signature: Mutex<Option<String>>,
 }
 
 /// The OS inhibitor behind the power save blocker. Linux keeps
@@ -1209,8 +1257,9 @@ fn set_visible(
 /// Electron's `updateEnabled`: show the tray when enabled;
 /// otherwise restore every hidden window before removing its
 /// way back into the app, then hide the icon. The icon itself
-/// is built once in `setup` and only toggled visible, because
-/// a Linux tray menu cannot be replaced once set.
+/// is built once in `setup` and only toggled visible; the
+/// menu on it is replaced by `refresh` when its signature
+/// changes.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn update_enabled(app: &tauri::AppHandle) {
     let enabled = with_inner(app, true, |inner| {
@@ -1241,50 +1290,14 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
     {
         let handle = app.handle();
         ensure_state(handle);
-        let (visible, minimized, hidden, title) = window_state(handle);
-        let toggle = MenuItem::with_id(
-            handle,
-            TOGGLE_ID,
-            toggle_label(visible, minimized, hidden),
-            true,
-            None::<&str>,
-        )?;
-        let close = MenuItem::with_id(handle, CLOSE_ID, "Close", true, None::<&str>)?;
-        let window_submenu = Submenu::with_id_and_items(
-            handle,
-            "tray-window-main",
-            window_menu_label(&title),
-            true,
-            &[&toggle, &close],
-        )?;
-        let separator = PredefinedMenuItem::separator(handle)?;
-        let states = all_window_states(handle);
-        let show_all = MenuItem::with_id(
-            handle,
-            SHOW_ALL_ID,
-            "Show All Windows",
-            show_all_enabled(&states),
-            None::<&str>,
-        )?;
-        let hide_all = MenuItem::with_id(
-            handle,
-            HIDE_ALL_ID,
-            "Hide All Windows",
-            hide_all_enabled(&states),
-            None::<&str>,
-        )?;
-        let quit = MenuItem::with_id(handle, QUIT_ID, "Quit", true, None::<&str>)?;
-        let menu = Menu::with_items(
-            handle,
-            &[&window_submenu, &separator, &show_all, &hide_all, &quit],
-        )?;
-        app.manage(TrayMenu {
-            window_submenu,
-            toggle,
-            show_all,
-            hide_all,
-        });
-
+        app.manage(TrayMenuState::default());
+        let entries = window_entries(handle);
+        let menu = build_tray_menu(handle, &entries)?;
+        if let Some(state) = handle.try_state::<TrayMenuState>() {
+            if let Ok(mut signature) = state.signature.lock() {
+                *signature = Some(tray_menu_signature(&entries));
+            }
+        }
         // Linux may not show the icon at all without a menu, so
         // the menu above is load-bearing there, not decoration.
         let mut builder = TrayIconBuilder::with_id(TRAY_ID)
@@ -1354,6 +1367,10 @@ pub fn attach_window(app: &tauri::AppHandle, window: &WebviewWindow) {
                 }
             }
         }
+        // No title-changed event in Tauri; focus is where a
+        // changed title or shown state reaches the menu before
+        // the next right click.
+        WindowEvent::Focused(true) => refresh(&handle),
         // Tauri has no minimized event; a minimize surfaces as a
         // resize and a focus loss, so check the state on both.
         WindowEvent::Resized(_) | WindowEvent::Focused(false) => {
@@ -1389,54 +1406,121 @@ pub fn attach_window(app: &tauri::AppHandle, window: &WebviewWindow) {
         }
         _ => {}
     });
+    // A window lib.rs just created joins the menu at once,
+    // like Electron's attachWindow + refreshMenu.
+    refresh(app);
 }
 
+/// Every shell window's tray entry, from live window state.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn window_state(app: &tauri::AppHandle) -> (bool, bool, bool, String) {
-    match app.get_webview_window("main") {
-        Some(window) => (
+fn window_entries(app: &tauri::AppHandle) -> Vec<TrayWindowEntry> {
+    let hidden: HashSet<String> = with_inner(app, HashSet::new(), |inner| inner.hidden.clone());
+    tray_window_entries(app.webview_windows().values().map(|window| {
+        (
+            window.label().to_string(),
+            window.title().unwrap_or_default(),
             window.is_visible().unwrap_or(false),
             window.is_minimized().unwrap_or(false),
-            with_inner(app, false, |inner| inner.hidden.contains("main")),
-            window.title().unwrap_or_default(),
-        ),
-        None => (false, false, false, String::new()),
-    }
+            hidden.contains(window.label()),
+        )
+    }))
 }
 
+/// Electron's `defaultMenu()` minus the media and new-window
+/// items (see the module docs): a submenu per window, a
+/// separator, Show/Hide All when they would do something,
+/// and Quit.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn all_window_states(app: &tauri::AppHandle) -> Vec<(bool, bool, bool)> {
-    let hidden: HashSet<String> = with_inner(app, HashSet::new(), |inner| inner.hidden.clone());
-    app.webview_windows()
-        .values()
-        // Electron iterates TabManager windows only; the
-        // isolated `po-token` window is not shown or hidden.
-        .filter(|window| renderer_window(window.label()))
-        .map(|window| {
-            (
-                window.is_visible().unwrap_or(false),
-                window.is_minimized().unwrap_or(false),
-                hidden.contains(window.label()),
-            )
-        })
-        .collect()
+fn build_tray_menu(
+    app: &tauri::AppHandle,
+    entries: &[TrayWindowEntry],
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let mut items: Vec<Box<dyn IsMenuItem<tauri::Wry>>> = Vec::new();
+    for entry in entries {
+        let toggle = MenuItem::with_id(
+            app,
+            format!("tray-toggle:{}", entry.label),
+            if entry.shown { "Hide" } else { "Show" },
+            true,
+            None::<&str>,
+        )?;
+        let close = MenuItem::with_id(
+            app,
+            format!("tray-close:{}", entry.label),
+            "Close",
+            true,
+            None::<&str>,
+        )?;
+        items.push(Box::new(Submenu::with_id_and_items(
+            app,
+            format!("tray-window-{}", entry.label),
+            &entry.title,
+            true,
+            &[&toggle, &close],
+        )?));
+    }
+    if !entries.is_empty() {
+        items.push(Box::new(PredefinedMenuItem::separator(app)?));
+    }
+    if show_all_present(entries) {
+        items.push(Box::new(MenuItem::with_id(
+            app,
+            SHOW_ALL_ID,
+            "Show All Windows",
+            true,
+            None::<&str>,
+        )?));
+    }
+    if hide_all_present(entries) {
+        items.push(Box::new(MenuItem::with_id(
+            app,
+            HIDE_ALL_ID,
+            "Hide All Windows",
+            true,
+            None::<&str>,
+        )?));
+    }
+    items.push(Box::new(MenuItem::with_id(
+        app,
+        QUIT_ID,
+        "Quit",
+        true,
+        None::<&str>,
+    )?));
+    let refs: Vec<&dyn IsMenuItem<tauri::Wry>> = items.iter().map(|item| item.as_ref()).collect();
+    Menu::with_items(app, &refs)
 }
 
-/// Syncs the submenu title, toggle label, and Show/Hide All
-/// enabled state with the window, like Electron's `refreshMenu`.
+/// Syncs the tray menu with the windows, Electron's
+/// `refreshMenu`: rebuild and replace only when the signature
+/// changed, so an open menu is not interrupted by a no-op
+/// refresh. `set_menu` replaces on Linux too; only removing
+/// the menu (`None`) is unsupported there, and this never
+/// removes it.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn refresh(app: &tauri::AppHandle) {
-    let Some(menu) = app.try_state::<TrayMenu>() else {
+    let (Some(tray), Some(state)) = (app.tray_by_id(TRAY_ID), app.try_state::<TrayMenuState>())
+    else {
         return;
     };
-    let (visible, minimized, hidden, title) = window_state(app);
-    let states = all_window_states(app);
-    let _ = menu.window_submenu.set_text(window_menu_label(&title));
-    let _ = menu
-        .toggle
-        .set_text(toggle_label(visible, minimized, hidden));
-    let _ = menu.show_all.set_enabled(show_all_enabled(&states));
-    let _ = menu.hide_all.set_enabled(hide_all_enabled(&states));
+    let entries = window_entries(app);
+    let signature = tray_menu_signature(&entries);
+    // The lock is not held across `set_menu`, which blocks on
+    // the main thread; a racing refresh just rebuilds again.
+    let unchanged = state
+        .signature
+        .lock()
+        .is_ok_and(|current| current.as_deref() == Some(signature.as_str()));
+    if unchanged {
+        return;
+    }
+    if let Ok(menu) = build_tray_menu(app, &entries) {
+        if tray.set_menu(Some(menu)).is_ok() {
+            if let Ok(mut current) = state.signature.lock() {
+                *current = Some(signature);
+            }
+        }
+    }
 }
 
 /// Electron's `hideWindow`: only while the tray is enabled, so
@@ -1487,70 +1571,79 @@ fn show_window(app: &tauri::AppHandle, window: &WebviewWindow) {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply(app: &tauri::AppHandle, action: TrayAction) {
-    if action == TrayAction::Quit {
-        app.exit(0);
-        return;
-    }
-    // Electron's Show/Hide All iterate every window and skip the
-    // ones already in the target state.
-    if matches!(action, TrayAction::ShowAll | TrayAction::HideAll) {
-        let hidden: HashSet<String> = with_inner(app, HashSet::new(), |inner| inner.hidden.clone());
-        for window in app
-            .webview_windows()
-            .values()
-            .filter(|window| renderer_window(window.label()))
-        {
-            let shown = is_shown(
-                window.is_visible().unwrap_or(false),
-                window.is_minimized().unwrap_or(false),
-                hidden.contains(window.label()),
-            );
-            match action {
-                TrayAction::ShowAll if !shown => show_window(app, window),
-                TrayAction::HideAll if shown => hide_window(app, window),
-                _ => {}
+    match action {
+        TrayAction::Quit => app.exit(0),
+        // Electron's Show/Hide All iterate every window and
+        // skip the ones already in the target state.
+        TrayAction::ShowAll | TrayAction::HideAll => {
+            let hidden: HashSet<String> =
+                with_inner(app, HashSet::new(), |inner| inner.hidden.clone());
+            for window in app
+                .webview_windows()
+                .values()
+                .filter(|window| renderer_window(window.label()))
+            {
+                let shown = is_shown(
+                    window.is_visible().unwrap_or(false),
+                    window.is_minimized().unwrap_or(false),
+                    hidden.contains(window.label()),
+                );
+                match action {
+                    TrayAction::ShowAll if !shown => show_window(app, window),
+                    TrayAction::HideAll if shown => hide_window(app, window),
+                    _ => {}
+                }
             }
         }
-        refresh(app);
-        return;
-    }
-    // Close acts on `main` (its submenu); Toggle falls back to
-    // the first tab host when `main` is gone, like Electron.
-    let labels: Vec<String> = app.webview_windows().keys().cloned().collect();
-    let target = if action == TrayAction::Toggle {
-        toggle_target(labels.iter().map(String::as_str))
-    } else {
-        Some("main")
-    };
-    let Some(window) = target.and_then(|label| app.get_webview_window(label)) else {
-        return;
-    };
-    let action = if action == TrayAction::Toggle {
-        let label = window.label().to_string();
-        resolve_toggle(
-            window.is_visible().unwrap_or(false),
-            window.is_minimized().unwrap_or(false),
-            with_inner(app, false, |inner| inner.hidden.contains(&label)),
-        )
-    } else {
-        action
-    };
-    match action {
-        TrayAction::Show => show_window(app, &window),
-        TrayAction::Hide => hide_window(app, &window),
-        // Electron shows the window first, then closes it so the
-        // close confirmation can appear, and marks it closing so
-        // hide-on-close does not intercept the explicit Close.
-        TrayAction::CloseWindow => {
-            with_inner(app, (), |inner| {
-                inner.closing.insert("main".to_string());
-            });
-            show_window(app, &window);
-            let _ = window.close();
+        // Left click toggles `main`, else the first tab host,
+        // like Electron's toggleWindow. With no shell window
+        // Electron creates one; that needs lib.rs window
+        // creation, so here it does nothing.
+        TrayAction::Toggle => {
+            let labels: Vec<String> = app.webview_windows().keys().cloned().collect();
+            if let Some(window) = toggle_target(labels.iter().map(String::as_str))
+                .and_then(|label| app.get_webview_window(label))
+            {
+                toggle_window(app, &window);
+            }
         }
-        TrayAction::Toggle | TrayAction::Quit | TrayAction::ShowAll | TrayAction::HideAll => {}
+        TrayAction::ToggleWindow(label) => {
+            if let Some(window) = app.get_webview_window(&label) {
+                toggle_window(app, &window);
+            }
+        }
+        // Electron shows the window first, then closes it so
+        // the close confirmation can appear, and marks it
+        // closing so hide-on-close does not intercept the
+        // explicit Close.
+        TrayAction::CloseWindow(label) => {
+            if let Some(window) = app.get_webview_window(&label) {
+                with_inner(app, (), |inner| {
+                    inner.closing.insert(label);
+                });
+                show_window(app, &window);
+                let _ = window.close();
+            }
+        }
     }
     refresh(app);
+}
+
+/// Electron's `toggleWindow` for one window: shown hides,
+/// anything else shows.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn toggle_window(app: &tauri::AppHandle, window: &WebviewWindow) {
+    let label = window.label().to_string();
+    let hides = toggle_hides(
+        window.is_visible().unwrap_or(false),
+        window.is_minimized().unwrap_or(false),
+        with_inner(app, false, |inner| inner.hidden.contains(&label)),
+    );
+    if hides {
+        hide_window(app, window);
+    } else {
+        show_window(app, window);
+    }
 }
 
 /// Whether the held inhibitor is still doing anything. Only
@@ -1857,10 +1950,17 @@ mod tests {
 
     #[test]
     fn menu_ids_map_to_actions_and_foreign_ids_do_nothing() {
-        assert_eq!(action_for_menu_id("tray-toggle"), Some(TrayAction::Toggle));
         assert_eq!(
-            action_for_menu_id("tray-close"),
-            Some(TrayAction::CloseWindow)
+            action_for_menu_id("tray-toggle:main"),
+            Some(TrayAction::ToggleWindow("main".to_string()))
+        );
+        assert_eq!(
+            action_for_menu_id("tray-toggle:window-2"),
+            Some(TrayAction::ToggleWindow("window-2".to_string()))
+        );
+        assert_eq!(
+            action_for_menu_id("tray-close:window-2"),
+            Some(TrayAction::CloseWindow("window-2".to_string()))
         );
         assert_eq!(
             action_for_menu_id("tray-show-all"),
@@ -1871,41 +1971,93 @@ mod tests {
             Some(TrayAction::HideAll)
         );
         assert_eq!(action_for_menu_id("tray-quit"), Some(TrayAction::Quit));
+        // Foreign ids, and per-window ids naming a non-shell
+        // window, do nothing.
         assert_eq!(action_for_menu_id("window-1"), None);
+        assert_eq!(action_for_menu_id("tray-toggle:po-token"), None);
+        assert_eq!(action_for_menu_id("tray-close:"), None);
         assert_eq!(action_for_menu_id(""), None);
     }
 
     #[test]
     fn toggle_hides_only_a_visible_unminimized_window() {
-        assert_eq!(resolve_toggle(true, false, false), TrayAction::Hide);
-        assert_eq!(resolve_toggle(true, true, false), TrayAction::Show);
-        assert_eq!(resolve_toggle(false, false, false), TrayAction::Show);
-        assert_eq!(resolve_toggle(false, true, false), TrayAction::Show);
+        assert!(toggle_hides(true, false, false));
+        assert!(!toggle_hides(true, true, false));
+        assert!(!toggle_hides(false, false, false));
+        assert!(!toggle_hides(false, true, false));
         // Hidden to the tray shows again even if a stale visible
         // flag says otherwise, like Electron's hiddenWindows.
-        assert_eq!(resolve_toggle(true, false, true), TrayAction::Show);
-        assert_eq!(toggle_label(true, false, false), "Hide");
-        assert_eq!(toggle_label(true, true, false), "Show");
-        assert_eq!(toggle_label(false, false, false), "Show");
-        assert_eq!(toggle_label(true, false, true), "Show");
+        assert!(!toggle_hides(true, false, true));
+    }
+
+    fn entry(label: &str, title: &str, shown: bool) -> TrayWindowEntry {
+        TrayWindowEntry {
+            label: label.to_string(),
+            title: title.to_string(),
+            shown,
+        }
     }
 
     #[test]
-    fn show_hide_all_enablement_covers_every_window() {
-        // Main shown, a tab host hidden: both actions do something.
-        let mixed = [(true, false, false), (false, false, false)];
-        assert!(show_all_enabled(&mixed));
-        assert!(hide_all_enabled(&mixed));
-        assert!(!show_all_enabled(&[(true, false, false)]));
-        assert!(!hide_all_enabled(&[
-            (false, false, false),
-            (true, true, false)
-        ]));
-        // A tray-hidden window counts as not shown.
-        assert!(show_all_enabled(&[(true, false, true)]));
-        assert!(!hide_all_enabled(&[(true, false, true)]));
-        assert!(!show_all_enabled(&[]));
-        assert!(!hide_all_enabled(&[]));
+    fn window_entries_cover_every_shell_window_in_order() {
+        let entries = tray_window_entries([
+            (
+                "window-10".into(),
+                "Ten - OpenTubeX".into(),
+                true,
+                false,
+                false,
+            ),
+            ("po-token".into(), "PO".into(), true, false, false),
+            ("window-2".into(), "Two".into(), false, false, true),
+            ("main".into(), "Home - OpenTubeX".into(), true, true, false),
+        ]);
+        // Main first, tab hosts by number, po-token absent;
+        // titles stripped, minimized/hidden count as not shown.
+        assert_eq!(
+            entries,
+            [
+                entry("main", "Home", false),
+                entry("window-2", "Two", false),
+                entry("window-10", "Ten", true),
+            ]
+        );
+        assert!(tray_window_entries([]).is_empty());
+    }
+
+    #[test]
+    fn show_hide_all_presence_follows_electron() {
+        // One shown, one not: both items appear.
+        let mixed = [entry("main", "Home", true), entry("window-1", "Two", false)];
+        assert!(show_all_present(&mixed));
+        assert!(hide_all_present(&mixed));
+        let shown = [entry("main", "Home", true)];
+        assert!(!show_all_present(&shown));
+        assert!(hide_all_present(&shown));
+        let hidden = [entry("main", "Home", false)];
+        assert!(show_all_present(&hidden));
+        assert!(!hide_all_present(&hidden));
+        assert!(!show_all_present(&[]));
+        assert!(!hide_all_present(&[]));
+    }
+
+    #[test]
+    fn menu_signature_changes_only_with_what_the_menu_shows() {
+        let base = [entry("main", "Home", true)];
+        assert_eq!(tray_menu_signature(&base), tray_menu_signature(&base));
+        // Title, shown state, and window set each rebuild.
+        assert_ne!(
+            tray_menu_signature(&base),
+            tray_menu_signature(&[entry("main", "Other", true)])
+        );
+        assert_ne!(
+            tray_menu_signature(&base),
+            tray_menu_signature(&[entry("main", "Home", false)])
+        );
+        assert_ne!(
+            tray_menu_signature(&base),
+            tray_menu_signature(&[entry("main", "Home", true), entry("window-1", "Two", true)])
+        );
     }
 
     #[test]

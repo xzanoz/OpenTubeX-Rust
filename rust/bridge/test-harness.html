@@ -72,8 +72,21 @@
   <li>Manual, human only: open the dist app itself at phone width,
     screenshot it, check layout, tap targets, and scrolling:
     <span class="todo">not run (this page cannot check it)</span></li>
+  <li>Manual, human only: external route mount. In the dist app at
+    phone width open
+    <code>#/external-media?url=&lt;percent-encoded direct media or
+    embed page URL&gt;</code> and confirm the external player
+    actually mounts (a <code>video</code>/<code>audio</code> element,
+    a platform embed frame, or the honest cannot-play note), the
+    original-page link is present, and nothing overflows
+    horizontally; screenshot it. This is the app route mounting its
+    player, separate from the bridge <code>loadExternal</code>
+    command above, and this page cannot run it:
+    <span id="check-external-route" class="todo">not run (manual)</span></li>
   <li>Not covered by this gate at all: real YouTube/SABR playback,
-    PO-token minting in the app, Tauri webview, Android/iOS.</li>
+    PO-token minting in the app, Tauri webview, Android/iOS. Proxy
+    settings and proxied playback are likewise not part of this
+    browser gate: no pass here says anything about a proxy.</li>
 </ul>
 
 <h2>Run the automated gate</h2>
@@ -86,15 +99,16 @@
   gate JSON; nothing is a pass until it ran. The extractor and
   bgutils checks stay manual below, and <code>loadExternal</code>
   stays <code>not-run</code> (nothing here sends that command),
-  (CDN + real Innertube), and the manual dist-app screenshot item
-  above can never be run by this page. Every result lands in the
-  checklist, the log, and the machine-readable summary under it
+  (CDN + real Innertube), the manual dist-app screenshot item, and
+  the manual external-route mount item above can never be run by
+  this page. Proxy behavior is not checked here at all. Every
+  result lands in the checklist, the log, and the machine-readable summary under it
   (also <code>window.__bridgeGate</code> in the console), so whoever
   runs the gate can copy one JSON block as the evidence.
 </p>
 <button id="run-all" type="button">Run automated gate checks</button>
 <p id="run-all-verdict" aria-live="polite">Not run yet.</p>
-<pre id="gate-json">{"schemaVersion":1,"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"not-run"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"}},"player":null,"sabr":null}</pre>
+<pre id="gate-json">{"schemaVersion":1,"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"not-run"},"external-route":{"status":"not-run"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"}},"player":null,"sabr":null}</pre>
 
 <h2>Environment</h2>
 <pre id="env">reading...</pre>
@@ -259,13 +273,15 @@ log(`bridge module loaded: createExtractor is ${typeof createExtractor}, ` +
 // whoever (or whatever) records the run. Every check starts as
 // status "not-run" and only a check that actually ran may change it
 // to "pass" or "fail"; there is no other way to earn a pass here.
-// 'load-external' is listed so the JSON says not-run out loud: no
-// button on this page sends that bridge command, so nothing may
-// ever setCheck it here. It only earns a verdict in a run that
-// actually drives loadExternal through the bridge.
+// 'load-external' and 'external-route' are listed so the JSON says
+// not-run out loud: no button on this page sends that bridge
+// command or mounts the dist app's external-media route, so
+// nothing may ever setCheck either here. They only earn a verdict
+// in a run that actually drives loadExternal through the bridge,
+// or a human opening the route in the dist app at phone width.
 const CHECK_IDS = ['viewport', 'dist', 'locale', 'instance', 'clean',
-  'fetch', 'shaka', 'sabr', 'load-external', 'extractor',
-  'player-error', 'bgutils']
+  'fetch', 'shaka', 'sabr', 'load-external', 'external-route',
+  'extractor', 'player-error', 'bgutils']
 const gate = {
   schemaVersion: 1,
   checks: Object.fromEntries(CHECK_IDS.map(id => [id, { status: 'not-run' }])),
@@ -449,10 +465,18 @@ document.getElementById('dist').addEventListener('click', async (event) => {
     log(`dist index meta: viewportOk=${viewportOk} (${viewports.length} meta), ` +
       `cspOk=${cspOk} (${csps.length} meta)`)
     if (!viewportOk || !cspOk) assetsOk = false
+    if (/<base\b/i.test(html)) {
+      // A <base> retargets every relative reference below, so
+      // HEADing them under dist/ would prove nothing.
+      assetsOk = false
+      log('dist index has a <base> tag; relative references retargeted')
+    }
     const refs = [
-      ...[...html.matchAll(/(?:src|href)\s*=\s*"([^"]+)"|(?:src|href)\s*=\s*'([^']+)'/gi)]
-        .map(m => m[1] ?? m[2]),
-      ...[...html.matchAll(/\b(?:from|import|init)\s*\(?\s*['"]([^'"]+)['"]/g)]
+      ...[...html.matchAll(/(?<![-\w])(?:src|href|poster|data|action|background|cite|longdesc|manifest)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)]
+        .map(m => m[1] ?? m[2] ?? m[3]),
+      ...[...html.matchAll(/\b(?:from|import|init|fetch|importScripts)\s*\(?\s*['"`]([^'"`]+)['"`]/g)]
+        .map(m => m[1]),
+      ...[...html.matchAll(/\bnew\s+(?:URL|Worker)\s*\(\s*['"`]([^'"`]+)['"`]/g)]
         .map(m => m[1])
     ]
     const local = [...new Set(refs.map(r => r.split(/[?#]/)[0])
@@ -483,7 +507,7 @@ document.getElementById('dist').addEventListener('click', async (event) => {
       const res = await fetchWithTimeout(DIST + asset, { method: 'HEAD' })
       log(`dist HEAD ${asset}: HTTP ${res.status}` +
         ` content-length=${res.headers.get('content-length') ?? '?'}`)
-      if (!res.ok) assetsOk = false
+      if (!res.ok || res.headers.get('content-length') === '0') assetsOk = false
     } catch (error) {
       assetsOk = false
       logError(`dist HEAD ${asset}`, error)
@@ -922,8 +946,9 @@ document.getElementById('bgutils').addEventListener('click', async (event) => {
 // checklist entry to be (re)written. It adds no verdict of its own
 // beyond counting what the checks reported; a timeout is a FAIL
 // entry, never a pass. Extractor, bgutils, load-external (never
-// sent by this page, stays not-run) and the manual dist-app
-// screenshot stay outside it, as the page text says.
+// sent by this page, stays not-run), the manual dist-app
+// screenshot, and the manual external-route mount stay outside
+// it, as the page text says.
 document.getElementById('run-all').addEventListener('click', async (event) => {
   const button = event.currentTarget
   const verdict = document.getElementById('run-all-verdict')
@@ -965,9 +990,10 @@ document.getElementById('run-all').addEventListener('click', async (event) => {
   const passed = ids.filter(id => gate.checks[id]?.ok).length
   const ok = passed === ids.length
   verdict.textContent = `automated gate: ${passed}/${ids.length} checks passed. ` +
-    'Extractor, bgutils, loadExternal (not-run) and the manual ' +
-    'dist-app screenshot are not ' +
-    'included; copy the gate JSON above as the evidence.'
+    'Extractor, bgutils, loadExternal (not-run), the manual ' +
+    'dist-app screenshot, and the manual external-route mount ' +
+    'are not included; proxy behavior is not checked at all. ' +
+    'Copy the gate JSON above as the evidence.'
   verdict.className = ok ? 'pass' : 'fail'
   log(`run-all: done, ${passed}/${ids.length} passed`)
   publishGate()

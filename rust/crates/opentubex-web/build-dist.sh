@@ -93,6 +93,11 @@ def need(rel):
     if not p.is_file() or p.stat().st_size == 0:
         problems.append(f"missing or empty: dist/{rel}")
         return None
+    if dist.resolve() not in p.resolve().parents:
+        # Same rule as check_ref: a fixed file symlinked out of
+        # dist/ serves from the repo root but is not shipped.
+        problems.append(f"dist/{rel} symlinked outside dist/")
+        return None
     return p
 
 for rel in ("index.html", "player-bridge.js", "shaka-player.js",
@@ -164,6 +169,8 @@ def check_ref(ref, where):
     target = dist / rel
     if not target.is_file():
         problems.append(f"{where} references missing dist/{rel}")
+    elif target.stat().st_size == 0:
+        problems.append(f"{where} references empty dist/{rel}")
     elif dist.resolve() not in target.resolve().parents:
         # A symlink out of dist/ serves fine from the repo root but
         # the dist is not self-contained; the gate must not pass it.
@@ -184,12 +191,26 @@ def metas(html, name):
 index = dist / "index.html"
 if index.is_file():
     html = index.read_text()
-    refs = [a or b for a, b in re.findall(
-        r"(?:src|href)\s*=\s*(?:\"([^\"]+)\"|'([^']+)')", html)]
-    for a, b in re.findall(r"srcset\s*=\s*(?:\"([^\"]+)\"|'([^']+)')", html):
+    if re.search(r"<base\b", html, re.I):
+        # A <base> retargets every relative reference below, so
+        # checking them against dist/ would prove nothing.
+        problems.append("dist/index.html has a <base> tag")
+    # Quoted and unquoted attribute values, and every attribute a
+    # shell page can load from (poster/data/action included): a
+    # missing file must fail however the reference is spelled.
+    refs = [a or b or c for a, b, c in re.findall(
+        r"(?<![-\w])(?:src|href|poster|data|action|background|cite|"
+        r"longdesc|manifest)\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s>]+))",
+        html, re.I)]
+    for a, b, c in re.findall(
+            r"srcset\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s>]+))", html, re.I):
         refs += [entry.strip().split()[0]
-                 for entry in (a or b).split(",") if entry.strip()]
-    refs += re.findall(r"\b(?:from|import|init)\s*\(?\s*['\"]([^'\"]+)['\"]", html)
+                 for entry in (a or b or c).split(",") if entry.strip()]
+    refs += re.findall(
+        r"\b(?:from|import|init|fetch|importScripts)\s*\(?\s*"
+        r"['\"`]([^'\"`]+)['\"`]", html)
+    refs += re.findall(
+        r"\bnew\s+(?:URL|Worker)\s*\(\s*['\"`]([^'\"`]+)['\"`]", html)
     for ref in refs:
         check_ref(ref, "dist/index.html")
     # Presence in dist/ is not enough: an index that stopped
@@ -259,10 +280,16 @@ for css in sorted(dist.glob("*.css")):
         check_ref(ref, f"dist/{css.name}")
 for glue in sorted(dist.glob("opentubex*.js")):
     text = glue.read_text()
-    for ref in re.findall(r"new URL\(\s*['\"]([^'\"]+)['\"]", text):
+    for ref in re.findall(r"new URL\(\s*['\"`]([^'\"`]+)['\"`]", text):
         check_ref(ref, f"dist/{glue.name}")
-    # Static, side-effect, and dynamic imports of local files.
-    for ref in re.findall(r"\b(?:from|import)\s*\(?\s*['\"](\.[^'\"]+)['\"]", text):
+    # Static, side-effect, and dynamic imports of local files,
+    # plus relative fetch/worker loads, any quote style.
+    for ref in re.findall(
+            r"\b(?:from|import|fetch|importScripts)\s*\(?\s*"
+            r"['\"`](\.[^'\"`]+)['\"`]", text):
+        check_ref(ref, f"dist/{glue.name}")
+    for ref in re.findall(
+            r"\bnew\s+Worker\s*\(\s*['\"`](\.[^'\"`]+)['\"`]", text):
         check_ref(ref, f"dist/{glue.name}")
 
 if problems:

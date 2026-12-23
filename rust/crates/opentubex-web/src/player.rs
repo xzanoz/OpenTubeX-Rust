@@ -6,7 +6,10 @@
 //! next/previous queue, quality and caption choice from the format and
 //! caption lists, SponsorBlock auto-skip, chapters (current chapter,
 //! next/previous/restart navigation, chapter loop), A-B repeat,
-//! whole-video loop, and the presentation layout (theatre,
+//! whole-video loop, the autoplay-next countdown (`autoplayCountdown`
+//! in Watch.js: ended arms it for `defaultInterval` seconds instead
+//! of advancing at once, cancel/play-now/toggle-autoplay act on it,
+//! and the host ticks it), and the presentation layout (theatre,
 //! full-window, fullscreen, picture-in-picture, scroll miniplayer,
 //! plus the `defaultViewingMode` first-load/route-change arming). The last three need no new bridge command: they
 //! decide the same `seek`/`play` commands the bridge already knows,
@@ -311,6 +314,26 @@ pub enum ChapterNav {
 pub enum AbRepeatValidation {
     EndNotAfterStart,
     OutsideDuration,
+}
+
+/// Armed autoplay-next countdown, `autoplayCountdown` in Watch.js
+/// (`{endsAt, video}`): the next queue row plays when the host has
+/// ticked `remaining_secs` down to zero, unless cancelled first.
+/// The overlay shows [`AutoplayCountdown::seconds`], the whole
+/// seconds left, as `FtShakaVideoPlayer.vue` computes from `endsAt`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoplayCountdown {
+    pub video_id: String,
+    pub title: String,
+    pub remaining_secs: f64,
+}
+
+impl AutoplayCountdown {
+    /// Whole seconds for the "Up next in {seconds}" overlay:
+    /// `Math.max(1, Math.ceil(remaining))` in the Vue player.
+    pub fn seconds(&self) -> u32 {
+        (self.remaining_secs.ceil() as i64).max(1) as u32
+    }
 }
 
 /// How the player is presented, the mutually exclusive layouts
@@ -1072,6 +1095,14 @@ pub enum BridgeEvent {
     },
     SkipToNext,
     SkipToPrev,
+    /// Overlay Cancel (`autoplay-cancel`): abort the countdown.
+    AutoplayCancel,
+    /// Overlay Play Now (`autoplay-play-now`): advance at once.
+    AutoplayPlayNow,
+    /// Autoplay switch (`toggle-autoplay`): flipping it off while
+    /// a countdown runs aborts that countdown (Watch.js
+    /// `toggleAutoplay`).
+    ToggleAutoplay,
     /// Native fullscreen entered/left (`fullscreenchange`); the
     /// host reports the element state, Esc included, so the
     /// presentation cannot claim fullscreen the browser left.
@@ -1124,6 +1155,9 @@ impl BridgeEvent {
             }
             Self::SkipToNext => json!({ "type": "skipToNext" }),
             Self::SkipToPrev => json!({ "type": "skipToPrev" }),
+            Self::AutoplayCancel => json!({ "type": "autoplayCancel" }),
+            Self::AutoplayPlayNow => json!({ "type": "autoplayPlayNow" }),
+            Self::ToggleAutoplay => json!({ "type": "toggleAutoplay" }),
             Self::FullscreenChanged { fullscreen } => {
                 json!({ "type": "fullscreenChanged", "fullscreen": fullscreen })
             }
@@ -1238,6 +1272,9 @@ impl BridgeEvent {
             }
             "skip-to-next" | "skipToNext" => Self::SkipToNext,
             "skip-to-prev" | "skipToPrev" => Self::SkipToPrev,
+            "autoplay-cancel" | "autoplayCancel" => Self::AutoplayCancel,
+            "autoplay-play-now" | "autoplayPlayNow" => Self::AutoplayPlayNow,
+            "toggle-autoplay" | "toggleAutoplay" => Self::ToggleAutoplay,
             "fullscreenChanged" | "fullscreenchange" | "video:fullscreenchange" => {
                 Self::FullscreenChanged {
                     fullscreen: doc
@@ -2491,6 +2528,12 @@ pub struct Player {
     /// Categories skipped without asking; other `skip` segments prompt.
     pub auto_skip_categories: Vec<String>,
     pub autoplay_next: bool,
+    /// `defaultInterval` setting: seconds the autoplay countdown
+    /// waits before advancing. `0` (or negative/non-finite) plays
+    /// the next row at once with no countdown, as in Watch.js.
+    pub autoplay_interval_secs: f64,
+    /// Armed countdown after `ended`; `None` when not counting.
+    pub autoplay_countdown: Option<AutoplayCountdown>,
     /// Chapters of the current video, sorted by start; see
     /// [`Player::set_chapters`]. Per-video: cleared on load.
     pub chapters: Vec<Chapter>,
@@ -2567,6 +2610,12 @@ impl Default for Player {
             segments: Vec::new(),
             auto_skip_categories: vec!["sponsor".to_owned()],
             autoplay_next: true,
+            // 0 until the host applies the `defaultInterval`
+            // setting (5 in settingsDefaults.js) and ticks the
+            // countdown; unconfigured hosts keep advancing at once
+            // instead of arming a countdown nothing ticks.
+            autoplay_interval_secs: 0.0,
+            autoplay_countdown: None,
             chapters: Vec::new(),
             ab_repeat_start: None,
             ab_repeat_end: None,
@@ -2678,6 +2727,83 @@ impl Player {
             .then(|| queue.iter().position(|item| item.video_id == current_id))
             .flatten();
         self.queue = queue;
+        // Up Next filters/hiding changed under a running countdown:
+        // Watch.js counts down to the next row still allowed, with
+        // a fresh interval, or cancels when none is left.
+        if self.autoplay_countdown.is_some() {
+            self.autoplay_countdown = self.next_playable_item().map(|item| AutoplayCountdown {
+                video_id: item.video_id.clone(),
+                title: item.title.clone(),
+                remaining_secs: self.autoplay_interval_secs,
+            });
+        }
+    }
+
+    fn next_playable_item(&self) -> Option<&QueueItem> {
+        let start = self.index.map_or(0, |index| index + 1);
+        self.playable_from(start..self.queue.len())
+            .map(|index| &self.queue[index])
+    }
+
+    /// Overlay Cancel: abort the countdown, stay ended. Returns
+    /// whether one was running (the host toasts only then).
+    pub fn cancel_autoplay_countdown(&mut self) -> bool {
+        self.autoplay_countdown.take().is_some()
+    }
+
+    /// Overlay Play Now, and countdown expiry: load the countdown
+    /// row. Only from `Ended`: a replay/seek-back meanwhile means
+    /// the viewer took the video back, so the countdown is dropped
+    /// instead of yanking them onward (`playNextVideoNow(false)`
+    /// checks `isPaused` the same way). A target no longer queued
+    /// playable after the current row cancels rather than guessing.
+    pub fn play_autoplay_now(&mut self) -> Vec<BridgeCommand> {
+        let Some(countdown) = self.autoplay_countdown.take() else {
+            return Vec::new();
+        };
+        if self.state != PlayerState::Ended {
+            return Vec::new();
+        }
+        let start = self.index.map_or(0, |index| index + 1);
+        match (start..self.queue.len()).find(|&index| {
+            self.queue[index].playable() && self.queue[index].video_id == countdown.video_id
+        }) {
+            Some(index) => self.load_index(index),
+            None => Vec::new(),
+        }
+    }
+
+    /// Host clock tick for the countdown (the Vue overlay ticks
+    /// every 250 ms); returns the advance commands at expiry.
+    /// Non-positive/non-finite elapsed time never expires it.
+    pub fn tick_autoplay_countdown(&mut self, elapsed_secs: f64) -> Vec<BridgeCommand> {
+        if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+            return Vec::new();
+        }
+        match &mut self.autoplay_countdown {
+            Some(countdown) => countdown.remaining_secs -= elapsed_secs,
+            None => return Vec::new(),
+        }
+        if self
+            .autoplay_countdown
+            .as_ref()
+            .is_some_and(|countdown| countdown.remaining_secs <= 0.0)
+        {
+            self.play_autoplay_now()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The autoplay switch: flipping it off aborts a running
+    /// countdown; flipping it on never arms one retroactively.
+    /// Returns the new value.
+    pub fn toggle_autoplay(&mut self) -> bool {
+        if self.autoplay_next {
+            self.autoplay_countdown = None;
+        }
+        self.autoplay_next = !self.autoplay_next;
+        self.autoplay_next
     }
 
     /// Loads a video, moving the queue index to it when it is queued.
@@ -2708,6 +2834,8 @@ impl Player {
         // Exact row for queue navigation (a playlist may repeat a video);
         // `None` for a load outside the queue, never a stale index.
         self.index = index;
+        // A route change aborts the countdown (`handleRouteChange`).
+        self.autoplay_countdown = None;
         self.source = None;
         if let Some(session) = &mut self.sabr_session {
             session.cleanup();
@@ -2924,7 +3052,10 @@ impl Player {
         }
         match self.state {
             PlayerState::Paused | PlayerState::Buffering => vec![BridgeCommand::Play],
-            PlayerState::Ended => vec![BridgeCommand::Seek { seconds: 0.0 }, BridgeCommand::Play],
+            PlayerState::Ended => {
+                self.autoplay_countdown = None;
+                vec![BridgeCommand::Seek { seconds: 0.0 }, BridgeCommand::Play]
+            }
             // Nothing loaded yet but a queue row is current: start it.
             PlayerState::Idle | PlayerState::Error(_) => match self.current() {
                 Some(item) if item.playable() => {
@@ -2958,6 +3089,7 @@ impl Player {
     }
 
     pub fn stop(&mut self) -> Vec<BridgeCommand> {
+        self.autoplay_countdown = None;
         self.state = PlayerState::Idle;
         self.source = None;
         self.sabr_session = None;
@@ -2992,6 +3124,8 @@ impl Player {
         self.stale_ticks = 0;
         if self.state == PlayerState::Ended && target < self.duration {
             self.state = PlayerState::Paused;
+            // Seeking back takes the video back from the countdown.
+            self.autoplay_countdown = None;
         }
         vec![BridgeCommand::Seek { seconds: target }]
     }
@@ -4149,11 +4283,27 @@ impl Player {
                     return commands;
                 }
                 if self.autoplay_next {
-                    let commands = self.next();
-                    if !commands.is_empty() {
-                        return commands;
+                    // Watch.js `continueAfterVideoEnded`: a positive
+                    // `defaultInterval` arms the countdown overlay
+                    // (a second `ended` re-arms it, replacing the
+                    // timer); zero advances at once, no overlay.
+                    let interval = self.autoplay_interval_secs;
+                    if interval.is_finite() && interval > 0.0 {
+                        if let Some(item) = self.next_playable_item() {
+                            self.autoplay_countdown = Some(AutoplayCountdown {
+                                video_id: item.video_id.clone(),
+                                title: item.title.clone(),
+                                remaining_secs: interval,
+                            });
+                            return Vec::new();
+                        }
+                    } else {
+                        let commands = self.next();
+                        if !commands.is_empty() {
+                            return commands;
+                        }
+                        self.state = PlayerState::Ended;
                     }
-                    self.state = PlayerState::Ended;
                 }
                 Vec::new()
             }
@@ -4225,6 +4375,15 @@ impl Player {
             }
             BridgeEvent::SkipToNext => self.next(),
             BridgeEvent::SkipToPrev => self.previous(),
+            BridgeEvent::AutoplayCancel => {
+                self.cancel_autoplay_countdown();
+                Vec::new()
+            }
+            BridgeEvent::AutoplayPlayNow => self.play_autoplay_now(),
+            BridgeEvent::ToggleAutoplay => {
+                self.toggle_autoplay();
+                Vec::new()
+            }
             // The browser is the truth for native layouts: Esc or
             // a swipe leaving fullscreen/PiP returns to the inline
             // layout even though no control was pressed, and an
@@ -4766,8 +4925,106 @@ mod tests {
     }
 
     #[test]
+    fn ended_arms_autoplay_countdown_instead_of_advancing() {
+        let mut player = playing_player(); // a, gone, b, c
+        player.autoplay_interval_secs = 5.0; // defaultInterval setting
+        assert!(player.apply_event(BridgeEvent::Ended).is_empty());
+        assert_eq!(player.state, PlayerState::Ended);
+        assert_eq!(player.current().unwrap().video_id, "a");
+        let countdown = player.autoplay_countdown.as_ref().unwrap();
+        assert_eq!(countdown.video_id, "b"); // skips unavailable
+        assert_eq!(countdown.title, "Video b");
+        assert_eq!(countdown.seconds(), 5);
+
+        // Ticks count down; only expiry advances.
+        assert!(player.tick_autoplay_countdown(0.0).is_empty());
+        assert!(player.tick_autoplay_countdown(f64::NAN).is_empty());
+        assert!(player.tick_autoplay_countdown(4.6).is_empty());
+        assert_eq!(player.autoplay_countdown.as_ref().unwrap().seconds(), 1);
+        let commands = player.tick_autoplay_countdown(0.5);
+        assert!(matches!(commands[0], BridgeCommand::Load { .. }));
+        assert_eq!(player.current().unwrap().video_id, "b");
+        assert_eq!(player.state, PlayerState::Loading);
+        assert!(player.autoplay_countdown.is_none());
+    }
+
+    #[test]
+    fn autoplay_countdown_cancel_play_now_and_toggle() {
+        // Cancel stays ended; a second cancel reports nothing ran.
+        let mut player = playing_player();
+        player.autoplay_interval_secs = 5.0;
+        player.apply_event(BridgeEvent::Ended);
+        assert!(player.apply_event(BridgeEvent::AutoplayCancel).is_empty());
+        assert!(player.autoplay_countdown.is_none());
+        assert!(!player.cancel_autoplay_countdown());
+        assert_eq!(player.state, PlayerState::Ended);
+        assert!(player.tick_autoplay_countdown(99.0).is_empty());
+
+        // Play Now advances at once, via the kebab-case emit too.
+        player.apply_event(BridgeEvent::Ended); // re-arms
+        assert!(player.autoplay_countdown.is_some());
+        let event = BridgeEvent::from_json(&json!({ "type": "autoplay-play-now" })).unwrap();
+        let commands = player.apply_event(event);
+        assert!(matches!(commands[0], BridgeCommand::Load { .. }));
+        assert_eq!(player.current().unwrap().video_id, "b");
+
+        // Toggling autoplay off aborts; on again does not re-arm,
+        // and ended then stays ended until toggled back on.
+        player.apply_event(BridgeEvent::Loaded { duration: 10.0 });
+        player.apply_event(BridgeEvent::Playing);
+        player.apply_event(BridgeEvent::Ended);
+        assert!(player.autoplay_countdown.is_some());
+        assert!(!player.toggle_autoplay());
+        assert!(player.autoplay_countdown.is_none());
+        player.apply_event(BridgeEvent::Ended);
+        assert!(player.autoplay_countdown.is_none());
+        assert!(player.toggle_autoplay());
+        assert!(player.autoplay_countdown.is_none());
+    }
+
+    #[test]
+    fn autoplay_countdown_aborts_on_replay_seek_load_and_retargets() {
+        // Replay from ended drops the countdown.
+        let mut player = playing_player();
+        player.autoplay_interval_secs = 5.0;
+        player.apply_event(BridgeEvent::Ended);
+        assert_eq!(
+            player.play(),
+            [BridgeCommand::Seek { seconds: 0.0 }, BridgeCommand::Play]
+        );
+        assert!(player.autoplay_countdown.is_none());
+
+        // Seeking back drops it; expiry while not ended never yanks.
+        player.apply_event(BridgeEvent::Playing);
+        player.apply_event(BridgeEvent::Ended);
+        player.seek(10.0);
+        assert!(player.autoplay_countdown.is_none());
+        assert_eq!(player.state, PlayerState::Paused);
+
+        // Queue change retargets with a fresh interval, or cancels
+        // when no playable row is left.
+        player.apply_event(BridgeEvent::Playing);
+        player.apply_event(BridgeEvent::Ended);
+        player.tick_autoplay_countdown(4.0);
+        player.set_queue(queue(&["a", "c"]), "a");
+        let countdown = player.autoplay_countdown.as_ref().unwrap();
+        assert_eq!(countdown.video_id, "c");
+        assert_eq!(countdown.remaining_secs, 5.0);
+        player.set_queue(queue(&["a"]), "a");
+        assert!(player.autoplay_countdown.is_none());
+
+        // No next row: ended arms nothing. Load/stop clear it.
+        player.set_queue(queue(&["a", "b"]), "a");
+        player.apply_event(BridgeEvent::Ended);
+        assert!(player.autoplay_countdown.is_some());
+        player.load("b", None, 0.0, true);
+        assert!(player.autoplay_countdown.is_none());
+    }
+
+    #[test]
     fn ended_autoplays_next_playable_and_stops_at_queue_end() {
         let mut player = playing_player();
+        player.autoplay_interval_secs = 0.0; // no countdown wait
         let commands = player.apply_event(BridgeEvent::Ended);
         assert_eq!(player.current().unwrap().video_id, "b"); // skips unavailable
         assert_eq!(player.state, PlayerState::Loading);
@@ -6793,6 +7050,7 @@ mod tests {
         assert!(player.toggle_fullscreen());
         assert!(player.toggle_fullscreen());
         // Ended autoplays the next row instead of looping the embed.
+        player.autoplay_interval_secs = 0.0;
         let commands = player.apply_event(BridgeEvent::Ended);
         assert!(matches!(commands[0], BridgeCommand::Load { .. }));
         assert_eq!(player.index, Some(1));

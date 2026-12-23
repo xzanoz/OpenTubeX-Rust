@@ -13,8 +13,11 @@
 //!   and `5` stay distinct). Other `_id` types, which the source stores
 //!   under a prefixed serialization, are rejected. A missing or `null`
 //!   `_id` gets a generated 16-character id, as in the source.
-//! - No upsert or `returnUpdatedDocs` update options, no projection or
-//!   sorting, and no `updateManyAsync` / `replaceManyAsync` batching.
+//! - No `updateManyAsync` batching. `update_with_options` covers the
+//!   `multi` / `upsert` / `returnUpdatedDocs` options, `replace_many`
+//!   covers `replaceManyAsync`, `count_matching` covers `countAsync`,
+//!   and `find_with` covers cursor projection (top-level fields),
+//!   sorting, `skip` and `limit`.
 //! - An invalid update (`UpdateOutcome::Invalid`) fails the whole call
 //!   and nothing is written; a valid update that changes nothing still
 //!   counts as updated, as in the source. All modifications are
@@ -198,6 +201,182 @@ fn all_parsed(store: &DocStore) -> CrudResult<Vec<(DocId, Value, bool)>> {
         .collect()
 }
 
+/// Options of `updateAsync`, as `update_with_options` takes them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpdateOptions {
+    pub multi: bool,
+    pub upsert: bool,
+    pub return_updated_docs: bool,
+}
+
+/// Result of `updateAsync`: `affected_documents` is the inserted
+/// document for an upsert, the updated document (or, with `multi`, the
+/// list of them) when `return_updated_docs` was set, and `None`
+/// otherwise or when nothing matched a single-document update (the
+/// source returns `null` / `undefined` there).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpdateResult {
+    pub num_affected: usize,
+    pub affected_documents: Option<Value>,
+    pub upsert: bool,
+}
+
+/// Cursor options of `findAsync`: projection, sort (`{ field: 1 | -1 }`,
+/// keys in order), `skip` and `limit`, as `find_with` takes them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FindOptions {
+    pub projection: Option<Value>,
+    pub sort: Option<Value>,
+    pub skip: usize,
+    pub limit: Option<usize>,
+}
+
+/// The document an upsert inserts when nothing matches, as the source's
+/// `upsertedDocument` builds it: a plain update is inserted as it is, a
+/// modifier update is applied to the query's plain equality fields
+/// (operator conditions and `$` keys contribute nothing).
+fn upserted_document(query: &Value, update: &Value) -> CrudResult<Value> {
+    let Some(update_object) = update.as_object() else {
+        return Err(invalid("update could not be applied"));
+    };
+    if !update_object.keys().any(|key| key.starts_with('$')) {
+        return Ok(update.clone());
+    }
+    let mut base = Map::new();
+    if let Some(query_object) = query.as_object() {
+        for (key, value) in query_object {
+            let operator = value
+                .as_object()
+                .is_some_and(|object| object.keys().any(|key| key.starts_with('$')));
+            if !key.starts_with('$') && !operator {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    let mut doc = Value::Object(base);
+    if apply_update(&mut doc, update) == UpdateOutcome::Invalid {
+        return Err(invalid("update could not be applied"));
+    }
+    Ok(doc)
+}
+
+/// NeDB projection over top-level fields: the first non-`_id` key
+/// decides include (`1`) or exclude (`0`); `_id` is kept in include
+/// mode unless it is `0`, and `{ _id: 1 }` alone keeps only `_id`.
+fn project(doc: &Value, projection: &Value) -> Value {
+    let Some(projection) = projection.as_object() else {
+        return doc.clone();
+    };
+    let Some(object) = doc.as_object() else {
+        return doc.clone();
+    };
+    let fields: Vec<(&String, &Value)> = projection
+        .iter()
+        .filter(|(key, _)| key.as_str() != "_id")
+        .collect();
+    let id_value = projection.get("_id").and_then(Value::as_f64);
+    if fields.is_empty() {
+        return match id_value {
+            Some(0.0) => Value::Object(
+                object
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "_id")
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            ),
+            Some(_) => Value::Object(
+                object
+                    .get("_id")
+                    .map(|id| [("_id".to_owned(), id.clone())].into_iter().collect())
+                    .unwrap_or_default(),
+            ),
+            None => doc.clone(),
+        };
+    }
+    let include = fields[0].1.as_f64() == Some(1.0);
+    Value::Object(
+        object
+            .iter()
+            .filter(|(key, _)| {
+                if key.as_str() == "_id" {
+                    return id_value != Some(0.0);
+                }
+                let listed = projection.get(key.as_str()).and_then(Value::as_f64);
+                if include {
+                    listed == Some(1.0)
+                } else {
+                    listed != Some(0.0)
+                }
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
+}
+
+/// Value at a dot path through objects (and array indexes), for sorting.
+fn field_at<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut current = doc;
+    for part in path.split('.') {
+        current = match current {
+            Value::Object(object) => object.get(part)?,
+            Value::Array(array) => array.get(part.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+/// NeDB's sort order across types: missing, null, number, string,
+/// boolean, date (`{ "$$date": ms }`), array, object.
+fn sort_rank(value: Option<&Value>) -> u8 {
+    match value {
+        None => 0,
+        Some(Value::Null) => 1,
+        Some(Value::Number(_)) => 2,
+        Some(Value::String(_)) => 3,
+        Some(Value::Bool(_)) => 4,
+        Some(Value::Object(object))
+            if object.len() == 1 && object.get("$$date").is_some_and(Value::is_number) =>
+        {
+            5
+        }
+        Some(Value::Array(_)) => 6,
+        Some(Value::Object(_)) => 7,
+    }
+}
+
+fn compare_for_sort(a: Option<&Value>, b: Option<&Value>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (rank_a, rank_b) = (sort_rank(a), sort_rank(b));
+    if rank_a != rank_b {
+        return rank_a.cmp(&rank_b);
+    }
+    match (a, b) {
+        (Some(Value::Number(a)), Some(Value::Number(b))) => a
+            .as_f64()
+            .zip(b.as_f64())
+            .and_then(|(a, b)| a.partial_cmp(&b))
+            .unwrap_or(Ordering::Equal),
+        (Some(Value::String(a)), Some(Value::String(b))) => a.cmp(b),
+        (Some(Value::Bool(a)), Some(Value::Bool(b))) => a.cmp(b),
+        (Some(Value::Object(a)), Some(Value::Object(b))) if rank_a == 5 => a["$$date"]
+            .as_f64()
+            .zip(b["$$date"].as_f64())
+            .and_then(|(a, b)| a.partial_cmp(&b))
+            .unwrap_or(Ordering::Equal),
+        (Some(Value::Array(a)), Some(Value::Array(b))) => {
+            for (item_a, item_b) in a.iter().zip(b) {
+                let order = compare_for_sort(Some(item_a), Some(item_b));
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+            a.len().cmp(&b.len())
+        }
+        _ => Ordering::Equal,
+    }
+}
+
 impl DocStore {
     /// Inserts one document, rejecting a duplicate `_id` like
     /// `insertAsync`. Returns the stored document, with its generated
@@ -253,11 +432,81 @@ impl DocStore {
         Ok(None)
     }
 
+    /// Documents matching `query` with cursor options applied, like
+    /// `findAsync(query, projection).sort(sort).skip(n).limit(n)`.
+    /// Sorting and limiting see whole documents; projection runs last,
+    /// so a sort field need not survive it.
+    pub fn find_with(&self, query: &Value, options: &FindOptions) -> CrudResult<Vec<Value>> {
+        let mut docs: Vec<Value> = all_parsed(self)?
+            .into_iter()
+            .map(|(_, doc, _)| doc)
+            .filter(|doc| matches_query(doc, query))
+            .collect();
+        if let Some(sort) = options.sort.as_ref().and_then(Value::as_object) {
+            let keys: Vec<(&String, bool)> = sort
+                .iter()
+                .map(|(field, direction)| (field, direction.as_f64().is_some_and(|d| d < 0.0)))
+                .collect();
+            docs.sort_by(|a, b| {
+                for (field, descending) in &keys {
+                    let order = compare_for_sort(field_at(a, field), field_at(b, field));
+                    if order != std::cmp::Ordering::Equal {
+                        return if *descending { order.reverse() } else { order };
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        }
+        let mut docs: Vec<Value> = docs.into_iter().skip(options.skip).collect();
+        if let Some(limit) = options.limit {
+            docs.truncate(limit);
+        }
+        if let Some(projection) = &options.projection {
+            docs = docs.iter().map(|doc| project(doc, projection)).collect();
+        }
+        Ok(docs)
+    }
+
+    /// How many documents match `query`, like `countAsync`.
+    pub fn count_matching(&self, query: &Value) -> CrudResult<usize> {
+        if query.as_object().is_some_and(Map::is_empty) {
+            return Ok(usize::try_from(self.count()?).unwrap_or(usize::MAX));
+        }
+        Ok(all_parsed(self)?
+            .iter()
+            .filter(|(_, doc, _)| matches_query(doc, query))
+            .count())
+    }
+
     /// Applies `update` to the first matching document, or to every
     /// match when `multi`, like `updateAsync`. Returns how many
     /// documents were updated. Changing a document's `_id` is rejected
     /// and, like an invalid update, leaves every document unchanged.
     pub fn update(&self, query: &Value, update: &Value, multi: bool) -> CrudResult<usize> {
+        Ok(self
+            .update_with_options(
+                query,
+                update,
+                UpdateOptions {
+                    multi,
+                    ..UpdateOptions::default()
+                },
+            )?
+            .num_affected)
+    }
+
+    /// `updateAsync` with its options: with `upsert`, a query matching
+    /// nothing inserts the document the source builds from the query
+    /// and update (a duplicate `_id` there is a unique violation);
+    /// with `return_updated_docs`, the result carries the updated
+    /// document, or every one of them with `multi`.
+    pub fn update_with_options(
+        &self,
+        query: &Value,
+        update: &Value,
+        options: UpdateOptions,
+    ) -> CrudResult<UpdateResult> {
+        let multi = options.multi;
         let mut modifications = Vec::new();
         for (id, mut doc, has_children) in all_parsed(self)? {
             if !matches_query(&doc, query) {
@@ -284,11 +533,32 @@ impl DocStore {
         for (id, doc, has_children) in &modifications {
             writes.push((id, stored_doc(doc, *has_children)?));
         }
+        if modifications.is_empty() && options.upsert {
+            let inserted = self.insert(&upserted_document(query, update)?)?;
+            return Ok(UpdateResult {
+                num_affected: 1,
+                affected_documents: Some(inserted),
+                upsert: true,
+            });
+        }
         let affected = writes.len();
         for (id, stored) in &writes {
             self.upsert(id, stored)?;
         }
-        Ok(affected)
+        let affected_documents = if !options.return_updated_docs {
+            None
+        } else if multi {
+            Some(Value::Array(
+                modifications.into_iter().map(|(_, doc, _)| doc).collect(),
+            ))
+        } else {
+            modifications.into_iter().next().map(|(_, doc, _)| doc)
+        };
+        Ok(UpdateResult {
+            num_affected: affected,
+            affected_documents,
+            upsert: false,
+        })
     }
 
     /// Removes the first matching document, or every match when `multi`,
@@ -337,6 +607,42 @@ impl DocStore {
             self.upsert(id, stored)?;
         }
         Ok(())
+    }
+
+    /// Replaces or inserts whole documents and removes `removed_ids`,
+    /// like `replaceManyAsync`; returns how many documents were
+    /// written. Every document needs an `_id`, and all of them (and
+    /// the removed ids) are validated before anything is written, so
+    /// an invalid batch changes nothing. A document written and also
+    /// listed in `removed_ids` is removed, as in the source. Child
+    /// rows are never read or rewritten here: a replaced document
+    /// keeps its `has_children` flag, a removed one loses its rows.
+    pub fn replace_many(&mut self, docs: &[Value], removed_ids: &[Value]) -> CrudResult<usize> {
+        check_count(docs.len(), 0, MAX_DOCUMENTS_PER_BATCH)?;
+        let mut prepared = Vec::with_capacity(docs.len());
+        for doc in docs {
+            let Some(id_value) = doc.as_object().and_then(|object| object.get("_id")) else {
+                return Err(invalid("Replaced documents need an _id"));
+            };
+            let id = id_of(id_value)
+                .ok_or_else(|| invalid("_id must be a string or a finite number"))?;
+            let has_children = self.get(&id)?.is_some_and(|stored| stored.has_children);
+            prepared.push((id, stored_doc(doc, has_children)?));
+        }
+        let mut removed = Vec::with_capacity(removed_ids.len());
+        for id_value in removed_ids {
+            removed.push(
+                id_of(id_value)
+                    .ok_or_else(|| invalid("_id must be a string or a finite number"))?,
+            );
+        }
+        for (id, stored) in &prepared {
+            self.upsert(id, stored)?;
+        }
+        for id in &removed {
+            self.remove(id)?;
+        }
+        Ok(prepared.len())
     }
 
     /// The stored JSON text of every document, in storage order, parsed
@@ -527,5 +833,219 @@ mod tests {
         assert_eq!(store.count().unwrap(), 0);
         // Empty batches stay valid no-ops.
         assert!(store.insert_many(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn upsert_inserts_replacement_and_modifier_documents() {
+        let store = store();
+        let upsert = UpdateOptions {
+            upsert: true,
+            ..UpdateOptions::default()
+        };
+        // Settings shape: replacement document inserted as it is.
+        let result = store
+            .update_with_options(
+                &json!({"_id": "bounds"}),
+                &json!({"_id": "bounds", "value": 3}),
+                upsert,
+            )
+            .unwrap();
+        assert!(result.upsert);
+        assert_eq!(result.num_affected, 1);
+        assert_eq!(result.affected_documents.unwrap()["value"], 3);
+        // Matching again updates instead of inserting a second copy.
+        let result = store
+            .update_with_options(
+                &json!({"_id": "bounds"}),
+                &json!({"_id": "bounds", "value": 4}),
+                upsert,
+            )
+            .unwrap();
+        assert!(!result.upsert);
+        assert_eq!(store.count().unwrap(), 1);
+        assert_eq!(
+            store.find_one(&json!({"_id": "bounds"})).unwrap().unwrap()["value"],
+            4
+        );
+        // watchStats shape: modifier applied to the query's equality fields.
+        let result = store
+            .update_with_options(
+                &json!({"date": "2026-01-01"}),
+                &json!({"$inc": {"seconds": 30}, "$set": {"date": "2026-01-01"}}),
+                upsert,
+            )
+            .unwrap();
+        let inserted = result.affected_documents.unwrap();
+        assert_eq!(inserted["seconds"], 30);
+        assert_eq!(inserted["date"], "2026-01-01");
+        assert_eq!(inserted["_id"].as_str().unwrap().len(), 16);
+        // Operator conditions contribute no field to the inserted document.
+        let result = store
+            .update_with_options(
+                &json!({"n": {"$gt": 5}}),
+                &json!({"$set": {"seen": true}}),
+                upsert,
+            )
+            .unwrap();
+        assert!(result.affected_documents.unwrap().get("n").is_none());
+        // An upsert whose _id is taken by a non-matching document violates uniqueness.
+        assert!(matches!(
+            store.update_with_options(&json!({"other": 1}), &json!({"_id": "bounds"}), upsert),
+            Err(CrudError::UniqueViolation(_))
+        ));
+        // Without upsert, no match is a plain zero.
+        let result = store
+            .update_with_options(
+                &json!({"_id": "gone"}),
+                &json!({"$set": {"x": 1}}),
+                UpdateOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(result.num_affected, 0);
+        assert!(result.affected_documents.is_none());
+    }
+
+    #[test]
+    fn return_updated_docs_single_and_multi() {
+        let store = store();
+        store
+            .insert_many(&[
+                json!({"_id": "a", "kind": "x", "n": 1}),
+                json!({"_id": "b", "kind": "x", "n": 2}),
+            ])
+            .unwrap();
+        let one = UpdateOptions {
+            return_updated_docs: true,
+            ..UpdateOptions::default()
+        };
+        let result = store
+            .update_with_options(&json!({"kind": "x"}), &json!({"$inc": {"n": 10}}), one)
+            .unwrap();
+        assert_eq!(result.affected_documents.unwrap()["n"], 11);
+        let many = UpdateOptions {
+            multi: true,
+            return_updated_docs: true,
+            ..UpdateOptions::default()
+        };
+        let result = store
+            .update_with_options(&json!({"kind": "x"}), &json!({"$inc": {"n": 1}}), many)
+            .unwrap();
+        let docs = result.affected_documents.unwrap();
+        assert_eq!(docs.as_array().unwrap().len(), 2);
+        assert_eq!(result.num_affected, 2);
+    }
+
+    #[test]
+    fn replace_many_and_count_matching() {
+        let mut store = store();
+        store
+            .insert_many(&[
+                json!({"_id": "kept", "v": "old"}),
+                json!({"_id": "removed", "v": 1}),
+            ])
+            .unwrap();
+        let written = store
+            .replace_many(
+                &[
+                    json!({"_id": "kept", "v": "new"}),
+                    json!({"_id": "added", "v": 2}),
+                ],
+                &[json!("removed")],
+            )
+            .unwrap();
+        assert_eq!(written, 2);
+        assert_eq!(
+            store.find_one(&json!({"_id": "kept"})).unwrap().unwrap()["v"],
+            "new"
+        );
+        assert!(store
+            .find_one(&json!({"_id": "removed"}))
+            .unwrap()
+            .is_none());
+        assert_eq!(store.count_matching(&json!({})).unwrap(), 2);
+        assert_eq!(store.count_matching(&json!({"v": 2})).unwrap(), 1);
+        assert_eq!(store.count_matching(&json!({"v": {"$gt": 5}})).unwrap(), 0);
+        // A document without _id fails the whole batch before any write.
+        assert!(store
+            .replace_many(&[json!({"_id": "x"}), json!({"v": 1})], &[])
+            .is_err());
+        assert!(store.find_one(&json!({"_id": "x"})).unwrap().is_none());
+        // Written and removed in one call: the removal wins, as in the source.
+        store
+            .replace_many(&[json!({"_id": "added", "v": 3})], &[json!("added")])
+            .unwrap();
+        assert!(store.find_one(&json!({"_id": "added"})).unwrap().is_none());
+    }
+
+    #[test]
+    fn find_with_sort_projection_skip_limit() {
+        let store = store();
+        store
+            .insert_many(&[
+                json!({"_id": "a", "date": "2026-01-02", "n": 2}),
+                json!({"_id": "b", "date": "2026-01-01", "n": 1}),
+                json!({"_id": "c", "n": 3}),
+            ])
+            .unwrap();
+        // backupReaders shape: sort ascending, missing field first.
+        let docs = store
+            .find_with(
+                &json!({}),
+                &FindOptions {
+                    sort: Some(json!({"date": 1})),
+                    ..FindOptions::default()
+                },
+            )
+            .unwrap();
+        let ids: Vec<&str> = docs
+            .iter()
+            .map(|doc| doc["_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["c", "b", "a"]);
+        // Descending with limit, like history's newest-first page.
+        let docs = store
+            .find_with(
+                &json!({}),
+                &FindOptions {
+                    sort: Some(json!({"n": -1})),
+                    skip: 1,
+                    limit: Some(1),
+                    ..FindOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(docs[0]["_id"], "a");
+        // Projection runs after sorting: recommendations keeps only _id.
+        let docs = store
+            .find_with(
+                &json!({}),
+                &FindOptions {
+                    projection: Some(json!({"_id": 1})),
+                    sort: Some(json!({"n": -1})),
+                    ..FindOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(docs[0], json!({"_id": "c"}));
+        let docs = store
+            .find_with(
+                &json!({"_id": "a"}),
+                &FindOptions {
+                    projection: Some(json!({"_id": 0, "n": 0})),
+                    ..FindOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(docs[0], json!({"date": "2026-01-02"}));
+        let docs = store
+            .find_with(
+                &json!({"_id": "a"}),
+                &FindOptions {
+                    projection: Some(json!({"date": 1})),
+                    ..FindOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(docs[0], json!({"_id": "a", "date": "2026-01-02"}));
     }
 }

@@ -1566,12 +1566,11 @@ fn save_window_state(
     }
 }
 
-/// Applies saved geometry in `setup`. The window already exists
-/// from `tauri.conf.json`, so this can flash the default size on
-/// slow starts; creating the window in code instead is a larger
-/// change. Bounds that no longer intersect a display are skipped,
-/// but a saved maximized flag still applies, like the Electron
-/// shell.
+/// Applies saved geometry in `setup`, while the main window is
+/// still hidden (see `build_main_window`), so the default size
+/// never flashes. Bounds that no longer intersect a display are
+/// skipped, but a saved maximized flag still applies, like the
+/// Electron shell.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn restore_window_state(window: &tauri::WebviewWindow, data_dir: &Path) {
     let Some(state) = load_window_state(data_dir) else {
@@ -1847,8 +1846,9 @@ fn sanitize_tab_session(value: &Value) -> Option<Value> {
     }))
 }
 
-/// Window labels the shell itself creates: the configured `main`
-/// plus `window-<n>` from the menu and `window_open`. Anything
+/// Window labels the shell itself creates: `main` (built in
+/// `setup` on desktop) plus `window-<n>` from the menu and
+/// `window_open`. Anything
 /// else is not a shell window and is rejected, so a label can
 /// never become a path or an arbitrary event target.
 fn valid_window_label(label: &str) -> bool {
@@ -1984,7 +1984,7 @@ fn open_app_window(app: &tauri::AppHandle, route: &str) -> Result<String, String
             .inner_size(1280.0, 800.0)
             .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
             .initialization_script(renderer_injection_script(version.as_deref()));
-    if let Some(proxy) = tray::session_proxy_url(app) {
+    if let Some(proxy) = validated_proxy_url(tray::session_proxy_url(app)) {
         builder = builder.proxy_url(proxy);
     }
     let window = builder.build().map_err(|e| e.to_string())?;
@@ -1993,6 +1993,87 @@ fn open_app_window(app: &tauri::AppHandle, route: &str) -> Result<String, String
     tray::attach_window(app, &window);
     let _ = window.set_focus();
     Ok(label)
+}
+
+/// The proxy URL a window may be built with, or `None` for no
+/// proxy. `tray::ProxySettings::proxy_url` already builds this
+/// URL from the stored settings; this re-checks the shape Tauri's
+/// `proxy_url` can apply (`http`/`socks5`, a host, a port, no
+/// path/query/fragment) so an invalid value falls back to a
+/// direct connection instead of reaching the webview builder.
+/// The fallback is logged, never silent, and the URL itself
+/// (which may carry credentials) is never logged.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn validated_proxy_url(proxy: Option<tauri::Url>) -> Option<tauri::Url> {
+    let proxy = proxy?;
+    let valid = matches!(proxy.scheme(), "http" | "socks5")
+        && proxy.host_str().is_some_and(|host| !host.is_empty())
+        && proxy.port_or_known_default().is_some_and(|port| port > 0)
+        && matches!(proxy.path(), "" | "/")
+        && proxy.query().is_none()
+        && proxy.fragment().is_none();
+    if valid {
+        Some(proxy)
+    } else {
+        eprintln!(
+            "OpenTubeX: stored proxy settings are not a usable http/socks5 \
+             proxy URL; starting without a proxy"
+        );
+        None
+    }
+}
+
+/// Builds the desktop `main` window from its `tauri.conf.json`
+/// entry (title, size, URL) instead of letting Tauri create it
+/// from the config, so the session proxy from the stored
+/// settings can be applied at creation like every later window
+/// (`open_app_window`). `run` flips the config entry's `create`
+/// flag off on desktop; mobile keeps the config-created window
+/// and has no session proxy. The window starts hidden so
+/// `setup` can restore saved geometry before showing it, and it
+/// carries the same initialization script as later windows. An
+/// invalid proxy falls back to no proxy (see
+/// `validated_proxy_url`); on macOS `proxy_url` needs Tauri's
+/// `macos-proxy` feature, which `Cargo.toml` does not enable, so
+/// the proxy is reported as not applied instead of pretended.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn build_main_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, String> {
+    use tauri::Manager;
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .ok_or_else(|| "tauri.conf.json has no main window".to_string())?;
+    let version = app
+        .state::<AppState>()
+        .innertube_client_version
+        .lock()
+        .map(|slot| slot.clone())
+        .unwrap_or_default();
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
+    let mut builder = tauri::WebviewWindowBuilder::from_config(app, config)
+        .map_err(|e| e.to_string())?
+        .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
+        .visible(false)
+        .initialization_script(renderer_injection_script(version.as_deref()));
+    if let Some(proxy) = validated_proxy_url(tray::session_proxy_url(app)) {
+        #[cfg(not(target_os = "macos"))]
+        {
+            builder = builder.proxy_url(proxy);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = proxy;
+            eprintln!(
+                "OpenTubeX: proxy is configured but not applied on macOS \
+                 (Tauri's macos-proxy feature is not enabled); \
+                 starting without a proxy"
+            );
+        }
+    }
+    builder.build().map_err(|e| e.to_string())
 }
 
 /// Opens a new tab-host window, optionally on a hash route such
@@ -3333,10 +3414,22 @@ pub fn run() {
     }
     let event_state_dir = Arc::clone(&state_dir);
     let last_window_save: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-    // Every page load (the configured main window included, which
-    // cannot take an initialization script) is injected with the
-    // current client version; `innertube_set_client_version`
-    // re-injects live windows when the session value arrives.
+    // On desktop the `main` window is built in `setup` (see
+    // `build_main_window`) so the stored proxy setting reaches
+    // it; Tauri must not also create it from the config first,
+    // which would collide on the label and load without the
+    // proxy. Mobile keeps the config-created window.
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(unused_mut))]
+    let mut context = tauri::generate_context!();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    for window in &mut context.config_mut().app.windows {
+        if window.label == "main" {
+            window.create = false;
+        }
+    }
+    // Every page load is injected with the current client
+    // version; `innertube_set_client_version` re-injects live
+    // windows when the session value arrives.
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_deep_link::init())
@@ -3394,9 +3487,6 @@ pub fn run() {
                 if let Ok(mut slot) = app_handle_slot.lock() {
                     *slot = Some(app.handle().clone());
                 }
-                if let Some(window) = app.get_webview_window("main") {
-                    restore_window_state(&window, &data_dir);
-                }
             }
             app.manage(po_token::PoTokenState::new());
             app.manage(AppState {
@@ -3423,10 +3513,13 @@ pub fn run() {
                 presentation: Mutex::new(HashMap::new()),
                 ump: Arc::new(Mutex::new(UmpState::new())),
             });
-            // Session proxy from stored settings before any new
-            // window; the configured main window cannot take a
-            // proxy_url (see parity_audit main_window_proxy_plan),
-            // new windows get it in open_app_window.
+            // Session proxy from stored settings before the main
+            // window is built, so `main` takes the same
+            // `proxy_url` as every later window
+            // (`open_app_window`). An invalid stored setting is
+            // reported and the shell starts without a proxy,
+            // never silently direct; the error names the setting,
+            // never the credentials.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
                 let settings = tray::ProxySettings {
@@ -3437,7 +3530,13 @@ pub fn run() {
                     username: string_setting(app.handle(), "proxyUsername"),
                     password: string_setting(app.handle(), "proxyPassword"),
                 };
-                let _ = tray::configure_proxy(app.handle(), settings);
+                if let Err(error) = tray::configure_proxy(app.handle(), settings) {
+                    eprintln!("OpenTubeX: {error}; starting without a proxy");
+                }
+                let window = build_main_window(app.handle())?;
+                restore_window_state(&window, &app.state::<AppState>().data_dir);
+                let _ = window.show();
+                let _ = window.set_focus();
             }
             // OS-delivered deep links (macOS/mobile; Windows and
             // Linux arrive as second-instance arguments instead).
@@ -3538,7 +3637,7 @@ pub fn run() {
             tray::proxy_disable,
             tray::proxy_state,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running OpenTubeX shell");
 }
 
@@ -4128,6 +4227,36 @@ mod tests {
         assert!(state.host.audio_format.is_none());
         assert_eq!(state.host.video_format.as_ref().unwrap().itag, 136);
         assert!(state.host.session().is_none());
+    }
+
+    #[test]
+    fn proxy_url_validation_falls_back_to_no_proxy() {
+        let url = |text: &str| tauri::Url::parse(text).unwrap();
+        assert_eq!(validated_proxy_url(None), None);
+        for good in [
+            "http://127.0.0.1:3128/",
+            "socks5://127.0.0.1:9050/",
+            "http://user:pass@proxy.example:8080/",
+            "socks5://[::1]:9050/",
+        ] {
+            assert_eq!(
+                validated_proxy_url(Some(url(good))).map(|url| url.to_string()),
+                Some(good.to_string()),
+                "{good}"
+            );
+        }
+        // Anything Tauri cannot apply as a proxy is no proxy,
+        // never a builder value the webview would mishandle.
+        for bad in [
+            "https://proxy.example:8443/",
+            "socks4://127.0.0.1:9050/",
+            "socks5://127.0.0.1/",
+            "http://proxy.example:8080/path",
+            "http://proxy.example:8080/?x=1",
+            "http://proxy.example:8080/#frag",
+        ] {
+            assert_eq!(validated_proxy_url(Some(url(bad))), None, "{bad}");
+        }
     }
 
     #[test]

@@ -44,6 +44,15 @@
 //!   out of the init response and hands the slices plus the
 //!   references to the player; [`parse_init_index`] builds that
 //!   same structure ([`InitIndex`]) without the player objects.
+//!   WebM formats take the other branch of that function
+//!   (`parseWebmSegmentIndex`, adapted from Shaka, over
+//!   `EbmlParser.js`): the init slice carries the EBML header,
+//!   Segment and Info (timecode scale, duration), the index slice
+//!   is the Cues element, and each CuePoint names one segment by
+//!   cue time and cluster position relative to the Segment data.
+//!   `streamByteRanges.js` (`parseWebmByteRanges`) discovers those
+//!   two ranges by walking the Segment children to the Cues, which
+//!   YouTube writes before the first Cluster.
 //! - Proto field numbers are the `googlevideo` package's
 //!   (`LuanRT/googlevideo`, the version `package.json` pins as
 //!   `^5.2.0`): `VideoPlaybackAbrRequest`, `ClientAbrState`,
@@ -53,10 +62,7 @@
 //!   Encoding/decoding is hand-rolled protobuf wire format so this
 //!   module adds no dependency.
 //!
-//! Boundaries: WebM initialization responses carry a Cues element
-//! instead of `sidx`; parsing that index stays with the caller
-//! (`WebmSegmentIndexParser.js`), so [`parse_init_index`] is MP4
-//! only. Minting the PO token, deciphering the
+//! Boundaries: minting the PO token, deciphering the
 //! `serverAbrStreamingUrl` and ustreamer config, and Shaka's
 //! retry/backoff/live-window policy stay with the caller (the thin JS
 //! bridge and the player). This module makes one request attempt,
@@ -1233,11 +1239,22 @@ pub struct SidxReference {
     pub end_ms: u64,
 }
 
-/// The init segment plus segment index of one MP4 format, built
-/// from the raw initialization response: the two ranges, the bytes
-/// they slice out (the player's init data and index data), and the
-/// parsed `sidx` references. Hand this to the player instead of
-/// making it re-walk the boxes.
+/// The init segment plus segment index of one format, built from
+/// the raw initialization response: the two ranges, the bytes they
+/// slice out (the player's init data and index data), and the
+/// parsed references (`sidx` for MP4, Cues for WebM). Hand this to
+/// the player instead of making it re-walk the boxes/elements.
+///
+/// Field meanings per container: `timescale` is ticks per second
+/// (the `sidx` timescale; for WebM, `1e9 / timecodeScale`
+/// nanoseconds, rounded, so the default 1 ms scale reads 1000),
+/// `earliest_presentation_time` is the first reference's start in
+/// those ticks, and `first_offset` is the `sidx` first offset for
+/// MP4 or, for WebM, the absolute byte offset cue cluster
+/// positions are relative to (the Segment data start). A WebM
+/// last reference runs to the end of the stream, which the init
+/// response does not bound, so its `end_byte` is `u64::MAX`, the
+/// source's `null` end byte.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitIndex {
     pub init_range: ByteRange,
@@ -1274,7 +1291,8 @@ impl InitIndex {
     /// Build from ranges the caller already knows (a format's
     /// `initRange`/`indexRange` from the player response): both
     /// ranges must slice `raw`, and the index range must start at
-    /// a `sidx` box that fits inside it.
+    /// a `sidx` box (MP4) or a Cues element (WebM) that fits
+    /// inside it, the two branches of `createVodMediaSegmentIndex`.
     pub fn from_ranges(
         raw: &[u8],
         init_range: ByteRange,
@@ -1288,6 +1306,19 @@ impl InitIndex {
             .slice(raw)
             .ok_or_else(|| Error::Protocol("index range outside the init response".into()))?
             .to_vec();
+        if index_data.starts_with(&EBML_CUES_ID) {
+            let webm = parse_webm_cues(&init_data, init_range.start, &index_data)?;
+            return Ok(Self {
+                init_range,
+                index_range,
+                init_data,
+                index_data,
+                timescale: webm.timescale,
+                earliest_presentation_time: webm.earliest_presentation_time,
+                first_offset: webm.first_offset,
+                references: webm.references,
+            });
+        }
         let (box_size, kind) = mp4_box_header(&index_data, 0)?;
         if &kind != b"sidx" {
             return Err(Error::Protocol(
@@ -1314,13 +1345,20 @@ impl InitIndex {
     }
 }
 
-/// Discover the init/index ranges in a raw MP4 initialization
-/// response and parse its `sidx`, `parseMp4ByteRanges` plus
-/// `parseMp4SegmentIndex` in one pass. The init range ends at the
+/// Discover the init/index ranges in a raw initialization response
+/// and parse its index, `parseStreamByteRanges` plus the segment
+/// index parser in one pass. MP4: the init range ends at the
 /// `moov` box; a `sidx` before any `moov`, a missing `sidx`, or a
 /// box reaching past `raw` is a protocol error (the message names
 /// the byte count a truncated box needs, for a probing caller).
+/// WebM (EBML magic): the init range ends where the Cues element
+/// starts; a Cluster or an unknown-size element before the Cues,
+/// or a Cues reaching past `raw`, is a protocol error.
 pub fn parse_init_index(raw: &[u8]) -> Result<InitIndex, Error> {
+    if raw.starts_with(&EBML_HEADER_ID) {
+        let (init_range, index_range) = webm_byte_ranges(raw)?;
+        return InitIndex::from_ranges(raw, init_range, index_range);
+    }
     let mut offset = 0u64;
     let mut init_end: Option<u64> = None;
     loop {
@@ -1479,6 +1517,317 @@ fn parse_sidx(box_bytes: &[u8], sidx_offset: u64) -> Result<Sidx, Error> {
         timescale,
         earliest_presentation_time,
         first_offset,
+        references,
+    })
+}
+
+// EBML element IDs, length-descriptor bits included, as
+// `streamByteRanges.js` and `WebmSegmentIndexParser.js` name them.
+const EBML_HEADER_ID: [u8; 4] = [0x1a, 0x45, 0xdf, 0xa3];
+const EBML_SEGMENT_ID: u64 = 0x1853_8067;
+const EBML_INFO_ID: u64 = 0x1549_a966;
+const EBML_TIMECODE_SCALE_ID: u64 = 0x002a_d7b1;
+const EBML_DURATION_ID: u64 = 0x4489;
+const EBML_CUES_ID: [u8; 4] = [0x1c, 0x53, 0xbb, 0x6b];
+const EBML_CUES_ID_VALUE: u64 = 0x1c53_bb6b;
+const EBML_CLUSTER_ID: u64 = 0x1f43_b675;
+const EBML_CUE_POINT_ID: u64 = 0xbb;
+const EBML_CUE_TIME_ID: u64 = 0xb3;
+const EBML_CUE_TRACK_POSITIONS_ID: u64 = 0xb7;
+const EBML_CUE_CLUSTER_POSITION_ID: u64 = 0xf1;
+
+struct EbmlElement<'a> {
+    id: u64,
+    /// Payload; clamped to the buffer for a partial element, as
+    /// `EbmlParser.parseElement` clamps it.
+    data: &'a [u8],
+    /// Absolute offset of `data` within the slice being parsed.
+    data_offset: usize,
+    /// Declared payload size, `None` for the unknown-size marker.
+    declared_size: Option<u64>,
+}
+
+/// One EBML element at `offset`: `(element, next_offset)`. The ID
+/// keeps its length-descriptor bits; the size strips them, and an
+/// all-ones size is the unknown-size marker.
+fn ebml_element(raw: &[u8], offset: usize) -> Result<(EbmlElement<'_>, usize), Error> {
+    let vint_len = |at: usize| -> Result<usize, Error> {
+        let first = *raw
+            .get(at)
+            .ok_or_else(|| Error::Protocol("truncated EBML element".into()))?;
+        if first == 0 {
+            return Err(Error::Protocol("invalid EBML variable-size integer".into()));
+        }
+        Ok(first.leading_zeros() as usize + 1)
+    };
+    let id_len = vint_len(offset)?;
+    if id_len > 4 {
+        return Err(Error::Protocol("EBML element ID wider than 4 bytes".into()));
+    }
+    let id_bytes = raw
+        .get(offset..offset + id_len)
+        .ok_or_else(|| Error::Protocol("truncated EBML element".into()))?;
+    let id = id_bytes
+        .iter()
+        .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
+    let size_at = offset + id_len;
+    let size_len = vint_len(size_at)?;
+    let size_bytes = raw
+        .get(size_at..size_at + size_len)
+        .ok_or_else(|| Error::Protocol("truncated EBML element".into()))?;
+    let mut size = u64::from(size_bytes[0] & (0xff >> size_len));
+    let mut unknown = size == u64::from(0xffu8 >> size_len);
+    for byte in &size_bytes[1..] {
+        unknown &= *byte == 0xff;
+        size = (size << 8) | u64::from(*byte);
+    }
+    let data_offset = size_at + size_len;
+    let available = raw.len() - data_offset;
+    let declared_size = if unknown { None } else { Some(size) };
+    let data_len = declared_size.map_or(available, |size| {
+        usize::try_from(size).unwrap_or(usize::MAX).min(available)
+    });
+    Ok((
+        EbmlElement {
+            id,
+            data: &raw[data_offset..data_offset + data_len],
+            data_offset,
+            declared_size,
+        },
+        data_offset + data_len,
+    ))
+}
+
+/// `EbmlElement.getUint`: big-endian, at most 8 bytes.
+fn ebml_uint(element: &EbmlElement<'_>) -> Result<u64, Error> {
+    if element.data.len() > 8 {
+        return Err(Error::Protocol(
+            "EBML unsigned integer wider than 8 bytes".into(),
+        ));
+    }
+    Ok(element
+        .data
+        .iter()
+        .fold(0u64, |value, byte| (value << 8) | u64::from(*byte)))
+}
+
+/// `EbmlElement.getFloat`: 32- or 64-bit big-endian only.
+fn ebml_float(element: &EbmlElement<'_>) -> Result<f64, Error> {
+    match element.data.len() {
+        4 => Ok(f64::from(f32::from_be_bytes(
+            element.data.try_into().unwrap(),
+        ))),
+        8 => Ok(f64::from_be_bytes(element.data.try_into().unwrap())),
+        _ => Err(Error::Protocol("EBML float is not 4 or 8 bytes".into())),
+    }
+}
+
+/// `parseWebmByteRanges`: walk the Segment children to the Cues.
+/// A Cluster or an unknown-size element first means the Cues are
+/// not reachable from the front, which the source reports as no
+/// ranges; here that is a protocol error naming the blocker.
+fn webm_byte_ranges(raw: &[u8]) -> Result<(ByteRange, ByteRange), Error> {
+    let (header, next) = ebml_element(raw, 0)?;
+    if header.id != 0x1a45_dfa3 || header.declared_size.is_none() {
+        return Err(Error::Protocol("WebM EBML header element missing".into()));
+    }
+    let (segment, _) = ebml_element(raw, next)?;
+    if segment.id != EBML_SEGMENT_ID {
+        return Err(Error::Protocol("WebM Segment element missing".into()));
+    }
+    // The Segment usually declares unknown size; its children
+    // start at its data, not after it.
+    let mut offset = segment.data_offset;
+    loop {
+        let (element, next) = ebml_element(raw, offset)?;
+        if element.id == EBML_CUES_ID_VALUE {
+            let Some(size) = element.declared_size else {
+                return Err(Error::Protocol("WebM Cues element has unknown size".into()));
+            };
+            let end = element
+                .data_offset
+                .checked_add(usize::try_from(size).unwrap_or(usize::MAX))
+                .ok_or_else(|| Error::Protocol("WebM Cues size overflow".into()))?;
+            if end > raw.len() {
+                return Err(Error::Protocol(format!(
+                    "truncated Cues element: need {end} bytes, have {}",
+                    raw.len()
+                )));
+            }
+            return Ok((
+                ByteRange {
+                    start: 0,
+                    end: offset as u64 - 1,
+                },
+                ByteRange {
+                    start: offset as u64,
+                    end: end as u64 - 1,
+                },
+            ));
+        }
+        if element.id == EBML_CLUSTER_ID || element.declared_size.is_none() {
+            return Err(Error::Protocol(
+                "no Cues element before the first WebM Cluster".into(),
+            ));
+        }
+        offset = next;
+    }
+}
+
+/// `parseWebmContainer` plus `parseInfo`: the Segment data offset
+/// within `init_data`, the timecode scale in nanoseconds per tick
+/// (default 1 ms), and the duration in ticks.
+fn webm_container(init_data: &[u8]) -> Result<(usize, u64, f64), Error> {
+    let (header, next) = ebml_element(init_data, 0)?;
+    if header.id != 0x1a45_dfa3 {
+        return Err(Error::Protocol("WebM EBML header element missing".into()));
+    }
+    let (segment, _) = ebml_element(init_data, next)?;
+    if segment.id != EBML_SEGMENT_ID {
+        return Err(Error::Protocol("WebM Segment element missing".into()));
+    }
+    let segment_offset = segment.data_offset;
+    let mut offset = segment.data_offset;
+    // Find the Info element among the Segment children; an
+    // unknown-size child swallows the rest, as in the source.
+    let info = loop {
+        if offset >= init_data.len() {
+            return Err(Error::Protocol("WebM Info element missing".into()));
+        }
+        let (element, next) = ebml_element(init_data, offset)?;
+        if element.id == EBML_INFO_ID {
+            break element;
+        }
+        if element.declared_size.is_none() {
+            return Err(Error::Protocol("WebM Info element missing".into()));
+        }
+        offset = next;
+    };
+    let mut timecode_scale_ns = 1_000_000u64;
+    let mut duration_ticks: Option<f64> = None;
+    let mut offset = 0;
+    while offset < info.data.len() {
+        let (element, next) = ebml_element(info.data, offset)?;
+        match element.id {
+            EBML_TIMECODE_SCALE_ID => timecode_scale_ns = ebml_uint(&element)?,
+            EBML_DURATION_ID => duration_ticks = Some(ebml_float(&element)?),
+            _ => {}
+        }
+        offset = next;
+    }
+    if timecode_scale_ns == 0 {
+        return Err(Error::Protocol("WebM timecode scale is zero".into()));
+    }
+    let duration_ticks = duration_ticks
+        .filter(|duration| duration.is_finite() && *duration >= 0.0)
+        .ok_or_else(|| Error::Protocol("WebM Duration element missing".into()))?;
+    Ok((segment_offset, timecode_scale_ns, duration_ticks))
+}
+
+struct WebmCues {
+    timescale: u32,
+    earliest_presentation_time: u64,
+    first_offset: u64,
+    references: Vec<SidxReference>,
+}
+
+/// `parseWebmSegmentIndex` over the two slices: cue times scaled
+/// by the Info timecode scale, cluster positions relative to the
+/// Segment data start, each reference ending where the next cue
+/// begins and the last at the container duration.
+fn parse_webm_cues(
+    init_data: &[u8],
+    init_start: u64,
+    index_data: &[u8],
+) -> Result<WebmCues, Error> {
+    let (segment_offset, timecode_scale_ns, duration_ticks) = webm_container(init_data)?;
+    let segment_offset = init_start + segment_offset as u64;
+    let (cues, _) = ebml_element(index_data, 0)?;
+    if cues.id != EBML_CUES_ID_VALUE {
+        return Err(Error::Protocol("WebM Cues element missing".into()));
+    }
+    if let Some(size) = cues.declared_size {
+        if size > cues.data.len() as u64 {
+            return Err(Error::Protocol(format!(
+                "truncated Cues element: need {} bytes, have {}",
+                cues.data_offset as u64 + size,
+                index_data.len()
+            )));
+        }
+    }
+    // (cue time ticks, absolute cluster byte offset) per CuePoint.
+    let mut points: Vec<(u64, u64)> = Vec::new();
+    let mut offset = 0;
+    while offset < cues.data.len() {
+        let (point, next) = ebml_element(cues.data, offset)?;
+        offset = next;
+        if point.id != EBML_CUE_POINT_ID {
+            continue;
+        }
+        let (cue_time, after_time) = ebml_element(point.data, 0)
+            .map_err(|_| Error::Protocol("WebM CueTime element missing".into()))?;
+        if cue_time.id != EBML_CUE_TIME_ID {
+            return Err(Error::Protocol("WebM CueTime element missing".into()));
+        }
+        let (positions, _) = ebml_element(point.data, after_time)
+            .map_err(|_| Error::Protocol("WebM CueTrackPositions element missing".into()))?;
+        if positions.id != EBML_CUE_TRACK_POSITIONS_ID {
+            return Err(Error::Protocol(
+                "WebM CueTrackPositions element missing".into(),
+            ));
+        }
+        let mut relative_offset = 0u64;
+        let mut inner = 0;
+        while inner < positions.data.len() {
+            let (element, next) = ebml_element(positions.data, inner)?;
+            inner = next;
+            if element.id == EBML_CUE_CLUSTER_POSITION_ID {
+                relative_offset = ebml_uint(&element)?;
+                break;
+            }
+        }
+        let cluster_offset = segment_offset
+            .checked_add(relative_offset)
+            .ok_or_else(|| Error::Protocol("WebM cue cluster offset overflow".into()))?;
+        points.push((ebml_uint(&cue_time)?, cluster_offset));
+    }
+    let to_ms = |ticks: f64| -> u64 {
+        // Math.round(ticks * timecodeScale * 1000) in the source.
+        let ms = ticks * timecode_scale_ns as f64 / 1_000_000.0;
+        if ms.is_finite() && ms > 0.0 {
+            ms.round().min(u64::MAX as f64) as u64
+        } else {
+            0
+        }
+    };
+    let mut references = Vec::with_capacity(points.len());
+    for (index, &(ticks, start_byte)) in points.iter().enumerate() {
+        let (end_ticks, end_byte) = match points.get(index + 1) {
+            Some(&(next_ticks, next_byte)) => (
+                next_ticks as f64,
+                next_byte
+                    .checked_sub(1)
+                    .filter(|end| *end >= start_byte)
+                    .ok_or_else(|| {
+                        Error::Protocol("WebM cue cluster positions go backwards".into())
+                    })?,
+            ),
+            None => (duration_ticks, u64::MAX),
+        };
+        references.push(SidxReference {
+            sequence_number: index as u32 + 1,
+            start_byte,
+            end_byte,
+            start_ms: to_ms(ticks as f64),
+            end_ms: to_ms(end_ticks),
+        });
+    }
+    Ok(WebmCues {
+        timescale: (1_000_000_000f64 / timecode_scale_ns as f64)
+            .round()
+            .clamp(1.0, u32::MAX as f64) as u32,
+        earliest_presentation_time: points.first().map_or(0, |&(ticks, _)| ticks),
+        first_offset: segment_offset,
         references,
     })
 }
@@ -2963,5 +3312,156 @@ mod tests {
             ByteRange { start: 0, end: 15 },
         )
         .is_err());
+    }
+
+    // Synthetic EBML built by hand; no captured WebM stream.
+    fn ebml(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        if payload.len() < 127 {
+            out.push(0x80 | payload.len() as u8);
+        } else {
+            out.push(0x40 | (payload.len() >> 8) as u8);
+            out.push(payload.len() as u8);
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn cue_point(time: u64, cluster_position: Option<u64>) -> Vec<u8> {
+        let mut positions = ebml(&[0xf7], &[1]); // CueTrack
+        if let Some(position) = cluster_position {
+            positions.extend(ebml(&[0xf1], &position.to_be_bytes()));
+        }
+        let mut point = ebml(&[0xb3], &time.to_be_bytes());
+        point.extend(ebml(&[0xb7], &positions));
+        ebml(&[0xbb], &point)
+    }
+
+    /// EBML header, Segment (unknown size), Info, Tracks, Cues.
+    fn webm_raw(info: &[u8], cues_payload: &[u8]) -> (Vec<u8>, usize, usize) {
+        let header = ebml(&EBML_HEADER_ID, &[0x42, 0x86, 0x81, 0x01]);
+        let mut segment_children = ebml(&[0x15, 0x49, 0xa9, 0x66], info);
+        segment_children.extend(ebml(&[0x16, 0x54, 0xae, 0x6b], &[0u8; 8])); // Tracks
+        let cues_at = header.len() + 4 + 1 + segment_children.len();
+        segment_children.extend(ebml(&EBML_CUES_ID, cues_payload));
+        let mut raw = header;
+        raw.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xff]); // Segment, unknown size
+        let segment_data_at = raw.len();
+        raw.extend_from_slice(&segment_children);
+        (raw, segment_data_at, cues_at)
+    }
+
+    #[test]
+    fn parse_init_index_reads_webm_cues_references() {
+        let mut info = ebml(&[0x2a, 0xd7, 0xb1], &1_000_000u32.to_be_bytes());
+        info.extend(ebml(&[0x44, 0x89], &10_000f64.to_be_bytes()));
+        let mut cues = cue_point(0, Some(100));
+        cues.extend(cue_point(5_000, Some(600)));
+        let (raw, segment_data_at, cues_at) = webm_raw(&info, &cues);
+
+        let index = parse_init_index(&raw).unwrap();
+        assert_eq!(
+            index.init_range,
+            ByteRange {
+                start: 0,
+                end: cues_at as u64 - 1
+            }
+        );
+        assert_eq!(
+            index.index_range,
+            ByteRange {
+                start: cues_at as u64,
+                end: raw.len() as u64 - 1
+            }
+        );
+        assert_eq!(index.timescale, 1000);
+        assert_eq!(index.earliest_presentation_time, 0);
+        assert_eq!(index.first_offset, segment_data_at as u64);
+        assert_eq!(
+            index.references,
+            vec![
+                SidxReference {
+                    sequence_number: 1,
+                    start_byte: segment_data_at as u64 + 100,
+                    end_byte: segment_data_at as u64 + 599,
+                    start_ms: 0,
+                    end_ms: 5_000,
+                },
+                SidxReference {
+                    sequence_number: 2,
+                    start_byte: segment_data_at as u64 + 600,
+                    // Last segment runs to the end of the stream.
+                    end_byte: u64::MAX,
+                    start_ms: 5_000,
+                    end_ms: 10_000,
+                },
+            ]
+        );
+        // Known ranges rebuild the same structure, as the player's
+        // init/index slices do.
+        assert_eq!(
+            InitIndex::from_ranges(&raw, index.init_range, index.index_range).unwrap(),
+            index
+        );
+    }
+
+    #[test]
+    fn parse_init_index_webm_defaults_scale_and_cluster_position() {
+        // No TimecodeScale (1 ms default), f32 duration, and a cue
+        // without CueClusterPosition reads offset 0, as the source.
+        let info = ebml(&[0x44, 0x89], &2_500f32.to_be_bytes());
+        let (raw, segment_data_at, _) = webm_raw(&info, &cue_point(0, None));
+
+        let index = parse_init_index(&raw).unwrap();
+        assert_eq!(index.timescale, 1000);
+        assert_eq!(index.references.len(), 1);
+        assert_eq!(index.references[0].start_byte, segment_data_at as u64);
+        assert_eq!(
+            (index.references[0].start_ms, index.references[0].end_ms),
+            (0, 2_500)
+        );
+    }
+
+    #[test]
+    fn parse_init_index_rejects_bad_webm_init_segments() {
+        let info = ebml(&[0x44, 0x89], &10_000f64.to_be_bytes());
+        let cues = cue_point(0, Some(100));
+
+        // Missing Duration: the source throws, so do we.
+        let (raw, _, _) = webm_raw(&[], &cues);
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("Duration")
+        ));
+
+        // Truncated Cues: the error names the needed byte count.
+        let (raw, _, _) = webm_raw(&info, &cues);
+        let truncated = &raw[..raw.len() - 3];
+        assert!(matches!(
+            parse_init_index(truncated),
+            Err(Error::Protocol(message)) if message.contains("truncated Cues")
+        ));
+
+        // Cluster before Cues: ranges are not discoverable.
+        let header = ebml(&EBML_HEADER_ID, &[0x42, 0x86, 0x81, 0x01]);
+        let mut children = ebml(&[0x15, 0x49, 0xa9, 0x66], &info);
+        children.extend(ebml(&[0x1f, 0x43, 0xb6, 0x75], &[0u8; 4]));
+        children.extend(ebml(&EBML_CUES_ID, &cues));
+        let mut raw = header;
+        raw.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xff]);
+        raw.extend_from_slice(&children);
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("no Cues")
+        ));
+
+        // Backwards cluster positions are refused, not wrapped.
+        let mut backwards = cue_point(0, Some(600));
+        backwards.extend(cue_point(5_000, Some(100)));
+        let (raw, _, _) = webm_raw(&info, &backwards);
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("backwards")
+        ));
     }
 }

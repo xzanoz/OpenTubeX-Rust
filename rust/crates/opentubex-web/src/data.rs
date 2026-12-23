@@ -3964,9 +3964,12 @@ fn peertube_split(id: &str, media: bool) -> Option<(String, String)> {
 /// The requests that load one external target, in answer order
 /// for [`external_document`]. Media needs none: its page renders
 /// from the URL until the shell supplies playback. Platforms
-/// whose scrapers need the shell session (SoundCloud, Odysee,
-/// Rumble, Bilibili) answer an honest error instead of an empty
-/// page pretending to have loaded.
+/// whose scrapers need the shell session (SoundCloud, Rumble,
+/// Bilibili) answer an honest error instead of an empty page
+/// pretending to have loaded, as do the Odysee shapes whose
+/// second request depends on the first answer (a channel named
+/// by reference, a playlist's items): this plan is one parallel
+/// round, like the other platforms here.
 pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRequest>, String> {
     use opentubex_core::dailymotion as dm;
     let get = |url: String| ExternalRequest::Get(url);
@@ -4034,6 +4037,45 @@ pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRe
                         variables,
                         true,
                     )])
+                }
+                "odysee" => {
+                    use opentubex_core::odysee as od;
+                    if !od::is_claim_id(id) {
+                        return Err(if od::parse_channel_reference(id).is_some() {
+                            "Odysee channels by name are not wired in this build yet; \
+                             the name must resolve before its videos can load."
+                                .to_owned()
+                        } else {
+                            format!("\"{id}\" is not an Odysee channel.")
+                        });
+                    }
+                    // `getChannelWithPage` in odysee.js: a claim ID
+                    // loads the channel and its first page alongside.
+                    let claim_type = od::channel_tab_claim_type(tab).unwrap_or("stream");
+                    let mut page = serde_json::json!({
+                        "channel_ids": [id],
+                        "claim_type": [claim_type],
+                        "order_by": ["release_time"],
+                        "page": 1,
+                        "page_size": od::PAGE_SIZE,
+                    });
+                    if claim_type == "stream" {
+                        page["stream_types"] = serde_json::json!(od::STREAM_TYPES);
+                        page["has_source"] = serde_json::json!(true);
+                    }
+                    page["not_tags"] = serde_json::json!(od::excluded_tags(claim_type));
+                    Ok(vec![
+                        odysee_rpc_request(
+                            "claim_search",
+                            serde_json::json!({
+                                "claim_ids": [id],
+                                "claim_type": ["channel"],
+                                "page_size": 1,
+                                "no_totals": true,
+                            }),
+                        ),
+                        odysee_rpc_request("claim_search", page),
+                    ])
                 }
                 other => Err(not_wired(other, "channels")),
             }
@@ -4716,6 +4758,280 @@ fn gql_nodes(connection: Option<&Value>) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// Odysee JSON-RPC POST (`call` in `src/platforms/odysee.js`):
+/// the public proxy needs no account token.
+fn odysee_rpc_request(method: &str, params: Value) -> ExternalRequest {
+    ExternalRequest::Post(InnertubeRequest {
+        url: format!("{}?m={method}", opentubex_core::odysee::API_URL),
+        headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+        body: serde_json::json!({ "jsonrpc": "2.0", "method": method, "params": params }),
+    })
+}
+
+/// The `result` of an Odysee answer; an RPC error or a missing
+/// result is an error, like `call` in odysee.js.
+fn odysee_result(doc: &Value) -> Result<&Value, String> {
+    if let Some(error) = doc.get("error").filter(|error| !error.is_null()) {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .map(|message| opentubex_core::platform_normalize::text(Some(message)))
+            .filter(|message| !message.is_empty())
+            .unwrap_or_else(|| "unknown".to_owned());
+        return Err(format!("Odysee returned an error: {message}"));
+    }
+    doc.get("result")
+        .filter(|result| result.is_object())
+        .ok_or_else(|| "Odysee returned no result".to_owned())
+}
+
+fn odysee_claims(doc: &Value) -> Result<Vec<Value>, String> {
+    Ok(odysee_result(doc)?
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default())
+}
+
+fn odysee_tags(claim: &Value) -> Vec<String> {
+    claim
+        .get("value")
+        .and_then(|value| value.get("tags"))
+        .and_then(Value::as_array)
+        .map(|tags| {
+            tags.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn odysee_nested_https(claim: &Value, keys: &[&str]) -> String {
+    let mut current = claim;
+    for key in keys {
+        match current.get(key) {
+            Some(next) => current = next,
+            None => return String::new(),
+        }
+    }
+    opentubex_core::platform_normalize::https_url(current.as_str())
+}
+
+/// The signing channel of a claim (`author` in odysee.js): an
+/// unnamed channel when it has no valid claim ID.
+fn odysee_author(claim: &Value) -> (String, String, Option<String>) {
+    let channel = claim.get("signing_channel").cloned().unwrap_or(Value::Null);
+    let channel_id = external_text(&channel, "claim_id");
+    if !opentubex_core::odysee::is_claim_id(&channel_id) {
+        return (String::new(), String::new(), None);
+    }
+    let title = channel
+        .get("value")
+        .map(|value| external_text(value, "title"))
+        .unwrap_or_default();
+    let author =
+        opentubex_core::odysee::author_name(&title, channel.get("name").and_then(Value::as_str));
+    let avatar = odysee_nested_https(&channel, &["value", "thumbnail", "url"]);
+    (author, channel_id, (!avatar.is_empty()).then_some(avatar))
+}
+
+fn odysee_channel_value(claim: &Value) -> Option<Value> {
+    use opentubex_core::odysee as od;
+    let name = claim.get("name").and_then(Value::as_str)?;
+    if !od::is_channel_claim(
+        claim.get("value_type").and_then(Value::as_str),
+        claim.get("claim_id").and_then(Value::as_str),
+        Some(name),
+    ) {
+        return None;
+    }
+    let url = od::web_url(
+        claim.get("canonical_url").and_then(Value::as_str),
+        Some(name),
+        claim.get("claim_id").and_then(Value::as_str),
+    );
+    if url.is_empty() {
+        return None;
+    }
+    let value = claim.get("value").cloned().unwrap_or(Value::Null);
+    let avatar = odysee_nested_https(claim, &["value", "thumbnail", "url"]);
+    let banner = odysee_nested_https(claim, &["value", "cover", "url"]);
+    let description = external_text(&value, "description");
+    let title = external_text(&value, "title");
+    Some(ext_value(vec![
+        ("platform", Value::String("odysee".into())),
+        ("id", Value::String(external_text(claim, "claim_id"))),
+        (
+            "name",
+            Value::String(if title.is_empty() {
+                name[1..].to_owned()
+            } else {
+                title
+            }),
+        ),
+        ("url", Value::String(url)),
+        ("avatar", opt_text((!avatar.is_empty()).then_some(avatar))),
+        ("banner", opt_text((!banner.is_empty()).then_some(banner))),
+        (
+            "description",
+            opt_text((!description.is_empty()).then_some(description)),
+        ),
+    ]))
+}
+
+/// Release seconds from a claim field (`seconds` in odysee.js):
+/// a digit string or a positive number.
+fn odysee_seconds(value: Option<&Value>) -> Option<f64> {
+    use opentubex_core::odysee as od;
+    match value {
+        Some(Value::String(text)) => od::seconds_from_string(text),
+        Some(Value::Number(number)) => number.as_f64().and_then(od::seconds_from_number),
+        _ => None,
+    }
+}
+
+fn odysee_item_value(claim: &Value, now_ms: i64) -> Option<Value> {
+    use opentubex_core::odysee as od;
+    let content = if claim.get("value_type").and_then(Value::as_str) == Some("repost") {
+        claim.get("reposted_claim")?
+    } else {
+        claim
+    };
+    let value = content.get("value")?;
+    let tags = odysee_tags(content);
+    let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+    let released = odysee_seconds(value.get("release_time"))
+        .or_else(|| odysee_seconds(content.get("timestamp")));
+    // `Number(value.fee?.amount) > 0`: a missing amount is NaN.
+    let fee_amount = value
+        .get("fee")
+        .and_then(|fee| fee.get("amount"))
+        .and_then(|amount| match amount {
+            Value::Number(number) => number.as_f64(),
+            Value::String(text) => text.trim().parse().ok(),
+            _ => None,
+        })
+        .unwrap_or(f64::NAN);
+    let upcoming = od::item_upcoming(
+        od::ItemClaim {
+            value_type: content.get("value_type").and_then(Value::as_str),
+            claim_id: content.get("claim_id").and_then(Value::as_str),
+            has_source: value.get("source").is_some_and(|source| !source.is_null()),
+            stream_type: value.get("stream_type").and_then(Value::as_str),
+            fee_amount,
+            tags: &tag_refs,
+            released_seconds: released,
+        },
+        now_ms as f64 / 1000.0,
+    )?;
+    let url = od::web_url(
+        content.get("canonical_url").and_then(Value::as_str),
+        content.get("name").and_then(Value::as_str),
+        content.get("claim_id").and_then(Value::as_str),
+    );
+    if url.is_empty() {
+        return None;
+    }
+    let (author, channel_id, author_avatar) = odysee_author(content);
+    let duration = ["video", "audio"].iter().find_map(|kind| {
+        value
+            .get(kind)
+            .and_then(|media| external_count(media, "duration"))
+    });
+    let title = external_text(value, "title");
+    let is_audio = value.get("stream_type").and_then(Value::as_str) == Some("audio");
+    Some(ext_value(vec![
+        ("platform", Value::String("odysee".into())),
+        ("id", Value::String(external_text(content, "claim_id"))),
+        ("url", Value::String(url)),
+        (
+            "title",
+            Value::String(if title.is_empty() {
+                content
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                title
+            }),
+        ),
+        ("author", Value::String(author)),
+        ("channelId", Value::String(channel_id)),
+        ("authorAvatar", opt_text(author_avatar)),
+        (
+            "thumbnail",
+            Value::String(odysee_nested_https(content, &["value", "thumbnail", "url"])),
+        ),
+        (
+            "published",
+            opt_count(released.map(|seconds| seconds * 1000.0)),
+        ),
+        ("duration", opt_count(duration)),
+        (
+            "isUpcoming",
+            if upcoming {
+                Value::Bool(true)
+            } else {
+                Value::Null
+            },
+        ),
+        (
+            "isAudio",
+            if is_audio {
+                Value::Bool(true)
+            } else {
+                Value::Null
+            },
+        ),
+    ]))
+}
+
+fn odysee_playlist_value(claim: &Value) -> Option<Value> {
+    use opentubex_core::odysee as od;
+    let tags = odysee_tags(claim);
+    let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+    if !od::is_playlist_claim(
+        claim.get("value_type").and_then(Value::as_str),
+        claim.get("claim_id").and_then(Value::as_str),
+        &tag_refs,
+    ) {
+        return None;
+    }
+    let claim_id = external_text(claim, "claim_id");
+    let value = claim.get("value").cloned().unwrap_or(Value::Null);
+    let (author, channel_id, author_avatar) = odysee_author(claim);
+    let title = external_text(&value, "title");
+    Some(ext_value(vec![
+        ("platform", Value::String("odysee".into())),
+        ("id", Value::String(claim_id.clone())),
+        ("url", Value::String(od::playlist_url(&claim_id))),
+        (
+            "title",
+            Value::String(if title.is_empty() {
+                external_text(claim, "name")
+            } else {
+                title
+            }),
+        ),
+        ("author", Value::String(author)),
+        ("channelId", Value::String(channel_id)),
+        ("authorAvatar", opt_text(author_avatar)),
+        (
+            "thumbnail",
+            Value::String(odysee_nested_https(claim, &["value", "thumbnail", "url"])),
+        ),
+        (
+            "itemCount",
+            serde_json::json!(value
+                .get("claims")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)),
+        ),
+    ]))
+}
+
 /// Folds the answers of [`external_fetch_requests`] into one
 /// platform document (`{channel|playlist|category, items,
 /// categories}`) the external screens render. A missing channel,
@@ -4906,6 +5222,24 @@ pub fn external_document(
                                 .filter_map(|node| twitch_clip_item(node, &user)),
                         );
                     }
+                    Ok(serde_json::json!({ "channel": channel, "items": items }))
+                }
+                "odysee" => {
+                    let channel = odysee_claims(&doc(0))?
+                        .iter()
+                        .find(|claim| external_text(claim, "claim_id") == *id)
+                        .and_then(odysee_channel_value)
+                        .ok_or_else(|| format!("Odysee returned no channel \"{id}\"."))?;
+                    let items: Vec<Value> = odysee_claims(&doc(1))?
+                        .iter()
+                        .filter_map(|claim| {
+                            if tab == "playlists" {
+                                odysee_playlist_value(claim)
+                            } else {
+                                odysee_item_value(claim, now_ms)
+                            }
+                        })
+                        .collect();
                     Ok(serde_json::json!({ "channel": channel, "items": items }))
                 }
                 other => Err(not_wired(other, "channels")),
@@ -7560,6 +7894,207 @@ mod tests {
             parse_external_target("/external-media?url=https%3A%2F%2Fwww.twitch.tv%2Fchan")
                 .unwrap();
         assert!(external_fetch_requests(&target).unwrap().is_empty());
+    }
+
+    #[test]
+    fn external_odysee_channel_plan_and_document() {
+        let channel_id = "a".repeat(40);
+        let claim_id = |index: u32| format!("{index:040x}");
+        let channel_claim = json!({
+            "value_type": "channel", "claim_id": channel_id, "name": "@Creator",
+            "canonical_url": "lbry://@Creator#a",
+            "value": {
+                "title": "The Creator", "description": " About the channel ",
+                "thumbnail": { "url": "https://thumbs.example.test/avatar.webp" },
+                "cover": { "url": "http://thumbs.example.test/cover.webp" }
+            }
+        });
+        let stream_claim = |index: u32, value: Value| {
+            let mut merged = json!({
+                "title": format!("Video {index:02}"), "stream_type": "video",
+                "source": { "media_type": "video/mp4" },
+                "release_time": "1700000000", "video": { "duration": 60 },
+                "thumbnail": { "url": "https://thumbs.example.test/video.webp" }
+            });
+            for (key, field) in value.as_object().unwrap() {
+                merged[key] = field.clone();
+            }
+            json!({
+                "value_type": "stream", "claim_id": claim_id(index),
+                "name": format!("video-{index:02}"),
+                "canonical_url": format!("lbry://@Creator#a/video-{index:02}#{index:02x}"),
+                "timestamp": 1700000100,
+                "signing_channel": channel_claim,
+                "value": merged
+            })
+        };
+
+        // Claim ID: channel and first page load alongside, like
+        // getChannelWithPage in odysee.js.
+        let target = parse_external_target(&format!(
+            "/external-channel?platform=odysee&id={channel_id}"
+        ))
+        .unwrap();
+        let requests = external_fetch_requests(&target).unwrap();
+        assert_eq!(requests.len(), 2);
+        match &requests[0] {
+            ExternalRequest::Post(request) => {
+                assert_eq!(
+                    request.url,
+                    "https://api.na-backend.odysee.com/api/v1/proxy?m=claim_search"
+                );
+                assert_eq!(request.body["method"], "claim_search");
+                assert_eq!(request.body["params"]["claim_ids"], json!([channel_id]));
+                assert_eq!(request.body["params"]["claim_type"], json!(["channel"]));
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        match &requests[1] {
+            ExternalRequest::Post(request) => {
+                let params = &request.body["params"];
+                assert_eq!(params["channel_ids"], json!([channel_id]));
+                assert_eq!(params["claim_type"], json!(["stream"]));
+                assert_eq!(params["stream_types"], json!(["video", "audio"]));
+                assert_eq!(params["has_source"], true);
+                assert_eq!(params["page"], 1);
+                assert_eq!(params["page_size"], 20);
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+
+        // Paid, members-only, document, and hidden scheduled
+        // claims drop; audio and shown scheduled claims stay.
+        let future = 1_700_000_000 + 3600;
+        let items = json!([
+            stream_claim(1, json!({})),
+            stream_claim(2, json!({ "fee": { "amount": "1", "currency": "LBC" } })),
+            stream_claim(3, json!({ "tags": ["c:members-only"] })),
+            stream_claim(4, json!({ "stream_type": "document" })),
+            stream_claim(
+                5,
+                json!({
+                    "stream_type": "audio", "release_time": null,
+                    "video": null, "audio": { "duration": 30 }
+                })
+            ),
+            stream_claim(
+                6,
+                json!({
+                    "release_time": future.to_string(), "tags": ["c:scheduled:hide"]
+                })
+            ),
+            stream_claim(
+                7,
+                json!({
+                    "release_time": future.to_string(), "tags": ["c:scheduled:show"]
+                })
+            )
+        ]);
+        let document = external_document(
+            &target,
+            &[
+                json!({ "result": { "items": [channel_claim] } }),
+                json!({ "result": { "items": items, "total_pages": 3 } }),
+            ],
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(document["channel"]["name"], "The Creator");
+        assert_eq!(document["channel"]["url"], "https://odysee.com/@Creator:a");
+        assert_eq!(document["channel"]["description"], "About the channel");
+        assert!(document["channel"].get("banner").is_none());
+        let kept: Vec<&str> = document["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(kept, [claim_id(1), claim_id(5), claim_id(7)]);
+        assert_eq!(
+            document["items"][0]["url"],
+            "https://odysee.com/@Creator:a/video-01:01"
+        );
+        assert_eq!(document["items"][0]["published"], 1_700_000_000_000.0);
+        assert_eq!(document["items"][0]["duration"], 60.0);
+        assert_eq!(document["items"][1]["isAudio"], true);
+        assert_eq!(document["items"][1]["published"], 1_700_000_100_000.0);
+        assert_eq!(document["items"][2]["isUpcoming"], true);
+
+        // Playlists tab: collections, featured-channels excluded.
+        let target = parse_external_target(&format!(
+            "/external-channel?platform=odysee&id={channel_id}&tab=playlists"
+        ))
+        .unwrap();
+        match &external_fetch_requests(&target).unwrap()[1] {
+            ExternalRequest::Post(request) => {
+                assert_eq!(request.body["params"]["claim_type"], json!(["collection"]));
+                assert_eq!(
+                    request.body["params"]["not_tags"],
+                    json!(["__section__featured__"])
+                );
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        let playlist_id = "c".repeat(40);
+        let document = external_document(
+            &target,
+            &[
+                json!({ "result": { "items": [channel_claim] } }),
+                json!({ "result": { "items": [
+                    {
+                        "value_type": "collection", "claim_id": playlist_id,
+                        "name": "favorites", "signing_channel": channel_claim,
+                        "value": { "title": "Favorites", "claims": [claim_id(1), claim_id(2)] }
+                    },
+                    {
+                        "value_type": "collection", "claim_id": "d".repeat(40),
+                        "name": "featured",
+                        "value": { "tags": ["__section__featured__"], "claims": [] }
+                    }
+                ] } }),
+            ],
+            0,
+        )
+        .unwrap();
+        assert_eq!(document["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            document["items"][0]["url"],
+            format!("https://odysee.com/$/playlist/{playlist_id}")
+        );
+        assert_eq!(document["items"][0]["itemCount"], 2);
+
+        // References need a resolve round this plan cannot do;
+        // other IDs are not channels; RPC errors surface.
+        let target =
+            parse_external_target("/external-channel?platform=odysee&id=%40Creator%3Aa").unwrap();
+        assert!(external_fetch_requests(&target)
+            .unwrap_err()
+            .contains("by name are not wired"));
+        let target = parse_external_target("/external-channel?platform=odysee&id=nope").unwrap();
+        assert!(external_fetch_requests(&target)
+            .unwrap_err()
+            .contains("is not an Odysee channel"));
+        let target = parse_external_target(&format!(
+            "/external-channel?platform=odysee&id={channel_id}"
+        ))
+        .unwrap();
+        assert!(external_document(
+            &target,
+            &[json!({ "error": { "code": -32080, "message": "authentication token missing" } })],
+            0
+        )
+        .unwrap_err()
+        .contains("authentication token missing"));
+        assert!(external_document(
+            &target,
+            &[
+                json!({ "result": { "items": [] } }),
+                json!({ "result": { "items": [] } })
+            ],
+            0
+        )
+        .unwrap_err()
+        .contains("returned no channel"));
     }
 
     fn cached_feed() -> FeedCache {

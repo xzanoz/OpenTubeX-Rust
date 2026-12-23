@@ -14,12 +14,18 @@
 //! Caller boundary, same as the other screens: these components never
 //! fetch. The shell supplies documents and callbacks; the play link is
 //! the `#/external-media?url=...` hash route `ExternalMedia.vue` reads,
-//! and the original page stays one anchor away. On that route the play
-//! button builds the Rust player's `loadExternal` command (see
-//! [`external_load_command`]) and hands it to the shell's `on_play`
-//! callback, which owns mounting the bridge host; without that
-//! callback the button reports playback as not wired instead of
-//! dispatching into a bridge that cannot accept the command.
+//! and the original page stays one anchor away. On that route the
+//! screen owns the player bridge host the way `WatchShell` does: it
+//! renders the `#player-bridge` container, and on play it asks the
+//! shell to mount the JS player into it (`on_player_bridge`, once),
+//! registers the bridge event handler into its Rust [`Player`] state,
+//! and dispatches the `loadExternal` command (see
+//! [`external_load_command`]) through the shell's `on_play` when given,
+//! else straight to the bridge. Unmount stops playback and reports
+//! through `on_player_unmount`. With neither callback the button
+//! reports playback as not wired instead of dispatching into a bridge
+//! that cannot accept the command. Loading the bridge module itself
+//! stays the shell's, as on the watch route.
 //!
 //! Below the screens' models sit the pure parsers the shell routes
 //! with: channel URLs for every platform in `src/platforms/index.js`
@@ -39,7 +45,7 @@ use leptos::prelude::*;
 use serde_json::{json, Value};
 
 use crate::i18n::{tr, tr_format};
-use crate::player::{BridgeCommand, Player};
+use crate::player::{BridgeCommand, Player, PlayerState};
 use crate::screens::extra::{external_playback, ExternalPlayback};
 use crate::screens::home::FeedStatus;
 use crate::screens::misc::{format_count, format_duration};
@@ -1640,6 +1646,16 @@ pub fn external_load_command(
     parent_host: &str,
     start_seconds: f64,
 ) -> Result<BridgeCommand, String> {
+    external_player_load(item, parent_host, start_seconds).map(|(_, command)| command)
+}
+
+/// [`external_load_command`] keeping the loaded [`Player`], so the
+/// screen's bridge events drive the state that issued the load.
+fn external_player_load(
+    item: &ExternalItem,
+    parent_host: &str,
+    start_seconds: f64,
+) -> Result<(Player, BridgeCommand), String> {
     if item.url.trim().is_empty() {
         return Err("external media has no URL to play".to_owned());
     }
@@ -1668,18 +1684,60 @@ pub fn external_load_command(
     } else {
         item.id.as_str()
     };
-    Player::new()
+    let mut player = Player::new();
+    let command = player
         .load_from_external(video_id, &doc, start_seconds, true)?
         .into_iter()
         .next()
-        .ok_or_else(|| "external media produced no load command".to_owned())
+        .ok_or_else(|| "external media produced no load command".to_owned())?;
+    Ok((player, command))
 }
 
-/// External media page shell: what is about to play, the play route
-/// itself, and the original page. The play button hands the
-/// `loadExternal` command to `on_play`; the shell owns mounting the
-/// bridge host that can accept it, so without `on_play` the button
-/// says playback is not wired instead of pretending to play.
+/// Where the external screen's bridge commands go. The shell's
+/// `on_play` wins when given (it may queue or route them itself);
+/// with only the mount callback the screen dispatches to the bridge
+/// directly, like `WatchShell`; with neither, nothing can accept a
+/// command and play must say so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalDispatch {
+    Shell,
+    Bridge,
+    NotWired,
+}
+
+pub fn external_dispatch(on_play: bool, on_player_bridge: bool) -> ExternalDispatch {
+    match (on_play, on_player_bridge) {
+        (true, _) => ExternalDispatch::Shell,
+        (false, true) => ExternalDispatch::Bridge,
+        (false, false) => ExternalDispatch::NotWired,
+    }
+}
+
+/// Unmount cleanup: a screen that asked the bridge to play stops it,
+/// so leaving the route does not leave audio running behind the next
+/// page. A screen that never played sends nothing, so it cannot stop
+/// another route's player.
+pub fn external_cleanup_commands(requested: bool) -> Vec<BridgeCommand> {
+    if requested {
+        vec![BridgeCommand::Stop]
+    } else {
+        Vec::new()
+    }
+}
+
+/// External media page shell: what is about to play, the bridge host
+/// it plays in, and the original page. Like `WatchShell`, the screen
+/// renders the `#player-bridge` container and owns the Rust player
+/// state; the shell only mounts the JS player into the container
+/// (`on_player_bridge`, called once on the first play, with the video
+/// id) and tears it down on `on_player_unmount`. Play registers the
+/// bridge event handler before dispatching `loadExternal`, so events
+/// drive the status and play/pause toggle below; dispatch goes
+/// through `on_play` when the shell gave one, else straight to
+/// `window.OpenTubeXBridge`. With neither callback the button says
+/// playback is not wired instead of pretending to play. Unmount
+/// stops a requested playback and reports the unmount, so leaving
+/// the route leaves nothing playing behind it.
 #[component]
 pub fn ExternalMediaScreen(
     item: ExternalItem,
@@ -1689,25 +1747,103 @@ pub fn ExternalMediaScreen(
     #[prop(default = 0.0)] start_seconds: f64,
     // This build's hostname, which Twitch embeds require.
     #[prop(default = String::new())] parent_host: String,
-    // Shell dispatch for the `loadExternal` command; absent means
-    // no bridge host is wired for this route yet.
+    // Shell dispatch for bridge commands; absent means the screen
+    // dispatches to the bridge itself once the host is mounted.
     #[prop(optional)] on_play: Option<Callback<BridgeCommand>>,
+    // Shell mount for the JS player into `#player-bridge`, as
+    // `WatchShell` signals it: once, with the video id, before the
+    // first command is dispatched.
+    #[prop(optional)] on_player_bridge: Option<Callback<String>>,
+    // Shell teardown for that mount, once on unmount after the stop
+    // command, with the same video id.
+    #[prop(optional)] on_player_unmount: Option<Callback<String>>,
 ) -> impl IntoView {
     let (play_state, set_play_state) = signal(ExternalPlayState::Idle);
-    let play_item = item.clone();
-    let play = move |_| match external_load_command(&play_item, &parent_host, start_seconds) {
-        Ok(command) => match on_play {
-            Some(on_play) => {
+    let player = RwSignal::new(Player::new());
+    let video_id = if item.id.trim().is_empty() {
+        item.url.clone()
+    } else {
+        item.id.clone()
+    };
+    let route = external_dispatch(on_play.is_some(), on_player_bridge.is_some());
+    // One dispatch path for the load, toggle, event reactions and
+    // the unmount stop alike.
+    let dispatch = Callback::new(move |command: BridgeCommand| match route {
+        ExternalDispatch::Shell => {
+            if let Some(on_play) = on_play {
                 on_play.run(command);
-                set_play_state.set(ExternalPlayState::Requested);
             }
-            None => set_play_state.set(ExternalPlayState::Error(tr(
-                "External.Playback not wired",
-                "Playback is not wired up in this build yet.",
-            ))),
-        },
+        }
+        ExternalDispatch::Bridge => {
+            #[cfg(target_arch = "wasm32")]
+            crate::player::bridge::dispatch(&command);
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = &command;
+        }
+        ExternalDispatch::NotWired => {}
+    });
+    let mounted = StoredValue::new(false);
+    let requested = StoredValue::new(false);
+    let handler_registered = StoredValue::new(false);
+    // The bridge keeps one event handler for the page and offers no
+    // unregister, so a handler left behind by an unmounted screen
+    // must ignore events instead of dispatching reactions for a
+    // player it no longer owns.
+    let alive = StoredValue::new(true);
+    let play_item = item.clone();
+    let mount_video_id = video_id.clone();
+    let play = move |_| match external_player_load(&play_item, &parent_host, start_seconds) {
+        Ok((loaded, command)) => {
+            if route == ExternalDispatch::NotWired {
+                set_play_state.set(ExternalPlayState::Error(tr(
+                    "External.Playback not wired",
+                    "Playback is not wired up in this build yet.",
+                )));
+                return;
+            }
+            // Mount before dispatch, like WatchShell: the shell's
+            // stub queues the command and captures the handler until
+            // the real bridge attaches.
+            if !mounted.get_value() {
+                mounted.set_value(true);
+                if let Some(on_player_bridge) = on_player_bridge {
+                    on_player_bridge.run(mount_video_id.clone());
+                }
+            }
+            if !handler_registered.get_value() {
+                #[cfg(target_arch = "wasm32")]
+                handler_registered.set_value(crate::player::bridge::register_event_handler(
+                    move |event| {
+                        if !alive.get_value() {
+                            return;
+                        }
+                        let mut commands = Vec::new();
+                        player.update(|player| commands = player.apply_event(event));
+                        for command in commands {
+                            dispatch.run(command);
+                        }
+                    },
+                ));
+            }
+            player.set(loaded);
+            requested.set_value(true);
+            dispatch.run(command);
+            set_play_state.set(ExternalPlayState::Requested);
+        }
         Err(message) => set_play_state.set(ExternalPlayState::Error(message)),
     };
+    let unmount_video_id = video_id.clone();
+    on_cleanup(move || {
+        alive.set_value(false);
+        for command in external_cleanup_commands(requested.get_value()) {
+            dispatch.run(command);
+        }
+        if mounted.get_value() {
+            if let Some(on_player_unmount) = on_player_unmount {
+                on_player_unmount.run(unmount_video_id);
+            }
+        }
+    });
     let heading = if item.title.is_empty() {
         platform_name(&item.platform).to_owned()
     } else {
@@ -1763,17 +1899,75 @@ pub fn ExternalMediaScreen(
             })}
             {(status == FeedStatus::Ready && !item.url.is_empty()).then(|| view! {
                 <div class="externalPlay">
+                    // The bridge host, the same container WatchShell
+                    // renders; the shell mounts the JS player here.
+                    <div
+                        id="player-bridge"
+                        class="player-bridge externalPlayerBridge"
+                        data-video-id=video_id.clone()
+                    ></div>
                     <button type="button" class="externalPlayButton" on:click=play>
                         {tr("Player.Play", "Play")}
                     </button>
                     {move || match play_state.get() {
                         ExternalPlayState::Idle => ().into_any(),
-                        ExternalPlayState::Requested => view! {
-                            <p class="externalPlayStatus" role="status">
-                                {tr("External.Playback requested", "Playback requested.")}
-                            </p>
+                        ExternalPlayState::Requested => {
+                            // Bridge events, not the click, say what
+                            // is playing; until one arrives the load
+                            // is only requested.
+                            let state = player.get();
+                            let status = match &state.state {
+                                PlayerState::Idle | PlayerState::Loading => {
+                                    tr("External.Playback requested", "Playback requested.")
+                                }
+                                PlayerState::Playing => tr("Player.Playing", "Playing"),
+                                PlayerState::Paused => tr("Player.Paused", "Paused"),
+                                PlayerState::Buffering => {
+                                    tr("Player.Buffering", "Buffering")
+                                }
+                                PlayerState::Ended => tr("Player.Ended", "Ended"),
+                                PlayerState::Error(message) => message.clone(),
+                            };
+                            let playing = matches!(
+                                state.state,
+                                PlayerState::Playing | PlayerState::Buffering
+                            );
+                            let toggle = (state.controls().play_pause
+                                && matches!(
+                                    state.state,
+                                    PlayerState::Playing
+                                        | PlayerState::Paused
+                                        | PlayerState::Buffering
+                                ))
+                            .then(|| {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="externalPlayToggle"
+                                        on:click=move |_| {
+                                            let mut commands = Vec::new();
+                                            player.update(|player| {
+                                                commands = player.toggle()
+                                            });
+                                            for command in commands {
+                                                dispatch.run(command);
+                                            }
+                                        }
+                                    >
+                                        {if playing {
+                                            tr("Player.Pause", "Pause")
+                                        } else {
+                                            tr("Player.Play", "Play")
+                                        }}
+                                    </button>
+                                }
+                            });
+                            view! {
+                                <p class="externalPlayStatus" role="status">{status}</p>
+                                {toggle}
+                            }
+                            .into_any()
                         }
-                        .into_any(),
                         ExternalPlayState::Error(message) => view! {
                             <p class="externalPlayError" role="alert">{message}</p>
                         }
@@ -2013,6 +2207,37 @@ mod tests {
         .is_err());
         assert!(external_load_command(&item("twitch", "1", ""), "example.org", 0.0).is_err());
         assert_eq!(ExternalPlayState::default(), ExternalPlayState::Idle);
+    }
+
+    #[test]
+    fn external_host_dispatch_and_cleanup_follow_the_wiring() {
+        // The shell's dispatch wins, the mount callback alone means
+        // the screen dispatches itself, neither means not wired.
+        assert_eq!(external_dispatch(true, true), ExternalDispatch::Shell);
+        assert_eq!(external_dispatch(true, false), ExternalDispatch::Shell);
+        assert_eq!(external_dispatch(false, true), ExternalDispatch::Bridge);
+        assert_eq!(external_dispatch(false, false), ExternalDispatch::NotWired);
+        // Unmount stops only a playback this screen requested.
+        assert_eq!(external_cleanup_commands(true), [BridgeCommand::Stop]);
+        assert!(external_cleanup_commands(false).is_empty());
+    }
+
+    #[test]
+    fn external_player_load_keeps_the_state_events_drive() {
+        let item = ExternalItem {
+            url: "https://example.com/movie.mp4".to_owned(),
+            ..Default::default()
+        };
+        let (mut player, command) = external_player_load(&item, "", 0.0).unwrap();
+        assert!(matches!(command, BridgeCommand::LoadExternal { .. }));
+        assert_eq!(player.state, PlayerState::Loading);
+        // The bridge confirming playback is what moves the status,
+        // and the toggle then pauses through the same player.
+        player.apply_event(crate::player::BridgeEvent::Playing);
+        assert_eq!(player.state, PlayerState::Playing);
+        assert_eq!(player.toggle(), [BridgeCommand::Pause]);
+        assert_eq!(player.stop(), [BridgeCommand::Stop]);
+        assert_eq!(player.state, PlayerState::Idle);
     }
 
     #[test]

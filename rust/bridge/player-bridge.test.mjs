@@ -19,7 +19,8 @@ import {
   createSabrSchemePlugin, parseSabrUmpResponse,
   browserGate, cancelPoTokenRemint, discardAttestation, emitEvent, mintFromAttestation,
   mintPoToken, onEvent, poTokenValidForSecs, schedulePoTokenRemint, send,
-  setSabrUmpRequest, setupSabr
+  setSabrUmpRequest, setupSabr,
+  mountExternalMedia, unmountExternalMedia, getExternalMount
 } from './player-bridge.js'
 
 function mockLibrary({ poHook, createError, basicInfoError } = {}) {
@@ -316,9 +317,22 @@ function mockShaka({ loadError, attachError, engineError } = {}) {
     async addTextTrackAsync(url, language) { return { id: 13, language, label: url } }
     getConfiguration() { return {} }
     getStats() { return {} }
+    getLoadMode() { return 3 }
+    isEnded() { return false }
+    getBufferedInfo() {
+      return {
+        total: [{ start: 0, end: 50 }], audio: [{ start: 0, end: Infinity }],
+        video: [], text: []
+      }
+    }
+    async addThumbnailsTrack(url, mimeType) {
+      calls.thumbnails = [url, mimeType]
+      return { id: 21 }
+    }
     retryStreaming() {}
     goToLive() {}
   }
+  Player.LoadMode = { DESTROYED: 0, NOT_LOADED: 1, MEDIA_SOURCE: 2, SRC_EQUALS: 3 }
   const shaka = {
     Player,
     polyfill: { installAll() {} },
@@ -2304,4 +2318,253 @@ test('loadExternal: cleanup on next load, unload, destroy; failed load clears', 
     assert.equal(player.getState().external, null)
     await player.destroy()
   })
+})
+
+// External route host mount against the mock Shaka + a fake DOM:
+// mountExternalMedia puts a <video> (direct) or <iframe> (embed) in
+// the container, attaches the player so send() drives it, emits
+// external:mounted only after the load resolves (embed: loaded
+// false until the iframe load event, never a playback claim), and
+// unmount destroys/detaches/removes exactly once. A bad request
+// leaves the current mount untouched; a failed load leaves no dead
+// element behind. No real external stream is fetched here.
+function fakeContainer() {
+  const container = {
+    children: [],
+    replaceChildren(...children) { container.children = children },
+    ownerDocument: null
+  }
+  const document = {
+    createElement(tag) {
+      if (tag === 'video') {
+        const video = fakeVideo()
+        video.tagName = 'VIDEO'
+        video.remove = () => {
+          container.children = container.children.filter(child => child !== video)
+        }
+        return video
+      }
+      const element = new EventTarget()
+      element.tagName = tag.toUpperCase()
+      element.remove = () => {
+        container.children = container.children.filter(child => child !== element)
+      }
+      return element
+    }
+  }
+  container.ownerDocument = document
+  return { container, document }
+}
+
+test('mountExternalMedia: direct mount, send() drives it, unmount cleans up', async () => {
+  const { shaka, calls } = mockShaka()
+  const { container } = fakeContainer()
+  const events = []
+  globalThis.shaka = shaka
+  try {
+    assert.equal(getExternalMount(), null)
+    assert.equal(await unmountExternalMedia(), false)
+    const mounted = await mountExternalMedia({
+      container, shakaUrl: SHAKA_URL,
+      url: 'https://cdn.example.invalid/movie.mp4?sig=x', autoplay: true,
+      onEvent: (type, detail) => events.push([type, detail])
+    })
+    assert.deepEqual(mounted,
+      { kind: 'direct', mimeType: 'video/mp4', autoplayBlocked: false })
+    assert.deepEqual(getExternalMount(), { kind: 'direct', mimeType: 'video/mp4' })
+    assert.equal(container.children.length, 1)
+    assert.equal(container.children[0].tagName, 'VIDEO')
+    assert.equal(container.children[0].controls, true)
+    assert.equal(container.children[0].paused, false)
+    // Mounted only after the load, and no signed URL in the event.
+    assert.deepEqual(events.at(-1), ['external:mounted',
+      { kind: 'direct', mimeType: 'video/mp4', autoplayBlocked: false }])
+    // The attached player is the one send() routes to.
+    await send('{"type":"pause"}')
+    assert.equal(container.children[0].paused, true)
+    // A bad replacement request leaves this mount playing.
+    await rejectsWithCode(mountExternalMedia({
+      container, shakaUrl: SHAKA_URL, url: 'https://www.twitch.tv/somechannel'
+    }), 'player/external-unsupported')
+    assert.deepEqual(getExternalMount(), { kind: 'direct', mimeType: 'video/mp4' })
+    assert.equal(container.children.length, 1)
+    // Unmount: destroy once, detach, element gone, event once.
+    assert.equal(await unmountExternalMedia(), true)
+    assert.equal(await unmountExternalMedia(), false)
+    assert.equal(calls.destroyCount, 1)
+    assert.equal(container.children.length, 0)
+    assert.equal(getExternalMount(), null)
+    assert.deepEqual(events.filter(([type]) => type === 'external:unmounted'),
+      [['external:unmounted', { kind: 'direct', mimeType: 'video/mp4' }]])
+    await rejectsWithCode(send('{"type":"play"}'), 'bridge/no-player')
+  } finally {
+    await unmountExternalMedia()
+    attachPlayer(null)
+    delete globalThis.shaka
+  }
+})
+
+test('mountExternalMedia: embed iframes honestly, replace and send() mount', async () => {
+  const { shaka, calls } = mockShaka()
+  const { container, document } = fakeContainer()
+  const events = []
+  globalThis.shaka = shaka
+  globalThis.document = { getElementById: id =>
+    id === 'external-media-bridge' ? container : null }
+  try {
+    const mounted = await mountExternalMedia({
+      container, url: 'https://player.example.invalid/embed/1',
+      embed: true, title: 'External player',
+      onEvent: (type, detail) => events.push([type, detail])
+    })
+    assert.deepEqual(mounted, { kind: 'embed', mimeType: null, autoplayBlocked: false })
+    const iframe = container.children[0]
+    assert.equal(iframe.tagName, 'IFRAME')
+    assert.equal(iframe.src, 'https://player.example.invalid/embed/1')
+    assert.equal(iframe.title, 'External player')
+    assert.equal(iframe.allowFullscreen, true)
+    // Mounted is not loaded, and loaded is not playing.
+    assert.deepEqual(events.at(-1), ['external:mounted',
+      { kind: 'embed', mimeType: null, loaded: false }])
+    iframe.dispatchEvent(new Event('load'))
+    assert.deepEqual(events.at(-1), ['external:embed-loaded',
+      { kind: 'embed', mimeType: null }])
+    // No player attaches for an embed: send() says so, unmount works.
+    await rejectsWithCode(send('{"type":"play"}'), 'bridge/no-player')
+    assert.equal(await send('{"type":"unmountExternal"}'), true)
+    assert.equal(container.children.length, 0)
+    iframe.dispatchEvent(new Event('load'))
+    assert.equal(events.filter(([type]) => type === 'external:embed-loaded').length, 1)
+    // Non-http(s) embed is unsupported, container untouched.
+    await rejectsWithCode(mountExternalMedia({
+      container, url: 'javascript:alert(1)', embed: true
+    }), 'player/external-unsupported')
+    assert.equal(container.children.length, 0)
+    // The Rust JSON path: mountExternal into #external-media-bridge,
+    // then a direct remount replaces the embed (and vice versa).
+    assert.deepEqual(await send(JSON.stringify({
+      type: 'mountExternal', url: 'https://cdn.example.invalid/live.m3u8',
+      shakaUrl: SHAKA_URL, autoplay: true
+    })), { kind: 'direct', mimeType: 'application/x-mpegurl', autoplayBlocked: false })
+    assert.equal(container.children[0].tagName, 'VIDEO')
+    await mountExternalMedia({
+      container, url: 'https://player.example.invalid/embed/2', kind: 'embed'
+    })
+    assert.equal(container.children[0].tagName, 'IFRAME')
+    assert.equal(calls.destroyCount, 1)
+    await rejectsWithCode(
+      send('{"type":"mountExternal","url":"https://x.invalid/a.mp4","containerId":"nope"}'),
+      'bridge/invalid-argument')
+    assert.equal(document.createElement('video').tagName, 'VIDEO')
+  } finally {
+    await unmountExternalMedia()
+    attachPlayer(null)
+    delete globalThis.shaka
+    delete globalThis.document
+  }
+})
+
+test('mountExternalMedia: failed load and autoplay block are honest', async () => {
+  const { container } = fakeContainer()
+  const events = []
+  globalThis.shaka = mockShaka({ loadError: new Error('HTTP 403') }).shaka
+  try {
+    await rejectsWithCode(mountExternalMedia({
+      container, shakaUrl: SHAKA_URL,
+      url: 'https://cdn.example.invalid/movie.mp4',
+      onEvent: (type, detail) => events.push([type, detail])
+    }), 'player/operation-failed')
+    // No dead element, no mount, no attached player, coded event.
+    assert.equal(container.children.length, 0)
+    assert.equal(getExternalMount(), null)
+    await rejectsWithCode(send('{"type":"play"}'), 'bridge/no-player')
+    assert.equal(events.at(-1)[0], 'external:error')
+    assert.equal(events.at(-1)[1].error.code, 'player/operation-failed')
+    assert.equal(events.some(([type]) => type === 'external:mounted'), false)
+  } finally {
+    await unmountExternalMedia()
+    attachPlayer(null)
+    delete globalThis.shaka
+  }
+
+  // Autoplay refused: mount still succeeds, blocked is reported,
+  // and the video stays paused instead of claiming playback.
+  const { shaka } = mockShaka()
+  globalThis.shaka = shaka
+  try {
+    const { container: container2, document } = fakeContainer()
+    const originalCreate = document.createElement
+    document.createElement = tag => {
+      const element = originalCreate(tag)
+      if (tag === 'video') {
+        element.play = async () => { throw new Error('NotAllowedError') }
+      }
+      return element
+    }
+    const events2 = []
+    const mounted = await mountExternalMedia({
+      container: container2, shakaUrl: SHAKA_URL, autoplay: true,
+      url: 'https://cdn.example.invalid/movie.mp4',
+      onEvent: (type, detail) => events2.push([type, detail])
+    })
+    assert.equal(mounted.autoplayBlocked, true)
+    assert.equal(container2.children[0].paused, true)
+    assert.deepEqual(events2.map(([type]) => type),
+      ['external:autoplay-blocked', 'external:mounted'])
+    await unmountExternalMedia()
+  } finally {
+    await unmountExternalMedia()
+    attachPlayer(null)
+    delete globalThis.shaka
+  }
+  await withMockPlayer({}, async ({ player, calls }) => {
+    assert.equal(player.getLoadMode(), 'SRC_EQUALS')
+    assert.equal(player.isEnded(), false)
+    assert.deepEqual(player.getBufferedInfo(), {
+      total: [{ start: 0, end: 50 }], audio: [{ start: 0, end: null }],
+      video: [], text: []
+    })
+    const state = player.getState()
+    assert.equal(state.loadMode, 'SRC_EQUALS')
+    assert.equal(state.isEnded, false)
+    assert.deepEqual(JSON.parse(JSON.stringify(state)), state)
+    assert.deepEqual(await player.addThumbnailsTrack('https://example.invalid/sb.vtt'),
+      { id: 21 })
+    assert.deepEqual(calls.thumbnails, ['https://example.invalid/sb.vtt', 'text/vtt'])
+    await rejectsWithCode(player.addThumbnailsTrack(''), 'player/invalid-argument')
+    await player.destroy()
+    assert.equal(player.getState().loadMode, 'SRC_EQUALS')
+  })
+  assert.equal(OpenTubeXBridge.mountExternalMedia, mountExternalMedia)
+  assert.equal(OpenTubeXBridge.unmountExternalMedia, unmountExternalMedia)
+  assert.equal(OpenTubeXBridge.getExternalMount, getExternalMount)
+})
+
+test('mountExternalMedia: unmount during load wins, mount rejects', async () => {
+  const { shaka, calls } = mockShaka()
+  const { container } = fakeContainer()
+  let releaseLoad
+  shaka.Player.prototype.load = () =>
+    new Promise(resolve => { releaseLoad = resolve })
+  globalThis.shaka = shaka
+  try {
+    const mounting = mountExternalMedia({
+      container, shakaUrl: SHAKA_URL,
+      url: 'https://cdn.example.invalid/movie.mp4'
+    })
+    // Let createPlayer finish and the load start, then leave route.
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(container.children.length, 1)
+    assert.equal(await unmountExternalMedia(), true)
+    releaseLoad()
+    await rejectsWithCode(mounting, 'player/operation-failed')
+    assert.equal(container.children.length, 0)
+    assert.equal(getExternalMount(), null)
+    assert.equal(calls.destroyCount, 1)
+    await rejectsWithCode(send('{"type":"play"}'), 'bridge/no-player')
+  } finally {
+    await unmountExternalMedia()
+    attachPlayer(null)
+    delete globalThis.shaka
+  }
 })

@@ -53,11 +53,16 @@
 //! shows Settings and `#/about` / `#/downloads` are kept as their
 //! own destinations before parsing. Downloads reads the shell's
 //! `ytDlpDownloads` map from the settings carrier; cancel/stop,
-//! pause, resume, and file removal go to the shell's
-//! `download_cancel`/`download_pause`/`download_resume`/
-//! `download_remove` commands when running in Tauri, clearing a
-//! row edits the carrier list, and retry/queue actions have no
-//! shell command yet and say so instead of pretending. Watch
+//! pause, and resume go to the shell's `ytdlp_download_cancel`/
+//! `ytdlp_download_pause`/`ytdlp_download_resume` commands when
+//! running in Tauri (the rows are yt-dlp records, so the native
+//! `download_*` registry is never touched with their ids), retry
+//! and retry-all restart a row through `ytdlp_download_start`
+//! from its `retryPayload` like Downloads.vue, pause-all and
+//! resume-all fan out to the per-row commands, and clearing a
+//! row edits the carrier list. Move, log, open, queue, and file
+//! removal have no shell command yet and say so instead of
+//! pretending. Watch
 //! fetches DeArrow branding and SponsorBlock segments from the
 //! app (see `sponsor_fetch`) and merges them into the watch info
 //! the player starts with. The watch screen shows the cast menu
@@ -1415,19 +1420,379 @@ fn cast_states_from_data(data: &AppData) -> Vec<CastProtocolState> {
 }
 
 /// The shell command a download row action maps to, when the Tauri
-/// shell has one (`download_cancel`/`download_pause`/
-/// `download_resume`/`download_remove`); retry and queue moves
-/// have no shell command yet, so they return `None` and the
-/// caller says so.
+/// shell has one. The rows are yt-dlp records (`ytDlpDownloads`),
+/// so they map to the `ytdlp_download_*` commands, never the
+/// native `download_*` registry whose ids are a different space.
+/// Retry restarts through `download_retry_args`; move, log, open,
+/// queue, and file removal have no shell command yet, so they
+/// return `None` and the caller says so.
 fn download_shell_command(action: &str, id: i64) -> Option<(&'static str, Value)> {
     match action {
-        "cancel" | "stop" if id > 0 => Some(("download_cancel", json!({ "id": id }))),
-        "pause" if id > 0 => Some(("download_pause", json!({ "id": id }))),
-        "resume" if id > 0 => Some(("download_resume", json!({ "id": id }))),
-        "remove-file" if id > 0 => {
-            Some(("download_remove", json!({ "id": id, "deleteFile": true })))
-        }
+        "cancel" | "stop" if id > 0 => Some(("ytdlp_download_cancel", json!({ "id": id }))),
+        "pause" if id > 0 => Some(("ytdlp_download_pause", json!({ "id": id }))),
+        "resume" if id > 0 => Some(("ytdlp_download_resume", json!({ "id": id }))),
         _ => None,
+    }
+}
+
+/// One `ytDlpDownloads` carrier row by id (map keyed by id, or
+/// array of rows), the same shapes `apply_download_list_action`
+/// edits.
+fn download_carrier_row(data: &AppData, id: i64) -> Option<&Value> {
+    match data.setting("ytDlpDownloads")? {
+        Value::Object(map) => map
+            .iter()
+            .find(|(key, row)| {
+                row.get("id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_else(|| key.parse().unwrap_or(0))
+                    == id
+            })
+            .map(|(_, row)| row),
+        Value::Array(rows) => rows
+            .iter()
+            .find(|row| row.get("id").and_then(Value::as_i64) == Some(id)),
+        _ => None,
+    }
+}
+
+/// Splits a custom argument string the way a shell would
+/// (`splitArguments` in the JavaScript): whitespace separates,
+/// quotes group and are removed, a backslash escapes the next
+/// character outside single quotes.
+fn split_custom_args(args: &str) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    let mut chars = args.chars();
+    while let Some(character) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if character == '\'' {
+                    quote = None;
+                } else {
+                    current.push(character);
+                }
+            }
+            Some(_) => match character {
+                '"' => quote = None,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                _ => current.push(character),
+            },
+            None => match character {
+                '\'' | '"' => {
+                    quote = Some(character);
+                    started = true;
+                }
+                '\\' => {
+                    started = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                character if character.is_whitespace() => {
+                    if started {
+                        arguments.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                }
+                _ => {
+                    started = true;
+                    current.push(character);
+                }
+            },
+        }
+    }
+    if started {
+        arguments.push(current);
+    }
+    arguments
+}
+
+/// `ytdlp_download_start` arguments restarting one carrier row,
+/// from its `retryPayload` when it has one and from the row
+/// itself otherwise, like `retryDownload` in Downloads.vue. The
+/// shell takes exactly one target (external URL, local playlist
+/// video ids, remote playlist, or one video), so the payload's
+/// other identity fields are dropped instead of sent along to be
+/// rejected. Quality and format the shell would reject are
+/// omitted rather than failing the whole retry. `None` means the
+/// row has nothing to restart.
+fn download_retry_args(data: &AppData, id: i64) -> Option<Value> {
+    let row = download_carrier_row(data, id)?;
+    let payload = row.get("retryPayload").filter(|value| value.is_object());
+    let source = payload.unwrap_or(row);
+    let text = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let mode = text(source, "mode")
+        .or_else(|| text(row, "mode"))
+        .filter(|mode| matches!(mode.as_str(), "video" | "audio" | "subtitles" | "custom"))
+        .unwrap_or_else(|| "video".to_owned());
+    let mut args = json!({
+        "executable": null,
+        "binarySource": null,
+        "videoId": null,
+        "externalUrl": null,
+        "playlistId": null,
+        "videoIds": null,
+        "playlistIndexes": null,
+        "playlistTitle": null,
+        "videoCount": null,
+        "mode": mode,
+        "quality": null,
+        "format": null,
+        "customArgs": null,
+        "cookiesFile": null,
+        "cookiesBrowser": null,
+        "cookiesBrowserProfile": null,
+    });
+    let video_ids: Vec<String> = source
+        .get("videoIds")
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let playlist_id = text(source, "playlistId").or_else(|| text(row, "playlistId"));
+    // Downloads.vue's fallback payload marks any row with a
+    // playlist id as a playlist retry; a real payload says so
+    // itself through `isPlaylist`.
+    let is_playlist = source
+        .get("isPlaylist")
+        .and_then(Value::as_bool)
+        .unwrap_or(payload.is_none() && playlist_id.is_some());
+    if let Some(external_url) = text(source, "externalUrl") {
+        args["externalUrl"] = json!(external_url);
+    } else if !video_ids.is_empty() {
+        let indexes: Vec<i64> = source
+            .get("playlistIndexes")
+            .and_then(Value::as_array)
+            .map(|indexes| indexes.iter().filter_map(Value::as_i64).collect())
+            .unwrap_or_default();
+        if indexes.len() == video_ids.len() && indexes.iter().all(|index| *index > 0) {
+            args["playlistIndexes"] = json!(indexes);
+        }
+        args["playlistTitle"] = json!(text(source, "title").or_else(|| text(row, "title")));
+        args["videoIds"] = json!(video_ids);
+    } else if is_playlist && playlist_id.is_some() {
+        args["playlistId"] = json!(playlist_id);
+    } else if let Some(video_id) = text(source, "videoId").or_else(|| text(row, "videoId")) {
+        args["videoId"] = json!(video_id);
+    } else if playlist_id.is_some() {
+        args["playlistId"] = json!(playlist_id);
+    } else {
+        return None;
+    }
+    if let Some(count) = source
+        .get("videoCount")
+        .and_then(Value::as_i64)
+        .filter(|count| *count > 0)
+    {
+        args["videoCount"] = json!(count);
+    }
+    if let Some(quality) = text(source, "quality").filter(|quality| {
+        (3..=4).contains(&quality.len()) && quality.bytes().all(|byte| byte.is_ascii_digit())
+    }) {
+        args["quality"] = json!(quality);
+    }
+    let format = match mode.as_str() {
+        "audio" => text(source, "audioFormat")
+            .filter(|format| matches!(format.as_str(), "mp3" | "m4a" | "opus" | "flac")),
+        "video" => text(source, "videoFormat")
+            .filter(|format| matches!(format.as_str(), "mp4" | "mkv" | "webm")),
+        _ => None,
+    };
+    if let Some(format) = format {
+        args["format"] = json!(format);
+    }
+    let custom_args = match source.get("customArgs") {
+        Some(Value::String(text)) => split_custom_args(text),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if !custom_args.is_empty() {
+        args["customArgs"] = json!(custom_args);
+    }
+    Some(args)
+}
+
+/// Points a carrier row at the download the shell just started
+/// for its retry: the row keeps its title and retry payload, but
+/// its id and status become the running download's, so pause and
+/// cancel reach the new job instead of the failed one.
+fn apply_download_retry_started(data: &mut AppData, id: i64, new_id: i64) -> bool {
+    let Some(carrier) = data.settings.get_mut("ytDlpDownloads") else {
+        return false;
+    };
+    match carrier {
+        Value::Object(map) => {
+            let Some(key) = map
+                .iter()
+                .find(|(key, row)| {
+                    row.get("id")
+                        .and_then(Value::as_i64)
+                        .unwrap_or_else(|| key.parse().unwrap_or(0))
+                        == id
+                })
+                .map(|(key, _)| key.clone())
+            else {
+                return false;
+            };
+            let Some(mut row) = map.remove(&key) else {
+                return false;
+            };
+            if let Value::Object(fields) = &mut row {
+                fields.insert("id".to_owned(), json!(new_id));
+                fields.insert("status".to_owned(), json!("downloading"));
+            }
+            map.insert(new_id.to_string(), row);
+            true
+        }
+        Value::Array(rows) => match rows
+            .iter_mut()
+            .find(|row| row.get("id").and_then(Value::as_i64) == Some(id))
+        {
+            Some(Value::Object(fields)) => {
+                fields.insert("id".to_owned(), json!(new_id));
+                fields.insert("status".to_owned(), json!("downloading"));
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Row ids a bulk download action fans out to, matching the
+/// queue actions in the JavaScript: pause-all skips live
+/// recordings, retry-all takes failed rows only.
+fn download_bulk_targets(downloads: &[Download], action: &str) -> Vec<i64> {
+    downloads
+        .iter()
+        .filter(|download| download.id > 0)
+        .filter(|download| match action {
+            "pause-all" => {
+                matches!(
+                    download.status.as_str(),
+                    "queued" | "preparing" | "downloading" | "processing"
+                ) && !download.live
+            }
+            "resume-all" => matches!(download.status.as_str(), "paused" | "pausing"),
+            "retry-all" => download.status == "failed",
+            _ => false,
+        })
+        .map(|download| download.id)
+        .collect()
+}
+
+/// Restarts one download row through the shell and points the
+/// carrier row at the new job when the shell confirms it started.
+fn start_download_retry(data: RwSignal<AppData>, notice: RwSignal<String>, id: i64) {
+    let Some(args) = data.with_untracked(|data| download_retry_args(data, id)) else {
+        notice.set("This download has nothing to retry.".to_owned());
+        return;
+    };
+    notice.set("Asking the shell…".to_owned());
+    invoke_shell(
+        "ytdlp_download_start",
+        args,
+        Box::new(move |reply| match reply {
+            Ok(reply) => match reply.get("id").and_then(Value::as_i64).filter(|id| *id > 0) {
+                Some(new_id) => {
+                    data.update(|data| {
+                        apply_download_retry_started(data, id, new_id);
+                    });
+                    notice.set("Retry started.".to_owned());
+                }
+                None => notice.set("The shell did not start the retry.".to_owned()),
+            },
+            Err(message) => notice.set(message),
+        }),
+    );
+}
+
+/// Fans one bulk pause/resume out to the per-row shell commands
+/// and reports how many rows the shell confirmed, once every
+/// reply is in.
+fn run_download_bulk(
+    data: RwSignal<AppData>,
+    notice: RwSignal<String>,
+    action: &str,
+    targets: Vec<i64>,
+) {
+    let (row_action, status, verb) = match action {
+        "pause-all" => ("pause", "paused", "paused"),
+        _ => ("resume", "downloading", "resumed"),
+    };
+    if targets.is_empty() {
+        notice.set(format!("Nothing to {row_action}."));
+        return;
+    }
+    let jobs: Vec<(i64, &'static str, Value)> = targets
+        .into_iter()
+        .filter_map(|id| {
+            download_shell_command(row_action, id).map(|(command, args)| (id, command, args))
+        })
+        .collect();
+    let total = jobs.len();
+    notice.set(format!(
+        "Asking the shell to {row_action} {total} downloads…"
+    ));
+    // (replies in, confirmed, last error)
+    let progress = std::rc::Rc::new(std::cell::RefCell::new((0usize, 0usize, None::<String>)));
+    for (id, command, args) in jobs {
+        let progress = std::rc::Rc::clone(&progress);
+        invoke_shell(
+            command,
+            args,
+            Box::new(move |reply| {
+                let confirmed = match &reply {
+                    Ok(Value::Bool(confirmed)) => *confirmed,
+                    Ok(_) => true,
+                    Err(_) => false,
+                };
+                if confirmed {
+                    data.update(|data| {
+                        apply_download_list_action(data, id, status);
+                    });
+                }
+                let mut progress = progress.borrow_mut();
+                progress.0 += 1;
+                if confirmed {
+                    progress.1 += 1;
+                }
+                if let Err(message) = reply {
+                    progress.2 = Some(message);
+                }
+                if progress.0 == total {
+                    let mut message = format!("{} of {total} downloads {verb}.", progress.1);
+                    if let Some(error) = &progress.2 {
+                        message.push_str(&format!(" Last error: {error}"));
+                    }
+                    notice.set(message);
+                }
+            }),
+        );
     }
 }
 
@@ -1913,6 +2278,17 @@ fn player_bridge_callback() -> Callback<String> {
     Callback::new(mount_player_bridge)
 }
 
+fn unmount_player_bridge(video_id: String) {
+    #[cfg(target_arch = "wasm32")]
+    bridge_mount::unmount(video_id);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = video_id;
+}
+
+fn player_unmount_callback() -> Callback<String> {
+    Callback::new(unmount_player_bridge)
+}
+
 /// WASM side of [`mount_player_bridge`]; see its doc. All DOM and
 /// bridge access goes through `Reflect`, like the rest of this file,
 /// because the `web-sys` features for `Document` are not enabled.
@@ -2044,6 +2420,19 @@ mod bridge_mount {
                 );
             }),
         );
+    }
+
+    pub fn unmount(_video_id: String) {
+        if let Some(previous) = PLAYER.with(|slot| slot.borrow_mut().take()) {
+            let _ = promise::call(&previous, "destroy", &[]);
+        }
+        QUEUE.with(|queue| queue.borrow_mut().clear());
+        HANDLER.with(|slot| *slot.borrow_mut() = None);
+        if let Some(window) = window() {
+            if let Some(container) = container(&window) {
+                let _ = promise::call(&container, "replaceChildren", &[]);
+            }
+        }
     }
 
     fn start_player(window: JsValue, bridge: JsValue, video_id: String) {
@@ -2905,6 +3294,8 @@ fn external_view(
                         item=item
                         start_seconds=start_seconds
                         parent_host=window_hostname()
+                        on_player_bridge=player_bridge_callback()
+                        on_player_unmount=player_unmount_callback()
                         on_play=Callback::new(|command: crate::player::BridgeCommand| {
                             #[cfg(target_arch = "wasm32")]
                             crate::player::bridge::dispatch(&command);
@@ -4617,6 +5008,7 @@ fn render_destination(
                             "That download is no longer in the list.".to_owned()
                         });
                     }
+                    "retry" => start_download_retry(data, notice, id),
                     _ => match download_shell_command(&action, id) {
                         Some((command, args)) => {
                             notice.set("Asking the shell…".to_owned());
@@ -4624,8 +5016,8 @@ fn render_destination(
                                 command,
                                 args,
                                 Box::new(move |reply| match reply {
-                                    // download_cancel replies bool; pause/
-                                    // resume/remove reply a snapshot object.
+                                    // The ytdlp_download_* controls reply
+                                    // whether a running download matched.
                                     Ok(Value::Bool(false)) => notice.set(
                                         "The shell has no running download with \
                                          that id."
@@ -4635,7 +5027,6 @@ fn render_destination(
                                         let status = match action.as_str() {
                                             "pause" => "paused",
                                             "resume" => "downloading",
-                                            "remove-file" => "clear",
                                             _ => "cancelled",
                                         };
                                         data.update(|data| {
@@ -4647,7 +5038,7 @@ fn render_destination(
                                 }),
                             );
                         }
-                        // Retry/move/log/queue/open: no shell
+                        // Move/log/queue/open/remove-file: no shell
                         // command yet.
                         None => {
                             notice.set(format!("\"{action}\" is not available in this shell yet."))
@@ -4655,20 +5046,37 @@ fn render_destination(
                     },
                 }
             });
-            let on_bulk = Callback::new(move |action: String| {
-                if action == "clear-failed" {
+            let bulk_rows = downloads.clone();
+            let on_bulk = Callback::new(move |action: String| match action.as_str() {
+                "clear-failed" => {
                     let mut changed = false;
                     data.update(|data| {
                         changed = apply_download_list_action(data, 0, "clear-failed");
                     });
                     notice.set(if changed {
                         "Cleared failed, canceled, skipped, and missing \
-                         downloads."
+                             downloads."
                             .to_owned()
                     } else {
                         "Nothing to clear.".to_owned()
                     });
-                } else {
+                }
+                "pause-all" | "resume-all" => {
+                    let targets = download_bulk_targets(&bulk_rows, &action);
+                    run_download_bulk(data, notice, &action, targets);
+                }
+                "retry-all" => {
+                    let targets = download_bulk_targets(&bulk_rows, &action);
+                    if targets.is_empty() {
+                        notice.set("Nothing to retry.".to_owned());
+                    } else {
+                        notice.set(format!("Retrying {} downloads…", targets.len()));
+                        for id in targets {
+                            start_download_retry(data, notice, id);
+                        }
+                    }
+                }
+                _ => {
                     notice.set(format!("\"{action}\" is not available in this shell yet."));
                 }
             });
@@ -7158,27 +7566,25 @@ mod tests {
 
     #[test]
     fn download_actions_map_to_shell_or_list_only() {
+        // Rows are yt-dlp records: their ids go to the ytdlp
+        // commands, never the native download registry.
         assert_eq!(
             download_shell_command("cancel", 7),
-            Some(("download_cancel", json!({ "id": 7 })))
+            Some(("ytdlp_download_cancel", json!({ "id": 7 })))
         );
         assert_eq!(
             download_shell_command("stop", 7).map(|(command, _)| command),
-            Some("download_cancel")
+            Some("ytdlp_download_cancel")
         );
         assert_eq!(
             download_shell_command("pause", 7).map(|(command, _)| command),
-            Some("download_pause")
+            Some("ytdlp_download_pause")
         );
         assert_eq!(
             download_shell_command("resume", 7).map(|(command, _)| command),
-            Some("download_resume")
+            Some("ytdlp_download_resume")
         );
-        assert_eq!(
-            download_shell_command("remove-file", 7),
-            Some(("download_remove", json!({ "id": 7, "deleteFile": true })))
-        );
-        for action in ["retry", "clear", "log"] {
+        for action in ["retry", "clear", "log", "remove-file", "move-earlier"] {
             assert_eq!(download_shell_command(action, 7), None, "{action}");
         }
         assert_eq!(download_shell_command("cancel", 0), None);
@@ -7212,6 +7618,106 @@ mod tests {
         assert!(downloads_from_data(&data).is_empty());
         assert!(!apply_download_list_action(&mut data, 2, "clear"));
         assert!(!apply_download_list_action(&mut data, 2, "pause"));
+    }
+
+    #[test]
+    fn download_retry_args_restart_from_the_retry_payload() {
+        let mut data = AppData::default();
+        data.settings.insert(
+            "ytDlpDownloads".to_owned(),
+            json!({
+                "1": {
+                    "title": "Song", "status": "failed", "videoId": "dQw4w9WgXcQ",
+                    "retryPayload": {
+                        "videoId": "dQw4w9WgXcQ", "mode": "audio",
+                        "audioFormat": "mp3", "quality": "1080",
+                        "customArgs": "--limit-rate 1M --format=\"ba/b\""
+                    }
+                },
+                "2": {
+                    "title": "Clip", "status": "cancelled",
+                    "retryPayload": {
+                        "externalUrl": "https://example.com/clip",
+                        "videoId": "dQw4w9WgXcQ", "mode": "video",
+                        "videoFormat": "avi", "quality": "best"
+                    }
+                },
+                "3": {
+                    "title": "List", "status": "failed", "mode": "video",
+                    "videoId": "dQw4w9WgXcQ", "playlistId": "PL123"
+                },
+                "4": {
+                    "title": "Picked", "status": "failed",
+                    "retryPayload": {
+                        "isPlaylist": true, "title": "Picked list",
+                        "videoIds": ["aaaaaaaaaaa", "bbbbbbbbbbb"],
+                        "playlistIndexes": [3, 5], "mode": "video"
+                    }
+                },
+                "5": { "title": "Empty", "status": "failed" }
+            }),
+        );
+        let args = download_retry_args(&data, 1).expect("audio retry");
+        assert_eq!(args["videoId"], json!("dQw4w9WgXcQ"));
+        assert_eq!(args["mode"], json!("audio"));
+        assert_eq!(args["format"], json!("mp3"));
+        assert_eq!(
+            args["customArgs"],
+            json!(["--limit-rate", "1M", "--format=ba/b"]),
+            "quoted custom arguments stay one argument"
+        );
+        // An external URL is the only target the shell accepts, and
+        // quality/format it would reject are dropped, not fatal.
+        let args = download_retry_args(&data, 2).expect("external retry");
+        assert_eq!(args["externalUrl"], json!("https://example.com/clip"));
+        assert_eq!(args["videoId"], Value::Null);
+        assert_eq!(args["quality"], Value::Null);
+        assert_eq!(args["format"], Value::Null);
+        // No payload: Downloads.vue's fallback treats a row with a
+        // playlist id as a playlist retry.
+        let args = download_retry_args(&data, 3).expect("playlist retry");
+        assert_eq!(args["playlistId"], json!("PL123"));
+        assert_eq!(args["videoId"], Value::Null);
+        let args = download_retry_args(&data, 4).expect("local playlist retry");
+        assert_eq!(args["videoIds"], json!(["aaaaaaaaaaa", "bbbbbbbbbbb"]));
+        assert_eq!(args["playlistIndexes"], json!([3, 5]));
+        assert_eq!(args["playlistTitle"], json!("Picked list"));
+        assert_eq!(download_retry_args(&data, 5), None);
+        assert_eq!(download_retry_args(&data, 99), None);
+
+        // A started retry repoints the row at the new job id.
+        assert!(apply_download_retry_started(&mut data, 1, 42));
+        let downloads = downloads_from_data(&data);
+        let retried = downloads
+            .iter()
+            .find(|download| download.id == 42)
+            .expect("row under the new id");
+        assert_eq!(retried.status, "downloading");
+        assert_eq!(retried.title, "Song");
+        assert!(!apply_download_retry_started(&mut data, 1, 43));
+    }
+
+    #[test]
+    fn download_bulk_targets_match_the_queue_actions() {
+        let row = |id: i64, status: &str, live: bool| Download {
+            id,
+            status: status.to_owned(),
+            live,
+            ..Default::default()
+        };
+        let downloads = vec![
+            row(1, "downloading", false),
+            row(2, "downloading", true),
+            row(3, "queued", false),
+            row(4, "paused", false),
+            row(5, "failed", false),
+            row(6, "cancelled", false),
+            row(0, "failed", false),
+        ];
+        assert_eq!(download_bulk_targets(&downloads, "pause-all"), [1, 3]);
+        assert_eq!(download_bulk_targets(&downloads, "resume-all"), [4]);
+        assert_eq!(download_bulk_targets(&downloads, "retry-all"), [5]);
+        assert!(download_bulk_targets(&downloads, "clear-failed").is_empty());
     }
 
     #[test]

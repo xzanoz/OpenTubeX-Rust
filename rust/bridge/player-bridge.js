@@ -2087,6 +2087,55 @@ async function createPlayerOnce(options, forget) {
     setLoop: loop => { video.loop = loop },
     retryStreaming: () => player.retryStreaming(),
     goToLive: () => player.goToLive(),
+    // Audit vs FtShakaVideoPlayer.vue: these four were the Shaka
+    // calls the original makes that the bridge did not expose.
+    // getLoadMode decides native vs Shaka captions (SRC_EQUALS is
+    // the progressive/external path); the enum value is reported by
+    // name so Rust never hard-codes Shaka's numbering, null when
+    // the build has no such call. getBufferedInfo feeds the stats
+    // overlay; ranges are sanitized like bufferedView.
+    getLoadMode() {
+      if (typeof player.getLoadMode !== 'function') return null
+      let mode
+      try { mode = player.getLoadMode() } catch { return null }
+      const names = shaka.Player?.LoadMode ?? {}
+      return Object.keys(names).find(name => names[name] === mode) ?? mode ?? null
+    },
+    isEnded() {
+      try {
+        return typeof player.isEnded === 'function' ? !!player.isEnded() : null
+      } catch { return null }
+    },
+    getBufferedInfo() {
+      if (typeof player.getBufferedInfo !== 'function') return null
+      let info
+      try { info = player.getBufferedInfo() ?? {} } catch { return null }
+      const ranges = list => (Array.isArray(list) ? list : []).map(range => ({
+        start: Number.isFinite(range?.start) ? range.start : null,
+        end: Number.isFinite(range?.end) ? range.end : null
+      }))
+      return {
+        total: ranges(info.total), audio: ranges(info.audio),
+        video: ranges(info.video), text: ranges(info.text)
+      }
+    },
+    /** Storyboard thumbnails track (addThumbnailsTrack in the app). */
+    async addThumbnailsTrack(url, mimeType = 'text/vtt') {
+      requireNonEmptyString(url, 'url', 'player/invalid-argument')
+      requireNonEmptyString(mimeType, 'mimeType', 'player/invalid-argument')
+      assertAlive()
+      if (typeof player.addThumbnailsTrack !== 'function') {
+        throw bridgeFail('player/operation-failed',
+          'This shaka build has no addThumbnailsTrack')
+      }
+      try {
+        return await player.addThumbnailsTrack(url, mimeType)
+      } catch (error) {
+        if (error instanceof BridgeError) throw error
+        throw bridgeFail('player/operation-failed',
+          'Shaka addThumbnailsTrack failed', error)
+      }
+    },
 
     /**
      * Snapshot of everything the renderer read off player + video
@@ -2121,6 +2170,9 @@ async function createPlayerOnce(options, forget) {
         // loaded, null for YouTube/SABR/plain loads and after
         // unload/destroy. No URL: external URLs are often signed.
         external: externalSource ? { ...externalSource } : null,
+        loadMode: api.getLoadMode(),
+        isEnded: api.isEnded(),
+        bufferedInfo: api.getBufferedInfo(),
         error: video.error ? errorView(video.error) : null
       }
     },
@@ -2876,6 +2928,224 @@ export function emitEvent(type, detail = {}) {
   if (eventHandler) eventHandler(JSON.stringify({ ...detail, type }))
 }
 
+// --- External route host mount (mountExternalMedia) ---
+//
+// The /external-media route has no WatchShell: nothing put a <video>
+// in a container, created the player, attached it for send(), or
+// tore it down on route leave, so loadExternal had nowhere to land
+// and an embed had no host at all. mountExternalMedia is that host,
+// on the bridge side: it validates first (a bad request leaves the
+// current mount playing, like loadExternal), replaces any previous
+// mount, then either
+//   direct: creates a <video> in the container, createPlayer on it,
+//     attachPlayer so the existing send() commands drive it, and
+//     loadExternal; or
+//   embed:  puts the other player's page in an <iframe> (http/https
+//     only). No player attaches: send() play/pause honestly reject
+//     bridge/no-player, because the bridge cannot drive that page.
+// Events are honest about what happened, never "playing" by fiat:
+// external:mounted fires only after the direct load resolved (or,
+// for embed, after the iframe is in the DOM with loaded: false;
+// external:embed-loaded follows the iframe load event, which still
+// does not claim playback), external:autoplay-blocked when the
+// browser refused autoplay (the mount itself succeeded),
+// external:error with the coded failure, external:unmounted once
+// per teardown. Player/video events go to options.onEvent, or to
+// the emitEvent JSON sink when no onEvent was given. No URL is kept
+// in state or events: external URLs are often signed.
+// unmountExternalMedia() is idempotent, destroys the player,
+// detaches it only if it is still the attached one, and removes
+// the element. A mount superseded by a newer mount/unmount while
+// it was still loading tears itself down and rejects
+// player/operation-failed instead of stealing the container back.
+let externalMount = null
+let externalMountGeneration = 0
+
+/** Plain { kind, mimeType } of the current external mount, or null. */
+export function getExternalMount() {
+  return externalMount
+    ? { kind: externalMount.kind, mimeType: externalMount.mimeType }
+    : null
+}
+
+async function teardownExternalMount(mount, { notifyUnmounted = true } = {}) {
+  if (!mount || mount.tornDown) return false
+  mount.tornDown = true
+  if (externalMount === mount) externalMount = null
+  if (mount.onEmbedLoad) {
+    mount.element?.removeEventListener?.('load', mount.onEmbedLoad)
+  }
+  let destroyError = null
+  if (mount.player) {
+    if (attachedPlayer === mount.player) attachedPlayer = null
+    try { await mount.player.destroy() } catch (error) { destroyError = error }
+  }
+  try { mount.element?.remove?.() } catch { /* already out of the DOM */ }
+  if (destroyError) {
+    mount.notify('external:error', {
+      kind: mount.kind, mimeType: mount.mimeType,
+      error: { code: destroyError.code ?? null, message: String(destroyError.message ?? destroyError) }
+    })
+  }
+  if (notifyUnmounted) {
+    mount.notify('external:unmounted', { kind: mount.kind, mimeType: mount.mimeType })
+  }
+  return true
+}
+
+/** Tears the external mount down; resolves false when none existed. */
+export async function unmountExternalMedia() {
+  externalMountGeneration++
+  return teardownExternalMount(externalMount)
+}
+
+/**
+ * Mounts external media into a container element for the external
+ * route. Options: { container, url, kind?, embed?, mimeType?,
+ * startTime?, autoplay?, shakaUrl?, config?, onEvent?, title?,
+ * className?, controls?, document?, requestFilter?,
+ * responseFilter?, timeupdateIntervalMs? }. shakaUrl defaults to
+ * window.OpenTubeXShakaUrl, else ./shaka-player.js, mirroring the
+ * WatchShell host in app.rs. Resolves to { kind, mimeType,
+ * autoplayBlocked }; rejects with the same BridgeError codes
+ * loadExternal uses, after removing whatever it had put in the
+ * container, so a failed mount never leaves a dead black box.
+ */
+export async function mountExternalMedia(options = {}) {
+  const {
+    container, url, kind, embed, mimeType, startTime = null,
+    autoplay = false, config, onEvent: mountOnEvent, title, className,
+    controls = true, document: docOption, requestFilter, responseFilter,
+    timeupdateIntervalMs
+  } = options ?? {}
+  const bad = message => invalidArgument(message, 'player/invalid-argument')
+  if (!container || typeof container !== 'object' ||
+      (typeof container.replaceChildren !== 'function' &&
+       typeof container.appendChild !== 'function')) {
+    throw bad('container must be a DOM element')
+  }
+  requireFunction(mountOnEvent, 'onEvent', 'player/invalid-argument')
+  requireFunction(requestFilter, 'requestFilter', 'player/invalid-argument')
+  requireFunction(responseFilter, 'responseFilter', 'player/invalid-argument')
+  if (startTime != null &&
+      (typeof startTime !== 'number' || !Number.isFinite(startTime) || startTime < 0)) {
+    throw bad('startTime must be a finite number >= 0')
+  }
+  for (const [value, name] of [[title, 'title'], [className, 'className']]) {
+    if (value != null && typeof value !== 'string') throw bad(`${name} must be a string`)
+  }
+  // Classify before touching the current mount, exactly like
+  // loadExternal: embed is mountable here (iframe), everything else
+  // goes through the same honest resolution.
+  const isEmbed = embed === true ||
+    (typeof kind === 'string' && kind.trim().toLowerCase() === 'embed')
+  let source
+  if (isEmbed) {
+    requireNonEmptyString(url, 'url', 'player/invalid-argument')
+    if (kind != null && typeof kind !== 'string') throw bad('kind must be a string')
+    let parsed = null
+    try { parsed = new URL(url) } catch { /* judged below */ }
+    if (!parsed || !['http:', 'https:'].includes(parsed.protocol)) {
+      throw externalUnsupported(
+        'external embed must be an http(s) player page to iframe')
+    }
+    source = { kind: 'embed', mimeType: null }
+  } else {
+    source = resolveExternalSource(url, { kind, embed, mimeType })
+  }
+  const doc = docOption ?? container.ownerDocument ?? globalThis.document
+  if (!doc || typeof doc.createElement !== 'function') {
+    throw bad('no document available to create the media element')
+  }
+  const shakaUrl = options.shakaUrl ??
+    openTubeXHost()?.shakaUrl ?? globalThis.OpenTubeXShakaUrl ??
+    './shaka-player.js'
+  if (!isEmbed) requireNonEmptyString(shakaUrl, 'shakaUrl', 'player/invalid-argument')
+
+  const notify = mountOnEvent
+    ? (type, detail) => { try { mountOnEvent(type, detail) } catch { /* host gone */ } }
+    : (type, detail) => emitEvent(type, detail)
+
+  await unmountExternalMedia()
+  const generation = ++externalMountGeneration
+  const mount = {
+    ...source, container, element: null, player: null,
+    notify, onEmbedLoad: null, tornDown: false
+  }
+  externalMount = mount
+  const superseded = () => generation !== externalMountGeneration || mount.tornDown
+  try {
+    const element = doc.createElement(isEmbed ? 'iframe' : 'video')
+    mount.element = element
+    element.className = className ?? (isEmbed ? 'external-embed' : 'player-video')
+    if (title) element.title = title
+    if (isEmbed) {
+      element.allow = 'autoplay; fullscreen; picture-in-picture; encrypted-media'
+      element.allowFullscreen = true
+      mount.onEmbedLoad = () => {
+        if (!mount.tornDown) notify('external:embed-loaded', { kind: 'embed', mimeType: null })
+      }
+      element.addEventListener?.('load', mount.onEmbedLoad)
+    } else if (controls) {
+      element.controls = true
+    }
+    if (typeof container.replaceChildren === 'function') {
+      container.replaceChildren(element)
+    } else {
+      container.appendChild(element)
+    }
+    if (isEmbed) {
+      // src last, after the load listener, so the event is not missed.
+      element.src = url
+      notify('external:mounted', { kind: 'embed', mimeType: null, loaded: false })
+      return { kind: 'embed', mimeType: null, autoplayBlocked: false }
+    }
+    mount.player = await createPlayer({
+      shakaUrl, video: element, config, onEvent: notify,
+      requestFilter, responseFilter, timeupdateIntervalMs
+    })
+    if (superseded()) {
+      throw bridgeFail('player/operation-failed',
+        'External mount superseded by a newer mount or unmount')
+    }
+    attachPlayer(mount.player)
+    await mount.player.loadExternal(url, { kind, embed, mimeType, startTime })
+    if (superseded()) {
+      throw bridgeFail('player/operation-failed',
+        'External mount superseded by a newer mount or unmount')
+    }
+    let autoplayBlocked = false
+    if (autoplay) {
+      try {
+        await mount.player.play()
+      } catch (error) {
+        autoplayBlocked = true
+        notify('external:autoplay-blocked', {
+          kind: source.kind, mimeType: source.mimeType,
+          error: { code: error?.code ?? null, message: String(error?.message ?? error) }
+        })
+      }
+    }
+    notify('external:mounted', {
+      kind: source.kind, mimeType: source.mimeType, autoplayBlocked
+    })
+    return { kind: source.kind, mimeType: source.mimeType, autoplayBlocked }
+  } catch (error) {
+    const wasCurrent = externalMount === mount && !mount.tornDown
+    await teardownExternalMount(mount, { notifyUnmounted: false })
+    if (wasCurrent) {
+      notify('external:error', {
+        kind: source.kind, mimeType: source.mimeType,
+        error: {
+          code: error?.code ?? null,
+          message: String(error?.message ?? error)
+        }
+      })
+    }
+    throw error
+  }
+}
+
 const bridgeInvalid = message => invalidArgument(message, 'bridge/invalid-argument')
 
 function requireFinite(value, name) {
@@ -3337,6 +3607,41 @@ export async function send(json) {
       probeSupport: command.probeSupport ?? false
     })
   }
+  // External route host mount: mountExternal needs no attached
+  // player (it creates and attaches one, or iframes an embed), and
+  // unmountExternal must work for an embed, where no player ever
+  // attaches. containerId defaults to the external route's host
+  // element; shakaUrl defaults as in mountExternalMedia.
+  if (command.type === 'mountExternal' || command.type === 'unmountExternal') {
+    if (command.type === 'unmountExternal') return unmountExternalMedia()
+    requireNonEmptyString(command.url, 'url', 'bridge/invalid-argument')
+    if (command.embed != null && typeof command.embed !== 'boolean') {
+      throw bridgeInvalid('embed must be a boolean')
+    }
+    for (const name of ['kind', 'mimeType', 'shakaUrl', 'title', 'containerId']) {
+      if (command[name] != null) {
+        requireNonEmptyString(command[name], name, 'bridge/invalid-argument')
+      }
+    }
+    if (command.startTime != null) requireFinite(command.startTime, 'startTime')
+    const containerId = command.containerId ?? 'external-media-bridge'
+    const container = globalThis.document?.getElementById?.(containerId)
+    if (!container) {
+      throw bridgeInvalid(
+        `mountExternal container #${containerId} is not in the document`)
+    }
+    return mountExternalMedia({
+      container,
+      url: command.url,
+      kind: command.kind ?? undefined,
+      embed: command.embed ?? undefined,
+      mimeType: command.mimeType ?? undefined,
+      startTime: command.startTime ?? 0,
+      autoplay: !!command.autoplay,
+      shakaUrl: command.shakaUrl ?? undefined,
+      title: command.title ?? undefined
+    })
+  }
   const player = attachedPlayer
   if (!player) throw bridgeFail('bridge/no-player', 'No player attached to the bridge')
   switch (command.type) {
@@ -3432,7 +3737,8 @@ export const OpenTubeXBridge = {
   createPlayer, createExtractor,
   mintPoToken, mintFromAttestation, poTokenValidForSecs, discardAttestation,
   schedulePoTokenRemint, cancelPoTokenRemint,
-  attachPlayer, onEvent, emitEvent, send, browserGate
+  attachPlayer, onEvent, emitEvent, send, browserGate,
+  mountExternalMedia, unmountExternalMedia, getExternalMount
 }
 
 if (typeof window !== 'undefined') window.OpenTubeXBridge = OpenTubeXBridge

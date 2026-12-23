@@ -1,39 +1,35 @@
 //! Desktop-shell parity audit: Electron `src/main` versus this Tauri
 //! shell, first audited at HEAD `67ad864`, refreshed at `b363f29`
-//! (web tabs, SABR ranges/segments, data shell) and `94ccaa8`
+//! (web tabs, SABR ranges/segments, data shell), `94ccaa8`
 //! (tray preferences, context menu, session/permission/proxy,
-//! power save), and `2a1bb36` (external routes, PO remint timers,
+//! power save), `2a1bb36` (external routes, PO remint timers,
 //! RSS ETag validators, presentation state, and registration of
-//! the power-save/background-refresh/cancel-closing commands).
+//! the power-save/background-refresh/cancel-closing commands),
+//! and `84bf502` (renderer power-save calls, deep-link plugin,
+//! proxy startup, native context menu, external media load,
+//! presentation host, per-window tray submenus).
 //!
 //! This module is documentation plus the pure decisions the wiring
 //! uses (`menu_spec`, `tauri_accelerator`, `classify_launch_args`).
 //! Nothing here calls Tauri, the OS, or the network.
 //!
-//! Headline finding, refreshed: the shell now wires the application
-//! menu, multi-window tab hosts with per-window tab-session
-//! persistence, the tray with its preferences (settings read at
-//! startup and on every write, hide-on-close/minimize honored,
-//! `tray_state`/`tray_set_visible`/`tray_toggle` registered),
-//! system notifications, and classified
-//! deep links (first launch and second instance, honoring
-//! `openDeepLinksInNewWindow`). At `2a1bb36` the power-save,
-//! background-refresh, and cancel-closing commands are registered
-//! (`lib.rs` generate_handler!), external routes fetch and render
-//! (`opentubex-web` app.rs `external_view`, screens/external.rs),
-//! PO remint timers arm in `po_token.rs`, RSS conditional-request
-//! validators live in `opentubex-net` rss.rs, and presentation
-//! state (theatre/fullscreen/PiP return layout) lives in
-//! `opentubex-web` player.rs. What remains, ranked in
-//! `NEXT_GAPS`: the renderer never invokes the newly registered
-//! commands, external media playback is not wired, the deep-link
-//! scheme is declared in tauri.conf.json but its plugin is neither
-//! a dependency nor initialized, RSS validators have no caller,
-//! and the long tail (context menu, tray media controls and
-//! selectable icons, custom schemes, session/permission/proxy). The renderer listens for
-//! `app-menu` and `deep-link`, calls `deep_link_take` on
-//! startup, and persists tab sessions, so a delivered link
-//! navigates the active tab; live Tauri delivery is unproven. SABR ranges/segments and the data shell landed in the
+//! Headline finding, refreshed at `84bf502`: the shell wires the
+//! application menu, multi-window tab hosts with per-window
+//! tab-session persistence, the tray with per-window submenus
+//! (rebuilt on signature change; Tauri replaces a tray menu on
+//! Linux too, only removal is unsupported) and its preferences,
+//! system notifications, classified deep links with the
+//! deep-link plugin initialized (macOS open-url handled), a
+//! native context menu, external media load, a presentation
+//! host, proxy settings read at startup for new windows, and
+//! renderer power-save calls on play/pause. What remains,
+//! ranked in `NEXT_GAPS`: the renderer never calls
+//! tray_set_background_refresh/tray_cancel_closing, tray media
+//! items/new-window/selectable icons, the config-created
+//! `main` window cannot take the stored proxy, RSS validators
+//! have no caller, and live-desktop proof (deep-link delivery,
+//! SABR mint/playback, presentation transitions) is missing.
+//! SABR ranges/segments and the data shell landed in the
 //! web/net crates and shell commands; their shell-side limits
 //! are audited below, playback itself is not shell parity.
 //!
@@ -146,49 +142,60 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    incognito/window for in-app links, save/copy image, \
                    external search, and shareable-URL rewriting \
                    (src/main/contextMenu.js, 946 lines).",
-        shell_rust: "No desktop context-menu handling in the shell; \
-                     the webview's native menu shows uncustomized. \
-                     The renderer only handles the mobile link \
-                     context menu (App.vue).",
-        status: ParityStatus::Missing,
-        next_step: "Tauri has no Electron-style context-menu hook for \
-                    arbitrary page content; parity means a renderer-\
-                    drawn menu (core context_menu modules) plus \
-                    suppressing the native one where the platform \
-                    allows. That is renderer work, not tray.rs; \
-                    exact native parity is not reachable.",
+        shell_rust: "Native context menu in lib.rs: an injected \
+                     contextmenu hook hands parameters to \
+                     context_menu_open, which pops a native menu; \
+                     tab actions emit `context-menu` to the \
+                     renderer, window/download/clipboard items run \
+                     in the shell. Coverage against the 946-line \
+                     Electron menu (save/copy image, external \
+                     search, shareable-URL rewriting) is not \
+                     item-for-item proven.",
+        status: ParityStatus::Partial,
+        next_step: "Audit the native menu item by item against \
+                    contextMenu.js on a desktop build; exact \
+                    parity is a checklist, not a mechanism gap.",
     },
     ParityItem {
         area: "Tray, dock, and taskbar media controls",
-        electron: "Tray icon/menu with hide-to-tray, dock and Windows \
-                   thumbnail-toolbar media buttons (src/main/tray.js, \
-                   dockMedia.js).",
+        electron: "Tray icon/menu with per-window submenus, media \
+                   items, new-window item, selectable/monochrome \
+                   icons (SET_TRAY_ICON), hide-to-tray, dock and \
+                   Windows thumbnail-toolbar media buttons \
+                   (src/main/tray.js, dockMedia.js).",
         shell_rust: "Tray icon with tooltip, left-click toggle \
-                     (main, else first tab host), and a context menu \
-                     (main-window submenu with Show/Hide and Close, \
-                     Show/Hide All Windows over shell windows only, \
-                     Quit) wired in tray.rs. Preferences are wired: \
-                     useTrayIcon/hideToTrayOnClose/Minimize read at \
-                     startup and on every settings write, hide-on-\
-                     close/minimize honored per window, disabling \
-                     restores hidden windows, and tray_state/\
-                     tray_set_visible/tray_toggle are registered. \
-                     Labels are English only. No per-window submenus \
-                     for tab hosts, new-window item, selectable/\
-                     monochrome icons (SET_TRAY_ICON), media items, \
-                     dock, thumbnail toolbar, or quit confirmation; \
+                     (main, else first tab host), and a context \
+                     menu rebuilt on signature change \
+                     (tray.rs refresh/build_tray_menu): one \
+                     submenu per shell window (title, Show/Hide, \
+                     Close), separator, Show/Hide All Windows \
+                     only when they would do something, Quit. \
+                     Preferences wired: useTrayIcon/\
+                     hideToTrayOnClose/Minimize read at startup \
+                     and on every settings write, hide-on-close/\
+                     minimize honored per window, disabling \
+                     restores hidden windows, tray_state/\
+                     tray_set_visible/tray_toggle registered. \
+                     Labels English only; titles refresh on \
+                     right click/focus/hide/show/open/close, \
+                     not on title change (Tauri has no such \
+                     event). No media items, new-window item \
+                     (lib.rs window creation is private and the \
+                     renderer ignores an emitted new-window id), \
+                     selectable/monochrome icons, dock, \
+                     thumbnail toolbar, or quit confirmation; \
                      tray_set_background_refresh and \
-                     tray_cancel_closing are registered in lib.rs \
-                     (2a1bb36) but nothing in opentubex-web invokes \
-                     them yet.",
+                     tray_cancel_closing are registered but no \
+                     opentubex-web code invokes them.",
         status: ParityStatus::Partial,
         next_step: "P0: call tray_set_background_refresh and \
-                    tray_cancel_closing from the renderer; \
-                    registration alone changes no behavior. Per-window submenus need \
-                    menu rebuilds Linux tray cannot replace; \
-                    media/dock/thumbnail need the media-session \
-                    state the renderer owns; selectable icons need \
-                    the SET_TRAY_ICON command plus icon cache.",
+                    tray_cancel_closing from the renderer. \
+                    Media items need the media-session state \
+                    the renderer owns; new-window needs lib.rs \
+                    to expose window creation to tray.rs; \
+                    selectable icons need the SET_TRAY_ICON \
+                    command plus icon cache and set_icon/\
+                    set_icon_templated.",
     },
     ParityItem {
         area: "System notifications",
@@ -240,18 +247,14 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      systemd-inhibit, Windows SetThreadExecutionState, \
                      macOS IOKit assertion; other platforms error), \
                      held per window label and released when a \
-                     window is destroyed. power_save_blocker_start/\
-                     stop are registered in lib.rs (2a1bb36), but \
-                     no opentubex-web code invokes them, so \
-                     playback still never holds the inhibitor; \
-                     no cast \
-                     prevent-app-suspension hold.",
+                     window is destroyed. The renderer invokes \
+                     power_save_blocker_start/stop on play/pause \
+                     (opentubex-web player.rs); no cast \
+                     prevent-app-suspension hold, and the \
+                     inhibitor is unproven on a real desktop.",
         status: ParityStatus::Partial,
-        next_step: "P0: call the registered commands from the \
-                    renderer's media coordinator on play/pause/\
-                    end; add the cast hold separately. Until the \
-                    renderer calls them this is not wired, however \
-                    complete the inhibitor is.",
+        next_step: "Prove the inhibitor on Linux/Windows/macOS \
+                    desktops; add the cast hold separately.",
     },
     ParityItem {
         area: "Custom protocol handlers",
@@ -285,19 +288,19 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      keeps its link, openDeepLinksInNewWindow is \
                      read from the settings datastore, and the link \
                      is queued per window (`deep-link` event plus \
-                     deep_link_take). tauri.conf.json declares the \
-                     opentubex scheme for desktop and mobile, but \
-                     tauri-plugin-deep-link is absent from \
-                     rust/shell/Cargo.toml and lib.rs initializes \
-                     only the notification plugin, so the claim is \
-                     inert and macOS open-url is not handled; the \
-                     renderer listens for `deep-link` and calls \
-                     deep_link_take on startup.",
+                     deep_link_take). tauri-plugin-deep-link is a \
+                     dependency and lib.rs handles macOS/mobile \
+                     on_open_url and get_current through the same \
+                     classify/deliver path; Windows/Linux arrive \
+                     as second-instance arguments. The renderer \
+                     listens for `deep-link` and calls \
+                     deep_link_take on startup; OS delivery is \
+                     not yet proven on a packaged desktop.",
         status: ParityStatus::Partial,
-        next_step: "P0: add and initialize tauri-plugin-deep-link \
-                    (or claim the scheme in packaging per \
-                    platform) and handle macOS open-url; verify \
-                    an OS-delivered link reaches deep_link_take.",
+        next_step: "Verify an OS-delivered link reaches \
+                    deep_link_take on packaged Linux/Windows/\
+                    macOS builds; scheme claiming is packaging \
+                    work until then.",
     },
     ParityItem {
         area: "Session, permissions, proxy, and request hooks",
@@ -309,29 +312,26 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    (src/main/index.js, poTokenGenerator.js).",
         shell_rust: "Permission handler wired (tray.rs \
                      permission_handler via Builder::\
-                     on_permission_request) and proxy settings, \
+                     on_permission_request); proxy settings, \
                      validation, and proxy_enable/disable/state \
-                     exist in tray.rs, registered in lib.rs. But \
-                     nothing reads the stored proxy settings at \
-                     startup (configure_proxy/session_proxy_url \
-                     have no lib.rs caller), open_app_window does \
-                     not pass proxy_url, and `main` is created \
-                     from tauri.conf.json before setup, so no \
-                     window actually gets the proxy. No fixed \
+                     in tray.rs, registered in lib.rs, which \
+                     reads the stored proxy settings at startup \
+                     (configure_proxy) and passes \
+                     session_proxy_url to new windows \
+                     (open_app_window). `main` is still created \
+                     from tauri.conf.json before setup, so the \
+                     stored proxy never reaches it. No fixed \
                      user agent, request hooks, or spellchecker \
                      switch; the isolated po-token window exists, \
                      without Electron's partition session. \
                      main_window_proxy_plan() below is the pure \
                      startup decision for applying it to `main`.",
         status: ParityStatus::Blocked,
-        next_step: "P1 proxy: lib.rs must read useProxy/\
-                    proxyProtocol/proxyHostname/proxyPort/\
-                    proxyUsername/proxyPassword at startup, call \
-                    tray::configure_proxy, build `main` itself in \
+        next_step: "P1 proxy: lib.rs must build `main` itself in \
                     setup with WebviewWindowBuilder::proxy_url \
                     per main_window_proxy_plan (removing the \
-                    tauri.conf.json window), and pass \
-                    session_proxy_url to tab-host windows. Tauri \
+                    tauri.conf.json window); new windows already \
+                    get session_proxy_url. Tauri \
                     takes the proxy only at window creation, so \
                     unlike Electron's session.setProxy a change \
                     never retargets open windows, there is no \
@@ -399,16 +399,15 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
         area: "External routes (Twitch and friends)",
         electron: "External platform routes browse and play media \
                    from other platforms in the renderer.",
-        shell_rust: "Routes landed at 2a1bb36: external_view in \
-                     opentubex-web app.rs fetches channel/playlist/\
-                     category/search through external_fetch and \
-                     screens/external.rs renders them, but the \
-                     media route renders ExternalMediaScreen plus \
-                     a not-wired playback notice (app.rs \
-                     external_view).",
+        shell_rust: "external_view in opentubex-web app.rs \
+                     fetches channel/playlist/category/search \
+                     through external_fetch, screens/external.rs \
+                     renders them, and the media route renders \
+                     from its URL; live playback on a desktop \
+                     build is unproven.",
         status: ParityStatus::Partial,
-        next_step: "P0: wire external media playback (shell-owned \
-                    player or bridge) or the routes are browse-only.",
+        next_step: "Prove external media playback in the browser \
+                    gate and a desktop build.",
     },
     ParityItem {
         area: "RSS conditional refresh",
@@ -443,27 +442,27 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     },
 ];
 
-/// The biggest remaining gaps at HEAD `2a1bb36`, ranked. Each entry
-/// is (priority, area in `PARITY_AUDIT`, file evidence). Closed at
-/// this HEAD and therefore absent: registering the power-save /
-/// background-refresh / cancel-closing commands (lib.rs), external
-/// route fetching/rendering (app.rs `external_view`), PO remint
-/// timers (po_token.rs), RSS ETag validators (rss.rs), and the
-/// presentation state machine (player.rs). What is left of each is
-/// the caller/proof gap named below, not the mechanism.
+/// The biggest remaining gaps at HEAD `84bf502`, ranked. Each
+/// entry is (priority, area in `PARITY_AUDIT`, file evidence).
+/// Closed since `2a1bb36` and therefore absent: renderer
+/// power-save calls (opentubex-web player.rs), deep-link
+/// plugin dependency and macOS open-url (lib.rs), proxy
+/// startup read and new-window proxy_url (lib.rs), native
+/// context menu (lib.rs context_menu_open), external media
+/// load (app.rs external_view), presentation host (lib.rs
+/// presentation_apply), and per-window tray submenus with
+/// conditional Show/Hide All (tray.rs build_tray_menu).
 pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
-    ("P0", "Power save blocker",
-     "Registered in rust/shell/src/lib.rs generate_handler! but no invoke in rust/crates/opentubex-web/src; playback never holds the inhibitor in rust/shell/src/tray.rs."),
-    ("P0", "External routes (Twitch and friends)",
-     "rust/crates/opentubex-web/src/app.rs external_view: media route says playback is not wired in this build yet."),
-    ("P0", "Deep links (opentubex://)",
-     "Scheme declared in rust/shell/tauri.conf.json plugins.deep-link, but no tauri-plugin-deep-link in rust/shell/Cargo.toml and lib.rs initializes only tauri_plugin_notification; OS delivery unproven."),
+    ("P0", "Tray, dock, and taskbar media controls",
+     "tray_set_background_refresh/tray_cancel_closing registered in rust/shell/src/lib.rs but no invoke in rust/crates/opentubex-web/src; media items, new-window item, and SET_TRAY_ICON selectable icons absent from rust/shell/src/tray.rs."),
     ("P1", "Session, permissions, proxy, and request hooks",
-     "tray.rs ProxySettings/configure_proxy/session_proxy_url and proxy_enable/disable/state exist, but lib.rs never reads the stored proxy settings at startup, open_app_window passes no proxy_url, and `main` comes from tauri.conf.json, so no window gets the proxy; main_window_proxy_plan in parity_audit.rs is the startup decision lib.rs must wire."),
-    ("P1", "Context menu",
-     "No desktop context-menu handling in rust/shell/src; Electron src/main/contextMenu.js is 946 lines."),
+     "Stored proxy reaches new windows (lib.rs configure_proxy/session_proxy_url) but `main` comes from rust/shell/tauri.conf.json, so it never gets proxy_url; main_window_proxy_plan in parity_audit.rs is the startup decision lib.rs must wire."),
     ("P1", "RSS conditional refresh",
      "refresh_rss_feed in rust/crates/opentubex-net/src/rss.rs has no caller in opentubex-web or the shell."),
+    ("P1", "Context menu",
+     "Native menu in rust/shell/src/lib.rs (context_menu_open) is not item-for-item audited against Electron src/main/contextMenu.js (946 lines)."),
+    ("P1", "Deep links (opentubex://)",
+     "Plugin initialized and macOS on_open_url handled in rust/shell/src/lib.rs, but OS delivery to deep_link_take is unproven on packaged builds."),
     ("P1", "Innertube and SABR data path",
      "Remint timers in rust/shell/src/po_token.rs, but no proven real mint or SABR playback in a desktop build."),
     ("P1", "Tabs and windows",
