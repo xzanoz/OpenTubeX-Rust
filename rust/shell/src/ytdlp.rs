@@ -729,6 +729,7 @@ pub fn cancel_download(id: u64) -> bool {
 /// emitted as `yt-dlp-download` events and listed by
 /// `ytdlp_download_list`.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // flat Tauri command arguments
 pub fn ytdlp_download_start(
     app: tauri::AppHandle,
     executable: Option<String>,

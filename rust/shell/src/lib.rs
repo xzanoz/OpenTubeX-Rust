@@ -22,8 +22,8 @@ use opentubex_storage::{Doc, DocId};
 use serde_json::Value;
 
 mod invidious_route;
-mod native_media;
-mod parity_audit;
+pub mod native_media;
+pub mod parity_audit;
 mod tray;
 mod ytdlp;
 use invidious_route::{check_instance, parse_route, Route, Tab};
