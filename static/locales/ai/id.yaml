@@ -80,6 +80,10 @@ Global:
   Auto: Otomatis
   'Off': Mati
   None: Tidak Ada
+  Loading: "Memuat…"
+  Retry: "Coba lagi"
+  Unknown date: "Tanggal tidak diketahui"
+  Yesterday: "Kemarin"
 Search Listing:
   Label:
     Members Only: Khusus anggota
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} mnt'
   Hours: '{hours} jam'
   Hours and minutes: '{hours} jam {minutes} mnt'
+  Breakdown Title: "Rincian"
+  Range: "Rentang"
 Home Page:
   Show in full on the overview: 'Tampilkan lengkap di ringkasan'
   Show in full on the overview description: 'Menampilkan seluruh feed di sini, bukan satu baris, tanpa tab tersendiri.'
@@ -356,6 +362,7 @@ Trending:
   Music: Musik
   Load Error: Trending tidak dapat dimuat.
   Unsupported Backend: Trending memerlukan Local API. Pilih Local API atau aktifkan backend cadangan.
+  No trending videos: "Tidak ada video tren"
 Most Popular Feed Empty: Umpan Paling Populer pada instans Invidious ini kosong.
 Most Popular Load Error: "Umpan Paling Populer tidak dapat dimuat."
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Create on YouTube: "Buat juga di YouTube"
   YouTube Playlists Only Take YouTube Videos: Playlist YouTube hanya menerima video YouTube
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} adalah playlist YouTube, yang hanya menerima video YouTube"
+  No playlists yet: "Belum ada daftar putar."
+  Play all: "Putar semua"
 History:
   Empty Description: "Video yang Anda tonton akan muncul di sini."
   History Off: "Riwayat tontonan nonaktif"
@@ -467,6 +476,7 @@ History:
   Custom: Khusus
   History Older Than Days Removed: Riwayat tontonan yang lebih lama dari {days} hari telah dihapus
   Any Date: Tanggal apa saja
+  Remove from history: "Hapus {title} dari riwayat"
 Settings:
   Restart Required: 'Perlu memulai ulang'
   Experimental Badge: Eksperimental
@@ -848,6 +858,10 @@ Settings:
       Content Language: Bahasa Konten
       App Language: Bahasa Aplikasi
     Platforms You Use: Platform yang Anda gunakan
+    "Could not load Invidious instances: {error}": "Tidak dapat memuat instans Invidious publik: {error}"
+    Invidious instance list not loaded: "Daftar instans Invidious publik belum dimuat. Ketik alamat instans sebagai gantinya."
+    Loading Invidious instances: "Memuat instans Invidious publik"
+    No public Invidious instances: "Tidak ada instans Invidious publik yang dapat digunakan dalam daftar. Ketik alamat instans sebagai gantinya."
   Context Menu Search Settings:
     Context Menu Search Settings: "Cari teks yang dipilih"
     Description: Pilih mesin pencari yang muncul saat Anda mengeklik kanan teks terpilih. Pencarian dibuka di peramban bawaan.
@@ -2170,6 +2184,7 @@ Settings:
     Data Settings:
       Export backup: "pindah ke perangkat baru, simpan data, cadangan"
   Turn On Above: Nyalakan "{setting}" di atas untuk mengubah ini.
+  Settings panels: "Panel pengaturan"
 Tutorial:
   Skip: Lewati
   Next: Berikutnya
@@ -2217,6 +2232,9 @@ About:
   Matrix: Matrix
   Email: Email
   Show tutorial: Tampilkan tutorial
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Pisahkan data"
   Keep Data Separate Tooltip: "Memberi profil ini langganan, riwayat tontonan, daftar putar, riwayat pencarian, statistik tontonan, dan antrean sendiri. Profil Anda yang lain tidak melihatnya, dan profil ini tidak melihat milik mereka. Anda tidak dapat mengubahnya setelah profil dibuat."
@@ -2258,6 +2276,12 @@ Profile:
   Use Shared Settings: "Gunakan pengaturan bersama"
   Use Shared Settings Warning: "{profile} akan kembali menggunakan pengaturan bersama Anda, dan pengaturan yang Anda ubah untuknya akan dihapus."
   Profile Could Not Be Saved: "Profil tidak dapat disimpan"
+  Background: "Latar: {color}"
+  Main suffix: " (utama)"
+  Name: "Nama: {name}"
+  No profiles: "Tidak ada profil"
+  Search subscriptions: "Cari langganan"
+  Text: "Teks: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Pengaturan langganan (berlangganan di {profiles})'
   Hide Watched: Sembunyikan yang sudah ditonton
@@ -2303,6 +2327,7 @@ Channel:
     Sort Types:
       Most Videos: Video Terbanyak
       Fewest Videos: Video Tersedikit
+  Channel tabs: "Tab saluran"
 Video:
   History could not be updated: "Riwayat Anda tidak dapat diperbarui."
   Stream Uptime: Durasi siaran
@@ -2718,6 +2743,9 @@ Video:
   Translate Chat Message: "Terjemahkan pesan"
   Show Original Chat Message: "Tampilkan pesan asli"
   Translating Chat Message: "Menerjemahkan pesan"
+  Live Badge: "LIVE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "UPCOMING"
 Playlist:
   Jump to Current Video: "Lompat ke video saat ini"
   Sort Loading Progress: "Memuat video untuk diurutkan: {loaded} dari {total}"
@@ -3437,6 +3465,7 @@ Channels:
     Last Upload Newest: Unggahan Terakhir (Terbaru)
     Last Upload Oldest: Unggahan Terakhir (Terlama)
     Recently Added: Baru Ditambahkan
+  No subscribed channels yet: "Belum ada saluran yang dilanggan."
 Theme Discovery:
   Discover Themes: "Jelajahi tema"
   Refresh: "Muat ulang"
@@ -3871,6 +3900,8 @@ Removed Videos:
     Private: "{channel} menjadikan sebuah video pribadi"
     Unlisted: "{channel} menjadikan sebuah video tidak terdaftar"
     Unavailable: Sebuah video dari {channel} tidak tersedia lagi
+  Any time: "Kapan saja"
+  Last year: "Tahun lalu"
 Twitch Account:
   Message Unconfirmed: "Twitch tidak mengonfirmasi pesan, jadi pesan mungkin tidak terkirim."
   Send a Message: Kirim pesan sebagai {name}
@@ -4016,3 +4047,21 @@ Restart Confirmation:
   Message: 'Unduhan yang masih berjalan: {count}. Tetap mulai ulang OpenTubeX?'
 Video Hidden: Video disembunyikan dari pencarian dan rekomendasi
 Video Unhidden: Video ditampilkan lagi di pencarian dan rekomendasi
+Search: "Cari"
+Player:
+  Idle: "Diam"
+  Loading: "Memuat"
+  Playing: "Memutar"
+  Paused: "Dijeda"
+  Buffering: "Menyangga"
+  Ended: "Berakhir"
+  Previous: "Sebelumnya"
+  Pause: "Jeda"
+  Play: "Putar"
+  Next: "Berikutnya"
+  Seek: "Geser"
+  Quality: "Kualitas"
+  Auto quality: "Otomatis"
+  Captions: "Teks"
+  Captions off: "Mati"
+  Skip segment: "Lewati {category}"

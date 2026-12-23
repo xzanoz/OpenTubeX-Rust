@@ -80,6 +80,10 @@ Global:
   Auto: Automatiskt
   'Off': Av
   None: Ingen
+  Loading: "Läser in…"
+  Retry: "Försök igen"
+  Unknown date: "Okänt datum"
+  Yesterday: "Igår"
 Search Listing:
   Label:
     Members Only: Endast medlemmar
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} tim'
   Hours and minutes: '{hours} tim {minutes} min'
+  Breakdown Title: "Fördelning"
+  Range: "Intervall"
 Home Page:
   Show in full on the overview: 'Visa helt i översikten'
   Show in full on the overview description: 'Visar hela flödet här i stället för en rad, utan en egen flik.'
@@ -356,6 +362,7 @@ Trending:
   Music: Musik
   Load Error: Trendande innehåll kunde inte läsas in.
   Unsupported Backend: Trendande innehåll kräver lokalt API. Välj lokalt API eller aktivera reservserverdelen.
+  No trending videos: "Inga trendvideor"
 Most Popular Feed Empty: Flödet Populärast på den här Invidious-instansen är tomt.
 Most Popular Load Error: "Flödet Populärast kunde inte läsas in."
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Checking {playlistName} for unavailable videos: 'Söker efter otillgängliga videor i {playlistName} ({checked}/{total})'
   YouTube Playlists Only Take YouTube Videos: YouTube-spellistor tar bara YouTube-videor
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} är en YouTube-spellista, som bara tar YouTube-videor"
+  No playlists yet: "Inga spellistor ännu."
+  Play all: "Spela alla"
 History:
   Empty Description: "Videor du tittar på visas här."
   History Off: "Visningshistoriken är avstängd"
@@ -467,6 +476,7 @@ History:
   Custom: Anpassad
   History Older Than Days Removed: Visningshistorik äldre än 1 dag har tagits bort | Visningshistorik äldre än {days} dagar har tagits bort
   Any Date: Valfritt datum
+  Remove from history: "Ta bort {title} från historiken"
 Settings:
   Restart Required: 'Omstart krävs'
   Experimental Badge: Experimentell
@@ -848,6 +858,10 @@ Settings:
       Content Language: Innehållsspråk
       App Language: Appspråk
     Platforms You Use: Plattformar du använder
+    "Could not load Invidious instances: {error}": "Kunde inte läsa in offentliga Invidious-instanser: {error}"
+    Invidious instance list not loaded: "Listan över offentliga Invidious-instanser är inte inläst. Skriv en instansadress i stället."
+    Loading Invidious instances: "Läser in offentliga Invidious-instanser"
+    No public Invidious instances: "Inga användbara offentliga Invidious-instanser listades. Skriv en instansadress i stället."
   Context Menu Search Settings:
     Context Menu Search Settings: "Sök efter markerad text"
     Description: Välj vilka sökmotorer som visas när du högerklickar på markerad text. Sökningar öppnas i din standardwebbläsare.
@@ -2169,6 +2183,7 @@ Settings:
     Data Settings:
       Export backup: "flytta till ny enhet, spara data, säkerhetskopia"
   Turn On Above: Slå på ”{setting}” ovan för att ändra detta.
+  Settings panels: "Inställningspaneler"
 Tutorial:
   Skip: Hoppa över
   Next: Nästa
@@ -2216,6 +2231,9 @@ About:
   Matrix: Matrix
   Email: E-post
   Show tutorial: Visa guide
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Håll data separat"
   Keep Data Separate Tooltip: "Ger den här profilen egna prenumerationer, visningshistorik, spellistor, sökhistorik, visningsstatistik och kö. Dina andra profiler ser dem inte, och den här profilen ser inte deras. Du kan inte ändra det efter att profilen har skapats."
@@ -2257,6 +2275,12 @@ Profile:
   Use Shared Settings: "Använd delade inställningar"
   Use Shared Settings Warning: "{profile} kommer att använda dina delade inställningar igen, och inställningarna du ändrade för den tas bort."
   Profile Could Not Be Saved: "Profilen kunde inte sparas"
+  Background: "Bakgrund: {color}"
+  Main suffix: " (huvud)"
+  Name: "Namn: {name}"
+  No profiles: "Inga profiler"
+  Search subscriptions: "Sök prenumerationer"
+  Text: "Text: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Prenumerationsinställningar (prenumererar i {profiles})'
   Hide Watched: Dölj sedda
@@ -2298,6 +2322,7 @@ Channel:
     Sort Types:
       Most Videos: Flest videor
       Fewest Videos: Minst videor
+  Channel tabs: "Kanalflikar"
 Video:
   History could not be updated: "Din historik kunde inte uppdateras."
   Stream Uptime: Sändningstid
@@ -2703,6 +2728,9 @@ Video:
   Translate Chat Message: "Översätt meddelande"
   Show Original Chat Message: "Visa originalmeddelande"
   Translating Chat Message: "Översätter meddelande"
+  Live Badge: "LIVE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "KOMMANDE"
 Playlist:
   Jump to Current Video: "Gå till aktuell video"
   Sort Loading Progress: "Läser in videor för sortering: {loaded} av {total}"
@@ -3422,6 +3450,7 @@ Channels:
     Last Upload Newest: Senaste uppladdning (nyast)
     Last Upload Oldest: Senaste uppladdning (äldst)
     Recently Added: Nyligen tillagda
+  No subscribed channels yet: "Inga prenumererade kanaler ännu."
 Search Bar:
   Use Suggestion: Använd förslag
   Video Link: "Video: {title}"
@@ -3855,6 +3884,8 @@ Removed Videos:
     Private: "{channel} gjorde en video privat"
     Unlisted: "{channel} gjorde en video olistad"
     Unavailable: En video från {channel} är inte längre tillgänglig
+  Any time: "När som helst"
+  Last year: "Förra året"
 Twitch Account:
   Message Unconfirmed: "Twitch bekräftade inte meddelandet, så det kanske inte skickades."
   Send a Message: Skicka ett meddelande som {name}
@@ -4000,3 +4031,21 @@ Restart Confirmation:
   Message: 'En nedladdning pågår fortfarande. Starta om OpenTubeX ändå? | Nedladdningar som fortfarande pågår: {count}. Starta om OpenTubeX ändå?'
 Video Hidden: Videon döljs i sökningar och rekommendationer
 Video Unhidden: Videon visas i sökningar och rekommendationer igen
+Search: "Sök"
+Player:
+  Idle: "Inaktiv"
+  Loading: "Läser in"
+  Playing: "Spelar upp"
+  Paused: "Pausad"
+  Buffering: "Buffrar"
+  Ended: "Avslutad"
+  Previous: "Föregående"
+  Pause: "Pausa"
+  Play: "Spela upp"
+  Next: "Nästa"
+  Seek: "Sök"
+  Quality: "Kvalitet"
+  Auto quality: "Auto"
+  Captions: "Undertexter"
+  Captions off: "Av"
+  Skip segment: "Hoppa över {category}"

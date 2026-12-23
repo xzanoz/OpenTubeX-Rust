@@ -80,6 +80,10 @@ Global:
   Auto: Automatski
   'Off': Isključeno
   None: Nijedan
+  Loading: "Učitavanje…"
+  Retry: "Pokušaj ponovno"
+  Unknown date: "Nepoznat datum"
+  Yesterday: "Jučer"
 Search Listing:
   Label:
     Members Only: Samo za članove
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} h'
   Hours and minutes: '{hours} h {minutes} min'
+  Breakdown Title: "Raspodjela"
+  Range: "Raspon"
 Home Page:
   Show in full on the overview: 'Prikaži u cijelosti u pregledu'
   Show in full on the overview description: 'Prikazuje cijeli feed ovdje umjesto jednog reda, bez vlastite kartice.'
@@ -358,6 +364,7 @@ Trending:
   Music: Glazba
   Load Error: Popularni sadržaj nije moguće učitati.
   Unsupported Backend: Popularni sadržaj zahtijeva Local API. Odaberite Local API ili omogućite pričuvni pozadinski sustav.
+  No trending videos: "Nema videozapisa u trendu"
 Most Popular Feed Empty: Izvor Najpopularnije na ovoj Invidious instanci je prazan.
 Most Popular Load Error: "Izvor Najpopularnije nije moguće učitati."
 Feed:
@@ -426,6 +433,8 @@ User Playlists:
     Create on YouTube: "Stvori i na YouTubeu"
   YouTube Playlists Only Take YouTube Videos: YouTube popisi za reprodukciju primaju samo YouTube videozapise
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} je YouTube popis za reprodukciju koji prima samo YouTube videozapise"
+  No playlists yet: "Još nema popisa za reprodukciju."
+  Play all: "Reproduciraj sve"
 History:
   Empty Description: "Ovdje će se prikazati videozapisi koje gledate."
   History Off: "Povijest gledanja je isključena"
@@ -469,6 +478,7 @@ History:
   Custom: Prilagođeno
   History Older Than Days Removed: Uklonjena je povijest gledanja starija od {days} dana | Uklonjena je povijest gledanja starija od {days} dana | Uklonjena je povijest gledanja starija od {days} dana
   Any Date: Bilo koji datum
+  Remove from history: "Ukloni {title} iz povijesti"
 Settings:
   Restart Required: 'Potrebno je ponovno pokretanje'
   Experimental Badge: Eksperimentalno
@@ -850,6 +860,10 @@ Settings:
       Content Language: Jezik sadržaja
       App Language: Jezik aplikacije
     Platforms You Use: Platforme koje koristite
+    "Could not load Invidious instances: {error}": "Javne instance Invidiousa nije moguće učitati: {error}"
+    Invidious instance list not loaded: "Popis javnih instanci Invidiousa nije učitan. Unesite adresu instance."
+    Loading Invidious instances: "Učitavanje javnih instanci Invidiousa"
+    No public Invidious instances: "Nijedna upotrebljiva javna instanca Invidiousa nije na popisu. Unesite adresu instance."
   Context Menu Search Settings:
     Context Menu Search Settings: "Pretraži odabrani tekst"
     Description: Odaberite tražilice koje se prikazuju kada desnom tipkom miša kliknete odabrani tekst. Pretraživanja se otvaraju u zadanom pregledniku.
@@ -2180,6 +2194,7 @@ Settings:
     Data Settings:
       Export backup: "prelazak na novi uređaj, spremanje podataka, sigurnosna kopija"
   Turn On Above: Uključite „{setting}“ iznad da biste ovo promijenili.
+  Settings panels: "Ploče postavki"
 Tutorial:
   Skip: Preskoči
   Next: Dalje
@@ -2227,6 +2242,9 @@ About:
   Matrix: Matrix
   Email: E-pošta
   Show tutorial: Prikaži vodič
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Čuvaj podatke odvojeno"
   Keep Data Separate Tooltip: "Ovom profilu daje vlastite pretplate, povijest gledanja, zbirke, povijest pretraživanja, statistiku gledanja i red čekanja. Tvoji ostali profili ih ne vide, a ovaj profil ne vidi njihove. To se ne može promijeniti nakon stvaranja profila."
@@ -2269,6 +2287,12 @@ Profile:
   Use Shared Settings: "Koristi zajedničke postavke"
   Use Shared Settings Warning: "{profile} će ponovno koristiti tvoje zajedničke postavke, a postavke koje si promijenio/la za njega bit će izbrisane."
   Profile Could Not Be Saved: "Profil nije moguće spremiti"
+  Background: "Pozadina: {color}"
+  Main suffix: " (glavni)"
+  Name: "Naziv: {name}"
+  No profiles: "Nema profila"
+  Search subscriptions: "Pretraži pretplate"
+  Text: "Tekst: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Postavke pretplate (pretplaćeno u {profiles})'
   Hide Watched: Sakrij pogledane
@@ -2317,6 +2341,7 @@ Channel:
     Sort Types:
       Most Videos: Najviše videozapisa
       Fewest Videos: Najmanje videozapisa
+  Channel tabs: "Kartice kanala"
 Video:
   History could not be updated: "Vašu povijest nije bilo moguće ažurirati."
   Stream Uptime: Trajanje prijenosa
@@ -2734,6 +2759,9 @@ Video:
   Translate Chat Message: "Prevedi poruku"
   Show Original Chat Message: "Prikaži izvornu poruku"
   Translating Chat Message: "Prevođenje poruke"
+  Live Badge: "UŽIVO"
+  Short Badge: "SHORT"
+  Upcoming Badge: "USKORO"
 Playlist:
   Jump to Current Video: "Skoči na trenutačni videozapis"
   Sort Loading Progress: "Učitavanje videozapisa za sortiranje: {loaded} od {total}"
@@ -3457,6 +3485,7 @@ Channels:
     Last Upload Newest: Zadnja objava (najnovija)
     Last Upload Oldest: Zadnja objava (najstarija)
     Recently Added: Nedavno dodani
+  No subscribed channels yet: "Još nema pretplaćenih kanala."
 Search Bar:
   Use Suggestion: Upotrijebi prijedlog
   Video Link: "Video: {title}"
@@ -3890,6 +3919,8 @@ Removed Videos:
     Private: Kanal {channel} je postavio video kao privatan
     Unlisted: Kanal {channel} je skrio video za javnost
     Unavailable: Video s kanala {channel} više nije dostupan
+  Any time: "Bilo kada"
+  Last year: "Prošla godina"
 Twitch Account:
   Message Unconfirmed: "Twitch nije potvrdio poruku, pa možda nije poslana."
   Send a Message: Pošalji poruku kao {name}
@@ -4035,3 +4066,21 @@ Restart Confirmation:
   Message: 'Preuzimanja koja su još u tijeku: {count}. Svejedno ponovno pokrenuti OpenTubeX? | Preuzimanja koja su još u tijeku: {count}. Svejedno ponovno pokrenuti OpenTubeX? | Preuzimanja koja su još u tijeku: {count}. Svejedno ponovno pokrenuti OpenTubeX?'
 Video Hidden: Video je skriven iz pretraživanja i preporuka
 Video Unhidden: Video se ponovno prikazuje u pretraživanju i preporukama
+Search: "Pretraži"
+Player:
+  Idle: "Mirovanje"
+  Loading: "Učitavanje"
+  Playing: "Reprodukcija"
+  Paused: "Pauzirano"
+  Buffering: "Međuspremnik"
+  Ended: "Završeno"
+  Previous: "Prethodno"
+  Pause: "Pauziraj"
+  Play: "Reproduciraj"
+  Next: "Sljedeće"
+  Seek: "Traži"
+  Quality: "Kvaliteta"
+  Auto quality: "Automatski"
+  Captions: "Titlovi"
+  Captions off: "Isključeno"
+  Skip segment: "Preskoči {category}"

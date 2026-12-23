@@ -2,9 +2,10 @@
 //!
 //! Sources: `src/renderer/views/Settings/Settings.vue` (panel list),
 //! `SearchPage/SearchPage.vue`, `Channel/Channel.vue`,
-//! `Playlist/Playlist.vue`, `Watch/Watch.vue` (frame only; the player
-//! itself stays in the thin JS bridge of phase 7, mounted by the caller
-//! into `#player-bridge`). Models are local and parsed from
+//! `Playlist/Playlist.vue`, `Watch/Watch.vue` (wired to the thin JS
+//! player bridge of phase 7: bridge events drive `crate::player`
+//! state and its commands go back through the bridge). Models are
+//! local and parsed from
 //! `serde_json::Value` documents shaped like the renderer objects, so
 //! the shell supplies storage/networking and these screens stay
 //! testable on the host.
@@ -1487,12 +1488,60 @@ pub struct WatchInfo {
     pub description: String,
     pub view_count: Option<i64>,
     pub like_count: Option<i64>,
+    /// DASH/HLS manifest for the bridge `load` command, when the
+    /// document carries one (`dashUrl`/`hlsUrl` in Invidious shape).
+    pub manifest_src: Option<String>,
+    pub length_seconds: i64,
+    pub formats: Vec<crate::player::Format>,
+    pub captions: Vec<crate::player::CaptionTrack>,
+    /// SponsorBlock segments the shell already fetched for this
+    /// video (`sponsorBlockSegments`), auto-skipped per category.
+    pub segments: Vec<crate::player::SponsorSegment>,
+    /// DeArrow correction the shell already fetched (`deArrow`
+    /// branding entry, or a bare `deArrowTitle`).
+    pub correction: Option<crate::player::Correction>,
 }
 
 impl WatchInfo {
     pub fn from_value(doc: &Value) -> Self {
+        let list = |keys: &[&str]| -> Vec<Value> {
+            keys.iter()
+                .filter_map(|key| doc.get(key).and_then(Value::as_array))
+                .flatten()
+                .cloned()
+                .collect()
+        };
+        let video_id = text(doc, "videoId");
+        let correction = doc
+            .get("deArrow")
+            .and_then(|branding| crate::player::correction_from_branding(branding, &video_id))
+            .or_else(|| {
+                let title = text(doc, "deArrowTitle");
+                (!title.trim().is_empty()).then(|| crate::player::Correction {
+                    title: Some(title),
+                    ..Default::default()
+                })
+            });
         Self {
-            video_id: text(doc, "videoId"),
+            manifest_src: ["manifestSrc", "dashUrl", "hlsUrl"]
+                .iter()
+                .map(|key| text(doc, key))
+                .find(|url| !url.trim().is_empty()),
+            length_seconds: number(doc, "lengthSeconds").unwrap_or(0),
+            formats: list(&["adaptiveFormats", "formatStreams", "legacyFormats"])
+                .iter()
+                .map(crate::player::Format::from_value)
+                .collect(),
+            captions: list(&["captions", "captionTracks"])
+                .iter()
+                .map(crate::player::CaptionTrack::from_value)
+                .collect(),
+            segments: doc
+                .get("sponsorBlockSegments")
+                .map(|segments| crate::player::segments_from_skip_response(segments, &video_id))
+                .unwrap_or_default(),
+            correction,
+            video_id,
             title: text(doc, "title"),
             author: text(doc, "author"),
             author_id: text(doc, "authorId"),
@@ -1513,9 +1562,50 @@ pub fn next_in_queue<'a>(queue: &'a [VideoRow], current_id: &str) -> Option<&'a 
     }
 }
 
-/// Watch frame around the phase 7 player bridge: the caller mounts the
-/// JS player into `#player-bridge` when `on_player_bridge` fires with
-/// the video id, once, after mount.
+/// Builds the player for one watch page and the commands that start
+/// it: queue, load, then the per-video format/caption/segment lists
+/// (`load` clears them, so they are refilled after it).
+pub fn watch_player(
+    info: &WatchInfo,
+    queue: &[VideoRow],
+) -> (crate::player::Player, Vec<crate::player::BridgeCommand>) {
+    let mut player = crate::player::Player::new();
+    player.set_queue(
+        queue
+            .iter()
+            .map(|row| crate::player::QueueItem {
+                video_id: row.video_id.clone(),
+                title: row.title.clone(),
+                unavailable: row.unavailable,
+            })
+            .collect(),
+        &info.video_id,
+    );
+    let commands = if info.video_id.is_empty() {
+        Vec::new()
+    } else {
+        player.load(&info.video_id, info.manifest_src.clone(), 0.0, true)
+    };
+    player.set_formats(info.formats.clone());
+    player.set_captions(info.captions.clone());
+    let auto_skip = player.auto_skip_categories.clone();
+    player.set_segments(info.segments.clone(), auto_skip);
+    if info.length_seconds > 0 {
+        player.duration = info.length_seconds as f64;
+    }
+    (player, commands)
+}
+
+/// Watch page wired to the phase 7 player bridge: the shell mounts
+/// the JS player into `#player-bridge` (signalled once through
+/// `on_player_bridge` with the video id), bridge events drive the
+/// Rust [`crate::player::Player`] state, and the commands that state
+/// decides (load, seek, SponsorBlock skip, quality/caption picks)
+/// go back through `window.OpenTubeXBridge.send`. A load for a
+/// different queue video routes through `on_queue_open` instead, so
+/// next/previous/autoplay navigate like a queue click. Without the
+/// bridge loaded, dispatch fails soft and the controls still track
+/// state locally.
 #[component]
 pub fn WatchShell(
     info: WatchInfo,
@@ -1523,18 +1613,306 @@ pub fn WatchShell(
     #[prop(optional)] on_player_bridge: Option<Callback<String>>,
     #[prop(optional)] on_queue_open: Option<Callback<VideoRow>>,
 ) -> impl IntoView {
-    let video_id = info.video_id.clone();
-    Effect::new(move |_| {
-        if let Some(on_player_bridge) = on_player_bridge {
-            on_player_bridge.run(video_id.clone());
+    use crate::player::{BridgeCommand, PlayerState};
+
+    let (initial_player, initial_commands) = watch_player(&info, &queue);
+    let player = RwSignal::new(initial_player);
+    let show_original_title = RwSignal::new(false);
+    let current_id = info.video_id.clone();
+    let queue_rows = StoredValue::new(queue.clone());
+
+    // One dispatch path for control clicks and bridge-event
+    // reactions alike.
+    let dispatch = Callback::new(move |commands: Vec<BridgeCommand>| {
+        for command in &commands {
+            if let BridgeCommand::Load { video_id, .. } = command {
+                if video_id != &current_id {
+                    if let (Some(on_queue_open), Some(row)) = (
+                        on_queue_open,
+                        queue_rows
+                            .get_value()
+                            .iter()
+                            .find(|row| &row.video_id == video_id)
+                            .cloned(),
+                    ) {
+                        on_queue_open.run(row);
+                        continue;
+                    }
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            crate::player::bridge::dispatch(command);
         }
     });
-    let current_id = info.video_id.clone();
+
+    // Mount once: tell the shell to mount the JS player, register
+    // the event sink into Rust state, and start this video. The
+    // guard keeps a re-run of the effect from re-registering or
+    // reloading; a fresh WatchShell (new video) mounts afresh.
+    let mounted = StoredValue::new(false);
+    let mount_video_id = info.video_id.clone();
+    Effect::new(move |_| {
+        if mounted.get_value() {
+            return;
+        }
+        mounted.set_value(true);
+        if let Some(on_player_bridge) = on_player_bridge {
+            on_player_bridge.run(mount_video_id.clone());
+        }
+        #[cfg(target_arch = "wasm32")]
+        crate::player::bridge::register_event_handler(move |event| {
+            let mut commands = Vec::new();
+            player.update(|player| commands = player.apply_event(event));
+            dispatch.run(commands);
+        });
+        dispatch.run(initial_commands.clone());
+    });
+
+    let act = Callback::new(move |commands: Vec<BridgeCommand>| dispatch.run(commands));
+    let title_info = info.clone();
+    let correction = info.correction.clone();
+    let has_correction =
+        crate::player::display_title(&info.title, correction.as_ref(), false) != info.title;
+    let current_queue_id = info.video_id.clone();
     view! {
         <section class="watch">
             <div id="player-bridge" class="player-bridge" data-video-id=info.video_id.clone()></div>
+            {move || {
+                let state = player.get();
+                let playing = matches!(
+                    state.state,
+                    PlayerState::Playing | PlayerState::Buffering
+                );
+                let status = match &state.state {
+                    PlayerState::Idle => tr("Player.Idle", "Idle"),
+                    PlayerState::Loading => tr("Player.Loading", "Loading"),
+                    PlayerState::Playing => tr("Player.Playing", "Playing"),
+                    PlayerState::Paused => tr("Player.Paused", "Paused"),
+                    PlayerState::Buffering => tr("Player.Buffering", "Buffering"),
+                    PlayerState::Ended => tr("Player.Ended", "Ended"),
+                    PlayerState::Error(message) => message.clone(),
+                };
+                let prompt = state.prompt_segment().map(|segment| segment.category.clone());
+                let quality_options = state.quality_options();
+                let selected_quality = state
+                    .selected_format
+                    .and_then(|index| state.formats.get(index))
+                    .map(|format| format.quality_label.clone())
+                    .unwrap_or_else(|| "auto".to_owned());
+                let caption_options: Vec<String> =
+                    state.captions.iter().map(|track| track.label.clone()).collect();
+                let selected_caption = state
+                    .selected_caption
+                    .map(|index| index.to_string())
+                    .unwrap_or_default();
+                let progress = (state.progress() * 1000.0) as i64;
+                let duration = state.duration;
+                view! {
+                    <div class="player-controls">
+                        <button
+                            type="button"
+                            disabled=!state.has_previous()
+                            on:click=move |_| {
+                                let mut commands = Vec::new();
+                                player.update(|player| commands = player.previous());
+                                act.run(commands);
+                            }
+                        >
+                            {tr("Player.Previous", "Previous")}
+                        </button>
+                        <button
+                            type="button"
+                            aria-label=if playing {
+                                tr("Player.Pause", "Pause")
+                            } else {
+                                tr("Player.Play", "Play")
+                            }
+                            on:click=move |_| {
+                                let mut commands = Vec::new();
+                                player.update(|player| commands = player.toggle());
+                                act.run(commands);
+                            }
+                        >
+                            {if playing {
+                                tr("Player.Pause", "Pause")
+                            } else {
+                                tr("Player.Play", "Play")
+                            }}
+                        </button>
+                        <button
+                            type="button"
+                            disabled=!state.has_next()
+                            on:click=move |_| {
+                                let mut commands = Vec::new();
+                                player.update(|player| commands = player.next());
+                                act.run(commands);
+                            }
+                        >
+                            {tr("Player.Next", "Next")}
+                        </button>
+                        <input
+                            type="range"
+                            min="0"
+                            max="1000"
+                            prop:value=progress
+                            aria-label=tr("Player.Seek", "Seek")
+                            on:change=move |ev| {
+                                let fraction = event_target_value(&ev)
+                                    .parse::<f64>()
+                                    .unwrap_or(0.0)
+                                    / 1000.0;
+                                let mut commands = Vec::new();
+                                player.update(|player| {
+                                    commands = player.seek(fraction * duration)
+                                });
+                                act.run(commands);
+                            }
+                        />
+                        <span class="player-time">
+                            {format!(
+                                "{} / {}",
+                                format_duration(state.current_time as i64),
+                                format_duration(state.duration as i64)
+                            )}
+                        </span>
+                        <span class="player-status" role="status">{status}</span>
+                        {prompt.map(|category| {
+                            view! {
+                                <button
+                                    type="button"
+                                    class="player-skip-prompt"
+                                    on:click=move |_| {
+                                        let mut commands = Vec::new();
+                                        player.update(|player| {
+                                            commands = player.skip_prompt_segment()
+                                        });
+                                        act.run(commands);
+                                    }
+                                >
+                                    {tr_format(
+                                        "Player.Skip segment",
+                                        "Skip {category}",
+                                        &[("category", &category)],
+                                    )}
+                                </button>
+                            }
+                        })}
+                        {(!quality_options.is_empty())
+                            .then(|| {
+                                view! {
+                                    <label class="player-quality">
+                                        {tr("Player.Quality", "Quality")}
+                                        <select
+                                            prop:value=selected_quality
+                                            on:change=move |ev| {
+                                                let value = event_target_value(&ev);
+                                                let mut commands = Vec::new();
+                                                player.update(|player| {
+                                                    commands = if value == "auto" {
+                                                        player.select_format(None)
+                                                    } else {
+                                                        player.select_quality_label(&value)
+                                                    }
+                                                });
+                                                act.run(commands);
+                                            }
+                                        >
+                                            <option value="auto">
+                                                {tr("Player.Auto quality", "Auto")}
+                                            </option>
+                                            {quality_options
+                                                .into_iter()
+                                                .map(|label| {
+                                                    view! {
+                                                        <option value=label.clone()>{label.clone()}</option>
+                                                    }
+                                                })
+                                                .collect_view()}
+                                        </select>
+                                    </label>
+                                }
+                            })}
+                        {(!caption_options.is_empty())
+                            .then(|| {
+                                view! {
+                                    <label class="player-captions">
+                                        {tr("Player.Captions", "Captions")}
+                                        <select
+                                            prop:value=selected_caption
+                                            on:change=move |ev| {
+                                                let value = event_target_value(&ev);
+                                                let mut commands = Vec::new();
+                                                player.update(|player| {
+                                                    commands = player.select_caption(
+                                                        value.parse::<usize>().ok(),
+                                                    )
+                                                });
+                                                act.run(commands);
+                                            }
+                                        >
+                                            <option value="">
+                                                {tr("Player.Captions off", "Off")}
+                                            </option>
+                                            {caption_options
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(index, label)| {
+                                                    view! {
+                                                        <option value=index.to_string()>
+                                                            {label}
+                                                        </option>
+                                                    }
+                                                })
+                                                .collect_view()}
+                                        </select>
+                                    </label>
+                                }
+                            })}
+                    </div>
+                }
+            }}
             {(!info.title.trim().is_empty())
-                .then(|| view! { <h2 class="watch-title">{info.title.clone()}</h2> })}
+                .then(|| {
+                    let original = title_info.title.clone();
+                    let correction = correction.clone();
+                    view! {
+                        <h2 class="watch-title">
+                            {move || {
+                                crate::player::display_title(
+                                    &original,
+                                    correction.as_ref(),
+                                    show_original_title.get(),
+                                )
+                            }}
+                            {has_correction.then(|| {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="dearrow-toggle"
+                                        aria-label=move || {
+                                            if show_original_title.get() {
+                                                tr(
+                                                    "Video.DeArrow.Show Modified Details",
+                                                    "Show modified details",
+                                                )
+                                            } else {
+                                                tr(
+                                                    "Video.DeArrow.Show Original Details",
+                                                    "Show original details",
+                                                )
+                                            }
+                                        }
+                                        on:click=move |_| {
+                                            show_original_title.update(|show| *show = !*show)
+                                        }
+                                    >
+                                        "DeArrow"
+                                    </button>
+                                }
+                            })}
+                        </h2>
+                    }
+                })}
             {(!info.author.trim().is_empty()
                 || info.view_count.is_some()
                 || info.like_count.is_some())
@@ -1583,7 +1961,7 @@ pub fn WatchShell(
                             <h3>{tr("Up Next", "Up next")}</h3>
                             <PlaylistList
                                 items=queue
-                                current_id=current_id
+                                current_id=current_queue_id
                                 on_open=Callback::new(move |item: VideoRow| {
                                     if let Some(on_queue_open) = on_queue_open {
                                         on_queue_open.run(item);
@@ -2009,5 +2387,111 @@ mod tests {
         }));
         assert_eq!(info.view_count, Some(12_345));
         assert_eq!(info.like_count, Some(42));
+    }
+
+    #[test]
+    fn watch_info_parses_player_fields_and_correction() {
+        let info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "title": "SHOUTY!!!", "lengthSeconds": 120,
+            "dashUrl": "https://example.com/manifest.mpd",
+            "adaptiveFormats": [
+                {"itag": "137", "qualityLabel": "1080p", "type": "video/mp4",
+                 "bitrate": "4000000"}
+            ],
+            "formatStreams": [
+                {"itag": 18, "qualityLabel": "360p", "type": "video/mp4"}
+            ],
+            "captions": [
+                {"label": "English", "languageCode": "en",
+                 "url": "https://example.com/en.vtt"}
+            ],
+            "sponsorBlockSegments": [
+                {"videoID": "v1", "segments": [
+                    {"UUID": "s1", "category": "sponsor", "segment": [5.0, 15.0]}
+                ]},
+                {"videoID": "other", "segments": [
+                    {"UUID": "s2", "category": "intro", "segment": [0.0, 3.0]}
+                ]}
+            ],
+            "deArrow": {
+                "titles": [{"title": ">Calm title", "votes": 2}],
+                "videoDuration": 120.4, "randomTime": 0.5
+            }
+        }));
+        assert_eq!(
+            info.manifest_src.as_deref(),
+            Some("https://example.com/manifest.mpd")
+        );
+        assert_eq!(info.formats.len(), 2);
+        assert_eq!(info.captions[0].language, "en");
+        assert_eq!(info.segments.len(), 1);
+        assert_eq!(
+            info.correction.as_ref().unwrap().title.as_deref(),
+            Some("Calm title")
+        );
+
+        // Bare title shape, and no manifest at all.
+        let info = WatchInfo::from_value(&json!({
+            "videoId": "v2", "title": "T", "deArrowTitle": "Calmer"
+        }));
+        assert_eq!(info.manifest_src, None);
+        assert_eq!(
+            info.correction.as_ref().unwrap().title.as_deref(),
+            Some("Calmer")
+        );
+    }
+
+    #[test]
+    fn watch_player_loads_and_reacts_to_bridge_events() {
+        use crate::player::{BridgeCommand, BridgeEvent, PlayerState};
+        let info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "title": "Title", "lengthSeconds": 100,
+            "dashUrl": "https://example.com/manifest.mpd",
+            "sponsorBlockSegments": [
+                {"UUID": "s1", "category": "sponsor", "segment": [10.0, 25.0]}
+            ]
+        }));
+        let queue: Vec<VideoRow> = [
+            json!({"videoId": "v1", "title": "Title"}),
+            json!({"videoId": "gone", "title": "Gone", "unavailable": true}),
+            json!({"videoId": "v2", "title": "Next"}),
+        ]
+        .iter()
+        .map(VideoRow::from_value)
+        .collect();
+        let (mut player, commands) = watch_player(&info, &queue);
+        assert_eq!(
+            commands,
+            [BridgeCommand::Load {
+                video_id: "v1".into(),
+                manifest_src: Some("https://example.com/manifest.mpd".into()),
+                start_time: 0.0,
+                autoplay: true,
+            }]
+        );
+        assert_eq!(player.state, PlayerState::Loading);
+        assert_eq!(player.duration, 100.0);
+
+        // Bridge events drive state; SponsorBlock auto-skip and
+        // autoplay-next come back as commands for dispatch.
+        player.apply_event(BridgeEvent::Loaded { duration: 100.0 });
+        player.apply_event(BridgeEvent::Playing);
+        assert_eq!(
+            player.apply_event(BridgeEvent::TimeUpdate {
+                current_time: 12.0,
+                duration: 100.0,
+            }),
+            [BridgeCommand::Seek { seconds: 25.0 }]
+        );
+        let commands = player.apply_event(BridgeEvent::Ended);
+        assert!(matches!(
+            &commands[0],
+            BridgeCommand::Load { video_id, .. } if video_id == "v2"
+        ));
+
+        // No video id: nothing loads.
+        let (player, commands) = watch_player(&WatchInfo::default(), &[]);
+        assert_eq!(player.state, PlayerState::Idle);
+        assert!(commands.is_empty());
     }
 }

@@ -80,6 +80,10 @@ Global:
   Auto: تلقائي
   'Off': إيقاف
   None: لا شيء
+  Loading: "جارٍ التحميل…"
+  Retry: "إعادة المحاولة"
+  Unknown date: "تاريخ غير معروف"
+  Yesterday: "أمس"
 Search Listing:
   Label:
     Members Only: الأعضاء فقط
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} دقيقة'
   Hours: '{hours} ساعة'
   Hours and minutes: '{hours} ساعة {minutes} دقيقة'
+  Breakdown Title: "التفصيل"
+  Range: "النطاق"
 Home Page:
   Show in full on the overview: 'العرض كاملًا في النظرة العامة'
   Show in full on the overview description: 'يعرض الخلاصة كاملة هنا بدلًا من صف واحد، دون علامة تبويب خاصة بها.'
@@ -358,6 +364,7 @@ Trending:
   Music: موسيقى
   Load Error: تعذر تحميل العناصر الشائعة.
   Unsupported Backend: يتطلب الاتجاه واجهة برمجة التطبيقات المحلية. حدد واجهة برمجة التطبيقات المحلية أو قم بتمكين الخلفية الاحتياطية.
+  No trending videos: "لا توجد فيديوهات رائجة"
 Most Popular Feed Empty: الموجز الأكثر شهرة لهذا المثيل Invidious فارغ.
 Most Popular Load Error: "تعذّر تحميل الموجز الأكثر شهرة."
 Feed:
@@ -429,6 +436,8 @@ User Playlists:
     Create on YouTube: "إنشاؤها على YouTube أيضًا"
   YouTube Playlists Only Take YouTube Videos: قوائم تشغيل YouTube تقبل فيديوهات YouTube فقط
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} قائمة تشغيل على YouTube تقبل فيديوهات YouTube فقط"
+  No playlists yet: "لا توجد قوائم تشغيل بعد."
+  Play all: "تشغيل الكل"
 History:
   Empty Description: "ستظهر هنا مقاطع الفيديو التي تشاهدها."
   History Off: "سجل المشاهدة متوقف"
@@ -472,6 +481,7 @@ History:
   Custom: مخصص
   History Older Than Days Removed: 'تمت إزالة سجل المشاهدة الأقدم من {days} يوم | تمت إزالة سجل المشاهدة الأقدم من يوم واحد | تمت إزالة سجل المشاهدة الأقدم من يومين ({days}) | تمت إزالة سجل المشاهدة الأقدم من {days} أيام | تمت إزالة سجل المشاهدة الأقدم من {days} يومًا | تمت إزالة سجل المشاهدة الأقدم من {days} يوم'
   Any Date: أي تاريخ
+  Remove from history: "إزالة {title} من السجل"
 Settings:
   Restart Required: 'إعادة التشغيل مطلوبة'
   Experimental Badge: تجريبي
@@ -853,6 +863,10 @@ Settings:
       Content Language: لغة المحتوى
       App Language: لغة التطبيق
     Platforms You Use: المنصات التي تستخدمها
+    "Could not load Invidious instances: {error}": "تعذر تحميل مثيلات Invidious العامة: {error}"
+    Invidious instance list not loaded: "لم يتم تحميل قائمة مثيلات Invidious العامة. اكتب عنوان مثيل بدلاً من ذلك."
+    Loading Invidious instances: "جارٍ تحميل مثيلات Invidious العامة"
+    No public Invidious instances: "لم تُدرج أي مثيلات Invidious عامة قابلة للاستخدام. اكتب عنوان مثيل بدلاً من ذلك."
   Context Menu Search Settings:
     Context Menu Search Settings: "البحث عن النص المحدد"
     Description: اختر محركات البحث التي تظهر عند النقر بزر الماوس الأيمن فوق النص المحدد. عمليات البحث مفتوحة في المتصفح الافتراضي الخاص بك.
@@ -2201,6 +2215,7 @@ Settings:
     Data Settings:
       Export backup: "النقل إلى جهاز جديد, حفظ البيانات, نسخة احتياطية"
   Turn On Above: فعّل «{setting}» أعلاه لتغيير هذا الإعداد.
+  Settings panels: "لوحات الإعدادات"
 Tutorial:
   Skip: تخطي
   Next: التالي
@@ -2248,6 +2263,9 @@ About:
   Matrix: Matrix
   Email: بريد إلكتروني
   Show tutorial: عرض الدليل التعليمي
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "إبقاء البيانات منفصلة"
   Keep Data Separate Tooltip: "يمنح هذا الملف الشخصي اشتراكاته وسجل مشاهدته وقوائم تشغيله وسجل بحثه وإحصاءات مشاهدته وطابوره الخاصة. لا تراها ملفاتك الشخصية الأخرى، ولا يرى هذا الملف الشخصي بيانات تلك الملفات. لا يمكنك تغيير هذا بعد إنشاء الملف الشخصي."
@@ -2290,6 +2308,12 @@ Profile:
   Use Shared Settings: "استخدام الإعدادات المشتركة"
   Use Shared Settings Warning: "سيستخدم {profile} إعداداتك المشتركة مرة أخرى، وستُحذف الإعدادات التي غيّرتها له."
   Profile Could Not Be Saved: "تعذّر حفظ الملف الشخصي"
+  Background: "الخلفية: {color}"
+  Main suffix: " (الرئيسي)"
+  Name: "الاسم: {name}"
+  No profiles: "لا توجد ملفات شخصية"
+  Search subscriptions: "بحث في الاشتراكات"
+  Text: "النص: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'إعدادات الاشتراك (مشترك في {profiles})'
   Hide Watched: إخفاء ما تمت مشاهدته
@@ -2339,6 +2363,7 @@ Channel:
     Sort Types:
       Most Videos: الأكثر فيديوهات
       Fewest Videos: الأقل فيديوهات
+  Channel tabs: "علامات تبويب القناة"
 Video:
   History could not be updated: "تعذّر تحديث سجلّك."
   Stream Uptime: مدة البث
@@ -2753,6 +2778,9 @@ Video:
   Translate Chat Message: "ترجمة الرسالة"
   Show Original Chat Message: "عرض الرسالة الأصلية"
   Translating Chat Message: "جارٍ ترجمة الرسالة"
+  Live Badge: "مباشر"
+  Short Badge: "قصير"
+  Upcoming Badge: "قادم"
 Playlist:
   Jump to Current Video: "الانتقال إلى الفيديو الحالي"
   Sort Loading Progress: "جارٍ تحميل الفيديوهات للفرز: {loaded} من {total}"
@@ -3484,6 +3512,7 @@ Channels:
     Last Upload Newest: آخر رفع (الأحدث)
     Last Upload Oldest: آخر رفع (الأقدم)
     Recently Added: المضافة حديثًا
+  No subscribed channels yet: "لا توجد قنوات مشترك بها بعد."
 Search Bar:
   Use Suggestion: استخدام الاقتراح
   Open Search Container: فتح مربع البحث
@@ -3919,6 +3948,8 @@ Removed Videos:
     Private: جعلت {channel} فيديو خاصًا
     Unlisted: ألغت {channel} إدراج فيديو
     Unavailable: لم يعد فيديو من {channel} متاحًا
+  Any time: "في أي وقت"
+  Last year: "العام الماضي"
 Twitch Account:
   Message Unconfirmed: "لم يؤكد Twitch الرسالة، لذا ربما لم تُرسل."
   Send a Message: إرسال رسالة باسم {name}
@@ -4064,3 +4095,21 @@ Restart Confirmation:
   Message: 'التنزيلات التي لا تزال قيد التشغيل: {count}. هل تريد إعادة تشغيل OpenTubeX على أي حال؟ | لا يزال أحد التنزيلات قيد التشغيل. هل تريد إعادة تشغيل OpenTubeX على أي حال؟ | التنزيلات التي لا تزال قيد التشغيل: {count}. هل تريد إعادة تشغيل OpenTubeX على أي حال؟ | التنزيلات التي لا تزال قيد التشغيل: {count}. هل تريد إعادة تشغيل OpenTubeX على أي حال؟ | التنزيلات التي لا تزال قيد التشغيل: {count}. هل تريد إعادة تشغيل OpenTubeX على أي حال؟ | التنزيلات التي لا تزال قيد التشغيل: {count}. هل تريد إعادة تشغيل OpenTubeX على أي حال؟'
 Video Hidden: تم إخفاء الفيديو من البحث والتوصيات
 Video Unhidden: عاد الفيديو للظهور في البحث والتوصيات
+Search: "بحث"
+Player:
+  Idle: "خامل"
+  Loading: "جارٍ التحميل"
+  Playing: "جارٍ التشغيل"
+  Paused: "متوقف مؤقتًا"
+  Buffering: "جارٍ التخزين المؤقت"
+  Ended: "انتهى"
+  Previous: "السابق"
+  Pause: "إيقاف مؤقت"
+  Play: "تشغيل"
+  Next: "التالي"
+  Seek: "بحث"
+  Quality: "الجودة"
+  Auto quality: "تلقائي"
+  Captions: "الترجمة"
+  Captions off: "إيقاف"
+  Skip segment: "تخطي {category}"

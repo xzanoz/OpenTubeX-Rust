@@ -80,6 +80,10 @@ Global:
   Auto: אוטומטי
   'Off': כבוי
   None: ללא
+  Loading: "טוען…"
+  Retry: "נסה שוב"
+  Unknown date: "תאריך לא ידוע"
+  Yesterday: "אתמול"
 Search Listing:
   Label:
     Members Only: לחברים בלבד
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} דק׳'
   Hours: '{hours} שע׳'
   Hours and minutes: '{hours} שע׳ {minutes} דק׳'
+  Breakdown Title: "פירוט"
+  Range: "טווח"
 Home Page:
   Show in full on the overview: 'הצגה מלאה בסקירה הכללית'
   Show in full on the overview description: 'מציג כאן את כל הפיד במקום שורה אחת, בלי כרטיסייה משלו.'
@@ -358,6 +364,7 @@ Trending:
   Music: מוזיקה
   Load Error: לא ניתן לטעון את התוכן החם.
   Unsupported Backend: לתוכן החם דרוש Local API. יש לבחור ב־Local API או להפעיל מעבר לספק חלופי.
+  No trending videos: "אין סרטונים במגמה"
 Most Popular Feed Empty: עדכון התוכן הפופולרי ביותר של מופע Invidious זה ריק.
 Most Popular Load Error: "לא ניתן היה לטעון את עדכון התוכן הפופולרי ביותר."
 Feed:
@@ -429,6 +436,8 @@ User Playlists:
     Create on YouTube: "ליצור גם ב־YouTube"
   YouTube Playlists Only Take YouTube Videos: פלייליסטים של YouTube מקבלים רק סרטונים מ-YouTube
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} הוא פלייליסט של YouTube, שמקבל רק סרטונים מ-YouTube"
+  No playlists yet: "אין עדיין רשימות השמעה."
+  Play all: "נגן הכל"
 History:
   Empty Description: "סרטונים שצפית בהם יופיעו כאן."
   History Off: "היסטוריית הצפייה כבויה"
@@ -472,6 +481,7 @@ History:
   Custom: בהתאמה אישית
   History Older Than Days Removed: היסטוריית צפייה מלפני יותר מ־1 יום נמחקה | היסטוריית צפייה מלפני יותר מ־{days} ימים נמחקה | היסטוריית צפייה מלפני יותר מ־{days} ימים נמחקה
   Any Date: כל תאריך
+  Remove from history: "הסרת {title} מההיסטוריה"
 Settings:
   Restart Required: 'נדרשת הפעלה מחדש'
   Experimental Badge: ניסיוני
@@ -853,6 +863,10 @@ Settings:
       Content Language: שפת התוכן
       App Language: שפת האפליקציה
     Platforms You Use: פלטפורמות שבהן אתה משתמש
+    "Could not load Invidious instances: {error}": "לא ניתן לטעון מופעי Invidious ציבוריים: {error}"
+    Invidious instance list not loaded: "רשימת מופעי Invidious הציבוריים לא נטענה. הקלד כתובת מופע במקום זאת."
+    Loading Invidious instances: "טוען מופעי Invidious ציבוריים"
+    No public Invidious instances: "לא נרשמו מופעי Invidious ציבוריים שמישים. הקלד כתובת מופע במקום זאת."
   Context Menu Search Settings:
     Context Menu Search Settings: "חיפוש הטקסט הנבחר"
     Description: יש לבחור אילו מנועי חיפוש יופיעו בלחיצה ימנית על טקסט מסומן. החיפושים ייפתחו בדפדפן ברירת המחדל.
@@ -2205,6 +2219,7 @@ Settings:
     Data Settings:
       Export backup: "מעבר למכשיר חדש, שמירת נתונים, גיבוי"
   Turn On Above: כדי לשנות זאת, יש להפעיל את "{setting}" למעלה.
+  Settings panels: "חלוניות הגדרות"
 Tutorial:
   Skip: דילוג
   Next: הבא
@@ -2252,6 +2267,9 @@ About:
   Matrix: Matrix
   Email: דוא״ל
   Show tutorial: הצגת המדריך
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "שמירת הנתונים בנפרד"
   Keep Data Separate Tooltip: "נותן לפרופיל הזה מינויים, היסטוריית צפייה, רשימות נגינה, היסטוריית חיפוש, סטטיסטיקת צפייה ותור משלו. הפרופילים האחרים שלך לא רואים אותם, והפרופיל הזה לא רואה את הנתונים שלהם. אי אפשר לשנות זאת לאחר יצירת הפרופיל."
@@ -2294,6 +2312,12 @@ Profile:
   Use Shared Settings: "להשתמש בהגדרות המשותפות"
   Use Shared Settings Warning: "{profile} ישתמש שוב בהגדרות המשותפות שלך, וההגדרות ששינית עבורו יימחקו."
   Profile Could Not Be Saved: "לא ניתן היה לשמור את הפרופיל"
+  Background: "רקע: {color}"
+  Main suffix: " (ראשי)"
+  Name: "שם: {name}"
+  No profiles: "אין פרופילים"
+  Search subscriptions: "חיפוש מנויים"
+  Text: "טקסט: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'הגדרות מינוי (מנוי ב־{profiles})'
   Hide Watched: הסתרת סרטונים שנצפו
@@ -2343,6 +2367,7 @@ Channel:
     Sort Types:
       Most Videos: הכי הרבה סרטונים
       Fewest Videos: הכי מעט סרטונים
+  Channel tabs: "לשוניות ערוץ"
 Video:
   History could not be updated: "לא ניתן היה לעדכן את ההיסטוריה שלך."
   Stream Uptime: זמן שידור
@@ -2759,6 +2784,9 @@ Video:
   Translate Chat Message: "תרגום ההודעה"
   Show Original Chat Message: "הצגת ההודעה המקורית"
   Translating Chat Message: "ההודעה מתורגמת"
+  Live Badge: "שידור חי"
+  Short Badge: "SHORT"
+  Upcoming Badge: "בקרוב"
 Playlist:
   Jump to Current Video: "מעבר לסרטון הנוכחי"
   Sort Loading Progress: "טוען סרטונים למיון: {loaded} מתוך {total}"
@@ -3484,6 +3512,7 @@ Channels:
     Last Upload Newest: העלאה אחרונה (החדשה ביותר)
     Last Upload Oldest: העלאה אחרונה (הישנה ביותר)
     Recently Added: נוספו לאחרונה
+  No subscribed channels yet: "אין עדיין ערוצים עם מנוי."
 Search Bar:
   Use Suggestion: שימוש בהצעה
   Open Search Container: פתיחת שדה החיפוש
@@ -3919,6 +3948,8 @@ Removed Videos:
     Private: הערוץ {channel} הפך סרטון לפרטי
     Unlisted: הערוץ {channel} הסתיר סרטון מהרשימות
     Unavailable: סרטון מהערוץ {channel} כבר לא זמין
+  Any time: "בכל זמן"
+  Last year: "שנה שעברה"
 Twitch Account:
   Message Unconfirmed: "Twitch לא אישרה את ההודעה, ולכן ייתכן שהיא לא נשלחה."
   Send a Message: שליחת הודעה בתור {name}
@@ -4064,3 +4095,21 @@ Restart Confirmation:
   Message: 'הורדה עדיין פועלת. להפעיל מחדש את OpenTubeX בכל זאת? | הורדות שעדיין פועלות: {count}. להפעיל מחדש את OpenTubeX בכל זאת? | הורדות שעדיין פועלות: {count}. להפעיל מחדש את OpenTubeX בכל זאת?'
 Video Hidden: הסרטון הוסתר מהחיפוש ומההמלצות
 Video Unhidden: הסרטון מוצג שוב בחיפוש ובהמלצות
+Search: "חיפוש"
+Player:
+  Idle: "בטלה"
+  Loading: "טוען"
+  Playing: "מנגן"
+  Paused: "מושהה"
+  Buffering: "מאגר"
+  Ended: "הסתיים"
+  Previous: "הקודם"
+  Pause: "השהה"
+  Play: "נגן"
+  Next: "הבא"
+  Seek: "חיפוש"
+  Quality: "איכות"
+  Auto quality: "אוטומטי"
+  Captions: "כתוביות"
+  Captions off: "כבוי"
+  Skip segment: "דלג על {category}"

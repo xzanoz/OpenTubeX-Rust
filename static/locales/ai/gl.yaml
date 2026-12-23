@@ -80,6 +80,10 @@ Global:
   Auto: Automático
   'Off': Desactivado
   None: Ningunha
+  Loading: "Cargando…"
+  Retry: "Tentar de novo"
+  Unknown date: "Data descoñecida"
+  Yesterday: "Onte"
 Search Listing:
   Label:
     Members Only: Só para membros
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} h'
   Hours and minutes: '{hours} h {minutes} min'
+  Breakdown Title: "Desglose"
+  Range: "Intervalo"
 Home Page:
   Show in full on the overview: 'Mostrar completo no resumo'
   Show in full on the overview description: 'Mostra todo o feed aquí no canto dunha fila, sen lapela propia.'
@@ -358,6 +364,7 @@ Trending:
   Music: Música
   Load Error: Non se puideron cargar as tendencias.
   Unsupported Backend: As tendencias requiren a API local. Selecciona a API local ou activa o servizo alternativo.
+  No trending videos: "Sen vídeos en tendencia"
 Most Popular Feed Empty: A fonte «Máis populares» desta instancia de Invidious está baleira.
 Most Popular Load Error: "Non se puido cargar a fonte «Máis populares»."
 Feed:
@@ -429,6 +436,8 @@ User Playlists:
     Create on YouTube: "Crear tamén en YouTube"
   YouTube Playlists Only Take YouTube Videos: As listas de reprodución de YouTube só admiten vídeos de YouTube
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} é unha lista de reprodución de YouTube, que só admite vídeos de YouTube"
+  No playlists yet: "Aínda non hai listas de reprodución."
+  Play all: "Reproducir todo"
 History:
   Empty Description: "Os vídeos que vexas aparecerán aquí."
   History Off: "O historial de reprodución está desactivado"
@@ -472,6 +481,7 @@ History:
   Custom: Personalizado
   History Older Than Days Removed: Eliminouse o historial de visualización de máis de 1 día | Eliminouse o historial de visualización de máis de {days} días
   Any Date: Calquera data
+  Remove from history: "Eliminar {title} do historial"
 Settings:
   Restart Required: 'Cómpre reiniciar'
   Experimental Badge: Experimental
@@ -853,6 +863,10 @@ Settings:
       Content Language: Idioma do contido
       App Language: Idioma da aplicación
     Platforms You Use: Plataformas que usas
+    "Could not load Invidious instances: {error}": "Non se puideron cargar as instancias públicas de Invidious: {error}"
+    Invidious instance list not loaded: "A lista de instancias públicas de Invidious non está cargada. Escribe o enderezo dunha instancia."
+    Loading Invidious instances: "Cargando instancias públicas de Invidious"
+    No public Invidious instances: "Non se listou ningunha instancia pública de Invidious utilizable. Escribe o enderezo dunha instancia."
   Context Menu Search Settings:
     Context Menu Search Settings: "Buscar o texto seleccionado"
     Description: Escolle os motores de busca que aparecen ao premer co botón dereito sobre o texto seleccionado. As buscas ábrense no navegador predeterminado.
@@ -2201,6 +2215,7 @@ Settings:
     Data Settings:
       Export backup: "cambiar de dispositivo, novo dispositivo, gardar datos, copia de seguranza"
   Turn On Above: Activa «{setting}» arriba para cambiar isto.
+  Settings panels: "Paneis de configuración"
 Tutorial:
   Skip: Omitir
   Next: Seguinte
@@ -2248,6 +2263,9 @@ About:
   Matrix: Matrix
   Email: Correo electrónico
   Show tutorial: Amosar o titorial
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Manter os datos separados"
   Keep Data Separate Tooltip: "Dálle a este perfil as súas propias subscricións, historial de reprodución, listaxes de reprodución, historial de buscas, estatísticas de reprodución e cola. Os teus outros perfís non as ven, e este perfil non ve as deles. Non se pode cambiar despois de crear o perfil."
@@ -2290,6 +2308,12 @@ Profile:
   Use Shared Settings: "Usar a configuración compartida"
   Use Shared Settings Warning: "{profile} volverá usar a túa configuración compartida e eliminarase a configuración que cambiaches para el."
   Profile Could Not Be Saved: "Non se puido gardar o perfil"
+  Background: "Fondo: {color}"
+  Main suffix: " (principal)"
+  Name: "Nome: {name}"
+  No profiles: "Sen perfís"
+  Search subscriptions: "Buscar subscricións"
+  Text: "Texto: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Configuración da subscrición (subscrito en {profiles})'
   Hide Watched: Agochar os vistos
@@ -2339,6 +2363,7 @@ Channel:
     Sort Types:
       Most Videos: Máis vídeos
       Fewest Videos: Menos vídeos
+  Channel tabs: "Pestanas da canle"
 Video:
   History could not be updated: "Non se puido actualizar o teu historial."
   Stream Uptime: Tempo en directo
@@ -2762,6 +2787,9 @@ Video:
   Translate Chat Message: "Traducir a mensaxe"
   Show Original Chat Message: "Amosar a mensaxe orixinal"
   Translating Chat Message: "Traducindo a mensaxe"
+  Live Badge: "EN DIRECTO"
+  Short Badge: "SHORT"
+  Upcoming Badge: "PRÓXIMO"
 Playlist:
   Jump to Current Video: "Ir ao vídeo actual"
   Sort Loading Progress: "Cargando vídeos para ordenar: {loaded} de {total}"
@@ -3485,6 +3513,7 @@ Channels:
     Last Upload Newest: Última subida (máis recente)
     Last Upload Oldest: Última subida (máis antiga)
     Recently Added: Engadidas recentemente
+  No subscribed channels yet: "Aínda non hai canles subscritas."
 Search Bar:
   Use Suggestion: Usar a suxestión
   Open Search Container: Abrir o campo de busca
@@ -3920,6 +3949,8 @@ Removed Videos:
     Private: "{channel} cambiou un vídeo a privado"
     Unlisted: "{channel} cambiou un vídeo a non listado"
     Unavailable: Un vídeo de {channel} xa non está dispoñible
+  Any time: "En calquera momento"
+  Last year: "O ano pasado"
 Twitch Account:
   Message Unconfirmed: "Twitch non confirmou a mensaxe, así que quizais non se enviou."
   Send a Message: Enviar unha mensaxe como {name}
@@ -4065,3 +4096,21 @@ Restart Confirmation:
   Message: 'Aínda hai unha descarga en curso. Reiniciar OpenTubeX de todos os xeitos? | Descargas aínda en curso: {count}. Reiniciar OpenTubeX de todos os xeitos?'
 Video Hidden: Vídeo agochado da busca e das recomendacións
 Video Unhidden: O vídeo volve amosarse na busca e nas recomendacións
+Search: "Buscar"
+Player:
+  Idle: "Inactivo"
+  Loading: "Cargando"
+  Playing: "Reproducindo"
+  Paused: "En pausa"
+  Buffering: "Almacenando en búfer"
+  Ended: "Finalizado"
+  Previous: "Anterior"
+  Pause: "Pausa"
+  Play: "Reproducir"
+  Next: "Seguinte"
+  Seek: "Buscar"
+  Quality: "Calidade"
+  Auto quality: "Automático"
+  Captions: "Subtítulos"
+  Captions off: "Desactivado"
+  Skip segment: "Saltar {category}"

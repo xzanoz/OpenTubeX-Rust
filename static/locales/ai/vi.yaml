@@ -80,6 +80,10 @@ Global:
   Auto: Tự động
   'Off': Tắt
   None: Không có
+  Loading: "Đang tải…"
+  Retry: "Thử lại"
+  Unknown date: "Ngày không xác định"
+  Yesterday: "Hôm qua"
 Search Listing:
   Label:
     Members Only: Chỉ dành cho hội viên
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} phút'
   Hours: '{hours} giờ'
   Hours and minutes: '{hours} giờ {minutes} phút'
+  Breakdown Title: "Chi tiết"
+  Range: "Phạm vi"
 Home Page:
   Show in full on the overview: 'Hiển thị đầy đủ trong tổng quan'
   Show in full on the overview description: 'Hiển thị toàn bộ nguồn cấp ở đây thay vì một hàng, không có thẻ riêng.'
@@ -356,6 +362,7 @@ Trending:
   Music: Âm nhạc
   Load Error: Không thể tải nội dung thịnh hành.
   Unsupported Backend: Nội dung thịnh hành cần Local API. Hãy chọn Local API hoặc bật phương án dự phòng cho dịch vụ nền.
+  No trending videos: "Không có video thịnh hành"
 Most Popular Feed Empty: Bảng tin Phổ biến nhất của máy chủ Invidious này đang trống.
 Most Popular Load Error: "Không thể tải bảng tin Phổ biến nhất."
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Checking {playlistName} for unavailable videos: 'Đang kiểm tra video không khả dụng trong {playlistName} ({checked}/{total})'
   YouTube Playlists Only Take YouTube Videos: Danh sách phát YouTube chỉ nhận video YouTube
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} là danh sách phát YouTube, chỉ nhận video YouTube"
+  No playlists yet: "Chưa có danh sách phát."
+  Play all: "Phát tất cả"
 History:
   Empty Description: "Các video bạn xem sẽ xuất hiện ở đây."
   History Off: "Lịch sử xem đang tắt"
@@ -467,6 +476,7 @@ History:
   Custom: Tùy chỉnh
   History Older Than Days Removed: Đã xóa lịch sử xem cũ hơn {days} ngày
   Any Date: Ngày bất kỳ
+  Remove from history: "Xóa {title} khỏi lịch sử"
 Settings:
   Restart Required: 'Cần khởi động lại'
   Experimental Badge: Thử nghiệm
@@ -848,6 +858,10 @@ Settings:
       Content Language: Ngôn ngữ nội dung
       App Language: Ngôn ngữ ứng dụng
     Platforms You Use: Các nền tảng bạn sử dụng
+    "Could not load Invidious instances: {error}": "Không thể tải các phiên bản Invidious công khai: {error}"
+    Invidious instance list not loaded: "Danh sách phiên bản Invidious công khai chưa được tải. Hãy nhập địa chỉ một phiên bản."
+    Loading Invidious instances: "Đang tải các phiên bản Invidious công khai"
+    No public Invidious instances: "Không có phiên bản Invidious công khai nào dùng được trong danh sách. Hãy nhập địa chỉ một phiên bản."
   Context Menu Search Settings:
     Context Menu Search Settings: "Tìm kiếm văn bản đã chọn"
     Description: Chọn công cụ tìm kiếm xuất hiện khi bạn nhấp chuột phải vào văn bản đã chọn. Kết quả tìm kiếm sẽ mở trong trình duyệt mặc định.
@@ -2175,6 +2189,7 @@ Settings:
     Data Settings:
       Export backup: "chuyển sang thiết bị mới, lưu dữ liệu, sao lưu"
   Turn On Above: Bật “{setting}” ở trên để thay đổi mục này.
+  Settings panels: "Bảng cài đặt"
 Tutorial:
   Skip: Bỏ qua
   Next: Tiếp
@@ -2222,6 +2237,9 @@ About:
   Matrix: Matrix
   Email: Thư điện tử
   Show tutorial: Hiện hướng dẫn
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Giữ dữ liệu riêng biệt"
   Keep Data Separate Tooltip: "Cấp cho hồ sơ này các mục đăng ký, lịch sử xem, danh sách phát, lịch sử tìm kiếm, thống kê xem và hàng đợi riêng. Các hồ sơ khác của bạn không thấy chúng, và hồ sơ này cũng không thấy dữ liệu của các hồ sơ đó. Bạn không thể thay đổi điều này sau khi tạo hồ sơ."
@@ -2263,6 +2281,12 @@ Profile:
   Use Shared Settings: "Dùng cài đặt dùng chung"
   Use Shared Settings Warning: "{profile} sẽ dùng lại cài đặt dùng chung của bạn, và các cài đặt bạn đã thay đổi cho hồ sơ này sẽ bị xóa."
   Profile Could Not Be Saved: "Không thể lưu hồ sơ"
+  Background: "Nền: {color}"
+  Main suffix: " (chính)"
+  Name: "Tên: {name}"
+  No profiles: "Không có hồ sơ"
+  Search subscriptions: "Tìm đăng ký"
+  Text: "Văn bản: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Cài đặt đăng ký (đã đăng ký trong {profiles})'
   Hide Watched: Ẩn video đã xem
@@ -2307,6 +2331,7 @@ Channel:
     Sort Types:
       Most Videos: Nhiều video nhất
       Fewest Videos: Ít video nhất
+  Channel tabs: "Tab kênh"
 Video:
   History could not be updated: "Không thể cập nhật lịch sử của bạn."
   Stream Uptime: Thời gian phát trực tiếp
@@ -2717,6 +2742,9 @@ Video:
   Translate Chat Message: "Dịch tin nhắn"
   Show Original Chat Message: "Hiện tin nhắn gốc"
   Translating Chat Message: "Đang dịch tin nhắn"
+  Live Badge: "TRỰC TIẾP"
+  Short Badge: "SHORT"
+  Upcoming Badge: "SẮP TỚI"
 Playlist:
   Jump to Current Video: "Chuyển đến video hiện tại"
   Sort Loading Progress: "Đang tải video để sắp xếp: {loaded}/{total}"
@@ -3440,6 +3468,7 @@ Channels:
     Last Upload Newest: Lần tải lên gần nhất (Mới nhất)
     Last Upload Oldest: Lần tải lên gần nhất (Cũ nhất)
     Recently Added: Mới thêm gần đây
+  No subscribed channels yet: "Chưa có kênh đã đăng ký."
 Search Bar:
   Use Suggestion: Dùng gợi ý
   Video Link: "Video: {title}"
@@ -3873,6 +3902,8 @@ Removed Videos:
     Private: "{channel} đã chuyển một video sang riêng tư"
     Unlisted: "{channel} đã chuyển một video sang không liệt kê"
     Unavailable: Một video của {channel} không còn khả dụng
+  Any time: "Bất kỳ lúc nào"
+  Last year: "Năm ngoái"
 Twitch Account:
   Message Unconfirmed: "Twitch không xác nhận tin nhắn, nên có thể tin nhắn chưa được gửi."
   Send a Message: Gửi tin nhắn với tên {name}
@@ -4018,3 +4049,21 @@ Restart Confirmation:
   Message: 'Còn {count} lượt tải xuống đang chạy. Vẫn khởi động lại OpenTubeX?'
 Video Hidden: Đã ẩn video khỏi tìm kiếm và đề xuất
 Video Unhidden: Video đã hiển thị lại trong tìm kiếm và đề xuất
+Search: "Tìm kiếm"
+Player:
+  Idle: "Không hoạt động"
+  Loading: "Đang tải"
+  Playing: "Đang phát"
+  Paused: "Đã tạm dừng"
+  Buffering: "Đang đệm"
+  Ended: "Đã kết thúc"
+  Previous: "Trước"
+  Pause: "Tạm dừng"
+  Play: "Phát"
+  Next: "Tiếp theo"
+  Seek: "Tìm"
+  Quality: "Chất lượng"
+  Auto quality: "Tự động"
+  Captions: "Phụ đề"
+  Captions off: "Tắt"
+  Skip segment: "Bỏ qua {category}"

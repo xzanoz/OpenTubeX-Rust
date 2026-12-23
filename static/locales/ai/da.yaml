@@ -82,6 +82,10 @@ Global:
   Auto: Automatisk
   'Off': Fra
   None: Ingen
+  Loading: "Indlæser…"
+  Retry: "Prøv igen"
+  Unknown date: "Ukendt dato"
+  Yesterday: "I går"
 Search Listing:
   Label:
     Members Only: Kun for medlemmer
@@ -162,6 +166,8 @@ Stats:
   Minutes: '{minutes} min.'
   Hours: '{hours} t.'
   Hours and minutes: '{hours} t. {minutes} min.'
+  Breakdown Title: "Fordeling"
+  Range: "Interval"
 Home Page:
   Show in full on the overview: 'Vis helt i oversigten'
   Show in full on the overview description: 'Viser hele feedet her i stedet for en række, uden en egen fane.'
@@ -360,6 +366,7 @@ Trending:
   Music: Musik
   Load Error: Populært indhold kunne ikke indlæses.
   Unsupported Backend: Populært indhold kræver Local API. Vælg Local API, eller slå reservebackend til.
+  No trending videos: "Ingen trendvideoer"
 Most Popular Feed Empty: Denne Invidious-instans' feed med det mest populære indhold er tomt.
 Most Popular Load Error: "Feedet med det mest populære indhold kunne ikke indlæses."
 Feed:
@@ -433,6 +440,8 @@ User Playlists:
     Create on YouTube: "Opret også på YouTube"
   YouTube Playlists Only Take YouTube Videos: YouTube-playlister tager kun YouTube-videoer
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} er en YouTube-playliste, som kun tager YouTube-videoer"
+  No playlists yet: "Ingen afspilningslister endnu."
+  Play all: "Afspil alle"
 History:
   Empty Description: "Videoer, du ser, vises her."
   History Off: "Visningshistorik er slået fra"
@@ -478,6 +487,7 @@ History:
   Custom: Brugerdefineret
   History Older Than Days Removed: Visningshistorik, der er ældre end 1 dag, er blevet slettet | Visningshistorik, der er ældre end {days} dage, er blevet slettet
   Any Date: Enhver dato
+  Remove from history: "Fjern {title} fra historikken"
 Settings:
   Restart Required: 'Genstart påkrævet'
   Experimental Badge: Eksperimentel
@@ -859,6 +869,10 @@ Settings:
       Content Language: Indholdssprog
       App Language: Appsprog
     Platforms You Use: Platforme, du bruger
+    "Could not load Invidious instances: {error}": "Kunne ikke indlæse offentlige Invidious-instanser: {error}"
+    Invidious instance list not loaded: "Listen over offentlige Invidious-instanser er ikke indlæst. Indtast i stedet en instansadresse."
+    Loading Invidious instances: "Indlæser offentlige Invidious-instanser"
+    No public Invidious instances: "Ingen brugbare offentlige Invidious-instanser på listen. Indtast i stedet en instansadresse."
   Context Menu Search Settings:
     Context Menu Search Settings: "Søg efter markeret tekst"
     Description: Vælg, hvilke søgemaskiner der vises, når du højreklikker på markeret tekst. Søgninger åbnes i din standardbrowser.
@@ -2224,6 +2238,7 @@ Settings:
     Data Settings:
       Export backup: "flyt til ny enhed, gem data, sikkerhedskopi, backup"
   Turn On Above: Slå »{setting}« til ovenfor for at ændre dette.
+  Settings panels: "Indstillingspaneler"
 Tutorial:
   Skip: Spring over
   Next: Næste
@@ -2274,6 +2289,9 @@ About:
   Please read the {roomRulesLink}: Læs venligst {roomRulesLink}
   OpenTubeX is made possible by {creditsPageLink}: OpenTubeX er gjort muligt af {creditsPageLink}
   Show tutorial: Vis vejledning
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Hold data adskilt"
   Keep Data Separate Tooltip: "Giver denne profil sine egne abonnementer, visningshistorik, playlister, søgehistorik, seerstatistik og kø. Dine andre profiler kan ikke se dem, og denne profil kan ikke se deres. Du kan ikke ændre det, når profilen er oprettet."
@@ -2316,6 +2334,12 @@ Profile:
   Use Shared Settings: "Brug delte indstillinger"
   Use Shared Settings Warning: "{profile} bruger dine delte indstillinger igen, og de indstillinger, du har ændret for den, slettes."
   Profile Could Not Be Saved: "Profilen kunne ikke gemmes"
+  Background: "Baggrund: {color}"
+  Main suffix: " (primær)"
+  Name: "Navn: {name}"
+  No profiles: "Ingen profiler"
+  Search subscriptions: "Søg abonnementer"
+  Text: "Tekst: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Abonnementsindstillinger (abonneret i {profiles})'
   Hide Watched: Skjul sete
@@ -2365,6 +2389,7 @@ Channel:
     Sort Types:
       Most Videos: Flest videoer
       Fewest Videos: Færrest videoer
+  Channel tabs: "Kanalsider"
 Video:
   History could not be updated: "Din historik kunne ikke opdateres."
   Stream Uptime: Sendetid
@@ -2785,6 +2810,9 @@ Video:
   Translate Chat Message: "Oversæt besked"
   Show Original Chat Message: "Vis den oprindelige besked"
   Translating Chat Message: "Oversætter besked"
+  Live Badge: "LIVE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "KOMMENDE"
 Playlist:
   Jump to Current Video: "Gå til den aktuelle video"
   Sort Loading Progress: "Indlæser videoer til sortering: {loaded} af {total}"
@@ -3517,6 +3545,7 @@ Channels:
     Last Upload Newest: Seneste upload (nyeste)
     Last Upload Oldest: Seneste upload (ældste)
     Recently Added: Senest tilføjet
+  No subscribed channels yet: "Ingen abonnerede kanaler endnu."
 Search Bar:
   Use Suggestion: Brug forslag
   Open Search Container: Åbn søgefelt
@@ -3952,6 +3981,8 @@ Removed Videos:
     Private: "{channel} gjorde en video privat"
     Unlisted: "{channel} gjorde en video ikke-noteret"
     Unavailable: En video fra {channel} er ikke længere tilgængelig
+  Any time: "Når som helst"
+  Last year: "Sidste år"
 Twitch Account:
   Message Unconfirmed: "Twitch bekræftede ikke beskeden, så den er muligvis ikke sendt."
   Send a Message: Send en besked som {name}
@@ -4097,3 +4128,21 @@ Restart Confirmation:
   Message: 'En download kører stadig. Genstart OpenTubeX alligevel? | Downloads, der stadig kører: {count}. Genstart OpenTubeX alligevel?'
 Video Hidden: Video skjult fra søgning og anbefalinger
 Video Unhidden: Video vises igen i søgning og anbefalinger
+Search: "Søg"
+Player:
+  Idle: "Inaktiv"
+  Loading: "Indlæser"
+  Playing: "Afspiller"
+  Paused: "Sat på pause"
+  Buffering: "Buffer"
+  Ended: "Afsluttet"
+  Previous: "Forrige"
+  Pause: "Pause"
+  Play: "Afspil"
+  Next: "Næste"
+  Seek: "Søg"
+  Quality: "Kvalitet"
+  Auto quality: "Auto"
+  Captions: "Undertekster"
+  Captions off: "Fra"
+  Skip segment: "Spring {category} over"

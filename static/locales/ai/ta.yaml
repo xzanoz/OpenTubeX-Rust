@@ -80,6 +80,10 @@ Global:
   Auto: தானியங்கு
   'Off': முடக்கு
   None: ஏதுமில்லை
+  Loading: "ஏற்றுகிறது…"
+  Retry: "மீண்டும் முயற்சி"
+  Unknown date: "தெரியாத தேதி"
+  Yesterday: "நேற்று"
 Search Listing:
   Label:
     Members Only: உறுப்பினர்களுக்கு மட்டும்
@@ -171,6 +175,8 @@ Stats:
   Minutes: '{minutes} நிமி.'
   Hours: '{hours} மணி'
   Hours and minutes: '{hours} மணி {minutes} நிமி.'
+  Breakdown Title: "பிரிவு"
+  Range: "வரம்பு"
 Home Page:
   Show in full on the overview: 'மேலோட்டத்தில் முழுமையாகக் காட்டு'
   Show in full on the overview description: 'ஒரு வரிசைக்குப் பதிலாக முழு ஊட்டத்தையும் இங்கே காட்டும், தனி தாவல் இல்லாமல்.'
@@ -369,6 +375,7 @@ Trending:
   Music: இசை
   Load Error: பிரபலமானவற்றை ஏற்ற முடியவில்லை.
   Unsupported Backend: பிரபலமானவற்றுக்கு Local API தேவை. Local API-ஐத் தேர்ந்தெடுக்கவும் அல்லது பின்தள மாற்றுவழியை இயக்கவும்.
+  No trending videos: "பிரபலமான வீடியோக்கள் இல்லை"
 Most Popular Feed Empty: இந்த Invidious நிகழ்வின் மிகவும் பிரபலமானவை ஊட்டம் காலியாக உள்ளது.
 Most Popular Load Error: "மிகவும் பிரபலமானவை ஊட்டத்தை ஏற்ற முடியவில்லை."
 Feed:
@@ -438,6 +445,8 @@ User Playlists:
     Checking {playlistName} for unavailable videos: '{playlistName} இல் கிடைக்காத காணொளிகள் சரிபார்க்கப்படுகின்றன ({checked}/{total})'
   YouTube Playlists Only Take YouTube Videos: YouTube பிளேலிஸ்ட்கள் YouTube வீடியோக்களை மட்டுமே ஏற்கும்
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} ஒரு YouTube பிளேலிஸ்ட், இது YouTube வீடியோக்களை மட்டுமே ஏற்கும்"
+  No playlists yet: "இன்னும் பிளேலிஸ்ட்கள் இல்லை."
+  Play all: "அனைத்தையும் இயக்கு"
 History:
   Empty Description: "நீங்கள் பார்க்கும் காணொளிகள் இங்கே தோன்றும்."
   History Off: "பார்வை வரலாறு முடக்கப்பட்டுள்ளது"
@@ -481,6 +490,7 @@ History:
   Custom: தனிப்பயன்
   History Older Than Days Removed: 1 நாளுக்கு முந்தைய பார்வை வரலாறு நீக்கப்பட்டது | {days} நாட்களுக்கு முந்தைய பார்வை வரலாறு நீக்கப்பட்டது
   Any Date: எந்தத் தேதியும்
+  Remove from history: "{title} ஐ வரலாற்றிலிருந்து அகற்று"
 Settings:
   Restart Required: 'மறுதொடக்கம் தேவை'
   Experimental Badge: சோதனை நிலை
@@ -862,6 +872,10 @@ Settings:
       Content Language: உள்ளடக்க மொழி
       App Language: செயலி மொழி
     Platforms You Use: நீங்கள் பயன்படுத்தும் தளங்கள்
+    "Could not load Invidious instances: {error}": "பொது Invidious நிகழ்வுகளை ஏற்ற முடியவில்லை: {error}"
+    Invidious instance list not loaded: "பொது Invidious நிகழ்வுகளின் பட்டியல் ஏற்றப்படவில்லை. அதற்குப் பதிலாக ஒரு நிகழ்வு முகவரியை உள்ளிடவும்."
+    Loading Invidious instances: "பொது Invidious நிகழ்வுகளை ஏற்றுகிறது"
+    No public Invidious instances: "பயன்படுத்தக்கூடிய பொது Invidious நிகழ்வுகள் பட்டியலிடப்படவில்லை. அதற்குப் பதிலாக ஒரு நிகழ்வு முகவரியை உள்ளிடவும்."
   Context Menu Search Settings:
     Context Menu Search Settings: "தேர்ந்தெடுத்த உரையைத் தேடு"
     Description: தேர்ந்தெடுத்த உரையை வலது கிளிக் செய்யும்போது தோன்ற வேண்டிய தேடுபொறிகளைத் தேர்ந்தெடுக்கவும். தேடல்கள் உங்கள் இயல்புநிலை உலாவியில் திறக்கும்.
@@ -2212,6 +2226,7 @@ Settings:
     Data Settings:
       Export backup: "புதிய சாதனத்திற்கு மாற்று, தரவைச் சேமி, காப்புப்பிரதி"
   Turn On Above: இதை மாற்ற, மேலே உள்ள “{setting}” என்பதை இயக்கவும்.
+  Settings panels: "அமைப்புகள் பலகங்கள்"
 Tutorial:
   Skip: தவிர்
   Next: அடுத்து
@@ -2259,6 +2274,9 @@ About:
   Matrix: Matrix
   Email: மின்னஞ்சல்
   Show tutorial: பயிற்சியைக் காட்டு
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "தரவைத் தனியாக வைத்திருங்கள்"
   Keep Data Separate Tooltip: "இந்தச் சுயவிவரத்துக்கு அதன் சொந்த சந்தாக்கள், பார்வை வரலாறு, பிளேலிச்ட்கள், தேடல் வரலாறு, பார்வைப் புள்ளிவிவரங்கள், வரிசை ஆகியவற்றை வழங்குகிறது. உங்கள் மற்ற சுயவிவரங்கள் அவற்றைப் பார்க்காது, இந்தச் சுயவிவரமும் அவற்றின் தரவைப் பார்க்காது. சுயவிவரத்தை உருவாக்கிய பிறகு இதை மாற்ற முடியாது."
@@ -2301,6 +2319,12 @@ Profile:
   Use Shared Settings: "பகிரப்பட்ட அமைப்புகளைப் பயன்படுத்து"
   Use Shared Settings Warning: "{profile} மீண்டும் உங்கள் பகிரப்பட்ட அமைப்புகளைப் பயன்படுத்தும், அதற்காக நீங்கள் மாற்றிய அமைப்புகள் நீக்கப்படும்."
   Profile Could Not Be Saved: "சுயவிவரத்தைச் சேமிக்க முடியவில்லை"
+  Background: "பின்னணி: {color}"
+  Main suffix: " (முதன்மை)"
+  Name: "பெயர்: {name}"
+  No profiles: "சுயவிவரங்கள் இல்லை"
+  Search subscriptions: "சந்தாக்களைத் தேடு"
+  Text: "உரை: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'சந்தா அமைப்புகள் ({profiles} இல் சந்தா செய்யப்பட்டது)'
   Hide Watched: பார்த்தவற்றை மறை
@@ -2350,6 +2374,7 @@ Channel:
     Sort Types:
       Most Videos: அதிகக் காணொளிகள்
       Fewest Videos: குறைந்த காணொளிகள்
+  Channel tabs: "சேனல் தாவல்கள்"
 Video:
   History could not be updated: "உங்கள் வரலாற்றைப் புதுப்பிக்க முடியவில்லை."
   Stream Uptime: ஒளிபரப்பு நேரம்
@@ -2770,6 +2795,9 @@ Video:
   Translate Chat Message: "செய்தியை மொழிபெயர்"
   Show Original Chat Message: "அசல் செய்தியைக் காட்டு"
   Translating Chat Message: "செய்தி மொழிபெயர்க்கப்படுகிறது"
+  Live Badge: "நேரலை"
+  Short Badge: "SHORT"
+  Upcoming Badge: "வரவிருக்கும்"
 Playlist:
   Jump to Current Video: "தற்போதைய வீடியோவுக்குச் செல்"
   Sort Loading Progress: "வரிசைப்படுத்த வீடியோக்கள் ஏற்றப்படுகின்றன: {total} இல் {loaded}"
@@ -3495,6 +3523,7 @@ Channels:
     Last Upload Newest: கடைசிப் பதிவேற்றம் (புதியது)
     Last Upload Oldest: கடைசிப் பதிவேற்றம் (பழையது)
     Recently Added: சமீபத்தில் சேர்க்கப்பட்டவை
+  No subscribed channels yet: "இன்னும் சந்தா செலுத்திய சேனல்கள் இல்லை."
 Search Bar:
   Use Suggestion: பரிந்துரையைப் பயன்படுத்து
   Open Search Container: தேடல் பெட்டியைத் திற
@@ -3920,6 +3949,8 @@ Removed Videos:
     Private: "{channel} ஒரு காணொளியைத் தனிப்பட்டதாக்கியது"
     Unlisted: "{channel} ஒரு காணொளியைப் பட்டியலிடப்படாததாக்கியது"
     Unavailable: "{channel} சேனலின் ஒரு காணொளி இனி கிடைக்கவில்லை"
+  Any time: "எந்த நேரத்திலும்"
+  Last year: "கடந்த ஆண்டு"
 Twitch Account:
   Message Unconfirmed: "Twitch செய்தியை உறுதிப்படுத்தவில்லை, எனவே அது அனுப்பப்படாமல் இருக்கலாம்."
   Send a Message: "{name} ஆக ஒரு செய்தியை அனுப்பு"
@@ -4065,3 +4096,21 @@ Restart Confirmation:
   Message: 'ஒரு பதிவிறக்கம் இன்னும் நடந்துகொண்டிருக்கிறது. இருந்தாலும் OpenTubeX-ஐ மறுதொடக்கம் செய்யவா? | இன்னும் நடந்துகொண்டிருக்கும் பதிவிறக்கங்கள்: {count}. இருந்தாலும் OpenTubeX-ஐ மறுதொடக்கம் செய்யவா?'
 Video Hidden: தேடல் மற்றும் பரிந்துரைகளிலிருந்து வீடியோ மறைக்கப்பட்டது
 Video Unhidden: வீடியோ மீண்டும் தேடல் மற்றும் பரிந்துரைகளில் காட்டப்படுகிறது
+Search: "தேடு"
+Player:
+  Idle: "செயலற்றது"
+  Loading: "ஏற்றுகிறது"
+  Playing: "இயங்குகிறது"
+  Paused: "இடைநிறுத்தப்பட்டது"
+  Buffering: "இடையகம்"
+  Ended: "முடிந்தது"
+  Previous: "முந்தையது"
+  Pause: "இடைநிறுத்து"
+  Play: "இயக்கு"
+  Next: "அடுத்தது"
+  Seek: "தேடு"
+  Quality: "தரம்"
+  Auto quality: "தானியங்கி"
+  Captions: "வசனங்கள்"
+  Captions off: "அணை"
+  Skip segment: "{category} ஐத் தவிர்"

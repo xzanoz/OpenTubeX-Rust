@@ -80,6 +80,10 @@ Global:
   Auto: 自动
   'Off': 关闭
   None: 无
+  Loading: "加载中…"
+  Retry: "重试"
+  Unknown date: "未知日期"
+  Yesterday: "昨天"
 Search Listing:
   Label:
     Members Only: 仅限会员
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} 分钟'
   Hours: '{hours} 小时'
   Hours and minutes: '{hours} 小时 {minutes} 分钟'
+  Breakdown Title: "明细"
+  Range: "范围"
 Home Page:
   Show in full on the overview: '在概览中完整显示'
   Show in full on the overview description: '在此处显示整个推荐流而不是一行，且不再单独占用一个标签页。'
@@ -356,6 +362,7 @@ Trending:
   Music: 音乐
   Load Error: 无法加载热门内容。
   Unsupported Backend: 热门内容需要使用 Local API。请选择 Local API 或启用后端回退。
+  No trending videos: "无热门视频"
 Most Popular Feed Empty: 此 Invidious 实例的“最受欢迎”订阅源为空。
 Most Popular Load Error: "无法加载“最受欢迎”订阅源。"
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Checking {playlistName} for unavailable videos: '正在检查 {playlistName} 中不可用的视频 ({checked}/{total})'
   YouTube Playlists Only Take YouTube Videos: YouTube 播放列表只能保存 YouTube 视频
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} 是 YouTube 播放列表，只能保存 YouTube 视频"
+  No playlists yet: "尚无播放列表。"
+  Play all: "播放全部"
 History:
   Empty Description: "你观看的视频会显示在这里。"
   History Off: "观看记录已关闭"
@@ -467,6 +476,7 @@ History:
   Custom: 自定义
   History Older Than Days Removed: 已删除 {days} 天前的观看历史记录
   Any Date: 任意日期
+  Remove from history: "将 {title} 从历史记录中移除"
 Settings:
   Restart Required: '需要重启'
   Experimental Badge: 实验性
@@ -848,6 +858,10 @@ Settings:
       Content Language: 内容语言
       App Language: 应用语言
     Platforms You Use: 你使用的平台
+    "Could not load Invidious instances: {error}": "无法加载公共 Invidious 实例：{error}"
+    Invidious instance list not loaded: "公共 Invidious 实例列表尚未加载。请改为输入实例地址。"
+    Loading Invidious instances: "正在加载公共 Invidious 实例"
+    No public Invidious instances: "列表中没有可用的公共 Invidious 实例。请改为输入实例地址。"
   Context Menu Search Settings:
     Context Menu Search Settings: "搜索所选文字"
     Description: 选择右键单击所选文本时显示的搜索引擎。搜索结果会在默认浏览器中打开。
@@ -2169,6 +2183,7 @@ Settings:
     Data Settings:
       Export backup: "迁移到新设备, 换机, 保存数据, 备份"
   Turn On Above: 在上方开启“{setting}”即可更改此项。
+  Settings panels: "设置面板"
 Tutorial:
   Skip: 跳过
   Next: 下一步
@@ -2216,6 +2231,9 @@ About:
   Matrix: Matrix
   Email: 电子邮件
   Show tutorial: 显示教程
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "单独保存数据"
   Keep Data Separate Tooltip: "为此个人资料提供独立的订阅、观看历史记录、播放列表、搜索历史记录、观看统计和队列。你的其他个人资料看不到这些内容，此个人资料也看不到它们的数据。创建个人资料后无法更改此设置。"
@@ -2257,6 +2275,12 @@ Profile:
   Use Shared Settings: "使用共享设置"
   Use Shared Settings Warning: "{profile} 将重新使用你的共享设置，你为其更改的设置将被删除。"
   Profile Could Not Be Saved: "无法保存个人资料"
+  Background: "背景：{color}"
+  Main suffix: "（主）"
+  Name: "名称：{name}"
+  No profiles: "无个人资料"
+  Search subscriptions: "搜索订阅"
+  Text: "文本：{color}"
 Channel:
   Subscription settings subscribed elsewhere: '订阅设置（已在 {profiles} 中订阅）'
   Hide Watched: 隐藏已观看
@@ -2298,6 +2322,7 @@ Channel:
     Sort Types:
       Most Videos: 视频最多
       Fewest Videos: 视频最少
+  Channel tabs: "频道标签页"
 Video:
   History could not be updated: "无法更新你的历史记录。"
   Stream Uptime: 直播时长
@@ -2702,6 +2727,9 @@ Video:
   Translate Chat Message: "翻译消息"
   Show Original Chat Message: "显示原始消息"
   Translating Chat Message: "正在翻译消息"
+  Live Badge: "直播"
+  Short Badge: "SHORT"
+  Upcoming Badge: "即将推出"
 Playlist:
   Jump to Current Video: "跳转到当前视频"
   Sort Loading Progress: "正在加载要排序的视频：{loaded}/{total}"
@@ -3421,6 +3449,7 @@ Channels:
     Last Upload Newest: 最近上传（最新）
     Last Upload Oldest: 最近上传（最早）
     Recently Added: 最近添加
+  No subscribed channels yet: "尚无订阅频道。"
 Theme Discovery:
   Discover Themes: "发现主题"
   Refresh: "刷新"
@@ -3855,6 +3884,8 @@ Removed Videos:
     Private: "{channel} 将一个视频设为私密"
     Unlisted: "{channel} 将一个视频设为不公开列出"
     Unavailable: "{channel} 的一个视频已不可用"
+  Any time: "任何时间"
+  Last year: "去年"
 Twitch Account:
   Message Unconfirmed: "Twitch 未确认这条消息，因此它可能没有发出。"
   Send a Message: 以 {name} 的身份发送消息
@@ -4000,3 +4031,21 @@ Restart Confirmation:
   Message: '仍有 {count} 个下载正在进行。仍要重启 OpenTubeX 吗？'
 Video Hidden: 已在搜索和推荐中隐藏该视频
 Video Unhidden: 已在搜索和推荐中重新显示该视频
+Search: "搜索"
+Player:
+  Idle: "空闲"
+  Loading: "加载中"
+  Playing: "播放中"
+  Paused: "已暂停"
+  Buffering: "缓冲中"
+  Ended: "已结束"
+  Previous: "上一个"
+  Pause: "暂停"
+  Play: "播放"
+  Next: "下一个"
+  Seek: "定位"
+  Quality: "画质"
+  Auto quality: "自动"
+  Captions: "字幕"
+  Captions off: "关闭"
+  Skip segment: "跳过 {category}"

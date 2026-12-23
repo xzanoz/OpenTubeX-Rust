@@ -46,6 +46,10 @@ Global:
   Auto: Автоматически
   'Off': Выкл.
   None: Нет
+  Loading: "Загрузка…"
+  Retry: "Повторить"
+  Unknown date: "Неизвестная дата"
+  Yesterday: "Вчера"
 Search Listing:
   Label:
     Members Only: Только для участников
@@ -117,6 +121,8 @@ Stats:
   Minutes: '{minutes} мин'
   Hours: '{hours} ч'
   Hours and minutes: '{hours} ч {minutes} мин'
+  Breakdown Title: "Разбивка"
+  Range: "Диапазон"
 Home Page:
   Show in full on the overview: 'Показывать полностью в обзоре'
   Show in full on the overview description: 'Показывает всю ленту здесь вместо одного ряда, без отдельной вкладки.'
@@ -313,6 +319,7 @@ Trending:
   Music: Музыка
   Load Error: Не удалось загрузить популярные видео.
   Unsupported Backend: Для просмотра популярных видео требуется Local API. Выберите Local API или разрешите использовать резервный бэкенд.
+  No trending videos: "Нет популярных видео"
 Most Popular Feed Empty: Лента «Самое популярное» на этом экземпляре Invidious пуста.
 Most Popular Load Error: "Не удалось загрузить ленту «Самое популярное»."
 Feed:
@@ -381,6 +388,8 @@ User Playlists:
     Checking {playlistName} for unavailable videos: 'Проверка {playlistName} на недоступные видео ({checked}/{total})'
   YouTube Playlists Only Take YouTube Videos: Плейлисты YouTube принимают только видео с YouTube
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} — плейлист YouTube, который принимает только видео с YouTube"
+  No playlists yet: "Пока нет плейлистов."
+  Play all: "Воспроизвести всё"
 History:
   Empty Description: "Здесь появятся видео, которые вы смотрите."
   History Off: "История просмотра отключена"
@@ -424,6 +433,7 @@ History:
   Custom: Другое
   History Older Than Days Removed: История просмотра старше {days} дня удалена | История просмотра старше {days} дней удалена | История просмотра старше {days} дней удалена
   Any Date: Любая дата
+  Remove from history: "Удалить {title} из истории"
 Settings:
   Restart Required: 'Требуется перезапуск'
   Experimental Badge: Экспериментальная
@@ -805,6 +815,10 @@ Settings:
       Content Language: Язык контента
       App Language: Язык приложения
     Platforms You Use: Платформы, которыми вы пользуетесь
+    "Could not load Invidious instances: {error}": "Не удалось загрузить публичные экземпляры Invidious: {error}"
+    Invidious instance list not loaded: "Список публичных экземпляров Invidious не загружен. Введите адрес экземпляра."
+    Loading Invidious instances: "Загрузка публичных экземпляров Invidious"
+    No public Invidious instances: "В списке нет пригодных публичных экземпляров Invidious. Введите адрес экземпляра."
   Context Menu Search Settings:
     Context Menu Search Settings: "Поиск выделенного текста"
     Description: Выберите поисковые системы, которые будут доступны при нажатии правой кнопкой мыши на выделенный текст. Результаты поиска откроются в браузере по умолчанию.
@@ -2129,6 +2143,7 @@ Settings:
     Data Settings:
       Export backup: "перенос на новое устройство, сохранить данные, резервная копия"
   Turn On Above: Чтобы изменить это, включите «{setting}» выше.
+  Settings panels: "Панели настроек"
 Tutorial:
   Skip: Пропустить
   Next: Далее
@@ -2176,6 +2191,9 @@ About:
   Matrix: Matrix
   Email: Электронная почта
   Show tutorial: Показать обучение
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Хранить данные отдельно"
   Keep Data Separate Tooltip: "Даёт этому профилю собственные подписки, историю просмотра, плейлисты, историю поиска, статистику просмотра и очередь. Ваши другие профили их не видят, а этот профиль не видит их данные. После создания профиля это нельзя изменить."
@@ -2217,6 +2235,12 @@ Profile:
   Use Shared Settings: "Использовать общие настройки"
   Use Shared Settings Warning: "{profile} снова будет использовать общие настройки, а изменённые для него настройки будут удалены."
   Profile Could Not Be Saved: "Не удалось сохранить профиль"
+  Background: "Фон: {color}"
+  Main suffix: " (основной)"
+  Name: "Имя: {name}"
+  No profiles: "Нет профилей"
+  Search subscriptions: "Поиск подписок"
+  Text: "Текст: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Настройки подписки (подписка в {profiles})'
   Hide Watched: Скрыть просмотренные
@@ -2263,6 +2287,7 @@ Channel:
     Sort Types:
       Most Videos: Больше всего видео
       Fewest Videos: Меньше всего видео
+  Channel tabs: "Вкладки канала"
 Video:
   History could not be updated: "Не удалось обновить историю."
   Stream Uptime: Время трансляции
@@ -2668,6 +2693,9 @@ Video:
   Translate Chat Message: "Перевести сообщение"
   Show Original Chat Message: "Показать исходное сообщение"
   Translating Chat Message: "Перевод сообщения"
+  Live Badge: "ПРЯМОЙ ЭФИР"
+  Short Badge: "SHORT"
+  Upcoming Badge: "СКОРО"
 Playlist:
   Jump to Current Video: "Перейти к текущему видео"
   Sort Loading Progress: "Загрузка видео для сортировки: {loaded} из {total}"
@@ -3386,6 +3414,7 @@ Channels:
     Last Upload Newest: Последняя загрузка (сначала новые)
     Last Upload Oldest: Последняя загрузка (сначала старые)
     Recently Added: Недавно добавленные
+  No subscribed channels yet: "Пока нет каналов с подпиской."
 Search Bar:
   Use Suggestion: Использовать подсказку
   Video Link: "Видео: {title}"
@@ -3840,6 +3869,8 @@ Removed Videos:
     Private: "{channel} сделал видео приватным"
     Unlisted: "{channel} убрал видео из списков"
     Unavailable: Видео с канала {channel} больше недоступно
+  Any time: "В любое время"
+  Last year: "Прошлый год"
 Twitch Account:
   Message Unconfirmed: "Twitch не подтвердил сообщение, поэтому оно могло не отправиться."
   Send a Message: Отправить сообщение как {name}
@@ -3985,3 +4016,21 @@ Restart Confirmation:
   Message: 'Незавершённых загрузок: {count}. Всё равно перезапустить OpenTubeX? | Незавершённых загрузок: {count}. Всё равно перезапустить OpenTubeX? | Незавершённых загрузок: {count}. Всё равно перезапустить OpenTubeX?'
 Video Hidden: Видео скрыто из поиска и рекомендаций
 Video Unhidden: Видео снова показывается в поиске и рекомендациях
+Search: "Поиск"
+Player:
+  Idle: "Ожидание"
+  Loading: "Загрузка"
+  Playing: "Воспроизведение"
+  Paused: "Пауза"
+  Buffering: "Буферизация"
+  Ended: "Завершено"
+  Previous: "Предыдущее"
+  Pause: "Пауза"
+  Play: "Воспроизвести"
+  Next: "Следующее"
+  Seek: "Перемотка"
+  Quality: "Качество"
+  Auto quality: "Авто"
+  Captions: "Субтитры"
+  Captions off: "Выкл"
+  Skip segment: "Пропустить {category}"

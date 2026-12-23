@@ -80,6 +80,10 @@ Global:
   Auto: Otomatik
   'Off': Kapalı
   None: Yok
+  Loading: "Yükleniyor…"
+  Retry: "Tekrar dene"
+  Unknown date: "Bilinmeyen tarih"
+  Yesterday: "Dün"
 Search Listing:
   Label:
     Members Only: Yalnızca üyelere özel
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} dk'
   Hours: '{hours} sa'
   Hours and minutes: '{hours} sa {minutes} dk'
+  Breakdown Title: "Döküm"
+  Range: "Aralık"
 Home Page:
   Show in full on the overview: 'Genel bakışta tamamını göster'
   Show in full on the overview description: 'Tek bir sıra yerine akışın tamamını burada gösterir, ayrı bir sekme olmadan.'
@@ -356,6 +362,7 @@ Trending:
   Music: Müzik
   Load Error: Öne çıkanlar yüklenemedi.
   Unsupported Backend: Öne çıkanlar için Yerel API gerekir. Yerel API'yi seçin veya arka uç yedeğini etkinleştirin.
+  No trending videos: "Trend video yok"
 Most Popular Feed Empty: Bu Invidious örneğinin Popüler Olanlar akışı boş.
 Most Popular Load Error: "Popüler Olanlar akışı yüklenemedi."
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Checking {playlistName} for unavailable videos: '{playlistName} listesinde kullanılamayan videolar denetleniyor ({checked}/{total})'
   YouTube Playlists Only Take YouTube Videos: YouTube oynatma listeleri yalnızca YouTube videolarını kabul eder
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} bir YouTube oynatma listesidir ve yalnızca YouTube videolarını kabul eder"
+  No playlists yet: "Henüz oynatma listesi yok."
+  Play all: "Tümünü oynat"
 History:
   Empty Description: "İzlediğiniz videolar burada görünür."
   History Off: "İzleme geçmişi kapalı"
@@ -467,6 +476,7 @@ History:
   Custom: Özel
   History Older Than Days Removed: 1 günden eski izleme geçmişi kaldırıldı | {days} günden eski izleme geçmişi kaldırıldı
   Any Date: Herhangi bir tarih
+  Remove from history: "{title} geçmişten kaldır"
 Settings:
   Restart Required: 'Yeniden başlatma gerekli'
   Experimental Badge: Deneysel
@@ -848,6 +858,10 @@ Settings:
       Content Language: İçerik dili
       App Language: Uygulama dili
     Platforms You Use: Kullandığınız platformlar
+    "Could not load Invidious instances: {error}": "Genel Invidious örnekleri yüklenemedi: {error}"
+    Invidious instance list not loaded: "Genel Invidious örnekleri listesi yüklenmedi. Bunun yerine bir örnek adresi yazın."
+    Loading Invidious instances: "Genel Invidious örnekleri yükleniyor"
+    No public Invidious instances: "Kullanılabilir genel Invidious örneği listelenmedi. Bunun yerine bir örnek adresi yazın."
   Context Menu Search Settings:
     Context Menu Search Settings: "Seçili metni ara"
     Description: Seçili metne sağ tıkladığınızda görünecek arama motorlarını seçin. Aramalar varsayılan tarayıcınızda açılır.
@@ -2169,6 +2183,7 @@ Settings:
     Data Settings:
       Export backup: "yeni cihaza taşı, verileri kaydet, yedek"
   Turn On Above: Bunu değiştirmek için yukarıdaki “{setting}” ayarını açın.
+  Settings panels: "Ayar panelleri"
 Tutorial:
   Skip: Atla
   Next: İleri
@@ -2216,6 +2231,9 @@ About:
   Matrix: Matrix
   Email: E-posta
   Show tutorial: Eğitimi göster
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Verileri ayrı tut"
   Keep Data Separate Tooltip: "Bu profile kendi abonelikleri, izleme geçmişi, oynatma listeleri, arama geçmişi, izleme istatistikleri ve kuyruğu verilir. Diğer profilleriniz bunları görmez, bu profil de onlarınkini görmez. Profil oluşturulduktan sonra bu değiştirilemez."
@@ -2257,6 +2275,12 @@ Profile:
   Use Shared Settings: "Ortak ayarları kullan"
   Use Shared Settings Warning: "{profile} yeniden ortak ayarlarınızı kullanacak ve onun için değiştirdiğiniz ayarlar silinecek."
   Profile Could Not Be Saved: "Profil kaydedilemedi"
+  Background: "Arka plan: {color}"
+  Main suffix: " (ana)"
+  Name: "Ad: {name}"
+  No profiles: "Profil yok"
+  Search subscriptions: "Abonelikleri ara"
+  Text: "Metin: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Abonelik ayarları ({profiles} profilinde abone olundu)'
   Hide Watched: İzlenenleri gizle
@@ -2298,6 +2322,7 @@ Channel:
     Sort Types:
       Most Videos: En Çok Video
       Fewest Videos: En Az Video
+  Channel tabs: "Kanal sekmeleri"
 Video:
   History could not be updated: "Geçmişiniz güncellenemedi."
   Stream Uptime: Yayın süresi
@@ -2702,6 +2727,9 @@ Video:
   Translate Chat Message: "Mesajı çevir"
   Show Original Chat Message: "Orijinal mesajı göster"
   Translating Chat Message: "Mesaj çevriliyor"
+  Live Badge: "CANLI"
+  Short Badge: "SHORT"
+  Upcoming Badge: "YAKINDA"
 Playlist:
   Jump to Current Video: "Geçerli videoya git"
   Sort Loading Progress: "Sıralamak için videolar yükleniyor: {loaded}/{total}"
@@ -3421,6 +3449,7 @@ Channels:
     Last Upload Newest: Son Yükleme (En Yeni)
     Last Upload Oldest: Son Yükleme (En Eski)
     Recently Added: Son Eklenenler
+  No subscribed channels yet: "Henüz abone olunan kanal yok."
 Theme Discovery:
   Discover Themes: "Temaları keşfet"
   Refresh: "Yenile"
@@ -3855,6 +3884,8 @@ Removed Videos:
     Private: "{channel} bir videoyu özel yaptı"
     Unlisted: "{channel} bir videoyu listelenmemiş yaptı"
     Unavailable: "{channel} kanalındaki bir video artık kullanılamıyor"
+  Any time: "Herhangi bir zaman"
+  Last year: "Geçen yıl"
 Twitch Account:
   Message Unconfirmed: "Twitch mesajı onaylamadı, bu yüzden gönderilmemiş olabilir."
   Send a Message: "{name} olarak mesaj gönder"
@@ -4000,3 +4031,21 @@ Restart Confirmation:
   Message: 'Bir indirme hâlâ sürüyor. OpenTubeX yine de yeniden başlatılsın mı? | Hâlâ süren indirmeler: {count}. OpenTubeX yine de yeniden başlatılsın mı?'
 Video Hidden: Video aramadan ve önerilerden gizlendi
 Video Unhidden: Video aramada ve önerilerde yeniden gösteriliyor
+Search: "Ara"
+Player:
+  Idle: "Boşta"
+  Loading: "Yükleniyor"
+  Playing: "Oynatılıyor"
+  Paused: "Duraklatıldı"
+  Buffering: "Arabelleğe alınıyor"
+  Ended: "Bitti"
+  Previous: "Önceki"
+  Pause: "Duraklat"
+  Play: "Oynat"
+  Next: "Sonraki"
+  Seek: "Ara"
+  Quality: "Kalite"
+  Auto quality: "Otomatik"
+  Captions: "Altyazılar"
+  Captions off: "Kapalı"
+  Skip segment: "{category} atla"

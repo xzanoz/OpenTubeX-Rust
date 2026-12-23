@@ -109,6 +109,10 @@ Global:
   Auto: Outomaties
   'Off': Af
   None: Geen
+  Loading: "Laai…"
+  Retry: "Probeer weer"
+  Unknown date: "Onbekende datum"
+  Yesterday: "Gister"
 Search Bar:
   Use Suggestion: Gebruik voorstel
   Open Search Container: Maak soekhouer oop
@@ -215,6 +219,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} uur'
   Hours and minutes: '{hours} uur {minutes} min'
+  Breakdown Title: "Uiteensetting"
+  Range: "Reeks"
 Home Page:
   Show in full on the overview: 'Wys volledig in die oorsig'
   Show in full on the overview description: 'Wys die hele voer hier in plaas van ’n ry, sonder ’n eie oortjie.'
@@ -445,6 +451,7 @@ Channels:
     Last Upload Newest: Laaste oplaai (nuutste)
     Last Upload Oldest: Laaste oplaai (oudste)
     Recently Added: Onlangs bygevoeg
+  No subscribed channels yet: "Nog geen ingetekende kanale nie."
 Subscription Groups:
   Groups: Groepe
   All: Alles
@@ -472,6 +479,7 @@ Trending:
   Trending Tabs: Stygend-oortjies
   Load Error: Stygend kon nie gelaai word nie.
   Unsupported Backend: Stygend vereis die lokale API. Kies die lokale API of aktiveer terugval na ’n ander agterent.
+  No trending videos: "Geen neigingsvideo’s nie"
 Most Popular Feed Empty: Die Gewildste-voer van hierdie Invidious-instansie is leeg.
 Most Popular Load Error: "Die Gewildste-voer kon nie gelaai word nie."
 Feed:
@@ -625,6 +633,8 @@ User Playlists:
   Delete YouTube Playlist Confirmation: "Skrap hierdie afspeellys hier en op YouTube? Dit kan nie ontdoen word nie."
   YouTube Playlists Only Take YouTube Videos: YouTube-snitlyste neem slegs YouTube-video's
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} is 'n YouTube-snitlys wat slegs YouTube-video's neem"
+  No playlists yet: "Nog geen speellyste nie."
+  Play all: "Speel alles"
 History:
   Empty Description: "Video’s wat jy kyk, sal hier verskyn."
   History Off: "Kykgeskiedenis is af"
@@ -676,6 +686,7 @@ History:
   Custom: Pasgemaak
   History Older Than Days Removed: Kykgeskiedenis ouer as 1 dag is verwyder | Kykgeskiedenis ouer as {days} dae is verwyder
   Any Date: Enige datum
+  Remove from history: "Verwyder {title} uit geskiedenis"
 Settings:
   Experimental Badge: Eksperimenteel
   YouTube Account Settings:
@@ -1057,6 +1068,10 @@ Settings:
       Content Language: Inhoudtaal
       App Language: Programtaal
     Platforms You Use: Platforms wat jy gebruik
+    "Could not load Invidious instances: {error}": "Kon nie openbare Invidious-instanse laai nie: {error}"
+    Invidious instance list not loaded: "Die lys openbare Invidious-instanse is nie gelaai nie. Tik eerder ’n instansadres in."
+    Loading Invidious instances: "Laai openbare Invidious-instanse"
+    No public Invidious instances: "Geen bruikbare openbare Invidious-instanse is gelys nie. Tik eerder ’n instansadres in."
   Context Menu Search Settings:
     Context Menu Search Settings: "Soek geselekteerde teks"
     Description: Kies watter soekenjins verskyn wanneer u regs op geselekteerde teks klik. Soektogte word in u verstekblaaier oopgemaak.
@@ -2434,6 +2449,7 @@ Settings:
     Data Settings:
       Export backup: "skuif na nuwe toestel, rugsteun, stoor data, oordra"
   Turn On Above: Skakel “{setting}” hierbo aan om dit te verander.
+  Settings panels: "Instellingsvensters"
 Tutorial:
   Skip: Slaan oor
   Next: Volgende
@@ -2484,6 +2500,9 @@ About:
   Please read the {roomRulesLink}: Lees asseblief die {roomRulesLink}
   OpenTubeX is made possible by {creditsPageLink}: OpenTubeX word moontlik gemaak deur {creditsPageLink}
   Show tutorial: Wys tutoriaal
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Hou data afsonderlik"
   Keep Data Separate Tooltip: "Gee hierdie profiel sy eie intekeninge, kykgeskiedenis, afspeellyste, soekgeskiedenis, kykstatistieke en tou. Jou ander profiele sien dit nie, en hierdie profiel sien nie hulle s'n nie. Jy kan dit nie verander nadat die profiel geskep is nie."
@@ -2526,6 +2545,12 @@ Profile:
   Use Shared Settings: "Gebruik gedeelde instellings"
   Use Shared Settings Warning: "{profile} sal weer jou gedeelde instellings gebruik, en die instellings wat jy daarvoor verander het, sal uitgevee word."
   Profile Could Not Be Saved: "Die profiel kon nie gestoor word nie"
+  Background: "Agtergrond: {color}"
+  Main suffix: " (hoof)"
+  Name: "Naam: {name}"
+  No profiles: "Geen profiele nie"
+  Search subscriptions: "Soek intekeninge"
+  Text: "Teks: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Intekeninginstellings (ingeteken in {profiles})'
   Hide Watched: Versteek gekykte
@@ -2577,6 +2602,7 @@ Channel:
     Sort Types:
       Most Videos: Meeste video’s
       Fewest Videos: Minste video’s
+  Channel tabs: "Kanaaloortjies"
 Video:
   History could not be updated: "Jou geskiedenis kon nie bygewerk word nie."
   Stream Uptime: Looptyd
@@ -3005,6 +3031,9 @@ Video:
   Translate Chat Message: "Vertaal boodskap"
   Show Original Chat Message: "Wys oorspronklike boodskap"
   Translating Chat Message: "Vertaal tans boodskap"
+  Live Badge: "LIVE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "UPCOMING"
 Playlist:
   Jump to Current Video: "Spring na huidige video"
   Sort Loading Progress: "Laai video’s om te sorteer: {loaded} van {total}"
@@ -4065,6 +4094,8 @@ Removed Videos:
     Private: "{channel} het ’n video privaat gemaak"
     Unlisted: "{channel} het ’n video ongelys gemaak"
     Unavailable: ’n Video van {channel} is nie meer beskikbaar nie
+  Any time: "Enige tyd"
+  Last year: "Verlede jaar"
 Twitch Account:
   Message Unconfirmed: "Twitch het die boodskap nie bevestig nie, dus is dit dalk nie gestuur nie."
   Send a Message: Stuur ’n boodskap as {name}
@@ -4210,3 +4241,21 @@ Restart Confirmation:
   Message: '''n Aflaai loop nog. Herbegin OpenTubeX in elk geval? | Aflaaie wat nog loop: {count}. Herbegin OpenTubeX in elk geval?'
 Video Hidden: Video versteek uit soektogte en aanbevelings
 Video Unhidden: Video weer gewys in soektogte en aanbevelings
+Search: "Soek"
+Player:
+  Idle: "Ledig"
+  Loading: "Laai"
+  Playing: "Speel"
+  Paused: "Gepouseer"
+  Buffering: "Buffer"
+  Ended: "Geëindig"
+  Previous: "Vorige"
+  Pause: "Pouseer"
+  Play: "Speel"
+  Next: "Volgende"
+  Seek: "Soek"
+  Quality: "Kwaliteit"
+  Auto quality: "Outomaties"
+  Captions: "Onderskrifte"
+  Captions off: "Af"
+  Skip segment: "Slaan {category} oor"

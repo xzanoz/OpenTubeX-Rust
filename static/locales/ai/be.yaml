@@ -82,6 +82,10 @@ Global:
   Auto: Аўтаматычна
   'Off': Выкл.
   None: Няма
+  Loading: "Загрузка…"
+  Retry: "Паўтарыць"
+  Unknown date: "Невядомая дата"
+  Yesterday: "Учора"
 Search Listing:
   Label:
     Members Only: Толькі для ўдзельнікаў
@@ -174,6 +178,8 @@ Stats:
   Minutes: '{minutes} хв'
   Hours: '{hours} гад'
   Hours and minutes: '{hours} гад {minutes} хв'
+  Breakdown Title: "Дэталізацыя"
+  Range: "Дыяпазон"
 Home Page:
   Show in full on the overview: 'Паказваць цалкам у аглядзе'
   Show in full on the overview description: 'Паказвае ўсю стужку тут замест аднаго радка, без асобнай укладкі.'
@@ -372,6 +378,7 @@ Trending:
   Music: Музыка
   Load Error: Не ўдалося загрузіць папулярнае.
   Unsupported Backend: Для папулярнага патрэбны Local API. Выберыце Local API або ўключыце рэзервовы серверны механізм.
+  No trending videos: "Няма трэндавых відэа"
 Most Popular Feed Empty: Стужка «Самае папулярнае» гэтага асобніка Invidious пустая.
 Most Popular Load Error: "Не ўдалося загрузіць стужку «Самае папулярнае»."
 Feed:
@@ -446,6 +453,8 @@ User Playlists:
     Create on YouTube: "Стварыць таксама на YouTube"
   YouTube Playlists Only Take YouTube Videos: Плэй-лісты YouTube прымаюць толькі відэа з YouTube
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} — плэй-ліст YouTube, які прымае толькі відэа з YouTube"
+  No playlists yet: "Пакуль няма плэйлістоў."
+  Play all: "Гуляць усё"
 History:
   Empty Description: "Тут з’явяцца відэа, якія вы глядзіце."
   History Off: "Гісторыя прагляду выключана"
@@ -491,6 +500,7 @@ History:
   Custom: Уласны перыяд
   History Older Than Days Removed: Гісторыя прагляду, старэйшая за {days} дзень, выдаленая | Гісторыя прагляду, старэйшая за {days} дні, выдаленая | Гісторыя прагляду, старэйшая за {days} дзён, выдаленая
   Any Date: Любая дата
+  Remove from history: "Выдаліць {title} з гісторыі"
 Settings:
   Restart Required: 'Патрабуецца перазапуск'
   Experimental Badge: Эксперыментальная
@@ -872,6 +882,10 @@ Settings:
       Content Language: Мова змесціва
       App Language: Мова праграмы
     Platforms You Use: Платформы, якімі вы карыстаецеся
+    "Could not load Invidious instances: {error}": "Не ўдалося загрузіць публічныя экзэмпляры Invidious: {error}"
+    Invidious instance list not loaded: "Спіс публічных экзэмпляраў Invidious не загружаны. Увядзіце адрас экзэмпляра."
+    Loading Invidious instances: "Загрузка публічных экзэмпляраў Invidious"
+    No public Invidious instances: "Прыдатных публічных экзэмпляраў Invidious у спісе няма. Увядзіце адрас экзэмпляра."
   Context Menu Search Settings:
     Context Menu Search Settings: "Шукаць вылучаны тэкст"
     Description: Выберыце пошукавыя сістэмы, якія будуць паказвацца пасля націскання правай кнопкай мышы на вылучаным тэксце. Вынікі адкрываюцца ў прадвызначаным браўзеры.
@@ -2234,6 +2248,7 @@ Settings:
     Data Settings:
       Export backup: "перанос на новую прыладу, захаваць даныя, рэзервовая копія"
   Turn On Above: Каб змяніць гэта, уключыце «{setting}» вышэй.
+  Settings panels: "Панэлі налад"
 Tutorial:
   Skip: Прапусціць
   Next: Далей
@@ -2284,6 +2299,9 @@ About:
   Please read the {roomRulesLink}: Азнаёмцеся з {roomRulesLink}
   OpenTubeX is made possible by {creditsPageLink}: OpenTubeX створаны дзякуючы {creditsPageLink}
   Show tutorial: Паказаць навучанне
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Трымаць даныя асобна"
   Keep Data Separate Tooltip: "Дае гэтаму профілю ўласныя падпіскі, гісторыю прагляду, плэй-лісты, гісторыю пошуку, статыстыку прагляду і чаргу. Вашы іншыя профілі іх не бачаць, а гэты профіль не бачыць іх даных. Пасля стварэння профілю змяніць гэта нельга."
@@ -2326,6 +2344,12 @@ Profile:
   Use Shared Settings: "Выкарыстоўваць агульныя налады"
   Use Shared Settings Warning: "{profile} зноў будзе выкарыстоўваць агульныя налады, а налады, якія вы змянілі для яго, будуць выдалены."
   Profile Could Not Be Saved: "Не ўдалося захаваць профіль"
+  Background: "Фон: {color}"
+  Main suffix: " (асноўны)"
+  Name: "Назва: {name}"
+  No profiles: "Няма профіляў"
+  Search subscriptions: "Пошук падпісак"
+  Text: "Тэкст: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Налады падпіскі (падпісаны ў {profiles})'
   Hide Watched: Схаваць прагледжаныя
@@ -2375,6 +2399,7 @@ Channel:
     Sort Types:
       Most Videos: Найбольш відэа
       Fewest Videos: Найменш відэа
+  Channel tabs: "Укладкі канала"
 Video:
   History could not be updated: "Не ўдалося абнавіць вашу гісторыю."
   Stream Uptime: Час трансляцыі
@@ -2800,6 +2825,9 @@ Video:
   Translate Chat Message: "Перакласці паведамленне"
   Show Original Chat Message: "Паказаць арыгінальнае паведамленне"
   Translating Chat Message: "Пераклад паведамлення"
+  Live Badge: "LIVE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "UPCOMING"
 Playlist:
   Jump to Current Video: "Перайсці да бягучага відэа"
   Sort Loading Progress: "Загрузка відэа для сартавання: {loaded} з {total}"
@@ -3532,6 +3560,7 @@ Channels:
     Last Upload Newest: Апошняя загрузка (з навейшых)
     Last Upload Oldest: Апошняя загрузка (са старэйшых)
     Recently Added: Нядаўна дададзеныя
+  No subscribed channels yet: "Пакуль няма каналаў з падпіскай."
 Search Bar:
   Use Suggestion: Выкарыстаць падказку
   Open Search Container: Адкрыць поле пошуку
@@ -3957,6 +3986,8 @@ Removed Videos:
     Private: Канал {channel} зрабіў відэа прыватным
     Unlisted: Канал {channel} прыбраў відэа са спісу
     Unavailable: Відэа з канала {channel} больш недаступна
+  Any time: "Любы час"
+  Last year: "Мінулы год"
 Twitch Account:
   Message Unconfirmed: "Twitch не пацвердзіў паведамленне, таму яно магло не адправіцца."
   Send a Message: Адправіць паведамленне як {name}
@@ -4102,3 +4133,21 @@ Restart Confirmation:
   Message: 'Спампоўкі, якія яшчэ выконваюцца: {count}. Усё роўна перазапусціць OpenTubeX? | Спампоўкі, якія яшчэ выконваюцца: {count}. Усё роўна перазапусціць OpenTubeX? | Спампоўкі, якія яшчэ выконваюцца: {count}. Усё роўна перазапусціць OpenTubeX?'
 Video Hidden: Відэа схавана з пошуку і рэкамендацый
 Video Unhidden: Відэа зноў паказваецца ў пошуку і рэкамендацыях
+Search: "Пошук"
+Player:
+  Idle: "Бяздзейны"
+  Loading: "Загрузка"
+  Playing: "Гуляе"
+  Paused: "Паўза"
+  Buffering: "Буферызацыя"
+  Ended: "Скончылася"
+  Previous: "Папярэдняе"
+  Pause: "Паўза"
+  Play: "Гуляць"
+  Next: "Наступнае"
+  Seek: "Перамотка"
+  Quality: "Якасць"
+  Auto quality: "Аўта"
+  Captions: "Субтытры"
+  Captions off: "Выкл"
+  Skip segment: "Прапусціць {category}"

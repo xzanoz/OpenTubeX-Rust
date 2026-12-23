@@ -80,6 +80,10 @@ Global:
   Auto: Автоматично
   'Off': Вимк.
   None: Немає
+  Loading: "Завантаження…"
+  Retry: "Повторити"
+  Unknown date: "Невідома дата"
+  Yesterday: "Вчора"
 Search Listing:
   Label:
     Members Only: Лише для учасників
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} хв'
   Hours: '{hours} год'
   Hours and minutes: '{hours} год {minutes} хв'
+  Breakdown Title: "Розбивка"
+  Range: "Діапазон"
 Home Page:
   Show in full on the overview: 'Показувати повністю в огляді'
   Show in full on the overview description: 'Показує всю стрічку тут замість одного ряду, без окремої вкладки.'
@@ -356,6 +362,7 @@ Trending:
   Music: Музика
   Load Error: Не вдалося завантажити популярне.
   Unsupported Backend: Для популярного потрібен Local API. Виберіть Local API або ввімкніть резервний серверний модуль.
+  No trending videos: "Немає популярних відео"
 Most Popular Feed Empty: Стрічка «Найпопулярніше» цього сервера Invidious порожня.
 Most Popular Load Error: "Не вдалося завантажити стрічку «Найпопулярніше»."
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Checking {playlistName} for unavailable videos: 'Перевірка {playlistName} на недоступні відео ({checked}/{total})'
   YouTube Playlists Only Take YouTube Videos: Плейлисти YouTube приймають лише відео з YouTube
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} — плейлист YouTube, який приймає лише відео з YouTube"
+  No playlists yet: "Поки немає списків відтворення."
+  Play all: "Відтворити все"
 History:
   Empty Description: "Тут з’являться відео, які ви переглядаєте."
   History Off: "Історію переглядів вимкнено"
@@ -467,6 +476,7 @@ History:
   Custom: Власний термін
   History Older Than Days Removed: Історію перегляду, давнішу за {days} день, видалено | Історію перегляду, давнішу за {days} дні, видалено | Історію перегляду, давнішу за {days} днів, видалено
   Any Date: Будь-яка дата
+  Remove from history: "Видалити {title} з історії"
 Settings:
   Restart Required: 'Потрібен перезапуск'
   Experimental Badge: Експериментальне
@@ -848,6 +858,10 @@ Settings:
       Content Language: Мова вмісту
       App Language: Мова застосунку
     Platforms You Use: Платформи, якими ви користуєтеся
+    "Could not load Invidious instances: {error}": "Не вдалося завантажити публічні екземпляри Invidious: {error}"
+    Invidious instance list not loaded: "Список публічних екземплярів Invidious не завантажено. Введіть адресу екземпляра."
+    Loading Invidious instances: "Завантаження публічних екземплярів Invidious"
+    No public Invidious instances: "У списку немає придатних публічних екземплярів Invidious. Введіть адресу екземпляра."
   Context Menu Search Settings:
     Context Menu Search Settings: "Пошук виділеного тексту"
     Description: Виберіть пошукові системи, які з’являтимуться після клацання правою кнопкою миші виділеного тексту. Результати пошуку відкриються в типовому браузері.
@@ -2169,6 +2183,7 @@ Settings:
     Data Settings:
       Export backup: "перенесення на новий пристрій, зберегти дані, резервна копія"
   Turn On Above: Щоб змінити це, увімкніть «{setting}» вище.
+  Settings panels: "Панелі налаштувань"
 Tutorial:
   Skip: Пропустити
   Next: Далі
@@ -2216,6 +2231,9 @@ About:
   Matrix: Matrix
   Email: Електронна пошта
   Show tutorial: Показати посібник
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Зберігати дані окремо"
   Keep Data Separate Tooltip: "Надає цьому профілю власні підписки, історію переглядів, добірки, історію пошуку, статистику перегляду та чергу. Ваші інші профілі їх не бачать, а цей профіль не бачить їхніх даних. Після створення профілю це не можна змінити."
@@ -2257,6 +2275,12 @@ Profile:
   Use Shared Settings: "Використовувати спільні налаштування"
   Use Shared Settings Warning: "{profile} знову використовуватиме спільні налаштування, а змінені для нього налаштування буде видалено."
   Profile Could Not Be Saved: "Не вдалося зберегти профіль"
+  Background: "Фон: {color}"
+  Main suffix: " (основний)"
+  Name: "Назва: {name}"
+  No profiles: "Немає профілів"
+  Search subscriptions: "Пошук підписок"
+  Text: "Текст: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Налаштування підписки (підписано в {profiles})'
   Hide Watched: Приховати переглянуті
@@ -2300,6 +2324,7 @@ Channel:
     Sort Types:
       Most Videos: Найбільше відео
       Fewest Videos: Найменше відео
+  Channel tabs: "Вкладки каналу"
 Video:
   History could not be updated: "Не вдалося оновити історію."
   Stream Uptime: Час трансляції
@@ -2705,6 +2730,9 @@ Video:
   Translate Chat Message: "Перекласти повідомлення"
   Show Original Chat Message: "Показати оригінальне повідомлення"
   Translating Chat Message: "Перекладаємо повідомлення"
+  Live Badge: "НАЖИВО"
+  Short Badge: "SHORT"
+  Upcoming Badge: "НЕЗАБАРОМ"
 Playlist:
   Jump to Current Video: "Перейти до поточного відео"
   Sort Loading Progress: "Завантаження відео для сортування: {loaded} з {total}"
@@ -3424,6 +3452,7 @@ Channels:
     Last Upload Newest: Останнє завантаження (спочатку нові)
     Last Upload Oldest: Останнє завантаження (спочатку старі)
     Recently Added: Нещодавно додані
+  No subscribed channels yet: "Поки немає каналів із підпискою."
 Search Bar:
   Use Suggestion: Використати підказку
   Video Link: "Відео: {title}"
@@ -3857,6 +3886,8 @@ Removed Videos:
     Private: "{channel} робить відео приватним"
     Unlisted: "{channel} робить відео доступним лише за посиланням"
     Unavailable: Відео з каналу {channel} більше не доступне
+  Any time: "Будь-коли"
+  Last year: "Минулий рік"
 Twitch Account:
   Message Unconfirmed: "Twitch не підтвердив повідомлення, тож воно могло не надіслатися."
   Send a Message: Надіслати повідомлення як {name}
@@ -4002,3 +4033,21 @@ Restart Confirmation:
   Message: 'Незавершених завантажень: {count}. Усе одно перезапустити OpenTubeX? | Незавершених завантажень: {count}. Усе одно перезапустити OpenTubeX? | Незавершених завантажень: {count}. Усе одно перезапустити OpenTubeX?'
 Video Hidden: Відео приховано з пошуку й рекомендацій
 Video Unhidden: Відео знову показується в пошуку й рекомендаціях
+Search: "Пошук"
+Player:
+  Idle: "Очікування"
+  Loading: "Завантаження"
+  Playing: "Відтворення"
+  Paused: "Пауза"
+  Buffering: "Буферизація"
+  Ended: "Завершено"
+  Previous: "Попереднє"
+  Pause: "Пауза"
+  Play: "Відтворити"
+  Next: "Наступне"
+  Seek: "Перемотування"
+  Quality: "Якість"
+  Auto quality: "Авто"
+  Captions: "Субтитри"
+  Captions off: "Вимк"
+  Skip segment: "Пропустити {category}"

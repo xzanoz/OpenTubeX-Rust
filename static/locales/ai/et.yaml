@@ -15,6 +15,10 @@ Global:
   Ambient Mode: Ümbrusrežiim
   Loading More: Laaditakse juurde
   Show Blocked Item: Näita blokeeritud üksust
+  Loading: "Laadimine…"
+  Retry: "Proovi uuesti"
+  Unknown date: "Tundmatu kuupäev"
+  Yesterday: "Eile"
 Stats:
   Left of daily limit: "Sinu päevalimiidist ({limit}) on jäänud {duration}"
   Daily limit reached: "Päevalimiit ({limit}) on täis"
@@ -80,6 +84,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} t'
   Hours and minutes: '{hours} t {minutes} min'
+  Breakdown Title: "Jaotus"
+  Range: "Vahemik"
 Home Page:
   Show in full on the overview: 'Näita ülevaates täielikult'
   Show in full on the overview description: 'Näitab kogu voogu siin ühe rea asemel, ilma eraldi vahekaardita.'
@@ -272,6 +278,7 @@ Trending:
   Music: Muusika
   Load Error: Trende ei saanud laadida.
   Unsupported Backend: Trendide jaoks on vaja Local API-t. Valige Local API või lubage taustaprogrammi varuvariant.
+  No trending videos: "Trendikaid videoid pole"
 Most Popular Feed Empty: Selle Invidiousi eksemplari Most Populari voog on tühi.
 Most Popular Load Error: "Most Populari voogu ei õnnestunud laadida."
 Feed:
@@ -340,6 +347,8 @@ User Playlists:
     Create on YouTube: "Loo ka YouTube'is"
   YouTube Playlists Only Take YouTube Videos: YouTube'i esitusloendid võtavad vastu ainult YouTube'i videoid
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} on YouTube'i esitusloend, mis võtab vastu ainult YouTube'i videoid"
+  No playlists yet: "Esitusloendeid veel pole."
+  Play all: "Esita kõik"
 History:
   Empty Description: "Siin kuvatakse videod, mida vaatad."
   History Off: "Vaatamisajalugu on välja lülitatud"
@@ -383,6 +392,7 @@ History:
   Custom: Kohandatud
   History Older Than Days Removed: Ühest päevast vanem vaatamisajalugu on eemaldatud | {days} päevast vanem vaatamisajalugu on eemaldatud
   Any Date: Mis tahes kuupäev
+  Remove from history: "Eemalda {title} ajaloost"
 Settings:
   Restart Required: 'Vajalik on taaskäivitus'
   Experimental Badge: Eksperimentaalne
@@ -764,6 +774,10 @@ Settings:
       Content Language: Sisu keel
       App Language: Rakenduse keel
     Platforms You Use: Platvormid, mida kasutad
+    "Could not load Invidious instances: {error}": "Avalikke Invidiousi eksemplare ei saanud laadida: {error}"
+    Invidious instance list not loaded: "Avalike Invidiousi eksemplaride loend pole laaditud. Sisesta selle asemel eksemplari aadress."
+    Loading Invidious instances: "Avalike Invidiousi eksemplaride laadimine"
+    No public Invidious instances: "Kasutatavaid avalikke Invidiousi eksemplare loendis polnud. Sisesta selle asemel eksemplari aadress."
   Context Menu Search Settings:
     Context Menu Search Settings: "Valitud teksti otsimine"
     Description: Valige otsingumootorid, mis kuvatakse valitud tekstil paremklõpsamisel. Otsingud avanevad vaikebrauseris.
@@ -2084,6 +2098,7 @@ Settings:
     Data Settings:
       Export backup: "uude seadmesse kolimine, varukoopia, andmete salvestamine"
   Turn On Above: Selle muutmiseks lülita ülal sisse „{setting}“.
+  Settings panels: "Seadete paneelid"
 Tutorial:
   Skip: Jäta vahele
   Next: Edasi
@@ -2131,6 +2146,9 @@ About:
   Matrix: Matrix
   Email: E-post
   Show tutorial: Näita juhendit
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Hoia andmed eraldi"
   Keep Data Separate Tooltip: "Annab sellele profiilile oma tellimused, vaatamisajaloo, esitusloendid, otsinguajaloo, vaatamisstatistika ja järjekorra. Sinu teised profiilid neid ei näe ning see profiil ei näe nende andmeid. Seda ei saa pärast profiili loomist muuta."
@@ -2172,6 +2190,12 @@ Profile:
   Use Shared Settings: "Kasuta ühiseid seadeid"
   Use Shared Settings Warning: "{profile} kasutab jälle sinu ühiseid seadeid ja seaded, mida selle jaoks muutsid, kustutatakse."
   Profile Could Not Be Saved: "Profiili ei õnnestunud salvestada"
+  Background: "Taust: {color}"
+  Main suffix: " (põhi)"
+  Name: "Nimi: {name}"
+  No profiles: "Profiile pole"
+  Search subscriptions: "Otsi tellimusi"
+  Text: "Tekst: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Tellimuse seaded (tellitud profiilides {profiles})'
   Hide Watched: Peida vaadatud
@@ -2213,6 +2237,7 @@ Channel:
     Sort Types:
       Most Videos: Kõige rohkem videoid
       Fewest Videos: Kõige vähem videoid
+  Channel tabs: "Kanali vahekaardid"
 Video:
   History could not be updated: "Teie ajalugu ei õnnestunud uuendada."
   Stream Uptime: Ülekande kestus
@@ -2619,6 +2644,9 @@ Video:
   Translate Chat Message: "Tõlgi sõnum"
   Show Original Chat Message: "Näita algset sõnumit"
   Translating Chat Message: "Sõnumi tõlkimine"
+  Live Badge: "OTSE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "TULEKUL"
 Playlist:
   Jump to Current Video: "Mine praeguse video juurde"
   Sort Loading Progress: "Sortimiseks videote laadimine: {loaded}/{total}"
@@ -3339,6 +3367,7 @@ Channels:
     Last Upload Newest: Viimane üleslaadimine (uusimad)
     Last Upload Oldest: Viimane üleslaadimine (vanimad)
     Recently Added: Hiljuti lisatud
+  No subscribed channels yet: "Tellitud kanaleid veel pole."
 Theme Discovery:
   Discover Themes: "Avasta teemasid"
   Refresh: "Värskenda"
@@ -3759,6 +3788,8 @@ Removed Videos:
     Private: "{channel} muutis video privaatseks"
     Unlisted: "{channel} muutis video registriväliseks"
     Unavailable: Kanali {channel} video pole enam saadaval
+  Any time: "Ükskõik millal"
+  Last year: "Eelmine aasta"
 Twitch Account:
   Message Unconfirmed: "Twitch ei kinnitanud sõnumit, seega ei pruugi see olla saadetud."
   Send a Message: Saada sõnum kasutajana {name}
@@ -3912,3 +3943,21 @@ Search Bar:
   Videos Added to Queue: '{count} video lisati järjekorda | {count} videot lisati järjekorda'
   Videos Failed to Load: '{count} videot ei õnnestunud laadida ja see jäeti välja | {count} videot ei õnnestunud laadida ja need jäeti välja'
   Opened Videos in Background Tabs: '{count} video avati taustal vahelehel | {count} videot avati taustal vahelehtedel'
+Search: "Otsi"
+Player:
+  Idle: "Jõude"
+  Loading: "Laadimine"
+  Playing: "Esitamine"
+  Paused: "Peatatud"
+  Buffering: "Puhverdamine"
+  Ended: "Lõppenud"
+  Previous: "Eelmine"
+  Pause: "Peata"
+  Play: "Esita"
+  Next: "Järgmine"
+  Seek: "Otsi"
+  Quality: "Kvaliteet"
+  Auto quality: "Automaatne"
+  Captions: "Subtiitrid"
+  Captions off: "Väljas"
+  Skip segment: "Jäta {category} vahele"

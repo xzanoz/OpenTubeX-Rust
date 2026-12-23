@@ -82,6 +82,10 @@ Global:
   Auto: خودکار
   'Off': خاموش
   None: هیچ‌کدام
+  Loading: "در حال بارگذاری…"
+  Retry: "تلاش دوباره"
+  Unknown date: "تاریخ نامشخص"
+  Yesterday: "دیروز"
 Search Listing:
   Label:
     Members Only: فقط اعضا
@@ -178,6 +182,8 @@ Stats:
   Minutes: '{minutes} دقیقه'
   Hours: '{hours} ساعت'
   Hours and minutes: '{hours} ساعت و {minutes} دقیقه'
+  Breakdown Title: "تفکیک"
+  Range: "بازه"
 Home Page:
   Show in full on the overview: 'نمایش کامل در نمای کلی'
   Show in full on the overview description: 'کل فید را به‌جای یک ردیف اینجا نشان می‌دهد، بدون زبانهٔ جداگانه.'
@@ -376,6 +382,7 @@ Trending:
   Music: موسیقی
   Load Error: موارد پرطرف‌دار بارگذاری نشدند.
   Unsupported Backend: نمایش موارد پرطرف‌دار به Local API نیاز دارد. Local API را انتخاب کنید یا بازگشت به بک‌اند را فعال کنید.
+  No trending videos: "ویدیوی پرطرفداری نیست"
 Most Popular Feed Empty: خوراک Most Popular این نمونه Invidious خالی است.
 Most Popular Load Error: "خوراک Most Popular بارگیری نشد."
 Feed:
@@ -449,6 +456,8 @@ User Playlists:
     Create on YouTube: "در YouTube هم ایجاد شود"
   YouTube Playlists Only Take YouTube Videos: فهرست‌های پخش YouTube فقط ویدیوهای YouTube را می‌پذیرند
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} یک فهرست پخش YouTube است که فقط ویدیوهای YouTube را می‌پذیرد"
+  No playlists yet: "هنوز فهرست پخشی نیست."
+  Play all: "پخش همه"
 History:
   Empty Description: "ویدیوهایی که تماشا می‌کنید اینجا نمایش داده می‌شوند."
   History Off: "تاریخچهٔ تماشا خاموش است"
@@ -492,6 +501,7 @@ History:
   Custom: سفارشی
   History Older Than Days Removed: تاریخچه تماشای قدیمی‌تر از {days} روز حذف شد | تاریخچه تماشای قدیمی‌تر از {days} روز حذف شد
   Any Date: هر تاریخی
+  Remove from history: "حذف {title} از تاریخچه"
 Settings:
   Restart Required: 'راه‌اندازی مجدد لازم است'
   Experimental Badge: آزمایشی
@@ -873,6 +883,10 @@ Settings:
       Content Language: زبان محتوا
       App Language: زبان برنامه
     Platforms You Use: پلتفرم‌هایی که استفاده می‌کنید
+    "Could not load Invidious instances: {error}": "بارگذاری نمونه‌های عمومی Invidious ممکن نشد: {error}"
+    Invidious instance list not loaded: "فهرست نمونه‌های عمومی Invidious بارگذاری نشده است. نشانی یک نمونه را وارد کنید."
+    Loading Invidious instances: "در حال بارگذاری نمونه‌های عمومی Invidious"
+    No public Invidious instances: "نمونه عمومی قابل استفاده‌ای از Invidious در فهرست نبود. نشانی یک نمونه را وارد کنید."
   Context Menu Search Settings:
     Context Menu Search Settings: "جست‌وجوی متن انتخاب‌شده"
     Description: موتورهای جست‌وجویی را انتخاب کنید که با کلیک راست روی متن انتخاب‌شده نمایش داده می‌شوند. جست‌وجوها در مرورگر پیش‌فرض شما باز می‌شوند.
@@ -2234,6 +2248,7 @@ Settings:
     Data Settings:
       Export backup: "انتقال به دستگاه جدید, پشتیبان, بکاپ, ذخیره داده‌ها"
   Turn On Above: برای تغییر این مورد، «{setting}» را در بالا روشن کنید.
+  Settings panels: "پنل‌های تنظیمات"
 Tutorial:
   Skip: ردکردن
   Next: بعدی
@@ -2284,6 +2299,9 @@ About:
   Please read the {roomRulesLink}: لطفاً {roomRulesLink} را بخوانید
   OpenTubeX is made possible by {creditsPageLink}: ساخت OpenTubeX با کمک {creditsPageLink} ممکن شده است
   Show tutorial: نمایش آموزش
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "جدا نگه داشتن داده‌ها"
   Keep Data Separate Tooltip: "اشتراک‌ها، تاریخچهٔ تماشا، فهرست‌های پخش، تاریخچهٔ جست‌وجو، آمار تماشا و صف مخصوص خودش را به این نمایه می‌دهد. نمایه‌های دیگر شما آن‌ها را نمی‌بینند و این نمایه هم داده‌های آن‌ها را نمی‌بیند. پس از ساخت نمایه نمی‌توانید این را تغییر دهید."
@@ -2326,6 +2344,12 @@ Profile:
   Use Shared Settings: "استفاده از تنظیمات مشترک"
   Use Shared Settings Warning: "{profile} دوباره از تنظیمات مشترک شما استفاده می‌کند و تنظیماتی که برای آن تغییر داده‌اید حذف می‌شوند."
   Profile Could Not Be Saved: "نمایه ذخیره نشد"
+  Background: "پس‌زمینه: {color}"
+  Main suffix: " (اصلی)"
+  Name: "نام: {name}"
+  No profiles: "پروفایلی نیست"
+  Search subscriptions: "جستجوی اشتراک‌ها"
+  Text: "متن: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'تنظیمات اشتراک (مشترک در {profiles})'
   Hide Watched: پنهان کردن تماشاشده‌ها
@@ -2375,6 +2399,7 @@ Channel:
     Sort Types:
       Most Videos: بیشترین ویدیو
       Fewest Videos: کمترین ویدیو
+  Channel tabs: "برگه‌های کانال"
 Video:
   History could not be updated: "سابقهٔ شما به‌روزرسانی نشد."
   Stream Uptime: مدت پخش
@@ -2799,6 +2824,9 @@ Video:
   Translate Chat Message: "ترجمهٔ پیام"
   Show Original Chat Message: "نمایش پیام اصلی"
   Translating Chat Message: "در حال ترجمهٔ پیام"
+  Live Badge: "زنده"
+  Short Badge: "SHORT"
+  Upcoming Badge: "پیش‌رو"
 Playlist:
   Jump to Current Video: "رفتن به ویدیوی فعلی"
   Sort Loading Progress: "در حال بارگیری ویدیوها برای مرتب‌سازی: {loaded} از {total}"
@@ -3528,6 +3556,7 @@ Channels:
     Last Upload Newest: آخرین بارگذاری (جدیدترین)
     Last Upload Oldest: آخرین بارگذاری (قدیمی‌ترین)
     Recently Added: اخیراً افزوده‌شده
+  No subscribed channels yet: "هنوز کانال مشترکی وجود ندارد."
 Search Bar:
   Use Suggestion: استفاده از پیشنهاد
   Open Search Container: باز کردن کادر جستجو
@@ -3953,6 +3982,8 @@ Removed Videos:
     Private: "{channel} یک ویدیو را خصوصی کرد"
     Unlisted: "{channel} یک ویدیو را از لیست خارج کرد"
     Unavailable: یک ویدیو از {channel} دیگر در دسترس نیست
+  Any time: "هر زمان"
+  Last year: "سال گذشته"
 Twitch Account:
   Message Unconfirmed: "Twitch پیام را تأیید نکرد، بنابراین ممکن است ارسال نشده باشد."
   Send a Message: ارسال پیام با نام {name}
@@ -4098,3 +4129,21 @@ Restart Confirmation:
   Message: 'دانلودهای در حال اجرا: {count}. با این حال OpenTubeX دوباره راه‌اندازی شود؟ | دانلودهای در حال اجرا: {count}. با این حال OpenTubeX دوباره راه‌اندازی شود؟'
 Video Hidden: ویدیو از جستجو و پیشنهادها پنهان شد
 Video Unhidden: ویدیو دوباره در جستجو و پیشنهادها نمایش داده می‌شود
+Search: "جستجو"
+Player:
+  Idle: "بیکار"
+  Loading: "در حال بارگذاری"
+  Playing: "در حال پخش"
+  Paused: "متوقف"
+  Buffering: "در حال بافر"
+  Ended: "پایان یافت"
+  Previous: "قبلی"
+  Pause: "توقف"
+  Play: "پخش"
+  Next: "بعدی"
+  Seek: "جستجو"
+  Quality: "کیفیت"
+  Auto quality: "خودکار"
+  Captions: "زیرنویس"
+  Captions off: "خاموش"
+  Skip segment: "رد کردن {category}"

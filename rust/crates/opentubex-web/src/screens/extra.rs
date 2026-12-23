@@ -315,7 +315,7 @@ pub fn Popular(
             {feed_body(
                 videos,
                 &status,
-                tr("Most Popular.No popular videos", "No popular videos"),
+                tr("Most Popular Feed Empty", "No popular videos"),
             )}
         </section>
     }
@@ -5404,12 +5404,674 @@ pub fn ProfileSettings(
     }
 }
 
+// ------------------------------------------------------- settings panels
+//
+// Caller boundary: every panel except General from
+// `SETTINGS_SECTION_COMPONENTS` in Settings.vue. Rows are the
+// `setting=`/`setting-key=` controls of the matching
+// `components/Settings/<Panel>/*.vue` files, in section order,
+// with the Vue i18n key and its en-US label. Kind follows the
+// control and the `settingsDefaults.js` default type: switches
+// toggle, numeric defaults and sliders edit as numbers, string
+// defaults (including selects, whose option lists stay with the
+// shell for now) edit as text, array/object defaults as their
+// JSON spelling, and the Yattee password as a password field.
+// Custom controls without a setting key (theme gallery, data
+// import/export and storage actions, sync pairing, account
+// sign-in, download templates) are shell/native work and are
+// not faked here. Storage stays with the shell: values arrive
+// as the settings map and changes leave through `on_change`,
+// the same `(key, value)` shape the General panel uses.
+
+use super::misc::{settings_panel_label, SettingDef, SettingKind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPanelKind {
+    Toggle,
+    Text,
+    Number,
+    Json,
+    Password,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsPanelRow {
+    pub panel: &'static str,
+    pub key: &'static str,
+    pub label_key: &'static str,
+    pub label: &'static str,
+    pub kind: SettingsPanelKind,
+}
+
+const fn row(
+    panel: &'static str,
+    key: &'static str,
+    label_key: &'static str,
+    label: &'static str,
+    kind: SettingsPanelKind,
+) -> SettingsPanelRow {
+    SettingsPanelRow {
+        panel,
+        key,
+        label_key,
+        label,
+        kind,
+    }
+}
+
+use SettingsPanelKind::{Json, Number, Password, Text, Toggle};
+
+/// All non-General panel rows; see the boundary note above.
+pub const SETTINGS_PANEL_ROWS: &[SettingsPanelRow] = &[
+    row("appearance", "capacitorLayoutMode", "Settings.General Settings.Mobile Layout.Mobile Layout", "Mobile layout", Text),
+    row("appearance", "tvLayout", "Settings.Theme Settings.TV Layout", "TV layout", Toggle),
+    row("appearance", "customTitleBar", "Settings.Theme Settings.Use Custom Title Bar", "Use custom title bar", Toggle),
+    row("appearance", "uiDensity", "Settings.Theme Settings.UI Density.UI Density", "Spacing", Text),
+    row("appearance", "uiRoundness", "Settings.Theme Settings.UI Roundness", "Corner roundness", Number),
+    row("appearance", "modalBackdrop", "Settings.Theme Settings.Modal Backdrop.Modal Backdrop", "Dialog background", Text),
+    row("appearance", "linkUnderline", "Settings.General Settings.Link Underlines.Link Underlines", "Link underlines", Text),
+    row("appearance", "reducedMotion", "Settings.General Settings.Reduced Motion.Reduced Motion", "Reduced motion", Text),
+    row("appearance", "animationSpeed", "Settings.Theme Settings.Animation Speed", "Animation speed", Number),
+    row("appearance", "scrollSpeed", "Settings.Theme Settings.Scroll Speed", "Scroll speed", Number),
+    row("appearance", "alwaysShowScrollbars", "Settings.Theme Settings.Always Show Scrollbars", "Always show scrollbars", Toggle),
+    row("appearance", "scrollbarTrackClicks", "Settings.Theme Settings.Click Scrollbar Track to Scroll", "Click scrollbar track to scroll", Toggle),
+    row("appearance", "scrollbarThumbWidth", "Settings.Theme Settings.Scrollbar Width", "Scrollbar width", Number),
+    row("appearance", "expandSideBar", "Settings.Theme Settings.Expand Side Bar by Default", "Expand side bar by default", Toggle),
+    row("appearance", "hideLabelsSideBar", "Settings.Theme Settings.Hide Side Bar Labels", "Hide side bar labels", Toggle),
+    row("appearance", "hideSideBarOnWatchPages", "Settings.Theme Settings.Hide Side Bar on Watch Pages", "Hide side bar on watch pages", Toggle),
+    row("appearance", "hideHeaderLogo", "Settings.Theme Settings.Hide OpenTubeX Header Logo", "Hide OpenTubeX header logo", Toggle),
+    row("appearance", "moveDownloadsToAppHeader", "Settings.Theme Settings.Move Downloads to App Header", "Move downloads to app header", Toggle),
+    row("appearance", "moveSettingsToAppHeader", "Settings.Theme Settings.Move Settings to App Header", "Move settings to app header", Toggle),
+    row("appearance", "alwaysShowMobileSearchBar", "Settings.Theme Settings.Always Show Mobile Search Bar", "Always show mobile search bar", Toggle),
+    row("appearance", "visibleSearchSuggestions", "Settings.Theme Settings.Visible Search Suggestions", "Visible search suggestions", Number),
+    row("appearance", "appFont", "Settings.Theme Settings.Font.App Font", "App font", Json),
+    row("appearance", "fontSize", "Settings.Theme Settings.Font Size", "Font size", Number),
+    row("appearance", "mainColor", "Settings.Theme Settings.Main Color Theme.Main Color Theme", "Main Color Theme", Text),
+    row("appearance", "secColor", "Settings.Theme Settings.Secondary Color Theme", "Secondary Color Theme", Text),
+    row("appearance", "iconPack", "Settings.Theme Settings.Icon Pack.Icon Pack", "Icon pack", Text),
+    row("appearance", "listType", "Settings.General Settings.Video View Type.Video View Type", "Video layout", Text),
+    row("appearance", "gridColumns", "Settings.General Settings.Grid Columns.Grid Columns", "Grid columns", Number),
+    row("appearance", "thumbnailSize", "Settings.Theme Settings.Thumbnail Size", "Thumbnail size", Number),
+    row("appearance", "playlistViewType", "Settings.General Settings.Playlist View Type.Playlist View Type", "Playlist layout", Text),
+    row("appearance", "playlistGridColumns", "Settings.General Settings.Grid Columns.Playlist Grid Columns", "Playlist grid columns", Number),
+    row("appearance", "playlistThumbnailSize", "Settings.Theme Settings.Playlist Thumbnail Size", "Playlist thumbnail size", Number),
+    row("appearance", "titleLineLimit", "Settings.General Settings.Title Lines.Title Lines", "Title lines", Number),
+    row("appearance", "showDistractionFreeTitles", "Settings.Distraction Free Settings.Display Titles Without Excessive Capitalisation", "Display titles without excessive capitalization and punctuation", Toggle),
+    row("appearance", "shortenViewCounts", "Settings.Distraction Free Settings.Shorten View Counts", "Shorten view, comment and comment like counts", Toggle),
+    row("appearance", "showWatchDates", "Settings.Distraction Free Settings.Show Watch Dates", "Show watch dates", Toggle),
+    row("appearance", "showVideoMenuButton", "Settings.General Settings.Show Video Menu Button", "Show menu buttons on videos and playlists", Toggle),
+    row("appearance", "showQueueMenuButtons", "Settings.General Settings.Show Queue Menu Buttons", "Show menu buttons in the queue", Toggle),
+    row("appearance", "showWatchPlaylistMenuButtons", "Settings.General Settings.Show Watch Playlist Menu Buttons", "Show menu buttons in the playlist panel", Toggle),
+    row("appearance", "extraThumbnailAction", "Settings.General Settings.Extra Thumbnail Action Button.Extra Thumbnail Action Button", "Extra button on thumbnails", Text),
+    row("appearance", "thumbnailPreference", "Settings.General Settings.Thumbnail Preference.Thumbnail Preference", "Thumbnail preference", Text),
+    row("appearance", "thumbnailPreviewMode", "Settings.General Settings.Thumbnail Previews", "Thumbnail previews", Text),
+    row("appearance", "thumbnailDataSaverMode", "Settings.General Settings.Data Saver Thumbnails", "Data saver thumbnails", Text),
+    row("playback", "preferredCaptionLocale", "Settings.Player Settings.Caption Appearance.Preferred Language", "Preferred caption language", Text),
+    row("playback", "enableCaptionTranslations", "Settings.Player Settings.Caption Appearance.Auto-select Translated Captions", "Auto-select translated captions", Toggle),
+    row("playback", "defaultQuality", "Settings.Player Settings.Default Quality.Default Quality", "Default quality", Text),
+    row("playback", "meteredNetworkQualityLimit", "Settings.Player Settings.Quality Limit on Metered Networks.Quality Limit on Metered Networks", "Quality limit on metered networks", Text),
+    row("playback", "defaultVideoFormat", "Settings.Player Settings.Default Media Format.Default Media Format", "Default media format", Text),
+    row("playback", "enableSubtitlesByDefault", "Settings.Player Settings.Turn on Subtitles by Default", "Enable subtitles by default", Toggle),
+    row("playback", "autoSelectDubs", "Settings.Player Settings.Auto Select Dubs", "Dub videos in languages you don't read", Toggle),
+    row("playback", "autoOpenChapters", "Settings.Player Settings.Automatically Open Chapters", "Automatically open chapters", Toggle),
+    row("playback", "ambientMode", "Global.Ambient Mode", "Ambient Mode", Toggle),
+    row("playback", "ambientModeStrength", "Settings.Player Settings.Ambient Mode Strength", "Ambient Mode strength", Number),
+    row("playback", "expandedAmbientMode", "Settings.Player Settings.Expanded Ambient Mode", "Expanded Ambient Mode", Toggle),
+    row("playback", "musicVisualizer", "Settings.Player Settings.Music Visualizer", "Music visualizer", Toggle),
+    row("playback", "pauseOnStreamRecovery", "Settings.Player Settings.Pause on Stream Recovery", "Pause after playback errors", Toggle),
+    row("playback", "continuePlaybackWhenScreenIsLocked", "Settings.Player Settings.Continue Playback When Screen Is Locked", "Continue playback when the screen is locked", Toggle),
+    row("playback", "switchToAudioInBackground", "Settings.Player Settings.Switch to Audio in Background", "Switch to audio formats in the background", Toggle),
+    row("playback", "ignoreHeadphoneControls", "Settings.Player Settings.Ignore Headphone Controls", "Ignore headphone controls", Toggle),
+    row("playback", "rememberVolume", "Settings.Player Settings.Remember Volume", "Remember volume", Toggle),
+    row("playback", "defaultVolume", "Settings.Player Settings.Default Volume", "Default volume", Number),
+    row("playback", "videoVolumeInterval", "Settings.Player Settings.Video Volume Interval", "Volume steps", Number),
+    row("playback", "normalizeLoudness", "Settings.Player Settings.Normalize Loudness", "Normalize loudness", Toggle),
+    row("playback", "pauseWhenMuted", "Settings.Player Settings.Pause When Muted", "Pause when muted", Toggle),
+    row("playback", "defaultSkipInterval", "Settings.Player Settings.Fast-Forward / Rewind Interval", "Fast-forward / rewind interval", Number),
+    row("playback", "seekIntervalMultiplyByPlaybackRate", "Settings.Player Settings.Multiply Seek Interval by Playback Rate", "Skip farther at higher speeds", Toggle),
+    row("playback", "rewindOnResume", "Settings.Player Settings.Rewind on Resume", "Rewind on resume", Number),
+    row("playback", "rewindOnResumeMinimumPause", "Settings.Player Settings.Minimum Pause Before Rewinding", "Minimum pause before rewinding", Number),
+    row("playback", "enableSeekHistory", "Settings.Player Settings.Enable Seek History", "Remember where you skipped from", Toggle),
+    row("playback", "autoplayVideos", "Settings.Player Settings.Autoplay Videos", "Start videos automatically", Toggle),
+    row("playback", "autoplayPlaylists", "Settings.Player Settings.Autoplay Playlists", "Autoplay playlist videos", Toggle),
+    row("playback", "playNextVideo", "Settings.Player Settings.Play Next Video", "Autoplay recommended videos", Toggle),
+    row("playback", "skipUnavailablePlaylistVideos", "Settings.Player Settings.Skip Unavailable Playlist Videos", "Skip unavailable playlist videos", Toggle),
+    row("playback", "showUpNextPrompt", "Settings.Player Settings.Show Up Next Prompt", "Show Up Next before videos end", Toggle),
+    row("playback", "defaultInterval", "Settings.Player Settings.Next Video Interval", "Autoplay countdown timer", Number),
+    row("playback", "defaultAutoplayInterruptionIntervalHours", "Settings.Player Settings.Autoplay Interruption Timer", "Autoplay interruption timer", Number),
+    row("playback", "defaultPlayback", "Settings.Player Settings.Default Playback Rate", "Default playback speed", Number),
+    row("playback", "maxVideoPlaybackRate", "Settings.Player Settings.Max Video Playback Rate", "Maximum playback speed", Number),
+    row("playback", "videoPlaybackRateInterval", "Settings.Player Settings.Video Playback Rate Interval", "Playback speed steps", Number),
+    row("playback", "holdPlaybackRateMultiplier", "Settings.Player Settings.Hold to Speed Up.Hold to Speed Up", "Hold to speed up", Number),
+    row("playback", "showPlaybackRateAdjustedTimestamp", "Settings.Player Settings.Show Playback Rate Adjusted Timestamp", "Show times adjusted to the playback speed", Toggle),
+    row("playback", "useQuickPlaybackSpeedBar", "Settings.Player Settings.Use Quick Playback Speed Bar", "Use quick playback speed bar", Toggle),
+    row("playback", "useCustomShortsPlayer", "Settings.Player Settings.Use YouTube-style Shorts", "Use YouTube-style Shorts", Toggle),
+    row("playback", "loopShorts", "Settings.Player Settings.Loop Shorts", "Loop Shorts", Toggle),
+    row("playback", "autoplayNextShort", "Settings.Player Settings.Autoplay Next Short", "Autoplay next Short", Toggle),
+    row("playback", "usePlayerMenuGrid", "Settings.Theme Settings.Use Grid Player Menu", "Show the player menu as a grid", Toggle),
+    row("playback", "useFrostedGlassPlayerUi", "Settings.Theme Settings.Frosted Glass Player UI", "Frosted glass player UI", Toggle),
+    row("playback", "showVolumeBoostToggle", "Video.Player.Volume Boost.Volume Boost", "Volume Boost", Toggle),
+    row("playback", "showMonoAudioToggle", "Settings.Player Settings.Mono Audio", "Mono audio", Toggle),
+    row("playback", "showMusicModeToggle", "Video.Player.Music Mode", "Music Mode", Toggle),
+    row("playback", "showSkipSilenceButton", "Settings.Player Settings.Skip Silence", "Skip silence", Toggle),
+    row("playback", "enableSkipSilenceByDefault", "Settings.Player Settings.Player Controls.On by Default", "On by default", Toggle),
+    row("playback", "showLightsOffToggle", "Settings.Player Settings.Lights Off", "Lights off", Toggle),
+    row("playback", "showHideVideoToggle", "Video.Player.Hide Video", "Hide Video", Toggle),
+    row("playback", "showMirrorVideoToggle", "Settings.Player Settings.Mirror Video", "Mirror video", Toggle),
+    row("playback", "showRotateVideoMenu", "Video.Player.Rotate Video.Rotate Video", "Rotate Video", Toggle),
+    row("playback", "castProtocols", "Settings.Player Settings.Player Controls.Cast To", "Cast to", Json),
+    row("playback", "showSeekBarFilmstrip", "Settings.Player Settings.Player Controls.Seek Bar Filmstrip", "Seek bar filmstrip", Toggle),
+    row("playback", "displayVideoPlayButton", "Settings.Player Settings.Player Controls.Center Play Button", "Center play button", Toggle),
+    row("playback", "videoVolumeMouseScroll", "Settings.Player Settings.Scroll Volume Over Video Player", "Scroll volume over video player", Toggle),
+    row("playback", "videoPlaybackRateMouseScroll", "Settings.Player Settings.Scroll Playback Rate Over Video Player", "Scroll playback rate over video player", Toggle),
+    row("playback", "videoSkipMouseScroll", "Settings.Player Settings.Skip by Scrolling Over Video Player", "Skip by scrolling over video player", Toggle),
+    row("playback", "navigationKeysFollowFocus", "Settings.Player Settings.Navigation Keys Follow Focus", "Navigation keys follow focus", Toggle),
+    row("playback", "enableVideoZoom", "Settings.Player Settings.Enable Video Zoom", "Enable video zoom", Toggle),
+    row("playback", "enableMobileFullscreenSwipe", "Settings.Player Settings.Swipe Up or Down to Enter or Exit Fullscreen", "Swipe up or down to enter or exit fullscreen", Toggle),
+    row("playback", "enableMobileFullscreenSeek", "Settings.Player Settings.Swipe Left or Right to Seek in Fullscreen", "Swipe left or right to seek in fullscreen", Toggle),
+    row("playback", "showMobileSeekPreview", "Settings.Player Settings.Show Swipe to Seek Preview", "Show swipe-to-seek preview", Toggle),
+    row("playback", "enableDoubleTapSeek", "Settings.Player Settings.Double-Tap the Sides to Skip", "Double-tap the sides of the video to skip", Toggle),
+    row("playback", "enableMobileChapterTaps", "Settings.Player Settings.Double-Tap With Two Fingers to Skip Chapters", "Double-tap with two fingers to skip chapters", Toggle),
+    row("playback", "mobileFullscreenBrightness", "Settings.Player Settings.Swipe Gestures.Fullscreen Brightness", "Full brightness in fullscreen", Toggle),
+    row("playback", "mobileLeftSwipeAction", "Settings.Player Settings.Swipe Gestures.Left", "Left-side swipe", Text),
+    row("playback", "mobileRightSwipeAction", "Settings.Player Settings.Swipe Gestures.Right", "Right-side swipe", Text),
+    row("playback", "defaultViewingMode", "Settings.Player Settings.Default Viewing Mode.Default Viewing Mode", "Default viewing mode", Text),
+    row("playback", "mobileAutoPictureInPicture", "Settings.Player Settings.Auto Picture in Picture.Auto Picture in Picture", "Automatically enter Picture-in-Picture", Toggle),
+    row("playback", "autoPictureInPictureTriggers", "Settings.Player Settings.Auto Picture in Picture.Auto Picture in Picture", "Automatically enter Picture-in-Picture", Json),
+    row("playback", "keepPlayingOnNavigation", "Settings.Player Settings.Keep Playing After Leaving Video", "Keep playing after leaving a video", Toggle),
+    row("playback", "keepPlayerVisibleOnScroll", "Settings.Player Settings.Keep Player Visible When Scrolling", "Keep player visible when scrolling", Toggle),
+    row("playback", "enterFullscreenOnDisplayRotate", "Settings.Player Settings.Enter Fullscreen on Display Rotate", "Enter fullscreen when the screen rotates to landscape", Toggle),
+    row("playback", "fullscreenRotationIgnoresSystemLock", "Settings.Player Settings.Ignore System Rotation Lock for Fullscreen", "Ignore system rotation lock for fullscreen", Toggle),
+    row("playback", "rotateFullscreenToLandscape", "Settings.Player Settings.Rotate Wide Videos to Landscape in Fullscreen", "Rotate wide videos to landscape in fullscreen", Toggle),
+    row("playback", "keepStatusBarHiddenInFullscreen", "Settings.Player Settings.Keep Status Bar Hidden in Fullscreen", "Keep status bar hidden in fullscreen", Toggle),
+    row("playback", "playingInterfaceHideDelay", "Settings.Distraction Free Settings.Playing Interface Hide Delay", "Hide controls during playback after", Number),
+    row("playback", "enableScreenshot", "Settings.Player Settings.Screenshot.Enable", "Enable screenshot", Toggle),
+    row("playback", "screenshotMode", "Settings.Player Settings.Screenshot.Mode", "Screenshot mode", Text),
+    row("playback", "screenshotFormat", "Settings.Player Settings.Screenshot.Format Label", "Screenshot format", Text),
+    row("playback", "screenshotQuality", "Settings.Player Settings.Screenshot.Quality Label", "Screenshot quality", Number),
+    row("playback", "screenshotFilenamePattern", "Settings.Player Settings.Screenshot.File Name Label", "Filename pattern", Text),
+    row("playback", "enableTimestampNotes", "Settings.Player Settings.Timestamp Notes.Enable", "Enable timestamp notes", Toggle),
+    row("playback", "showPlayerControlsWhenPaused", "Settings.Distraction Free Settings.Show Player Controls", "Show player controls", Toggle),
+    row("playback", "showVideoTitleWhenPaused", "Settings.Distraction Free Settings.Show Video Title", "Show video title", Toggle),
+    row("playback", "showFullscreenActionsWhenPaused", "Settings.Distraction Free Settings.Show Bottom Right Actions Dock", "Show the actions in the bottom right", Toggle),
+    row("playback", "pausedInterfaceHideDelay", "Settings.Distraction Free Settings.Paused Interface Hide Delay", "Hide controls while paused after", Number),
+    row("add-ons", "useAiSlopList", "Settings.AiSList Settings.Hide AI Slop Channels", "Hide channels that post low-effort AI videos", Toggle),
+    row("add-ons", "useDeArrowTitles", "Settings.SponsorBlock Settings.UseDeArrowTitles", "Use DeArrow video titles", Toggle),
+    row("add-ons", "useDeArrowThumbnails", "Settings.SponsorBlock Settings.UseDeArrowThumbnails", "Use DeArrow for thumbnails", Toggle),
+    row("add-ons", "showDeArrowBadge", "Settings.SponsorBlock Settings.Always Show DeArrow Badge", "Always show DeArrow badge", Toggle),
+    row("add-ons", "deArrowThumbnailGeneratorUrl", "Settings.SponsorBlock Settings['DeArrow Thumbnail Generator API Url (Default is https://dearrow-thumb.ajay.app)']", "DeArrow thumbnail API URL", Text),
+    row("add-ons", "useReturnYouTubeDislikes", "Settings.Return YouTube Dislike Settings.Enable Return YouTube Dislike", "Enable Return YouTube Dislike", Toggle),
+    row("add-ons", "returnYouTubeDislikesUrl", "Settings.Return YouTube Dislike Settings.Return YouTube Dislike Url", "API URL", Text),
+    row("add-ons", "useSponsorBlock", "Settings.SponsorBlock Settings.Enable SponsorBlock", "Enable SponsorBlock", Toggle),
+    row("add-ons", "sponsorBlockShowSkippedToast", "Settings.SponsorBlock Settings.Notify when sponsor segment is skipped", "Show notice after a segment is skipped", Toggle),
+    row("add-ons", "sponsorBlockSkippedToastDuration", "Settings.SponsorBlock Settings.Skip notification timeout", "Skip notification timeout", Number),
+    row("add-ons", "sponsorBlockEnableSubmission", "Settings.SponsorBlock Settings.Enable SponsorBlock Submission", "Enable SponsorBlock submission", Toggle),
+    row("add-ons", "sponsorBlockUrl", "Settings.SponsorBlock Settings['SponsorBlock API Url (Default is https://sponsor.ajay.app)']", "SponsorBlock API URL", Text),
+    row("add-ons", "sponsorBlockUserId", "Settings.SponsorBlock Settings.SponsorBlock Private User ID (optional)", "Private user ID (optional)", Text),
+    row("add-ons", "useVoiceOverTranslation", "Settings.Player Settings.Voice-over Translation.Enable", "Enable voice-over translation", Toggle),
+    row("add-ons", "voiceOverTranslationPrepareInBackground", "Settings.Player Settings.Voice-over Translation.Prepare in Background", "Start preparing voice-over translations in the background", Toggle),
+    row("add-ons", "voiceOverTranslationLanguage", "Settings.Player Settings.Voice-over Translation.Language", "Voice-over translation language", Text),
+    row("add-ons", "voiceOverTranslationVolume", "Settings.Player Settings.Voice-over Translation.Voice Volume", "Translated voice volume", Number),
+    row("add-ons", "voiceOverTranslationOriginalVolume", "Settings.Player Settings.Voice-over Translation.Original Volume", "Original audio volume", Number),
+    row("subscriptions", "enableChannelSettings", "Settings.Channel Settings.Enable Channel Playback Settings", "Enable channel playback settings", Toggle),
+    row("subscriptions", "enableRssFeeds", "Settings.Subscription Settings.Enable RSS Feeds", "Follow RSS feeds from other websites", Toggle),
+    row("subscriptions", "rssFeedsAutoRefreshInterval", "Settings.Subscription Settings.Auto Refresh Interval", "Auto refresh interval", Text),
+    row("subscriptions", "fetchSubscriptionsAutomatically", "Settings.Subscription Settings.Fetch Feed on Startup", "Fetch feed on startup", Toggle),
+    row("subscriptions", "enableClosedAppSubscriptionRefresh", "Settings.Subscription Settings.Refresh Subscriptions While App Is Closed", "Refresh subscriptions while app is closed", Toggle),
+    row("subscriptions", "showNewSubscriptionFeed", "Settings.Subscription Settings.Show New Content Feed", "Show new content feed", Toggle),
+    row("subscriptions", "showNewSubscriptionFeedIndicators", "Settings.Subscription Settings.Show New Content Indicators", "Show new content indicators", Toggle),
+    row("subscriptions", "pinSubscriptionsHeader", "Settings.Subscription Settings.Pin Header While Scrolling", "Pin page header while scrolling", Toggle),
+    row("subscriptions", "showScheduledLiveStreamsFirst", "Settings.Subscription Settings.Show Scheduled Live Streams / Premieres First", "Show scheduled live streams / premieres first", Toggle),
+    row("subscriptions", "includeSubscriptionCollaborations", "Settings.Subscription Settings.Show Collaborations From Other Channels", "Show collaborations from other channels", Toggle),
+    row("subscriptions", "unsubscriptionPopupStatus", "Settings.Subscription Settings.Confirm Before Unsubscribing", "Confirm before unsubscribing", Toggle),
+    row("subscriptions", "onlyShowLatestFromChannel", "Settings.Subscription Settings.Limit the number of videos displayed for each channel", "Limit the number of videos displayed for each channel", Toggle),
+    row("subscriptions", "onlyShowLatestFromChannelNumber", "Settings.Subscription Settings.To", "To", Number),
+    row("subscriptions", "subscriptionFeedAutoRefreshInterval", "Global.Videos", "Videos", Text),
+    row("subscriptions", "subscriptionShortsAutoRefreshInterval", "Global.Shorts", "Shorts", Text),
+    row("subscriptions", "subscriptionLiveAutoRefreshInterval", "Global.Live", "Live", Text),
+    row("subscriptions", "subscriptionPostsAutoRefreshInterval", "Global.Posts", "Posts", Text),
+    row("subscriptions", "useRssFeeds", "Settings.Subscription Settings.Fetch Feeds from RSS", "Load YouTube feeds through RSS", Toggle),
+    row("subscriptions", "fastSubscriptionRefresh", "Settings.Subscription Settings.Faster Subscription Refresh", "Faster subscription refresh", Toggle),
+    row("subscriptions", "saveChannelData", "Settings.Subscription Settings.Save Channel Data", "Save channel data", Toggle),
+    row("subscriptions", "indexSubscribedChannels", "Settings.Subscription Settings.Index Subscribed Channels", "Save subscribed channels in the background", Toggle),
+    row("subscriptions", "trackRemovedVideos", "Settings.Subscription Settings.Track Removed Videos", "Track removed videos", Toggle),
+    row("subscriptions", "removedVideoRetentionDays", "Settings.Subscription Settings.Keep Removed Videos For", "Keep removed videos for", Number),
+    row("subscriptions", "removedVideoCheckIntervalHours", "Settings.Subscription Settings.Check Older Videos", "Check older videos", Number),
+    row("subscriptions", "removedVideoNotifications", "Settings.Subscription Settings.Notify About Removed Videos", "Notify about removed videos", Toggle),
+    row("subscriptions", "enableTwitchPage", "Settings.Subscription Settings.Platforms.Enable Twitch Page", "Enable Twitch page", Toggle),
+    row("subscriptions", "platformFeedAutoRefreshInterval", "Settings.Subscription Settings.Auto Refresh Interval", "Auto refresh interval", Text),
+    row("subscriptions", "peerTubeSearchServer", "Settings.Subscription Settings.Platforms.PeerTube Search Server", "PeerTube search server", Text),
+    row("download", "enableDownloads", "Settings.Download Settings.Enable Downloads", "Enable downloads", Toggle),
+    row("download", "deleteWatchedVideoDownloads", "Settings.Download Settings.Remove Watched Videos", "Remove video downloads after watching", Toggle),
+    row("download", "deleteListenedEpisodeDownloads", "Settings.Download Settings.Remove Listened Episodes", "Remove episode downloads after listening", Toggle),
+    row("download", "ytDlpMaxConcurrentDownloads", "Settings.Download Settings.Concurrent Downloads", "Concurrent downloads", Number),
+    row("download", "ytDlpDownloadBandwidthLimit", "Settings.Download Settings.Bandwidth Limit", "Bandwidth limit (KiB/s)", Text),
+    row("download", "ytDlpAutomaticDownloadConditions", "Settings.Download Settings.Automatic Download Conditions.Download Automatically Only", "Download automatically only", Json),
+    row("download", "enableThumbnailSaving", "Settings.Thumbnail Saving.Enable", "Enable thumbnail saving", Toggle),
+    row("download", "thumbnailFilenamePattern", "Settings.Thumbnail Saving.File Name Label", "Filename pattern", Text),
+    row("focus", "searchMinimumViews", "Settings.Distraction Free Settings.Minimum Views in Search Results", "Minimum views in search results", Number),
+    row("focus", "aiVideoSummaryMode", "Settings.Distraction Free Settings.AI Video Summaries", "AI video summaries", Text),
+    row("focus", "videoCardAiSummaries", "Settings.Distraction Free Settings.Video Card AI Summaries.Video Card AI Summaries", "AI summaries on video cards", Json),
+    row("focus", "videoDescriptionMode", "Settings.Distraction Free Settings.Video Descriptions", "Video descriptions", Text),
+    row("focus", "blockedItemsMode", "Settings.Distraction Free Settings.Blocked Items.Blocked Items", "Blocked items", Text),
+    row("focus", "grayscaleMode", "Settings.Distraction Free Settings.Digital Wellbeing.Grayscale", "Grayscale", Text),
+    row("focus", "grayscaleScope", "Settings.Distraction Free Settings.Digital Wellbeing.Apply Grayscale To", "Apply grayscale to", Text),
+    row("focus", "dailyWatchTimeLimit", "Settings.Distraction Free Settings.Digital Wellbeing.Daily Watch Time Limit", "Daily watch time limit", Number),
+    row("focus", "dailyWatchTimeLimitDevices", "Settings.Distraction Free Settings.Digital Wellbeing.Count Watch Time From", "Count watch time from", Text),
+    row("focus", "dailyShortsLimit", "Settings.Distraction Free Settings.Digital Wellbeing.Daily Shorts Limit", "Daily Shorts limit", Number),
+    row("focus", "dailyLimitAction", "Settings.Distraction Free Settings.Digital Wellbeing.When a Limit Is Reached", "When a limit is reached", Text),
+    row("focus", "breakReminderInterval", "Settings.Distraction Free Settings.Digital Wellbeing.Take a Break Reminder", "Take a break reminder", Number),
+    row("focus", "breakReminderAction", "Settings.Distraction Free Settings.Digital Wellbeing.Break Reminder Action", "When it's time for a break", Text),
+    row("focus", "bedtimeReminder", "Settings.Distraction Free Settings.Digital Wellbeing.Bedtime Reminder", "Bedtime reminder", Toggle),
+    row("focus", "bedtimeStart", "Settings.Distraction Free Settings.Digital Wellbeing.Bedtime Start", "Bedtime start", Text),
+    row("focus", "bedtimeEnd", "Settings.Distraction Free Settings.Digital Wellbeing.Bedtime End", "Bedtime end", Text),
+    row("focus", "bedtimeWaitForVideoEnd", "Settings.Distraction Free Settings.Digital Wellbeing.Wait Until the Video Ends", "Wait until the video ends", Toggle),
+    row("focus", "bedtimeSilenceNotifications", "Settings.Distraction Free Settings.Digital Wellbeing.Silence Upload Notifications at Bedtime", "Silence upload notifications at bedtime", Toggle),
+    row("focus", "stopAutoplayAtBedtimeAndLimit", "Settings.Distraction Free Settings.Digital Wellbeing.Stop Autoplay at Bedtime and After the Daily Limit", "Stop autoplay at bedtime and after the daily limit", Toggle),
+    row("focus", "hideUnsubscribeButton", "Settings.Parental Control Settings.Hide Unsubscribe Button", "Hide unsubscribe button", Toggle),
+    row("focus", "showFamilyFriendlyOnly", "Settings.Parental Control Settings.Show Family Friendly Only", "Show family friendly only", Toggle),
+    row("focus", "hideSearchBar", "Settings.Parental Control Settings.Hide Search Bar", "Hide search bar", Toggle),
+    row("focus", "disableChannelLinks", "Settings.Parental Control Settings.Disable Channel Links", "Disable channel links", Toggle),
+    row("focus", "hideUploader", "Settings.Parental Control Settings.Hide Uploader on Watch page", "Hide uploader on watch page", Toggle),
+    row("privacy", "rememberHistory", "Settings.Privacy Settings.Remember History", "Remember watch history", Toggle),
+    row("privacy", "watchedProgressSavingMode", "Settings.Privacy Settings.Save Watched Progress", "Save watched progress", Text),
+    row("privacy", "saveVideoHistoryWithLastViewedPlaylist", "Settings.Privacy Settings.Save Watched Videos With Last Viewed Playlist", "Remember the playlist you watched a video in", Toggle),
+    row("privacy", "enableWatchStats", "Settings.Privacy Settings.Enable Watch Statistics", "Enable watch statistics", Toggle),
+    row("privacy", "statsWeekStartsOn", "Settings.Privacy Settings.Week Starts On", "Week starts on", Text),
+    row("privacy", "rememberSearchHistory", "Settings.Privacy Settings.Remember Search History", "Remember search history", Toggle),
+    row("privacy", "enableSearchSuggestions", "Settings.General Settings.Enable Search Suggestions", "Enable search suggestions", Toggle),
+    row("privacy", "rememberTabNavigationHistory", "Settings.General Settings.Remember Tab Navigation History", "Remember the back and forward history of tabs", Toggle),
+    row("privacy", "externalLinkHandling", "Settings.General Settings.External Link Handling.External Link Handling", "Links to other websites", Text),
+    row("privacy", "internetConnectivityChecks", "Settings.Privacy Settings.Internet Connectivity Checks", "Internet connectivity checks", Toggle),
+    row("privacy", "historyRetentionDays", "Settings.Privacy Settings.Keep Forever Placeholder", "Keep forever", Text),
+    row("privacy", "searchHistoryRetentionDays", "Settings.Privacy Settings.Keep Forever Placeholder", "Keep forever", Text),
+    row("privacy", "watchedPercentageThreshold", "Settings.Privacy Settings.Watched Percentage Threshold", "Count videos as watched after", Number),
+    row("data", "ytDlpPlaybackCacheMaxEntrySize", "Settings.Storage Settings.Playback URL Cache Entry Size", "yt-dlp stream URL cache size per video", Number),
+    row("data", "enableVideoMetadataCache", "Settings.Privacy Settings.Cache Video Metadata", "Metadata history", Toggle),
+    row("sync", "youTubeAccountPlayback", "Settings.YouTube Account Settings.Play With Account", "Automatically play blocked videos with this account", Toggle),
+    row("sync", "youTubeAccountSyncSubscriptions", "Settings.YouTube Account Settings.Sync Subscriptions", "Sync subscriptions with YouTube", Toggle),
+    row("sync", "youTubeAccountSyncPlaylists", "Settings.YouTube Account Settings.Sync Playlists", "Sync playlists with YouTube", Toggle),
+    row("sync", "youTubeAccountWatchHistory", "Settings.YouTube Account Settings.Add to YouTube Watch History", "Add watched videos to YouTube history", Toggle),
+    row("sync", "youTubeAccountLoadRatings", "Settings.YouTube Account Settings.Show Ratings From YouTube", "Show your likes and dislikes from YouTube", Toggle),
+    row("sync", "youTubeAccountReplyNotifications", "Settings.YouTube Account Settings.Watch Posted Comments", "Watch comments I post for replies", Toggle),
+    row("sync", "twitchAccountSyncFollows", "Settings.Twitch Account Settings.Sync Follows", "Sync followed channels with Twitch", Toggle),
+    row("sync", "twitchAccountEarnChannelPoints", "Settings.Twitch Account Settings.Earn Channel Points", "Earn channel points and watch streaks", Toggle),
+    row("advanced", "diagnosticLogging", "Settings.Diagnostics.Enable Logging", "Enable diagnostic logging", Toggle),
+    row("advanced", "externalPlayer", "Settings.External Player Settings.External Player", "External player", Text),
+    row("advanced", "externalPlayerIgnoreWarnings", "Settings.External Player Settings.Ignore Unsupported Action Warnings", "Ignore unsupported action warnings", Toggle),
+    row("advanced", "externalPlayerIgnoreDefaultArgs", "Settings.External Player Settings.Ignore Default Arguments", "Ignore default arguments", Toggle),
+    row("advanced", "ytDlpSource", "Settings.External Software Settings.yt-dlp Source", "yt-dlp source", Text),
+    row("advanced", "ytDlpChannel", "Settings.External Software Settings.yt-dlp Channel", "yt-dlp channel", Text),
+    row("advanced", "ytDlpFfmpegSource", "Settings.External Software Settings.FFmpeg Source", "FFmpeg source", Text),
+    row("advanced", "externalSoftwareUpdateMode", "Settings.External Software Settings.Managed Tool Updates", "Managed tool updates", Text),
+    row("advanced", "ytDlpPlaybackAuthMode", "Settings.External Software Settings.Cookie Source", "Cookie source", Text),
+    row("advanced", "ytDlpPlaybackCookiesBrowser", "Settings.External Software Settings.Browser for Cookies", "Browser for cookies", Text),
+    row("advanced", "ytDlpPlaybackCookiesBrowserProfile", "Settings.External Software Settings.Browser Profile", "Browser profile (optional)", Text),
+    row("advanced", "ytDlpCookieUses", "Settings.External Software Settings.Cookie Uses.Use Cookies For", "Use cookies for", Json),
+    row("advanced", "backendPreference", "Settings.General Settings.Preferred API Backend.Preferred API Backend", "Preferred API backend", Text),
+    row("advanced", "backendFallback", "Settings.General Settings.Fallback to Non-Preferred Backend on Failure", "Fallback to non-preferred backend on failure", Toggle),
+    row("advanced", "videoPlaybackEngine", "Settings.General Settings.Stream Extraction Method.Stream Extraction Method", "Stream extraction method", Text),
+    row("advanced", "playbackEngineFallback", "Settings.General Settings.Automatically switch stream extraction methods", "Automatically switch stream extraction methods", Toggle),
+    row("advanced", "builtInStreams", "Settings.General Settings.Built-in Streams.Built-in Streams", "Built-in streams", Text),
+    row("advanced", "alwaysUseBackupMediaServer", "Settings.General Settings.Always Use Backup Media Server", "Always use backup media server", Toggle),
+    row("advanced", "preferredVideoCodec", "Settings.General Settings.Preferred Video Codec", "Preferred video codec", Text),
+    row("advanced", "proxyVideos", "Settings.Player Settings.Proxy Videos Through Invidious", "Proxy videos through Invidious", Toggle),
+    row("advanced", "yatteeProxyVideos", "Settings.General Settings.Yattee Server.Proxy Videos", "Proxy videos through the Yattee server", Toggle),
+    row("advanced", "defaultInvidiousInstance", "Settings.General Settings.Current Invidious Instance", "Invidious instance", Text),
+    row("advanced", "invidiousInstanceCredentials", "Settings.General Settings.Invidious Instance Username", "Instance username", Json),
+    row("advanced", "yatteeServerUrl", "Settings.General Settings.Yattee Server.Server URL", "Yattee server URL", Text),
+    row("advanced", "yatteeUsername", "Settings.General Settings.Yattee Server.Username", "Username", Text),
+    row("advanced", "yatteePassword", "Settings.General Settings.Yattee Server.Password", "Password", Password),
+    row("advanced", "segmentPrefetchLimit", "Settings.Player Settings.Parallel Segment Loading", "Parallel segment loading", Number),
+    row("advanced", "ytDlpPreloadCount", "Settings.Player Settings.Upcoming Videos to Preload", "Upcoming videos to preload", Number),
+    row("advanced", "ytDlpPreloadConcurrency", "Settings.Player Settings.Concurrent Preloads", "Concurrent preloads", Number),
+    row("advanced", "confirmLargePlaylistPreload", "Settings.Player Settings.Ask Before Preloading Large Playlists", "Ask before preloading large playlists", Toggle),
+];
+
+/// Panel ids covered here, in `SETTINGS_PANELS` menu order.
+pub const SETTINGS_PANEL_IDS: &[&str] = &[
+    "appearance",
+    "playback",
+    "add-ons",
+    "subscriptions",
+    "download",
+    "focus",
+    "privacy",
+    "data",
+    "sync",
+    "advanced",
+];
+
+pub fn settings_panel_rows(panel: &str) -> Vec<&'static SettingsPanelRow> {
+    SETTINGS_PANEL_ROWS
+        .iter()
+        .filter(|row| row.panel == panel)
+        .collect()
+}
+
+pub fn settings_panel_row(panel: &str, key: &str) -> Option<&'static SettingsPanelRow> {
+    SETTINGS_PANEL_ROWS
+        .iter()
+        .find(|row| row.panel == panel && row.key == key)
+}
+
+/// Stored value as the row's editable text: strings as-is,
+/// everything else in JSON spelling (the General panel's rule).
+pub fn settings_panel_value_text(row: &SettingsPanelRow, value: Option<&Value>) -> String {
+    match (row.kind, value) {
+        (_, Some(Value::String(text))) => text.clone(),
+        (SettingsPanelKind::Toggle, Some(Value::Bool(on))) => on.to_string(),
+        (_, Some(value)) if !value.is_null() => value.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Parses edited text back to the stored type. Invalid numbers
+/// and JSON are rejected, never saved as strings.
+pub fn coerce_settings_panel_value(row: &SettingsPanelRow, raw: &str) -> Option<Value> {
+    match row.kind {
+        SettingsPanelKind::Toggle => match raw {
+            "true" => Some(Value::Bool(true)),
+            "false" => Some(Value::Bool(false)),
+            _ => None,
+        },
+        SettingsPanelKind::Text | SettingsPanelKind::Password => {
+            Some(Value::String(raw.to_owned()))
+        }
+        SettingsPanelKind::Number => {
+            let raw = raw.trim();
+            raw.parse::<i64>().map(Value::from).ok().or_else(|| {
+                raw.parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .and_then(serde_json::Number::from_f64)
+                    .map(Value::Number)
+            })
+        }
+        SettingsPanelKind::Json => serde_json::from_str(raw.trim()).ok(),
+    }
+}
+
+/// Applies one edit to the settings map; `false` (map untouched)
+/// for an unknown panel/key or a value the row kind rejects.
+pub fn apply_settings_panel_change(values: &mut Value, panel: &str, key: &str, raw: &str) -> bool {
+    let Some(row) = settings_panel_row(panel, key) else {
+        return false;
+    };
+    let Some(value) = coerce_settings_panel_value(row, raw) else {
+        return false;
+    };
+    if !values.is_object() {
+        *values = Value::Object(Default::default());
+    }
+    values
+        .as_object_mut()
+        .unwrap()
+        .insert(key.to_owned(), value);
+    true
+}
+
+/// Rows as `SettingDef`s for the shared `Settings` screen, so the
+/// coordinator can merge them with the General defs instead of
+/// mounting a panel component. Numbers/JSON keep JSON spelling
+/// in text rows, like `settings_defs` in app.rs.
+pub fn settings_panel_defs(panel: &str, values: &Value) -> Vec<SettingDef> {
+    settings_panel_rows(panel)
+        .into_iter()
+        .map(|row| {
+            let stored = values.get(row.key);
+            let (kind, value) = match row.kind {
+                SettingsPanelKind::Toggle => (
+                    SettingKind::Toggle,
+                    Value::Bool(stored.and_then(Value::as_bool).unwrap_or(false)),
+                ),
+                _ => (
+                    SettingKind::Text,
+                    Value::String(settings_panel_value_text(row, stored)),
+                ),
+            };
+            SettingDef {
+                key: row.key.to_owned(),
+                label: tr(row.label_key, row.label),
+                panel: row.panel.to_owned(),
+                description: String::new(),
+                kind,
+                value,
+            }
+        })
+        .collect()
+}
+
+/// One non-General settings panel: catalog rows over the stored
+/// settings map, changes reported as `(key, value)`.
+#[component]
+pub fn SettingsPanel(
+    panel: &'static str,
+    #[prop(default = Value::Null)] values: Value,
+    #[prop(optional)] on_change: Option<Callback<(String, Value)>>,
+) -> impl IntoView {
+    let (values, set_values) = signal(values);
+    let title = settings_panel_label(panel, panel);
+    let rows = settings_panel_rows(panel);
+    view! {
+        <section class="settingsPanel" data-panel=panel>
+            <h3>{title}</h3>
+            {if rows.is_empty() {
+                view! { <p class="empty">{tr("Settings.No Settings Found", "No Settings")}</p> }
+                    .into_any()
+            } else {
+                view! {
+                    <div class="settings-rows">
+                        {rows
+                            .into_iter()
+                            .map(|row| {
+                                let label = tr(row.label_key, row.label);
+                                let key = row.key;
+                                let emit = move |raw: String| {
+                                    let mut next = values.get_untracked();
+                                    if apply_settings_panel_change(&mut next, panel, key, &raw) {
+                                        let value = next.get(key).cloned().unwrap_or(Value::Null);
+                                        set_values.set(next);
+                                        if let Some(on_change) = on_change {
+                                            on_change.run((key.to_owned(), value));
+                                        }
+                                    }
+                                };
+                                let control = match row.kind {
+                                    SettingsPanelKind::Toggle => view! {
+                                        <input
+                                            type="checkbox"
+                                            aria-label=label.clone()
+                                            prop:checked=move || {
+                                                values.get().get(key).and_then(Value::as_bool)
+                                                    .unwrap_or(false)
+                                            }
+                                            on:change=move |ev| {
+                                                emit(event_target_checked(&ev).to_string())
+                                            }
+                                        />
+                                    }
+                                    .into_any(),
+                                    kind => {
+                                        let input_type = match kind {
+                                            SettingsPanelKind::Number => "number",
+                                            SettingsPanelKind::Password => "password",
+                                            _ => "text",
+                                        };
+                                        view! {
+                                            <input
+                                                type=input_type
+                                                aria-label=label.clone()
+                                                autocomplete="off"
+                                                prop:value=move || {
+                                                    settings_panel_value_text(
+                                                        row,
+                                                        values.get().get(key),
+                                                    )
+                                                }
+                                                on:change=move |ev| emit(event_target_value(&ev))
+                                            />
+                                        }
+                                        .into_any()
+                                    }
+                                };
+                                view! {
+                                    <div class="setting-row">
+                                        <span class="setting-label">{label}</span>
+                                        {control}
+                                    </div>
+                                }
+                            })
+                            .collect_view()}
+                    </div>
+                }
+                .into_any()
+            }}
+        </section>
+    }
+}
+
+macro_rules! settings_panel_component {
+    ($name:ident, $panel:literal) => {
+        #[component]
+        pub fn $name(
+            #[prop(default = Value::Null)] values: Value,
+            #[prop(optional)] on_change: Option<Callback<(String, Value)>>,
+        ) -> impl IntoView {
+            SettingsPanel(SettingsPanelProps {
+                panel: $panel,
+                values,
+                on_change,
+            })
+        }
+    };
+}
+
+settings_panel_component!(AppearanceSettingsPanel, "appearance");
+settings_panel_component!(PlaybackSettingsPanel, "playback");
+settings_panel_component!(AddOnsSettingsPanel, "add-ons");
+settings_panel_component!(SubscriptionsSettingsPanel, "subscriptions");
+settings_panel_component!(DownloadSettingsPanel, "download");
+settings_panel_component!(FocusSettingsPanel, "focus");
+settings_panel_component!(PrivacySettingsPanel, "privacy");
+settings_panel_component!(DataSettingsPanel, "data");
+settings_panel_component!(SyncSettingsPanel, "sync");
+settings_panel_component!(AdvancedSettingsPanel, "advanced");
+
 // ------------------------------------------------------------------ tests
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn settings_panels_cover_every_non_general_panel_once() {
+        // Menu order from SETTINGS_PANELS minus general; every row
+        // belongs to a listed panel and keys never repeat.
+        assert_eq!(SETTINGS_PANEL_IDS.len(), 10);
+        let mut keys = std::collections::HashSet::new();
+        for row in SETTINGS_PANEL_ROWS {
+            assert!(SETTINGS_PANEL_IDS.contains(&row.panel), "{}", row.key);
+            assert!(keys.insert(row.key), "duplicate {}", row.key);
+            assert!(
+                !row.label.is_empty() && !row.label_key.is_empty(),
+                "{}",
+                row.key
+            );
+        }
+        for panel in SETTINGS_PANEL_IDS {
+            assert!(!settings_panel_rows(panel).is_empty(), "{panel}");
+        }
+        assert!(settings_panel_rows("general").is_empty());
+        assert!(settings_panel_rows("nope").is_empty());
+        // Spot parity with the Vue sections.
+        assert_eq!(
+            settings_panel_row("privacy", "rememberHistory")
+                .unwrap()
+                .kind,
+            SettingsPanelKind::Toggle
+        );
+        assert_eq!(
+            settings_panel_row("advanced", "yatteePassword")
+                .unwrap()
+                .kind,
+            SettingsPanelKind::Password
+        );
+        assert!(settings_panel_row("privacy", "autoplayVideos").is_none());
+    }
+
+    #[test]
+    fn settings_panel_coercion_keeps_stored_types() {
+        let number = settings_panel_row("download", "ytDlpMaxConcurrentDownloads").unwrap();
+        assert_eq!(coerce_settings_panel_value(number, "4"), Some(json!(4)));
+        assert_eq!(coerce_settings_panel_value(number, "many"), None);
+        assert_eq!(coerce_settings_panel_value(number, ""), None);
+        let toggle = settings_panel_row("privacy", "rememberHistory").unwrap();
+        assert_eq!(
+            coerce_settings_panel_value(toggle, "true"),
+            Some(json!(true))
+        );
+        assert_eq!(coerce_settings_panel_value(toggle, "yes"), None);
+        let json_row = SETTINGS_PANEL_ROWS
+            .iter()
+            .find(|row| row.kind == SettingsPanelKind::Json)
+            .unwrap();
+        assert_eq!(
+            coerce_settings_panel_value(json_row, "[1, 2]"),
+            Some(json!([1, 2]))
+        );
+        assert_eq!(coerce_settings_panel_value(json_row, "[1,"), None);
+        let text = settings_panel_row("advanced", "yatteeServerUrl").unwrap();
+        assert_eq!(
+            coerce_settings_panel_value(text, "https://example.test"),
+            Some(json!("https://example.test"))
+        );
+    }
+
+    #[test]
+    fn settings_panel_apply_and_defs_round_trip() {
+        let mut values = json!({"rememberHistory": true, "ytDlpMaxConcurrentDownloads": 2});
+        assert!(apply_settings_panel_change(
+            &mut values,
+            "privacy",
+            "rememberHistory",
+            "false"
+        ));
+        assert_eq!(values["rememberHistory"], json!(false));
+        // Wrong panel, unknown key and bad number leave the map alone.
+        assert!(!apply_settings_panel_change(
+            &mut values,
+            "data",
+            "rememberHistory",
+            "true"
+        ));
+        assert!(!apply_settings_panel_change(
+            &mut values,
+            "privacy",
+            "nope",
+            "true"
+        ));
+        assert!(!apply_settings_panel_change(
+            &mut values,
+            "download",
+            "ytDlpMaxConcurrentDownloads",
+            "many"
+        ));
+        assert_eq!(values["ytDlpMaxConcurrentDownloads"], json!(2));
+        let defs = settings_panel_defs("privacy", &values);
+        let history = defs
+            .iter()
+            .find(|def| def.key == "rememberHistory")
+            .unwrap();
+        assert_eq!(history.panel, "privacy");
+        assert_eq!(history.kind, SettingKind::Toggle);
+        assert_eq!(history.value, json!(false));
+        assert!(!history.label.is_empty());
+        // Missing values read as off / empty, never panic.
+        let defs = settings_panel_defs("data", &Value::Null);
+        assert!(defs.iter().all(|def| def.panel == "data"));
+    }
 
     #[test]
     fn videos_dedupe_and_drop_id_less() {

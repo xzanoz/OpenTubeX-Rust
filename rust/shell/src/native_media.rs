@@ -725,22 +725,11 @@ fn start_media_proxy_on(
     })
 }
 
-/// 24 random bytes as hex, like the Electron shell's token. The OS
-/// random device where there is one; elsewhere hashes keyed by
-/// `RandomState`, whose keys come from the OS random source.
+/// 24 random bytes as hex, like the Electron shell's token, from
+/// the OS random source via getrandom (BCryptGenRandom on Windows).
 fn media_token() -> String {
     let mut bytes = [0u8; 24];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .is_ok();
-    if !filled {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        for chunk in bytes.chunks_mut(8) {
-            let hash = RandomState::new().build_hasher().finish();
-            chunk.copy_from_slice(&hash.to_le_bytes()[..chunk.len()]);
-        }
-    }
+    getrandom::fill(&mut bytes).expect("OS random source unavailable");
     bytes
         .iter()
         .fold(String::with_capacity(48), |mut out, byte| {

@@ -82,6 +82,10 @@ Global:
   Auto: 자동
   'Off': 끄기
   None: 없음
+  Loading: "불러오는 중…"
+  Retry: "다시 시도"
+  Unknown date: "알 수 없는 날짜"
+  Yesterday: "어제"
 Search Listing:
   Label:
     Members Only: 회원 전용
@@ -175,6 +179,8 @@ Stats:
   Minutes: '{minutes}분'
   Hours: '{hours}시간'
   Hours and minutes: '{hours}시간 {minutes}분'
+  Breakdown Title: "세부 내역"
+  Range: "범위"
 Home Page:
   Show in full on the overview: '개요에 전체 표시'
   Show in full on the overview description: '한 줄 대신 전체 피드를 여기에 표시하며, 별도의 탭은 없습니다.'
@@ -373,6 +379,7 @@ Trending:
   Music: 음악
   Load Error: 인기 급상승 콘텐츠를 불러올 수 없습니다.
   Unsupported Backend: 인기 급상승 콘텐츠에는 로컬 API가 필요합니다. 로컬 API를 선택하거나 백엔드 대체 사용을 활성화하세요.
+  No trending videos: "인기 동영상 없음"
 Most Popular Feed Empty: 이 Invidious 인스턴스의 인기 콘텐츠 피드가 비어 있습니다.
 Most Popular Load Error: "인기 콘텐츠 피드를 불러올 수 없습니다."
 Feed:
@@ -515,6 +522,8 @@ User Playlists:
   Delete YouTube Playlist Confirmation: "이 재생 목록을 여기와 YouTube에서 모두 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다."
   YouTube Playlists Only Take YouTube Videos: YouTube 재생목록에는 YouTube 동영상만 저장할 수 있습니다
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName}은(는) YouTube 재생목록이므로 YouTube 동영상만 저장할 수 있습니다"
+  No playlists yet: "아직 재생목록이 없습니다."
+  Play all: "모두 재생"
 History:
   Empty Description: "시청한 동영상이 여기에 표시됩니다."
   History Off: "시청 기록이 꺼져 있습니다"
@@ -561,6 +570,7 @@ History:
   Custom: 사용자 지정
   History Older Than Days Removed: '{days}일보다 오래된 시청 기록을 제거했습니다'
   Any Date: 모든 날짜
+  Remove from history: "기록에서 {title} 제거"
 Settings:
   Experimental Badge: 실험적
   YouTube Account Settings:
@@ -948,6 +958,10 @@ Settings:
       Content Language: 콘텐츠 언어
       App Language: 앱 언어
     Platforms You Use: 사용하는 플랫폼
+    "Could not load Invidious instances: {error}": "공개 Invidious 인스턴스를 불러올 수 없습니다: {error}"
+    Invidious instance list not loaded: "공개 Invidious 인스턴스 목록이 불러와지지 않았습니다. 대신 인스턴스 주소를 입력하세요."
+    Loading Invidious instances: "공개 Invidious 인스턴스 불러오는 중"
+    No public Invidious instances: "사용할 수 있는 공개 Invidious 인스턴스가 목록에 없습니다. 대신 인스턴스 주소를 입력하세요."
   Context Menu Search Settings:
     Context Menu Search Settings: "선택한 텍스트 검색"
     Description: 선택한 텍스트를 마우스 오른쪽 버튼으로 클릭할 때 표시할 검색 엔진을 선택하세요. 검색 결과는 기본 브라우저에서 열립니다.
@@ -2426,6 +2440,7 @@ Settings:
     Data Settings:
       Export backup: "새 기기로 이전, 기기 변경, 데이터 저장, 백업"
   Turn On Above: 이 설정을 변경하려면 위에서 ‘{setting}’ 설정을 켜세요.
+  Settings panels: "설정 패널"
 Tutorial:
   Skip: 건너뛰기
   Next: 다음
@@ -2478,6 +2493,9 @@ About:
   Please read the {roomRulesLink}: '{roomRulesLink}을(를) 읽어 주세요'
   OpenTubeX is made possible by {creditsPageLink}: '{creditsPageLink}의 도움으로 OpenTubeX를 만들 수 있었습니다'
   Show tutorial: 튜토리얼 보기
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "데이터 별도 보관"
   Keep Data Separate Tooltip: "이 프로필에 자체 구독, 시청 기록, 재생 목록, 검색 기록, 시청 통계, 대기열을 제공합니다. 다른 프로필에서는 이를 볼 수 없고, 이 프로필도 다른 프로필의 데이터를 볼 수 없습니다. 프로필을 만든 후에는 변경할 수 없습니다."
@@ -2526,6 +2544,12 @@ Profile:
   Use Shared Settings: "공유 설정 사용"
   Use Shared Settings Warning: "{profile}은(는) 다시 공유 설정을 사용하며, 이 프로필에 대해 변경한 설정은 삭제됩니다."
   Profile Could Not Be Saved: "프로필을 저장할 수 없습니다"
+  Background: "배경: {color}"
+  Main suffix: " (기본)"
+  Name: "이름: {name}"
+  No profiles: "프로필 없음"
+  Search subscriptions: "구독 검색"
+  Text: "텍스트: {color}"
 Channel:
   Subscription settings subscribed elsewhere: '구독 설정({profiles}에서 구독 중)'
   Hide Watched: 시청한 동영상 숨기기
@@ -2606,6 +2630,7 @@ Channel:
     Sort Types:
       Most Videos: 동영상 많은순
       Fewest Videos: 동영상 적은순
+  Channel tabs: "채널 탭"
 Video:
   History could not be updated: "기록을 업데이트하지 못했습니다."
   Stream Uptime: 방송 시간
@@ -3066,6 +3091,9 @@ Video:
   Translate Chat Message: "메시지 번역"
   Show Original Chat Message: "원본 메시지 표시"
   Translating Chat Message: "메시지 번역 중"
+  Live Badge: "라이브"
+  Short Badge: "SHORT"
+  Upcoming Badge: "예정"
 Playlist:
   Jump to Current Video: "현재 동영상으로 이동"
   Sort Loading Progress: "정렬할 동영상 불러오는 중: {total}개 중 {loaded}개"
@@ -3887,6 +3915,7 @@ Channels:
     Last Upload Newest: 마지막 업로드 (최신순)
     Last Upload Oldest: 마지막 업로드 (오래된순)
     Recently Added: 최근 추가순
+  No subscribed channels yet: "아직 구독한 채널이 없습니다."
 Search Bar:
   Use Suggestion: 추천 검색어 사용
   Open Search Container: 검색창 열기
@@ -4312,6 +4341,8 @@ Removed Videos:
     Private: "{channel}에서 동영상을 비공개로 전환했습니다"
     Unlisted: "{channel}에서 동영상을 일부 공개로 전환했습니다"
     Unavailable: "{channel}의 동영상을 더 이상 사용할 수 없습니다"
+  Any time: "언제든지"
+  Last year: "작년"
 Twitch Account:
   Message Unconfirmed: "Twitch에서 메시지를 확인하지 않아 전송되지 않았을 수 있습니다."
   Send a Message: "{name}(으)로 메시지 보내기"
@@ -4455,3 +4486,21 @@ Restart Confirmation:
   Message: '아직 다운로드 {count}개가 진행 중입니다. 그래도 OpenTubeX를 다시 시작하시겠습니까?'
 Video Hidden: 검색 및 추천에서 동영상을 숨겼습니다
 Video Unhidden: 검색 및 추천에 동영상을 다시 표시합니다
+Search: "검색"
+Player:
+  Idle: "대기 중"
+  Loading: "불러오는 중"
+  Playing: "재생 중"
+  Paused: "일시정지됨"
+  Buffering: "버퍼링 중"
+  Ended: "종료됨"
+  Previous: "이전"
+  Pause: "일시정지"
+  Play: "재생"
+  Next: "다음"
+  Seek: "탐색"
+  Quality: "화질"
+  Auto quality: "자동"
+  Captions: "자막"
+  Captions off: "끄기"
+  Skip segment: "{category} 건너뛰기"

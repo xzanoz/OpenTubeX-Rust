@@ -80,6 +80,10 @@ Global:
   Auto: Automatiškai
   'Off': Išjungta
   None: Nėra
+  Loading: "Įkeliama…"
+  Retry: "Bandyti dar kartą"
+  Unknown date: "Nežinoma data"
+  Yesterday: "Vakar"
 Search Listing:
   Label:
     VR180: VR180
@@ -190,6 +194,8 @@ Stats:
   Minutes: '{minutes} min.'
   Hours: '{hours} val.'
   Hours and minutes: '{hours} val. {minutes} min.'
+  Breakdown Title: "Suskirstymas"
+  Range: "Diapazonas"
 Home Page:
   Show in full on the overview: 'Rodyti visą apžvalgoje'
   Show in full on the overview description: 'Čia rodo visą srautą vietoj vienos eilutės, be atskiro skirtuko.'
@@ -391,6 +397,7 @@ Trending:
   Music: Muzika
   Load Error: Nepavyko įkelti tendencijų.
   Unsupported Backend: Tendencijoms reikia Local API. Pasirinkite Local API arba įjunkite atsarginę serverio sąsają.
+  No trending videos: "Nėra populiarių vaizdo įrašų"
 Most Popular Feed Empty: Šio Invidious serverio „Populiariausių“ kanalas tuščias.
 Most Popular Load Error: "Nepavyko įkelti „Populiariausių“ kanalo."
 Feed:
@@ -540,6 +547,8 @@ User Playlists:
   Delete YouTube Playlist Confirmation: "Ištrinti šį grojaraštį čia ir YouTube? Šio veiksmo anuliuoti negalima."
   YouTube Playlists Only Take YouTube Videos: YouTube grojaraščiai priima tik YouTube vaizdo įrašus
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} yra YouTube grojaraštis, priimantis tik YouTube vaizdo įrašus"
+  No playlists yet: "Dar nėra grojaraščių."
+  Play all: "Leisti viską"
 History:
   Empty Description: "Čia bus rodomi jūsų žiūrimi vaizdo įrašai."
   History Off: "Žiūrėjimo istorija išjungta"
@@ -586,6 +595,7 @@ History:
   Custom: Pasirinktinai
   History Older Than Days Removed: Pašalinti senesni nei {days} dienos žiūrėjimo istorijos įrašai | Pašalinti senesni nei {days} dienų žiūrėjimo istorijos įrašai | Pašalinti senesni nei {days} dienų žiūrėjimo istorijos įrašai
   Any Date: Bet kuri data
+  Remove from history: "Pašalinti {title} iš istorijos"
 Settings:
   Experimental Badge: Eksperimentinis
   YouTube Account Settings:
@@ -969,6 +979,10 @@ Settings:
       Content Language: Turinio kalba
       App Language: Programos kalba
     Platforms You Use: Jūsų naudojamos platformos
+    "Could not load Invidious instances: {error}": "Nepavyko įkelti viešų Invidious egzempliorių: {error}"
+    Invidious instance list not loaded: "Viešų Invidious egzempliorių sąrašas neįkeltas. Įveskite egzemplioriaus adresą."
+    Loading Invidious instances: "Įkeliami vieši Invidious egzemplioriai"
+    No public Invidious instances: "Sąraše nėra naudojamų viešų Invidious egzempliorių. Įveskite egzemplioriaus adresą."
   Context Menu Search Settings:
     Context Menu Search Settings: "Ieškoti pažymėto teksto"
     Description: Pasirinkite paieškos sistemas, rodomas spustelėjus pažymėtą tekstą dešiniuoju pelės mygtuku. Paieškos rezultatai atveriami numatytojoje naršyklėje.
@@ -2447,6 +2461,7 @@ Settings:
     Data Settings:
       Export backup: "perkelti į naują įrenginį, išsaugoti duomenis, atsarginė kopija"
   Turn On Above: Kad tai pakeistumėte, aukščiau įjunkite „{setting}“.
+  Settings panels: "Nustatymų skydeliai"
 Tutorial:
   Skip: Praleisti
   Next: Toliau
@@ -2499,6 +2514,9 @@ About:
   Please read the {roomRulesLink}: Susipažinkite su {roomRulesLink}
   OpenTubeX is made possible by {creditsPageLink}: OpenTubeX sukurti padėjo {creditsPageLink}
   Show tutorial: Rodyti mokomąjį vadovą
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Laikyti duomenis atskirai"
   Keep Data Separate Tooltip: "Šiam profiliui suteikia savo prenumeratas, žiūrėjimo istoriją, grojaraščius, paieškos istoriją, žiūrėjimo statistiką ir eilę. Kiti jūsų profiliai jų nemato, o šis profilis nemato jų duomenų. Sukūrus profilį to pakeisti negalima."
@@ -2547,6 +2565,12 @@ Profile:
   Use Shared Settings: "Naudoti bendrus nustatymus"
   Use Shared Settings Warning: "{profile} vėl naudos jūsų bendrus nustatymus, o jam pakeisti nustatymai bus ištrinti."
   Profile Could Not Be Saved: "Profilio išsaugoti nepavyko"
+  Background: "Fonas: {color}"
+  Main suffix: " (pagrindinis)"
+  Name: "Pavadinimas: {name}"
+  No profiles: "Nėra profilių"
+  Search subscriptions: "Ieškoti prenumeratų"
+  Text: "Tekstas: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Prenumeratos nustatymai (prenumeruojama profiliuose {profiles})'
   Hide Watched: Slėpti peržiūrėtus
@@ -2628,6 +2652,7 @@ Channel:
     Sort Types:
       Most Videos: Daugiausia vaizdo įrašų
       Fewest Videos: Mažiausiai vaizdo įrašų
+  Channel tabs: "Kanalo skirtukai"
 Video:
   History could not be updated: "Nepavyko atnaujinti jūsų istorijos."
   Stream Uptime: Transliacijos trukmė
@@ -3100,6 +3125,9 @@ Video:
   Translate Chat Message: "Versti žinutę"
   Show Original Chat Message: "Rodyti originalią žinutę"
   Translating Chat Message: "Verčiama žinutė"
+  Live Badge: "TIESIOGIAI"
+  Short Badge: "SHORT"
+  Upcoming Badge: "NETRUKUS"
 Playlist:
   Jump to Current Video: "Pereiti prie dabartinio vaizdo įrašo"
   Sort Loading Progress: "Įkeliami vaizdo įrašai rikiavimui: {loaded} iš {total}"
@@ -3933,6 +3961,7 @@ Channels:
     Last Upload Newest: Paskutinis įkėlimas (naujausi)
     Last Upload Oldest: Paskutinis įkėlimas (seniausi)
     Recently Added: Neseniai pridėti
+  No subscribed channels yet: "Dar nėra prenumeruojamų kanalų."
 Search Bar:
   Use Suggestion: Naudoti pasiūlymą
   Open Search Container: Atverti paieškos lauką
@@ -4358,6 +4387,8 @@ Removed Videos:
     Private: "{channel} padarė vaizdo įrašą privatų"
     Unlisted: "{channel} padarė vaizdo įrašą neviešą"
     Unavailable: Vaizdo įrašas iš {channel} nebepasiekiamas
+  Any time: "Bet kada"
+  Last year: "Praėję metai"
 Twitch Account:
   Message Unconfirmed: "Twitch nepatvirtino žinutės, todėl ji galėjo būti neišsiųsta."
   Send a Message: Siųsti žinutę kaip {name}
@@ -4501,3 +4532,21 @@ Restart Confirmation:
   Message: 'Vis dar vykstantys atsisiuntimai: {count}. Vis tiek paleisti OpenTubeX iš naujo? | Vis dar vykstantys atsisiuntimai: {count}. Vis tiek paleisti OpenTubeX iš naujo? | Vis dar vykstantys atsisiuntimai: {count}. Vis tiek paleisti OpenTubeX iš naujo?'
 Video Hidden: Vaizdo įrašas paslėptas iš paieškos ir rekomendacijų
 Video Unhidden: Vaizdo įrašas vėl rodomas paieškoje ir rekomendacijose
+Search: "Ieškoti"
+Player:
+  Idle: "Neaktyvus"
+  Loading: "Įkeliama"
+  Playing: "Groja"
+  Paused: "Pristabdyta"
+  Buffering: "Buferis"
+  Ended: "Baigta"
+  Previous: "Ankstesnis"
+  Pause: "Pristabdyti"
+  Play: "Groti"
+  Next: "Kitas"
+  Seek: "Ieškoti"
+  Quality: "Kokybė"
+  Auto quality: "Automatinė"
+  Captions: "Subtitrai"
+  Captions off: "Išjungta"
+  Skip segment: "Praleisti {category}"

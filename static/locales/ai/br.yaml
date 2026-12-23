@@ -80,6 +80,10 @@ Global:
   Auto: Emgefreek
   'Off': Lazhet
   None: Hini ebet
+  Loading: "O kargañ…"
+  Retry: "Klask en-dro"
+  Unknown date: "Deiziad dianav"
+  Yesterday: "Dec’h"
 Search Listing:
   Label:
     Members Only: "Evit an izili hepken"
@@ -160,6 +164,8 @@ Stats:
   Minutes: "{minutes} min"
   Hours: "{hours} e"
   Hours and minutes: "{hours} e {minutes} min"
+  Breakdown Title: "Munudoù"
+  Range: "Renkenn"
 Home Page:
   Show in full on the overview: 'Diskouez a-bezh en alberz'
   Show in full on the overview description: 'Diskouez a ra ar gwazh a-bezh amañ e-lec’h ur renk, hep ivinell dezhañ.'
@@ -356,6 +362,7 @@ Trending:
   Music: Sonerezh
   Load Error: "N'eus ket bet gallet kargañ ar re diouzh ar c'hiz."
   Unsupported Backend: "Ezhomm ez eus eus an API lec'hel evit ar re diouzh ar c'hiz. Dibabit an API lec'hel pe gweredekait an diskoulm backend erlec'hiañ."
+  No trending videos: "Video ebet e-barzh ar re vrudetañ"
 Most Popular Feed Empty: "Goullo eo gwazh «Ar muiañ a verzh» an istañs Invidious-mañ."
 Most Popular Load Error: "N'eus ket bet gallet kargañ ar gwazh «Ar muiañ a verzh»."
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Create on YouTube: "Krouiñ war YouTube ivez"
   YouTube Playlists Only Take YouTube Videos: Ne zegemer ar rolloù-lenn YouTube nemet videoioù YouTube
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} a zo ur roll-lenn YouTube, ha ne zegemer nemet videoioù YouTube"
+  No playlists yet: "Roll-plei ebet c’hoazh."
+  Play all: "Pleiñ pep tra"
 History:
   Empty Description: "Ar videoioù a sellit outo a vo diskouezet amañ."
   History Off: "Istor ar sellet zo lazhet"
@@ -467,6 +476,7 @@ History:
   Custom: "Personelaet"
   History Older Than Days Removed: "Dilamet eo bet an istor sellout koshoc'h eget {days} devezh. | Dilamet eo bet an istor sellout koshoc'h eget {days} zevezh. | Dilamet eo bet an istor sellout koshoc'h eget {days} devezh. | Dilamet eo bet an istor sellout koshoc'h eget {days} devezh. | Dilamet eo bet an istor sellout koshoc'h eget {days} devezh."
   Any Date: Forzh pe zeiziad
+  Remove from history: "Lemel {title} eus an istor"
 Settings:
   Restart Required: 'Ret eo adloc’hañ'
   Experimental Badge: Arnodel
@@ -848,6 +858,10 @@ Settings:
       Content Language: Yezh an endalc'had
       App Language: Yezh an arload
     Platforms You Use: Savelennoù a implijit
+    "Could not load Invidious instances: {error}": "N’eus ket bet gallet kargañ instansoù foran Invidious: {error}"
+    Invidious instance list not loaded: "Roll an instansoù foran Invidious n’eo ket karget. Skrivit chomlec’h un instans en e lec’h."
+    Loading Invidious instances: "O kargañ instansoù foran Invidious"
+    No public Invidious instances: "Instans foran Invidious implijadus ebet er roll. Skrivit chomlec’h un instans en e lec’h."
   Context Menu Search Settings:
     Context Menu Search Settings: "Klask an destenn diuzet"
     Description: "Dibabit ar c'hefluskerioù enklask a vo diskouezet pa glikot a-zehou war destenn diuzet. Digoret e vo an enklaskoù en ho merdeer dre ziouer."
@@ -2171,6 +2185,7 @@ Settings:
     Data Settings:
       Export backup: "dilec'hiañ war ur benveg nevez, enrollañ ar roadennoù, gwarediñ"
   Turn On Above: Enaouit «{setting}» a-us evit cheñch an dra-se.
+  Settings panels: "Panelloù arventennoù"
 Tutorial:
   Skip: "Lammat"
   Next: "War-lerc'h"
@@ -2218,6 +2233,9 @@ About:
   Matrix: Matrix
   Email: "Postel"
   Show tutorial: Diskouez ar c’helenn
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Derc'hel ar roadennoù a-hent"
   Keep Data Separate Tooltip: "Roet e vez d'ar profil-mañ e goumanantoù, e istor sellet, e rolloù videoioù, e istor enklask, e stadegoù sellet hag e lost dezhañ e-unan. Ne welfe ket ho profiloù all anezho, ha ne wel ket ar profil-mañ re ar re all. Ne c'hallit ket cheñch kement-se goude krouiñ ar profil."
@@ -2259,6 +2277,12 @@ Profile:
   Use Shared Settings: "Implijout an arventennoù rannet"
   Use Shared Settings Warning: "{profile} a implijo en-dro hoc'h arventennoù rannet, hag an arventennoù kemmet ganeoc'h evitañ a vo dilamet."
   Profile Could Not Be Saved: "N'eus ket bet gallet enrollañ ar profil"
+  Background: "Dreñv: {color}"
+  Main suffix: " (pennañ)"
+  Name: "Anv: {name}"
+  No profiles: "Profil ebet"
+  Search subscriptions: "Klask er c’houmanantoù"
+  Text: "Testenn: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Arventennoù ar c’houmanant (koumanantet e {profiles})'
   Hide Watched: Kuzhat ar re sellet
@@ -2300,6 +2324,7 @@ Channel:
     Sort Types:
       Most Videos: Ar muiañ a videoioù
       Fewest Videos: Ar nebeutañ a videoioù
+  Channel tabs: "Onglennoù ar chadenn"
 Video:
   History could not be updated: "N'eus ket bet gallet hizivaat ho roll-istor."
   Stream Uptime: Padelezh ar skignañ
@@ -2713,6 +2738,9 @@ Video:
   Translate Chat Message: "Treiñ ar gemennadenn"
   Show Original Chat Message: "Diskouez ar gemennadenn orin"
   Translating Chat Message: "O treiñ ar gemennadenn"
+  Live Badge: "LIVE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "UPCOMING"
 Playlist:
   Jump to Current Video: "Lammat d’ar video red"
   Sort Loading Progress: "O kargañ ar videoioù da rummañ: {loaded} diwar {total}"
@@ -3432,6 +3460,7 @@ Channels:
     Last Upload Newest: Embannadur diwezhañ (Nevesañ)
     Last Upload Oldest: Embannadur diwezhañ (Koshañ)
     Recently Added: Ouzhpennet nevez zo
+  No subscribed channels yet: "Kanal ebet koumanantet c’hoazh."
 Theme Discovery:
   Discover Themes: "Dizoleiñ neuzioù"
   Refresh: "Freskaat"
@@ -3866,6 +3895,8 @@ Removed Videos:
     Private: "{channel} en deus lakaet ur video da vezañ prevez"
     Unlisted: "{channel} en deus anlistennet ur video"
     Unavailable: Ur video eus {channel} n'eo ket hegerz ken
+  Any time: "N’eus forzh pegoulz"
+  Last year: "Ar bloaz tremenet"
 Twitch Account:
   Message Unconfirmed: "N'en deus ket kadarnaet Twitch ar gemennadenn, marteze n'eo ket bet kaset eta."
   Send a Message: Kas ur gemennadenn evel {name}
@@ -4011,3 +4042,21 @@ Restart Confirmation:
   Message: 'Pellgargadurioù o vont en-dro c''hoazh: {count}. Adloc''hañ OpenTubeX memes tra? | Pellgargadurioù o vont en-dro c''hoazh: {count}. Adloc''hañ OpenTubeX memes tra? | Pellgargadurioù o vont en-dro c''hoazh: {count}. Adloc''hañ OpenTubeX memes tra? | Pellgargadurioù o vont en-dro c''hoazh: {count}. Adloc''hañ OpenTubeX memes tra? | Pellgargadurioù o vont en-dro c''hoazh: {count}. Adloc''hañ OpenTubeX memes tra?'
 Video Hidden: Video kuzhet diouzh ar c’hlask hag an erbedadennoù
 Video Unhidden: Video diskouezet en-dro er c’hlask hag en erbedadennoù
+Search: "Klask"
+Player:
+  Idle: "Didrouz"
+  Loading: "O kargañ"
+  Playing: "O pleiñ"
+  Paused: "Ehanet"
+  Buffering: "O c’houzañ"
+  Ended: "Echu"
+  Previous: "Kent"
+  Pause: "Ehan"
+  Play: "Pleiñ"
+  Next: "War-lerc’h"
+  Seek: "Klask"
+  Quality: "Kalite"
+  Auto quality: "Emgefreek"
+  Captions: "Istitloù"
+  Captions off: "Dizweredekaet"
+  Skip segment: "Tremen {category}"

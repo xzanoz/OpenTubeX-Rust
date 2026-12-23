@@ -81,17 +81,24 @@ jobs:
   # generate_context! embeds it on each desktop OS.
   # Current Tauri dependencies need rustc > 1.85 (atk 0.19 needs
   # 1.92), so this job uses stable; the workspace crates above stay
-  # on the pinned 1.85. Bundling installers and mobile targets are
-  # not covered: there is no release/signing setup or generated
-  # Android/iOS Tauri project yet.
+  # on the pinned 1.85. After the tests each OS also bundles its
+  # installers (unsigned: there is no signing/release setup yet)
+  # and uploads them as a short-lived artifact, which proves the
+  # bundler works per OS but is not a release.
   shell:
     needs: web
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            bundles: deb,appimage
+          - os: windows-latest
+            bundles: nsis,msi
+          - os: macos-latest
+            bundles: app,dmg
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Tauri Linux dependencies
@@ -112,3 +119,64 @@ jobs:
       # on every desktop OS so platform-only warnings cannot land.
       - run: cargo clippy --locked --manifest-path rust/shell/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --locked --manifest-path rust/shell/Cargo.toml
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: tauri-cli-cache
+        with:
+          path: ~/.cargo/bin/cargo-tauri*
+          key: tauri-cli-2-${{ runner.os }}
+      - if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked tauri-cli --version "^2"
+      # Explicit --bundles per OS instead of tauri.conf.json
+      # "all", so each runner only builds formats it can produce.
+      - name: Bundle installers for this OS
+        working-directory: rust/shell
+        run: cargo tauri build --bundles ${{ matrix.bundles }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: opentubex-shell-${{ runner.os }}
+          path: rust/shell/target/release/bundle
+          if-no-files-found: error
+          retention-days: 7
+
+  # Mobile is check-only for now: there is no generated Tauri
+  # Android/iOS project (gen/android, gen/apple from
+  # `cargo tauri android|ios init`) and no mobile library entry
+  # point in the shell yet, so no APK/IPA can be built or signed
+  # here. These jobs only probe whether the shell dependency tree
+  # type-checks for the mobile targets; they are allowed to fail
+  # until the mobile project lands, then continue-on-error goes.
+  mobile-check:
+    needs: web
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: aarch64-linux-android
+          - os: macos-latest
+            target: aarch64-apple-ios
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Download real frontendDist from the web job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: opentubex-web-dist
+          path: rust/crates/opentubex-web/dist
+      # Android build scripts (ring, etc.) need the NDK clang for
+      # the target; the runner image ships the SDK/NDK, point at
+      # the newest installed NDK. iOS uses the runner's Xcode SDK.
+      - name: Point Android build scripts at the runner NDK
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          ndk="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)"
+          echo "NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" >> "$GITHUB_ENV"
+      - run: cargo check --locked --manifest-path rust/shell/Cargo.toml --target ${{ matrix.target }}

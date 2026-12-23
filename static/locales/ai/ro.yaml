@@ -80,6 +80,10 @@ Global:
   Auto: Automat
   'Off': Dezactivat
   None: Niciuna
+  Loading: "Se încarcă…"
+  Retry: "Încearcă din nou"
+  Unknown date: "Dată necunoscută"
+  Yesterday: "Ieri"
 Search Listing:
   Label:
     Members Only: Numai pentru membri
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} h'
   Hours and minutes: '{hours} h {minutes} min'
+  Breakdown Title: "Defalcare"
+  Range: "Interval"
 Home Page:
   Show in full on the overview: 'Afișează integral în prezentarea generală'
   Show in full on the overview description: 'Afișează aici tot fluxul în loc de un rând, fără o filă proprie.'
@@ -356,6 +362,7 @@ Trending:
   Music: Muzică
   Load Error: Tendințele nu au putut fi încărcate.
   Unsupported Backend: Tendințele necesită API-ul local. Selectați API-ul local sau activați furnizorul de rezervă.
+  No trending videos: "Fără videoclipuri în tendințe"
 Most Popular Feed Empty: Fluxul „Cele mai populare” al acestei instanțe Invidious este gol.
 Most Popular Load Error: "Fluxul „Cele mai populare” nu a putut fi încărcat."
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Checking {playlistName} for unavailable videos: 'Se caută videoclipuri indisponibile în {playlistName} ({checked}/{total})'
   YouTube Playlists Only Take YouTube Videos: Listele de redare YouTube acceptă doar videoclipuri YouTube
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} este o listă de redare YouTube, care acceptă doar videoclipuri YouTube"
+  No playlists yet: "Încă nu există liste de redare."
+  Play all: "Redă tot"
 History:
   Empty Description: "Videoclipurile pe care le urmărești vor apărea aici."
   History Off: "Istoricul vizionărilor este dezactivat"
@@ -467,6 +476,7 @@ History:
   Custom: Personalizat
   History Older Than Days Removed: Istoricul vizionărilor mai vechi de 1 zi a fost șters | Istoricul vizionărilor mai vechi de {days} zile a fost șters | Istoricul vizionărilor mai vechi de {days} de zile a fost șters
   Any Date: Orice dată
+  Remove from history: "Elimină {title} din istoric"
 Settings:
   Restart Required: 'Este necesară repornirea'
   Experimental Badge: Experimental
@@ -848,6 +858,10 @@ Settings:
       Content Language: Limba conținutului
       App Language: Limba aplicației
     Platforms You Use: Platforme pe care le folosești
+    "Could not load Invidious instances: {error}": "Instanțele publice Invidious nu au putut fi încărcate: {error}"
+    Invidious instance list not loaded: "Lista instanțelor publice Invidious nu este încărcată. Introduceți adresa unei instanțe."
+    Loading Invidious instances: "Se încarcă instanțele publice Invidious"
+    No public Invidious instances: "Nu au fost listate instanțe publice Invidious utilizabile. Introduceți adresa unei instanțe."
   Context Menu Search Settings:
     Context Menu Search Settings: "Caută textul selectat"
     Description: Alegeți motoarele de căutare care apar când faceți clic dreapta pe textul selectat. Căutările se deschid în browserul implicit.
@@ -2171,6 +2185,7 @@ Settings:
     Data Settings:
       Export backup: "mutare pe un dispozitiv nou, salvare date, copie de rezervă"
   Turn On Above: Activează „{setting}” mai sus pentru a modifica această opțiune.
+  Settings panels: "Panouri de setări"
 Tutorial:
   Skip: Omite
   Next: Înainte
@@ -2218,6 +2233,9 @@ About:
   Matrix: Matrix
   Email: E-mail
   Show tutorial: Afișează tutorialul
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Păstrează datele separate"
   Keep Data Separate Tooltip: "Oferă acestui profil propriile abonamente, istoric de vizionări, liste de redare, istoric de căutări, statistici de vizionare și coadă. Celelalte profiluri ale tale nu le văd, iar acest profil nu le vede pe ale lor. Nu poți schimba acest lucru după crearea profilului."
@@ -2259,6 +2277,12 @@ Profile:
   Use Shared Settings: "Folosește setările comune"
   Use Shared Settings Warning: "{profile} va folosi din nou setările comune, iar setările pe care le-ai modificat pentru el vor fi șterse."
   Profile Could Not Be Saved: "Profilul nu a putut fi salvat"
+  Background: "Fundal: {color}"
+  Main suffix: " (principal)"
+  Name: "Nume: {name}"
+  No profiles: "Fără profiluri"
+  Search subscriptions: "Caută abonamente"
+  Text: "Text: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Setări abonament (abonat în {profiles})'
   Hide Watched: Ascunde vizionatele
@@ -2302,6 +2326,7 @@ Channel:
     Sort Types:
       Most Videos: Cele mai multe videoclipuri
       Fewest Videos: Cele mai puține videoclipuri
+  Channel tabs: "Filele canalului"
 Video:
   History could not be updated: "Istoricul nu a putut fi actualizat."
   Stream Uptime: Durata transmisiunii
@@ -2707,6 +2732,9 @@ Video:
   Translate Chat Message: "Tradu mesajul"
   Show Original Chat Message: "Afișează mesajul original"
   Translating Chat Message: "Se traduce mesajul"
+  Live Badge: "LIVE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "ÎN CURÂND"
 Playlist:
   Jump to Current Video: "Salt la videoclipul curent"
   Sort Loading Progress: "Se încarcă videoclipurile pentru sortare: {loaded} din {total}"
@@ -3427,6 +3455,7 @@ Channels:
     Last Upload Newest: Ultima încărcare (cea mai nouă)
     Last Upload Oldest: Ultima încărcare (cea mai veche)
     Recently Added: Adăugate recent
+  No subscribed channels yet: "Încă nu există canale abonate."
 Search Bar:
   Use Suggestion: Folosește sugestia
   Video Link: "Videoclip: {title}"
@@ -3860,6 +3889,8 @@ Removed Videos:
     Private: "{channel} a făcut privat un videoclip"
     Unlisted: "{channel} a făcut nelistat un videoclip"
     Unavailable: Un videoclip de la {channel} nu mai este disponibil
+  Any time: "Oricând"
+  Last year: "Anul trecut"
 Twitch Account:
   Message Unconfirmed: "Twitch nu a confirmat mesajul, așa că este posibil să nu fi fost trimis."
   Send a Message: Trimiteți un mesaj ca {name}
@@ -4005,3 +4036,21 @@ Restart Confirmation:
   Message: 'O descărcare este încă în desfășurare. Reporniți totuși OpenTubeX? | Descărcări încă în desfășurare: {count}. Reporniți totuși OpenTubeX? | Descărcări încă în desfășurare: {count}. Reporniți totuși OpenTubeX?'
 Video Hidden: Videoclip ascuns din căutare și recomandări
 Video Unhidden: Videoclipul apare din nou în căutare și recomandări
+Search: "Caută"
+Player:
+  Idle: "Inactiv"
+  Loading: "Se încarcă"
+  Playing: "Redare"
+  Paused: "În pauză"
+  Buffering: "Memorare în buffer"
+  Ended: "Terminat"
+  Previous: "Anterior"
+  Pause: "Pauză"
+  Play: "Redă"
+  Next: "Următorul"
+  Seek: "Caută"
+  Quality: "Calitate"
+  Auto quality: "Automat"
+  Captions: "Subtitrări"
+  Captions off: "Oprit"
+  Skip segment: "Sari peste {category}"

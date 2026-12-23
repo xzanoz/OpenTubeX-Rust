@@ -80,6 +80,10 @@ Global:
   Auto: Automatikus
   'Off': Ki
   None: Nincs
+  Loading: "Betöltés…"
+  Retry: "Újra"
+  Unknown date: "Ismeretlen dátum"
+  Yesterday: "Tegnap"
 Search Listing:
   Label:
     Members Only: Csak tagoknak
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} perc'
   Hours: '{hours} óra'
   Hours and minutes: '{hours} óra {minutes} perc'
+  Breakdown Title: "Bontás"
+  Range: "Tartomány"
 Home Page:
   Show in full on the overview: 'Teljes megjelenítés az áttekintésben'
   Show in full on the overview description: 'Egy sor helyett itt jeleníti meg a teljes hírfolyamot, saját lap nélkül.'
@@ -356,6 +362,7 @@ Trending:
   Music: Zene
   Load Error: A felkapott tartalmak nem tölthetők be.
   Unsupported Backend: A felkapott tartalmakhoz a Local API szükséges. Válassza a Local API-t, vagy engedélyezze a tartalék háttérszolgáltatást.
+  No trending videos: "Nincsenek felkapott videók"
 Most Popular Feed Empty: Ennek az Invidious-példánynak üres a Legnépszerűbb hírfolyama.
 Most Popular Load Error: "Nem sikerült betölteni a Legnépszerűbb hírfolyamot."
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Create on YouTube: "Létrehozás a YouTube-on is"
   YouTube Playlists Only Take YouTube Videos: A YouTube-lejátszási listák csak YouTube-videókat fogadnak
   Only YouTube Videos Can Be Saved In {playlistName}: A(z) {playlistName} YouTube-lejátszási lista, amely csak YouTube-videókat fogad
+  No playlists yet: "Még nincsenek lejátszási listák."
+  Play all: "Összes lejátszása"
 History:
   Empty Description: "Az általad megnézett videók itt jelennek meg."
   History Off: "A megtekintési előzmények ki vannak kapcsolva"
@@ -467,6 +476,7 @@ History:
   Custom: Egyéni
   History Older Than Days Removed: Az 1 napnál régebbi megtekintési előzmények eltávolítva | A(z) {days} napnál régebbi megtekintési előzmények eltávolítva
   Any Date: Bármely dátum
+  Remove from history: "{title} eltávolítása az előzményekből"
 Settings:
   Restart Required: 'Újraindítás szükséges'
   Experimental Badge: Kísérleti
@@ -848,6 +858,10 @@ Settings:
       Content Language: Tartalom nyelve
       App Language: Alkalmazás nyelve
     Platforms You Use: Használt platformok
+    "Could not load Invidious instances: {error}": "Nem sikerült betölteni a nyilvános Invidious-példányokat: {error}"
+    Invidious instance list not loaded: "A nyilvános Invidious-példányok listája nincs betöltve. Írjon be egy példánycímet."
+    Loading Invidious instances: "Nyilvános Invidious-példányok betöltése"
+    No public Invidious instances: "Nem szerepelt használható nyilvános Invidious-példány a listában. Írjon be egy példánycímet."
   Context Menu Search Settings:
     Context Menu Search Settings: "Kijelölt szöveg keresése"
     Description: Válassza ki, mely keresőmotorok jelenjenek meg a kijelölt szövegre jobb gombbal kattintva. A keresések az alapértelmezett böngészőben nyílnak meg.
@@ -2169,6 +2183,7 @@ Settings:
     Data Settings:
       Export backup: "átköltözés új eszközre, adatok mentése, biztonsági mentés"
   Turn On Above: A módosításhoz kapcsolja be fent a(z) „{setting}” beállítást.
+  Settings panels: "Beállításpanelek"
 Tutorial:
   Skip: Kihagyás
   Next: Tovább
@@ -2216,6 +2231,9 @@ About:
   Matrix: Matrix
   Email: E-mail
   Show tutorial: Bemutató megjelenítése
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Az adatok különválasztása"
   Keep Data Separate Tooltip: "Ez a profil saját feliratkozásokat, megtekintési előzményeket, lejátszási listákat, keresési előzményeket, megtekintési statisztikákat és lejátszási sort kap. A többi profilod nem látja ezeket, és ez a profil sem látja az övékét. A profil létrehozása után ez nem módosítható."
@@ -2257,6 +2275,12 @@ Profile:
   Use Shared Settings: "Közös beállítások használata"
   Use Shared Settings Warning: "{profile} ismét a közös beállításaidat fogja használni, és a számára módosított beállítások törlődnek."
   Profile Could Not Be Saved: "A profilt nem sikerült menteni"
+  Background: "Háttér: {color}"
+  Main suffix: " (fő)"
+  Name: "Név: {name}"
+  No profiles: "Nincsenek profilok"
+  Search subscriptions: "Feliratkozások keresése"
+  Text: "Szöveg: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Feliratkozási beállítások (feliratkozva itt: {profiles})'
   Hide Watched: Megtekintettek elrejtése
@@ -2298,6 +2322,7 @@ Channel:
     Sort Types:
       Most Videos: Legtöbb videó
       Fewest Videos: Legkevesebb videó
+  Channel tabs: "Csatorna lapok"
 Video:
   History could not be updated: "Az előzményeidet nem sikerült frissíteni."
   Stream Uptime: Adásidő
@@ -2702,6 +2727,9 @@ Video:
   Translate Chat Message: "Üzenet fordítása"
   Show Original Chat Message: "Eredeti üzenet megjelenítése"
   Translating Chat Message: "Üzenet fordítása folyamatban"
+  Live Badge: "ÉLŐ"
+  Short Badge: "SHORT"
+  Upcoming Badge: "HAMAROSAN"
 Playlist:
   Jump to Current Video: "Ugrás az aktuális videóhoz"
   Sort Loading Progress: "Videók betöltése a rendezéshez: {loaded} / {total}"
@@ -3422,6 +3450,7 @@ Channels:
     Last Upload Newest: Utolsó feltöltés (legújabb)
     Last Upload Oldest: Utolsó feltöltés (legrégebbi)
     Recently Added: Nemrég hozzáadott
+  No subscribed channels yet: "Még nincsenek feliratkozott csatornák."
 Theme Discovery:
   Discover Themes: "Témák felfedezése"
   Refresh: "Frissítés"
@@ -3856,6 +3885,8 @@ Removed Videos:
     Private: "{channel} priváttá tett egy videót"
     Unlisted: "{channel} listázatlanná tett egy videót"
     Unavailable: "{channel} egyik videója már nem érhető el"
+  Any time: "Bármikor"
+  Last year: "Múlt év"
 Twitch Account:
   Message Unconfirmed: "A Twitch nem erősítette meg az üzenetet, ezért lehet, hogy nem lett elküldve."
   Send a Message: Üzenet küldése {name} néven
@@ -4001,3 +4032,21 @@ Restart Confirmation:
   Message: 'Egy letöltés még folyamatban van. Mégis újraindítja az OpenTubeX-et? | Még folyamatban lévő letöltések: {count}. Mégis újraindítja az OpenTubeX-et?'
 Video Hidden: Videó elrejtve a keresésből és az ajánlásokból
 Video Unhidden: A videó újra megjelenik a keresésben és az ajánlásokban
+Search: "Keresés"
+Player:
+  Idle: "Tétlen"
+  Loading: "Betöltés"
+  Playing: "Lejátszás"
+  Paused: "Szüneteltetve"
+  Buffering: "Pufferelés"
+  Ended: "Befejeződött"
+  Previous: "Előző"
+  Pause: "Szünet"
+  Play: "Lejátszás"
+  Next: "Következő"
+  Seek: "Keresés"
+  Quality: "Minőség"
+  Auto quality: "Automatikus"
+  Captions: "Feliratok"
+  Captions off: "Ki"
+  Skip segment: "{category} átugrása"

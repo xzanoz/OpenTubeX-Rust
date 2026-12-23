@@ -80,6 +80,10 @@ Global:
   Auto: Automatisch
   'Off': Uit
   None: Geen
+  Loading: "Laden…"
+  Retry: "Opnieuw proberen"
+  Unknown date: "Onbekende datum"
+  Yesterday: "Gisteren"
 Search Listing:
   Label:
     Members Only: Alleen voor leden
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} uur'
   Hours and minutes: '{hours} uur {minutes} min'
+  Breakdown Title: "Uitsplitsing"
+  Range: "Bereik"
 Home Page:
   Show in full on the overview: 'Volledig tonen in het overzicht'
   Show in full on the overview description: 'Toont hier de hele feed in plaats van één rij, zonder een eigen tabblad.'
@@ -358,6 +364,7 @@ Trending:
   Music: Muziek
   Load Error: Trending kan niet worden geladen.
   Unsupported Backend: Voor Trending is de Local API vereist. Selecteer de Local API of schakel terugvallen op een andere backend in.
+  No trending videos: "Geen trending video’s"
 Most Popular Feed Empty: De feed Populairst van deze Invidious-instantie is leeg.
 Most Popular Load Error: "De feed Populairst kan niet worden geladen."
 Feed:
@@ -429,6 +436,8 @@ User Playlists:
     Create on YouTube: "Ook op YouTube aanmaken"
   YouTube Playlists Only Take YouTube Videos: YouTube-afspeellijsten nemen alleen YouTube-video's op
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} is een YouTube-afspeellijst, die alleen YouTube-video's opneemt"
+  No playlists yet: "Nog geen afspeellijsten."
+  Play all: "Alles afspelen"
 History:
   Empty Description: "Video's die je bekijkt, verschijnen hier."
   History Off: "Kijkgeschiedenis staat uit"
@@ -472,6 +481,7 @@ History:
   Custom: Aangepast
   History Older Than Days Removed: Kijkgeschiedenis ouder dan 1 dag is verwijderd | Kijkgeschiedenis ouder dan {days} dagen is verwijderd
   Any Date: Elke datum
+  Remove from history: "{title} uit geschiedenis verwijderen"
 Settings:
   Restart Required: 'Herstart vereist'
   Experimental Badge: Experimenteel
@@ -853,6 +863,10 @@ Settings:
       Content Language: Taal van inhoud
       App Language: App-taal
     Platforms You Use: Platforms die je gebruikt
+    "Could not load Invidious instances: {error}": "Openbare Invidious-instanties konden niet worden geladen: {error}"
+    Invidious instance list not loaded: "De lijst met openbare Invidious-instanties is niet geladen. Typ in plaats daarvan een instantieadres."
+    Loading Invidious instances: "Openbare Invidious-instanties laden"
+    No public Invidious instances: "Er stonden geen bruikbare openbare Invidious-instanties in de lijst. Typ in plaats daarvan een instantieadres."
   Context Menu Search Settings:
     Context Menu Search Settings: "Geselecteerde tekst zoeken"
     Description: Kies welke zoekmachines verschijnen wanneer je met de rechtermuisknop op geselecteerde tekst klikt. Zoekopdrachten worden in je standaardbrowser geopend.
@@ -2205,6 +2219,7 @@ Settings:
     Data Settings:
       Export backup: "overzetten naar nieuw apparaat, gegevens opslaan, back-up"
   Turn On Above: Schakel ‘{setting}’ hierboven in om dit te wijzigen.
+  Settings panels: "Instellingenpanelen"
 Tutorial:
   Skip: Overslaan
   Next: Volgende
@@ -2255,6 +2270,9 @@ About:
   Please read the {roomRulesLink}: Lees de {roomRulesLink}
   OpenTubeX is made possible by {creditsPageLink}: OpenTubeX wordt mogelijk gemaakt door {creditsPageLink}
   Show tutorial: Rondleiding tonen
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Gegevens gescheiden houden"
   Keep Data Separate Tooltip: "Geeft dit profiel zijn eigen abonnementen, kijkgeschiedenis, afspeellijsten, zoekgeschiedenis, kijkstatistieken en wachtrij. Je andere profielen zien ze niet, en dit profiel ziet die van hen niet. Je kunt dit niet meer wijzigen nadat het profiel is aangemaakt."
@@ -2297,6 +2315,12 @@ Profile:
   Use Shared Settings: "Gedeelde instellingen gebruiken"
   Use Shared Settings Warning: "{profile} gebruikt dan weer je gedeelde instellingen, en de instellingen die je ervoor hebt gewijzigd, worden verwijderd."
   Profile Could Not Be Saved: "Het profiel kon niet worden opgeslagen"
+  Background: "Achtergrond: {color}"
+  Main suffix: " (hoofd)"
+  Name: "Naam: {name}"
+  No profiles: "Geen profielen"
+  Search subscriptions: "Abonnementen zoeken"
+  Text: "Tekst: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Abonnementsinstellingen (geabonneerd in {profiles})'
   Hide Watched: Bekeken verbergen
@@ -2346,6 +2370,7 @@ Channel:
     Sort Types:
       Most Videos: Meeste video's
       Fewest Videos: Minste video's
+  Channel tabs: "Kanaaltabbladen"
 Video:
   History could not be updated: "Je geschiedenis kon niet worden bijgewerkt."
   Stream Uptime: Uitzendduur
@@ -2768,6 +2793,9 @@ Video:
   Translate Chat Message: "Bericht vertalen"
   Show Original Chat Message: "Origineel bericht tonen"
   Translating Chat Message: "Bericht wordt vertaald"
+  Live Badge: "LIVE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "BINNENKORT"
 Playlist:
   Jump to Current Video: "Naar huidige video springen"
   Sort Loading Progress: "Video’s laden om te sorteren: {loaded} van {total}"
@@ -3493,6 +3521,7 @@ Channels:
     Last Upload Newest: Laatste upload (nieuwste)
     Last Upload Oldest: Laatste upload (oudste)
     Recently Added: Recent toegevoegd
+  No subscribed channels yet: "Nog geen geabonneerde kanalen."
 Search Bar:
   Use Suggestion: Suggestie gebruiken
   Open Search Container: Zoekveld openen
@@ -3928,6 +3957,8 @@ Removed Videos:
     Private: "{channel} heeft een video privé gemaakt"
     Unlisted: "{channel} heeft een video verborgen"
     Unavailable: Een video van {channel} is niet meer beschikbaar
+  Any time: "Altijd"
+  Last year: "Vorig jaar"
 Twitch Account:
   Message Unconfirmed: "Twitch heeft het bericht niet bevestigd, dus het is mogelijk niet verzonden."
   Send a Message: Bericht versturen als {name}
@@ -4073,3 +4104,21 @@ Restart Confirmation:
   Message: 'Er loopt nog een download. OpenTubeX toch herstarten? | Downloads die nog lopen: {count}. OpenTubeX toch herstarten?'
 Video Hidden: Video verborgen in zoekresultaten en aanbevelingen
 Video Unhidden: Video weer zichtbaar in zoekresultaten en aanbevelingen
+Search: "Zoeken"
+Player:
+  Idle: "Inactief"
+  Loading: "Laden"
+  Playing: "Afspelen"
+  Paused: "Gepauzeerd"
+  Buffering: "Bufferen"
+  Ended: "Beëindigd"
+  Previous: "Vorige"
+  Pause: "Pauzeren"
+  Play: "Afspelen"
+  Next: "Volgende"
+  Seek: "Zoeken"
+  Quality: "Kwaliteit"
+  Auto quality: "Automatisch"
+  Captions: "Ondertiteling"
+  Captions off: "Uit"
+  Skip segment: "{category} overslaan"

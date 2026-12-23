@@ -80,6 +80,10 @@ Global:
   Auto: Automaticky
   'Off': Vypnuté
   None: Žiadny
+  Loading: "Načítava sa…"
+  Retry: "Skúsiť znova"
+  Unknown date: "Neznámy dátum"
+  Yesterday: "Včera"
 Search Listing:
   Label:
     Members Only: Len pre členov
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} h'
   Hours and minutes: '{hours} h {minutes} min'
+  Breakdown Title: "Rozpis"
+  Range: "Rozsah"
 Home Page:
   Show in full on the overview: 'Zobraziť celé v prehľade'
   Show in full on the overview description: 'Zobrazí tu všetky odporúčania namiesto jedného riadka, bez vlastnej karty.'
@@ -356,6 +362,7 @@ Trending:
   Music: Hudba
   Load Error: Trendy sa nepodarilo načítať.
   Unsupported Backend: Trendy vyžadujú miestne API. Vyberte miestne API alebo zapnite použitie záložného backendu.
+  No trending videos: "Žiadne trendové videá"
 Most Popular Feed Empty: Sekcia Najpopulárnejšie tejto inštancie Invidious je prázdna.
 Most Popular Load Error: "Sekciu Najpopulárnejšie sa nepodarilo načítať."
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Checking {playlistName} for unavailable videos: 'Kontrolujú sa nedostupné videá v {playlistName} ({checked}/{total})'
   YouTube Playlists Only Take YouTube Videos: Playlisty YouTube prijímajú iba videá z YouTube
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} je playlist YouTube, ktorý prijíma iba videá z YouTube"
+  No playlists yet: "Zatiaľ žiadne zoznamy videí."
+  Play all: "Prehrať všetko"
 History:
   Empty Description: "Tu sa zobrazia videá, ktoré pozeráte."
   History Off: "História pozerania je vypnutá"
@@ -467,6 +476,7 @@ History:
   Custom: Vlastné
   History Older Than Days Removed: História sledovania staršia ako 1 deň bola odstránená | História sledovania staršia ako {days} dni bola odstránená | História sledovania staršia ako {days} dní bola odstránená
   Any Date: Ľubovoľný dátum
+  Remove from history: "Odstrániť {title} z histórie"
 Settings:
   Restart Required: 'Vyžaduje sa reštart'
   Experimental Badge: Experimentálne
@@ -848,6 +858,10 @@ Settings:
       Content Language: Jazyk obsahu
       App Language: Jazyk aplikácie
     Platforms You Use: Platformy, ktoré používate
+    "Could not load Invidious instances: {error}": "Verejné inštancie Invidious sa nepodarilo načítať: {error}"
+    Invidious instance list not loaded: "Zoznam verejných inštancií Invidious nie je načítaný. Zadajte adresu inštancie."
+    Loading Invidious instances: "Načítavanie verejných inštancií Invidious"
+    No public Invidious instances: "V zozname nie sú žiadne použiteľné verejné inštancie Invidious. Zadajte adresu inštancie."
   Context Menu Search Settings:
     Context Menu Search Settings: "Hľadať označený text"
     Description: Vyberte vyhľadávače, ktoré sa zobrazia po kliknutí pravým tlačidlom na označený text. Výsledky hľadania sa otvoria v predvolenom prehliadači.
@@ -2169,6 +2183,7 @@ Settings:
     Data Settings:
       Export backup: "presun na nové zariadenie, uložiť údaje, záloha"
   Turn On Above: Ak to chcete zmeniť, zapnite vyššie „{setting}“.
+  Settings panels: "Panely nastavení"
 Tutorial:
   Skip: Preskočiť
   Next: Ďalej
@@ -2216,6 +2231,9 @@ About:
   Matrix: Matrix
   Email: E-mail
   Show tutorial: Zobraziť sprievodcu
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Uchovávať údaje oddelene"
   Keep Data Separate Tooltip: "Dá tomuto profilu vlastné odbery, históriu pozerania, playlisty, históriu hľadania, štatistiky sledovania a poradie prehrávania. Vaše ostatné profily ich nevidia a tento profil nevidí ich údaje. Po vytvorení profilu to nemožno zmeniť."
@@ -2257,6 +2275,12 @@ Profile:
   Use Shared Settings: "Použiť zdieľané nastavenia"
   Use Shared Settings Warning: "{profile} bude znova používať zdieľané nastavenia a nastavenia, ktoré ste preň zmenili, budú odstránené."
   Profile Could Not Be Saved: "Profil sa nepodarilo uložiť"
+  Background: "Pozadie: {color}"
+  Main suffix: " (hlavný)"
+  Name: "Názov: {name}"
+  No profiles: "Žiadne profily"
+  Search subscriptions: "Hľadať odbery"
+  Text: "Text: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Nastavenia odberu (odoberané v {profiles})'
   Hide Watched: Skryť pozreté
@@ -2298,6 +2322,7 @@ Channel:
     Sort Types:
       Most Videos: Najviac videí
       Fewest Videos: Najmenej videí
+  Channel tabs: "Karty kanála"
 Video:
   History could not be updated: "Históriu sa nepodarilo aktualizovať."
   Stream Uptime: Čas vysielania
@@ -2702,6 +2727,9 @@ Video:
   Translate Chat Message: "Preložiť správu"
   Show Original Chat Message: "Zobraziť pôvodnú správu"
   Translating Chat Message: "Správa sa prekladá"
+  Live Badge: "NAŽIVO"
+  Short Badge: "SHORT"
+  Upcoming Badge: "ČOSKORO"
 Playlist:
   Jump to Current Video: "Prejsť na aktuálne video"
   Sort Loading Progress: "Načítavajú sa videá na zoradenie: {loaded} z {total}"
@@ -3421,6 +3449,7 @@ Channels:
     Last Upload Newest: Posledné nahranie (najnovšie)
     Last Upload Oldest: Posledné nahranie (najstaršie)
     Recently Added: Nedávno pridané
+  No subscribed channels yet: "Zatiaľ žiadne odoberané kanály."
 Theme Discovery:
   Discover Themes: "Objavovať motívy"
   Refresh: "Obnoviť"
@@ -3855,6 +3884,8 @@ Removed Videos:
     Private: "{channel} nastavil video ako súkromné"
     Unlisted: "{channel} zmenil video na neuvedené"
     Unavailable: Video z kanála {channel} už nie je dostupné
+  Any time: "Kedykoľvek"
+  Last year: "Minulý rok"
 Twitch Account:
   Message Unconfirmed: "Twitch správu nepotvrdil, takže možno nebola odoslaná."
   Send a Message: Poslať správu ako {name}
@@ -4000,3 +4031,21 @@ Restart Confirmation:
   Message: 'Sťahovanie stále prebieha. Napriek tomu reštartovať OpenTubeX? | Prebiehajúce sťahovania: {count}. Napriek tomu reštartovať OpenTubeX? | Prebiehajúce sťahovania: {count}. Napriek tomu reštartovať OpenTubeX?'
 Video Hidden: Video skryté z vyhľadávania a odporúčaní
 Video Unhidden: Video sa znova zobrazuje vo vyhľadávaní a odporúčaniach
+Search: "Hľadať"
+Player:
+  Idle: "Nečinný"
+  Loading: "Načítava sa"
+  Playing: "Prehrávanie"
+  Paused: "Pozastavené"
+  Buffering: "Ukladanie do vyrovnávacej pamäte"
+  Ended: "Ukončené"
+  Previous: "Predchádzajúce"
+  Pause: "Pozastaviť"
+  Play: "Prehrať"
+  Next: "Ďalšie"
+  Seek: "Hľadať"
+  Quality: "Kvalita"
+  Auto quality: "Automaticky"
+  Captions: "Titulky"
+  Captions off: "Vypnuté"
+  Skip segment: "Preskočiť {category}"

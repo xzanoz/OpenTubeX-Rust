@@ -80,6 +80,10 @@ Global:
   Auto: Automatikoa
   'Off': Desaktibatuta
   None: Bat ere ez
+  Loading: "Kargatzen…"
+  Retry: "Saiatu berriro"
+  Unknown date: "Data ezezaguna"
+  Yesterday: "Atzo"
 Search Listing:
   Label:
     Members Only: Kideentzat soilik
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} h'
   Hours and minutes: '{hours} h {minutes} min'
+  Breakdown Title: "Banaketa"
+  Range: "Tartea"
 Home Page:
   Show in full on the overview: 'Erakutsi osorik ikuspegi orokorrean'
   Show in full on the overview description: 'Jario osoa hemen erakusten du errenkada baten ordez, fitxa propiorik gabe.'
@@ -356,6 +362,7 @@ Trending:
   Music: Musika
   Load Error: Ezin izan dira joerak kargatu.
   Unsupported Backend: Joerek API lokala behar dute. Hautatu API lokala edo gaitu ordezko motorra.
+  No trending videos: "Joerako bideorik ez"
 Most Popular Feed Empty: Invidious instantzia honen Ikusienak jarioa hutsik dago.
 Most Popular Load Error: "Ezin izan da Ikusienak jarioa kargatu."
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Create on YouTube: "Sortu YouTube-n ere"
   YouTube Playlists Only Take YouTube Videos: YouTubeko erreprodukzio-zerrendek YouTubeko bideoak soilik onartzen dituzte
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} YouTubeko erreprodukzio-zerrenda bat da, eta YouTubeko bideoak soilik onartzen ditu"
+  No playlists yet: "Oraindik ez dago erreprodukzio-zerrendarik."
+  Play all: "Erreproduzitu guztia"
 History:
   Empty Description: "Ikusten dituzun bideoak hemen agertuko dira."
   History Off: "Ikusitakoen historia desaktibatuta dago"
@@ -467,6 +476,7 @@ History:
   Custom: Pertsonalizatua
   History Older Than Days Removed: Egun 1 baino zaharragoa den ikustaldi-historia kendu da | {days} egun baino zaharragoa den ikustaldi-historia kendu da
   Any Date: Edozein data
+  Remove from history: "Kendu {title} historiatik"
 Settings:
   Restart Required: 'Berrabiarazi behar da'
   Experimental Badge: Esperimentala
@@ -848,6 +858,10 @@ Settings:
       Content Language: Edukiaren hizkuntza
       App Language: Aplikazioaren hizkuntza
     Platforms You Use: Erabiltzen dituzun plataformak
+    "Could not load Invidious instances: {error}": "Ezin izan dira Invidious instantzia publikoak kargatu: {error}"
+    Invidious instance list not loaded: "Invidious instantzia publikoen zerrenda ez dago kargatuta. Idatzi instantzia baten helbidea."
+    Loading Invidious instances: "Invidious instantzia publikoak kargatzen"
+    No public Invidious instances: "Ez da erabil daitekeen Invidious instantzia publikorik zerrendatu. Idatzi instantzia baten helbidea."
   Context Menu Search Settings:
     Context Menu Search Settings: "Bilatu hautatutako testua"
     Description: Aukeratu hautatutako testuan eskuineko klik egitean agertuko diren bilaketa-motorrak. Bilaketak arakatzaile lehenetsian irekiko dira.
@@ -2169,6 +2183,7 @@ Settings:
     Data Settings:
       Export backup: "gailu berrira eraman, babeskopia, gorde datuak"
   Turn On Above: Hau aldatzeko, aktibatu goiko «{setting}».
+  Settings panels: "Ezarpen panelak"
 Tutorial:
   Skip: Saltatu
   Next: Hurrengoa
@@ -2216,6 +2231,9 @@ About:
   Matrix: Matrix
   Email: Helbide elektronikoa
   Show tutorial: Erakutsi tutoriala
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Mantendu datuak bereizita"
   Keep Data Separate Tooltip: "Profil honi bere harpidetzak, ikustaldi-historia, erreprodukzio-zerrendak, bilaketa-historia, ikustaldien estatistikak eta ilara ematen dizkio. Zure beste profilek ez dituzte ikusten, eta profil honek ez ditu haienak ikusten. Ezin da aldatu profila sortu ondoren."
@@ -2257,6 +2275,12 @@ Profile:
   Use Shared Settings: "Erabili ezarpen partekatuak"
   Use Shared Settings Warning: "{profile} profilak zure ezarpen partekatuak erabiliko ditu berriro, eta harentzat aldatu dituzun ezarpenak ezabatu egingo dira."
   Profile Could Not Be Saved: "Ezin izan da profila gorde"
+  Background: "Atzeko planoa: {color}"
+  Main suffix: " (nagusia)"
+  Name: "Izena: {name}"
+  No profiles: "Profilik ez"
+  Search subscriptions: "Bilatu harpidetzak"
+  Text: "Testua: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Harpidetzaren ezarpenak ({profiles} profiletan harpidetuta)'
   Hide Watched: Ezkutatu ikusitakoak
@@ -2298,6 +2322,7 @@ Channel:
     Sort Types:
       Most Videos: Bideo gehien
       Fewest Videos: Bideo gutxien
+  Channel tabs: "Kanal fitxak"
 Video:
   History could not be updated: "Ezin izan da zure historia eguneratu."
   Stream Uptime: Zuzeneko denbora
@@ -2712,6 +2737,9 @@ Video:
   Translate Chat Message: "Itzuli mezua"
   Show Original Chat Message: "Erakutsi jatorrizko mezua"
   Translating Chat Message: "Mezua itzultzen"
+  Live Badge: "ZUZENEAN"
+  Short Badge: "SHORT"
+  Upcoming Badge: "LASTER"
 Playlist:
   Jump to Current Video: "Joan uneko bideora"
   Sort Loading Progress: "Ordenatzeko bideoak kargatzen: {loaded}/{total}"
@@ -3431,6 +3459,7 @@ Channels:
     Last Upload Newest: Azken igoera (berriena)
     Last Upload Oldest: Azken igoera (zaharrena)
     Recently Added: Duela gutxi gehituak
+  No subscribed channels yet: "Oraindik ez dago harpidetutako kanalik."
 Theme Discovery:
   Discover Themes: "Aurkitu gaiak"
   Refresh: "Freskatu"
@@ -3865,6 +3894,8 @@ Removed Videos:
     Private: "{channel} kanalak bideo bat pribatu bihurtu du"
     Unlisted: "{channel} kanalak bideo bat zerrendatik kendu du"
     Unavailable: "{channel} kanaleko bideo bat jada ez dago erabilgarri"
+  Any time: "Edonoiz"
+  Last year: "Iaz"
 Twitch Account:
   Message Unconfirmed: "Twitch-ek ez du mezua berretsi, beraz, baliteke ez bidali izana."
   Send a Message: Bidali mezu bat {name} gisa
@@ -4010,3 +4041,21 @@ Restart Confirmation:
   Message: 'Deskarga bat abian dago oraindik. OpenTubeX berrabiarazi hala ere? | Oraindik abian dauden deskargak: {count}. OpenTubeX berrabiarazi hala ere?'
 Video Hidden: Bideoa bilaketatik eta gomendioetatik ezkutatu da
 Video Unhidden: Bideoa berriro erakusten da bilaketan eta gomendioetan
+Search: "Bilatu"
+Player:
+  Idle: "Geldirik"
+  Loading: "Kargatzen"
+  Playing: "Erreproduzitzen"
+  Paused: "Pausatuta"
+  Buffering: "Buffer-a betetzen"
+  Ended: "Amaituta"
+  Previous: "Aurrekoa"
+  Pause: "Pausatu"
+  Play: "Erreproduzitu"
+  Next: "Hurrengoa"
+  Seek: "Bilatu"
+  Quality: "Kalitatea"
+  Auto quality: "Automatikoa"
+  Captions: "Azpitituluak"
+  Captions off: "Desaktibatuta"
+  Skip segment: "Saltatu {category}"

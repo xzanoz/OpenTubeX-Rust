@@ -80,6 +80,10 @@ Global:
   Auto: Automatisk
   'Off': Av
   None: Ingen
+  Loading: "Laster…"
+  Retry: "Prøv igjen"
+  Unknown date: "Ukjent dato"
+  Yesterday: "I går"
 Search Listing:
   Label:
     Members Only: Bare for medlemmer
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} t'
   Hours and minutes: '{hours} t {minutes} min'
+  Breakdown Title: "Fordeling"
+  Range: "Intervall"
 Home Page:
   Show in full on the overview: 'Vis helt i oversikten'
   Show in full on the overview description: 'Viser hele strømmen her i stedet for én rad, uten en egen fane.'
@@ -356,6 +362,7 @@ Trending:
   Music: Musikk
   Load Error: Populært innhold kunne ikke lastes inn.
   Unsupported Backend: Populært innhold krever Local API. Velg Local API, eller slå på bruk av reserveleverandør.
+  No trending videos: "Ingen trendvideoer"
 Most Popular Feed Empty: Most Popular-strømmen for denne Invidious-instansen er tom.
 Most Popular Load Error: "Kunne ikke laste inn Most Popular-strømmen."
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Create on YouTube: "Opprett også på YouTube"
   YouTube Playlists Only Take YouTube Videos: YouTube-spillelister tar bare YouTube-videoer
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} er en YouTube-spilleliste, som bare tar YouTube-videoer"
+  No playlists yet: "Ingen spillelister ennå."
+  Play all: "Spill av alle"
 History:
   Empty Description: "Videoer du ser på, vises her."
   History Off: "Visningslogg er slått av"
@@ -467,6 +476,7 @@ History:
   Custom: Egendefinert
   History Older Than Days Removed: Seerlogg eldre enn 1 dag er fjernet | Seerlogg eldre enn {days} dager er fjernet
   Any Date: Hvilken som helst dato
+  Remove from history: "Fjern {title} fra historikken"
 Settings:
   Restart Required: 'Omstart kreves'
   Experimental Badge: Eksperimentell
@@ -848,6 +858,10 @@ Settings:
       Content Language: Innholdsspråk
       App Language: Appspråk
     Platforms You Use: Plattformer du bruker
+    "Could not load Invidious instances: {error}": "Kunne ikke laste offentlige Invidious-instanser: {error}"
+    Invidious instance list not loaded: "Listen over offentlige Invidious-instanser er ikke lastet. Skriv inn en instansadresse i stedet."
+    Loading Invidious instances: "Laster offentlige Invidious-instanser"
+    No public Invidious instances: "Ingen brukbare offentlige Invidious-instanser på listen. Skriv inn en instansadresse i stedet."
   Context Menu Search Settings:
     Context Menu Search Settings: "Søk etter markert tekst"
     Description: Velg hvilke søkemotorer som vises når du høyreklikker på merket tekst. Søk åpnes i standardnettleseren din.
@@ -2169,6 +2183,7 @@ Settings:
     Data Settings:
       Export backup: "flytte til ny enhet, lagre data, sikkerhetskopi"
   Turn On Above: Slå på «{setting}» ovenfor for å endre dette.
+  Settings panels: "Innstillingspaneler"
 Tutorial:
   Skip: Hopp over
   Next: Neste
@@ -2216,6 +2231,9 @@ About:
   Matrix: Matrix
   Email: E-post
   Show tutorial: Vis veiledning
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Hold data adskilt"
   Keep Data Separate Tooltip: "Gir denne profilen egne abonnementer, visningshistorikk, spillelister, søkehistorikk, seerstatistikk og kø. De andre profilene dine ser dem ikke, og denne profilen ser ikke deres. Du kan ikke endre dette etter at profilen er opprettet."
@@ -2257,6 +2275,12 @@ Profile:
   Use Shared Settings: "Bruk delte innstillinger"
   Use Shared Settings Warning: "{profile} vil bruke de delte innstillingene dine igjen, og innstillingene du endret for den, slettes."
   Profile Could Not Be Saved: "Profilen kunne ikke lagres"
+  Background: "Bakgrunn: {color}"
+  Main suffix: " (hoved)"
+  Name: "Navn: {name}"
+  No profiles: "Ingen profiler"
+  Search subscriptions: "Søk abonnementer"
+  Text: "Tekst: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Abonnementsinnstillinger (abonnert i {profiles})'
   Hide Watched: Skjul sette
@@ -2298,6 +2322,7 @@ Channel:
     Sort Types:
       Most Videos: Flest videoer
       Fewest Videos: Færrest videoer
+  Channel tabs: "Kanalfaner"
 Video:
   History could not be updated: "Historikken din kunne ikke oppdateres."
   Stream Uptime: Sendetid
@@ -2707,6 +2732,9 @@ Video:
   Translate Chat Message: "Oversett melding"
   Show Original Chat Message: "Vis opprinnelig melding"
   Translating Chat Message: "Oversetter melding"
+  Live Badge: "DIREKTE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "KOMMENDE"
 Playlist:
   Jump to Current Video: "Gå til gjeldende video"
   Sort Loading Progress: "Laster inn videoer for sortering: {loaded} av {total}"
@@ -3426,6 +3454,7 @@ Channels:
     Last Upload Newest: Siste opplasting (nyeste)
     Last Upload Oldest: Siste opplasting (eldste)
     Recently Added: Nylig lagt til
+  No subscribed channels yet: "Ingen abonnerte kanaler ennå."
 Search Bar:
   Use Suggestion: Bruk forslag
   Video Link: "Video: {title}"
@@ -3859,6 +3888,8 @@ Removed Videos:
     Private: "{channel} gjorde en video privat"
     Unlisted: "{channel} gjorde en video ikke oppført"
     Unavailable: En video fra {channel} er ikke lenger tilgjengelig
+  Any time: "Når som helst"
+  Last year: "I fjor"
 Twitch Account:
   Message Unconfirmed: "Twitch bekreftet ikke meldingen, så den er kanskje ikke sendt."
   Send a Message: Send en melding som {name}
@@ -4004,3 +4035,21 @@ Restart Confirmation:
   Message: 'En nedlasting pågår fortsatt. Starte OpenTubeX på nytt likevel? | Nedlastinger som fortsatt pågår: {count}. Starte OpenTubeX på nytt likevel?'
 Video Hidden: Video skjult fra søk og anbefalinger
 Video Unhidden: Video vises igjen i søk og anbefalinger
+Search: "Søk"
+Player:
+  Idle: "Inaktiv"
+  Loading: "Laster"
+  Playing: "Spiller av"
+  Paused: "Pauset"
+  Buffering: "Bufrer"
+  Ended: "Ferdig"
+  Previous: "Forrige"
+  Pause: "Pause"
+  Play: "Spill av"
+  Next: "Neste"
+  Seek: "Søk"
+  Quality: "Kvalitet"
+  Auto quality: "Auto"
+  Captions: "Teksting"
+  Captions off: "Av"
+  Skip segment: "Hopp over {category}"

@@ -80,6 +80,10 @@ Global:
   Auto: 自動
   'Off': 關閉
   None: 無
+  Loading: "載入中…"
+  Retry: "重試"
+  Unknown date: "未知日期"
+  Yesterday: "昨天"
 Search Listing:
   Label:
     Members Only: 會員專屬
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} 分鐘'
   Hours: '{hours} 小時'
   Hours and minutes: '{hours} 小時 {minutes} 分鐘'
+  Breakdown Title: "明細"
+  Range: "範圍"
 Home Page:
   Show in full on the overview: '在總覽中完整顯示'
   Show in full on the overview description: '在此顯示整個動態而非一列，且不另設分頁。'
@@ -356,6 +362,7 @@ Trending:
   Music: 音樂
   Load Error: 無法載入熱門趨勢。
   Unsupported Backend: 熱門趨勢需要 Local API。請選擇 Local API 或啟用後端備援。
+  No trending videos: "無熱門影片"
 Most Popular Feed Empty: 此 Invidious 伺服器的「最熱門」動態消息沒有內容。
 Most Popular Load Error: "無法載入「最熱門」動態消息。"
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Checking {playlistName} for unavailable videos: '正在檢查 {playlistName} 中無法使用的影片 ({checked}/{total})'
   YouTube Playlists Only Take YouTube Videos: YouTube 播放清單只能儲存 YouTube 影片
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} 是 YouTube 播放清單，只能儲存 YouTube 影片"
+  No playlists yet: "尚無播放清單。"
+  Play all: "播放全部"
 History:
   Empty Description: "你觀看的影片會顯示在這裡。"
   History Off: "觀看紀錄已關閉"
@@ -467,6 +476,7 @@ History:
   Custom: 自訂
   History Older Than Days Removed: 已移除超過 {days} 天的觀看記錄
   Any Date: 任何日期
+  Remove from history: "將 {title} 從歷史記錄中移除"
 Settings:
   Restart Required: '需要重新啟動'
   Experimental Badge: 實驗性
@@ -848,6 +858,10 @@ Settings:
       Content Language: 內容語言
       App Language: 應用程式語言
     Platforms You Use: 你使用的平台
+    "Could not load Invidious instances: {error}": "無法載入公共 Invidious 實例：{error}"
+    Invidious instance list not loaded: "公共 Invidious 實例清單尚未載入。請改為輸入實例地址。"
+    Loading Invidious instances: "正在載入公共 Invidious 實例"
+    No public Invidious instances: "清單中沒有可用的公共 Invidious 實例。請改為輸入實例地址。"
   Context Menu Search Settings:
     Context Menu Search Settings: "搜尋選取的文字"
     Description: 選擇在已選取文字上按一下滑鼠右鍵時顯示的搜尋引擎。搜尋結果會在預設瀏覽器中開啟。
@@ -2169,6 +2183,7 @@ Settings:
     Data Settings:
       Export backup: "移轉到新裝置, 換機, 儲存資料, 備份"
   Turn On Above: 在上方開啟「{setting}」即可變更此項目。
+  Settings panels: "設定面板"
 Tutorial:
   Skip: 略過
   Next: 下一步
@@ -2216,6 +2231,9 @@ About:
   Matrix: Matrix
   Email: 電子郵件
   Show tutorial: 顯示教學
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "分開保存資料"
   Keep Data Separate Tooltip: "為此設定檔提供獨立的訂閱、觀看記錄、播放清單、搜尋記錄、觀看統計資料和佇列。你的其他設定檔看不到這些內容，此設定檔也看不到它們的資料。建立設定檔後無法變更此設定。"
@@ -2257,6 +2275,12 @@ Profile:
   Use Shared Settings: "使用共用設定"
   Use Shared Settings Warning: "{profile} 將重新使用你的共用設定，你為其變更的設定將被刪除。"
   Profile Could Not Be Saved: "無法儲存設定檔"
+  Background: "背景：{color}"
+  Main suffix: "（主）"
+  Name: "名稱：{name}"
+  No profiles: "無個人資料"
+  Search subscriptions: "搜尋訂閱"
+  Text: "文字：{color}"
 Channel:
   Subscription settings subscribed elsewhere: '訂閱設定（已在 {profiles} 中訂閱）'
   Hide Watched: 隱藏已觀看
@@ -2298,6 +2322,7 @@ Channel:
     Sort Types:
       Most Videos: 影片最多
       Fewest Videos: 影片最少
+  Channel tabs: "頻道分頁"
 Video:
   History could not be updated: "無法更新您的觀看紀錄。"
   Stream Uptime: 直播時長
@@ -2705,6 +2730,9 @@ Video:
   Translate Chat Message: "翻譯訊息"
   Show Original Chat Message: "顯示原始訊息"
   Translating Chat Message: "正在翻譯訊息"
+  Live Badge: "直播"
+  Short Badge: "SHORT"
+  Upcoming Badge: "即將推出"
 Playlist:
   Jump to Current Video: "跳至目前影片"
   Sort Loading Progress: "正在載入要排序的影片：{loaded}/{total}"
@@ -3424,6 +3452,7 @@ Channels:
     Last Upload Newest: 最後上傳（最新）
     Last Upload Oldest: 最後上傳（最舊）
     Recently Added: 最近新增
+  No subscribed channels yet: "尚無訂閱頻道。"
 Theme Discovery:
   Discover Themes: "探索佈景主題"
   Refresh: "重新整理"
@@ -3858,6 +3887,8 @@ Removed Videos:
     Private: "{channel} 將一部影片設為私人"
     Unlisted: "{channel} 將一部影片設為未公開"
     Unavailable: "{channel} 的一部影片已無法觀看"
+  Any time: "任何時間"
+  Last year: "去年"
 Twitch Account:
   Message Unconfirmed: "Twitch 未確認這則訊息，因此可能沒有送出。"
   Send a Message: 以 {name} 的身分傳送訊息
@@ -4003,3 +4034,21 @@ Restart Confirmation:
   Message: '仍有 {count} 個下載正在進行。仍要重新啟動 OpenTubeX 嗎？'
 Video Hidden: 已在搜尋和推薦中隱藏此影片
 Video Unhidden: 已在搜尋和推薦中重新顯示此影片
+Search: "搜尋"
+Player:
+  Idle: "閒置"
+  Loading: "載入中"
+  Playing: "播放中"
+  Paused: "已暫停"
+  Buffering: "緩衝中"
+  Ended: "已結束"
+  Previous: "上一個"
+  Pause: "暫停"
+  Play: "播放"
+  Next: "下一個"
+  Seek: "定位"
+  Quality: "畫質"
+  Auto quality: "自動"
+  Captions: "字幕"
+  Captions off: "關閉"
+  Skip segment: "跳過 {category}"

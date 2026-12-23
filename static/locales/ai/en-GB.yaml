@@ -79,6 +79,10 @@ Global:
   Auto: Auto
   'Off': 'Off'
   None: None
+  Loading: "Loading…"
+  Retry: "Retry"
+  Unknown date: "Unknown date"
+  Yesterday: "Yesterday"
 Search Listing:
   Label:
     Members Only: Members only
@@ -159,6 +163,8 @@ Stats:
   Minutes: "{minutes} min"
   Hours: "{hours} hr"
   Hours and minutes: "{hours} hr {minutes} min"
+  Breakdown Title: "Breakdown"
+  Range: "Range"
 Home Page:
   Show in full on the overview: 'Show in full on the overview'
   Show in full on the overview description: 'Shows the whole feed here instead of a row, without a tab of its own.'
@@ -355,6 +361,7 @@ Trending:
   Music: Music
   Load Error: Trending could not be loaded.
   Unsupported Backend: Trending requires the Local API. Select the Local API or enable backend fallback.
+  No trending videos: "No trending videos"
 Most Popular Feed Empty: This Invidious instance's Most Popular feed is empty.
 Most Popular Load Error: "The Most Popular feed could not be loaded."
 Feed:
@@ -423,6 +430,8 @@ User Playlists:
     Create on YouTube: "Also create on YouTube"
   YouTube Playlists Only Take YouTube Videos: YouTube playlists only take YouTube videos
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} is a YouTube playlist, which only takes YouTube videos"
+  No playlists yet: "No playlists yet."
+  Play all: "Play all"
 History:
   Empty Description: "Videos you watch will appear here."
   History Off: "Watch history is off"
@@ -466,6 +475,7 @@ History:
   Custom: Custom
   History Older Than Days Removed: Watch history older than 1 day has been removed | Watch history older than {days} days has been removed
   Any Date: Any date
+  Remove from history: "Remove {title} from history"
 Settings:
   Restart Required: "Restart required"
   Experimental Badge: Experimental
@@ -824,6 +834,10 @@ Settings:
       In-App Notifications: In-app notifications
       Notify About: What to notify about
     Platforms You Use: Platforms you use
+    "Could not load Invidious instances: {error}": "Could not load public Invidious instances: {error}"
+    Invidious instance list not loaded: "The public Invidious instance list is not loaded. Type an instance address instead."
+    Loading Invidious instances: "Loading public Invidious instances"
+    No public Invidious instances: "No usable public Invidious instances were listed. Type an instance address instead."
   Context Menu Search Settings:
     Description: Choose which search engines appear when you right-click selected text. Searches open in your default browser.
     Icon Hint: Enabling an engine contacts its website to load the favicon.
@@ -2045,6 +2059,7 @@ Settings:
     Distraction Free Settings:
       Hide Playlist Actions: "add to playlist, quick bookmark, bookmark, save, favourites, favorites"
   Turn On Above: Turn on "{setting}" above to change this.
+  Settings panels: "Settings panels"
 Tutorial:
   Skip: Skip
   Next: Next
@@ -2092,6 +2107,9 @@ About:
   Matrix: Matrix
   Email: Email
   Show tutorial: Show tutorial
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Keep data separate"
   Keep Data Separate Tooltip: "Gives this profile its own subscriptions, watch history, playlists, search history, watch statistics, and queue. Your other profiles don't see them, and this profile doesn't see theirs. You can't change this after creating the profile."
@@ -2133,6 +2151,12 @@ Profile:
   Use Shared Settings: "Use shared settings"
   Use Shared Settings Warning: "{profile} will use your shared settings again, and the settings you changed for it will be deleted."
   Profile Could Not Be Saved: "The profile could not be saved"
+  Background: "Background: {color}"
+  Main suffix: " (main)"
+  Name: "Name: {name}"
+  No profiles: "No profiles"
+  Search subscriptions: "Search subscriptions"
+  Text: "Text: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Subscription settings (subscribed in {profiles})'
   Hide Watched: Hide Watched
@@ -2176,6 +2200,7 @@ Channel:
     Sort Types:
       Most Videos: Most Videos
       Fewest Videos: Fewest Videos
+  Channel tabs: "Channel tabs"
 Video:
   History could not be updated: "Your history could not be updated."
   Stream Uptime: Uptime
@@ -2580,6 +2605,9 @@ Video:
   Translate Chat Message: "Translate message"
   Show Original Chat Message: "Show original message"
   Translating Chat Message: "Translating message"
+  Live Badge: "LIVE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "UPCOMING"
 Playlist:
   Jump to Current Video: "Jump to current video"
   Sort Loading Progress: "Loading videos to sort: {loaded} of {total}"
@@ -3706,6 +3734,8 @@ Removed Videos:
     Private: "{channel} made a video private"
     Unlisted: "{channel} unlisted a video"
     Unavailable: A video from {channel} is no longer available
+  Any time: "Any time"
+  Last year: "Last year"
 Twitch Account:
   Message Unconfirmed: "Twitch did not confirm your message, so it may not have been sent."
   Send a Message: Send a message as {name}
@@ -3859,6 +3889,7 @@ Channels:
     Last Upload Newest: Last Upload (Newest)
     Last Upload Oldest: Last Upload (Oldest)
     Recently Added: Recently Added
+  No subscribed channels yet: "No subscribed channels yet."
 Date Picker:
   Choose Month: Choose month and year
   Previous Month: Previous month
@@ -3872,3 +3903,21 @@ Restart Confirmation:
   Message: 'A download is still running. Restart OpenTubeX anyway? | {count} downloads are still running. Restart OpenTubeX anyway?'
 Video Hidden: Video hidden from search and recommendations
 Video Unhidden: Video shown in search and recommendations again
+Search: "Search"
+Player:
+  Idle: "Idle"
+  Loading: "Loading"
+  Playing: "Playing"
+  Paused: "Paused"
+  Buffering: "Buffering"
+  Ended: "Ended"
+  Previous: "Previous"
+  Pause: "Pause"
+  Play: "Play"
+  Next: "Next"
+  Seek: "Seek"
+  Quality: "Quality"
+  Auto quality: "Auto"
+  Captions: "Captions"
+  Captions off: "Off"
+  Skip segment: "Skip {category}"

@@ -80,6 +80,10 @@ Global:
   Auto: Awtomatig
   'Off': I ffwrdd
   None: Dim
+  Loading: "Yn llwytho…"
+  Retry: "Ceisio eto"
+  Unknown date: "Dyddiad anhysbys"
+  Yesterday: "Ddoe"
 Search Listing:
   Label:
     Members Only: Aelodau yn unig
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} mun'
   Hours: '{hours} awr'
   Hours and minutes: '{hours} awr {minutes} mun'
+  Breakdown Title: "Dadansoddiad"
+  Range: "Ystod"
 Home Page:
   Show in full on the overview: 'Dangos yn llawn yn y trosolwg'
   Show in full on the overview description: 'Yn dangos y ffrwd gyfan yma yn lle rhes, heb dab ei hun.'
@@ -356,6 +362,7 @@ Trending:
   Music: Cerddoriaeth
   Load Error: Nid oedd modd llwytho Trendio.
   Unsupported Backend: Mae angen yr API Lleol ar Trendio. Dewiswch yr API Lleol neu alluogi'r darparwr wrth gefn.
+  No trending videos: "Dim fideos sy’n trendio"
 Most Popular Feed Empty: Mae ffrwd Mwyaf Poblogaidd yr enghraifft Invidious hon yn wag.
 Most Popular Load Error: "Nid oedd modd llwytho'r ffrwd Mwyaf Poblogaidd."
 Feed:
@@ -425,6 +432,8 @@ User Playlists:
     Create on YouTube: "Creu ar YouTube hefyd"
   YouTube Playlists Only Take YouTube Videos: Dim ond fideos YouTube y mae rhestrau chwarae YouTube yn eu derbyn
   Only YouTube Videos Can Be Saved In {playlistName}: Mae {playlistName} yn rhestr chwarae YouTube, sydd ond yn derbyn fideos YouTube
+  No playlists yet: "Dim rhestrau chwarae eto."
+  Play all: "Chwarae’r cyfan"
 History:
   Empty Description: "Bydd fideos rydych chi'n eu gwylio'n ymddangos yma."
   History Off: "Mae'r hanes gwylio i ffwrdd"
@@ -468,6 +477,7 @@ History:
   Custom: Personol
   History Older Than Days Removed: Mae hanes gwylio sy'n hŷn na {days} o ddiwrnodau wedi'i ddileu | Mae hanes gwylio sy'n hŷn nag 1 diwrnod wedi'i ddileu | Mae hanes gwylio sy'n hŷn na {days} ddiwrnod wedi'i ddileu | Mae hanes gwylio sy'n hŷn na {days} diwrnod wedi'i ddileu | Mae hanes gwylio sy'n hŷn na {days} diwrnod wedi'i ddileu | Mae hanes gwylio sy'n hŷn na {days} o ddiwrnodau wedi'i ddileu
   Any Date: Unrhyw ddyddiad
+  Remove from history: "Tynnu {title} o’r hanes"
 Settings:
   Restart Required: 'Angen ailgychwyn'
   Experimental Badge: Arbrofol
@@ -849,6 +859,10 @@ Settings:
       Content Language: Iaith y cynnwys
       App Language: Iaith yr ap
     Platforms You Use: Llwyfannau rydych chi'n eu defnyddio
+    "Could not load Invidious instances: {error}": "Methwyd llwytho enghreifftiau cyhoeddus Invidious: {error}"
+    Invidious instance list not loaded: "Nid yw rhestr enghreifftiau cyhoeddus Invidious wedi llwytho. Teipiwch gyfeiriad enghraifft yn lle hynny."
+    Loading Invidious instances: "Yn llwytho enghreifftiau cyhoeddus Invidious"
+    No public Invidious instances: "Nid oes enghreifftiau cyhoeddus Invidious defnyddiadwy wedi’u rhestru. Teipiwch gyfeiriad enghraifft yn lle hynny."
   Context Menu Search Settings:
     Context Menu Search Settings: "Chwilio’r testun a ddewiswyd"
     Description: Dewiswch pa beiriannau chwilio sy'n ymddangos pan fyddwch yn de-glicio testun a ddewiswyd. Mae chwiliadau'n agor yn eich porwr rhagosodedig.
@@ -2179,6 +2193,7 @@ Settings:
     Data Settings:
       Export backup: "symud i ddyfais newydd, cadw data, copi wrth gefn"
   Turn On Above: Trowch ‘{setting}’ ymlaen uchod i newid hyn.
+  Settings panels: "Paneli gosodiadau"
 Tutorial:
   Skip: Hepgor
   Next: Nesaf
@@ -2226,6 +2241,9 @@ About:
   Matrix: Matrix
   Email: E-bost
   Show tutorial: Dangos y tiwtorial
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Cadw data ar wahân"
   Keep Data Separate Tooltip: "Yn rhoi tanysgrifiadau, hanes gwylio, rhestrau chwarae, hanes chwilio, ystadegau gwylio a chiw eu hunain i'r proffil hwn. Nid yw eich proffiliau eraill yn eu gweld, ac nid yw'r proffil hwn yn gweld eu data nhw. Ni allwch newid hyn ar ôl creu'r proffil."
@@ -2268,6 +2286,12 @@ Profile:
   Use Shared Settings: "Defnyddio gosodiadau a rennir"
   Use Shared Settings Warning: "Bydd {profile} yn defnyddio'ch gosodiadau a rennir eto, a bydd y gosodiadau a newidioch ar ei gyfer yn cael eu dileu."
   Profile Could Not Be Saved: "Nid oedd modd cadw'r proffil"
+  Background: "Cefndir: {color}"
+  Main suffix: " (prif)"
+  Name: "Enw: {name}"
+  No profiles: "Dim proffiliau"
+  Search subscriptions: "Chwilio tanysgrifiadau"
+  Text: "Testun: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Gosodiadau tanysgrifio (wedi tanysgrifio yn {profiles})'
   Hide Watched: Cuddio’r rhai a wyliwyd
@@ -2316,6 +2340,7 @@ Channel:
     Sort Types:
       Most Videos: Y Nifer Mwyaf o Fideos
       Fewest Videos: Y Nifer Lleiaf o Fideos
+  Channel tabs: "Tabiau sianel"
 Video:
   History could not be updated: "Nid oedd modd diweddaru eich hanes."
   Stream Uptime: Amser darlledu
@@ -2738,6 +2763,9 @@ Video:
   Translate Chat Message: "Cyfieithu'r neges"
   Show Original Chat Message: "Dangos y neges wreiddiol"
   Translating Chat Message: "Wrthi'n cyfieithu'r neges"
+  Live Badge: "BYW"
+  Short Badge: "SHORT"
+  Upcoming Badge: "I DDOD"
 Playlist:
   Jump to Current Video: "Neidio i’r fideo cyfredol"
   Sort Loading Progress: "Wrthi’n llwytho fideos i’w trefnu: {loaded} o {total}"
@@ -3461,6 +3489,7 @@ Channels:
     Last Upload Newest: Uwchlwythiad Diwethaf (Mwyaf Newydd)
     Last Upload Oldest: Uwchlwythiad Diwethaf (Hynaf)
     Recently Added: Ychwanegwyd yn Ddiweddar
+  No subscribed channels yet: "Dim sianeli wedi tanysgrifio eto."
 Search Bar:
   Use Suggestion: Defnyddio’r awgrym
   Video Link: "Fideo: {title}"
@@ -3894,6 +3923,8 @@ Removed Videos:
     Private: Gwnaeth {channel} fideo'n breifat
     Unlisted: Tynnodd {channel} fideo o'r rhestr
     Unavailable: Nid yw fideo gan {channel} ar gael mwyach
+  Any time: "Unrhyw bryd"
+  Last year: "Y llynedd"
 Twitch Account:
   Message Unconfirmed: "Ni chadarnhaodd Twitch y neges, felly efallai nad yw wedi'i hanfon."
   Send a Message: Anfon neges fel {name}
@@ -4039,3 +4070,21 @@ Restart Confirmation:
   Message: 'Llwythi i lawr sy''n dal i redeg: {count}. Ailgychwyn OpenTubeX beth bynnag? | Mae llwytho i lawr yn dal i redeg. Ailgychwyn OpenTubeX beth bynnag? | Llwythi i lawr sy''n dal i redeg: {count}. Ailgychwyn OpenTubeX beth bynnag? | Llwythi i lawr sy''n dal i redeg: {count}. Ailgychwyn OpenTubeX beth bynnag? | Llwythi i lawr sy''n dal i redeg: {count}. Ailgychwyn OpenTubeX beth bynnag? | Llwythi i lawr sy''n dal i redeg: {count}. Ailgychwyn OpenTubeX beth bynnag?'
 Video Hidden: Fideo wedi’i guddio o chwiliadau ac argymhellion
 Video Unhidden: Fideo i’w weld eto mewn chwiliadau ac argymhellion
+Search: "Chwilio"
+Player:
+  Idle: "Segur"
+  Loading: "Yn llwytho"
+  Playing: "Yn chwarae"
+  Paused: "Wedi oedi"
+  Buffering: "Yn byffro"
+  Ended: "Wedi gorffen"
+  Previous: "Blaenorol"
+  Pause: "Oedi"
+  Play: "Chwarae"
+  Next: "Nesaf"
+  Seek: "Ceisio"
+  Quality: "Ansawdd"
+  Auto quality: "Awtomatig"
+  Captions: "Capsiynau"
+  Captions off: "I ffwrdd"
+  Skip segment: "Hepgor {category}"

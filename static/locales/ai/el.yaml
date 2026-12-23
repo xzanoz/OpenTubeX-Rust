@@ -80,6 +80,10 @@ Global:
   Auto: Αυτόματα
   'Off': Ανενεργό
   None: Καμία
+  Loading: "Φόρτωση…"
+  Retry: "Δοκιμάστε ξανά"
+  Unknown date: "Άγνωστη ημερομηνία"
+  Yesterday: "Χθες"
 Search Listing:
   Label:
     Members Only: Μόνο για μέλη
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} λεπτά'
   Hours: '{hours} ώρες'
   Hours and minutes: '{hours} ώρες {minutes} λεπτά'
+  Breakdown Title: "Ανάλυση"
+  Range: "Εύρος"
 Home Page:
   Show in full on the overview: 'Πλήρης εμφάνιση στην επισκόπηση'
   Show in full on the overview description: 'Εμφανίζει ολόκληρη τη ροή εδώ αντί για μία σειρά, χωρίς δική της καρτέλα.'
@@ -356,6 +362,7 @@ Trending:
   Music: Μουσική
   Load Error: Δεν ήταν δυνατή η φόρτωση των τάσεων.
   Unsupported Backend: Οι τάσεις απαιτούν το Τοπικό API. Επιλέξτε το Τοπικό API ή ενεργοποιήστε την εφεδρική χρήση συστήματος υποστήριξης.
+  No trending videos: "Χωρίς δημοφιλή βίντεο"
 Most Popular Feed Empty: Η ροή «Δημοφιλέστερα» αυτού του στιγμιοτύπου Invidious είναι κενή.
 Most Popular Load Error: "Δεν ήταν δυνατή η φόρτωση της ροής «Δημοφιλέστερα»."
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Create on YouTube: "Δημιουργία και στο YouTube"
   YouTube Playlists Only Take YouTube Videos: Οι λίστες αναπαραγωγής του YouTube δέχονται μόνο βίντεο του YouTube
   Only YouTube Videos Can Be Saved In {playlistName}: Η {playlistName} είναι λίστα αναπαραγωγής του YouTube και δέχεται μόνο βίντεο του YouTube
+  No playlists yet: "Δεν υπάρχουν ακόμη λίστες αναπαραγωγής."
+  Play all: "Αναπαραγωγή όλων"
 History:
   Empty Description: "Τα βίντεο που παρακολουθείτε θα εμφανίζονται εδώ."
   History Off: "Το ιστορικό παρακολούθησης είναι απενεργοποιημένο"
@@ -467,6 +476,7 @@ History:
   Custom: Προσαρμοσμένο
   History Older Than Days Removed: Αφαιρέθηκε το ιστορικό παρακολούθησης που ήταν παλαιότερο από 1 ημέρα | Αφαιρέθηκε το ιστορικό παρακολούθησης που ήταν παλαιότερο από {days} ημέρες
   Any Date: Οποιαδήποτε ημερομηνία
+  Remove from history: "Αφαίρεση του {title} από το ιστορικό"
 Settings:
   Restart Required: 'Απαιτείται επανεκκίνηση'
   Experimental Badge: Πειραματική
@@ -848,6 +858,10 @@ Settings:
       Content Language: Γλώσσα περιεχομένου
       App Language: Γλώσσα εφαρμογής
     Platforms You Use: Πλατφόρμες που χρησιμοποιείτε
+    "Could not load Invidious instances: {error}": "Δεν ήταν δυνατή η φόρτωση δημόσιων στιγμιότυπων Invidious: {error}"
+    Invidious instance list not loaded: "Η λίστα δημόσιων στιγμιότυπων Invidious δεν έχει φορτωθεί. Πληκτρολογήστε μια διεύθυνση στιγμιότυπου."
+    Loading Invidious instances: "Φόρτωση δημόσιων στιγμιότυπων Invidious"
+    No public Invidious instances: "Δεν καταχωρίστηκαν χρησιμοποιήσιμα δημόσια στιγμιότυπα Invidious. Πληκτρολογήστε μια διεύθυνση στιγμιότυπου."
   Context Menu Search Settings:
     Context Menu Search Settings: "Αναζήτηση επιλεγμένου κειμένου"
     Description: Επιλέξτε ποιες μηχανές αναζήτησης θα εμφανίζονται όταν κάνετε δεξί κλικ σε επιλεγμένο κείμενο. Οι αναζητήσεις ανοίγουν στο προεπιλεγμένο πρόγραμμα περιήγησης.
@@ -2179,6 +2193,7 @@ Settings:
     Data Settings:
       Export backup: "μεταφορά σε νέα συσκευή, αντίγραφο ασφαλείας, αποθήκευση δεδομένων"
   Turn On Above: Ενεργοποιήστε το «{setting}» παραπάνω για να το αλλάξετε.
+  Settings panels: "Πίνακες ρυθμίσεων"
 Tutorial:
   Skip: Παράλειψη
   Next: Επόμενο
@@ -2226,6 +2241,9 @@ About:
   Matrix: Matrix
   Email: Ηλεκτρονικό ταχυδρομείο
   Show tutorial: Εμφάνιση οδηγού
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Διατήρηση χωριστών δεδομένων"
   Keep Data Separate Tooltip: "Δίνει σε αυτό το προφίλ τις δικές του συνδρομές, ιστορικό παρακολούθησης, λίστες αναπαραγωγής, ιστορικό αναζήτησης, στατιστικά παρακολούθησης και ουρά αναπαραγωγής. Τα άλλα προφίλ σας δεν τα βλέπουν και αυτό το προφίλ δεν βλέπει τα δικά τους. Δεν μπορείτε να το αλλάξετε μετά τη δημιουργία του προφίλ."
@@ -2267,6 +2285,12 @@ Profile:
   Use Shared Settings: "Χρήση κοινών ρυθμίσεων"
   Use Shared Settings Warning: "Το {profile} θα χρησιμοποιεί ξανά τις κοινές σας ρυθμίσεις και οι ρυθμίσεις που αλλάξατε για αυτό θα διαγραφούν."
   Profile Could Not Be Saved: "Δεν ήταν δυνατή η αποθήκευση του προφίλ"
+  Background: "Φόντο: {color}"
+  Main suffix: " (κύριο)"
+  Name: "Όνομα: {name}"
+  No profiles: "Χωρίς προφίλ"
+  Search subscriptions: "Αναζήτηση συνδρομών"
+  Text: "Κείμενο: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Ρυθμίσεις συνδρομής (εγγεγραμμένο σε {profiles})'
   Hide Watched: Απόκρυψη προβεβλημένων
@@ -2311,6 +2335,7 @@ Channel:
     Sort Types:
       Most Videos: Περισσότερα βίντεο
       Fewest Videos: Λιγότερα βίντεο
+  Channel tabs: "Καρτέλες καναλιού"
 Video:
   History could not be updated: "Δεν ήταν δυνατή η ενημέρωση του ιστορικού σας."
   Stream Uptime: Χρόνος μετάδοσης
@@ -2718,6 +2743,9 @@ Video:
   Translate Chat Message: "Μετάφραση μηνύματος"
   Show Original Chat Message: "Εμφάνιση αρχικού μηνύματος"
   Translating Chat Message: "Το μήνυμα μεταφράζεται"
+  Live Badge: "ΖΩΝΤΑΝΑ"
+  Short Badge: "SHORT"
+  Upcoming Badge: "ΕΠΕΡΧΟΜΕΝΟ"
 Playlist:
   Jump to Current Video: "Μετάβαση στο τρέχον βίντεο"
   Sort Loading Progress: "Φόρτωση βίντεο για ταξινόμηση: {loaded} από {total}"
@@ -3437,6 +3465,7 @@ Channels:
     Last Upload Newest: Τελευταία μεταφόρτωση (Νεότερη)
     Last Upload Oldest: Τελευταία μεταφόρτωση (Παλαιότερη)
     Recently Added: Προστέθηκαν πρόσφατα
+  No subscribed channels yet: "Δεν υπάρχουν ακόμη κανάλια με συνδρομή."
 Search Bar:
   Use Suggestion: Χρήση πρότασης
   Video Link: "Βίντεο: {title}"
@@ -3870,6 +3899,8 @@ Removed Videos:
     Private: Το κανάλι {channel} έκανε ιδιωτικό ένα βίντεο
     Unlisted: Το κανάλι {channel} κατάργησε την καταχώριση ενός βίντεο
     Unavailable: Ένα βίντεο από το κανάλι {channel} δεν είναι πλέον διαθέσιμο
+  Any time: "Οποιαδήποτε στιγμή"
+  Last year: "Πέρυσι"
 Twitch Account:
   Message Unconfirmed: "Το Twitch δεν επιβεβαίωσε το μήνυμα, οπότε ίσως δεν στάλθηκε."
   Send a Message: Αποστολή μηνύματος ως {name}
@@ -4015,3 +4046,21 @@ Restart Confirmation:
   Message: 'Μια λήψη εκτελείται ακόμη. Επανεκκίνηση του OpenTubeX παρ'' όλα αυτά; | Λήψεις που εκτελούνται ακόμη: {count}. Επανεκκίνηση του OpenTubeX παρ'' όλα αυτά;'
 Video Hidden: Το βίντεο αποκρύφτηκε από την αναζήτηση και τις προτάσεις
 Video Unhidden: Το βίντεο εμφανίζεται ξανά στην αναζήτηση και στις προτάσεις
+Search: "Αναζήτηση"
+Player:
+  Idle: "Αδρανές"
+  Loading: "Φόρτωση"
+  Playing: "Αναπαραγωγή"
+  Paused: "Σε παύση"
+  Buffering: "Προσωρινή αποθήκευση"
+  Ended: "Ολοκληρώθηκε"
+  Previous: "Προηγούμενο"
+  Pause: "Παύση"
+  Play: "Αναπαραγωγή"
+  Next: "Επόμενο"
+  Seek: "Αναζήτηση"
+  Quality: "Ποιότητα"
+  Auto quality: "Αυτόματο"
+  Captions: "Υπότιτλοι"
+  Captions off: "Ανενεργό"
+  Skip segment: "Παράλειψη {category}"

@@ -80,6 +80,10 @@ Global:
   Auto: 自動
   'Off': オフ
   None: なし
+  Loading: "読み込み中…"
+  Retry: "再試行"
+  Unknown date: "不明な日付"
+  Yesterday: "昨日"
 Search Listing:
   Label:
     Members Only: メンバー限定
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes}分'
   Hours: '{hours}時間'
   Hours and minutes: '{hours}時間{minutes}分'
+  Breakdown Title: "内訳"
+  Range: "範囲"
 Home Page:
   Show in full on the overview: '概要にすべて表示'
   Show in full on the overview description: '1 行ではなくフィード全体をここに表示し、専用のタブは表示しません。'
@@ -356,6 +362,7 @@ Trending:
   Music: 音楽
   Load Error: トレンドを読み込めませんでした。
   Unsupported Backend: トレンドにはLocal APIが必要です。Local APIを選択するか、バックエンドのフォールバックを有効にしてください。
+  No trending videos: "トレンド動画なし"
 Most Popular Feed Empty: このInvidiousインスタンスの「人気」フィードは空です。
 Most Popular Load Error: "「人気」フィードを読み込めませんでした。"
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Create on YouTube: "YouTube にも作成する"
   YouTube Playlists Only Take YouTube Videos: YouTube の再生リストには YouTube の動画のみ保存できます
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} は YouTube の再生リストのため、YouTube の動画のみ保存できます"
+  No playlists yet: "プレイリストはまだありません。"
+  Play all: "すべて再生"
 History:
   Empty Description: "視聴した動画がここに表示されます。"
   History Off: "再生履歴はオフです"
@@ -467,6 +476,7 @@ History:
   Custom: カスタム
   History Older Than Days Removed: '{days}日より古い視聴履歴を削除しました'
   Any Date: 指定なし
+  Remove from history: "{title} を履歴から削除"
 Settings:
   Restart Required: '再起動が必要です'
   Experimental Badge: 試験的
@@ -848,6 +858,10 @@ Settings:
       Content Language: コンテンツの言語
       App Language: アプリの言語
     Platforms You Use: 使用するプラットフォーム
+    "Could not load Invidious instances: {error}": "公開 Invidious インスタンスを読み込めませんでした: {error}"
+    Invidious instance list not loaded: "公開 Invidious インスタンスの一覧が読み込まれていません。代わりにインスタンスのアドレスを入力してください。"
+    Loading Invidious instances: "公開 Invidious インスタンスを読み込み中"
+    No public Invidious instances: "使用できる公開 Invidious インスタンスが一覧にありません。代わりにインスタンスのアドレスを入力してください。"
   Context Menu Search Settings:
     Context Menu Search Settings: "選択したテキストを検索"
     Description: 選択したテキストを右クリックしたときに表示する検索エンジンを選択します。検索結果は既定のブラウザーで開きます。
@@ -2169,6 +2183,7 @@ Settings:
     Data Settings:
       Export backup: "機種変更, 新しいデバイスに移行, データ保存, バックアップ"
   Turn On Above: 変更するには、上の「{setting}」をオンにしてください。
+  Settings panels: "設定パネル"
 Tutorial:
   Skip: スキップ
   Next: 次へ
@@ -2216,6 +2231,9 @@ About:
   Matrix: Matrix
   Email: メール
   Show tutorial: チュートリアルを表示
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "データを分けて保持"
   Keep Data Separate Tooltip: "このプロフィールに、独自の登録チャンネル、視聴履歴、再生リスト、検索履歴、視聴統計、キューを持たせます。他のプロフィールからは見えず、このプロフィールからも他のプロフィールのデータは見えません。プロフィールの作成後に変更することはできません。"
@@ -2257,6 +2275,12 @@ Profile:
   Use Shared Settings: "共有設定を使用"
   Use Shared Settings Warning: "{profile} は再び共有設定を使用し、このプロフィール用に変更した設定は削除されます。"
   Profile Could Not Be Saved: "プロフィールを保存できませんでした"
+  Background: "背景: {color}"
+  Main suffix: "（メイン）"
+  Name: "名前: {name}"
+  No profiles: "プロフィールなし"
+  Search subscriptions: "登録を検索"
+  Text: "テキスト: {color}"
 Channel:
   Subscription settings subscribed elsewhere: '登録設定（{profiles} で登録済み）'
   Hide Watched: 視聴済みを非表示
@@ -2298,6 +2322,7 @@ Channel:
     Sort Types:
       Most Videos: 動画が多い順
       Fewest Videos: 動画が少ない順
+  Channel tabs: "チャンネルタブ"
 Video:
   History could not be updated: "履歴を更新できませんでした。"
   Stream Uptime: 配信時間
@@ -2702,6 +2727,9 @@ Video:
   Translate Chat Message: "メッセージを翻訳"
   Show Original Chat Message: "元のメッセージを表示"
   Translating Chat Message: "メッセージを翻訳中"
+  Live Badge: "ライブ"
+  Short Badge: "SHORT"
+  Upcoming Badge: "近日公開"
 Playlist:
   Jump to Current Video: "再生中の動画に移動"
   Sort Loading Progress: "並べ替えのために動画を読み込み中: {total} 本中 {loaded} 本"
@@ -3421,6 +3449,7 @@ Channels:
     Last Upload Newest: 最終アップロード (新しい順)
     Last Upload Oldest: 最終アップロード (古い順)
     Recently Added: 最近追加した順
+  No subscribed channels yet: "登録チャンネルはまだありません。"
 Theme Discovery:
   Discover Themes: "テーマを探す"
   Refresh: "再読み込み"
@@ -3855,6 +3884,8 @@ Removed Videos:
     Private: "{channel}が動画を非公開にしました"
     Unlisted: "{channel}が動画を限定公開にしました"
     Unavailable: "{channel}の動画が利用できなくなりました"
+  Any time: "いつでも"
+  Last year: "去年"
 Twitch Account:
   Message Unconfirmed: "Twitch がメッセージを確認しなかったため、送信されていない可能性があります。"
   Send a Message: "{name} としてメッセージを送信"
@@ -4000,3 +4031,21 @@ Restart Confirmation:
   Message: '{count} 件のダウンロードがまだ実行中です。それでも OpenTubeX を再起動しますか？'
 Video Hidden: 動画を検索とおすすめに表示しないようにしました
 Video Unhidden: 動画を検索とおすすめに再び表示するようにしました
+Search: "検索"
+Player:
+  Idle: "待機中"
+  Loading: "読み込み中"
+  Playing: "再生中"
+  Paused: "一時停止中"
+  Buffering: "バッファリング中"
+  Ended: "終了"
+  Previous: "前へ"
+  Pause: "一時停止"
+  Play: "再生"
+  Next: "次へ"
+  Seek: "シーク"
+  Quality: "画質"
+  Auto quality: "自動"
+  Captions: "字幕"
+  Captions off: "オフ"
+  Skip segment: "{category} をスキップ"

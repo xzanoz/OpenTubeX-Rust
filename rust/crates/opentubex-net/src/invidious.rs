@@ -774,7 +774,16 @@ impl<T: Transport> InvidiousClient<T> {
     }
 
     pub fn get_hashtag(&self, hashtag: &str, page: u32, now_ms: i64) -> Result<Vec<Value>> {
-        let response = self.api_call("hashtag", hashtag, None, &[("page", page.to_string())])?;
+        // The caller passes the decoded tag (the JS view runs
+        // `decodeURIComponent` on the route param), so encode it as one
+        // path segment: a raw space, `#`, `?`, or `/` would otherwise
+        // split or truncate the URL the JS builds by concatenation.
+        let response = self.api_call(
+            "hashtag",
+            &encode_path_segment(hashtag),
+            None,
+            &[("page", page.to_string())],
+        )?;
         let mut results = response
             .get("results")
             .and_then(Value::as_array)
@@ -870,6 +879,22 @@ fn encode_params(params: &[(&str, String)]) -> String {
         .map(|(key, value)| format!("{}={}", encode_component(key), encode_component(value)))
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// Percent-encode one URL path segment: only RFC 3986 unreserved
+/// characters stay literal, everything else (space as `%20`, not the
+/// query string's `+`) is UTF-8 percent-encoded.
+fn encode_path_segment(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn encode_component(value: &str) -> String {
@@ -1860,6 +1885,34 @@ mod tests {
             requests[0].1,
             vec![("Authorization".to_string(), "Basic abc".to_string())]
         );
+    }
+
+    #[test]
+    fn hashtag_is_encoded_as_one_path_segment() {
+        // Decoded tags with characters that would break the raw
+        // concatenated URL: space, fragment/query/path delimiters, a
+        // literal percent or plus, and non-ASCII text.
+        let cases = [
+            ("lofi", "lofi"),
+            ("lo fi beats", "lo%20fi%20beats"),
+            ("c#sharp", "c%23sharp"),
+            ("a/b?c=d&e", "a%2Fb%3Fc%3Dd%26e"),
+            ("100%+", "100%25%2B"),
+            ("café", "caf%C3%A9"),
+            ("日本語", "%E6%97%A5%E6%9C%AC%E8%AA%9E"),
+            ("a_b-c.d~e", "a_b-c.d~e"),
+        ];
+        let c = client(cases.iter().map(|_| Ok(json!({ "results": [] }))).collect());
+        for (tag, _) in &cases {
+            assert!(c.get_hashtag(tag, 2, NOW).unwrap().is_empty());
+        }
+        let requests = c.transport.requests.borrow();
+        for (request, (_, encoded)) in requests.iter().zip(&cases) {
+            assert_eq!(
+                request.0,
+                format!("https://invidious.example/api/v1/hashtag/{encoded}?page=2")
+            );
+        }
     }
 
     #[test]

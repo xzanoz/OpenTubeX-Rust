@@ -21,5 +21,15 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # Already in the tree via opentubex-net, so this adds no new crates.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
+# OS randomness for the casting proxy token. /dev/urandom does not
+# exist on Windows, so the token must come from the OS RNG there
+# (BCryptGenRandom via getrandom's Windows backend). No features:
+# getrandom 0.4 has no default features, and `wasm_js` must stay
+# off so no JS/WASI backend or wasm-bindgen leaks into native
+# builds. The cfg keeps the crate out of any wasm build entirely;
+# callers use `getrandom::fill(&mut bytes)`.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+getrandom = "0.4"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

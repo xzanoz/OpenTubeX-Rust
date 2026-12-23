@@ -76,12 +76,21 @@ pub enum StoreError {
     NewerSchema {
         found: i64,
     },
+    /// A document over the serialized size limit (see
+    /// [`crud::MAX_DOCUMENT_SIZE`]).
+    DocumentTooLarge {
+        size: usize,
+        limit: usize,
+    },
 }
 
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StoreError::Sqlite(error) => write!(f, "{error}"),
+            StoreError::DocumentTooLarge { size, limit } => {
+                write!(f, "document of {size} bytes exceeds limit of {limit} bytes")
+            }
             StoreError::NewerSchema { found } => {
                 write!(
                     f,
@@ -135,6 +144,12 @@ impl DocStore {
 
     /// Inserts or replaces one document.
     pub fn upsert(&self, id: &DocId, doc: &Doc) -> Result<()> {
+        if doc.data.len() > crud::MAX_DOCUMENT_SIZE {
+            return Err(StoreError::DocumentTooLarge {
+                size: doc.data.len(),
+                limit: crud::MAX_DOCUMENT_SIZE,
+            });
+        }
         self.conn.execute(
             "INSERT INTO docs (id, data, has_children) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data, has_children = excluded.has_children",
             params![id, doc.data, i64::from(doc.has_children)],

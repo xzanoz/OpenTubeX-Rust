@@ -6,6 +6,9 @@
 //!   fail-over timing come from the caller's `AbortSignal`
 //!   (`requestWait.js`, `fallback.js`). Here the caller passes a
 //!   per-request timeout instead; there is no abort of a blocking call.
+//!   DNS and connection setup additionally carry explicit phase
+//!   timeouts ([`RESOLVE_TIMEOUT`], [`CONNECT_TIMEOUT`]) so a request
+//!   without a caller timeout cannot hang in either phase.
 //! - `fetch` does not throw on HTTP error statuses. `invidiousAPICall`
 //!   checks `response.ok`, still parses a JSON body on error statuses
 //!   (returning it, so a payload `error` field is reported by the
@@ -239,6 +242,17 @@ fn text(response: Response) -> Result<String, Error> {
     }
 }
 
+/// DNS resolution budget for every request. ureq defaults this to
+/// no limit, so a dead resolver would hang a blocking call forever
+/// when the caller set no whole-operation timeout.
+pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Connection setup budget (socket, proxy negotiation, TLS) for
+/// every request, for the same reason as [`RESOLVE_TIMEOUT`]. A
+/// shorter per-request timeout still wins: ureq applies the
+/// shortest applicable budget.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Real transport over ureq. No proxy is read from the environment
 /// and no cookies are kept, matching the renderer's credential-free
 /// API calls; the only credential is an explicit `Authorization`
@@ -253,6 +267,8 @@ impl UreqTransport {
         let config = ureq::Agent::config_builder()
             // fetch semantics: error statuses are responses.
             .http_status_as_error(false)
+            .timeout_resolve(Some(RESOLVE_TIMEOUT))
+            .timeout_connect(Some(CONNECT_TIMEOUT))
             .build();
         Self {
             agent: ureq::Agent::new_with_config(config),
@@ -568,6 +584,20 @@ mod tests {
             }
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn ureq_agent_bounds_dns_and_connect_phases() {
+        // Without these, a request with no caller timeout hangs
+        // forever on a dead resolver or an unresponsive address;
+        // ureq's phase defaults are unlimited. Agent settings are
+        // the defaults each request inherits, so a per-request
+        // global timeout does not clear them.
+        let transport = UreqTransport::new();
+        let timeouts = transport.agent.config().timeouts();
+        assert_eq!(timeouts.resolve, Some(RESOLVE_TIMEOUT));
+        assert_eq!(timeouts.connect, Some(CONNECT_TIMEOUT));
+        assert!(!RESOLVE_TIMEOUT.is_zero() && !CONNECT_TIMEOUT.is_zero());
     }
 
     #[test]

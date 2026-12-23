@@ -79,6 +79,10 @@ Global:
   Auto: Samodejno
   'Off': Izklopljeno
   None: Brez
+  Loading: "Nalaganje…"
+  Retry: "Poskusi znova"
+  Unknown date: "Neznan datum"
+  Yesterday: "Včeraj"
 Search Bar:
   Use Suggestion: Uporabi predlog
   Remove: Odstrani
@@ -189,6 +193,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} h'
   Hours and minutes: '{hours} h {minutes} min'
+  Breakdown Title: "Razčlenitev"
+  Range: "Obseg"
 Home Page:
   Show in full on the overview: 'Prikaži v celoti v pregledu'
   Show in full on the overview description: 'Tukaj prikaže celoten vir namesto ene vrstice, brez lastnega zavihka.'
@@ -392,6 +398,7 @@ Trending:
   Trending Tabs: Zavihki priljubljene vsebine
   Load Error: Priljubljene vsebine ni bilo mogoče naložiti.
   Unsupported Backend: Priljubljena vsebina zahteva Local API. Izberite Local API ali omogočite nadomestno zaledje.
+  No trending videos: "Ni videoposnetkov v trendu"
 Most Popular Feed Empty: Vir »Najbolj priljubljeno« tega primerka Invidious je prazen.
 Most Popular Load Error: "Vira »Najbolj priljubljeno« ni bilo mogoče naložiti."
 Feed:
@@ -541,6 +548,8 @@ User Playlists:
     Checking {playlistName} for unavailable videos: 'Preverjanje nedostopnih videoposnetkov v {playlistName} ({checked}/{total})'
   YouTube Playlists Only Take YouTube Videos: Seznami predvajanja YouTube sprejemajo samo videoposnetke YouTube
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} je seznam predvajanja YouTube, ki sprejema samo videoposnetke YouTube"
+  No playlists yet: "Še ni seznamov predvajanja."
+  Play all: "Predvajaj vse"
 History:
   Empty Description: "Tukaj bodo prikazani videoposnetki, ki jih gledate."
   History Off: "Zgodovina ogledov je izklopljena"
@@ -587,6 +596,7 @@ History:
   Custom: Po meri
   History Older Than Days Removed: Zgodovina ogledov, starejša od {days} dneva, je odstranjena | Zgodovina ogledov, starejša od {days} dni, je odstranjena | Zgodovina ogledov, starejša od {days} dni, je odstranjena | Zgodovina ogledov, starejša od {days} dni, je odstranjena
   Any Date: Kateri koli datum
+  Remove from history: "Odstrani {title} iz zgodovine"
 Settings:
   Experimental Badge: Eksperimentalno
   YouTube Account Settings:
@@ -970,6 +980,10 @@ Settings:
       Content Language: Jezik vsebine
       App Language: Jezik aplikacije
     Platforms You Use: Platforme, ki jih uporabljate
+    "Could not load Invidious instances: {error}": "Javnih primerkov Invidiousa ni bilo mogoče naložiti: {error}"
+    Invidious instance list not loaded: "Seznam javnih primerkov Invidiousa ni naložen. Vnesite naslov primerka."
+    Loading Invidious instances: "Nalaganje javnih primerkov Invidiousa"
+    No public Invidious instances: "Na seznamu ni uporabnih javnih primerkov Invidiousa. Vnesite naslov primerka."
   Context Menu Search Settings:
     Context Menu Search Settings: "Iskanje izbranega besedila"
     Description: Izberite iskalnike, ki se prikažejo, ko z desno tipko miške kliknete izbrano besedilo. Iskanja se odprejo v privzetem brskalniku.
@@ -2491,6 +2505,7 @@ Settings:
     Data Settings:
       Export backup: "prenos na novo napravo, shrani podatke, varnostna kopija"
   Turn On Above: Če želite to spremeniti, zgoraj vklopite »{setting}«.
+  Settings panels: "Plošče nastavitev"
 Tutorial:
   Skip: Preskoči
   Next: Naprej
@@ -2543,6 +2558,9 @@ About:
   Please read the {roomRulesLink}: Preberite {roomRulesLink}
   OpenTubeX is made possible by {creditsPageLink}: OpenTubeX omogočajo {creditsPageLink}
   Show tutorial: Prikaži vodnik
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Ohrani podatke ločeno"
   Keep Data Separate Tooltip: "Temu profilu da lastne naročnine, zgodovino ogledov, sezname predvajanja, zgodovino iskanja, statistiko ogledov in čakalno vrsto. Vaši drugi profili jih ne vidijo, ta profil pa ne vidi njihovih. Tega po ustvarjanju profila ni mogoče spremeniti."
@@ -2591,6 +2609,12 @@ Profile:
   Use Shared Settings: "Uporabi skupne nastavitve"
   Use Shared Settings Warning: "{profile} bo znova uporabljal vaše skupne nastavitve, nastavitve, ki ste jih spremenili zanj, pa bodo izbrisane."
   Profile Could Not Be Saved: "Profila ni bilo mogoče shraniti"
+  Background: "Ozadje: {color}"
+  Main suffix: " (glavni)"
+  Name: "Ime: {name}"
+  No profiles: "Ni profilov"
+  Search subscriptions: "Išči naročnine"
+  Text: "Besedilo: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Nastavitve naročnine (naročeno v {profiles})'
   Hide Watched: Skrij ogledane
@@ -2671,6 +2695,7 @@ Channel:
     Sort Types:
       Most Videos: Največ videoposnetkov
       Fewest Videos: Najmanj videoposnetkov
+  Channel tabs: "Zavihki kanala"
 Video:
   History could not be updated: "Zgodovine ni bilo mogoče posodobiti."
   Stream Uptime: Čas prenosa
@@ -3165,6 +3190,9 @@ Video:
   Translate Chat Message: "Prevedi sporočilo"
   Show Original Chat Message: "Prikaži izvirno sporočilo"
   Translating Chat Message: "Prevajanje sporočila"
+  Live Badge: "V ŽIVO"
+  Short Badge: "SHORT"
+  Upcoming Badge: "KMALU"
 Playlist:
   Jump to Current Video: "Skoči na trenutni videoposnetek"
   Sort Loading Progress: "Nalaganje videoposnetkov za razvrščanje: {loaded} od {total}"
@@ -4026,6 +4054,7 @@ Channels:
     Last Upload Newest: Zadnje nalaganje (najnovejše)
     Last Upload Oldest: Zadnje nalaganje (najstarejše)
     Recently Added: Nedavno dodani
+  No subscribed channels yet: "Še ni naročenih kanalov."
 Theme Discovery:
   Discover Themes: "Odkrij teme"
   Refresh: "Osveži"
@@ -4435,6 +4464,8 @@ Removed Videos:
     Private: "{channel} je videoposnetek nastavil kot zasebnega"
     Unlisted: "{channel} je videoposnetek nastavil kot nenavedenega"
     Unavailable: Videoposnetek kanala {channel} ni več na voljo
+  Any time: "Kadar koli"
+  Last year: "Lansko leto"
 Twitch Account:
   Message Unconfirmed: "Twitch sporočila ni potrdil, zato morda ni bilo poslano."
   Send a Message: Pošlji sporočilo kot {name}
@@ -4578,3 +4609,21 @@ Restart Confirmation:
   Message: 'Prenosi, ki še potekajo: {count}. Želite vseeno znova zagnati OpenTubeX? | Prenosi, ki še potekajo: {count}. Želite vseeno znova zagnati OpenTubeX? | Prenosi, ki še potekajo: {count}. Želite vseeno znova zagnati OpenTubeX? | Prenosi, ki še potekajo: {count}. Želite vseeno znova zagnati OpenTubeX?'
 Video Hidden: Videoposnetek je skrit iz iskanja in priporočil
 Video Unhidden: Videoposnetek je znova prikazan v iskanju in priporočilih
+Search: "Išči"
+Player:
+  Idle: "Nedejavno"
+  Loading: "Nalaganje"
+  Playing: "Predvajanje"
+  Paused: "Zaustavljeno"
+  Buffering: "Medpomnjenje"
+  Ended: "Končano"
+  Previous: "Prejšnje"
+  Pause: "Zaustavi"
+  Play: "Predvajaj"
+  Next: "Naslednje"
+  Seek: "Išči"
+  Quality: "Kakovost"
+  Auto quality: "Samodejno"
+  Captions: "Podnapisi"
+  Captions off: "Izklopljeno"
+  Skip segment: "Preskoči {category}"

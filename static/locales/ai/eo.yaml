@@ -107,6 +107,10 @@ Global:
   Auto: Aŭtomata
   'Off': Malŝaltita
   None: Neniu
+  Loading: "Ŝargante…"
+  Retry: "Reprovi"
+  Unknown date: "Nekonata dato"
+  Yesterday: "Hieraŭ"
 Search Bar:
   Use Suggestion: Uzi proponon
   Video Link: "Video: {title}"
@@ -204,6 +208,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} h'
   Hours and minutes: '{hours} h {minutes} min'
+  Breakdown Title: "Disigo"
+  Range: "Intervalo"
 Home Page:
   Show in full on the overview: 'Montri plene en la superrigardo'
   Show in full on the overview description: 'Montras la tutan fluon ĉi tie anstataŭ unu vico, sen propra langeto.'
@@ -418,6 +424,7 @@ Channels:
     Last Upload Newest: Lasta alŝuto (plej nova)
     Last Upload Oldest: Lasta alŝuto (plej malnova)
     Recently Added: Lastatempe aldonitaj
+  No subscribed channels yet: "Ankoraŭ neniuj abonitaj kanaloj."
 Subscription Groups:
   Groups: Grupoj
   All: Ĉiuj
@@ -443,6 +450,7 @@ Trending:
   Music: Muziko
   Load Error: Ne eblis ŝargi tendencojn.
   Unsupported Backend: Tendencoj postulas la lokan API. Elektu la lokan API aŭ ŝaltu retropaŝon al alia interna API.
+  No trending videos: "Neniuj tendencaj videoj"
 Most Popular Feed Empty: La fluo de plej popularaj de ĉi tiu Invidious-servilo estas malplena.
 Most Popular Load Error: "Ne eblis ŝargi la fluon de plej popularaj."
 Feed:
@@ -511,6 +519,8 @@ User Playlists:
     Create on YouTube: "Krei ankaŭ ĉe YouTube"
   YouTube Playlists Only Take YouTube Videos: YouTube-ludlistoj akceptas nur YouTube-videojn
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} estas YouTube-ludlisto, kiu akceptas nur YouTube-videojn"
+  No playlists yet: "Ankoraŭ neniuj ludlistoj."
+  Play all: "Ludi ĉion"
 History:
   Empty Description: "Videoj, kiujn vi spektas, aperos ĉi tie."
   History Off: "Spekta historio estas malŝaltita"
@@ -554,6 +564,7 @@ History:
   Custom: Laŭmenda
   History Older Than Days Removed: Spekthistorio pli malnova ol 1 tago estis forigita | Spekthistorio pli malnova ol {days} tagoj estis forigita
   Any Date: Ajna dato
+  Remove from history: "Forigi {title} el historio"
 Settings:
   Restart Required: 'Necesas restartigo'
   Experimental Badge: Eksperimenta
@@ -931,6 +942,10 @@ Settings:
       Content Language: Lingvo de enhavo
       App Language: Lingvo de la aplikaĵo
     Platforms You Use: Platformoj, kiujn vi uzas
+    "Could not load Invidious instances: {error}": "Ne eblis ŝargi publikajn Invidious-instancojn: {error}"
+    Invidious instance list not loaded: "La listo de publikaj Invidious-instancoj ne estas ŝargita. Tajpu instancan adreson anstataŭe."
+    Loading Invidious instances: "Ŝargante publikajn Invidious-instancojn"
+    No public Invidious instances: "Neniuj uzeblaj publikaj Invidious-instancoj estis listigitaj. Tajpu instancan adreson anstataŭe."
   Context Menu Search Settings:
     Context Menu Search Settings: "Serĉi elektitan tekston"
     Description: Elektu, kiuj serĉiloj aperas kiam vi dekstre alklakas elektitan tekston. Serĉoj malfermiĝas en via defaŭlta retumilo.
@@ -2256,6 +2271,7 @@ Settings:
     Data Settings:
       Export backup: "translokiĝi al nova aparato, savkopio, konservi datumojn"
   Turn On Above: Ŝaltu "{setting}" supre por ŝanĝi ĉi tion.
+  Settings panels: "Agordaj paneloj"
 Tutorial:
   Skip: Preterlasi
   Next: Sekva
@@ -2303,6 +2319,9 @@ About:
   Matrix: Matrix
   Email: Retpoŝto
   Show tutorial: Montri gvidilon
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Konservi datumojn aparte"
   Keep Data Separate Tooltip: "Donas al ĉi tiu profilo siajn proprajn abonojn, spekthistorion, ludlistojn, serĉan historion, spektajn statistikojn kaj vicon. Viaj aliaj profiloj ne vidas ilin, kaj ĉi tiu profilo ne vidas la datumojn de la aliaj. Vi ne povas ŝanĝi tion post kreo de la profilo."
@@ -2344,6 +2363,12 @@ Profile:
   Use Shared Settings: "Uzi komunajn agordojn"
   Use Shared Settings Warning: "{profile} denove uzos viajn komunajn agordojn, kaj la agordoj, kiujn vi ŝanĝis por ĝi, estos forigitaj."
   Profile Could Not Be Saved: "La profilo ne povis esti konservita"
+  Background: "Fono: {color}"
+  Main suffix: " (ĉefa)"
+  Name: "Nomo: {name}"
+  No profiles: "Neniuj profiloj"
+  Search subscriptions: "Serĉi abonojn"
+  Text: "Teksto: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Agordoj de abono (abonita en {profiles})'
   Hide Watched: Kaŝi spektitajn
@@ -2385,6 +2410,7 @@ Channel:
     Sort Types:
       Most Videos: Plej multaj videaĵoj
       Fewest Videos: Plej malmultaj videaĵoj
+  Channel tabs: "Kanalaj langetoj"
 Video:
   History could not be updated: "Via historio ne povis esti ĝisdatigita."
   Stream Uptime: Daŭro de elsendo
@@ -2799,6 +2825,9 @@ Video:
   Translate Chat Message: "Traduki mesaĝon"
   Show Original Chat Message: "Montri la originalan mesaĝon"
   Translating Chat Message: "Tradukante mesaĝon"
+  Live Badge: "REKTE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "VENONTA"
 Playlist:
   Jump to Current Video: "Salti al la nuna video"
   Sort Loading Progress: "Ŝargante videojn por ordigi: {loaded} el {total}"
@@ -3854,6 +3883,8 @@ Removed Videos:
     Private: "{channel} privatigis videaĵon"
     Unlisted: "{channel} nelistigis videaĵon"
     Unavailable: Videaĵo de {channel} ne plu disponeblas
+  Any time: "Iam ajn"
+  Last year: "Pasintjare"
 Twitch Account:
   Message Unconfirmed: "Twitch ne konfirmis la mesaĝon, do eble ĝi ne estis sendita."
   Send a Message: Sendi mesaĝon kiel {name}
@@ -3999,3 +4030,21 @@ Restart Confirmation:
   Message: 'Elŝuto ankoraŭ funkcias. Ĉu tamen restartigi OpenTubeX? | {count} elŝutoj ankoraŭ funkcias. Ĉu tamen restartigi OpenTubeX?'
 Video Hidden: Videaĵo kaŝita el serĉo kaj rekomendoj
 Video Unhidden: Videaĵo denove montrata en serĉo kaj rekomendoj
+Search: "Serĉi"
+Player:
+  Idle: "Neaktiva"
+  Loading: "Ŝargante"
+  Playing: "Ludante"
+  Paused: "Paŭzita"
+  Buffering: "Bufronante"
+  Ended: "Finita"
+  Previous: "Antaŭa"
+  Pause: "Paŭzi"
+  Play: "Ludi"
+  Next: "Sekva"
+  Seek: "Serĉi"
+  Quality: "Kvalito"
+  Auto quality: "Aŭtomata"
+  Captions: "Subtekstoj"
+  Captions off: "Malŝaltita"
+  Skip segment: "Preterpasi {category}"

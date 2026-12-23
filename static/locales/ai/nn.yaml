@@ -80,6 +80,10 @@ Global:
   Auto: Automatisk
   'Off': Av
   None: Ingen
+  Loading: "Laster…"
+  Retry: "Prøv igjen"
+  Unknown date: "Ukjent dato"
+  Yesterday: "I går"
 Search Listing:
   Label:
     Members Only: Berre for medlemmer
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} t'
   Hours and minutes: '{hours} t {minutes} min'
+  Breakdown Title: "Fordeling"
+  Range: "Intervall"
 Home Page:
   Show in full on the overview: 'Vis heilt i oversikta'
   Show in full on the overview description: 'Viser heile straumen her i staden for éi rad, utan ei eiga fane.'
@@ -356,6 +362,7 @@ Trending:
   Music: Musikk
   Load Error: Klarte ikkje å laste inn populært innhald.
   Unsupported Backend: Populært innhald krev Local API. Vel Local API eller slå på ein reserveleverandør.
+  No trending videos: "Ingen trendvideoer"
 Most Popular Feed Empty: «Most Popular»-straumen frå denne Invidious-instansen er tom.
 Most Popular Load Error: "Klarte ikkje å laste «Most Popular»-straumen."
 Feed:
@@ -433,6 +440,8 @@ User Playlists:
   Delete YouTube Playlist Confirmation: "Vil du slette denne spelelista her og på YouTube? Dette kan ikkje angrast."
   YouTube Playlists Only Take YouTube Videos: YouTube-spelelister tek berre YouTube-videoar
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} er ei YouTube-speleliste, som berre tek YouTube-videoar"
+  No playlists yet: "Ingen spillelister ennå."
+  Play all: "Spill av alle"
 History:
   Empty Description: "Videoar du ser på, blir viste her."
   History Off: "Visingslogg er slått av"
@@ -479,6 +488,7 @@ History:
   Custom: Eigendefinert
   History Older Than Days Removed: Sjåhistorikk eldre enn 1 dag er fjerna | Sjåhistorikk eldre enn {days} dagar er fjerna
   Any Date: Kva dato som helst
+  Remove from history: "Fjern {title} fra historikken"
 Settings:
   Experimental Badge: Eksperimentell
   YouTube Account Settings:
@@ -866,6 +876,10 @@ Settings:
       Content Language: Innhaldsspråk
       App Language: Appspråk
     Platforms You Use: Plattformer du brukar
+    "Could not load Invidious instances: {error}": "Kunne ikke laste offentlige Invidious-instanser: {error}"
+    Invidious instance list not loaded: "Listen over offentlige Invidious-instanser er ikke lastet. Skriv inn en instansadresse i stedet."
+    Loading Invidious instances: "Laster offentlige Invidious-instanser"
+    No public Invidious instances: "Ingen brukbare offentlige Invidious-instanser på listen. Skriv inn en instansadresse i stedet."
   Context Menu Search Settings:
     Context Menu Search Settings: "Søk etter markert tekst"
     Description: Vel kva søkjemotorar som skal visast når du høgreklikkar på merkt tekst. Søka blir opna i standardnettlesaren din.
@@ -2344,6 +2358,7 @@ Settings:
     Data Settings:
       Export backup: "flytte til ny eining, lagre data, tryggingskopi"
   Turn On Above: Slå på «{setting}» ovanfor for å endre dette.
+  Settings panels: "Innstillingspaneler"
 Tutorial:
   Skip: Hopp over
   Next: Neste
@@ -2396,6 +2411,9 @@ About:
   Please read the {roomRulesLink}: Les {roomRulesLink}
   OpenTubeX is made possible by {creditsPageLink}: OpenTubeX er gjort mogleg av {creditsPageLink}
   Show tutorial: Vis rettleiing
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Hald data åtskilde"
   Keep Data Separate Tooltip: "Gjev denne profilen eigne abonnement, sjåhistorikk, spelelistar, søkjehistorikk, sjåstatistikk og kø. Dei andre profilane dine ser dei ikkje, og denne profilen ser ikkje deira. Du kan ikkje endre dette etter at profilen er oppretta."
@@ -2444,6 +2462,12 @@ Profile:
   Use Shared Settings: "Bruk delte innstillingar"
   Use Shared Settings Warning: "{profile} vil bruke dei delte innstillingane dine igjen, og innstillingane du endra for han, vert sletta."
   Profile Could Not Be Saved: "Profilen kunne ikkje lagrast"
+  Background: "Bakgrunn: {color}"
+  Main suffix: " (hoved)"
+  Name: "Navn: {name}"
+  No profiles: "Ingen profiler"
+  Search subscriptions: "Søk abonnementer"
+  Text: "Tekst: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Abonnementsinnstillingar (abonnert i {profiles})'
   Hide Watched: Gøym sette
@@ -2525,6 +2549,7 @@ Channel:
     Sort Types:
       Most Videos: Flest videoar
       Fewest Videos: Færrast videoar
+  Channel tabs: "Kanalfaner"
 Video:
   History could not be updated: "Historikken din kunne ikkje oppdaterast."
   Stream Uptime: Sendetid
@@ -2989,6 +3014,9 @@ Video:
   Translate Chat Message: "Omset melding"
   Show Original Chat Message: "Vis opphavleg melding"
   Translating Chat Message: "Meldinga vert omsett"
+  Live Badge: "DIREKTE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "KOMMENDE"
 Playlist:
   Jump to Current Video: "Gå til gjeldande video"
   Sort Loading Progress: "Lastar inn videoar for sortering: {loaded} av {total}"
@@ -3817,6 +3845,7 @@ Channels:
     Last Upload Newest: Siste opplasting (nyaste)
     Last Upload Oldest: Siste opplasting (eldste)
     Recently Added: Nyleg lagt til
+  No subscribed channels yet: "Ingen abonnerte kanaler ennå."
 Theme Discovery:
   Discover Themes: "Finn tema"
   Refresh: "Last inn på nytt"
@@ -4251,6 +4280,8 @@ Removed Videos:
     Private: "{channel} gjorde ein video privat"
     Unlisted: "{channel} gjorde ein video ikkje oppført"
     Unavailable: Ein video frå {channel} er ikkje lenger tilgjengeleg
+  Any time: "Når som helst"
+  Last year: "I fjor"
 Twitch Account:
   Message Unconfirmed: "Twitch stadfesta ikkje meldinga, så ho er kanskje ikkje send."
   Send a Message: Send ei melding som {name}
@@ -4394,3 +4425,21 @@ Restart Confirmation:
   Message: 'Ei nedlasting går framleis. Starte OpenTubeX på nytt likevel? | Nedlastingar som framleis går: {count}. Starte OpenTubeX på nytt likevel?'
 Video Hidden: Videoen er gøymd frå søk og tilrådingar
 Video Unhidden: Videoen blir vist igjen i søk og tilrådingar
+Search: "Søk"
+Player:
+  Idle: "Inaktiv"
+  Loading: "Laster"
+  Playing: "Spiller av"
+  Paused: "Pauset"
+  Buffering: "Bufrer"
+  Ended: "Ferdig"
+  Previous: "Forrige"
+  Pause: "Pause"
+  Play: "Spill av"
+  Next: "Neste"
+  Seek: "Søk"
+  Quality: "Kvalitet"
+  Auto quality: "Auto"
+  Captions: "Teksting"
+  Captions off: "Av"
+  Skip segment: "Hopp over {category}"

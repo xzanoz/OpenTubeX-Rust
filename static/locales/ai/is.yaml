@@ -80,6 +80,10 @@ Global:
   Auto: Sjálfvirkt
   'Off': Slökkt
   None: Engar
+  Loading: "Hleður…"
+  Retry: "Reyna aftur"
+  Unknown date: "Óþekkt dagsetning"
+  Yesterday: "Í gær"
 Search Listing:
   Label:
     Members Only: Aðeins fyrir meðlimi
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} mín.'
   Hours: '{hours} klst.'
   Hours and minutes: '{hours} klst. {minutes} mín.'
+  Breakdown Title: "Sundurliðun"
+  Range: "Bil"
 Home Page:
   Show in full on the overview: 'Sýna í heild í yfirlitinu'
   Show in full on the overview description: 'Sýnir allt streymið hér í stað einnar raðar, án sérstaks flipa.'
@@ -356,6 +362,7 @@ Trending:
   Music: Tónlist
   Load Error: Ekki tókst að hlaða vinsælu efni.
   Unsupported Backend: Vinsælt efni krefst Local API. Veldu Local API eða virkjaðu varaleið bakenda.
+  No trending videos: "Engin vinsæl myndbönd"
 Most Popular Feed Empty: Straumurinn Vinsælast á þessu Invidious-tilviki er tómur.
 Most Popular Load Error: "Ekki tókst að hlaða straumnum Vinsælast."
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Create on YouTube: "Búa einnig til á YouTube"
   YouTube Playlists Only Take YouTube Videos: YouTube-spilunarlistar taka aðeins við YouTube-myndskeiðum
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} er YouTube-spilunarlisti sem tekur aðeins við YouTube-myndskeiðum"
+  No playlists yet: "Engir spilunarlistar enn."
+  Play all: "Spila allt"
 History:
   Empty Description: "Myndskeið sem þú horfir á birtast hér."
   History Off: "Áhorfsferill er óvirkur"
@@ -467,6 +476,7 @@ History:
   Custom: Sérsniðið
   History Older Than Days Removed: Áhorfsferli eldri en {days} dags hefur verið eytt | Áhorfsferli eldri en {days} daga hefur verið eytt
   Any Date: Hvaða dagsetning sem er
+  Remove from history: "Fjarlægja {title} úr ferli"
 Settings:
   Restart Required: 'Endurræsingar krafist'
   Experimental Badge: Tilraun
@@ -848,6 +858,10 @@ Settings:
       Content Language: Tungumál efnis
       App Language: Tungumál forritsins
     Platforms You Use: Verkvangar sem þú notar
+    "Could not load Invidious instances: {error}": "Ekki tókst að hlaða opinberum Invidious-tilvikum: {error}"
+    Invidious instance list not loaded: "Listi yfir opinber Invidious-tilvik er ekki hlaðinn. Sláðu inn vistfang tilviks í staðinn."
+    Loading Invidious instances: "Hleður opinberum Invidious-tilvikum"
+    No public Invidious instances: "Engin nothæf opinber Invidious-tilvik voru á lista. Sláðu inn vistfang tilviks í staðinn."
   Context Menu Search Settings:
     Context Menu Search Settings: "Leita að völdum texta"
     Description: Veldu hvaða leitarvélar birtast þegar þú hægrismellir á valinn texta. Leitin opnast í sjálfgefna vafranum þínum.
@@ -2175,6 +2189,7 @@ Settings:
     Data Settings:
       Export backup: "flytja í nýtt tæki, vista gögn, öryggisafrit"
   Turn On Above: Kveiktu á „{setting}“ hér fyrir ofan til að breyta þessu.
+  Settings panels: "Stillingaspjöld"
 Tutorial:
   Skip: Sleppa
   Next: Næsta
@@ -2222,6 +2237,9 @@ About:
   Matrix: Matrix
   Email: Netfang
   Show tutorial: Sýna kynningu
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Halda gögnum aðskildum"
   Keep Data Separate Tooltip: "Gefur þessu notandasniði sínar eigin áskriftir, áhorfsferil, spilunarlista, leitarferil, áhorfstölfræði og biðröð. Önnur notandasnið þín sjá þetta ekki og þetta notandasnið sér ekki gögn þeirra. Ekki er hægt að breyta þessu eftir að notandasniðið hefur verið búið til."
@@ -2263,6 +2281,12 @@ Profile:
   Use Shared Settings: "Nota sameiginlegar stillingar"
   Use Shared Settings Warning: "{profile} mun aftur nota sameiginlegu stillingarnar þínar og stillingunum sem þú breyttir fyrir það verður eytt."
   Profile Could Not Be Saved: "Ekki tókst að vista prófílinn"
+  Background: "Bakgrunnur: {color}"
+  Main suffix: " (aðal)"
+  Name: "Nafn: {name}"
+  No profiles: "Engir prófílar"
+  Search subscriptions: "Leita í áskriftum"
+  Text: "Texti: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Áskriftarstillingar (í áskrift í {profiles})'
   Hide Watched: Fela áhorfð
@@ -2304,6 +2328,7 @@ Channel:
     Sort Types:
       Most Videos: Flest myndskeið
       Fewest Videos: Fæst myndskeið
+  Channel tabs: "Rásarflipar"
 Video:
   History could not be updated: "Ekki tókst að uppfæra ferilinn þinn."
   Stream Uptime: Útsendingartími
@@ -2718,6 +2743,9 @@ Video:
   Translate Chat Message: "Þýða skilaboð"
   Show Original Chat Message: "Sýna upprunaleg skilaboð"
   Translating Chat Message: "Þýði skilaboð"
+  Live Badge: "Í BEINNI"
+  Short Badge: "SHORT"
+  Upcoming Badge: "VÆNTANLEGT"
 Playlist:
   Jump to Current Video: "Fara í núverandi myndskeið"
   Sort Loading Progress: "Hleð myndskeiðum til röðunar: {loaded} af {total}"
@@ -3437,6 +3465,7 @@ Channels:
     Last Upload Newest: Síðasta upphleðsla (nýjast)
     Last Upload Oldest: Síðasta upphleðsla (elst)
     Recently Added: Nýlega bætt við
+  No subscribed channels yet: "Engar áskriftarrásir enn."
 Theme Discovery:
   Discover Themes: "Finna þemu"
   Refresh: "Endurhlaða"
@@ -3871,6 +3900,8 @@ Removed Videos:
     Private: "{channel} gerði myndskeið að einkamyndskeiði"
     Unlisted: "{channel} gerði myndskeið óskráð"
     Unavailable: Myndskeið frá {channel} er ekki lengur tiltækt
+  Any time: "Hvenær sem er"
+  Last year: "Í fyrra"
 Twitch Account:
   Message Unconfirmed: "Twitch staðfesti ekki skilaboðin, svo þau hafa hugsanlega ekki verið send."
   Send a Message: Senda skilaboð sem {name}
@@ -4016,3 +4047,21 @@ Restart Confirmation:
   Message: 'Niðurhöl enn í gangi: {count}. Endurræsa OpenTubeX samt? | Niðurhöl enn í gangi: {count}. Endurræsa OpenTubeX samt?'
 Video Hidden: Myndskeið falið í leit og meðmælum
 Video Unhidden: Myndskeið birtist aftur í leit og meðmælum
+Search: "Leita"
+Player:
+  Idle: "Aðgerðalaust"
+  Loading: "Hleður"
+  Playing: "Spilar"
+  Paused: "Í pásu"
+  Buffering: "Biðminni"
+  Ended: "Lokið"
+  Previous: "Fyrri"
+  Pause: "Pása"
+  Play: "Spila"
+  Next: "Næsta"
+  Seek: "Leita"
+  Quality: "Gæði"
+  Auto quality: "Sjálfvirkt"
+  Captions: "Textar"
+  Captions off: "Slökkt"
+  Skip segment: "Sleppa {category}"

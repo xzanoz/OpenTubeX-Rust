@@ -84,6 +84,10 @@ Global:
   Auto: Automàtic
   'Off': Desactivat
   None: Cap
+  Loading: "S’està carregant…"
+  Retry: "Torna-ho a provar"
+  Unknown date: "Data desconeguda"
+  Yesterday: "Ahir"
 Search Bar:
   Use Suggestion: Utilitza el suggeriment
   Remove: Suprimeix
@@ -205,6 +209,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} h'
   Hours and minutes: '{hours} h {minutes} min'
+  Breakdown Title: "Desglossament"
+  Range: "Interval"
 Home Page:
   Show in full on the overview: 'Mostra sencer al resum'
   Show in full on the overview description: 'Mostra totes les recomanacions aquí en lloc d’una fila, sense pestanya pròpia.'
@@ -430,11 +436,13 @@ Channels:
     Last Upload Newest: Última pujada (més recent)
     Last Upload Oldest: Última pujada (més antiga)
     Recently Added: Afegits recentment
+  No subscribed channels yet: "Encara no hi ha canals subscrits."
 Trending:
   Music: Música
   Sports: Esports
   Load Error: No s'han pogut carregar les tendències.
   Unsupported Backend: Les tendències requereixen l'API local. Seleccioneu l'API local o activeu el motor alternatiu.
+  No trending videos: "Sense vídeos en tendència"
 Most Popular Feed Empty: El canal Més popular d'aquesta instància d'Invidious és buit.
 Most Popular Load Error: "No s'ha pogut carregar el canal Més popular."
 Feed:
@@ -584,6 +592,8 @@ User Playlists:
   Delete YouTube Playlist Confirmation: "Vols suprimir aquesta llista de reproducció aquí i a YouTube? Aquesta acció no es pot desfer."
   YouTube Playlists Only Take YouTube Videos: Les llistes de reproducció de YouTube només accepten vídeos de YouTube
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} és una llista de reproducció de YouTube, que només accepta vídeos de YouTube"
+  No playlists yet: "Encara no hi ha llistes de reproducció."
+  Play all: "Reprodueix-ho tot"
 History:
   Empty Description: "Els vídeos que mireu apareixeran aquí."
   History Off: "L'historial de visualitzacions està desactivat"
@@ -630,6 +640,7 @@ History:
   Custom: Personalitzat
   History Older Than Days Removed: S'ha suprimit l'historial de reproducció anterior a 1 dia | S'ha suprimit l'historial de reproducció anterior a {days} dies | S'ha suprimit l'historial de reproducció anterior a {days} dies
   Any Date: Qualsevol data
+  Remove from history: "Elimina {title} de l’historial"
 Settings:
   Experimental Badge: Experimental
   YouTube Account Settings:
@@ -1013,6 +1024,10 @@ Settings:
       Content Language: Idioma del contingut
       App Language: Idioma de l'aplicació
     Platforms You Use: Plataformes que utilitzeu
+    "Could not load Invidious instances: {error}": "No s’han pogut carregar les instàncies públiques d’Invidious: {error}"
+    Invidious instance list not loaded: "La llista d’instàncies públiques d’Invidious no s’ha carregat. Escriviu l’adreça d’una instància."
+    Loading Invidious instances: "S’estan carregant les instàncies públiques d’Invidious"
+    No public Invidious instances: "No s’ha llistat cap instància pública d’Invidious utilitzable. Escriviu l’adreça d’una instància."
   Context Menu Search Settings:
     Context Menu Search Settings: "Cerca el text seleccionat"
     Description: Trieu quins motors de cerca apareixen en fer clic dret al text seleccionat. Les cerques s'obren al navegador predeterminat.
@@ -2558,6 +2573,7 @@ Settings:
     Data Settings:
       Export backup: "passar a un dispositiu nou, desar dades, còpia de seguretat"
   Turn On Above: Activa «{setting}» a dalt per canviar-ho.
+  Settings panels: "Panells de configuració"
 Tutorial:
   Skip: Omet
   Next: Següent
@@ -2610,6 +2626,9 @@ About:
   Please read the {roomRulesLink}: Llegiu les {roomRulesLink}
   OpenTubeX is made possible by {creditsPageLink}: L'OpenTubeX és possible gràcies a {creditsPageLink}
   Show tutorial: Mostra el tutorial
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Mantén les dades separades"
   Keep Data Separate Tooltip: "Dona a aquest perfil les seves pròpies subscripcions, historial de reproducció, llistes de reproducció, historial de cerques, estadístiques de visualització i cua. Els altres perfils no les veuen, i aquest perfil no veu les dels altres. No es pot canviar després de crear el perfil."
@@ -2658,6 +2677,12 @@ Profile:
   Use Shared Settings: "Utilitza la configuració compartida"
   Use Shared Settings Warning: "{profile} tornarà a utilitzar la configuració compartida i se suprimirà la configuració que hi has canviat."
   Profile Could Not Be Saved: "No s'ha pogut desar el perfil"
+  Background: "Fons: {color}"
+  Main suffix: " (principal)"
+  Name: "Nom: {name}"
+  No profiles: "Sense perfils"
+  Search subscriptions: "Cerca subscripcions"
+  Text: "Text: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Configuració de la subscripció (subscrit a {profiles})'
   Hide Watched: Amaga els vistos
@@ -2739,6 +2764,7 @@ Channel:
     Sort Types:
       Most Videos: Més vídeos
       Fewest Videos: Menys vídeos
+  Channel tabs: "Pestanyes del canal"
 Video:
   History could not be updated: "No s'ha pogut actualitzar l'historial."
   Stream Uptime: Temps en directe
@@ -3222,6 +3248,9 @@ Video:
   Translate Chat Message: "Tradueix el missatge"
   Show Original Chat Message: "Mostra el missatge original"
   Translating Chat Message: "S'està traduint el missatge"
+  Live Badge: "EN DIRECTE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "PROPERAMENT"
 Playlist:
   Jump to Current Video: "Salta al vídeo actual"
   Sort Loading Progress: "S’estan carregant els vídeos per ordenar: {loaded} de {total}"
@@ -4502,6 +4531,8 @@ Removed Videos:
     Private: "{channel} ha fet privat un vídeo"
     Unlisted: "{channel} ha ocultat un vídeo"
     Unavailable: Un vídeo de {channel} ja no està disponible
+  Any time: "En qualsevol moment"
+  Last year: "L’any passat"
 Twitch Account:
   Message Unconfirmed: "Twitch no ha confirmat el missatge, així que potser no s'ha enviat."
   Send a Message: Envia un missatge com a {name}
@@ -4645,3 +4676,21 @@ Restart Confirmation:
   Message: 'Encara hi ha una baixada en curs. Voleu reiniciar OpenTubeX igualment? | Baixades encara en curs: {count}. Voleu reiniciar OpenTubeX igualment? | Baixades encara en curs: {count}. Voleu reiniciar OpenTubeX igualment?'
 Video Hidden: S’ha ocultat el vídeo de la cerca i les recomanacions
 Video Unhidden: El vídeo torna a aparèixer a la cerca i les recomanacions
+Search: "Cerca"
+Player:
+  Idle: "Inactiu"
+  Loading: "S’està carregant"
+  Playing: "S’està reproduint"
+  Paused: "En pausa"
+  Buffering: "S’està emmagatzemant"
+  Ended: "Finalitzat"
+  Previous: "Anterior"
+  Pause: "Pausa"
+  Play: "Reprodueix"
+  Next: "Següent"
+  Seek: "Cerca"
+  Quality: "Qualitat"
+  Auto quality: "Automàtic"
+  Captions: "Subtítols"
+  Captions off: "Desactivat"
+  Skip segment: "Salta {category}"

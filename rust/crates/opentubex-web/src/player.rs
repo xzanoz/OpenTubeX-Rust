@@ -408,24 +408,44 @@ impl BridgeEvent {
     }
 
     pub fn from_json(doc: &Value) -> Option<Self> {
+        // Raw `player-bridge.js` shapes are accepted alongside the
+        // normalized ones: Shaka events keep their names (`loaded`,
+        // `buffering`, `error` with an `error` detail object) and
+        // video-element events arrive prefixed (`video:play`, ...).
+        // The host forwards them through `emitEvent(type, detail)`,
+        // merging the player's `getState()` fields (`currentTime`,
+        // `duration`, `volume`, `muted`, `playbackRate`) into the
+        // detail; without them a `video:timeupdate` carries no
+        // position and is dropped rather than guessed.
         Some(match text(doc, &["type"]).as_str() {
-            "loaded" => Self::Loaded {
+            "loaded" | "video:loadedmetadata" => Self::Loaded {
                 duration: number(doc, "duration")
                     .or_else(|| doc.get("value").and_then(|v| number(v, "duration")))
                     .unwrap_or(0.0),
             },
-            "play" => Self::Play,
-            "playing" => Self::Playing,
-            "pause" => Self::Pause,
-            "waiting" => Self::Waiting,
-            "timeupdate" | "timeUpdate" => Self::TimeUpdate {
+            "play" | "video:play" => Self::Play,
+            "playing" | "video:playing" => Self::Playing,
+            "pause" | "video:pause" => Self::Pause,
+            "waiting" | "video:waiting" => Self::Waiting,
+            // Shaka `buffering` detail is `{ buffering: bool }`; the
+            // resume side is covered by `video:playing`.
+            "buffering" if flag(doc, "buffering") => Self::Waiting,
+            "timeupdate" | "timeUpdate" | "video:timeupdate" => Self::TimeUpdate {
                 current_time: number_or_value(doc, "currentTime")?,
                 duration: number(doc, "duration").unwrap_or(0.0),
             },
-            "ended" => Self::Ended,
-            "error" => Self::Error {
+            "ended" | "video:ended" => Self::Ended,
+            "error" | "video:error" => Self::Error {
                 message: {
-                    let message = text_or_value(doc, &["message", "error"]);
+                    let nested = doc
+                        .get("error")
+                        .map(|error| text(error, &["message"]))
+                        .unwrap_or_default();
+                    let message = if nested.is_empty() {
+                        text_or_value(doc, &["message", "error"])
+                    } else {
+                        nested
+                    };
                     if message.is_empty() {
                         "playback error".to_owned()
                     } else {
@@ -433,14 +453,14 @@ impl BridgeEvent {
                     }
                 },
             },
-            "seeking" => Self::Seeking,
-            "seeked" => Self::Seeked {
+            "seeking" | "video:seeking" => Self::Seeking,
+            "seeked" | "video:seeked" => Self::Seeked {
                 current_time: number_or_value(doc, "currentTime").unwrap_or(0.0),
             },
-            "playback-rate-updated" | "rateChanged" => Self::RateChanged {
-                rate: number_or_value(doc, "rate")?,
+            "playback-rate-updated" | "rateChanged" | "video:ratechange" => Self::RateChanged {
+                rate: number_or_value(doc, "rate").or_else(|| number(doc, "playbackRate"))?,
             },
-            "volume-updated" | "volumeChanged" => Self::VolumeChanged {
+            "volume-updated" | "volumeChanged" | "video:volumechange" => Self::VolumeChanged {
                 volume: number_or_value(doc, "volume")?,
                 muted: flag(doc, "muted"),
             },
@@ -1010,6 +1030,168 @@ impl Player {
     }
 }
 
+// ------------------------------------------- SponsorBlock / DeArrow data
+
+/// DeArrow branding correction for one video, as `loadDeArrowBranding`
+/// in `helpers/sponsorblock.js` caches it. Fetching stays with the
+/// shell (it owns the settings, the SponsorBlock URL and offline
+/// state); this is the parsing and display policy.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Correction {
+    pub title: Option<String>,
+    pub thumbnail_timestamp: Option<f64>,
+    pub video_duration: Option<i64>,
+}
+
+/// Strips DeArrow's `>` formatting markers: `(^|\s)>(\S)` -> `$1$2`.
+fn clean_dearrow_title(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut chars = title.chars().peekable();
+    let mut at_word_start = true;
+    while let Some(ch) = chars.next() {
+        if ch == '>' && at_word_start && chars.peek().is_some_and(|next| !next.is_whitespace()) {
+            continue;
+        }
+        at_word_start = ch.is_whitespace();
+        out.push(ch);
+    }
+    out.trim().to_owned()
+}
+
+/// Parses one video's entry of a DeArrow branding response. Accepts
+/// the whole prefix map (`{ videoId: { titles, thumbnails, ... } }`,
+/// the `/api/branding/<hashPrefix>` shape) or the entry itself.
+/// A candidate counts only when locked or not downvoted, exactly as
+/// `loadDeArrowBranding`; the thumbnail falls back to a random-time
+/// frame when no thumbnail candidate qualifies.
+pub fn correction_from_branding(doc: &Value, video_id: &str) -> Option<Correction> {
+    let entry = if doc.get("titles").is_some() || doc.get("thumbnails").is_some() {
+        doc
+    } else {
+        doc.get(video_id)?
+    };
+    let accepted = |candidate: &Value| {
+        flag(candidate, "locked") || number(candidate, "votes").is_some_and(|votes| votes >= 0.0)
+    };
+    let title = entry
+        .get("titles")
+        .and_then(Value::as_array)
+        .and_then(|titles| titles.first())
+        .filter(|candidate| accepted(candidate))
+        .and_then(|candidate| candidate.get("title"))
+        .and_then(Value::as_str)
+        .map(clean_dearrow_title)
+        .filter(|title| !title.is_empty());
+    let thumbnail_timestamp = entry
+        .get("thumbnails")
+        .and_then(Value::as_array)
+        .filter(|thumbnails| !thumbnails.is_empty())
+        .and_then(|thumbnails| thumbnails.first())
+        .filter(|candidate| accepted(candidate))
+        .and_then(|candidate| number(candidate, "timestamp"))
+        .or_else(|| {
+            let duration = number(entry, "videoDuration")?;
+            Some(duration * number(entry, "randomTime").unwrap_or(0.0))
+        });
+    let video_duration = number(entry, "videoDuration")
+        .filter(|duration| *duration != 0.0)
+        .map(|duration| duration.floor() as i64);
+    Some(Correction {
+        title,
+        thumbnail_timestamp,
+        video_duration,
+    })
+}
+
+/// The title the watch page shows (`displayVideoTitle`/`deArrowTitle`
+/// in `Watch.js`): the correction replaces the creator's title only
+/// when it actually differs, and the toggle switches back. The JS
+/// compares with `localeCompare` accent sensitivity; case-insensitive
+/// equality is the host-testable approximation.
+pub fn display_title(
+    original: &str,
+    correction: Option<&Correction>,
+    show_original: bool,
+) -> String {
+    let corrected = correction
+        .and_then(|correction| correction.title.as_deref())
+        .filter(|title| !original.is_empty() && !title.eq_ignore_ascii_case(original));
+    match corrected {
+        Some(title) if !show_original => title.to_owned(),
+        _ => original.to_owned(),
+    }
+}
+
+/// Segments for `video_id` from a `/api/skipSegments/<hashPrefix>`
+/// response (a list of `{ videoID, segments }` for every video
+/// sharing the prefix), as `sponsorBlockSkipSegments` filters it.
+/// A bare segment list is accepted too.
+pub fn segments_from_skip_response(doc: &Value, video_id: &str) -> Vec<SponsorSegment> {
+    let Some(rows) = doc.as_array() else {
+        return Vec::new();
+    };
+    rows.iter()
+        .flat_map(|row| match row.get("segments").and_then(Value::as_array) {
+            Some(segments) if text(row, &["videoID", "videoId"]) == video_id => {
+                segments.iter().map(SponsorSegment::from_value).collect()
+            }
+            Some(_) => Vec::new(),
+            None => vec![SponsorSegment::from_value(row)],
+        })
+        .collect()
+}
+
+/// First two SHA-256 bytes as hex, the lookup prefix SponsorBlock
+/// and DeArrow share (`getVideoHash`); the shell digests, Rust only
+/// formats, so no crypto dependency enters the renderer.
+pub fn hash_prefix(digest: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(4);
+    for byte in digest.iter().take(2) {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn encode_uri_component(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// `{sponsorBlockUrl}/api/branding/{hashPrefix}` (`fetchDeArrowData`).
+pub fn branding_url(base: &str, hash_prefix: &str) -> String {
+    format!("{}/api/branding/{hash_prefix}", base.trim_end_matches('/'))
+}
+
+/// `{sponsorBlockUrl}/api/skipSegments/{hashPrefix}?categories=...&actionTypes=...`
+/// (`sponsorBlockSkipSegments`, default action type `skip`).
+pub fn skip_segments_url(base: &str, hash_prefix: &str, categories: &[&str]) -> String {
+    let json_list = |items: &[&str]| {
+        encode_uri_component(&format!(
+            "[{}]",
+            items
+                .iter()
+                .map(|item| format!("\"{item}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        ))
+    };
+    format!(
+        "{}/api/skipSegments/{hash_prefix}?categories={}&actionTypes={}",
+        base.trim_end_matches('/'),
+        json_list(categories),
+        json_list(&["skip"])
+    )
+}
+
 // ------------------------------------------------------------- wasm bridge
 
 /// Thin binding to `window.OpenTubeXBridge`, which the JS side installs
@@ -1023,26 +1205,32 @@ pub mod bridge {
 
     #[wasm_bindgen]
     extern "C" {
-        #[wasm_bindgen(js_namespace = ["window", "OpenTubeXBridge"], js_name = send)]
-        fn send(json: &str);
+        // `catch`: the bridge module may not be loaded yet (no
+        // `window.OpenTubeXBridge`), and `send` rejects commands it
+        // cannot route; neither may panic the renderer.
+        #[wasm_bindgen(catch, js_namespace = ["window", "OpenTubeXBridge"], js_name = send)]
+        fn send(json: &str) -> Result<(), JsValue>;
 
-        #[wasm_bindgen(js_namespace = ["window", "OpenTubeXBridge"], js_name = onEvent)]
-        fn on_event(callback: &Closure<dyn FnMut(String)>);
+        #[wasm_bindgen(catch, js_namespace = ["window", "OpenTubeXBridge"], js_name = onEvent)]
+        fn on_event(callback: &Closure<dyn FnMut(String)>) -> Result<(), JsValue>;
     }
 
-    pub fn dispatch(command: &BridgeCommand) {
-        send(&command.to_json().to_string());
+    /// False when the bridge is absent or refuses the command; the
+    /// caller keeps its state either way and the next command (or a
+    /// later mount) retries against the then-current bridge.
+    pub fn dispatch(command: &BridgeCommand) -> bool {
+        send(&command.to_json().to_string()).is_ok()
     }
 
-    pub fn dispatch_all(commands: &[BridgeCommand]) {
-        for command in commands {
-            dispatch(command);
-        }
+    pub fn dispatch_all(commands: &[BridgeCommand]) -> bool {
+        commands.iter().all(dispatch)
     }
 
     /// Registers the event handler for the life of the page; unparsable
     /// event JSON is dropped rather than panicking the renderer.
-    pub fn register_event_handler<F>(mut handler: F)
+    /// False when the bridge is absent, so the caller can retry on
+    /// the next mount instead of believing events are wired.
+    pub fn register_event_handler<F>(mut handler: F) -> bool
     where
         F: FnMut(BridgeEvent) + 'static,
     {
@@ -1053,8 +1241,9 @@ pub mod bridge {
                 }
             }
         }) as Box<dyn FnMut(String)>);
-        on_event(&closure);
+        let registered = on_event(&closure).is_ok();
         closure.forget();
+        registered
     }
 }
 
@@ -1513,5 +1702,174 @@ mod tests {
                 .unwrap();
         player.apply_event(off);
         assert_eq!(player.selected_caption, None);
+    }
+
+    #[test]
+    fn raw_bridge_event_shapes_parse() {
+        // player-bridge.js createPlayer onEvent types, forwarded via
+        // emitEvent with getState() fields merged into the detail.
+        let parse = |doc: Value| BridgeEvent::from_json(&doc);
+        assert_eq!(
+            parse(json!({"type": "video:play"})),
+            Some(BridgeEvent::Play)
+        );
+        assert_eq!(
+            parse(json!({"type": "video:pause"})),
+            Some(BridgeEvent::Pause)
+        );
+        assert_eq!(
+            parse(json!({"type": "buffering", "buffering": true})),
+            Some(BridgeEvent::Waiting)
+        );
+        // Buffering over is not itself a resume; video:playing is.
+        assert_eq!(
+            parse(json!({"type": "buffering", "buffering": false})),
+            None
+        );
+        assert_eq!(
+            parse(json!({"type": "video:timeupdate", "currentTime": 12.0, "duration": 60.0})),
+            Some(BridgeEvent::TimeUpdate {
+                current_time: 12.0,
+                duration: 60.0
+            })
+        );
+        // No position merged in: dropped, never guessed as zero.
+        assert_eq!(parse(json!({"type": "video:timeupdate"})), None);
+        assert_eq!(
+            parse(json!({"type": "error", "error": {"code": 1002, "message": "network"}})),
+            Some(BridgeEvent::Error {
+                message: "network".into()
+            })
+        );
+        assert_eq!(
+            parse(json!({"type": "video:ratechange", "playbackRate": 1.5})),
+            Some(BridgeEvent::RateChanged { rate: 1.5 })
+        );
+        assert_eq!(
+            parse(json!({"type": "video:volumechange", "volume": 0.5, "muted": true})),
+            Some(BridgeEvent::VolumeChanged {
+                volume: 0.5,
+                muted: true
+            })
+        );
+        assert_eq!(
+            parse(json!({"type": "video:loadedmetadata", "duration": 42.0})),
+            Some(BridgeEvent::Loaded { duration: 42.0 })
+        );
+        // Track-change notices carry no selection the state can use,
+        // and a networking retry is not a playback error.
+        assert_eq!(parse(json!({"type": "variantchanged"})), None);
+        assert_eq!(parse(json!({"type": "textchanged"})), None);
+        assert_eq!(
+            parse(json!({"type": "retry", "error": {"message": "x"}})),
+            None
+        );
+    }
+
+    #[test]
+    fn dearrow_branding_correction_matches_load_dearrow_branding() {
+        let doc = json!({
+            "v1": {
+                "titles": [{"title": ">Hello >World", "locked": false, "votes": 3}],
+                "thumbnails": [{"timestamp": 12.5, "locked": true, "votes": -9}],
+                "videoDuration": 100.9,
+                "randomTime": 0.5
+            },
+            "other": {"titles": [{"title": "Nope", "votes": 1}]}
+        });
+        let correction = correction_from_branding(&doc, "v1").unwrap();
+        assert_eq!(correction.title.as_deref(), Some("Hello World"));
+        assert_eq!(correction.thumbnail_timestamp, Some(12.5));
+        assert_eq!(correction.video_duration, Some(100));
+        assert!(correction_from_branding(&doc, "missing").is_none());
+
+        // Downvoted and unlocked: no title, thumbnail falls back to
+        // the random-time frame, as in the JS.
+        let correction = correction_from_branding(
+            &json!({
+                "titles": [{"title": "Bad", "locked": false, "votes": -1}],
+                "thumbnails": [{"timestamp": 5.0, "votes": -2}],
+                "videoDuration": 200.0,
+                "randomTime": 0.25
+            }),
+            "v1",
+        )
+        .unwrap();
+        assert_eq!(correction.title, None);
+        assert_eq!(correction.thumbnail_timestamp, Some(50.0));
+
+        // Zero votes still counts; a title that cleans to empty does not.
+        let correction =
+            correction_from_branding(&json!({"titles": [{"title": "  ", "votes": 0}]}), "v1")
+                .unwrap();
+        assert_eq!(correction.title, None);
+        assert_eq!(correction.video_duration, None);
+    }
+
+    #[test]
+    fn display_title_toggle_matches_watch_js() {
+        let correction = Correction {
+            title: Some("Calm title".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            display_title("SHOUTY TITLE!!!", Some(&correction), false),
+            "Calm title"
+        );
+        assert_eq!(
+            display_title("SHOUTY TITLE!!!", Some(&correction), true),
+            "SHOUTY TITLE!!!"
+        );
+        // Same title (case aside) is not a correction; no original
+        // title means nothing to correct yet.
+        let same = Correction {
+            title: Some("calm TITLE".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            display_title("Calm title", Some(&same), false),
+            "Calm title"
+        );
+        assert_eq!(display_title("", Some(&correction), false), "");
+        assert_eq!(display_title("Original", None, false), "Original");
+    }
+
+    #[test]
+    fn skip_segments_response_filters_to_video() {
+        let doc = json!([
+            {"videoID": "v1", "segments": [
+                {"UUID": "s1", "category": "sponsor", "actionType": "skip",
+                 "segment": [10.0, 20.0]}
+            ]},
+            {"videoID": "other", "segments": [
+                {"UUID": "s2", "category": "intro", "segment": [0.0, 5.0]}
+            ]}
+        ]);
+        let segments = segments_from_skip_response(&doc, "v1");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].uuid, "s1");
+        assert!(segments_from_skip_response(&json!(null), "v1").is_empty());
+        // Bare segment list (already filtered by the shell).
+        let bare = json!([{"UUID": "s3", "category": "outro", "segment": [90.0, 100.0]}]);
+        assert_eq!(segments_from_skip_response(&bare, "v1")[0].uuid, "s3");
+    }
+
+    #[test]
+    fn sponsorblock_urls_match_js() {
+        assert_eq!(hash_prefix(&[0x0a, 0xff, 0x00]), "0aff");
+        assert_eq!(
+            branding_url("https://sponsor.ajay.app/", "0aff"),
+            "https://sponsor.ajay.app/api/branding/0aff"
+        );
+        assert_eq!(
+            skip_segments_url(
+                "https://sponsor.ajay.app",
+                "0aff",
+                &["sponsor", "selfpromo"]
+            ),
+            "https://sponsor.ajay.app/api/skipSegments/0aff\
+             ?categories=%5B%22sponsor%22%2C%22selfpromo%22%5D\
+             &actionTypes=%5B%22skip%22%5D"
+        );
     }
 }

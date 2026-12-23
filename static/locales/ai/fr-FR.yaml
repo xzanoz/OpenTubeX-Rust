@@ -53,6 +53,10 @@ Global:
   Auto: Automatique
   'Off': Désactivé
   None: Aucune
+  Loading: "Chargement…"
+  Retry: "Réessayer"
+  Unknown date: "Date inconnue"
+  Yesterday: "Hier"
 Search Listing:
   Label:
     Members Only: Réservé aux membres
@@ -133,6 +137,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} h'
   Hours and minutes: '{hours} h {minutes} min'
+  Breakdown Title: "Détail"
+  Range: "Plage"
 Home Page:
   Show in full on the overview: 'Afficher en entier dans la vue d’ensemble'
   Show in full on the overview description: 'Affiche tout le flux ici au lieu d’une rangée, sans onglet dédié.'
@@ -329,6 +335,7 @@ Trending:
   Music: Musique
   Load Error: Les tendances n’ont pas pu être chargées.
   Unsupported Backend: Les tendances nécessitent l’API locale. Sélectionnez l’API locale ou activez le recours à une autre source.
+  No trending videos: "Aucune vidéo tendance"
 Most Popular Feed Empty: Le flux « Les plus populaires » de cette instance Invidious est vide.
 Most Popular Load Error: "Le flux « Les plus populaires » n’a pas pu être chargé."
 Feed:
@@ -397,6 +404,8 @@ User Playlists:
     Create on YouTube: "Créer aussi sur YouTube"
   YouTube Playlists Only Take YouTube Videos: Les playlists YouTube n’acceptent que des vidéos YouTube
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} est une playlist YouTube, qui n’accepte que des vidéos YouTube"
+  No playlists yet: "Aucune playlist pour le moment."
+  Play all: "Tout lire"
 History:
   Empty Description: "Les vidéos que vous regardez apparaîtront ici."
   History Off: "L’historique de visionnage est désactivé"
@@ -440,6 +449,7 @@ History:
   Custom: Personnalisé
   History Older Than Days Removed: L’historique de visionnage datant de plus de {days} jour a été supprimé | L’historique de visionnage datant de plus de {days} jours a été supprimé | L’historique de visionnage datant de plus de {days} jours a été supprimé
   Any Date: N’importe quelle date
+  Remove from history: "Retirer {title} de l’historique"
 Settings:
   Restart Required: 'Redémarrage requis'
   Experimental Badge: Expérimental
@@ -821,6 +831,10 @@ Settings:
       Content Language: Langue du contenu
       App Language: Langue de l’application
     Platforms You Use: Plateformes que vous utilisez
+    "Could not load Invidious instances: {error}": "Impossible de charger les instances publiques Invidious : {error}"
+    Invidious instance list not loaded: "La liste des instances publiques Invidious n’est pas chargée. Saisissez l’adresse d’une instance."
+    Loading Invidious instances: "Chargement des instances publiques Invidious"
+    No public Invidious instances: "Aucune instance publique Invidious utilisable dans la liste. Saisissez l’adresse d’une instance."
   Context Menu Search Settings:
     Context Menu Search Settings: "Rechercher le texte sélectionné"
     Description: Choisissez les moteurs de recherche proposés lorsque vous faites un clic droit sur du texte sélectionné. Les recherches s’ouvrent dans votre navigateur par défaut.
@@ -2142,6 +2156,7 @@ Settings:
     Data Settings:
       Export backup: "passer à un nouvel appareil, sauvegarde, enregistrer les données"
   Turn On Above: Activez « {setting} » ci-dessus pour modifier ce paramètre.
+  Settings panels: "Panneaux de paramètres"
 Tutorial:
   Skip: Ignorer
   Next: Suivant
@@ -2188,6 +2203,9 @@ About:
   Commit: Commit
   Matrix: Matrix
   Show tutorial: Afficher le tutoriel
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Garder les données séparées"
   Keep Data Separate Tooltip: "Donne à ce profil ses propres abonnements, historique de visionnage, playlists, historique de recherche, statistiques de visionnage et file d’attente. Vos autres profils ne les voient pas, et ce profil ne voit pas les leurs. Vous ne pouvez pas modifier ce choix après la création du profil."
@@ -2229,6 +2247,12 @@ Profile:
   Use Shared Settings: "Utiliser les paramètres partagés"
   Use Shared Settings Warning: "{profile} utilisera de nouveau vos paramètres partagés, et les paramètres que vous avez modifiés pour lui seront supprimés."
   Profile Could Not Be Saved: "Le profil n’a pas pu être enregistré"
+  Background: "Arrière-plan : {color}"
+  Main suffix: " (principal)"
+  Name: "Nom : {name}"
+  No profiles: "Aucun profil"
+  Search subscriptions: "Rechercher des abonnements"
+  Text: "Texte : {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Paramètres de l’abonnement (abonné dans {profiles})'
   Hide Watched: Masquer les vidéos visionnées
@@ -2270,6 +2294,7 @@ Channel:
     Sort Types:
       Most Videos: Le plus de vidéos
       Fewest Videos: Le moins de vidéos
+  Channel tabs: "Onglets de la chaîne"
 Video:
   History could not be updated: "Votre historique n’a pas pu être mis à jour."
   Stream Uptime: Durée du direct
@@ -2674,6 +2699,9 @@ Video:
   Translate Chat Message: "Traduire le message"
   Show Original Chat Message: "Afficher le message original"
   Translating Chat Message: "Traduction du message en cours"
+  Live Badge: "EN DIRECT"
+  Short Badge: "SHORT"
+  Upcoming Badge: "À VENIR"
 Playlist:
   Jump to Current Video: "Aller à la vidéo en cours"
   Sort Loading Progress: "Chargement des vidéos à trier : {loaded} sur {total}"
@@ -3392,6 +3420,7 @@ Channels:
     Last Upload Newest: Dernière mise en ligne (la plus récente)
     Last Upload Oldest: Dernière mise en ligne (la plus ancienne)
     Recently Added: Ajoutées récemment
+  No subscribed channels yet: "Aucune chaîne suivie pour le moment."
 Theme Discovery:
   Discover Themes: "Découvrir des thèmes"
   Refresh: "Actualiser"
@@ -3824,6 +3853,8 @@ Removed Videos:
     Private: "{channel} a rendu une vidéo privée"
     Unlisted: "{channel} a rendu une vidéo non répertoriée"
     Unavailable: Une vidéo de {channel} n'est plus disponible
+  Any time: "N’importe quand"
+  Last year: "L’année dernière"
 Twitch Account:
   Message Unconfirmed: "Twitch n’a pas confirmé le message, il n’a donc peut-être pas été envoyé."
   Send a Message: Envoyer un message en tant que {name}
@@ -3969,3 +4000,21 @@ Restart Confirmation:
   Message: 'Téléchargements encore en cours : {count}. Redémarrer OpenTubeX quand même ? | Téléchargements encore en cours : {count}. Redémarrer OpenTubeX quand même ? | Téléchargements encore en cours : {count}. Redémarrer OpenTubeX quand même ?'
 Video Hidden: Vidéo masquée dans la recherche et les recommandations
 Video Unhidden: Vidéo de nouveau affichée dans la recherche et les recommandations
+Search: "Rechercher"
+Player:
+  Idle: "Inactif"
+  Loading: "Chargement"
+  Playing: "Lecture"
+  Paused: "En pause"
+  Buffering: "Mise en mémoire tampon"
+  Ended: "Terminé"
+  Previous: "Précédent"
+  Pause: "Pause"
+  Play: "Lire"
+  Next: "Suivant"
+  Seek: "Rechercher"
+  Quality: "Qualité"
+  Auto quality: "Auto"
+  Captions: "Sous-titres"
+  Captions off: "Désactivé"
+  Skip segment: "Passer {category}"

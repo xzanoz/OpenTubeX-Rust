@@ -175,8 +175,13 @@ Global:
     Comment Count: 1 comment | {count} comments
     Watching Count: 1 watching | {count} watching
 
+  Loading: "Loading…"
+  Retry: "Retry"
+  Unknown date: "Unknown date"
+  Yesterday: "Yesterday"
 # Search Bar
 Search / Go to URL: Search / Go to URL
+Search: "Search"
 Search Bar:
   Use Suggestion: Use suggestion
   Clear Input: Clear Input
@@ -333,6 +338,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} hr'
   Hours and minutes: '{hours} hr {minutes} min'
+  Breakdown Title: "Breakdown"
+  Range: "Range"
 
 Home Page:
   Keep disabled and hide this section: "Keep disabled and hide this section"
@@ -568,6 +575,7 @@ Channels:
     Last Upload Newest: Last Upload (Newest)
     Last Upload Oldest: Last Upload (Oldest)
     Recently Added: Recently Added
+  No subscribed channels yet: "No subscribed channels yet."
 Subscription Groups:
   Groups: Groups
   All: All
@@ -597,6 +605,7 @@ Trending:
   Trending Tabs: Trending Tabs
   Load Error: Trending could not be loaded.
   Unsupported Backend: Trending requires the Local API. Select the Local API or enable backend fallback.
+  No trending videos: "No trending videos"
 Most Popular: Most Popular
 Most Popular Feed Empty: This Invidious instance's Most Popular feed is empty.
 Most Popular Load Error: The Most Popular feed could not be loaded.
@@ -770,6 +779,8 @@ User Playlists:
   Playlist Thumbnail: "Playlist thumbnail"
   YouTube Invalid Characters: "YouTube does not allow {characters} in playlist names and descriptions."
   Restore Default Thumbnail: "Restore default thumbnail"
+  No playlists yet: "No playlists yet."
+  Play all: "Play all"
 Timestamp Notes:
   Notes: Notes
   Timestamp Notes: Timestamp notes
@@ -839,6 +850,8 @@ Removed Videos:
     Private: '{channel} made a video private'
     Unlisted: '{channel} unlisted a video'
     Unavailable: 'A video from {channel} is no longer available'
+  Any time: "Any time"
+  Last year: "Last year"
 History:
   From Date: 'From'
   To Date: 'To'
@@ -891,6 +904,7 @@ History:
   All Time: All time
   Custom: Custom
   History Older Than Days Removed: Watch history older than 1 day has been removed | Watch history older than {days} days has been removed
+  Remove from history: "Remove {title} from history"
 Settings:
   YouTube Account Settings:
     Watch Posted Comments: "Watch comments I post for replies"
@@ -1400,6 +1414,10 @@ Settings:
       In-App Only: In-app only
       System Only: System only
       Off: 'Off'
+    "Could not load Invidious instances: {error}": "Could not load public Invidious instances: {error}"
+    Invidious instance list not loaded: "The public Invidious instance list is not loaded. Type an instance address instead."
+    Loading Invidious instances: "Loading public Invidious instances"
+    No public Invidious instances: "No usable public Invidious instances were listed. Type an instance address instead."
   Context Menu Search Settings:
     Context Menu Search Settings: "Search selected text"
     Description: Choose which search engines appear when you right-click selected text. Searches open in your default browser.
@@ -3012,6 +3030,7 @@ Settings:
     Set Password To Prevent Access: Set a password to prevent access to settings
     Set Password: "Set password"
     Remove Password: "Remove password"
+  Settings panels: "Settings panels"
 Tutorial:
   Skip: Skip
   Next: Next
@@ -3083,6 +3102,9 @@ About:
   OpenTubeX is made possible by {creditsPageLink}: OpenTubeX is made possible by {creditsPageLink}
   these people and projects: these people and projects
   Donate: Donate
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 
 Profile:
   Keep Data Separate: Keep data separate
@@ -3169,6 +3191,12 @@ Profile:
   Close Profile Dropdown: Close Profile Dropdown
   Open Profile Dropdown: Open Profile Dropdown
   Go To Profile Manager: Go to Profile Manager
+  Background: "Background: {color}"
+  Main suffix: " (main)"
+  Name: "Name: {name}"
+  No profiles: "No profiles"
+  Search subscriptions: "Search subscriptions"
+  Text: "Text: {color}"
 #On Channel Page
 Channel:
   Subscription settings: Subscription settings
@@ -3277,6 +3305,7 @@ Channel:
     Post Load Error: The post could not be loaded.
     Correct: "Correct"
     Incorrect: "Incorrect"
+  Channel tabs: "Channel tabs"
 Video:
   Video Title Unavailable: Video title unavailable
   Mark As Fully Watched: Mark As Fully Watched
@@ -3817,6 +3846,9 @@ Video:
   Info panel source: 'Source: {source}'
   Expires: Expires {time}
   Muted Duration: '{duration} muted'
+  Live Badge: "LIVE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "UPCOMING"
 #& Playlists
 Playlist:
   #& About
@@ -5205,3 +5237,20 @@ Text Translation:
   Already In Language: This message is already in {language}
   Confirm Download: "Translating {source} into {target} on this device needs language models ({size}) from {host}."
   Browser Not Allowed To Download: Mozilla only lets Firefox and Safari download its language models. Open the web app in one of them to translate on the device.
+Player:
+  Idle: "Idle"
+  Loading: "Loading"
+  Playing: "Playing"
+  Paused: "Paused"
+  Buffering: "Buffering"
+  Ended: "Ended"
+  Previous: "Previous"
+  Pause: "Pause"
+  Play: "Play"
+  Next: "Next"
+  Seek: "Seek"
+  Quality: "Quality"
+  Auto quality: "Auto"
+  Captions: "Captions"
+  Captions off: "Off"
+  Skip segment: "Skip {category}"

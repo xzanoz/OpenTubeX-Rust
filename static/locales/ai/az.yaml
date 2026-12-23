@@ -80,6 +80,10 @@ Global:
   Auto: Avtomatik
   'Off': Söndürülüb
   None: Heç biri
+  Loading: "Yüklənir…"
+  Retry: "Yenidən cəhd et"
+  Unknown date: "Naməlum tarix"
+  Yesterday: "Dünən"
 Search Listing:
   Label:
     Members Only: Yalnız üzvlər üçün
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} dəq'
   Hours: '{hours} saat'
   Hours and minutes: '{hours} saat {minutes} dəq'
+  Breakdown Title: "Bölgü"
+  Range: "Aralıq"
 Home Page:
   Show in full on the overview: 'İcmalda tam göstər'
   Show in full on the overview description: 'Bütün lenti bir sıra əvəzinə burada göstərir, ayrıca tab olmadan.'
@@ -374,10 +380,12 @@ Channels:
     Last Upload Newest: Son yükləmə (Ən yeni)
     Last Upload Oldest: Son yükləmə (Ən köhnə)
     Recently Added: Son əlavə edilənlər
+  No subscribed channels yet: "Hələ abunə olunan kanal yoxdur."
 Trending:
   Music: Musiqi
   Load Error: Trend məzmununu yükləmək mümkün olmadı.
   Unsupported Backend: Trend məzmunu üçün Yerli API tələb olunur. Yerli API-ni seçin və ya ehtiyat arxa xidmətə keçidi aktivləşdirin.
+  No trending videos: "Trend videolar yoxdur"
 Most Popular Feed Empty: Bu Invidious serverinin Ən Tanınmış lenti boşdur.
 Most Popular Load Error: "Ən Tanınmış lenti yüklənə bilmədi."
 Feed:
@@ -446,6 +454,8 @@ User Playlists:
     Create on YouTube: "YouTube-da da yarat"
   YouTube Playlists Only Take YouTube Videos: YouTube pleylistləri yalnız YouTube videolarını qəbul edir
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} YouTube pleylistidir və yalnız YouTube videolarını qəbul edir"
+  No playlists yet: "Hələ pleylist yoxdur."
+  Play all: "Hamısını oynat"
 History:
   Empty Description: "İzlədiyiniz videolar burada görünəcək."
   History Off: "Baxış tarixçəsi söndürülüb"
@@ -489,6 +499,7 @@ History:
   Custom: Fərdi
   History Older Than Days Removed: 1 gündən köhnə baxış tarixçəsi silindi | {days} gündən köhnə baxış tarixçəsi silindi
   Any Date: İstənilən tarix
+  Remove from history: "{title} tarixçədən sil"
 Settings:
   Restart Required: 'Yenidən başlatma tələb olunur'
   Experimental Badge: Eksperimental
@@ -870,6 +881,10 @@ Settings:
       Content Language: Məzmun dili
       App Language: Tətbiq dili
     Platforms You Use: İstifadə etdiyiniz platformalar
+    "Could not load Invidious instances: {error}": "İctimai Invidious instansiyaları yüklənə bilmədi: {error}"
+    Invidious instance list not loaded: "İctimai Invidious instansiya siyahısı yüklənməyib. Əvəzinə instansiya ünvanı yazın."
+    Loading Invidious instances: "İctimai Invidious instansiyaları yüklənir"
+    No public Invidious instances: "İstifadə oluna bilən ictimai Invidious instansiyası siyahıda yoxdur. Əvəzinə instansiya ünvanı yazın."
   Context Menu Search Settings:
     Context Menu Search Settings: "Seçilmiş mətni axtar"
     Description: Seçilmiş mətnə sağ kliklədikdə görünəcək axtarış sistemlərini seçin. Axtarışlar ilkin brauzerinizdə açılır.
@@ -2191,6 +2206,7 @@ Settings:
     Data Settings:
       Export backup: "yeni cihaza köçür, məlumatları saxla, ehtiyat nüsxə"
   Turn On Above: Bunu dəyişmək üçün yuxarıda «{setting}» ayarını aktivləşdirin.
+  Settings panels: "Parametrlər panelləri"
 Tutorial:
   Skip: Ötür
   Next: Növbəti
@@ -2238,6 +2254,9 @@ About:
   Matrix: Matrix
   Email: E-poçt
   Show tutorial: Təlimatı göstər
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Məlumatları ayrı saxla"
   Keep Data Separate Tooltip: "Bu profilə öz abunəliklərini, baxış tarixçəsini, pleylistlərini, axtarış tarixçəsini, baxış statistikasını və növbəsini verir. Digər profilləriniz bunları görmür, bu profil də onlarınkını görmür. Profil yaradıldıqdan sonra bunu dəyişə bilməzsiniz."
@@ -2279,6 +2298,12 @@ Profile:
   Use Shared Settings: "Ortaq ayarlardan istifadə et"
   Use Shared Settings Warning: "{profile} yenidən ortaq ayarlarınızdan istifadə edəcək və onun üçün dəyişdiyiniz ayarlar silinəcək."
   Profile Could Not Be Saved: "Profil yadda saxlanıla bilmədi"
+  Background: "Fon: {color}"
+  Main suffix: " (əsas)"
+  Name: "Ad: {name}"
+  No profiles: "Profil yoxdur"
+  Search subscriptions: "Abunəlikləri axtar"
+  Text: "Mətn: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Abunəlik ayarları ({profiles} profilində abunə olunub)'
   Hide Watched: Baxılanları gizlət
@@ -2320,6 +2345,7 @@ Channel:
     Sort Types:
       Most Videos: Ən çox video
       Fewest Videos: Ən az video
+  Channel tabs: "Kanal nişanları"
 Video:
   History could not be updated: "Tarixçəniz yenilənə bilmədi."
   Stream Uptime: Yayım müddəti
@@ -2733,6 +2759,9 @@ Video:
   Translate Chat Message: "Mesajı tərcümə et"
   Show Original Chat Message: "Orijinal mesajı göstər"
   Translating Chat Message: "Mesaj tərcümə edilir"
+  Live Badge: "CANLI"
+  Short Badge: "SHORT"
+  Upcoming Badge: "UPCOMING"
 Playlist:
   Jump to Current Video: "Cari videoya keç"
   Sort Loading Progress: "Çeşidləmək üçün videolar yüklənir: {loaded} / {total}"
@@ -3864,6 +3893,8 @@ Removed Videos:
     Private: "{channel} bir videonu şəxsi etdi"
     Unlisted: "{channel} bir videonu siyahıdan çıxardı"
     Unavailable: "{channel} kanalından bir video artıq mövcud deyil"
+  Any time: "İstənilən vaxt"
+  Last year: "Keçən il"
 Twitch Account:
   Message Unconfirmed: "Twitch mesajı təsdiqləmədi, ona görə də o, göndərilməmiş ola bilər."
   Send a Message: "{name} kimi mesaj göndər"
@@ -4009,3 +4040,21 @@ Restart Confirmation:
   Message: 'Bir endirmə hələ davam edir. Yenə də OpenTubeX yenidən başladılsın? | Hələ davam edən endirmələr: {count}. Yenə də OpenTubeX yenidən başladılsın?'
 Video Hidden: Video axtarışdan və tövsiyələrdən gizlədildi
 Video Unhidden: Video yenidən axtarışda və tövsiyələrdə göstərilir
+Search: "Axtar"
+Player:
+  Idle: "Boş"
+  Loading: "Yüklənir"
+  Playing: "Oynadılır"
+  Paused: "Fasilə verildi"
+  Buffering: "Buferlənir"
+  Ended: "Bitdi"
+  Previous: "Əvvəlki"
+  Pause: "Fasilə"
+  Play: "Oynat"
+  Next: "Növbəti"
+  Seek: "Axtar"
+  Quality: "Keyfiyyət"
+  Auto quality: "Avtomatik"
+  Captions: "Altyazılar"
+  Captions off: "Söndür"
+  Skip segment: "{category} keç"

@@ -82,6 +82,10 @@ Global:
   Auto: Аутоматски
   'Off': Искључено
   None: Ниједан
+  Loading: "Учитавање…"
+  Retry: "Покушај поново"
+  Unknown date: "Непознат датум"
+  Yesterday: "Јуче"
 Search Listing:
   Label:
     Members Only: Само за чланове
@@ -162,6 +166,8 @@ Stats:
   Minutes: '{minutes} мин'
   Hours: '{hours} ч'
   Hours and minutes: '{hours} ч {minutes} мин'
+  Breakdown Title: "Расподела"
+  Range: "Опсег"
 Home Page:
   Show in full on the overview: 'Прикажи у целини у прегледу'
   Show in full on the overview description: 'Приказује цео фид овде уместо једног реда, без засебне картице.'
@@ -360,6 +366,7 @@ Trending:
   Music: Музика
   Load Error: Садржај у тренду није могао да се учита.
   Unsupported Backend: За садржај у тренду потребан је Local API. Изаберите Local API или укључите резервни начин рада.
+  No trending videos: "Нема видео записа у тренду"
 Most Popular Feed Empty: Извор „Најпопуларније“ ове Invidious инстанце је празан.
 Most Popular Load Error: "Извор „Најпопуларније“ није могуће учитати."
 Feed:
@@ -434,6 +441,8 @@ User Playlists:
     Checking {playlistName} for unavailable videos: 'Провера недоступних видео-снимака у {playlistName} ({checked}/{total})'
   YouTube Playlists Only Take YouTube Videos: YouTube плејлисте примају само YouTube видео снимке
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} је YouTube плејлиста, која прима само YouTube видео снимке"
+  No playlists yet: "Још нема листа за репродукцију."
+  Play all: "Репродукуј све"
 History:
   Empty Description: "Овде ће се приказати видео снимци које гледате."
   History Off: "Историја гледања је искључена"
@@ -477,6 +486,7 @@ History:
   Custom: Прилагођено
   History Older Than Days Removed: Историја гледања старија од {days} дана је обрисана | Историја гледања старија од {days} дана је обрисана | Историја гледања старија од {days} дана је обрисана
   Any Date: Било који датум
+  Remove from history: "Уклони {title} из историје"
 Settings:
   Restart Required: 'Потребно је поновно покретање'
   Experimental Badge: Експериментално
@@ -858,6 +868,10 @@ Settings:
       Content Language: Језик садржаја
       App Language: Језик апликације
     Platforms You Use: Платформе које користите
+    "Could not load Invidious instances: {error}": "Јавне инстанце Invidious-а нису могле да се учитају: {error}"
+    Invidious instance list not loaded: "Списак јавних инстанци Invidious-а није учитан. Унесите адресу инстанце."
+    Loading Invidious instances: "Учитавање јавних инстанци Invidious-а"
+    No public Invidious instances: "На списку нема употребљивих јавних инстанци Invidious-а. Унесите адресу инстанце."
   Context Menu Search Settings:
     Context Menu Search Settings: "Претражи изабрани текст"
     Description: Изаберите претраживаче који се приказују када кликнете десним тастером на изабрани текст. Претраге се отварају у подразумеваном прегледачу.
@@ -2221,6 +2235,7 @@ Settings:
     Data Settings:
       Export backup: "пренос на нови уређај, сачувај податке, резервна копија"
   Turn On Above: Укључите „{setting}“ изнад да бисте ово променили.
+  Settings panels: "Панели подешавања"
 Tutorial:
   Skip: Прескочи
   Next: Даље
@@ -2271,6 +2286,9 @@ About:
   Please read the {roomRulesLink}: Прочитајте {roomRulesLink}
   OpenTubeX is made possible by {creditsPageLink}: OpenTubeX постоји захваљујући {creditsPageLink}
   Show tutorial: Прикажи водич
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Чувај податке одвојено"
   Keep Data Separate Tooltip: "Овом профилу даје сопствена праћења, историју гледања, плејлисте, историју претраге, статистику гледања и ред за репродукцију. Ваши остали профили их не виде, а овај профил не види њихове. Ово се не може променити након креирања профила."
@@ -2313,6 +2331,12 @@ Profile:
   Use Shared Settings: "Користи заједничка подешавања"
   Use Shared Settings Warning: "{profile} ће поново користити ваша заједничка подешавања, а подешавања која сте променили за њега биће обрисана."
   Profile Could Not Be Saved: "Профил није могао да се сачува"
+  Background: "Позадина: {color}"
+  Main suffix: " (главни)"
+  Name: "Назив: {name}"
+  No profiles: "Нема профила"
+  Search subscriptions: "Претражи претплате"
+  Text: "Текст: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Подешавања претплате (претплаћено у {profiles})'
   Hide Watched: Сакриј одгледане
@@ -2362,6 +2386,7 @@ Channel:
     Sort Types:
       Most Videos: Највише видео-снимака
       Fewest Videos: Најмање видео-снимака
+  Channel tabs: "Картице канала"
 Video:
   History could not be updated: "Историја није могла да се ажурира."
   Stream Uptime: Време преноса
@@ -2780,6 +2805,9 @@ Video:
   Translate Chat Message: "Преведи поруку"
   Show Original Chat Message: "Прикажи оригиналну поруку"
   Translating Chat Message: "Порука се преводи"
+  Live Badge: "УЖИВО"
+  Short Badge: "SHORT"
+  Upcoming Badge: "УСКОРО"
 Playlist:
   Jump to Current Video: "Пређи на тренутни видео"
   Sort Loading Progress: "Учитавање видео-снимака за сортирање: {loaded} од {total}"
@@ -3509,6 +3537,7 @@ Channels:
     Last Upload Newest: Последње отпремање (најновије)
     Last Upload Oldest: Последње отпремање (најстарије)
     Recently Added: Недавно додати
+  No subscribed channels yet: "Још нема канала са претплатом."
 Search Bar:
   Use Suggestion: Користи предлог
   Open Search Container: Отвори поље за претрагу
@@ -3944,6 +3973,8 @@ Removed Videos:
     Private: "{channel} је учинио видео-снимак приватним"
     Unlisted: "{channel} је поставио видео-снимак као ненаведен"
     Unavailable: Видео-снимак са канала {channel} више није доступан
+  Any time: "Било када"
+  Last year: "Прошла година"
 Twitch Account:
   Message Unconfirmed: "Twitch није потврдио поруку, па можда није послата."
   Send a Message: Пошаљи поруку као {name}
@@ -4089,3 +4120,21 @@ Restart Confirmation:
   Message: 'Преузимања која су још у току: {count}. Ипак поново покренути OpenTubeX? | Преузимања која су још у току: {count}. Ипак поново покренути OpenTubeX? | Преузимања која су још у току: {count}. Ипак поново покренути OpenTubeX?'
 Video Hidden: Видео снимак је сакривен из претраге и препорука
 Video Unhidden: Видео снимак се поново приказује у претрази и препорукама
+Search: "Претрага"
+Player:
+  Idle: "Неактивно"
+  Loading: "Учитавање"
+  Playing: "Репродукција"
+  Paused: "Паузирано"
+  Buffering: "Баферовање"
+  Ended: "Завршено"
+  Previous: "Претходно"
+  Pause: "Паузирај"
+  Play: "Репродукуј"
+  Next: "Следеће"
+  Seek: "Тражи"
+  Quality: "Квалитет"
+  Auto quality: "Аутоматски"
+  Captions: "Титлови"
+  Captions off: "Искључено"
+  Skip segment: "Прескочи {category}"

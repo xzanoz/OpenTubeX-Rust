@@ -80,6 +80,10 @@ Global:
   Auto: Automatico
   'Off': Disattivato
   None: Nessuna
+  Loading: "Caricamento…"
+  Retry: "Riprova"
+  Unknown date: "Data sconosciuta"
+  Yesterday: "Ieri"
 Search Listing:
   Label:
     Members Only: Solo membri
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} h'
   Hours and minutes: '{hours} h {minutes} min'
+  Breakdown Title: "Dettaglio"
+  Range: "Intervallo"
 Home Page:
   Show in full on the overview: 'Mostra per intero nella panoramica'
   Show in full on the overview description: 'Mostra qui l’intero feed invece di una riga, senza una scheda dedicata.'
@@ -356,6 +362,7 @@ Trending:
   Music: Musica
   Load Error: Impossibile caricare le tendenze.
   Unsupported Backend: Le tendenze richiedono l'API locale. Seleziona l'API locale oppure abilita il backend di riserva.
+  No trending videos: "Nessun video di tendenza"
 Most Popular Feed Empty: Il feed Più popolari di questa istanza Invidious è vuoto.
 Most Popular Load Error: "Impossibile caricare il feed Più popolari."
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Create on YouTube: "Crea anche su YouTube"
   YouTube Playlists Only Take YouTube Videos: Le playlist di YouTube accettano solo video di YouTube
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} è una playlist di YouTube, che accetta solo video di YouTube"
+  No playlists yet: "Nessuna playlist per ora."
+  Play all: "Riproduci tutto"
 History:
   Empty Description: "I video che guardi appariranno qui."
   History Off: "La cronologia delle visualizzazioni è disattivata"
@@ -467,6 +476,7 @@ History:
   Custom: Personalizzato
   History Older Than Days Removed: La cronologia di visione più vecchia di 1 giorno è stata rimossa | La cronologia di visione più vecchia di {days} giorni è stata rimossa | La cronologia di visione più vecchia di {days} giorni è stata rimossa
   Any Date: Qualsiasi data
+  Remove from history: "Rimuovi {title} dalla cronologia"
 Settings:
   Restart Required: 'Riavvio necessario'
   Experimental Badge: Sperimentale
@@ -848,6 +858,10 @@ Settings:
       Content Language: Lingua dei contenuti
       App Language: Lingua dell'app
     Platforms You Use: Piattaforme che usi
+    "Could not load Invidious instances: {error}": "Impossibile caricare le istanze pubbliche di Invidious: {error}"
+    Invidious instance list not loaded: "L’elenco delle istanze pubbliche di Invidious non è caricato. Inserisci l’indirizzo di un’istanza."
+    Loading Invidious instances: "Caricamento delle istanze pubbliche di Invidious"
+    No public Invidious instances: "Nessuna istanza pubblica di Invidious utilizzabile nell’elenco. Inserisci l’indirizzo di un’istanza."
   Context Menu Search Settings:
     Context Menu Search Settings: "Cerca il testo selezionato"
     Description: Scegli quali motori di ricerca mostrare quando fai clic destro sul testo selezionato. Le ricerche si aprono nel browser predefinito.
@@ -2169,6 +2183,7 @@ Settings:
     Data Settings:
       Export backup: "passare a un nuovo dispositivo, salvare dati, backup"
   Turn On Above: Per modificarla, attiva «{setting}» qui sopra.
+  Settings panels: "Pannelli delle impostazioni"
 Tutorial:
   Skip: Salta
   Next: Avanti
@@ -2216,6 +2231,9 @@ About:
   Matrix: Matrix
   Email: Email
   Show tutorial: Mostra il tutorial
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Mantieni i dati separati"
   Keep Data Separate Tooltip: "Dà a questo profilo le sue iscrizioni, cronologia delle visualizzazioni, playlist, cronologia delle ricerche, statistiche di visione e coda. Gli altri tuoi profili non le vedono e questo profilo non vede le loro. Non puoi cambiarlo dopo aver creato il profilo."
@@ -2257,6 +2275,12 @@ Profile:
   Use Shared Settings: "Usa le impostazioni condivise"
   Use Shared Settings Warning: "{profile} userà di nuovo le impostazioni condivise e le impostazioni che hai modificato per lui verranno eliminate."
   Profile Could Not Be Saved: "Impossibile salvare il profilo"
+  Background: "Sfondo: {color}"
+  Main suffix: " (principale)"
+  Name: "Nome: {name}"
+  No profiles: "Nessun profilo"
+  Search subscriptions: "Cerca iscrizioni"
+  Text: "Testo: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Impostazioni iscrizione (iscritto in {profiles})'
   Hide Watched: Nascondi già visti
@@ -2298,6 +2322,7 @@ Channel:
     Sort Types:
       Most Videos: Più video
       Fewest Videos: Meno video
+  Channel tabs: "Schede del canale"
 Video:
   History could not be updated: "Impossibile aggiornare la cronologia."
   Stream Uptime: Durata della diretta
@@ -2702,6 +2727,9 @@ Video:
   Translate Chat Message: "Traduci messaggio"
   Show Original Chat Message: "Mostra messaggio originale"
   Translating Chat Message: "Traduzione del messaggio in corso"
+  Live Badge: "IN DIRETTA"
+  Short Badge: "SHORT"
+  Upcoming Badge: "IN ARRIVO"
 Playlist:
   Jump to Current Video: "Vai al video in riproduzione"
   Sort Loading Progress: "Caricamento dei video da ordinare: {loaded} di {total}"
@@ -3421,6 +3449,7 @@ Channels:
     Last Upload Newest: Ultimo caricamento (più recente)
     Last Upload Oldest: Ultimo caricamento (meno recente)
     Recently Added: Aggiunti di recente
+  No subscribed channels yet: "Nessun canale sottoscritto per ora."
 Theme Discovery:
   Discover Themes: "Scopri temi"
   Refresh: "Ricarica"
@@ -3855,6 +3884,8 @@ Removed Videos:
     Private: "{channel} ha reso privato un video"
     Unlisted: "{channel} ha reso non elencato un video"
     Unavailable: Un video di {channel} non è più disponibile
+  Any time: "In qualsiasi momento"
+  Last year: "L’anno scorso"
 Twitch Account:
   Message Unconfirmed: "Twitch non ha confermato il messaggio, quindi potrebbe non essere stato inviato."
   Send a Message: Invia un messaggio come {name}
@@ -4000,3 +4031,21 @@ Restart Confirmation:
   Message: 'Un download è ancora in corso. Riavviare comunque OpenTubeX? | Download ancora in corso: {count}. Riavviare comunque OpenTubeX? | Download ancora in corso: {count}. Riavviare comunque OpenTubeX?'
 Video Hidden: Video nascosto dalla ricerca e dai consigli
 Video Unhidden: Video di nuovo visibile nella ricerca e nei consigli
+Search: "Cerca"
+Player:
+  Idle: "Inattivo"
+  Loading: "Caricamento"
+  Playing: "Riproduzione"
+  Paused: "In pausa"
+  Buffering: "Buffering"
+  Ended: "Terminato"
+  Previous: "Precedente"
+  Pause: "Pausa"
+  Play: "Riproduci"
+  Next: "Successivo"
+  Seek: "Cerca"
+  Quality: "Qualità"
+  Auto quality: "Automatico"
+  Captions: "Sottotitoli"
+  Captions off: "Disattivato"
+  Skip segment: "Salta {category}"

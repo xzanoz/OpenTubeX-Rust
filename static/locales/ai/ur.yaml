@@ -107,6 +107,10 @@ Global:
   Auto: خودکار
   'Off': بند
   None: کوئی نہیں
+  Loading: "لوڈ ہو رہا ہے…"
+  Retry: "دوبارہ کوشش کریں"
+  Unknown date: "نامعلوم تاریخ"
+  Yesterday: "کل"
 Search Bar:
   Use Suggestion: تجویز استعمال کریں
   Open Search Container: تلاش کا خانہ کھولیں
@@ -213,6 +217,8 @@ Stats:
   Minutes: '{minutes} منٹ'
   Hours: '{hours} گھنٹے'
   Hours and minutes: '{hours} گھنٹے {minutes} منٹ'
+  Breakdown Title: "تفصیل"
+  Range: "حد"
 Home Page:
   Show in full on the overview: 'جائزے میں مکمل دکھائیں'
   Show in full on the overview description: 'ایک قطار کے بجائے پوری فیڈ یہاں دکھاتا ہے، اپنے الگ ٹیب کے بغیر۔'
@@ -429,6 +435,7 @@ Channels:
     Last Upload Newest: آخری اپ لوڈ (جدید ترین)
     Last Upload Oldest: آخری اپ لوڈ (قدیم ترین)
     Recently Added: حال ہی میں شامل کردہ
+  No subscribed channels yet: "ابھی تک کوئی سبسکرائب شدہ چینل نہیں۔"
 Subscription Groups:
   Groups: گروپس
   All: تمام
@@ -454,6 +461,7 @@ Trending:
   Music: موسیقی
   Load Error: ٹرینڈنگ لوڈ نہیں ہو سکی۔
   Unsupported Backend: ٹرینڈنگ کے لیے لوکل API درکار ہے۔ لوکل API منتخب کریں یا بیک اینڈ فال بیک فعال کریں۔
+  No trending videos: "کوئی ٹرینڈنگ ویڈیو نہیں"
 Most Popular Feed Empty: اس Invidious انسٹنس کی مقبول ترین فیڈ خالی ہے۔
 Most Popular Load Error: "مقبول ترین فیڈ لوڈ نہیں ہو سکی۔"
 Feed:
@@ -525,6 +533,8 @@ User Playlists:
     Checking {playlistName} for unavailable videos: '{playlistName} میں دستیاب نہ ہونے والی ویڈیوز کی جانچ ہو رہی ہے ({checked}/{total})'
   YouTube Playlists Only Take YouTube Videos: YouTube پلے لسٹس صرف YouTube ویڈیوز قبول کرتی ہیں
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} ایک YouTube پلے لسٹ ہے، جو صرف YouTube ویڈیوز قبول کرتی ہے"
+  No playlists yet: "ابھی تک کوئی پلے لسٹ نہیں۔"
+  Play all: "سب چلائیں"
 History:
   Empty Description: "آپ جو ویڈیوز دیکھیں گے وہ یہاں نظر آئیں گی۔"
   History Off: "دیکھنے کی سرگزشت بند ہے"
@@ -568,6 +578,7 @@ History:
   Custom: حسب ضرورت
   History Older Than Days Removed: 1 دن سے پرانی دیکھنے کی ہسٹری ہٹا دی گئی ہے | {days} دن سے پرانی دیکھنے کی ہسٹری ہٹا دی گئی ہے
   Any Date: کوئی بھی تاریخ
+  Remove from history: "{title} کو تاریخ سے ہٹائیں"
 Settings:
   Restart Required: 'دوبارہ شروع کرنا ضروری ہے'
   Experimental Badge: تجرباتی
@@ -945,6 +956,10 @@ Settings:
       Content Language: مواد کی زبان
       App Language: ایپ کی زبان
     Platforms You Use: وہ پلیٹ فارمز جو آپ استعمال کرتے ہیں
+    "Could not load Invidious instances: {error}": "عوامی Invidious انسٹینسز لوڈ نہیں ہو سکے: {error}"
+    Invidious instance list not loaded: "عوامی Invidious انسٹینسز کی فہرست لوڈ نہیں ہوئی۔ اس کے بجائے انسٹینس کا پتہ لکھیں۔"
+    Loading Invidious instances: "عوامی Invidious انسٹینسز لوڈ ہو رہے ہیں"
+    No public Invidious instances: "کوئی قابل استعمال عوامی Invidious انسٹینس درج نہیں تھا۔ اس کے بجائے انسٹینس کا پتہ لکھیں۔"
   Context Menu Search Settings:
     Context Menu Search Settings: "منتخب ٹیکسٹ تلاش کریں"
     Description: منتخب کریں کہ منتخب متن پر رائٹ کلک کرنے پر کون سے سرچ انجن ظاہر ہوں۔ تلاشیں آپ کے ڈیفالٹ براؤزر میں کھلتی ہیں۔
@@ -2301,6 +2316,7 @@ Settings:
     Data Settings:
       Export backup: "نئے آلے پر منتقل کریں, ڈیٹا محفوظ کریں, بیک اپ"
   Turn On Above: اسے بدلنے کے لیے اوپر “{setting}” آن کریں۔
+  Settings panels: "ترتیبات کے پینل"
 Tutorial:
   Skip: چھوڑیں
   Next: اگلا
@@ -2351,6 +2367,9 @@ About:
   Please read the {roomRulesLink}: براہ کرم {roomRulesLink} پڑھیں
   OpenTubeX is made possible by {creditsPageLink}: OpenTubeX کو {creditsPageLink} نے ممکن بنایا ہے
   Show tutorial: ٹیوٹوریل دکھائیں
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "ڈیٹا الگ رکھیں"
   Keep Data Separate Tooltip: "اس پروفائل کو اس کی اپنی سبسکرپشنز، دیکھنے کی ہسٹری، پلے لسٹس، سرچ ہسٹری، دیکھنے کے اعداد و شمار اور قطار دیتا ہے۔ آپ کے دوسرے پروفائلز انہیں نہیں دیکھتے، اور یہ پروفائل ان کا ڈیٹا نہیں دیکھتا۔ پروفائل بنانے کے بعد آپ اسے تبدیل نہیں کر سکتے۔"
@@ -2393,6 +2412,12 @@ Profile:
   Use Shared Settings: "مشترکہ ترتیبات استعمال کریں"
   Use Shared Settings Warning: "{profile} دوبارہ آپ کی مشترکہ ترتیبات استعمال کرے گا، اور اس کے لیے آپ کی تبدیل کردہ ترتیبات حذف ہو جائیں گی۔"
   Profile Could Not Be Saved: "پروفائل محفوظ نہیں ہو سکی"
+  Background: "پس منظر: {color}"
+  Main suffix: " (مرکزی)"
+  Name: "نام: {name}"
+  No profiles: "کوئی پروفائل نہیں"
+  Search subscriptions: "سبسکرپشن تلاش کریں"
+  Text: "متن: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'سبسکرپشن کی ترتیبات ({profiles} میں سبسکرائب شدہ)'
   Hide Watched: دیکھی گئی ویڈیوز چھپائیں
@@ -2442,6 +2467,7 @@ Channel:
     Sort Types:
       Most Videos: سب سے زیادہ ویڈیوز
       Fewest Videos: سب سے کم ویڈیوز
+  Channel tabs: "چینل ٹیبز"
 Video:
   History could not be updated: "آپ کی ہسٹری اپ ڈیٹ نہیں ہو سکی۔"
   Stream Uptime: نشریات کا دورانیہ
@@ -2865,6 +2891,9 @@ Video:
   Translate Chat Message: "پیغام کا ترجمہ کریں"
   Show Original Chat Message: "اصل پیغام دکھائیں"
   Translating Chat Message: "پیغام کا ترجمہ ہو رہا ہے"
+  Live Badge: "براہ راست"
+  Short Badge: "SHORT"
+  Upcoming Badge: "آنے والا"
 Playlist:
   Jump to Current Video: "موجودہ ویڈیو پر جائیں"
   Sort Loading Progress: "ترتیب دینے کے لیے ویڈیوز لوڈ ہو رہی ہیں: {total} میں سے {loaded}"
@@ -3926,6 +3955,8 @@ Removed Videos:
     Private: "{channel} نے ایک ویڈیو نجی کر دی"
     Unlisted: "{channel} نے ایک ویڈیو ان لسٹڈ کر دی"
     Unavailable: "{channel} کی ایک ویڈیو اب دستیاب نہیں ہے"
+  Any time: "کسی بھی وقت"
+  Last year: "پچھلا سال"
 Twitch Account:
   Message Unconfirmed: "Twitch نے پیغام کی تصدیق نہیں کی، اس لیے ہو سکتا ہے یہ نہ بھیجا گیا ہو۔"
   Send a Message: "{name} کے طور پر پیغام بھیجیں"
@@ -4071,3 +4102,21 @@ Restart Confirmation:
   Message: 'ایک ڈاؤن لوڈ ابھی جاری ہے۔ پھر بھی OpenTubeX دوبارہ شروع کریں؟ | ابھی جاری ڈاؤن لوڈز: {count}۔ پھر بھی OpenTubeX دوبارہ شروع کریں؟'
 Video Hidden: ویڈیو تلاش اور تجاویز سے چھپا دی گئی
 Video Unhidden: ویڈیو دوبارہ تلاش اور تجاویز میں دکھائی جا رہی ہے
+Search: "تلاش"
+Player:
+  Idle: "غیر فعال"
+  Loading: "لوڈ ہو رہا ہے"
+  Playing: "چل رہا ہے"
+  Paused: "روکا گیا"
+  Buffering: "بفر ہو رہا ہے"
+  Ended: "ختم"
+  Previous: "پچھلا"
+  Pause: "روکیں"
+  Play: "چلائیں"
+  Next: "اگلا"
+  Seek: "تلاش"
+  Quality: "معیار"
+  Auto quality: "خودکار"
+  Captions: "سب ٹائٹلز"
+  Captions off: "بند"
+  Skip segment: "{category} چھوڑیں"

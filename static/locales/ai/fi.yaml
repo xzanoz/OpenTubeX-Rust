@@ -80,6 +80,10 @@ Global:
   Auto: Automaattinen
   'Off': Pois
   None: Ei mitään
+  Loading: "Ladataan…"
+  Retry: "Yritä uudelleen"
+  Unknown date: "Tuntematon päivämäärä"
+  Yesterday: "Eilen"
 Search Listing:
   Label:
     Members Only: Vain jäsenille
@@ -160,6 +164,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} t'
   Hours and minutes: '{hours} t {minutes} min'
+  Breakdown Title: "Erittely"
+  Range: "Alue"
 Home Page:
   Show in full on the overview: 'Näytä kokonaan yleiskatsauksessa'
   Show in full on the overview description: 'Näyttää koko syötteen tässä yhden rivin sijaan, ilman omaa välilehteä.'
@@ -356,6 +362,7 @@ Trending:
   Music: Musiikki
   Load Error: Nousussa olevia videoita ei voitu ladata.
   Unsupported Backend: Nousussa olevat videot edellyttävät paikallista APIa. Valitse paikallinen API tai ota käyttöön varajärjestelmä.
+  No trending videos: "Ei trendivideoita"
 Most Popular Feed Empty: Tämän Invidious-instanssin Suosituimmat-syöte on tyhjä.
 Most Popular Load Error: "Suosituimmat-syötettä ei voitu ladata."
 Feed:
@@ -424,6 +431,8 @@ User Playlists:
     Create on YouTube: "Luo myös YouTubeen"
   YouTube Playlists Only Take YouTube Videos: YouTube-soittolistoihin voi tallentaa vain YouTube-videoita
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} on YouTube-soittolista, johon voi tallentaa vain YouTube-videoita"
+  No playlists yet: "Ei vielä soittolistoja."
+  Play all: "Toista kaikki"
 History:
   Empty Description: "Katsomasi videot näkyvät tässä."
   History Off: "Katseluhistoria on pois päältä"
@@ -467,6 +476,7 @@ History:
   Custom: Mukautettu
   History Older Than Days Removed: Yli päivän vanha katseluhistoria on poistettu | Yli {days} päivää vanha katseluhistoria on poistettu
   Any Date: Mikä tahansa päivä
+  Remove from history: "Poista {title} historiasta"
 Settings:
   Restart Required: 'Uudelleenkäynnistys vaaditaan'
   Experimental Badge: Kokeellinen
@@ -848,6 +858,10 @@ Settings:
       Content Language: Sisällön kieli
       App Language: Sovelluksen kieli
     Platforms You Use: Käyttämäsi alustat
+    "Could not load Invidious instances: {error}": "Julkisia Invidious-instansseja ei voitu ladata: {error}"
+    Invidious instance list not loaded: "Julkisten Invidious-instanssien luetteloa ei ole ladattu. Kirjoita sen sijaan instanssin osoite."
+    Loading Invidious instances: "Ladataan julkisia Invidious-instansseja"
+    No public Invidious instances: "Käyttökelpoisia julkisia Invidious-instansseja ei ollut luettelossa. Kirjoita sen sijaan instanssin osoite."
   Context Menu Search Settings:
     Context Menu Search Settings: "Hae valitulla tekstillä"
     Description: Valitse hakukoneet, jotka näkyvät, kun napsautat valittua tekstiä hiiren kakkospainikkeella. Haut avautuvat oletusselaimessasi.
@@ -2172,6 +2186,7 @@ Settings:
     Data Settings:
       Export backup: "siirto uuteen laitteeseen, varmuuskopio, tallenna tiedot"
   Turn On Above: Voit muuttaa tätä, kun otat yllä asetuksen ”{setting}” käyttöön.
+  Settings panels: "Asetuspaneelit"
 Tutorial:
   Skip: Ohita
   Next: Seuraava
@@ -2219,6 +2234,9 @@ About:
   Matrix: Matrix
   Email: Sähköposti
   Show tutorial: Näytä opastus
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Pidä tiedot erillään"
   Keep Data Separate Tooltip: "Antaa tälle profiilille omat tilaukset, katseluhistorian, soittolistat, hakuhistorian, katselutilastot ja jonon. Muut profiilisi eivät näe niitä, eikä tämä profiili näe niiden tietoja. Tätä ei voi muuttaa profiilin luomisen jälkeen."
@@ -2260,6 +2278,12 @@ Profile:
   Use Shared Settings: "Käytä jaettuja asetuksia"
   Use Shared Settings Warning: "{profile} käyttää taas jaettuja asetuksiasi, ja sille muuttamasi asetukset poistetaan."
   Profile Could Not Be Saved: "Profiilia ei voitu tallentaa"
+  Background: "Tausta: {color}"
+  Main suffix: " (pää)"
+  Name: "Nimi: {name}"
+  No profiles: "Ei profiileja"
+  Search subscriptions: "Hae tilauksia"
+  Text: "Teksti: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Tilauksen asetukset (tilattu profiileissa {profiles})'
   Hide Watched: Piilota katsotut
@@ -2304,6 +2328,7 @@ Channel:
     Sort Types:
       Most Videos: Eniten videoita
       Fewest Videos: Vähiten videoita
+  Channel tabs: "Kanavan välilehdet"
 Video:
   History could not be updated: "Historiaasi ei voitu päivittää."
   Stream Uptime: Lähetysaika
@@ -2711,6 +2736,9 @@ Video:
   Translate Chat Message: "Käännä viesti"
   Show Original Chat Message: "Näytä alkuperäinen viesti"
   Translating Chat Message: "Käännetään viestiä"
+  Live Badge: "LIVE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "TULOSSA"
 Playlist:
   Jump to Current Video: "Siirry nykyiseen videoon"
   Sort Loading Progress: "Ladataan videoita lajittelua varten: {loaded}/{total}"
@@ -3430,6 +3458,7 @@ Channels:
     Last Upload Newest: Viimeisin lataus (uusin)
     Last Upload Oldest: Viimeisin lataus (vanhin)
     Recently Added: Viimeksi lisätyt
+  No subscribed channels yet: "Ei vielä tilattuja kanavia."
 Search Bar:
   Use Suggestion: Käytä ehdotusta
   Open Search Container: Avaa hakukenttä
@@ -3864,6 +3893,8 @@ Removed Videos:
     Private: "{channel} muutti videon yksityiseksi"
     Unlisted: "{channel} muutti videon listaamattomaksi"
     Unavailable: Kanavan {channel} video ei ole enää saatavilla
+  Any time: "Milloin tahansa"
+  Last year: "Viime vuosi"
 Twitch Account:
   Message Unconfirmed: "Twitch ei vahvistanut viestiä, joten sitä ei ehkä lähetetty."
   Send a Message: Lähetä viesti käyttäjänä {name}
@@ -4009,3 +4040,21 @@ Restart Confirmation:
   Message: 'Lataus on vielä käynnissä. Käynnistetäänkö OpenTubeX silti uudelleen? | Käynnissä olevia latauksia: {count}. Käynnistetäänkö OpenTubeX silti uudelleen?'
 Video Hidden: Video piilotettu hausta ja suosituksista
 Video Unhidden: Video näkyy taas haussa ja suosituksissa
+Search: "Hae"
+Player:
+  Idle: "Tyhjäkäynti"
+  Loading: "Ladataan"
+  Playing: "Toistetaan"
+  Paused: "Tauotettu"
+  Buffering: "Puskuroi"
+  Ended: "Päättynyt"
+  Previous: "Edellinen"
+  Pause: "Tauko"
+  Play: "Toista"
+  Next: "Seuraava"
+  Seek: "Hae"
+  Quality: "Laatu"
+  Auto quality: "Automaattinen"
+  Captions: "Tekstitys"
+  Captions off: "Pois"
+  Skip segment: "Ohita {category}"

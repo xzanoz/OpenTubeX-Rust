@@ -26,15 +26,13 @@
 //!   `preserve_order` feature is enabled); `find_serialized` returns the
 //!   stored text verbatim either way.
 //!
-//! Coordinator wiring this module needs, outside this file:
-//! - `pub mod crud;` and `pub mod query;` in `lib.rs`, plus a
-//!   `serde_json` dependency in `Cargo.toml`.
-//! - One new `DocStore` primitive in `lib.rs`, since `conn` is private
-//!   and every operation here scans: `pub fn all_docs(&self) ->
-//!   Result<Vec<(DocId, Doc)>>`, i.e. `SELECT id, data, has_children
-//!   FROM docs`, mapping a text id to `DocId::Text` and an integer or
-//!   real id to `DocId::Number`. Everything below is written against
-//!   that signature plus the existing `upsert` / `get` / `remove`.
+//! Rust-only hardening the source does not have: a document over
+//! [`MAX_DOCUMENT_SIZE`] serialized bytes, a batch over
+//! [`MAX_DOCUMENTS_PER_BATCH`], or a write that would take the store
+//! over [`MAX_DOCUMENTS`] documents is refused before anything is
+//! written, so one giant or runaway import cannot fill the disk or
+//! wipe a store through `replace_all`. `replace_all` (the backup
+//! restore path) may still restore up to [`MAX_DOCUMENTS`] at once.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -81,6 +79,31 @@ impl From<serde_json::Error> for CrudError {
 }
 
 pub type CrudResult<T> = std::result::Result<T, CrudError>;
+
+/// Largest serialized document accepted, in bytes. Real documents
+/// (a history entry, a playlist without its child videos, the
+/// settings object) are kilobytes; 16 MiB leaves wide headroom while
+/// refusing a document that would bloat every full-store scan.
+pub const MAX_DOCUMENT_SIZE: usize = 16 * 1024 * 1024;
+/// Most documents one `insert_many` call accepts.
+pub const MAX_DOCUMENTS_PER_BATCH: usize = 100_000;
+/// Most documents one datastore holds. `insert_many` refuses a batch
+/// that would cross it; `replace_all` refuses a larger replacement.
+pub const MAX_DOCUMENTS: usize = 1_000_000;
+
+fn check_count(incoming: usize, existing: usize, max_batch: usize) -> CrudResult<()> {
+    if incoming > max_batch {
+        return Err(invalid(&format!(
+            "too many documents in one batch: {incoming} over the limit of {max_batch}"
+        )));
+    }
+    if existing.saturating_add(incoming) > MAX_DOCUMENTS {
+        return Err(invalid(&format!(
+            "datastore document limit of {MAX_DOCUMENTS} would be exceeded"
+        )));
+    }
+    Ok(())
+}
 
 fn invalid(message: &str) -> CrudError {
     CrudError::Invalid(message.to_owned())
@@ -151,10 +174,18 @@ fn prepare_insert(doc: &Value) -> CrudResult<(DocId, Value)> {
 }
 
 fn stored_doc(doc: &Value, has_children: bool) -> CrudResult<Doc> {
-    Ok(Doc {
-        data: serde_json::to_string(doc)?,
-        has_children,
-    })
+    stored_doc_with_limit(doc, has_children, MAX_DOCUMENT_SIZE)
+}
+
+fn stored_doc_with_limit(doc: &Value, has_children: bool, max_size: usize) -> CrudResult<Doc> {
+    let data = serde_json::to_string(doc)?;
+    if data.len() > max_size {
+        return Err(invalid(&format!(
+            "document of {} bytes exceeds the limit of {max_size} bytes",
+            data.len()
+        )));
+    }
+    Ok(Doc { data, has_children })
 }
 
 /// Every stored document parsed, with its key and `has_children` flag,
@@ -179,18 +210,26 @@ impl DocStore {
     /// is validated and checked for duplicates, within the batch and
     /// against the store, before any of them is written.
     pub fn insert_many(&self, docs: &[Value]) -> CrudResult<Vec<Value>> {
+        check_count(
+            docs.len(),
+            usize::try_from(self.count()?).unwrap_or(usize::MAX),
+            MAX_DOCUMENTS_PER_BATCH,
+        )?;
         let mut prepared = Vec::with_capacity(docs.len());
         for doc in docs {
             let (id, doc) = prepare_insert(doc)?;
-            if prepared.iter().any(|(seen, _)| *seen == id) || self.get(&id)?.is_some() {
+            if prepared.iter().any(|(seen, _, _)| *seen == id) || self.get(&id)?.is_some() {
                 return Err(unique_violation(&id));
             }
-            prepared.push((id, doc));
+            // Serialize (and size-check) before any write, so a giant
+            // document late in the batch writes nothing.
+            let stored = stored_doc(&doc, false)?;
+            prepared.push((id, doc, stored));
         }
-        for (id, doc) in &prepared {
-            self.upsert(id, &stored_doc(doc, false)?)?;
+        for (id, _, stored) in &prepared {
+            self.upsert(id, stored)?;
         }
-        Ok(prepared.into_iter().map(|(_, doc)| doc).collect())
+        Ok(prepared.into_iter().map(|(_, doc, _)| doc).collect())
     }
 
     /// Every document matching `query`, in storage order, like
@@ -239,9 +278,15 @@ impl DocStore {
                 break;
             }
         }
-        let affected = modifications.len();
+        // Serialize (and size-check) every modification before writing
+        // any, so an oversize result leaves all documents unchanged.
+        let mut writes = Vec::with_capacity(modifications.len());
         for (id, doc, has_children) in &modifications {
-            self.upsert(id, &stored_doc(doc, *has_children)?)?;
+            writes.push((id, stored_doc(doc, *has_children)?));
+        }
+        let affected = writes.len();
+        for (id, stored) in &writes {
+            self.upsert(id, stored)?;
         }
         Ok(affected)
     }
@@ -272,19 +317,24 @@ impl DocStore {
     /// invalid replacement (non-object, bad or duplicate `_id`) leaves
     /// the stored documents unchanged.
     pub fn replace_all(&mut self, docs: &[Value]) -> CrudResult<()> {
+        // A restore may replace the whole store, so the batch cap here
+        // is the datastore cap itself.
+        check_count(docs.len(), 0, MAX_DOCUMENTS)?;
         let mut prepared = Vec::with_capacity(docs.len());
         for doc in docs {
             let (id, doc) = prepare_insert(doc)?;
             if prepared.iter().any(|(seen, _)| *seen == id) {
                 return Err(unique_violation(&id));
             }
-            prepared.push((id, doc));
+            // Serialize (and size-check) before deleting anything, so
+            // a giant replacement cannot wipe the stored documents.
+            prepared.push((id, stored_doc(&doc, false)?));
         }
         for (id, _) in self.all_docs()? {
             self.remove(&id)?;
         }
-        for (id, doc) in &prepared {
-            self.upsert(id, &stored_doc(doc, false)?)?;
+        for (id, stored) in &prepared {
+            self.upsert(id, stored)?;
         }
         Ok(())
     }
@@ -406,5 +456,76 @@ mod tests {
         assert_eq!(serialized.len(), 2);
         assert!(serialized.iter().any(|text| text.contains("\"_id\":\"x\"")));
         assert!(serialized.iter().any(|text| text.contains("\"_id\":7")));
+    }
+
+    #[test]
+    fn document_size_limit_boundary() {
+        // Serialized form of {"_id":"a","v":"..."}: 18 bytes of framing.
+        let doc = json!({"_id": "a", "v": "x".repeat(82)});
+        assert_eq!(serde_json::to_string(&doc).unwrap().len(), 100);
+        assert!(stored_doc_with_limit(&doc, false, 100).is_ok());
+        match stored_doc_with_limit(&doc, false, 99) {
+            Err(CrudError::Invalid(message)) => {
+                assert!(message.contains("100 bytes"), "{message}");
+                assert!(message.contains("99"), "{message}");
+            }
+            other => panic!("oversize document must be refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn giant_document_is_refused_and_writes_nothing() {
+        let mut store = store();
+        store.insert(&json!({"_id": "keep", "n": 1})).unwrap();
+        let giant = json!({"_id": "big", "v": "x".repeat(MAX_DOCUMENT_SIZE)});
+
+        assert!(matches!(store.insert(&giant), Err(CrudError::Invalid(_))));
+        // A giant late in a batch: the valid head is not written either.
+        assert!(store
+            .insert_many(&[json!({"_id": "head"}), giant.clone()])
+            .is_err());
+        assert!(store.find_one(&json!({"_id": "head"})).unwrap().is_none());
+        // A giant replacement does not wipe the stored documents.
+        assert!(store.replace_all(&[giant]).is_err());
+        assert_eq!(
+            store.find_one(&json!({"_id": "keep"})).unwrap().unwrap()["n"],
+            1
+        );
+        // An update growing a document past the limit changes nothing.
+        let grow = json!({"$set": {"v": "x".repeat(MAX_DOCUMENT_SIZE)}});
+        assert!(store.update(&json!({"_id": "keep"}), &grow, false).is_err());
+        assert!(store
+            .find_one(&json!({"_id": "keep"}))
+            .unwrap()
+            .unwrap()
+            .get("v")
+            .is_none());
+        assert_eq!(store.count().unwrap(), 1);
+    }
+
+    #[test]
+    fn document_count_limits() {
+        assert!(check_count(MAX_DOCUMENTS_PER_BATCH, 0, MAX_DOCUMENTS_PER_BATCH).is_ok());
+        assert!(check_count(MAX_DOCUMENTS_PER_BATCH + 1, 0, MAX_DOCUMENTS_PER_BATCH).is_err());
+        // Exactly at the datastore cap is allowed, one over is not.
+        assert!(check_count(1, MAX_DOCUMENTS - 1, MAX_DOCUMENTS_PER_BATCH).is_ok());
+        assert!(check_count(1, MAX_DOCUMENTS, MAX_DOCUMENTS_PER_BATCH).is_err());
+        assert!(check_count(0, MAX_DOCUMENTS, MAX_DOCUMENTS_PER_BATCH).is_ok());
+        // replace_all may restore up to the datastore cap in one call.
+        assert!(check_count(MAX_DOCUMENTS, 0, MAX_DOCUMENTS).is_ok());
+        assert!(check_count(MAX_DOCUMENTS + 1, 0, MAX_DOCUMENTS).is_err());
+
+        // An over-limit batch is refused before any document is read.
+        let store = store();
+        let batch: Vec<Value> = (0..=MAX_DOCUMENTS_PER_BATCH)
+            .map(|i| json!({"_id": i}))
+            .collect();
+        assert!(matches!(
+            store.insert_many(&batch),
+            Err(CrudError::Invalid(_))
+        ));
+        assert_eq!(store.count().unwrap(), 0);
+        // Empty batches stay valid no-ops.
+        assert!(store.insert_many(&[]).unwrap().is_empty());
     }
 }

@@ -10,6 +10,10 @@ Global:
   Auto: Automatycznie
   'Off': Wyłączone
   None: Brak
+  Loading: "Ładowanie…"
+  Retry: "Spróbuj ponownie"
+  Unknown date: "Nieznana data"
+  Yesterday: "Wczoraj"
 Search Listing:
   Label:
     Members Only: Tylko dla wspierających
@@ -197,6 +201,7 @@ Trending:
   Music: Muzyka
   Load Error: Nie udało się wczytać popularnych treści.
   Unsupported Backend: Popularne treści wymagają lokalnego API. Wybierz lokalne API lub włącz zapasowy backend.
+  No trending videos: "Brak popularnych filmów"
 Most Popular Feed Empty: Kanał „Najpopularniejsze” tej instancji Invidious jest pusty.
 Most Popular Load Error: "Nie udało się wczytać kanału „Najpopularniejsze”."
 User Playlists:
@@ -257,6 +262,8 @@ User Playlists:
     Checking {playlistName} for unavailable videos: 'Sprawdzanie niedostępnych filmów w {playlistName} ({checked}/{total})'
   YouTube Playlists Only Take YouTube Videos: Playlisty YouTube przyjmują tylko filmy z YouTube
   Only YouTube Videos Can Be Saved In {playlistName}: "{playlistName} to playlista YouTube, która przyjmuje tylko filmy z YouTube"
+  No playlists yet: "Brak playlist."
+  Play all: "Odtwórz wszystko"
 Settings:
   Restart Required: 'Wymagane ponowne uruchomienie'
   Experimental Badge: Eksperymentalne
@@ -580,6 +587,10 @@ Settings:
       All Languages: Wszystkie języki
       Readable Languages: Języki, które rozumiesz
     Platforms You Use: Używane platformy
+    "Could not load Invidious instances: {error}": "Nie udało się wczytać publicznych instancji Invidious: {error}"
+    Invidious instance list not loaded: "Lista publicznych instancji Invidious nie jest wczytana. Wpisz adres instancji."
+    Loading Invidious instances: "Wczytywanie publicznych instancji Invidious"
+    No public Invidious instances: "Na liście nie ma użytecznych publicznych instancji Invidious. Wpisz adres instancji."
   Context Menu Search Settings:
     Rename Engine: Zmień nazwę wyszukiwarki {engine}
     Edit Engine URL: Edytuj adres URL wyszukiwania wyszukiwarki {engine}
@@ -1603,6 +1614,7 @@ Settings:
   Return YouTube Dislike Settings:
     Enable Return YouTube Dislike Description: "Pokazuje szacowaną liczbę łapek w dół z projektu Return YouTube Dislike."
   Turn On Above: Aby to zmienić, włącz powyżej „{setting}”.
+  Settings panels: "Panele ustawień"
 Tutorial:
   Skip: Pomiń
   Next: Dalej
@@ -1649,6 +1661,9 @@ About:
   Commit: Commit
   Matrix: Matrix
   Show tutorial: Pokaż samouczek
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Profile:
   Keep Data Separate: "Przechowuj dane osobno"
   Keep Data Separate Tooltip: "Daje temu profilowi własne subskrypcje, historię oglądania, playlisty, historię wyszukiwania, statystyki oglądania i kolejkę. Twoje pozostałe profile ich nie widzą, a ten profil nie widzi ich danych. Nie można tego zmienić po utworzeniu profilu."
@@ -1690,6 +1705,12 @@ Profile:
   Use Shared Settings: "Użyj wspólnych ustawień"
   Use Shared Settings Warning: "{profile} będzie znowu używać wspólnych ustawień, a ustawienia zmienione dla niego zostaną usunięte."
   Profile Could Not Be Saved: "Nie udało się zapisać profilu"
+  Background: "Tło: {color}"
+  Main suffix: " (główny)"
+  Name: "Nazwa: {name}"
+  No profiles: "Brak profili"
+  Search subscriptions: "Szukaj subskrypcji"
+  Text: "Tekst: {color}"
 Channel:
   Subscription settings subscribed elsewhere: 'Ustawienia subskrypcji (subskrybowano w {profiles})'
   Hide Watched: Ukryj obejrzane
@@ -1731,6 +1752,7 @@ Channel:
     Sort Types:
       Most Videos: Najwięcej filmów
       Fewest Videos: Najmniej filmów
+  Channel tabs: "Karty kanału"
 Video:
   History could not be updated: "Nie udało się zaktualizować historii."
   Stream Uptime: Czas transmisji
@@ -2011,6 +2033,9 @@ Video:
   Transcript:
     Not Translated: "Przetłumaczenie tej transkrypcji wymaga pobrania modelu językowego."
     Translate: "Przetłumacz"
+  Live Badge: "NA ŻYWO"
+  Short Badge: "SHORT"
+  Upcoming Badge: "WKRÓTCE"
 Change Format:
   yt-dlp Error Template: "yt-dlp nie mógł dostarczyć strumieni: {error}"
   Local Video File: Lokalny plik filmu
@@ -2575,6 +2600,7 @@ Channels:
     Last Upload Newest: Ostatnio przesłany film (najnowsze)
     Last Upload Oldest: Ostatnio przesłany film (najstarsze)
     Recently Added: Ostatnio dodane
+  No subscribed channels yet: "Brak subskrybowanych kanałów."
 
 Share:
   Shared YouTube Link: "Udostępniony link YouTube"
@@ -2660,6 +2686,7 @@ History:
   Repair: "Napraw historię"
   Repair Progress: "Sprawdzono {checked}/{total} · Naprawiono {repaired} · Błędy {failed}"
   Any Date: Dowolna data
+  Remove from history: "Usuń {title} z historii"
 
 Tray:
   Hide All Windows: "Ukryj wszystkie okna"
@@ -2718,6 +2745,8 @@ Stats:
   Show fewer: Pokaż mniej
   Group totals overlap: Kanały mogą należeć do kilku grup, więc suma czasu grup może przekroczyć całkowity czas oglądania.
   Unattributed time: 'Bez znanego kanału: {duration}, np. czas oglądania sprzed rozpoczęcia zapisywania kanałów.'
+  Breakdown Title: "Zestawienie"
+  Range: "Zakres"
 
 Form Inputs:
   Browse: "Przeglądaj"
@@ -3116,6 +3145,8 @@ Removed Videos:
     Private: Kanał {channel} ustawił film jako prywatny
     Unlisted: Kanał {channel} ustawił film jako niepubliczny
     Unavailable: Film z kanału {channel} nie jest już dostępny
+  Any time: "Dowolny czas"
+  Last year: "Zeszły rok"
 Twitch Account:
   Message Unconfirmed: "Twitch nie potwierdził wiadomości, więc mogła nie zostać wysłana."
   Send a Message: Wyślij wiadomość jako {name}
@@ -3253,3 +3284,21 @@ Restart Confirmation:
   Message: 'Pobieranie wciąż trwa. Mimo to uruchomić ponownie OpenTubeX? | Trwające pobierania: {count}. Mimo to uruchomić ponownie OpenTubeX? | Trwające pobierania: {count}. Mimo to uruchomić ponownie OpenTubeX?'
 Video Hidden: Film ukryty w wyszukiwaniu i rekomendacjach
 Video Unhidden: Film ponownie widoczny w wyszukiwaniu i rekomendacjach
+Search: "Szukaj"
+Player:
+  Idle: "Bezczynny"
+  Loading: "Ładowanie"
+  Playing: "Odtwarzanie"
+  Paused: "Wstrzymano"
+  Buffering: "Buforowanie"
+  Ended: "Zakończono"
+  Previous: "Poprzedni"
+  Pause: "Wstrzymaj"
+  Play: "Odtwórz"
+  Next: "Następny"
+  Seek: "Szukaj"
+  Quality: "Jakość"
+  Auto quality: "Automatyczna"
+  Captions: "Napisy"
+  Captions off: "Wył."
+  Skip segment: "Pomiń {category}"

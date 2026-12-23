@@ -31,10 +31,15 @@
 //! Two Vue routes collapse in `parse_route`: `/settings`, `/about`,
 //! and `/downloads` all parse as [`Route::RedirectRoot`] because the
 //! Vue main window redirects them to `/`. This shell renders the
-//! settings and about screens itself, so `RedirectRoot` shows
-//! Settings and `#/about` is kept as its own destination before
-//! parsing; `#/downloads` therefore also lands on Settings until a
-//! downloads destination exists.
+//! settings, about, and downloads screens itself, so `RedirectRoot`
+//! shows Settings and `#/about` / `#/downloads` are kept as their
+//! own destinations before parsing. Downloads reads the shell's
+//! `ytDlpDownloads` map from the settings carrier; its bulk and row
+//! actions stay disabled until the shell supplies the native
+//! download engine. The watch screen shows the cast menu when the
+//! `castProtocols` setting enables a protocol; receiver discovery
+//! and sessions are likewise shell work, so its choices stay
+//! disabled until the shell supplies them.
 
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -50,10 +55,11 @@ use crate::data::{
     merge_page_items, next_page_url, page_items, paged_route_url, parse_route, AppData, Route,
 };
 use crate::screens::extra::{
-    channel_search_results_from_value, community_page_from_value, date_key, normalize_hashtag,
-    normalize_timestamp_notes, stats_from_value, videos_from_value, About, AboutInfo,
-    ChannelCommunity, ChannelSearchPanel, ChannelSearchResult, Hashtag, HashtagInfo, Popular, Post,
-    PostInfo, PostStatus, RemovedVideos, Stats, TimestampNotes, Trending,
+    cast_protocols, channel_search_results_from_value, community_page_from_value, date_key,
+    downloads_from_value, normalize_hashtag, normalize_timestamp_notes, stats_from_value,
+    videos_from_value, About, AboutInfo, CastMenu, CastProtocolState, ChannelCommunity,
+    ChannelSearchPanel, ChannelSearchResult, Download, Downloads, Hashtag, HashtagInfo, Popular,
+    Post, PostInfo, PostStatus, RemovedVideos, Stats, TimestampNotes, Trending,
 };
 use crate::screens::home::{FeedStatus, Home, Subscriptions};
 use crate::screens::library::{History, SubscribedChannels, UserPlaylists};
@@ -78,6 +84,7 @@ pub enum Screen {
     UserPlaylists,
     Stats,
     Notes,
+    Downloads,
     Settings,
     About,
     Search,
@@ -90,12 +97,14 @@ pub enum Screen {
     Unsupported,
 }
 
-/// Where the shell currently is: a parsed route, the about screen,
-/// or a hash no route matches (shown as unsupported, not hidden).
+/// Where the shell currently is: a parsed route, the about or
+/// downloads screen, or a hash no route matches (shown as
+/// unsupported, not hidden).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Destination {
     Route(Route),
     About,
+    Downloads,
     Unknown(String),
 }
 
@@ -132,6 +141,7 @@ pub fn screen_for_destination(destination: &Destination) -> Screen {
     match destination {
         Destination::Route(route) => screen_for_route(route),
         Destination::About => Screen::About,
+        Destination::Downloads => Screen::Downloads,
         Destination::Unknown(_) => Screen::Unsupported,
     }
 }
@@ -148,18 +158,22 @@ pub const NAV_ITEMS: &[(&str, Destination)] = &[
     ("Playlists", Destination::Route(Route::UserPlaylists)),
     ("Stats", Destination::Route(Route::Stats)),
     ("Notes", Destination::Route(Route::Notes)),
+    ("Downloads", Destination::Downloads),
     ("Settings", Destination::Route(Route::RedirectRoot)),
     ("About", Destination::About),
 ];
 
 /// Destination for a `location.hash` value (`#/watch/abc`, ``).
-/// `#/about` stays distinct from the other `RedirectRoot` paths;
-/// an unmatched hash is kept as [`Destination::Unknown`].
+/// `#/about` and `#/downloads` stay distinct from the other
+/// `RedirectRoot` paths; an unmatched hash is kept as
+/// [`Destination::Unknown`].
 pub fn destination_from_hash(hash: &str) -> Destination {
     let path = hash.strip_prefix('#').unwrap_or(hash);
     let path = path.split(['?', '&']).next().unwrap_or(path);
-    if path.trim_matches('/') == "about" {
-        return Destination::About;
+    match path.trim_matches('/') {
+        "about" => return Destination::About,
+        "downloads" => return Destination::Downloads,
+        _ => {}
     }
     match parse_route(hash) {
         Some(route) => Destination::Route(route),
@@ -174,6 +188,7 @@ pub fn hash_for_destination(destination: &Destination) -> String {
         Destination::Route(Route::RedirectRoot) => "#/settings".to_owned(),
         Destination::Route(route) => format!("#{}", route.to_path()),
         Destination::About => "#/about".to_owned(),
+        Destination::Downloads => "#/downloads".to_owned(),
         Destination::Unknown(hash) => hash.clone(),
     }
 }
@@ -212,6 +227,41 @@ fn stats_days(data: &AppData) -> Vec<crate::screens::extra::WatchDay> {
         }
     }
     stats_from_value(&Value::Object(doc))
+}
+
+/// Downloads from the shell's `ytDlpDownloads` store map, carried
+/// in the settings map until `AppData` grows its own field; absent
+/// (the web shell has no download engine) means the empty state.
+fn downloads_from_data(data: &AppData) -> Vec<Download> {
+    data.setting("ytDlpDownloads")
+        .map(downloads_from_value)
+        .unwrap_or_default()
+}
+
+/// Idle cast protocol states from the `castProtocols` setting
+/// (`googleCast` / `fcast` / `dlna`, Watch.vue's gate), in
+/// WatchCast order. No options: discovery is the shell's, so the
+/// menu shows the enabled protocols with refresh disabled.
+fn cast_states_from_data(data: &AppData) -> Vec<CastProtocolState> {
+    let enabled: Vec<&str> = data
+        .setting("castProtocols")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    cast_protocols(
+        enabled.contains(&"googleCast"),
+        enabled.contains(&"fcast"),
+        enabled.contains(&"dlna"),
+    )
+    .into_iter()
+    .map(|protocol| CastProtocolState {
+        protocol,
+        busy: false,
+        casting: false,
+        loading: false,
+        options: Vec::new(),
+    })
+    .collect()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1634,6 +1684,10 @@ fn render_destination(
             }/>
         }
         .into_any(),
+        Destination::Downloads => view! {
+            <Downloads downloads=downloads_from_data(&snapshot) now_ms=now_ms()/>
+        }
+        .into_any(),
         Destination::Unknown(hash) => view! {
             <section class="unsupported">
                 <h2>"Unsupported page"</h2>
@@ -2150,6 +2204,7 @@ fn render_destination(
                                 .into_any()
                             }
                         };
+                        let cast_states = cast_states_from_data(&snapshot);
                         view! {
                             <div>
                                 <WatchShell
@@ -2159,6 +2214,9 @@ fn render_destination(
                                         go.run(Route::Watch { id: item.video_id });
                                     })
                                 />
+                                {(!cast_states.is_empty()).then(|| {
+                                    view! { <CastMenu states=cast_states/> }
+                                })}
                                 <section class="comments">
                                     <h3>
                                         {crate::i18n::tr("Comments.Comments", "Comments")}
@@ -2252,7 +2310,7 @@ impl Destination {
     fn into_route(self) -> Route {
         match self {
             Destination::Route(route) => route,
-            Destination::About => Route::RedirectRoot,
+            Destination::About | Destination::Downloads => Route::RedirectRoot,
             Destination::Unknown(_) => Route::Default,
         }
     }
@@ -2396,14 +2454,17 @@ mod tests {
                 "Playlists",
                 "Stats",
                 "Notes",
+                "Downloads",
                 "Settings",
                 "About",
             ]
         );
         // Settings reaches its screen through RedirectRoot.
-        assert_eq!(NAV_ITEMS[9].1, Destination::Route(Route::RedirectRoot));
-        assert_eq!(screen_for_destination(&NAV_ITEMS[9].1), Screen::Settings);
-        assert_eq!(screen_for_destination(&NAV_ITEMS[10].1), Screen::About);
+        assert_eq!(NAV_ITEMS[9].1, Destination::Downloads);
+        assert_eq!(screen_for_destination(&NAV_ITEMS[9].1), Screen::Downloads);
+        assert_eq!(NAV_ITEMS[10].1, Destination::Route(Route::RedirectRoot));
+        assert_eq!(screen_for_destination(&NAV_ITEMS[10].1), Screen::Settings);
+        assert_eq!(screen_for_destination(&NAV_ITEMS[11].1), Screen::About);
     }
 
     #[test]
@@ -2453,6 +2514,8 @@ mod tests {
             Destination::Route(Route::RedirectRoot)
         );
         assert_eq!(destination_from_hash("#/about"), Destination::About);
+        assert_eq!(destination_from_hash("#/downloads"), Destination::Downloads);
+        assert_eq!(hash_for_destination(&Destination::Downloads), "#/downloads");
         assert_eq!(
             destination_from_hash("#/nope"),
             Destination::Unknown("#/nope".into())
@@ -2463,6 +2526,42 @@ mod tests {
             })),
             "#/search/a%20b"
         );
+    }
+
+    #[test]
+    fn downloads_and_cast_read_the_shell_carrier() {
+        let mut data = AppData::default();
+        assert!(downloads_from_data(&data).is_empty());
+        assert!(cast_states_from_data(&data).is_empty());
+        data.settings.insert(
+            "ytDlpDownloads".to_owned(),
+            json!({
+                "2": { "title": "Newer", "status": "completed" },
+                "1": { "title": "Older", "status": "downloading" }
+            }),
+        );
+        data.settings.insert(
+            "castProtocols".to_owned(),
+            json!(["dlna", "googleCast", "bogus"]),
+        );
+        let downloads = downloads_from_data(&data);
+        assert_eq!(
+            downloads.iter().map(|d| d.id).collect::<Vec<_>>(),
+            [2, 1],
+            "store map, newest id first, key as id"
+        );
+        let states = cast_states_from_data(&data);
+        assert_eq!(
+            states
+                .iter()
+                .map(|state| state.protocol.id())
+                .collect::<Vec<_>>(),
+            ["google", "dlna"],
+            "WatchCast order, unknown protocol ignored"
+        );
+        assert!(states
+            .iter()
+            .all(|state| !state.is_active() && !state.loading && state.options.is_empty()));
     }
 
     #[test]
