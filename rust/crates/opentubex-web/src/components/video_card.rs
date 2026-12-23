@@ -1,8 +1,12 @@
 //! Video card, port of the list/grid item in
 //! `src/renderer/components/FtListVideo/FtListVideo.vue` (thumbnail,
-//! duration overlay, title, channel, view count). Menus, hover
-//! preview, SponsorBlock and DeArrow stay out until their screens
-//! need them.
+//! duration overlay, title, channel with avatar, view count,
+//! published line). Menus, hover preview, SponsorBlock and DeArrow
+//! stay out until their screens need them. A thumbnail URL the
+//! document already carries wins over the synthesized ytimg one,
+//! like the Vue card preferring the API thumbnail; the synthesized
+//! `maxresdefault` falls back to `mqdefault` on error, the retry
+//! `FtRetryImage` performs for videos without a max-res image.
 //!
 //! The thumbnail and title are one real anchor to the hash route
 //! (`#/watch/<id>`), so keyboard focus/Enter, middle-click,
@@ -22,7 +26,7 @@ use crate::model::VideoItem;
 /// Hash-route href for a video, percent-encoded by [`Route`], or
 /// `None` when there is no id to open.
 pub fn watch_href(video_id: &str) -> Option<String> {
-    (!video_id.is_empty()).then(|| {
+    (!video_id.trim().is_empty()).then(|| {
         format!(
             "#{}",
             Route::Watch {
@@ -35,7 +39,7 @@ pub fn watch_href(video_id: &str) -> Option<String> {
 
 /// Hash-route href for a channel, or `None` without an author id.
 pub fn channel_href(author_id: &str) -> Option<String> {
-    (!author_id.is_empty()).then(|| {
+    (!author_id.trim().is_empty()).then(|| {
         format!(
             "#{}",
             Route::Channel {
@@ -120,6 +124,85 @@ pub fn thumbnail_url(video_id: &str, is_short: bool) -> String {
         "maxresdefault"
     };
     format!("https://i.ytimg.com/vi/{video_id}/{quality}.jpg")
+}
+
+/// Thumbnail the card actually loads: the document's own URL when
+/// it carries one (Invidious-proxied, external media, Shorts
+/// lockups), else the synthesized ytimg URL, else nothing.
+pub fn card_thumbnail_url(video: &VideoItem) -> Option<String> {
+    let provided = video.thumbnail_url.trim();
+    if !provided.is_empty() {
+        Some(provided.to_owned())
+    } else if !video.video_id.trim().is_empty() {
+        Some(thumbnail_url(&video.video_id, video.is_short))
+    } else {
+        None
+    }
+}
+
+/// Inline `onerror` swapping a missing `maxresdefault` for the
+/// `mqdefault` every video has, once. Only for plain YouTube IDs:
+/// anything else is not interpolated into script at all.
+pub fn thumbnail_fallback_onerror(video: &VideoItem) -> Option<String> {
+    let plain_id = !video.video_id.is_empty()
+        && video
+            .video_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    (plain_id && video.thumbnail_url.trim().is_empty() && !video.is_short).then(|| {
+        format!(
+            "this.onerror=null;this.src='https://i.ytimg.com/vi/{}/mqdefault.jpg'",
+            video.video_id
+        )
+    })
+}
+
+/// Published line under the title: the document's relative text
+/// as-is, else the UTC ISO date of `published_ms`. Live cards hide
+/// it (the Vue card shows the watching count instead); upcoming
+/// premieres keep their scheduled date.
+pub fn published_label(video: &VideoItem) -> Option<String> {
+    if video.is_live {
+        return None;
+    }
+    let text = video.published_text.trim();
+    if !text.is_empty() {
+        return Some(text.to_owned());
+    }
+    video
+        .published_ms
+        .filter(|ms| *ms > 0)
+        .map(|ms| iso_date(ms.div_euclid(86_400_000)))
+}
+
+/// ISO date for a day count since 1970-01-01 (civil-from-days,
+/// same algorithm as the library/home screens).
+fn iso_date(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// First record per video ID wins, like the keyed lists these
+/// feeds merge; ID-less cards are kept, they cannot collide.
+pub fn dedupe_videos(videos: Vec<VideoItem>) -> Vec<VideoItem> {
+    let mut seen = std::collections::HashSet::new();
+    videos
+        .into_iter()
+        .filter(|video| video.video_id.is_empty() || seen.insert(video.video_id.clone()))
+        .collect()
 }
 
 /// Overlay badge replacing or accompanying the duration, in the
@@ -210,23 +293,37 @@ pub fn VideoCard(
     let channel = channel_href(&video.author_id);
     let overlay = duration_overlay(&video);
     let views = view_count_label(&video);
+    let published = published_label(&video);
     // An empty title would leave the link without an accessible
     // name; the id is real data and identifies the target.
-    let title = if video.title.is_empty() {
+    let title = if video.title.trim().is_empty() {
         video.video_id.clone()
     } else {
         video.title.clone()
     };
-    let author = if video.author.is_empty() {
+    let author = if video.author.trim().is_empty() {
         video.author_id.clone()
     } else {
         video.author.clone()
     };
-    let thumbnail = (!video.video_id.is_empty()).then(|| {
+    let fallback = thumbnail_fallback_onerror(&video);
+    let thumbnail = card_thumbnail_url(&video).map(|src| {
         view! {
             <img
                 class="thumbnailImage"
-                src=thumbnail_url(&video.video_id, video.is_short)
+                src=src
+                alt=""
+                loading="lazy"
+                decoding="async"
+                onerror=fallback
+            />
+        }
+    });
+    let avatar = (!video.author_thumbnail_url.trim().is_empty()).then(|| {
+        view! {
+            <img
+                class="channelAvatar"
+                src=video.author_thumbnail_url.trim().to_owned()
                 alt=""
                 loading="lazy"
                 decoding="async"
@@ -241,7 +338,7 @@ pub fn VideoCard(
             })}
         </div>
         <div class="info">
-            <h3 class="h3Title">{title}</h3>
+            <h3 class="h3Title" dir="auto">{title}</h3>
         </div>
     };
     let head = match href {
@@ -264,9 +361,11 @@ pub fn VideoCard(
         }
         None => view! { <div class="ft-list-video ft-list-item">{head}</div> }.into_any(),
     };
-    let channel_line = (!author.is_empty()).then(|| match channel {
-        Some(href) => view! { <a class="channelName" href=href>{author}</a> }.into_any(),
-        None => view! { <p class="channelName">{author}</p> }.into_any(),
+    let channel_line = (!author.trim().is_empty()).then(|| match channel {
+        Some(href) => {
+            view! { <a class="channelName" dir="auto" href=href>{avatar}{author}</a> }.into_any()
+        }
+        None => view! { <p class="channelName" dir="auto">{avatar}{author}</p> }.into_any(),
     });
     view! {
         <article>
@@ -275,6 +374,9 @@ pub fn VideoCard(
                 {channel_line}
                 {views.map(|text| view! {
                     <p class="videoInfo"><span class="viewCount">{text}</span></p>
+                })}
+                {published.map(|text| view! {
+                    <p class="videoInfo"><span class="uploadedTime">{text}</span></p>
                 })}
             </div>
         </article>
@@ -286,6 +388,7 @@ pub fn VideoList(
     videos: Vec<VideoItem>,
     #[prop(optional)] on_open: Option<Callback<String>>,
 ) -> impl IntoView {
+    let videos = dedupe_videos(videos);
     let cards = match on_open {
         Some(on_open) => videos
             .into_iter()
@@ -369,6 +472,64 @@ mod tests {
             thumbnail_url("dQw4w9WgXcQ", true),
             "https://i.ytimg.com/vi/dQw4w9WgXcQ/oardefault.jpg"
         );
+    }
+
+    #[test]
+    fn card_thumbnail_prefers_the_documents_own_url() {
+        let mut item = video();
+        assert_eq!(
+            card_thumbnail_url(&item).as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg")
+        );
+        item.thumbnail_url = " https://example.test/thumb.jpg ".to_owned();
+        assert_eq!(
+            card_thumbnail_url(&item).as_deref(),
+            Some("https://example.test/thumb.jpg")
+        );
+        // No fallback script once a provided URL is in use, and
+        // never for an ID that would need escaping into script.
+        assert_eq!(thumbnail_fallback_onerror(&item), None);
+        item.thumbnail_url.clear();
+        assert!(thumbnail_fallback_onerror(&item)
+            .is_some_and(|script| script.contains("/mqdefault.jpg")));
+        item.video_id = "a'b".to_owned();
+        assert_eq!(thumbnail_fallback_onerror(&item), None);
+        item.video_id.clear();
+        assert_eq!(card_thumbnail_url(&item), None);
+        item.thumbnail_url = "https://example.test/only.jpg".to_owned();
+        assert_eq!(
+            card_thumbnail_url(&item).as_deref(),
+            Some("https://example.test/only.jpg")
+        );
+    }
+
+    #[test]
+    fn published_label_prefers_text_then_iso_date() {
+        let mut item = video();
+        assert_eq!(published_label(&item), None);
+        item.published_ms = Some(1_700_000_000_000);
+        assert_eq!(published_label(&item).as_deref(), Some("2023-11-14"));
+        item.published_text = " 3 days ago ".to_owned();
+        assert_eq!(published_label(&item).as_deref(), Some("3 days ago"));
+        item.is_live = true;
+        assert_eq!(published_label(&item), None);
+        item.is_live = false;
+        item.is_upcoming = true;
+        assert_eq!(published_label(&item).as_deref(), Some("3 days ago"));
+    }
+
+    #[test]
+    fn dedupe_keeps_first_and_idless_cards() {
+        let mut first = video();
+        first.title = "First".to_owned();
+        let mut dupe = video();
+        dupe.title = "Dupe".to_owned();
+        let idless = VideoItem::default();
+        let kept = dedupe_videos(vec![first, dupe, idless.clone(), idless]);
+        let titles: Vec<&str> = kept.iter().map(|v| v.title.as_str()).collect();
+        assert_eq!(titles, ["First", "", ""]);
+        assert_eq!(watch_href("  "), None);
+        assert_eq!(channel_href(" "), None);
     }
 
     #[test]

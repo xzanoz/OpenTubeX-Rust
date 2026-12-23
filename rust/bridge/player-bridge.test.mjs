@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url'
 import {
   BridgeError, OpenTubeXBridge, SABR_MANIFEST_MIME_TYPE, SabrManifestParser,
   attachPlayer, createExtractor, createPlayer, createSabrInitIndexResolver,
-  createSabrSchemePlugin,
+  createSabrSchemePlugin, parseSabrUmpResponse,
   discardAttestation, emitEvent, mintFromAttestation, mintPoToken, onEvent,
   poTokenValidForSecs, send, setupSabr
 } from './player-bridge.js'
@@ -322,6 +322,43 @@ function mockShaka({ loadError, attachError, engineError } = {}) {
     Player,
     polyfill: { installAll() {} },
     media: {
+      // Just enough of Shaka's media classes for the bridge's minimal
+      // SABR parser to build a manifest against; records what it was
+      // handed so tests assert the shapes, not real Shaka behavior.
+      PresentationTimeline: class {
+        constructor(start, delay, isStatic) {
+          Object.assign(this, { start, delay, isStatic, duration: null })
+        }
+        setStatic(value) { this.static = value }
+        setSegmentAvailabilityDuration(value) { this.availability = value }
+        lockStartTime() { this.locked = true }
+        setDuration(value) { this.duration = value }
+        getDuration() { return this.duration }
+      },
+      SegmentReference: class {
+        constructor(startTime, endTime, uris, startByte, endByte,
+          initSegmentReference, timestampOffset, appendStart, appendEnd) {
+          Object.assign(this, {
+            startTime, endTime, uris, startByte, endByte,
+            initSegmentReference, timestampOffset, appendStart, appendEnd
+          })
+        }
+        getUris() { return this.uris() }
+      },
+      InitSegmentReference: class {
+        constructor(uris, startByte, endByte, mediaQuality, drmInfo, initData) {
+          Object.assign(this, { uris, startByte, endByte, mediaQuality, drmInfo, initData })
+        }
+        getUris() { return this.uris() }
+      },
+      SegmentIndex: class {
+        constructor(references) { this.references = references }
+        get(index) { return this.references[index] }
+        release() { this.released = true }
+        static forSingleSegment(startTime, endTime, uris) {
+          return new this([{ startTime, endTime, getUris: () => uris }])
+        }
+      },
       ManifestParser: {
         registerParserByMime: (mime, factory) => calls.parsers.set(mime, factory),
         unregisterParserByMime: mime => {
@@ -1051,6 +1088,220 @@ test('loadSabr init/index: host callback, Rust documents, cleanup, honest errors
   })
   await rejectsWithCode(throwing.resolve(format), 'player/operation-failed')
   assert.equal(OpenTubeXBridge.createSabrInitIndexResolver, createSabrInitIndexResolver)
+})
+
+// Bridge-built SABR playback path, mock Shaka + mock UMP host hook
+// only: the minimal parser builds the VOD manifest (variants,
+// timeline, segment references) from plain manifest data, and the
+// scheme plugin extracts init/media segments from the raw UMP
+// response the hook returns, caching segments sent ahead. This does
+// not prove a real SABR session, Shaka decoding, or YouTube playback;
+// the UMP bytes are hand-built here with the same part/field numbers
+// the proven harness fetch measured.
+test('loadSabr minimal parser + UMP hook: manifest, extraction, cache, honest errors', async () => {
+  const protoVarint = (out, value) => {
+    let v = BigInt(value)
+    do {
+      let byte = Number(v & 0x7fn)
+      v >>= 7n
+      if (v) byte |= 0x80
+      out.push(byte)
+    } while (v)
+  }
+  const protoField = (out, number, value) => {
+    protoVarint(out, number << 3)
+    protoVarint(out, value)
+  }
+  const protoBytes = (out, number, bytes) => {
+    protoVarint(out, (number << 3) | 2)
+    protoVarint(out, bytes.length)
+    out.push(...bytes)
+  }
+  const umpVarint = value => value < 0x80 ? [value]
+    : [0x80 | (value & 0x3f), value >> 6]
+  const umpPart = (type, payload) =>
+    [...umpVarint(type), ...umpVarint(payload.length), ...payload]
+  // One complete segment as MEDIA_HEADER + MEDIA + MEDIA_END parts.
+  const umpSegment = (headerId, format, { isInit, sequence, data }) => {
+    const formatId = []
+    protoField(formatId, 1, format.itag)
+    protoField(formatId, 2, Number(format.lastModified))
+    if (format.xtags) protoBytes(formatId, 3, [...new TextEncoder().encode(format.xtags)])
+    const header = []
+    protoField(header, 1, headerId)
+    if (isInit) protoField(header, 8, 1)
+    if (sequence != null) protoField(header, 9, sequence)
+    if (!isInit) {
+      protoField(header, 11, (sequence - 1) * 6000)
+      protoField(header, 12, 6000)
+    }
+    protoBytes(header, 13, formatId)
+    protoField(header, 14, data.length)
+    return [
+      ...umpPart(20, header),
+      ...umpPart(21, [...umpVarint(headerId), ...data]),
+      ...umpPart(22, umpVarint(headerId))
+    ]
+  }
+
+  const audio = {
+    itag: 140, lastModified: '1700000000000', mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+    bitrate: 128000, language: 'en', isOriginal: true,
+    initRange: { start: 0, end: 3 }, indexRange: { start: 4, end: 5 }
+  }
+  const video = {
+    itag: 248, lastModified: '1700000000000', mimeType: 'video/webm; codecs="vp9"',
+    bitrate: 2500000, width: 1920, height: 1080, frameRate: 30,
+    initRange: { start: 0, end: 3 }, indexRange: { start: 4, end: 5 }
+  }
+  const manifest = {
+    scheme: 'sabr0', duration: 12, segmentDurationSec: 6,
+    formats: [audio, video],
+    captions: [{
+      id: 'cap1', url: 'https://example.invalid/cap.vtt',
+      mimeType: 'text/vtt', label: 'English', language: 'en'
+    }]
+  }
+  const sabrData = {
+    scheme: 'sabr0', url: 'https://example.invalid/sabr?cpn=mock-cpn',
+    poToken: 'mock-token', ustreamerConfig: 'mock-ustreamer-config'
+  }
+  const umpRequests = []
+  await withMockPlayer({}, async ({ player, calls }) => {
+    await player.loadSabr(manifest, { sabrData })
+    const parser = calls.parsers.get(SABR_MANIFEST_MIME_TYPE)()
+    parser.configure({})
+    let filtered = null
+    const built = await parser.start(
+      `data:${SABR_MANIFEST_MIME_TYPE},${encodeURIComponent(JSON.stringify(manifest))}`,
+      { filter: async m => { filtered = m } })
+    assert.equal(filtered, built)
+    assert.equal(built.type, 'SABR')
+    assert.equal(built.presentationTimeline.duration, 12)
+    assert.equal(built.presentationTimeline.static, true)
+    assert.equal(built.variants.length, 1)
+    assert.equal(built.variants[0].bandwidth, 2628000)
+    assert.equal(built.variants[0].audio.codecs, 'mp4a.40.2')
+    assert.equal(built.variants[0].video.codecs, 'vp9')
+    assert.equal(built.textStreams.length, 1)
+    const videoStream = built.variants[0].video
+    await videoStream.createSegmentIndex()
+    const references = videoStream.segmentIndex.references
+    assert.deepEqual(references.map(r => [r.startTime, r.endTime]), [[0, 6], [6, 12]])
+    assert.ok(references[0].getUris()[0].includes('formatId=248-1700000000000-'))
+    assert.ok(references[0].getUris()[0].includes('&sq=1&startTimeMs=0'))
+    assert.ok(references[0].getUris()[0].includes('&resolution=1080'))
+    assert.ok(references[1].getUris()[0].includes('&sq=2&startTimeMs=6000'))
+    // No init/index source: init data is not invented, Shaka asks the
+    // scheme plugin for &init instead.
+    assert.equal(references[0].initSegmentReference.initData, null)
+    assert.ok(references[0].initSegmentReference.getUris()[0].endsWith('&init'))
+    await parser.stop()
+
+    const plugin = calls.schemes.get('sabr0')
+    const init = await plugin(references[0].initSegmentReference.getUris()[0], {}, 1).promise
+    assert.deepEqual([...new Uint8Array(init.data)], [10, 11, 12])
+    assert.equal(umpRequests.at(-1).isInit, true)
+    assert.deepEqual(umpRequests.at(-1).format,
+      { itag: 248, lastModified: '1700000000000', xtags: '' })
+    const first = await plugin(references[0].getUris()[0], {}, 1).promise
+    assert.deepEqual([...new Uint8Array(first.data)], [21])
+    assert.equal(first.fromCache, false)
+    // Sequence 2 arrived ahead in the same UMP response: cached, so
+    // the host hook is not called again for it.
+    const hookCalls = umpRequests.length
+    const second = await plugin(references[1].getUris()[0], {}, 1).promise
+    assert.deepEqual([...new Uint8Array(second.data)], [22])
+    assert.equal(second.fromCache, true)
+    assert.equal(umpRequests.length, hookCalls)
+    // Cleanup drops the sent-ahead cache.
+    await player.unload()
+    await plugin(references[1].getUris()[0], {}, 1).promise
+    assert.equal(umpRequests.length, hookCalls + 1)
+    await player.destroy()
+  }, {
+    sabrUmpRequest: async request => {
+      umpRequests.push(request)
+      const format = request.format.itag === 140 ? audio : video
+      if (request.isInit) {
+        return new Uint8Array(umpSegment(1, format,
+          { isInit: true, data: [10, 11, 12] }))
+      }
+      const sequence = request.sequenceNumber
+      return {
+        data: new Uint8Array([
+          ...umpSegment(1, format, { sequence, data: [20 + sequence] }),
+          // The server sends the next segment ahead in the same answer.
+          ...umpSegment(2, format, { sequence: sequence + 1, data: [21 + sequence] })
+        ])
+      }
+    }
+  })
+
+  // Explicit segment references win over the duration estimate, and
+  // what the bridge cannot build rejects sabr-unsupported by name.
+  const { shaka, calls } = mockShaka()
+  const explicit = {
+    ...manifest, segmentDurationSec: undefined,
+    formats: [audio, video].map(format => ({
+      ...format,
+      segments: [{ startTime: 0, endTime: 12, sequenceNumber: 7, startTimeMs: 0 }]
+    }))
+  }
+  const hosted = setupSabr(shaka, sabrData, { manifestData: explicit })
+  const parser = calls.parsers.get(SABR_MANIFEST_MIME_TYPE)()
+  parser.configure({})
+  const built = await parser.start('data:application/sabr+json,%7B%7D', {})
+  await built.variants[0].video.createSegmentIndex()
+  assert.ok(built.variants[0].video.segmentIndex.references[0]
+    .getUris()[0].includes('&sq=7'))
+  hosted.cleanup()
+
+  const noSegments = { ...manifest, segmentDurationSec: undefined }
+  const bare = new SabrManifestParser({ manifestData: noSegments, shaka })
+  bare.configure({})
+  await assert.rejects(bare.start('data:application/sabr+json,%7B%7D', {}),
+    error => error.code === 'player/sabr-unsupported' &&
+      error.message.includes('segmentDurationSec'))
+  const live = new SabrManifestParser({
+    manifestData: { ...manifest, live: { targetDurationSec: 6 } }, shaka
+  })
+  live.configure({})
+  await rejectsWithCode(live.start('data:application/sabr+json,%7B%7D', {}),
+    'player/sabr-unsupported')
+
+  // An init/index document that cannot answer falls through to the
+  // UMP hook instead of failing the &init request outright.
+  const initFallback = createSabrSchemePlugin(sabrData, {
+    initIndexDocuments: [{ itag: 999, data: Buffer.from([1]).toString('base64') }],
+    umpRequest: async request => {
+      assert.equal(request.isInit, true)
+      return new Uint8Array(umpSegment(1, video, { isInit: true, data: [7, 8] }))
+    }
+  })
+  const fallbackInit = await initFallback(
+    'sabr0:video?formatId=248-1700000000000-&init', {}, 1).promise
+  assert.deepEqual([...new Uint8Array(fallbackInit.data)], [7, 8])
+
+  // Session answers and truncation fail honestly, without the SABR
+  // URL or token in the message.
+  const redirectOnly = createSabrSchemePlugin(sabrData, {
+    umpRequest: async () => new Uint8Array(umpPart(43, [10, 3, 120, 121, 122]))
+  })
+  await assert.rejects(
+    redirectOnly('sabr0:video?formatId=248-1700000000000-&sq=1&startTimeMs=0', {}, 1).promise,
+    error => error.code === 'player/operation-failed' &&
+      error.message.includes('SABR_REDIRECT') &&
+      !error.message.includes('example.invalid') &&
+      !error.message.includes('mock-token'))
+  const parsed = parseSabrUmpResponse(new Uint8Array(
+    umpSegment(1, video, { sequence: 3, data: [1, 2, 3] })))
+  assert.equal(parsed.segments[0].complete, true)
+  assert.equal(parsed.segments[0].startMs, 12000)
+  assert.deepEqual([...new Uint8Array(parsed.segments[0].data)], [1, 2, 3])
+  assert.throws(() => parseSabrUmpResponse(new Uint8Array([20, 5, 1])),
+    error => error.code === 'player/operation-failed')
+  assert.equal(OpenTubeXBridge.parseSabrUmpResponse, parseSabrUmpResponse)
 })
 
 test('emitEvent: type cannot be overridden by detail', () => {

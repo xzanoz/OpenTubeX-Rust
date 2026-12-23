@@ -12,9 +12,12 @@
 //! All Windows / Hide All Windows, and Quit. Left click toggles
 //! the window; the menu stays on right click.
 //!
-//! Not ported, because the shell has one window and no media
-//! session yet: per-window submenus beyond `main`, the media
-//! items, the new-window item, selectable/monochrome tray icons,
+//! Show/Hide All act on every shell window (tab hosts included),
+//! only on windows that are not shown / are shown, like Electron.
+//! Not ported, because there is no media session yet and Linux
+//! tray menus cannot be replaced once set: per-window submenus
+//! beyond `main`, the media items, the new-window item (needs
+//! lib.rs window creation), selectable/monochrome tray icons,
 //! and the hide-on-close/minimize preferences. Closing the window
 //! still quits, matching the Electron default
 //! `hideToTrayOnClose = false`. Show/Hide All are always present
@@ -51,6 +54,8 @@ const QUIT_ID: &str = "tray-quit";
 enum TrayAction {
     Show,
     Hide,
+    ShowAll,
+    HideAll,
     Toggle,
     CloseWindow,
     Quit,
@@ -58,13 +63,12 @@ enum TrayAction {
 
 #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 /// Menu id to action; foreign ids (other menus) do nothing.
-/// Show/Hide All collapse to Show/Hide with one window.
 fn action_for_menu_id(id: &str) -> Option<TrayAction> {
     match id {
         "tray-toggle" => Some(TrayAction::Toggle),
         "tray-close" => Some(TrayAction::CloseWindow),
-        "tray-show-all" => Some(TrayAction::Show),
-        "tray-hide-all" => Some(TrayAction::Hide),
+        "tray-show-all" => Some(TrayAction::ShowAll),
+        "tray-hide-all" => Some(TrayAction::HideAll),
         "tray-quit" => Some(TrayAction::Quit),
         _ => None,
     }
@@ -76,6 +80,24 @@ fn action_for_menu_id(id: &str) -> Option<TrayAction> {
 /// invisibility, so the same check covers it.)
 fn is_shown(visible: bool, minimized: bool) -> bool {
     visible && !minimized
+}
+
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+/// Electron adds Show All only when some window is not shown and
+/// Hide All only when some window is shown; here both items stay
+/// present and their enabled state follows the same rule over
+/// every window, not just `main`.
+fn show_all_enabled(states: &[(bool, bool)]) -> bool {
+    states
+        .iter()
+        .any(|&(visible, minimized)| !is_shown(visible, minimized))
+}
+
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn hide_all_enabled(states: &[(bool, bool)]) -> bool {
+    states
+        .iter()
+        .any(|&(visible, minimized)| is_shown(visible, minimized))
 }
 
 #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
@@ -163,16 +185,21 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
             &[&toggle, &close],
         )?;
         let separator = PredefinedMenuItem::separator(handle)?;
-        let shown = is_shown(visible, minimized);
+        let states = all_window_states(handle);
         let show_all = MenuItem::with_id(
             handle,
             SHOW_ALL_ID,
             "Show All Windows",
-            !shown,
+            show_all_enabled(&states),
             None::<&str>,
         )?;
-        let hide_all =
-            MenuItem::with_id(handle, HIDE_ALL_ID, "Hide All Windows", shown, None::<&str>)?;
+        let hide_all = MenuItem::with_id(
+            handle,
+            HIDE_ALL_ID,
+            "Hide All Windows",
+            hide_all_enabled(&states),
+            None::<&str>,
+        )?;
         let quit = MenuItem::with_id(handle, QUIT_ID, "Quit", true, None::<&str>)?;
         let menu = Menu::with_items(
             handle,
@@ -237,6 +264,19 @@ fn window_state(app: &tauri::AppHandle) -> (bool, bool, String) {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn all_window_states(app: &tauri::AppHandle) -> Vec<(bool, bool)> {
+    app.webview_windows()
+        .values()
+        .map(|window| {
+            (
+                window.is_visible().unwrap_or(false),
+                window.is_minimized().unwrap_or(false),
+            )
+        })
+        .collect()
+}
+
 /// Syncs the submenu title, toggle label, and Show/Hide All
 /// enabled state with the window, like Electron's `refreshMenu`.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -245,17 +285,39 @@ fn refresh(app: &tauri::AppHandle) {
         return;
     };
     let (visible, minimized, title) = window_state(app);
-    let shown = is_shown(visible, minimized);
+    let states = all_window_states(app);
     let _ = menu.window_submenu.set_text(window_menu_label(&title));
     let _ = menu.toggle.set_text(toggle_label(visible, minimized));
-    let _ = menu.show_all.set_enabled(!shown);
-    let _ = menu.hide_all.set_enabled(shown);
+    let _ = menu.show_all.set_enabled(show_all_enabled(&states));
+    let _ = menu.hide_all.set_enabled(hide_all_enabled(&states));
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply(app: &tauri::AppHandle, action: TrayAction) {
     if action == TrayAction::Quit {
         app.exit(0);
+        return;
+    }
+    // Electron's Show/Hide All iterate every window and skip the
+    // ones already in the target state.
+    if matches!(action, TrayAction::ShowAll | TrayAction::HideAll) {
+        for window in app.webview_windows().values() {
+            let shown = is_shown(
+                window.is_visible().unwrap_or(false),
+                window.is_minimized().unwrap_or(false),
+            );
+            match action {
+                TrayAction::ShowAll if !shown => {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                }
+                TrayAction::HideAll if shown => {
+                    let _ = window.hide();
+                }
+                _ => {}
+            }
+        }
+        refresh(app);
         return;
     }
     let Some(window) = app.get_webview_window("main") else {
@@ -287,7 +349,7 @@ fn apply(app: &tauri::AppHandle, action: TrayAction) {
             let _ = window.set_focus();
             let _ = window.close();
         }
-        TrayAction::Toggle | TrayAction::Quit => {}
+        TrayAction::Toggle | TrayAction::Quit | TrayAction::ShowAll | TrayAction::HideAll => {}
     }
     refresh(app);
 }
@@ -326,8 +388,14 @@ mod tests {
             action_for_menu_id("tray-close"),
             Some(TrayAction::CloseWindow)
         );
-        assert_eq!(action_for_menu_id("tray-show-all"), Some(TrayAction::Show));
-        assert_eq!(action_for_menu_id("tray-hide-all"), Some(TrayAction::Hide));
+        assert_eq!(
+            action_for_menu_id("tray-show-all"),
+            Some(TrayAction::ShowAll)
+        );
+        assert_eq!(
+            action_for_menu_id("tray-hide-all"),
+            Some(TrayAction::HideAll)
+        );
         assert_eq!(action_for_menu_id("tray-quit"), Some(TrayAction::Quit));
         assert_eq!(action_for_menu_id("window-1"), None);
         assert_eq!(action_for_menu_id(""), None);
@@ -342,6 +410,18 @@ mod tests {
         assert_eq!(toggle_label(true, false), "Hide");
         assert_eq!(toggle_label(true, true), "Show");
         assert_eq!(toggle_label(false, false), "Show");
+    }
+
+    #[test]
+    fn show_hide_all_enablement_covers_every_window() {
+        // Main shown, a tab host hidden: both actions do something.
+        let mixed = [(true, false), (false, false)];
+        assert!(show_all_enabled(&mixed));
+        assert!(hide_all_enabled(&mixed));
+        assert!(!show_all_enabled(&[(true, false)]));
+        assert!(!hide_all_enabled(&[(false, false), (true, true)]));
+        assert!(!show_all_enabled(&[]));
+        assert!(!hide_all_enabled(&[]));
     }
 
     #[test]

@@ -442,13 +442,14 @@ fn innertube_endpoint(endpoint: &str) -> Result<&'static str, String> {
     match endpoint.trim().trim_start_matches('/') {
         "player" => Ok("/player"),
         "search" => Ok("/search"),
+        "browse" => Ok("/browse"),
         _ => Err(format!("unsupported Innertube endpoint {endpoint:?}")),
     }
 }
 
 /// Defense in depth on the constructed URL: https, exactly the
 /// allowlisted host (no userinfo, port, suffix lookalike, or
-/// fragment), and only the two endpoint paths under `/youtubei/v1`.
+/// fragment), and only the allowlisted endpoint paths under `/youtubei/v1`.
 fn validate_innertube_url(url: &str) -> Result<(), String> {
     let rest = url
         .strip_prefix("https://")
@@ -460,7 +461,7 @@ fn validate_innertube_url(url: &str) -> Result<(), String> {
         return Err(format!("Innertube host not allowed: {authority:?}"));
     }
     let path = path.split(['?', '#']).next().unwrap_or_default();
-    if path == "youtubei/v1/player" || path == "youtubei/v1/search" {
+    if matches!(path, "youtubei/v1/player" | "youtubei/v1/search" | "youtubei/v1/browse") {
         Ok(())
     } else {
         Err(format!("Innertube path not allowed: {path:?}"))
@@ -533,8 +534,8 @@ impl HttpTransport for LimitedTransport {
     }
 }
 
-/// CORS-free Innertube POST for the renderer: `endpoint` is `player`
-/// or `search`, `body` the JSON the web crate built
+/// CORS-free Innertube POST for the renderer: `endpoint` is `player`,
+/// `search`, or `browse`, `body` the JSON the web crate built
 /// (`innertube_player_request`/`innertube_search_request`), and the
 /// raw Innertube JSON comes back for the same crate to fold. The
 /// shell owns the host, the client version stamp, and the size caps;

@@ -8,9 +8,10 @@
 //! [`FeedStatus`]. No fetching here; the shell owns storage/network.
 //!
 //! Source behavior kept:
-//! - The feed itself is one flat list, newest first
+//! - The feed itself is one flat list sorted newest first
 //!   (`getSubscriptionVideosFeed`); grouping below is presentation
-//!   only and preserves the incoming order inside each group.
+//!   only. The sort is redone here so an unsorted per-channel
+//!   concatenation from the shell still renders newest first.
 //! - Loading with no entries shows a placeholder; loading with
 //!   entries keeps the list and adds a loading note (skeleton grid /
 //!   `FtLoader` conditions in `SubscriptionsTabUi`, recommendations
@@ -74,6 +75,19 @@ fn deduped(videos: Vec<VideoItem>) -> Vec<VideoItem> {
         .collect()
 }
 
+/// Newest first by publish time, undated last, stable on ties so the
+/// shell's order survives equal timestamps. The Vue feed sorts the
+/// merged per-channel cache globally descending
+/// (`updateVideoListAfterProcessing`); the shell may hand over that
+/// same unsorted per-channel concatenation, so sorting cannot be
+/// assumed here. Upcoming premieres sort by their scheduled time:
+/// the announcement timestamp Vue sorts them by by default
+/// (`subscriptionFeedPublished`) is not in `VideoItem` yet.
+fn sorted_newest_first(mut videos: Vec<VideoItem>) -> Vec<VideoItem> {
+    videos.sort_by_key(|video| std::cmp::Reverse(video.published_ms));
+    videos
+}
+
 /// Whole days since the Unix epoch for `ms` shifted by the viewer's
 /// UTC offset, so "today" follows local midnight, not UTC.
 fn local_day(ms: i64, utc_offset_minutes: i32) -> i64 {
@@ -111,7 +125,7 @@ pub fn group_by_day(
 ) -> Vec<FeedGroup> {
     let today = local_day(now_ms, utc_offset_minutes);
     let mut days: Vec<(Option<i64>, Vec<VideoItem>)> = Vec::new();
-    for video in deduped(videos) {
+    for video in sorted_newest_first(deduped(videos)) {
         let day = video
             .published_ms
             .map(|ms| local_day(ms, utc_offset_minutes));
@@ -138,18 +152,30 @@ pub fn group_by_day(
 
 /// Groups a feed by channel, keyed by author id when present (two
 /// channels can share a name) and labeled with the author name.
-/// Groups follow first appearance in the feed, so on a newest-first
-/// feed the channel with the newest video leads.
+/// The feed is sorted newest first first, so the channel with the
+/// newest video leads and each channel's videos run newest first.
+/// A label or channel link missing on a channel's first entry is
+/// filled in from a later entry of the same channel.
 pub fn group_by_channel(videos: Vec<VideoItem>) -> Vec<FeedGroup> {
     let mut channels: Vec<(String, FeedGroup)> = Vec::new();
-    for video in deduped(videos) {
+    for video in sorted_newest_first(deduped(videos)) {
         let key = if video.author_id.is_empty() {
             video.author.clone()
         } else {
             video.author_id.clone()
         };
         match channels.iter_mut().find(|(known, _)| *known == key) {
-            Some((_, group)) => group.videos.push(video),
+            Some((_, group)) => {
+                if group.href.is_none() {
+                    group.href = channel_href(&video.author_id);
+                }
+                if group.label == tr("Stats.Unknown channel", "Unknown channel")
+                    && !video.author.is_empty()
+                {
+                    group.label = video.author.clone();
+                }
+                group.videos.push(video);
+            }
             None => channels.push((
                 key,
                 FeedGroup {
@@ -167,9 +193,17 @@ pub fn group_by_channel(videos: Vec<VideoItem>) -> Vec<FeedGroup> {
     channels.into_iter().map(|(_, group)| group).collect()
 }
 
-/// Shared loading/error/empty/list body for both screens.
+/// Shared loading/error/empty/list body for both screens. The
+/// empty state shows whenever the feed is empty and settled,
+/// including under an error banner (`showsEmptyState` in
+/// `SubscriptionsTabUi` is independent of channel errors).
 #[component]
-fn FeedBody(groups: Vec<FeedGroup>, status: FeedStatus, empty_message: String) -> impl IntoView {
+fn FeedBody(
+    groups: Vec<FeedGroup>,
+    status: FeedStatus,
+    empty_message: String,
+    #[prop(default = String::new())] empty_description: String,
+) -> impl IntoView {
     let has_videos = groups.iter().any(|group| !group.videos.is_empty());
     let banner = match &status {
         FeedStatus::Error(message) => {
@@ -203,8 +237,14 @@ fn FeedBody(groups: Vec<FeedGroup>, status: FeedStatus, empty_message: String) -
             FeedStatus::Loading => {
                 view! { <p class="feed-loading" role="status">{tr("Global.Loading", "Loading…")}</p> }.into_any()
             }
-            FeedStatus::Error(_) => ().into_any(),
-            FeedStatus::Ready => view! { <p class="feed-empty">{empty_message}</p> }.into_any(),
+            FeedStatus::Error(_) | FeedStatus::Ready => view! {
+                <div class="feed-empty">
+                    <p>{empty_message}</p>
+                    {(!empty_description.is_empty())
+                        .then(|| view! { <p>{empty_description}</p> })}
+                </div>
+            }
+            .into_any(),
         }
     };
     view! {
@@ -221,13 +261,18 @@ pub fn Home(
     #[prop(default = Vec::new())] videos: Vec<VideoItem>,
     #[prop(default = FeedStatus::Ready)] status: FeedStatus,
 ) -> impl IntoView {
+    let busy = status == FeedStatus::Loading;
     view! {
-        <div class="home">
+        <div class="home" aria-busy=busy>
             <h2>{tr("Channel.Home.Home", "Home")}</h2>
             <FeedBody
                 groups=group_by_channel(videos)
                 status=status
                 empty_message=tr("Home Page.Nothing here yet", "Nothing here yet")
+                empty_description=tr(
+                    "Home Page.Empty description",
+                    "Videos you start, playlists you use, downloads, and reminders will appear here.",
+                )
             />
         </div>
     }
@@ -236,23 +281,44 @@ pub fn Home(
 /// Subscriptions videos feed, grouped by local publish day.
 /// `now_ms` and `utc_offset_minutes` come from the shell clock;
 /// with the defaults (epoch, UTC) labels are plain dates.
+/// `has_subscriptions` picks the empty copy like `emptyState` in
+/// `SubscriptionsTabUi`: no subscriptions at all reads differently
+/// from subscribed channels without videos. The shell does not pass
+/// it yet, so it defaults to the subscribed wording.
 #[component]
 pub fn Subscriptions(
     #[prop(default = Vec::new())] videos: Vec<VideoItem>,
     #[prop(default = FeedStatus::Ready)] status: FeedStatus,
     #[prop(default = 0)] now_ms: i64,
     #[prop(default = 0)] utc_offset_minutes: i32,
+    #[prop(default = true)] has_subscriptions: bool,
 ) -> impl IntoView {
+    let busy = status == FeedStatus::Loading;
+    let (empty_message, empty_description) = if has_subscriptions {
+        (
+            tr(
+                "Subscriptions.Empty Channels",
+                "Your subscribed channels currently do not have any videos.",
+            ),
+            String::new(),
+        )
+    } else {
+        (
+            tr("Subscriptions.No Subscriptions", "No subscriptions yet"),
+            tr(
+                "Subscriptions.No Subscriptions Description",
+                "Import your subscriptions from another app or a backup, or search for a channel and subscribe to it.",
+            ),
+        )
+    };
     view! {
-        <div class="subscriptions">
+        <div class="subscriptions" aria-busy=busy>
             <h2>{tr("Subscriptions.Subscriptions", "Subscriptions")}</h2>
             <FeedBody
                 groups=group_by_day(videos, now_ms, utc_offset_minutes)
                 status=status
-                empty_message=tr(
-                    "Subscriptions.Empty Channels",
-                    "Your subscribed channels currently do not have any videos.",
-                )
+                empty_message=empty_message
+                empty_description=empty_description
             />
         </div>
     }
@@ -300,7 +366,7 @@ mod tests {
                 "Unknown date"
             ]
         );
-        // Feed order is kept inside the day, not re-sorted.
+        // Newest first inside the day.
         let today_ids: Vec<&str> = groups[1]
             .videos
             .iter()
@@ -357,6 +423,48 @@ mod tests {
         ]);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].videos.len(), 3);
+    }
+
+    #[test]
+    fn unsorted_feed_renders_newest_first_inside_groups() {
+        // Per-channel concatenation, as the shell may supply it.
+        let groups = group_by_day(
+            vec![
+                video("a-old", "A", "a", Some(NOW - 7_200_000)),
+                video("a-new", "A", "a", Some(NOW - 3_600_000)),
+                video("b-mid", "B", "b", Some(NOW - 5_400_000)),
+                video("undated", "B", "b", None),
+            ],
+            NOW,
+            0,
+        );
+        let today_ids: Vec<&str> = groups[0]
+            .videos
+            .iter()
+            .map(|video| video.video_id.as_str())
+            .collect();
+        assert_eq!(today_ids, ["a-new", "b-mid", "a-old"]);
+        assert_eq!(groups[1].label, "Unknown date");
+
+        let groups = group_by_channel(vec![
+            video("a-old", "A", "a", Some(NOW - 7_200_000)),
+            video("b-new", "B", "b", Some(NOW - 3_600_000)),
+            video("a-new", "A", "a", Some(NOW - 1_800_000)),
+        ]);
+        // Channel with the newest video leads; its videos sort too.
+        assert_eq!(groups[0].label, "A");
+        assert_eq!(groups[0].videos[0].video_id, "a-new");
+        assert_eq!(groups[1].label, "B");
+    }
+
+    #[test]
+    fn channel_label_and_link_fill_in_from_later_entries() {
+        let groups = group_by_channel(vec![
+            video("1", "", "chan-a", Some(NOW)),
+            video("2", "Real Name", "chan-a", Some(NOW - DAY_MS)),
+        ]);
+        assert_eq!(groups[0].label, "Real Name");
+        assert_eq!(groups[0].href.as_deref(), Some("#/channel/chan-a"));
     }
 
     #[test]

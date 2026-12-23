@@ -1654,6 +1654,73 @@ pub fn filter_completed_downloads(
     visible
 }
 
+/// Format filter values (Downloads.vue `formatValues`): the empty
+/// all-formats value first, then every completed download's formats
+/// deduplicated and sorted. Other statuses never contribute.
+pub fn download_format_filter_values(downloads: &[Download]) -> Vec<String> {
+    let mut formats: Vec<String> = downloads
+        .iter()
+        .filter(|download| download.status == "completed")
+        .flat_map(download_formats)
+        .collect();
+    formats.sort();
+    formats.dedup();
+    let mut values = vec![String::new()];
+    values.extend(formats);
+    values
+}
+
+/// Format filter label: all formats, else the uppercased extension.
+pub fn download_format_filter_label(value: &str) -> String {
+    if value.is_empty() {
+        tr("Downloads.All Formats", "All formats")
+    } else {
+        value.to_uppercase()
+    }
+}
+
+/// Date filter values with English fallbacks (Downloads.vue
+/// `dateValues`/`dateNames`).
+pub const DOWNLOAD_DATE_FILTERS: &[(&str, &str)] = &[
+    ("", "Any Time"),
+    ("week", "This Week"),
+    ("month", "This Month"),
+    ("year", "This Year"),
+];
+
+/// Localized date filter label; the const label is the fallback.
+pub fn download_date_filter_label(value: &str, fallback: &str) -> String {
+    let key = match value {
+        "" => "Search Filters.Time.Any Time",
+        "week" => "Search Filters.Time.This Week",
+        "month" => "Search Filters.Time.This Month",
+        "year" => "Search Filters.Time.This Year",
+        _ => return fallback.to_owned(),
+    };
+    tr(key, fallback)
+}
+
+/// Sort values with English fallbacks (Downloads.vue
+/// `sortValues`/`sortNames`); `date-desc` is the default.
+pub const DOWNLOAD_SORTS: &[(&str, &str)] = &[
+    ("date-desc", "Newest first"),
+    ("date-asc", "Oldest first"),
+    ("size-desc", "Largest first"),
+    ("size-asc", "Smallest first"),
+];
+
+/// Localized sort label; the const label is the fallback.
+pub fn download_sort_label(value: &str, fallback: &str) -> String {
+    let key = match value {
+        "date-desc" => "Subscriptions.Newest First",
+        "date-asc" => "Subscriptions.Oldest First",
+        "size-desc" => "Downloads.Largest First",
+        "size-asc" => "Downloads.Smallest First",
+        _ => return fallback.to_owned(),
+    };
+    tr(key, fallback)
+}
+
 /// Total size on disk; missing files do not count.
 pub fn downloads_total_size(downloads: &[Download]) -> i64 {
     downloads
@@ -2486,11 +2553,22 @@ pub fn Downloads(
             <section class="downloadsPage">
                 <h2>{tr("Settings.Download Settings.Download Settings", "Downloads")}</h2>
                 <p role="status">{tr("Downloads.No Downloads", "No downloads yet")}</p>
+                <p>
+                    {tr(
+                        "Downloads.No Downloads Description",
+                        "Downloads you start will appear here.",
+                    )}
+                </p>
             </section>
         }
         .into_any();
     }
     let (query, set_query) = signal(String::new());
+    let (show_filters, set_show_filters) = signal(false);
+    let (format_filter, set_format_filter) = signal(String::new());
+    let (date_filter, set_date_filter) = signal(String::new());
+    let (sort_order, set_sort_order) = signal("date-desc".to_owned());
+    let format_values = download_format_filter_values(&downloads);
     let total = format_bytes(downloads_total_size(&downloads));
     let bulk = download_bulk_actions(&downloads);
     let sections = partition_downloads(&downloads);
@@ -2559,31 +2637,132 @@ pub fn Downloads(
             {(!finished.is_empty()).then(|| {
                 view! {
                     <section class="downloadSection">
-                        <h3>{tr("Downloads.Downloaded", "Downloaded")}</h3>
-                        {has_completed.then(|| {
-                            view! {
-                                <input
-                                    type="search"
-                                    placeholder=tr(
-                                        "Downloads.Search Completed",
-                                        "Search downloads",
-                                    )
-                                    aria-label=tr(
-                                        "Downloads.Search Completed",
-                                        "Search downloads",
-                                    )
-                                    prop:value=move || query.get()
-                                    on:input=move |ev| set_query.set(event_target_value(&ev))
-                                />
-                            }
-                        })}
+                        <div class="downloadSectionHeading">
+                            <h3>{tr("Downloads.Downloaded", "Downloaded")}</h3>
+                            {has_completed.then(|| {
+                                view! {
+                                    <button
+                                        aria-expanded=move || show_filters.get().to_string()
+                                        on:click=move |_| {
+                                            set_show_filters.update(|shown| *shown = !*shown)
+                                        }
+                                    >
+                                        {tr("Search Filters.Search Filters", "Search Filters")}
+                                    </button>
+                                }
+                            })}
+                        </div>
+                        {move || {
+                            (has_completed && show_filters.get()).then(|| {
+                                let format_options = format_values.clone();
+                                view! {
+                                    <div class="downloadFilterPanel">
+                                        <label>
+                                            {tr(
+                                                "Downloads.Search Completed",
+                                                "Search completed downloads by title or channel",
+                                            )}
+                                            <input
+                                                type="search"
+                                                placeholder=tr("Search Bar.Search", "Search")
+                                                prop:value=move || query.get()
+                                                on:input=move |ev| {
+                                                    set_query.set(event_target_value(&ev))
+                                                }
+                                            />
+                                        </label>
+                                        <div class="downloadFilters">
+                                            <select
+                                                aria-label=tr("Downloads.Format", "Format")
+                                                on:change=move |ev| {
+                                                    set_format_filter
+                                                        .set(event_target_value(&ev))
+                                                }
+                                            >
+                                                {format_options
+                                                    .into_iter()
+                                                    .map(|value| {
+                                                        let label =
+                                                            download_format_filter_label(&value);
+                                                        let selected = value.clone();
+                                                        view! {
+                                                            <option
+                                                                value=value
+                                                                prop:selected=move || {
+                                                                    format_filter.get() == selected
+                                                                }
+                                                            >
+                                                                {label}
+                                                            </option>
+                                                        }
+                                                    })
+                                                    .collect_view()}
+                                            </select>
+                                            <select
+                                                aria-label=tr(
+                                                    "Search Filters.Time.Time",
+                                                    "Time",
+                                                )
+                                                on:change=move |ev| {
+                                                    set_date_filter.set(event_target_value(&ev))
+                                                }
+                                            >
+                                                {DOWNLOAD_DATE_FILTERS
+                                                    .iter()
+                                                    .map(|(value, label)| {
+                                                        let label =
+                                                            download_date_filter_label(value, label);
+                                                        let selected = value.to_string();
+                                                        view! {
+                                                            <option
+                                                                value=*value
+                                                                prop:selected=move || {
+                                                                    date_filter.get() == selected
+                                                                }
+                                                            >
+                                                                {label}
+                                                            </option>
+                                                        }
+                                                    })
+                                                    .collect_view()}
+                                            </select>
+                                            <select
+                                                aria-label=tr("Global.Sort By", "Sort By")
+                                                on:change=move |ev| {
+                                                    set_sort_order.set(event_target_value(&ev))
+                                                }
+                                            >
+                                                {DOWNLOAD_SORTS
+                                                    .iter()
+                                                    .map(|(value, label)| {
+                                                        let label =
+                                                            download_sort_label(value, label);
+                                                        let selected = value.to_string();
+                                                        view! {
+                                                            <option
+                                                                value=*value
+                                                                prop:selected=move || {
+                                                                    sort_order.get() == selected
+                                                                }
+                                                            >
+                                                                {label}
+                                                            </option>
+                                                        }
+                                                    })
+                                                    .collect_view()}
+                                            </select>
+                                        </div>
+                                    </div>
+                                }
+                            })
+                        }}
                         {move || {
                             let completed = filter_completed_downloads(
                                 &finished,
                                 &query.get(),
-                                "",
-                                "",
-                                "date-desc",
+                                &format_filter.get(),
+                                &date_filter.get(),
+                                &sort_order.get(),
                                 now_ms,
                             );
                             let no_matching = has_completed && completed.is_empty();
@@ -6256,6 +6435,33 @@ mod tests {
         }];
         assert_eq!(download_formats(&done), ["mp3", "mp4"]);
         assert_eq!(done.channel_name(), "Singer");
+        // Filter panel values: all-formats first, completed formats
+        // sorted and deduplicated; other statuses contribute none.
+        let mut other = download(9, "failed");
+        other.destination = "/tmp/clip.webm".to_owned();
+        assert_eq!(
+            download_format_filter_values(&[done.clone(), other]),
+            ["", "mp3", "mp4"]
+        );
+        assert_eq!(download_format_filter_values(&[]), [""]);
+        assert_eq!(download_format_filter_label(""), "All formats");
+        assert_eq!(download_format_filter_label("mp4"), "MP4");
+        assert_eq!(
+            DOWNLOAD_DATE_FILTERS
+                .iter()
+                .map(|(v, _)| *v)
+                .collect::<Vec<_>>(),
+            ["", "week", "month", "year"]
+        );
+        assert_eq!(
+            DOWNLOAD_SORTS.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+            ["date-desc", "date-asc", "size-desc", "size-asc"]
+        );
+        assert_eq!(download_date_filter_label("week", "This Week"), "This Week");
+        assert_eq!(
+            download_sort_label("size-asc", "Smallest first"),
+            "Smallest first"
+        );
         let now = 1_798_027_200_000;
         assert_eq!(
             filter_completed_downloads(&[done.clone()], "singer", "mp4", "month", "date-desc", now)

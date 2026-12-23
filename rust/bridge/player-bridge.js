@@ -26,11 +26,14 @@ const VIDEO_EVENTS = [
 // built-in SABR parser: the app feeds Shaka a JSON manifest under this
 // MIME type (SabrManifestParser) and serves segments through a custom
 // scheme plugin (SabrSchemePlugin). The bridge hosts that registration
-// itself (setupSabr below); building the Shaka manifest, fetching a
-// real SABR segment and supplying the raw init/index documents stay
-// with the host/Rust callbacks and plain data it forwards to, because
-// the googlevideo protocol code is not bundled here. Without them the
-// hosted plugins fail with player/sabr-unsupported instead of
+// itself (setupSabr below) and carries a minimal VOD parser plus UMP
+// segment extraction, so a host hook that only fetches (the proven
+// VideoPlaybackAbrRequest POST in Rust/harness code, returning the raw
+// UMP response) is enough for Shaka to play. The SABR session itself
+// (redirects, playback cookie, contexts, backoff, token refresh, live
+// window) stays with the host/Rust hook, because that protocol state
+// machine is not bundled here. Without the data or hook a step needs,
+// the hosted plugins fail with player/sabr-unsupported instead of
 // inventing a manifest, an empty segment or init/index bytes.
 export const SABR_MANIFEST_MIME_TYPE = 'application/sabr+json'
 
@@ -142,14 +145,22 @@ function requireFunction(value, name, code) {
 // ustreamerConfig, clientInfo }) and the JSON manifest; the bridge
 // registers a manifest parser for SABR_MANIFEST_MIME_TYPE and a scheme
 // plugin for sabrData.scheme on the shaka instance it was given, and
-// unregisters both on cleanup. The two pieces that need the real
-// protocol are callbacks, never reimplemented here:
-//   parseManifest(manifestData, { uri, config, playerInterface })
-//     -> a shaka.extern.Manifest (or supply sabrManifestParser, a
-//     factory for a real parser class, instead)
+// unregisters both on cleanup. The minimal parser builds the Shaka
+// VOD manifest itself (variants, timeline, segment references from
+// format.segments or a segment duration); the pieces that need the
+// real session are host hooks, never reimplemented here:
+//   umpRequest(request, { signal, progressUpdated })
+//     -> the raw UMP response bytes / { data, headers?, timeMs? } for
+//     one VideoPlaybackAbrRequest POST the host/Rust side performs;
+//     the bridge extracts the wanted init/media segment and caches
+//     complete segments the server sent ahead in the same response
 //   segmentRequest(request, { signal, progressUpdated })
-//     -> segment bytes / { data, uri?, headers?, timeMs? }
-//     (or supply sabrSchemePlugin, a ready Shaka scheme plugin)
+//     -> segment bytes / { data, uri?, headers?, timeMs? } when the
+//     host already extracts segments itself (wins over umpRequest)
+//   parseManifest(manifestData, { uri, config, playerInterface })
+//     -> a shaka.extern.Manifest, replacing the minimal parser (or
+//     supply sabrManifestParser, a factory for a real parser class,
+//     or sabrSchemePlugin, a ready Shaka scheme plugin)
 //   initIndexRequest(request, { signal }) -> the raw init+index
 //     document for one format (bytes / { data, initRange?,
 //     indexRange? }), or Rust hands the documents over as plain data
@@ -216,13 +227,43 @@ const sabrFormatId = format => format?.formatId ??
 function parseSabrUri(uri) {
   try {
     const url = new URL(uri)
+    const numberParam = name => {
+      const value = url.searchParams.get(name)
+      const number = value == null ? null : Number(value)
+      return Number.isFinite(number) ? number : null
+    }
     return {
       formatId: url.searchParams.get('formatId'),
       isInit: url.searchParams.has('init'),
-      streamKind: url.host || url.pathname.replace(/^\//, '') || null
+      streamKind: url.host || url.pathname.replace(/^\//, '') || null,
+      sequenceNumber: numberParam('sq'),
+      startTimeMs: numberParam('startTimeMs'),
+      resolution: numberParam('resolution'),
+      videoFormatId: url.searchParams.get('videoFormatId')
     }
   } catch {
-    return { formatId: null, isInit: false, streamKind: null }
+    return {
+      formatId: null, isInit: false, streamKind: null,
+      sequenceNumber: null, startTimeMs: null, resolution: null,
+      videoFormatId: null
+    }
+  }
+}
+
+// `248-1700000000000-xtags` -> { itag, lastModified, xtags }; xtags can
+// contain hyphens, so only the first two separators are structural
+// (the app's parseSabrFormatId).
+function parseSabrFormatId(formatId) {
+  if (typeof formatId !== 'string') return null
+  const first = formatId.indexOf('-')
+  const second = first < 0 ? -1 : formatId.indexOf('-', first + 1)
+  if (second < 0) return null
+  const itag = Number(formatId.slice(0, first))
+  if (!Number.isInteger(itag)) return null
+  return {
+    itag,
+    lastModified: formatId.slice(first + 1, second) || '0',
+    xtags: formatId.slice(second + 1)
   }
 }
 
@@ -436,22 +477,335 @@ export function createSabrInitIndexResolver({
   }
 }
 
+const SABR_CODECS_REGEX = /codecs="?([^"]+)"?/
+const SABR_VIDEO_CODEC_PRIORITIES = ['av01', 'vp09', 'vp9', 'avc1']
+// Audio format the app rejects to avoid a reload (googlevideo issue 42).
+const SABR_REJECTED_AUDIO_XTAGS = 'CgcKAnZiEgEx'
+
+// Segment references for one format, from plain data only: an explicit
+// format.segments list ([{ startTime, endTime, sequenceNumber?,
+// startTimeMs? }], seconds) the host/Rust side measured, or estimated
+// references every segmentDurationSec (format or manifest level; the
+// SABR server returns the segment containing startTimeMs, as the
+// app's live window relies on). Null when neither is supplied: the
+// bridge does not parse MP4/WebM segment indexes out of the init/index
+// document, so it cannot invent reference times.
+function sabrSegmentReferences(format, manifestData) {
+  if (Array.isArray(format.segments) && format.segments.length > 0) {
+    const references = []
+    for (const [index, segment] of format.segments.entries()) {
+      const startTime = Number(segment?.startTime)
+      const endTime = Number(segment?.endTime)
+      if (!Number.isFinite(startTime) || !Number.isFinite(endTime) ||
+          startTime < 0 || endTime <= startTime) return null
+      references.push({
+        startTime, endTime,
+        sequenceNumber: Number.isInteger(segment.sequenceNumber)
+          ? segment.sequenceNumber : index + 1,
+        startTimeMs: Number.isFinite(segment.startTimeMs)
+          ? segment.startTimeMs : Math.round(startTime * 1000)
+      })
+    }
+    return references
+  }
+  const segmentDuration = Number(
+    format.segmentDurationSec ?? format.targetDurationSec ??
+    manifestData.segmentDurationSec ?? manifestData.segmentDuration)
+  const duration = Number(manifestData.duration)
+  if (!Number.isFinite(segmentDuration) || segmentDuration <= 0 ||
+      !Number.isFinite(duration) || duration <= 0) return null
+  const references = []
+  for (let startTime = 0, sequence = 1; startTime < duration;
+       startTime += segmentDuration, sequence++) {
+    references.push({
+      startTime,
+      endTime: Math.min(startTime + segmentDuration, duration),
+      sequenceNumber: sequence,
+      startTimeMs: Math.round(startTime * 1000)
+    })
+  }
+  return references
+}
+
+function sabrStreamBase(format, id, type, codecs) {
+  return {
+    type,
+    id,
+    originalId: sabrFormatId(format),
+    mimeType: String(format.mimeType).split(';', 1)[0],
+    codecs,
+    fullMimeTypes: new Set([format.mimeType]),
+    bandwidth: Number(format.bitrate) || 0,
+    segmentIndex: null,
+    accessibilityPurpose: null,
+    closedCaptions: null,
+    drmInfos: [],
+    emsgSchemeIdUris: null,
+    encrypted: false,
+    external: false,
+    fastSwitching: false,
+    forced: false,
+    groupId: null,
+    isAudioMuxedInVideo: false,
+    keyIds: new Set(),
+    trickModeVideo: null
+  }
+}
+
+/**
+ * Minimal VOD Shaka manifest from the SABR JSON manifest, mirroring
+ * the app's SabrManifestParser shapes (stream/variant fields, segment
+ * URI form) without its live window, storyboards or segment-index
+ * byte parsing. Segment references come from sabrSegmentReferences;
+ * a format without them, a live manifest, or a shaka build without
+ * the media classes rejects player/sabr-unsupported naming what the
+ * host must supply instead.
+ */
+async function buildMinimalSabrManifest(manifestData, {
+  shaka, config, requestInitIndex, hasInitIndexSource
+}) {
+  const media = shaka?.media
+  if (typeof media?.PresentationTimeline !== 'function' ||
+      typeof media?.SegmentIndex !== 'function' ||
+      typeof media?.SegmentReference !== 'function' ||
+      typeof media?.InitSegmentReference !== 'function') {
+    throw sabrUnsupported(
+      'SABR manifest received, but the shaka build has no media classes ' +
+      'for the bridge parser; supply options.sabrManifestParser, ' +
+      'options.parseSabrManifest or options.sabrSetup')
+  }
+  if (manifestData.live) {
+    throw sabrUnsupported(
+      'SABR live manifest received, but the bridge parser is VOD-only; ' +
+      'supply options.sabrManifestParser, options.parseSabrManifest ' +
+      'or options.sabrSetup for the live window')
+  }
+  const duration = Number(manifestData.duration)
+  if (!Number.isFinite(duration) || duration <= 0) {
+    throw sabrUnsupported(
+      'SABR manifest carries no positive duration, so no presentation ' +
+      'timeline can be built')
+  }
+  const scheme = manifestData.scheme
+  if (typeof scheme !== 'string' || !scheme) {
+    throw sabrUnsupported('SABR manifest carries no scheme for segment URIs')
+  }
+  const disableVideo = !!config?.disableVideo
+  const formats = manifestData.formats.filter(format =>
+    typeof format?.mimeType === 'string' &&
+    !(format.mimeType.startsWith('audio/') &&
+      format.xtags === SABR_REJECTED_AUDIO_XTAGS))
+  const audioFormats = formats.filter(format => format.mimeType.startsWith('audio/'))
+  const videoFormats = disableVideo
+    ? [] : formats.filter(format => format.mimeType.startsWith('video/'))
+  if (audioFormats.length === 0 || (!disableVideo && videoFormats.length === 0)) {
+    throw sabrUnsupported(
+      'SABR manifest needs at least one audio and one video format ' +
+      `(got ${audioFormats.length} audio, ${videoFormats.length} video)`)
+  }
+  // Audio-only playback still names a video format to the server.
+  const worstVideo = formats
+    .filter(format => format.mimeType.startsWith('video/') && format.width !== undefined)
+    .sort((a, b) => (Number(a.bitrate) || 0) - (Number(b.bitrate) || 0))[0]
+  const fakeVideoFormatId = disableVideo && worstVideo ? sabrFormatId(worstVideo) : null
+
+  const presentationTimeline = new media.PresentationTimeline(0, 0, true)
+  presentationTimeline.setStatic(true)
+  presentationTimeline.setSegmentAvailabilityDuration(Infinity)
+  presentationTimeline.lockStartTime()
+  presentationTimeline.setDuration(duration)
+
+  let currentId = 0
+  const makeStream = format => {
+    const codecs = format.mimeType.match(SABR_CODECS_REGEX)?.[1]
+    if (!codecs) {
+      throw sabrUnsupported(
+        `SABR format itag ${format.itag ?? '(unknown)'} carries no codecs ` +
+        'in its mimeType, so Shaka cannot be told what to decode')
+    }
+    const references = sabrSegmentReferences(format, manifestData)
+    if (!references) {
+      throw sabrUnsupported(
+        `SABR format itag ${format.itag ?? '(unknown)'} carries no segment ` +
+        'references: supply format.segments or segmentDurationSec in the ' +
+        'manifest, or a host parser (options.parseSabrManifest)')
+    }
+    const isAudio = format.mimeType.startsWith('audio/')
+    const stream = sabrStreamBase(format, currentId++, isAudio ? 'audio' : 'video', codecs)
+    if (isAudio) {
+      const role = format.isDrc ? 'drc'
+        : format.isVoiceBoost ? 'voice-boost'
+        : format.isDubbed ? 'dubbed'
+        : format.isAutoDubbed ? 'dubbed-auto'
+        : format.isDescriptive ? 'descriptive'
+        : format.isSecondary ? 'secondary'
+        : format.isOriginal ? 'main' : null
+      Object.assign(stream, {
+        audioSamplingRate: format.audioSampleRate ?? null,
+        channelsCount: format.audioChannels ?? null,
+        label: format.label ?? null,
+        language: format.language ?? 'und',
+        originalLanguage: format.language ?? null,
+        spatialAudio: !!format.spatialAudio,
+        roles: role ? [role] : [],
+        primary: role === 'main'
+      })
+    } else {
+      Object.assign(stream, {
+        width: format.width, height: format.height,
+        frameRate: format.frameRate,
+        colorGamut: format.colorPrimaries === 'BT2020' ? 'rec2020' : 'srgb',
+        hdr: format.colorTransferCharacteristics === 'SMPTEST2084' ? 'PQ'
+          : format.colorTransferCharacteristics === 'ARIB_STD_B67' ? 'HLG' : 'SDR',
+        roles: [],
+        audioSamplingRate: null, channelsCount: null,
+        label: null, language: 'und', originalLanguage: null,
+        primary: false, spatialAudio: false
+      })
+    }
+    let baseUrl = `${scheme}:${stream.type}?formatId=${encodeURIComponent(stream.originalId)}`
+    if (fakeVideoFormatId) baseUrl += `&videoFormatId=${encodeURIComponent(fakeVideoFormatId)}`
+    if (format.isDrc) baseUrl += '&drc'
+    else if (format.isVoiceBoost) baseUrl += '&vb'
+    if (!isAudio) baseUrl += `&resolution=${format.height || 360}`
+    stream.createSegmentIndex = async () => {
+      if (stream.segmentIndex) return
+      // Embed the init bytes when Rust/host supplied the document;
+      // without them (or if that fetch fails) Shaka asks the scheme
+      // plugin for `&init`, which surfaces the real error there.
+      let initData = null
+      if (hasInitIndexSource) {
+        try {
+          const doc = await requestInitIndex(format)
+          initData = doc.initData ?? doc.data ?? null
+        } catch { /* the &init request below reports it */ }
+      }
+      const initRange = sabrRangeView(format.initRange, 'initRange')
+      const initReference = new media.InitSegmentReference(
+        () => [`${baseUrl}&init`],
+        initRange?.start ?? 0, initRange?.end ?? null,
+        {
+          contentType: stream.type, bandwidth: stream.bandwidth,
+          mimeType: stream.mimeType, codecs: stream.codecs,
+          language: stream.language, label: stream.label,
+          audioSamplingRate: stream.audioSamplingRate,
+          channelsCount: stream.channelsCount,
+          width: stream.width ?? null, height: stream.height ?? null,
+          frameRate: stream.frameRate ?? null, roles: stream.roles,
+          pixelAspectRatio: null
+        },
+        null, initData, null)
+      initReference.mimeType = stream.mimeType
+      initReference.codecs = stream.codecs
+      const segmentReferences = references.map(reference => {
+        const uri = `${baseUrl}&sq=${reference.sequenceNumber}` +
+          `&startTimeMs=${reference.startTimeMs}`
+        const segmentReference = new media.SegmentReference(
+          reference.startTime, reference.endTime, () => [uri],
+          0, null, initReference, 0, 0, Infinity)
+        segmentReference.mimeType = stream.mimeType
+        segmentReference.codecs = stream.codecs
+        return segmentReference
+      })
+      stream.segmentIndex = new media.SegmentIndex(segmentReferences)
+    }
+    stream.closeSegmentIndex = () => {
+      stream.segmentIndex?.release?.()
+      stream.segmentIndex = null
+    }
+    return stream
+  }
+
+  const audioStreams = audioFormats.map(makeStream)
+    .sort((a, b) => b.bandwidth - a.bandwidth)
+  const videoStreams = videoFormats.map(makeStream).sort((a, b) =>
+    SABR_VIDEO_CODEC_PRIORITIES.findIndex(codec => a.codecs.startsWith(codec)) -
+    SABR_VIDEO_CODEC_PRIORITIES.findIndex(codec => b.codecs.startsWith(codec)))
+
+  const variants = []
+  for (const audio of audioStreams) {
+    for (const video of disableVideo ? [null] : videoStreams) {
+      variants.push({
+        id: variants.length,
+        audio, video,
+        bandwidth: audio.bandwidth + (video?.bandwidth ?? 0),
+        language: audio.language,
+        allowedByApplication: true,
+        allowedByKeySystem: true,
+        decodingInfos: [],
+        disabledUntilTime: 0,
+        primary: audio.primary
+      })
+    }
+  }
+
+  const textStreams = []
+  for (const caption of manifestData.captions ?? []) {
+    if (!caption?.url || !caption?.mimeType) continue
+    const stream = {
+      ...sabrStreamBase(
+        { mimeType: caption.mimeType, bitrate: 0 }, currentId++, 'text', ''),
+      originalId: caption.id ?? null,
+      label: caption.label ?? null,
+      language: caption.language ?? 'und',
+      originalLanguage: caption.language ?? null,
+      kind: 'captions',
+      audioSamplingRate: null, channelsCount: null,
+      primary: false, roles: [], spatialAudio: false
+    }
+    stream.createSegmentIndex = () => {
+      if (!stream.segmentIndex) {
+        stream.segmentIndex = media.SegmentIndex.forSingleSegment(
+          0, presentationTimeline.getDuration(), [caption.url])
+        const reference = stream.segmentIndex.get?.(0)
+        if (reference) reference.mimeType = caption.mimeType
+      }
+      return Promise.resolve()
+    }
+    stream.closeSegmentIndex = () => {
+      stream.segmentIndex?.release?.()
+      stream.segmentIndex = null
+    }
+    textStreams.push(stream)
+  }
+
+  return {
+    type: 'SABR',
+    startTime: 0,
+    variants,
+    textStreams,
+    imageStreams: [],
+    chapterStreams: [],
+    presentationTimeline,
+    gapCount: 0,
+    ignoreManifestTimestampsInSegmentsMode: false,
+    isLowLatency: false,
+    nextUrl: null,
+    offlineSessionIds: [],
+    periodCount: 1,
+    sequenceMode: false,
+    serviceDescription: null
+  }
+}
+
 /**
  * Thin Shaka manifest parser for the SABR JSON manifest. It decodes
  * the data: URI Rust built (or fetches the manifest through Shaka's
- * networking engine), validates the shape, and delegates building the
- * Shaka manifest to parseManifest. With no delegate it rejects
- * player/sabr-unsupported: a segment scheme alone cannot invent
- * variants, segment indexes or a presentation timeline.
+ * networking engine), validates the shape, and either delegates to
+ * parseManifest or builds the minimal VOD manifest itself
+ * (buildMinimalSabrManifest). What it cannot build from the data
+ * supplied rejects player/sabr-unsupported instead of inventing
+ * variants, segment references or a timeline.
  */
 export class SabrManifestParser {
   constructor({
     manifestData = null, parseManifest = null, initIndexRequest = null,
     initIndexDocuments = null, requestInitIndex = null, sabrData = null,
-    hasInitIndexSource = null
+    hasInitIndexSource = null, shaka = null
   } = {}) {
     this._manifestData = manifestData
     this._parseManifest = parseManifest
+    this._shaka = shaka
     // Shared with the scheme plugin when setupSabr hosts both; a
     // standalone parser builds (and on stop, disposes) its own.
     this._ownInitIndex = requestInitIndex ? null : createSabrInitIndexResolver({
@@ -487,15 +841,6 @@ export class SabrManifestParser {
       throw invalidArgument('SABR manifest must carry a non-empty formats array',
         'player/invalid-argument')
     }
-    if (!this._parseManifest) {
-      throw sabrUnsupported(
-        `SABR manifest for scheme ${manifestData.scheme ?? '(unknown)'} received, ` +
-        'but no host/Rust manifest parser was supplied ' +
-        '(options.sabrManifestParser, options.parseSabrManifest or options.sabrSetup)' +
-        (this._hasInitIndexSource
-          ? '; raw init/index documents alone cannot build variants or a timeline'
-          : ''))
-    }
     // The manifest builder gets the raw init/index documents through
     // requestInitIndex(format): the documents Rust handed over, or
     // the host callback, shared and cached with the scheme plugin.
@@ -504,10 +849,20 @@ export class SabrManifestParser {
         ? { format, scheme: manifestData.scheme }
         : format,
       options)
-    return this._parseManifest(manifestData, {
-      uri, config: this._config, playerInterface,
-      requestInitIndex, hasInitIndexSource: this._hasInitIndexSource
+    if (this._parseManifest) {
+      return this._parseManifest(manifestData, {
+        uri, config: this._config, playerInterface,
+        requestInitIndex, hasInitIndexSource: this._hasInitIndexSource
+      })
+    }
+    const manifest = await buildMinimalSabrManifest(manifestData, {
+      shaka: this._shaka ?? globalThis.shaka,
+      config: this._config,
+      requestInitIndex,
+      hasInitIndexSource: this._hasInitIndexSource
     })
+    await playerInterface.filter?.(manifest)
+    return manifest
   }
 
   stop() {
@@ -529,20 +884,230 @@ async function segmentDataBuffer(result, uri) {
   throw sabrUnsupported(`SABR segment request for ${uri} returned no segment data`)
 }
 
+// --- UMP segment extraction ---
+//
+// One SABR response is a UMP part stream: MEDIA_HEADER (20) selects
+// the MEDIA (21) payloads that follow it, MEDIA_END (22) completes a
+// segment. Field numbers are the googlevideo protos'; the wire code
+// mirrors the harness/Rust fetch that already proved real init/media
+// segments arrive this way. Session parts (redirect 43, error 44,
+// reload 46, next-request policy 35, context update 57, stream
+// protection 58) are reported, never applied here: the host hook owns
+// the session and echoes them on its next POST.
+const SABR_UMP_PART = {
+  MEDIA_HEADER: 20, MEDIA: 21, MEDIA_END: 22, NEXT_REQUEST_POLICY: 35,
+  SABR_REDIRECT: 43, SABR_ERROR: 44, RELOAD_PLAYER_RESPONSE: 46,
+  SABR_CONTEXT_UPDATE: 57, STREAM_PROTECTION_STATUS: 58
+}
+const SABR_MAX_RESPONSE_BYTES = 128 * 1024 * 1024 // sabrProtocol.js budget
+
+function readUmpVarint(bytes, offset) {
+  const first = bytes[offset]
+  if (first === undefined) return null
+  const length = first < 0x80 ? 1 : first < 0xc0 ? 2 : first < 0xe0 ? 3 : first < 0xf0 ? 4 : 5
+  if (offset + length > bytes.length) return null
+  let value = length === 5 ? 0 : first & (0xff >> length)
+  let shift = length === 5 ? 0 : 8 - length
+  for (let i = 1; i < length; i++) {
+    value += bytes[offset + i] * 2 ** shift
+    shift += 8
+  }
+  return [value, length]
+}
+
+// Yields [fieldNumber, varintNumber | Uint8Array]; fixed32/64 fields
+// are skipped (null) since nothing here reads them.
+function* sabrProtoFields(bytes) {
+  let offset = 0
+  const readVarint = () => {
+    let value = 0n
+    let shift = 0n
+    for (;;) {
+      if (offset >= bytes.length) throw new Error('truncated protobuf varint')
+      const byte = bytes[offset++]
+      value |= BigInt(byte & 0x7f) << shift
+      if (!(byte & 0x80)) return value
+      shift += 7n
+      if (shift > 63n) throw new Error('protobuf varint too long')
+    }
+  }
+  while (offset < bytes.length) {
+    const tag = readVarint()
+    const number = Number(tag >> 3n)
+    switch (Number(tag & 7n)) {
+      case 0: yield [number, Number(readVarint())]; break
+      case 2: {
+        const length = Number(readVarint())
+        if (offset + length > bytes.length) {
+          throw new Error('truncated protobuf bytes field')
+        }
+        yield [number, bytes.subarray(offset, offset + length)]
+        offset += length
+        break
+      }
+      case 5: offset += 4; yield [number, null]; break
+      case 1: offset += 8; yield [number, null]; break
+      default: throw new Error(`unsupported protobuf wire type ${Number(tag & 7n)}`)
+    }
+    if (offset > bytes.length) throw new Error('truncated protobuf fixed field')
+  }
+}
+
+/**
+ * Parses one raw UMP response into the segments it carries plus the
+ * session signals in it. Returns { segments, partTypes, redirect,
+ * reloadPlayer, sabrError, streamProtectionStatus, backoffTimeMs };
+ * each segment is { formatId, itag, lastModified, xtags,
+ * isInitialization, sequenceNumber, startMs, durationMs,
+ * expectedBytes, complete, data } with data the concatenated MEDIA
+ * payload (null until complete). The redirect target itself is never
+ * returned, only that one arrived: URLs carry session parameters and
+ * must not reach logs or errors. Throws BridgeError
+ * player/operation-failed on truncated or oversized input.
+ */
+export function parseSabrUmpResponse(input) {
+  const bytes = input instanceof Uint8Array ? input
+    : ArrayBuffer.isView(input)
+      ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+      : input instanceof ArrayBuffer ? new Uint8Array(input) : null
+  if (!bytes) {
+    throw bridgeFail('player/operation-failed',
+      'SABR UMP response is not bytes (ArrayBuffer or typed array)')
+  }
+  const parsed = {
+    segments: [], partTypes: {}, redirect: false, reloadPlayer: false,
+    sabrError: null, streamProtectionStatus: null, backoffTimeMs: null
+  }
+  const byHeaderId = new Map()
+  const fail = message => bridgeFail('player/operation-failed',
+    `SABR UMP response ${message}`)
+  let offset = 0
+  try {
+    while (offset < bytes.length) {
+      const type = readUmpVarint(bytes, offset)
+      if (!type) throw fail('has a truncated part type')
+      offset += type[1]
+      const size = readUmpVarint(bytes, offset)
+      if (!size) throw fail('has a truncated part size')
+      offset += size[1]
+      if (size[0] > SABR_MAX_RESPONSE_BYTES) throw fail('exceeds the 128 MiB budget')
+      if (offset + size[0] > bytes.length) throw fail('has a truncated part payload')
+      const payload = bytes.subarray(offset, offset + size[0])
+      offset += size[0]
+      parsed.partTypes[type[0]] = (parsed.partTypes[type[0]] ?? 0) + 1
+      switch (type[0]) {
+        case SABR_UMP_PART.MEDIA_HEADER: {
+          const segment = {
+            chunks: [], byteLength: 0, complete: false, data: null,
+            headerId: null, isInitialization: false, sequenceNumber: null,
+            startMs: null, durationMs: null, expectedBytes: null,
+            itag: null, lastModified: '0', xtags: ''
+          }
+          for (const [number, value] of sabrProtoFields(payload)) {
+            if (number === 1) segment.headerId = value
+            else if (number === 8) segment.isInitialization = !!value
+            else if (number === 9) segment.sequenceNumber = value
+            else if (number === 11) segment.startMs = value
+            else if (number === 12) segment.durationMs = value
+            else if (number === 13 && value instanceof Uint8Array) {
+              for (const [field, fieldValue] of sabrProtoFields(value)) {
+                if (field === 1) segment.itag = fieldValue
+                else if (field === 2) segment.lastModified = String(fieldValue)
+                else if (field === 3 && fieldValue instanceof Uint8Array) {
+                  segment.xtags = new TextDecoder().decode(fieldValue)
+                }
+              }
+            } else if (number === 14) segment.expectedBytes = value
+          }
+          segment.formatId = segment.itag == null ? null
+            : `${segment.itag}-${segment.lastModified}-${segment.xtags}`
+          byHeaderId.set(segment.headerId, segment)
+          parsed.segments.push(segment)
+          break
+        }
+        case SABR_UMP_PART.MEDIA: {
+          const headerId = readUmpVarint(payload, 0)
+          const segment = headerId && byHeaderId.get(headerId[0])
+          if (segment) {
+            segment.chunks.push(payload.subarray(headerId[1]))
+            segment.byteLength += payload.length - headerId[1]
+          }
+          break
+        }
+        case SABR_UMP_PART.MEDIA_END: {
+          const headerId = readUmpVarint(payload, 0)
+          const segment = headerId && byHeaderId.get(headerId[0])
+          if (segment) segment.complete = true
+          break
+        }
+        case SABR_UMP_PART.NEXT_REQUEST_POLICY:
+          for (const [number, value] of sabrProtoFields(payload)) {
+            if (number === 4) parsed.backoffTimeMs = value
+          }
+          break
+        case SABR_UMP_PART.SABR_REDIRECT: parsed.redirect = true; break
+        case SABR_UMP_PART.SABR_ERROR: {
+          let kind = ''
+          let code = 0
+          for (const [number, value] of sabrProtoFields(payload)) {
+            if (number === 1 && value instanceof Uint8Array) {
+              kind = new TextDecoder().decode(value)
+            } else if (number === 2) code = value
+          }
+          parsed.sabrError = { type: kind, code }
+          break
+        }
+        case SABR_UMP_PART.RELOAD_PLAYER_RESPONSE:
+          parsed.reloadPlayer = true
+          break
+        case SABR_UMP_PART.STREAM_PROTECTION_STATUS:
+          for (const [number, value] of sabrProtoFields(payload)) {
+            if (number === 1) parsed.streamProtectionStatus = value
+          }
+          break
+        default: break // context updates and unknown parts: host session state
+      }
+    }
+  } catch (error) {
+    if (error instanceof BridgeError) throw error
+    throw fail(`could not be parsed: ${error.message}`)
+  }
+  for (const segment of parsed.segments) {
+    if (segment.complete && segment.byteLength > 0) {
+      const data = new Uint8Array(segment.byteLength)
+      let at = 0
+      for (const chunk of segment.chunks) {
+        data.set(chunk, at)
+        at += chunk.length
+      }
+      segment.data = data.buffer
+    }
+    delete segment.chunks
+  }
+  return parsed
+}
+
+const sabrSegmentCacheKey = segment =>
+  `${segment.formatId}|${segment.isInitialization ? 'init' : segment.sequenceNumber}`
+
 /**
  * The bridge's Shaka scheme plugin for one SABR stream. Every segment
  * request Shaka makes on sabrData.scheme is forwarded as plain data
- * to segmentRequest (the host/Rust callback) with the SABR session
- * inputs and the injected client version; the callback's bytes become
- * the Shaka response. Without a callback each request rejects
- * player/sabr-unsupported. Returns a Shaka AbortableOperation when
- * the shaka instance provides one, else a plain { promise, abort }.
+ * to the host hook with the SABR session inputs and the injected
+ * client version: segmentRequest returns finished segment bytes, or
+ * umpRequest returns the raw UMP response and the bridge extracts the
+ * wanted init/media segment (caching complete segments sent ahead).
+ * Without either hook each request rejects player/sabr-unsupported.
+ * Returns a Shaka AbortableOperation when the shaka instance provides
+ * one, else a plain { promise, abort }.
  */
 export function createSabrSchemePlugin(sabrData, {
-  segmentRequest = null, innertubeClientVersion = null, shaka = null,
-  initIndexRequest = null, initIndexDocuments = null,
+  segmentRequest = null, umpRequest = null, innertubeClientVersion = null,
+  shaka = null, initIndexRequest = null, initIndexDocuments = null,
   requestInitIndex = null, manifestData = null, hasInitIndexSource = null
 } = {}) {
+  requireFunction(segmentRequest, 'sabrSegmentRequest', 'player/invalid-argument')
+  requireFunction(umpRequest, 'sabrUmpRequest', 'player/invalid-argument')
   const data = withClientVersion(sabrData, innertubeClientVersion)
   const ownInitIndex = requestInitIndex ? null : createSabrInitIndexResolver({
     documents: initIndexDocuments ?? data.initIndexDocuments ?? null,
@@ -551,37 +1116,69 @@ export function createSabrSchemePlugin(sabrData, {
   const resolveInitIndex = requestInitIndex ?? ownInitIndex.resolve
   const initIndexAvailable = hasInitIndexSource ??
     (requestInitIndex ? true : ownInitIndex.hasSource)
+  // Complete segments the server sent ahead in a UMP response, by
+  // formatId + init/sequence. Bounded: the server sends a few ahead,
+  // and a seek elsewhere simply misses and asks the host again.
+  const segmentCache = new Map()
+  const cacheSegment = segment => {
+    if (!segment.complete || !segment.data || !segment.formatId) return
+    if (segment.expectedBytes != null &&
+        segment.byteLength !== segment.expectedBytes) return
+    segmentCache.set(sabrSegmentCacheKey(segment), segment)
+    while (segmentCache.size > 64) {
+      segmentCache.delete(segmentCache.keys().next().value)
+    }
+  }
   const plugin = (uri, request, requestType, progressUpdated) => {
     const controller = new AbortController()
     let rejectAbort
     const aborted = new Promise((_resolve, reject) => { rejectAbort = reject })
     const promise = (async () => {
       const startedAt = Date.now()
-      const { formatId, isInit, streamKind } = parseSabrUri(uri)
+      const {
+        formatId, isInit, streamKind, sequenceNumber, startTimeMs,
+        resolution, videoFormatId
+      } = parseSabrUri(uri)
       // Shaka's manifest parser asks for `&init` first: answer from
       // the raw init/index document Rust/host supplied when there is
       // one (the full document, as the app's init cache returns; the
       // parser slices init/index by range). Without a document
-      // source the segment callback still gets the request.
+      // source, or when it cannot answer, the host hook still gets
+      // the request; with no hook either, the document error stands.
       if (isInit && initIndexAvailable) {
-        const doc = await Promise.race([
-          resolveInitIndex({ uri, formatId, scheme: data.scheme },
-            { signal: controller.signal }),
-          aborted
-        ])
-        return {
-          uri: doc.uri ?? uri,
-          originalUri: uri,
-          data: doc.data,
-          headers: doc.headers ?? {},
-          timeMs: Date.now() - startedAt,
-          fromCache: false
+        try {
+          const doc = await Promise.race([
+            resolveInitIndex({ uri, formatId, scheme: data.scheme },
+              { signal: controller.signal }),
+            aborted
+          ])
+          return {
+            uri: doc.uri ?? uri,
+            originalUri: uri,
+            data: doc.data,
+            headers: doc.headers ?? {},
+            timeMs: Date.now() - startedAt,
+            fromCache: false
+          }
+        } catch (error) {
+          if (!segmentRequest && !umpRequest) throw error
         }
       }
-      if (!segmentRequest) {
+      // A segment sent ahead in an earlier UMP response answers
+      // without another host POST.
+      const cached = formatId && segmentCache.get(
+        `${formatId}|${isInit ? 'init' : sequenceNumber}`)
+      if (cached) {
+        return {
+          uri, originalUri: uri, data: cached.data, headers: {},
+          timeMs: Date.now() - startedAt, fromCache: true
+        }
+      }
+      if (!segmentRequest && !umpRequest) {
         throw sabrUnsupported(
           `SABR ${isInit ? 'init/index' : 'segment'} request on scheme ${data.scheme} ` +
-          'has no host/Rust callback (options.sabrSegmentRequest' +
+          'has no host/Rust callback (options.sabrUmpRequest, ' +
+          'options.sabrSegmentRequest' +
           (isInit ? ', sabrData.initIndexDocuments or options.sabrInitIndexRequest' : '') +
           ' or options.sabrSetup)')
       }
@@ -589,26 +1186,33 @@ export function createSabrSchemePlugin(sabrData, {
       if (data.innertubeClientVersion) {
         headers['X-Youtube-Client-Version'] = data.innertubeClientVersion
       }
+      const hostRequest = {
+        scheme: data.scheme,
+        uri,
+        formatId,
+        format: parseSabrFormatId(formatId),
+        isInit,
+        streamKind,
+        sequenceNumber,
+        startTimeMs,
+        resolution,
+        videoFormatId,
+        url: data.url,
+        method: request?.method ?? 'GET',
+        headers,
+        body: request?.body ?? null,
+        requestType: requestType ?? null,
+        innertubeClientVersion: data.innertubeClientVersion ?? null,
+        clientInfo: data.clientInfo ?? null,
+        poToken: data.poToken ?? null,
+        ustreamerConfig: data.ustreamerConfig ?? null,
+        sabrData: data
+      }
       let result
       try {
         result = await Promise.race([
-          segmentRequest({
-            scheme: data.scheme,
-            uri,
-            formatId,
-            isInit,
-            streamKind,
-            url: data.url,
-            method: request?.method ?? 'GET',
-            headers,
-            body: request?.body ?? null,
-            requestType: requestType ?? null,
-            innertubeClientVersion: data.innertubeClientVersion ?? null,
-            clientInfo: data.clientInfo ?? null,
-            poToken: data.poToken ?? null,
-            ustreamerConfig: data.ustreamerConfig ?? null,
-            sabrData: data
-          }, { signal: controller.signal, progressUpdated }),
+          (segmentRequest ?? umpRequest)(hostRequest,
+            { signal: controller.signal, progressUpdated }),
           aborted
         ])
       } catch (error) {
@@ -619,10 +1223,64 @@ export function createSabrSchemePlugin(sabrData, {
       if (result == null) {
         throw sabrUnsupported(`SABR segment request for ${uri} returned nothing`)
       }
+      if (segmentRequest) {
+        return {
+          uri: result.uri ?? uri,
+          originalUri: uri,
+          data: await segmentDataBuffer(result, uri),
+          headers: result.headers ?? {},
+          timeMs: result.timeMs ?? (Date.now() - startedAt),
+          fromCache: false
+        }
+      }
+      // Raw UMP from the host hook: extract the wanted segment, cache
+      // the rest complete ones, and report session answers honestly
+      // (the host applies redirects/backoff and retries its POST).
+      const parsed = parseSabrUmpResponse(
+        result.data instanceof ArrayBuffer || ArrayBuffer.isView(result.data)
+          ? result.data : result)
+      for (const segment of parsed.segments) cacheSegment(segment)
+      const wanted = parsed.segments.filter(segment =>
+        segment.formatId === formatId &&
+        segment.isInitialization === isInit && segment.complete && segment.data)
+      const segment = wanted.find(candidate =>
+        isInit || sequenceNumber == null ||
+        candidate.sequenceNumber === sequenceNumber) ??
+        // Estimated references: accept the segment containing the
+        // requested time, as the server maps times to segments.
+        wanted.find(candidate => startTimeMs != null &&
+          candidate.startMs != null && candidate.durationMs != null &&
+          startTimeMs >= candidate.startMs &&
+          startTimeMs < candidate.startMs + candidate.durationMs)
+      if (!segment) {
+        const received = parsed.segments
+          .map(candidate => `${candidate.formatId ?? '?'}:` +
+            (candidate.isInitialization ? 'init' : candidate.sequenceNumber))
+          .join(', ') || 'none'
+        const session = parsed.sabrError
+          ? `; SABR_ERROR ${parsed.sabrError.type || '(unnamed)'} ` +
+            `code ${parsed.sabrError.code}`
+          : parsed.reloadPlayer ? '; RELOAD_PLAYER_RESPONSE'
+          : parsed.redirect ? '; SABR_REDIRECT handshake (host must ' +
+            'apply it and retry the POST)'
+          : parsed.backoffTimeMs != null
+            ? `; backoff ${parsed.backoffTimeMs} ms` : ''
+        throw bridgeFail('player/operation-failed',
+          `SABR UMP response carried no complete ${isInit ? 'init' : 'media'} ` +
+          `segment for ${formatId ?? uri}` +
+          (sequenceNumber != null && !isInit ? ` sequence ${sequenceNumber}` : '') +
+          ` (received: ${received})${session}`)
+      }
+      if (segment.expectedBytes != null &&
+          segment.byteLength !== segment.expectedBytes) {
+        throw bridgeFail('player/operation-failed',
+          `SABR segment for ${formatId} is ${segment.byteLength} bytes, ` +
+          `MediaHeader promised ${segment.expectedBytes}`)
+      }
       return {
         uri: result.uri ?? uri,
         originalUri: uri,
-        data: await segmentDataBuffer(result, uri),
+        data: segment.data,
         headers: result.headers ?? {},
         timeMs: result.timeMs ?? (Date.now() - startedAt),
         fromCache: false
@@ -638,9 +1296,12 @@ export function createSabrSchemePlugin(sabrData, {
       : { promise, abort }
   }
   // Standalone cleanup: abort in-flight init/index requests and drop
-  // the document cache (setupSabr's cleanup does this for the shared
-  // resolver it hosts).
-  plugin.cleanup = () => ownInitIndex?.dispose()
+  // the document and sent-ahead segment caches (setupSabr's cleanup
+  // does this for the shared resolver it hosts).
+  plugin.cleanup = () => {
+    segmentCache.clear()
+    ownInitIndex?.dispose()
+  }
   return plugin
 }
 
@@ -649,23 +1310,25 @@ export function createSabrSchemePlugin(sabrData, {
  * on `shaka` and returns { cleanup, scheme, sabrData } with the
  * client version injected. cleanup unregisters both (when the shaka
  * build exposes the unregister calls) and is idempotent.
- * Options: segmentRequest, parseManifest, sabrManifestParser (parser
- * factory), sabrSchemePlugin (ready scheme plugin), manifestData
- * (the JSON manifest, so the parser need not decode the data: URI),
- * innertubeClientVersion, initIndexRequest / initIndexDocuments
- * (raw init/index documents for the parser and the scheme plugin,
- * shared and cached; documents also read from
- * sabrData.initIndexDocuments). cleanup also aborts in-flight
- * init/index requests and drops their cache.
+ * Options: segmentRequest, umpRequest (raw UMP host hook),
+ * parseManifest, sabrManifestParser (parser factory), sabrSchemePlugin
+ * (ready scheme plugin), manifestData (the JSON manifest, so the
+ * parser need not decode the data: URI), innertubeClientVersion,
+ * initIndexRequest / initIndexDocuments (raw init/index documents for
+ * the parser and the scheme plugin, shared and cached; documents also
+ * read from sabrData.initIndexDocuments). cleanup also aborts
+ * in-flight init/index requests and drops their caches.
  */
 export function setupSabr(shaka, sabrData, options = {}) {
   const {
-    segmentRequest = null, parseManifest = null, sabrManifestParser = null,
-    sabrSchemePlugin = null, manifestData = null, innertubeClientVersion = null,
-    initIndexRequest = null, initIndexDocuments = null
+    segmentRequest = null, umpRequest = null, parseManifest = null,
+    sabrManifestParser = null, sabrSchemePlugin = null, manifestData = null,
+    innertubeClientVersion = null, initIndexRequest = null,
+    initIndexDocuments = null
   } = options ?? {}
   for (const [value, name] of [
-    [segmentRequest, 'sabrSegmentRequest'], [parseManifest, 'parseSabrManifest'],
+    [segmentRequest, 'sabrSegmentRequest'], [umpRequest, 'sabrUmpRequest'],
+    [parseManifest, 'parseSabrManifest'],
     [sabrManifestParser, 'sabrManifestParser'], [sabrSchemePlugin, 'sabrSchemePlugin'],
     [initIndexRequest, 'sabrInitIndexRequest']
   ]) {
@@ -686,16 +1349,16 @@ export function setupSabr(shaka, sabrData, options = {}) {
   const parserFactory = sabrManifestParser ??
     (() => new SabrManifestParser({
       manifestData, parseManifest, requestInitIndex: initIndex.resolve,
-      hasInitIndexSource: initIndex.hasSource, sabrData: data
+      hasInitIndexSource: initIndex.hasSource, sabrData: data, shaka
     }))
+  const schemePlugin = sabrSchemePlugin ?? createSabrSchemePlugin(data, {
+    segmentRequest, umpRequest, shaka, manifestData,
+    requestInitIndex: initIndex.resolve,
+    hasInitIndexSource: initIndex.hasSource
+  })
   registerParser.call(shaka.media.ManifestParser, SABR_MANIFEST_MIME_TYPE, parserFactory)
   try {
-    registerScheme.call(shaka.net.NetworkingEngine, data.scheme,
-      sabrSchemePlugin ?? createSabrSchemePlugin(data, {
-        segmentRequest, shaka, manifestData,
-        requestInitIndex: initIndex.resolve,
-        hasInitIndexSource: initIndex.hasSource
-      }))
+    registerScheme.call(shaka.net.NetworkingEngine, data.scheme, schemePlugin)
   } catch (error) {
     initIndex.dispose()
     shaka.media.ManifestParser.unregisterParserByMime?.(SABR_MANIFEST_MIME_TYPE)
@@ -710,6 +1373,7 @@ export function setupSabr(shaka, sabrData, options = {}) {
     cleanup() {
       if (cleanedUp) return
       cleanedUp = true
+      schemePlugin.cleanup?.()
       initIndex.dispose()
       try { shaka.net.NetworkingEngine.unregisterScheme?.(data.scheme) } catch { /* gone */ }
       try {
@@ -758,11 +1422,19 @@ export function setupSabr(shaka, sabrData, options = {}) {
  *   video }) before the manifest loads; it registers the parser and
  *   scheme itself and may return a cleanup function or an object with
  *   cleanup(). When present it wins over the hosted registration below.
+ * @param {Function} [options.sabrUmpRequest] host/Rust SABR fetch hook
+ *   for the bridge-hosted scheme plugin: performs one
+ *   VideoPlaybackAbrRequest POST and returns the raw UMP response,
+ *   (request, { signal, progressUpdated }) => bytes | { data, ... };
+ *   the bridge extracts the wanted segment. The request carries
+ *   formatId/format, isInit, sequenceNumber, startTimeMs, resolution,
+ *   videoFormatId and the session inputs (url, poToken,
+ *   ustreamerConfig, clientInfo).
  * @param {Function} [options.sabrSegmentRequest] host/Rust SABR segment
- *   callback for the bridge-hosted scheme plugin:
- *   (request, { signal, progressUpdated }) => bytes | { data, ... }.
- *   Without it (and without sabrSchemePlugin/sabrSetup) segment
- *   requests reject player/sabr-unsupported.
+ *   callback returning finished segment bytes instead of raw UMP;
+ *   wins over sabrUmpRequest. Without either (and without
+ *   sabrSchemePlugin/sabrSetup) segment requests reject
+ *   player/sabr-unsupported.
  * @param {Function} [options.parseSabrManifest] host/Rust manifest
  *   builder for the bridge-hosted SabrManifestParser:
  *   (manifestData, { uri, config, playerInterface }) => shaka manifest.
@@ -808,8 +1480,8 @@ export function createPlayer(options = {}) {
 async function createPlayerOnce(options, forget) {
   const {
     shakaUrl, video, config, onEvent, requestFilter, responseFilter,
-    sabrSetup, sabrSegmentRequest, parseSabrManifest, sabrManifestParser,
-    sabrSchemePlugin, sabrInitIndexRequest, sabrInitIndexDocuments,
+    sabrSetup, sabrSegmentRequest, sabrUmpRequest, parseSabrManifest,
+    sabrManifestParser, sabrSchemePlugin, sabrInitIndexRequest, sabrInitIndexDocuments,
     innertubeClientVersion, timeupdateIntervalMs = 250
   } = options ?? {}
   // Bridge config carrier, not a Shaka configure key: keep it out of
@@ -831,6 +1503,7 @@ async function createPlayerOnce(options, forget) {
   requireFunction(responseFilter, 'responseFilter', 'player/invalid-argument')
   requireFunction(sabrSetup, 'sabrSetup', 'player/invalid-argument')
   requireFunction(sabrSegmentRequest, 'sabrSegmentRequest', 'player/invalid-argument')
+  requireFunction(sabrUmpRequest, 'sabrUmpRequest', 'player/invalid-argument')
   requireFunction(parseSabrManifest, 'parseSabrManifest', 'player/invalid-argument')
   requireFunction(sabrManifestParser, 'sabrManifestParser', 'player/invalid-argument')
   requireFunction(sabrSchemePlugin, 'sabrSchemePlugin', 'player/invalid-argument')
@@ -956,8 +1629,10 @@ async function createPlayerOnce(options, forget) {
      * cannot cross from Rust, so the host injects its own. With
      * sabrData the bridge registers the manifest parser and the
      * segment scheme itself (setupSabr), forwarding to the
-     * sabrSegmentRequest / parseSabrManifest / sabrInitIndexRequest
-     * callbacks from createPlayer, overridable per load here (raw
+     * sabrUmpRequest / sabrSegmentRequest / parseSabrManifest /
+     * sabrInitIndexRequest callbacks from createPlayer, overridable
+     * per load here; without a parseSabrManifest the bridge parser
+     * builds the VOD manifest itself (raw
      * init/index documents also ride in sabrData.initIndexDocuments
      * or sabrInitIndexDocuments); a legacy sabrSetup
      * still registers everything itself instead. The bridge config's
@@ -970,6 +1645,7 @@ async function createPlayerOnce(options, forget) {
      */
     async loadSabr(manifest, {
       startTime = null, sabrData = null, sabrSegmentRequest: loadSegmentRequest,
+      sabrUmpRequest: loadUmpRequest,
       parseSabrManifest: loadParseManifest,
       sabrInitIndexRequest: loadInitIndexRequest,
       sabrInitIndexDocuments: loadInitIndexDocuments,
@@ -994,6 +1670,7 @@ async function createPlayerOnce(options, forget) {
         }
       }
       requireFunction(loadSegmentRequest, 'sabrSegmentRequest', 'player/invalid-argument')
+      requireFunction(loadUmpRequest, 'sabrUmpRequest', 'player/invalid-argument')
       requireFunction(loadParseManifest, 'parseSabrManifest', 'player/invalid-argument')
       requireFunction(loadInitIndexRequest, 'sabrInitIndexRequest',
         'player/invalid-argument')
@@ -1012,6 +1689,7 @@ async function createPlayerOnce(options, forget) {
             }) ?? null
             : setupSabr(shaka, sabrData, {
               segmentRequest: loadSegmentRequest ?? sabrSegmentRequest,
+              umpRequest: loadUmpRequest ?? sabrUmpRequest,
               parseManifest: loadParseManifest ?? parseSabrManifest,
               sabrManifestParser,
               sabrSchemePlugin,
@@ -1791,7 +2469,8 @@ export async function send(json) {
 
 export const OpenTubeXBridge = {
   BridgeError, SABR_MANIFEST_MIME_TYPE, SabrManifestParser,
-  createSabrSchemePlugin, createSabrInitIndexResolver, setupSabr,
+  createSabrSchemePlugin, createSabrInitIndexResolver, parseSabrUmpResponse,
+  setupSabr,
   createPlayer, createExtractor,
   mintPoToken, mintFromAttestation, poTokenValidForSecs, discardAttestation,
   attachPlayer, onEvent, emitEvent, send

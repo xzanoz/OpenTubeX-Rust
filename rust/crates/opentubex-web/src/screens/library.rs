@@ -8,7 +8,10 @@
 //! `opentubex_core::local_search`) with a case-sensitive toggle,
 //! newest/oldest sort (`latest_played_first` default), and the
 //! date-range/channel browse filters (`helpers/historyBrowse.js`);
-//! entries group by local day. Channels sort by name. Sort/search
+//! entries group by local day. Playlists carry the Vue view's
+//! search and eight sort orders (default latest played) with
+//! first-video thumbnails; channels search name/handle and sort
+//! by name either way, with the heading count badge. Sort/search
 //! state is screen-local; the shell does not persist it yet, and
 //! History's delete-all/repair/mark-all-watched actions still need
 //! shell callbacks.
@@ -44,7 +47,8 @@ fn number(doc: &Value, key: &str) -> Option<i64> {
 
 fn optional_text(doc: &Value, keys: &[&str]) -> Option<String> {
     let value = text(doc, keys);
-    (!value.is_empty()).then_some(value)
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// One watch-history record (`timeWatched` is epoch milliseconds).
@@ -166,6 +170,13 @@ pub fn group_history_by_day_sorted(
         }
     }
     days
+}
+
+/// Local `HH:MM` an entry was watched, for the row's time line
+/// under its day heading.
+pub fn watched_time_label(time_watched_ms: i64, utc_offset_minutes: i64) -> String {
+    let local_ms = (time_watched_ms + utc_offset_minutes * 60_000).rem_euclid(DAY_MS);
+    format!("{:02}:{:02}", local_ms / 3_600_000, local_ms / 60_000 % 60)
 }
 
 /// Days since 1970-01-01 for a civil date (Hinnant's algorithm,
@@ -337,16 +348,31 @@ pub struct PlaylistSummary {
     pub name: String,
     pub video_count: usize,
     pub protected: bool,
+    /// Custom thumbnail, else the first video's, like
+    /// `FtListPlaylist` (`customThumbnail || videos[0]`).
+    pub thumbnail: Option<String>,
+    pub created_ms: Option<i64>,
+    pub last_updated_ms: Option<i64>,
+    pub last_played_ms: Option<i64>,
 }
 
 impl PlaylistSummary {
     pub fn from_value(doc: &Value) -> Self {
-        let video_count = doc
-            .get("videos")
-            .and_then(Value::as_array)
+        let videos = doc.get("videos").and_then(Value::as_array);
+        let video_count = videos
             .map(Vec::len)
             .or_else(|| number(doc, "videoCount").map(|n| n.max(0) as usize))
             .unwrap_or(0);
+        let thumbnail = optional_text(doc, &["customThumbnail", "thumbnail", "thumbnailUrl"])
+            .or_else(|| {
+                let first = videos.and_then(|videos| videos.first())?;
+                optional_text(first, &["thumbnail", "thumbnailUrl"]).or_else(|| {
+                    let video_id = text(first, &["videoId"]);
+                    (!video_id.trim().is_empty())
+                        .then(|| crate::components::video_card::thumbnail_url(&video_id, false))
+                })
+            });
+        let epoch = |key: &str| number(doc, key).filter(|ms| *ms > 0);
         Self {
             id: text(doc, &["_id", "id"]),
             name: text(doc, &["playlistName", "name", "title"]),
@@ -355,12 +381,81 @@ impl PlaylistSummary {
                 .get("protected")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            thumbnail,
+            created_ms: epoch("createdAt"),
+            last_updated_ms: epoch("lastUpdatedAt"),
+            last_played_ms: epoch("lastPlayedAt"),
         }
     }
 }
 
-/// Parses playlist documents in the order given; the shell applies
-/// the user's sort preference (`sortUserPlaylists` in the Vue view).
+/// The Playlists page's sort orders (`sortUserPlaylists` in
+/// `helpers/playlists.js`, minus custom order, which needs the
+/// shell's saved order): name tie-breaks every date order, and a
+/// missing date counts as never, last for newest-first and first
+/// for oldest-first. Unknown values keep the given order.
+pub fn sort_playlists(playlists: &mut [PlaylistSummary], sort_by: &str) {
+    let by_name = |a: &PlaylistSummary, b: &PlaylistSummary| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    };
+    match sort_by {
+        "name_ascending" => playlists.sort_by(by_name),
+        "name_descending" => playlists.sort_by(|a, b| by_name(b, a)),
+        "latest_created_first" => {
+            playlists.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then_with(|| by_name(a, b)))
+        }
+        "earliest_created_first" => {
+            playlists.sort_by(|a, b| a.created_ms.cmp(&b.created_ms).then_with(|| by_name(a, b)))
+        }
+        "latest_updated_first" => playlists.sort_by(|a, b| {
+            b.last_updated_ms
+                .cmp(&a.last_updated_ms)
+                .then_with(|| by_name(a, b))
+        }),
+        "earliest_updated_first" => playlists.sort_by(|a, b| {
+            a.last_updated_ms
+                .cmp(&b.last_updated_ms)
+                .then_with(|| by_name(a, b))
+        }),
+        "latest_played_first" => playlists.sort_by(|a, b| {
+            b.last_played_ms
+                .cmp(&a.last_played_ms)
+                .then_with(|| by_name(a, b))
+        }),
+        "earliest_played_first" => playlists.sort_by(|a, b| {
+            a.last_played_ms
+                .cmp(&b.last_played_ms)
+                .then_with(|| by_name(a, b))
+        }),
+        _ => {}
+    }
+}
+
+/// Fuzzy playlist-name search (`filterPlaylistsBySearchAsync`
+/// without its matching-videos toggle, which needs the videos
+/// this summary does not carry).
+pub fn filter_playlists(playlists: &[PlaylistSummary], query: &str) -> Vec<PlaylistSummary> {
+    opentubex_core::local_search::filter_by_search(
+        playlists,
+        query,
+        &opentubex_core::local_search::define_search_fields(1, 0, 0),
+        &opentubex_core::local_search::LocalSearchOptions::default(),
+        |playlist| {
+            vec![opentubex_core::local_search::FieldValue::Text(
+                playlist.name.clone(),
+            )]
+        },
+    )
+    .into_iter()
+    .cloned()
+    .collect()
+}
+
+/// Parses playlist documents in the order given; the screen
+/// applies the sort (`sortUserPlaylists` in the Vue view).
 pub fn playlists_from_values(docs: &[Value]) -> Vec<PlaylistSummary> {
     let mut seen = std::collections::HashSet::new();
     docs.iter()
@@ -421,6 +516,37 @@ pub fn sort_channels_by_name(channels: &mut [ChannelSummary]) {
             .cmp(&b.name.to_lowercase())
             .then_with(|| a.id.cmp(&b.id))
     });
+}
+
+/// Name order either way (the Channels page's name sorts; its
+/// last-upload sorts need activity data this summary lacks).
+pub fn sort_channels(channels: &mut [ChannelSummary], sort_by: &str) {
+    sort_channels_by_name(channels);
+    if sort_by == "name_descending" {
+        channels.reverse();
+    }
+}
+
+/// Fuzzy channel search over name and handle, the fields the
+/// grid shows.
+pub fn filter_channels(channels: &[ChannelSummary], query: &str) -> Vec<ChannelSummary> {
+    opentubex_core::local_search::filter_by_search(
+        channels,
+        query,
+        &opentubex_core::local_search::define_search_fields(2, 0, 0),
+        &opentubex_core::local_search::LocalSearchOptions::default(),
+        |channel| {
+            vec![
+                opentubex_core::local_search::FieldValue::Text(channel.name.clone()),
+                opentubex_core::local_search::FieldValue::Text(
+                    channel.handle.clone().unwrap_or_default(),
+                ),
+            ]
+        },
+    )
+    .into_iter()
+    .cloned()
+    .collect()
 }
 
 /// Parses channel documents, dropping records without an ID, in
@@ -654,25 +780,37 @@ pub fn History(
                             "Remove {title} from history",
                             &[("title", &entry.title)],
                         );
-                        let title = if entry.title.is_empty() {
+                        let title = if entry.title.trim().is_empty() {
                             entry.video_id.clone()
                         } else {
                             entry.title.clone()
                         };
-                        let author = if entry.author.is_empty() {
+                        let author = if entry.author.trim().is_empty() {
                             entry.author_id.clone()
                         } else {
                             entry.author.clone()
                         };
-                        let author_line =
-                            (!author.is_empty()).then(|| match channel_href(&entry.author_id) {
+                        let author_line = (!author.trim().is_empty()).then(|| {
+                            match channel_href(&entry.author_id) {
                                 Some(href) => {
-                                    view! { <a class="author" href=href>{author}</a> }.into_any()
+                                    view! { <a class="author" dir="auto" href=href>{author}</a> }
+                                        .into_any()
                                 }
-                                None => view! { <span class="author">{author}</span> }.into_any(),
-                            });
+                                None => view! { <span class="author" dir="auto">{author}</span> }
+                                    .into_any(),
+                            }
+                        });
+                        let watched_at =
+                            watched_time_label(entry.time_watched_ms, utc_offset_minutes);
+                        // The Vue card dims watched videos; the class
+                        // carries that, the label says it in text.
+                        let entry_class = if entry.is_watched {
+                            "history-entry watched"
+                        } else {
+                            "history-entry"
+                        };
                         view! {
-                            <li class="history-entry">
+                            <li class=entry_class>
                                 // Same target as the title link below;
                                 // keep one tab stop per entry.
                                 <a
@@ -691,8 +829,16 @@ pub fn History(
                                     </div>
                                 </a>
                                 <span class="info">
-                                    <a class="title" href=watch_href(&entry.video_id)>{title}</a>
+                                    <a class="title" dir="auto" href=watch_href(&entry.video_id)>
+                                        {title}
+                                    </a>
                                     {author_line}
+                                    <span class="watchedAt">{watched_at}</span>
+                                    {entry.is_watched.then(|| view! {
+                                        <span class="watchedLabel">
+                                            {tr("Video.Watched", "Watched")}
+                                        </span>
+                                    })}
                                 </span>
                                 {on_remove.map(|on_remove| view! {
                                     <button
@@ -727,23 +873,94 @@ pub fn History(
     }
 }
 
-/// The viewer's playlists with their video counts, in given order.
+/// The viewer's playlists with thumbnails and video counts,
+/// with the Vue view's search and sort controls (state is local;
+/// the default is its `latest_played_first`). Duplicate and
+/// ID-less records collapse like the storage documents.
 #[component]
 pub fn UserPlaylists(
     playlists: Vec<PlaylistSummary>,
     #[prop(default = FeedStatus::Ready)] status: FeedStatus,
 ) -> impl IntoView {
-    let banner = status_banner(&status, !playlists.is_empty());
-    let body = if playlists.is_empty() {
-        empty_body(
-            &status,
-            tr("User Playlists.No playlists yet", "No playlists yet."),
-        )
-    } else {
+    let mut seen = std::collections::HashSet::new();
+    let playlists: Vec<PlaylistSummary> = playlists
+        .into_iter()
+        .filter(|playlist| !playlist.id.trim().is_empty() && seen.insert(playlist.id.clone()))
+        .collect();
+    let total = playlists.len();
+    let banner = status_banner(&status, total > 0);
+    let (query, set_query) = signal(String::new());
+    let (sort, set_sort) = signal("latest_played_first".to_owned());
+    let controls = (total > 0).then(|| {
+        view! {
+            <div class="libraryToolbar">
+                <input
+                    type="search"
+                    placeholder=tr("User Playlists.Search bar placeholder", "Search for Playlists")
+                    aria-label=tr("User Playlists.Search bar placeholder", "Search for Playlists")
+                    prop:value=move || query.get()
+                    on:input=move |ev| set_query.set(event_target_value(&ev))
+                />
+                <select
+                    aria-label=tr("Global.Sort By", "Sort")
+                    prop:value=move || sort.get()
+                    on:change=move |ev| set_sort.set(event_target_value(&ev))
+                >
+                    <option value="name_ascending">
+                        {tr("User Playlists.Sort By.NameAscending", "A-Z")}
+                    </option>
+                    <option value="name_descending">
+                        {tr("User Playlists.Sort By.NameDescending", "Z-A")}
+                    </option>
+                    <option value="latest_created_first">
+                        {tr("User Playlists.Sort By.LatestCreatedFirst", "Date Created (Newest)")}
+                    </option>
+                    <option value="earliest_created_first">
+                        {tr("User Playlists.Sort By.EarliestCreatedFirst", "Date Created (Oldest)")}
+                    </option>
+                    <option value="latest_updated_first">
+                        {tr("User Playlists.Sort By.LatestUpdatedFirst", "Date Updated (Newest)")}
+                    </option>
+                    <option value="earliest_updated_first">
+                        {tr("User Playlists.Sort By.EarliestUpdatedFirst", "Date Updated (Oldest)")}
+                    </option>
+                    <option value="latest_played_first">
+                        {tr("User Playlists.Sort By.LatestPlayedFirst", "Date Played (Newest)")}
+                    </option>
+                    <option value="earliest_played_first">
+                        {tr("User Playlists.Sort By.EarliestPlayedFirst", "Date Played (Oldest)")}
+                    </option>
+                </select>
+            </div>
+        }
+    });
+    let body = move || {
+        if total == 0 {
+            return empty_body(
+                &status,
+                tr(
+                    "User Playlists.You have no playlists. Click on the create new playlist button to create a new one.",
+                    "You have no playlists. Click on the create new playlist button to create a new one.",
+                ),
+            );
+        }
+        let mut shown = filter_playlists(&playlists, &query.get());
+        sort_playlists(&mut shown, &sort.get());
+        if shown.is_empty() {
+            return view! {
+                <p class="feed-empty">
+                    {tr(
+                        "User Playlists.Empty Search Message",
+                        "There are no videos in this playlist that match your search",
+                    )}
+                </p>
+            }
+            .into_any();
+        }
         view! {
             <ul>
-                {playlists.into_iter().map(|playlist| {
-                    let name = if playlist.name.is_empty() {
+                {shown.into_iter().map(|playlist| {
+                    let name = if playlist.name.trim().is_empty() {
                         playlist.id.clone()
                     } else {
                         playlist.name.clone()
@@ -751,7 +968,21 @@ pub fn UserPlaylists(
                     view! {
                         <li class="playlist-item">
                             <a class="info" href=playlist_href(&playlist.id)>
-                                <span class="name">{name}</span>
+                                {playlist.thumbnail.map(|src| view! {
+                                    <span class="videoThumbnail">
+                                        <img
+                                            class="thumbnailImage"
+                                            src=src
+                                            alt=""
+                                            loading="lazy"
+                                            decoding="async"
+                                        />
+                                        <span class="videoCountContainer" aria-hidden="true">
+                                            {playlist.video_count}
+                                        </span>
+                                    </span>
+                                })}
+                                <span class="name" dir="auto">{name}</span>
                                 <span class="video-count">
                                     {video_count_label(playlist.video_count)}
                                 </span>
@@ -767,33 +998,92 @@ pub fn UserPlaylists(
         <section class="user-playlists">
             <h2>{tr("Playlists", "Playlists")}</h2>
             {banner}
+            {controls}
             {body}
         </section>
     }
 }
 
-/// Subscribed channels as a grid, always in name order.
+/// Subscribed channels as a grid, with the Vue view's search
+/// and name sort; the heading carries its count badge.
 #[component]
 pub fn SubscribedChannels(
     channels: Vec<ChannelSummary>,
     #[prop(default = FeedStatus::Ready)] status: FeedStatus,
 ) -> impl IntoView {
-    let mut channels = channels;
-    sort_channels_by_name(&mut channels);
-    let banner = status_banner(&status, !channels.is_empty());
-    let body = if channels.is_empty() {
-        empty_body(
-            &status,
-            tr(
-                "Channels.No subscribed channels yet",
-                "No subscribed channels yet.",
-            ),
-        )
-    } else {
+    let mut seen = std::collections::HashSet::new();
+    let channels: Vec<ChannelSummary> = channels
+        .into_iter()
+        .filter(|channel| !channel.id.trim().is_empty() && seen.insert(channel.id.clone()))
+        .collect();
+    let total = channels.len();
+    let banner = status_banner(&status, total > 0);
+    let (query, set_query) = signal(String::new());
+    let (sort, set_sort) = signal("name_ascending".to_owned());
+    let count_badge = (total > 0).then(|| {
+        let label = tr_count(
+            "Global.Counts.Channel Count",
+            "1 channel | {count} channels",
+            total as i64,
+            &total.to_string(),
+        );
+        let title = label.clone();
+        view! {
+            <span class="countBadge" title=title>
+                <span aria-hidden="true">{total}</span>
+                <span class="visuallyHidden">{label}</span>
+            </span>
+        }
+    });
+    let controls = (total > 0).then(|| {
+        view! {
+            <div class="libraryToolbar">
+                <input
+                    type="search"
+                    placeholder=tr("Channels.Search bar placeholder", "Search Channels")
+                    aria-label=tr("Channels.Search bar placeholder", "Search Channels")
+                    prop:value=move || query.get()
+                    on:input=move |ev| set_query.set(event_target_value(&ev))
+                />
+                <select
+                    aria-label=tr("Global.Sort By", "Sort")
+                    prop:value=move || sort.get()
+                    on:change=move |ev| set_sort.set(event_target_value(&ev))
+                >
+                    <option value="name_ascending">
+                        {tr("User Playlists.Sort By.NameAscending", "A-Z")}
+                    </option>
+                    <option value="name_descending">
+                        {tr("User Playlists.Sort By.NameDescending", "Z-A")}
+                    </option>
+                </select>
+            </div>
+        }
+    });
+    let body = move || {
+        if total == 0 {
+            return empty_body(
+                &status,
+                tr("Channels.Empty", "Your channel list is currently empty."),
+            );
+        }
+        let mut shown = filter_channels(&channels, &query.get());
+        sort_channels(&mut shown, &sort.get());
+        if shown.is_empty() {
+            return view! {
+                <p class="feed-empty">
+                    {tr(
+                        "Settings.Data Settings.No Matching Channels",
+                        "No channels match your search",
+                    )}
+                </p>
+            }
+            .into_any();
+        }
         view! {
             <ul class="channel-grid">
-                {channels.into_iter().map(|channel| {
-                    let name = if channel.name.is_empty() {
+                {shown.into_iter().map(|channel| {
+                    let name = if channel.name.trim().is_empty() {
                         channel.id.clone()
                     } else {
                         channel.name.clone()
@@ -810,9 +1100,9 @@ pub fn SubscribedChannels(
                                         decoding="async"
                                     />
                                 })}
-                                <span class="name">{name}</span>
+                                <span class="name" dir="auto">{name}</span>
                                 {channel.handle.map(|handle| view! {
-                                    <span class="handle">{handle}</span>
+                                    <span class="handle" dir="auto">{handle}</span>
                                 })}
                             </a>
                         </li>
@@ -824,8 +1114,9 @@ pub fn SubscribedChannels(
     };
     view! {
         <section class="subscribed-channels">
-            <h2>{tr("Channels.Channels", "Channels")}</h2>
+            <h2>{tr("Channels.Title", "Channel List")} {count_badge}</h2>
             {banner}
+            {controls}
             {body}
         </section>
     }
@@ -941,6 +1232,97 @@ mod tests {
         assert_eq!(video_count_label(1), "1 video");
         assert_eq!(video_count_label(0), "0 videos");
         assert_eq!(video_count_label(3), "3 videos");
+    }
+
+    #[test]
+    fn playlist_thumbnail_and_dates_come_from_the_document() {
+        let docs = vec![
+            json!({
+                "_id": "p1", "playlistName": "Custom",
+                "customThumbnail": "https://example.test/custom.jpg",
+                "createdAt": 100, "lastUpdatedAt": 200, "lastPlayedAt": 300,
+                "videos": [{ "videoId": "abc" }]
+            }),
+            json!({
+                "_id": "p2", "playlistName": "First video",
+                "videos": [{ "videoId": "xyz" }, { "videoId": "later" }]
+            }),
+            json!({
+                "_id": "p3", "playlistName": "Saved thumb",
+                "videos": [{ "videoId": "ext", "thumbnail": "https://example.test/ext.jpg" }]
+            }),
+            json!({ "_id": "p4", "playlistName": "Empty", "videos": [] }),
+        ];
+        let playlists = playlists_from_values(&docs);
+        assert_eq!(
+            playlists[0].thumbnail.as_deref(),
+            Some("https://example.test/custom.jpg")
+        );
+        assert_eq!(playlists[0].created_ms, Some(100));
+        assert_eq!(playlists[0].last_updated_ms, Some(200));
+        assert_eq!(playlists[0].last_played_ms, Some(300));
+        assert_eq!(
+            playlists[1].thumbnail.as_deref(),
+            Some("https://i.ytimg.com/vi/xyz/maxresdefault.jpg")
+        );
+        assert_eq!(
+            playlists[2].thumbnail.as_deref(),
+            Some("https://example.test/ext.jpg")
+        );
+        assert_eq!(playlists[3].thumbnail, None);
+        assert_eq!(playlists[3].last_played_ms, None);
+    }
+
+    #[test]
+    fn playlist_sort_and_search_match_the_vue_view() {
+        let playlist = |id: &str, name: &str, played: Option<i64>| PlaylistSummary {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            last_played_ms: played,
+            ..Default::default()
+        };
+        let mut playlists = vec![
+            playlist("1", "banana", None),
+            playlist("2", "Apple", Some(50)),
+            playlist("3", "cherry", Some(90)),
+        ];
+        let ids = |list: &[PlaylistSummary]| list.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        // Never played goes last newest-first, first oldest-first.
+        sort_playlists(&mut playlists, "latest_played_first");
+        assert_eq!(ids(&playlists), ["3", "2", "1"]);
+        sort_playlists(&mut playlists, "earliest_played_first");
+        assert_eq!(ids(&playlists), ["1", "2", "3"]);
+        sort_playlists(&mut playlists, "name_descending");
+        assert_eq!(ids(&playlists), ["3", "1", "2"]);
+        sort_playlists(&mut playlists, "custom");
+        assert_eq!(ids(&playlists), ["3", "1", "2"]);
+        assert_eq!(ids(&filter_playlists(&playlists, "apple")), ["2"]);
+        assert_eq!(filter_playlists(&playlists, "").len(), 3);
+        assert!(filter_playlists(&playlists, "zzz").is_empty());
+    }
+
+    #[test]
+    fn channel_search_covers_handle_and_sort_reverses() {
+        let docs = vec![
+            json!({ "id": "UC1", "name": "Apple", "handle": "@fruit" }),
+            json!({ "id": "UC2", "name": "Banana", "thumbnail": "  " }),
+        ];
+        let mut channels = channels_from_values(&docs);
+        // Whitespace-only thumbnail is no thumbnail.
+        assert_eq!(channels[1].thumbnail, None);
+        let ids = |list: &[ChannelSummary]| list.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&filter_channels(&channels, "fruit")), ["UC1"]);
+        assert_eq!(ids(&filter_channels(&channels, "banana")), ["UC2"]);
+        sort_channels(&mut channels, "name_descending");
+        assert_eq!(ids(&channels), ["UC2", "UC1"]);
+    }
+
+    #[test]
+    fn watched_time_is_local() {
+        // 2023-11-14T22:13:20Z is 06:13 next day at UTC+8.
+        assert_eq!(watched_time_label(1_700_000_000_000, 480), "06:13");
+        assert_eq!(watched_time_label(1_700_000_000_000, 0), "22:13");
+        assert_eq!(watched_time_label(0, -300), "19:00");
     }
 
     #[test]

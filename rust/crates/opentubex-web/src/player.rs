@@ -1467,6 +1467,10 @@ pub struct Player {
     /// `loop_video`, and the reverse, as in the JS player where
     /// enabling A-B repeat sets `video.loop = false`.
     pub ab_repeat_enabled: bool,
+    /// The `disableAbRepeat` setting: no A-B repeat or chapter
+    /// loop at all. Kept across loads, like the setting; see
+    /// [`Player::set_ab_repeat_disabled`].
+    pub ab_repeat_disabled: bool,
     /// Whole-video loop (`video.loop` in JS): `ended` seeks home and
     /// plays again instead of autoplaying the next queue row. Kept
     /// across loads, like the attribute on the persistent element.
@@ -1503,6 +1507,7 @@ impl Default for Player {
             ab_repeat_start: None,
             ab_repeat_end: None,
             ab_repeat_enabled: false,
+            ab_repeat_disabled: false,
             loop_video: false,
         }
     }
@@ -1986,10 +1991,15 @@ impl Player {
     // ------------------------------------------- chapters / A-B / loop
 
     /// Replaces the chapter list, normalized the way Watch builds
-    /// `videoChapters`: sorted by start, a later chapter at the same
-    /// start replaces the earlier one, and each end is the next
-    /// start when the source left it unset or past it. Chapters at
-    /// or past a known duration are dropped. The A-B range is left
+    /// `videoChapters` (`finalizeChapters`): sorted by start, a
+    /// later chapter at the same start replaces the earlier one,
+    /// and each end is the next chapter's start, so chapters are
+    /// contiguous even when a SponsorBlock segment ended earlier.
+    /// The last chapter keeps its own end (clamped to a known
+    /// duration), or `0.0` for the duration fallback. Chapters at
+    /// or past a known duration are dropped; with no duration yet
+    /// they stay, and `chapter_loop_range` rejects the ones past
+    /// the duration once it is known. The A-B range is left
     /// alone; `looped_chapter_index` simply stops matching it.
     pub fn set_chapters(&mut self, chapters: Vec<Chapter>) {
         let mut chapters: Vec<Chapter> = chapters
@@ -2014,14 +2024,17 @@ impl Player {
         for index in 0..deduped.len() {
             let next_start = deduped.get(index + 1).map(|chapter| chapter.start);
             let chapter = &mut deduped[index];
-            if chapter.end.partial_cmp(&chapter.start) != Some(std::cmp::Ordering::Greater)
-                || next_start.is_some_and(|next| chapter.end > next)
-            {
-                chapter.end = next_start.unwrap_or(0.0);
-            }
-            if self.duration > 0.0 && chapter.end > self.duration {
-                chapter.end = self.duration;
-            }
+            chapter.end = match next_start {
+                Some(next) => next,
+                None if chapter.end.is_finite() && chapter.end > chapter.start => {
+                    if self.duration > 0.0 {
+                        chapter.end.min(self.duration)
+                    } else {
+                        chapter.end
+                    }
+                }
+                None => 0.0,
+            };
         }
         self.chapters = deduped;
     }
@@ -2138,9 +2151,11 @@ impl Player {
     }
 
     /// Whether both A-B points are set and valid
-    /// (`abRepeatAvailable`); live streams cannot repeat.
+    /// (`abRepeatAvailable`); live streams cannot repeat, and
+    /// neither can a disabled A-B repeat.
     pub fn ab_repeat_available(&self) -> bool {
         !self.is_live
+            && !self.ab_repeat_disabled
             && self.ab_repeat_start.is_some()
             && self.ab_repeat_end.is_some()
             && self.ab_repeat_validation().is_none()
@@ -2152,7 +2167,7 @@ impl Player {
     /// timeupdate outside the range pulls playback to A, as the JS
     /// boundary check does.
     pub fn set_ab_repeat(&mut self, start: f64, end: f64) -> bool {
-        if self.is_live {
+        if self.is_live || self.ab_repeat_disabled {
             return false;
         }
         let previous = (self.ab_repeat_start, self.ab_repeat_end);
@@ -2172,7 +2187,7 @@ impl Player {
     /// turns it off. Returns the validation error, if any, and
     /// leaves the points untouched then.
     pub fn set_ab_repeat_boundary(&mut self, end_point: bool) -> Option<AbRepeatValidation> {
-        if self.is_live {
+        if self.is_live || self.ab_repeat_disabled {
             return None;
         }
         let previous = (self.ab_repeat_start, self.ab_repeat_end);
@@ -2212,6 +2227,26 @@ impl Player {
         self.ab_repeat_enabled = false;
     }
 
+    /// Applies the `disableAbRepeat` setting: disabling clears
+    /// the range outright (the JS watcher calls `resetAbRepeat`),
+    /// so a chapter loop stops and `looped_chapter_index` reads
+    /// `None` (the UI hides the loop button) until re-enabled.
+    pub fn set_ab_repeat_disabled(&mut self, disabled: bool) {
+        if disabled {
+            self.clear_ab_repeat();
+        }
+        self.ab_repeat_disabled = disabled;
+    }
+
+    /// A newly reported duration can leave the A-B range outside
+    /// it; `updateAbRepeatDuration` then turns the repeat off
+    /// instead of leaving it enabled but unusable.
+    fn ab_repeat_duration_changed(&mut self) {
+        if self.ab_repeat_validation().is_some() {
+            self.ab_repeat_enabled = false;
+        }
+    }
+
     /// Whole-video loop on or off; turning it on turns A-B repeat
     /// off, the mutual exclusion the JS controls keep.
     pub fn set_loop_video(&mut self, loop_video: bool) {
@@ -2242,10 +2277,11 @@ impl Player {
 
     /// The chapter A-B repeat currently loops, mirroring
     /// `loopedChapterIndex`: outer `None` when chapters cannot loop
-    /// at all (live, or no chapters), `Some(None)` when none is
-    /// looped (the JS `-1`), `Some(Some(index))` for the looped one.
+    /// at all (live, A-B repeat disabled, or no chapters),
+    /// `Some(None)` when none is looped (the JS `-1`),
+    /// `Some(Some(index))` for the looped one.
     pub fn looped_chapter_index(&self) -> Option<Option<usize>> {
-        if self.is_live || self.chapters.is_empty() {
+        if self.is_live || self.ab_repeat_disabled || self.chapters.is_empty() {
             return None;
         }
         if !self.ab_repeat_enabled || !self.ab_repeat_available() {
@@ -2288,15 +2324,21 @@ impl Player {
     }
 
     /// A-B boundary check on a position report
-    /// (`checkAbRepeatBoundary`): playback before A or reaching B
-    /// (within the JS 12 ms tolerance) seeks back to A. JS also
-    /// schedules a timer for the boundary; here the check runs on
-    /// timeupdate/snapshot reports, so B can overshoot by one
-    /// report interval before the seek.
+    /// (`checkAbRepeatBoundary`): a position before A or reaching
+    /// B (within the JS 12 ms tolerance) seeks back to A. Like
+    /// the JS check it runs paused and buffering too, so a seek
+    /// past the chapter end is pulled back on `seeked` instead of
+    /// escaping the loop; only idle/error/ended skip it (ended
+    /// repeats through its own handler). JS also schedules a
+    /// timer for the boundary; here the check runs on
+    /// timeupdate/snapshot/seeked/play reports, so B can
+    /// overshoot by one report interval before the seek.
     fn ab_repeat_check(&mut self) -> Vec<BridgeCommand> {
         const TOLERANCE: f64 = 0.012;
-        if self.state != PlayerState::Playing
-            || !self.ab_repeat_enabled
+        if matches!(
+            self.state,
+            PlayerState::Idle | PlayerState::Error(_) | PlayerState::Ended
+        ) || !self.ab_repeat_enabled
             || !self.ab_repeat_available()
         {
             return Vec::new();
@@ -2426,6 +2468,7 @@ impl Player {
         }
         if let Some(duration) = snapshot.duration {
             self.duration = duration;
+            self.ab_repeat_duration_changed();
         }
         if let Some(buffered) = snapshot.buffered {
             self.buffered = buffered;
@@ -2497,6 +2540,7 @@ impl Player {
                     // wipe a duration the shell already knew.
                     if duration.is_finite() && duration > 0.0 {
                         self.duration = duration;
+                        self.ab_repeat_duration_changed();
                     }
                     if self.state == PlayerState::Loading {
                         self.state = PlayerState::Paused;
@@ -2511,7 +2555,10 @@ impl Player {
                 ) {
                     self.state = PlayerState::Playing;
                 }
-                Vec::new()
+                // `handlePlay` schedules the boundary, which seeks
+                // straight to A when playback resumes outside the
+                // range instead of playing on past B.
+                self.ab_repeat_check()
             }
             BridgeEvent::Pause => {
                 if matches!(
@@ -2537,6 +2584,7 @@ impl Player {
                 }
                 if duration > 0.0 {
                     self.duration = duration;
+                    self.ab_repeat_duration_changed();
                 }
                 // Dropped drift leaves the playhead (and SponsorBlock
                 // decisions) where the seek/load put it.
@@ -2595,7 +2643,16 @@ impl Player {
                 self.seek_pending = None;
                 self.stale_ticks = 0;
                 self.current_time = finite(current_time, self.current_time).max(0.0);
-                Vec::new()
+                // `handleSeeked` checks the boundary at once, even
+                // paused: seeking past a looped chapter's end (or
+                // before its start) lands back at its start. An
+                // unknown (non-finite) landing position checks
+                // nothing, since the playhead did not move.
+                if current_time.is_finite() {
+                    self.ab_repeat_check()
+                } else {
+                    Vec::new()
+                }
             }
             BridgeEvent::RateChanged { rate } => {
                 self.rate = finite(rate, self.rate).clamp(0.1, 4.0);
@@ -4373,5 +4430,78 @@ mod tests {
         }]);
         assert_eq!(player.chapter_loop_range(0), None);
         assert!(player.toggle_chapter_loop(0).is_empty());
+    }
+
+    #[test]
+    fn chapter_loop_boundary_events_duration_and_disabled_setting() {
+        // Chapters are contiguous like Watch's finalizeChapters: a
+        // segment ending before the next chapter still loops to
+        // the next start; the last chapter keeps its own end.
+        let mut player = playing_player();
+        player.set_chapters(vec![
+            Chapter {
+                title: "First".into(),
+                start: 0.0,
+                end: 30.0,
+            },
+            Chapter {
+                title: "Second".into(),
+                start: 40.0,
+                end: 50.0,
+            },
+        ]);
+        assert_eq!(player.chapters[0].end, 40.0);
+        assert_eq!(player.chapter_loop_range(0), Some((0.0, 40.0)));
+        assert_eq!(player.chapters[1].end, 50.0);
+
+        // A paused seek past the looped chapter's end is pulled
+        // back on seeked, as handleSeeked checks the boundary.
+        assert!(player.toggle_chapter_loop(0).is_empty()); // already inside
+        player.apply_event(BridgeEvent::Pause);
+        assert_eq!(
+            player.apply_event(BridgeEvent::Seeked { current_time: 45.0 }),
+            [BridgeCommand::Seek { seconds: 0.0 }]
+        );
+        // Resuming outside the range seeks to A on play, and a
+        // buffering timeupdate past B repeats too.
+        player.apply_event(BridgeEvent::Seeked { current_time: 0.0 });
+        player.current_time = 45.0;
+        assert_eq!(
+            player.apply_event(BridgeEvent::Play),
+            [BridgeCommand::Seek { seconds: 0.0 }]
+        );
+        player.apply_event(BridgeEvent::Seeked { current_time: 0.0 });
+        player.apply_event(BridgeEvent::Waiting);
+        assert_eq!(
+            player.apply_event(BridgeEvent::TimeUpdate {
+                current_time: 40.0,
+                duration: 100.0,
+            }),
+            [BridgeCommand::Seek { seconds: 0.0 }]
+        );
+
+        // The disableAbRepeat setting clears the loop, hides the
+        // loop button (looped reads None), and blocks re-setting
+        // until it is turned back off.
+        player.set_ab_repeat_disabled(true);
+        assert_eq!(player.looped_chapter_index(), None);
+        assert_eq!((player.ab_repeat_start, player.ab_repeat_end), (None, None));
+        assert!(player.toggle_chapter_loop(0).is_empty());
+        assert!(!player.set_ab_repeat(0.0, 40.0));
+        player.set_ab_repeat_disabled(false);
+        player.toggle_chapter_loop(0);
+        assert_eq!(player.looped_chapter_index(), Some(Some(0)));
+
+        // A duration that shrinks inside the range turns the
+        // repeat off (updateAbRepeatDuration), not just unusable.
+        let mut player = chaptered_player();
+        player.toggle_chapter_loop(1); // 10..80 of 100
+        assert!(player.ab_repeat_enabled);
+        player.apply_event(BridgeEvent::TimeUpdate {
+            current_time: 20.0,
+            duration: 50.0,
+        });
+        assert!(!player.ab_repeat_enabled);
+        assert_eq!(player.looped_chapter_index(), Some(None));
     }
 }

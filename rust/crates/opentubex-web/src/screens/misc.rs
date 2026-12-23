@@ -3438,6 +3438,9 @@ pub struct WatchInfo {
     /// SponsorBlock segments the shell already fetched for this
     /// video (`sponsorBlockSegments`), auto-skipped per category.
     pub segments: Vec<crate::player::SponsorSegment>,
+    /// Chapters from the document (`chapters`/`videoChapters`), or
+    /// SponsorBlock `chapter` segments when it carries none.
+    pub chapters: Vec<crate::player::Chapter>,
     /// DeArrow correction the shell already fetched (`deArrow`
     /// branding entry, or a bare `deArrowTitle`).
     pub correction: Option<crate::player::Correction>,
@@ -3463,7 +3466,25 @@ impl WatchInfo {
                     ..Default::default()
                 })
             });
+        // Document chapters win; SponsorBlock community chapters
+        // (in `sponsorBlockSegments` or their own list) fill in.
+        let mut chapters = crate::player::chapters_from_value(doc, &video_id);
+        if chapters.is_empty() {
+            for key in [
+                "videoChapters",
+                "sponsorBlockChapters",
+                "sponsorBlockSegments",
+            ] {
+                if let Some(value) = doc.get(key) {
+                    chapters = crate::player::chapters_from_value(value, &video_id);
+                    if !chapters.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
         Self {
+            chapters,
             manifest_src: ["manifestSrc", "dashUrl", "hlsUrl"]
                 .iter()
                 .map(|key| text(doc, key))
@@ -3534,6 +3555,9 @@ pub fn watch_player(
     if info.length_seconds > 0 {
         player.duration = info.length_seconds as f64;
     }
+    // After `load` (which clears chapters) and the duration, so
+    // `set_chapters` can drop/clamp against it.
+    player.set_chapters(info.chapters.clone());
     (player, commands)
 }
 
@@ -3648,6 +3672,28 @@ pub fn WatchShell(
                     .unwrap_or_default();
                 let progress = (state.progress() * 1000.0) as i64;
                 let duration = state.duration;
+                let chapters = state.chapters.clone();
+                let current_chapter = state.current_chapter_index();
+                let looped_chapter = state.looped_chapter_index().flatten();
+                // Loop toggles the active chapter, or stops the
+                // looped one when the playhead has left it.
+                let loop_target = looped_chapter.or(current_chapter);
+                let loop_title = loop_target
+                    .and_then(|index| chapters.get(index))
+                    .map(|chapter| chapter.title.clone());
+                let loop_disabled = match loop_target {
+                    Some(index) => {
+                        looped_chapter != Some(index)
+                            && state.chapter_loop_range(index).is_none()
+                    }
+                    None => true,
+                };
+                let chapter_nav = |action| state.chapter_navigation_target(action).is_some();
+                let has_previous_chapter =
+                    chapter_nav(crate::player::ChapterNav::Previous);
+                let has_restart_chapter =
+                    chapter_nav(crate::player::ChapterNav::Restart);
+                let has_next_chapter = chapter_nav(crate::player::ChapterNav::Next);
                 view! {
                     <div class="player-controls">
                         <button
@@ -3807,6 +3853,134 @@ pub fn WatchShell(
                                                 .collect_view()}
                                         </select>
                                     </label>
+                                }
+                            })}
+                        {(!chapters.is_empty())
+                            .then(|| {
+                                view! {
+                                    <nav
+                                        class="player-chapters"
+                                        aria-label=tr("Chapters.Chapters", "Chapters")
+                                    >
+                                        <button
+                                            type="button"
+                                            disabled=!has_previous_chapter
+                                            on:click=move |_| {
+                                                let mut commands = Vec::new();
+                                                player.update(|player| {
+                                                    commands = player.navigate_chapter(
+                                                        crate::player::ChapterNav::Previous,
+                                                    )
+                                                });
+                                                act.run(commands);
+                                            }
+                                        >
+                                            {tr("Player.Previous chapter", "Previous chapter")}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled=!has_restart_chapter
+                                            on:click=move |_| {
+                                                let mut commands = Vec::new();
+                                                player.update(|player| {
+                                                    commands = player.navigate_chapter(
+                                                        crate::player::ChapterNav::Restart,
+                                                    )
+                                                });
+                                                act.run(commands);
+                                            }
+                                        >
+                                            {tr("Player.Restart chapter", "Restart chapter")}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled=!has_next_chapter
+                                            on:click=move |_| {
+                                                let mut commands = Vec::new();
+                                                player.update(|player| {
+                                                    commands = player.navigate_chapter(
+                                                        crate::player::ChapterNav::Next,
+                                                    )
+                                                });
+                                                act.run(commands);
+                                            }
+                                        >
+                                            {tr(
+                                                "KeyboardShortcutPrompt.Next Chapter",
+                                                "Next chapter",
+                                            )}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="player-chapter-loop"
+                                            aria-pressed=looped_chapter.is_some().to_string()
+                                            disabled=loop_disabled
+                                            on:click=move |_| {
+                                                if let Some(index) = loop_target {
+                                                    let mut commands = Vec::new();
+                                                    player.update(|player| {
+                                                        commands =
+                                                            player.toggle_chapter_loop(index)
+                                                    });
+                                                    act.run(commands);
+                                                }
+                                            }
+                                        >
+                                            {match &loop_title {
+                                                Some(title) if looped_chapter.is_some() => {
+                                                    tr_format(
+                                                        "Chapters.Looping Chapter",
+                                                        "Looping chapter: {chapter}",
+                                                        &[("chapter", title)],
+                                                    )
+                                                }
+                                                Some(title) => tr_format(
+                                                    "Chapters.Loop Chapter",
+                                                    "Loop chapter: {chapter}",
+                                                    &[("chapter", title)],
+                                                ),
+                                                None => {
+                                                    tr("Player.Loop chapter", "Loop chapter")
+                                                }
+                                            }}
+                                        </button>
+                                        <ol class="player-chapter-list">
+                                            {chapters
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(index, chapter)| {
+                                                    let is_current =
+                                                        current_chapter == Some(index);
+                                                    let label = format!(
+                                                        "{} {}",
+                                                        format_duration(chapter.start as i64),
+                                                        chapter.title
+                                                    );
+                                                    view! {
+                                                        <li>
+                                                            <button
+                                                                type="button"
+                                                                class="player-chapter"
+                                                                class:current=is_current
+                                                                aria-current=is_current
+                                                                    .then_some("true")
+                                                                on:click=move |_| {
+                                                                    let mut commands = Vec::new();
+                                                                    player.update(|player| {
+                                                                        commands = player
+                                                                            .seek_to_chapter(index)
+                                                                    });
+                                                                    act.run(commands);
+                                                                }
+                                                            >
+                                                                {label}
+                                                            </button>
+                                                        </li>
+                                                    }
+                                                })
+                                                .collect_view()}
+                                        </ol>
+                                    </nav>
                                 }
                             })}
                     </div>
@@ -4809,5 +4983,79 @@ mod tests {
         let (player, commands) = watch_player(&WatchInfo::default(), &[]);
         assert_eq!(player.state, PlayerState::Idle);
         assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn watch_chapters_parse_normalize_and_loop() {
+        use crate::player::BridgeEvent;
+        // Document chapters win over SponsorBlock chapter segments.
+        let info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "lengthSeconds": 100,
+            "chapters": [
+                {"title": "Main", "startSeconds": 30},
+                {"title": "Intro", "startSeconds": 0}
+            ],
+            "sponsorBlockSegments": [
+                {"videoID": "v1", "segments": [
+                    {"category": "chapter", "actionType": "chapter",
+                     "description": "Community", "segment": [0.0, 10.0]}
+                ]}
+            ]
+        }));
+        assert_eq!(info.chapters.len(), 2);
+        let (mut player, _) = watch_player(&info, &[]);
+        // Sorted by set_chapters, ends filled from the next start
+        // and the duration.
+        let titles: Vec<&str> = player
+            .chapters
+            .iter()
+            .map(|chapter| chapter.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Intro", "Main"]);
+        assert_eq!(player.chapters[0].end, 30.0);
+        // Last chapter keeps end 0; its effective end is the
+        // duration (see the loop range below).
+        assert_eq!(player.chapters[1].end, 0.0);
+        assert_eq!(player.chapter_loop_range(1), Some((30.0, 100.0)));
+
+        // Loop toggle on the active chapter, then off again.
+        player.apply_event(BridgeEvent::Loaded { duration: 100.0 });
+        player.apply_event(BridgeEvent::TimeUpdate {
+            current_time: 40.0,
+            duration: 100.0,
+        });
+        assert_eq!(player.current_chapter_index(), Some(1));
+        assert!(player.toggle_chapter_loop(1).is_empty());
+        assert_eq!(player.looped_chapter_index(), Some(Some(1)));
+        assert!(player.toggle_chapter_loop(1).is_empty());
+        assert_eq!(player.looped_chapter_index(), Some(None));
+
+        // No document chapters: SponsorBlock chapter segments are
+        // used, skip segments are not chapters.
+        let info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "lengthSeconds": 100,
+            "sponsorBlockSegments": [
+                {"videoID": "v1", "segments": [
+                    {"category": "sponsor", "segment": [5.0, 15.0]},
+                    {"category": "chapter", "actionType": "chapter",
+                     "description": "Community", "segment": [0.0, 50.0]}
+                ]},
+                {"videoID": "other", "segments": [
+                    {"category": "chapter", "actionType": "chapter",
+                     "description": "Wrong video", "segment": [0.0, 10.0]}
+                ]}
+            ]
+        }));
+        assert_eq!(info.chapters.len(), 1);
+        assert_eq!(info.chapters[0].title, "Community");
+        let (player, _) = watch_player(&info, &[]);
+        assert_eq!(player.chapters.len(), 1);
+
+        // No chapters anywhere: none reach the player.
+        let info = WatchInfo::from_value(&json!({"videoId": "v1"}));
+        assert!(info.chapters.is_empty());
+        let (player, _) = watch_player(&info, &[]);
+        assert!(player.chapters.is_empty());
+        assert_eq!(player.looped_chapter_index(), None);
     }
 }

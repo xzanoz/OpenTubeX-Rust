@@ -22,7 +22,15 @@
 // segment requests for the lowest-bitrate audio/video formats:
 // first the initialization segment, then a media segment at time 0,
 // applying redirect/playback-cookie/context/backoff handshake parts
-// between attempts like SabrSchemePlugin. The protobuf/UMP wire
+// between attempts like SabrSchemePlugin. The captured audio+video
+// init/media segments are then parsed in-process (ISO-BMFF box walk
+// for MP4, EBML element walk for WebM) and reported as a structured
+// `playback` verdict: whether each track is append-ready for a Shaka/
+// MSE SourceBuffer (full mimeType with codecs, valid init segment
+// before a valid media segment, complete bytes), plus an MSE probe
+// of the environment. jsdom has no MediaSource, so append-ready is
+// as far as this VM proves it: `playbackProven` stays false until a
+// real browser/Shaka appends and decodes. The protobuf/UMP wire
 // code is a minimal port of rust/crates/opentubex-net/src/sabr.rs
 // (field numbers from the googlevideo protos the app pins), so the
 // harness needs no extra library. Only segment metadata is
@@ -93,7 +101,10 @@
 // the URL itself), `searchOk`, and `poToken`
 // (`attempted`/`ok`/`windowStub`, nulls when not attempted or not
 // reached, plus `feedback` when a token was minted and fed back:
-// the same streamingMode/counts measured on that answer). Without
+// the same streamingMode/counts measured on that answer), and
+// `sabr` when --sabr ran (bytes/attempts/protection status plus the
+// slim `playback` verdict; the full per-track box/EBML parse is in
+// `steps['sabr-segment'].playback`). Without
 // --json the same object is pretty-printed for a
 // human. Bump schemaVersion on any field removal or meaning change.
 
@@ -112,8 +123,10 @@ Options:
   --json                     single-line JSON on stdout, nothing else
   --po                       also attempt PO-token mint + feedback call
   --jsdom                    stand up a jsdom window for --po minting
-  --sabr                     also fetch a real SABR init + media segment
-                             (uses the minted token when --po minted one)
+  --sabr                     also fetch real SABR audio+video init +
+                             media segments and report a Shaka/MSE
+                             append-readiness playback verdict (uses
+                             the minted token when --po minted one)
   --client-version <version> Innertube WEB client version to inject
                              into each session context (wins over the
                              INNERTUBE_CLIENT_VERSION env var; unset
@@ -274,7 +287,26 @@ function buildVerdict(steps) {
             initBytes: sabr.initBytes ?? null,
             mediaBytes: sabr.mediaBytes ?? null,
             attempts: sabr.attempts?.length ?? null,
-            streamProtectionStatus: sabr.streamProtectionStatus ?? null
+            streamProtectionStatus: sabr.streamProtectionStatus ?? null,
+            // Slim playback verdict; the full per-track parse is in
+            // steps['sabr-segment'].playback. Additive, schema stays 1.
+            ...(sabr.playback
+              ? {
+                  playback: {
+                    status: sabr.playback.status,
+                    appendReady: sabr.playback.appendReady,
+                    playbackProven: sabr.playback.playbackProven,
+                    mseAvailable: sabr.playback.mse.mediaSource,
+                    blockers: sabr.playback.blockers,
+                    tracks: Object.fromEntries(Object.entries(sabr.playback.tracks)
+                      .map(([role, t]) => [role, {
+                        itag: t.itag, mimeType: t.mimeType,
+                        initValid: t.init.valid, mediaValid: t.media.valid,
+                        appendReady: t.appendReady
+                      }]))
+                  }
+                }
+              : {})
           }
         }
       : {})
@@ -891,6 +923,325 @@ const segmentView = segment => {
   }
 }
 
+// --- Segment parse + Shaka/MSE append-readiness verdict ---
+//
+// Shaka opens one SourceBuffer per track from the manifest mimeType
+// (codecs included) and appends the initialization segment before
+// media segments; without MediaSource (jsdom, Node) nothing can be
+// appended or decoded here. So this proves the furthest honest
+// point: both segments parse as the container/codec the mimeType
+// claims, are complete, and are in append order. Segment bytes stay
+// in-process; only structure, counts and sizes are reported.
+
+const concatChunks = segment => {
+  const bytes = new Uint8Array(segment.bytes)
+  let offset = 0
+  for (const chunk of segment.chunks) { bytes.set(chunk, offset); offset += chunk.length }
+  return bytes
+}
+const u32 = (b, o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0
+const u64 = (b, o) => Number((BigInt(u32(b, o)) << 32n) | BigInt(u32(b, o + 4)))
+const ascii = (b, o, n) => String.fromCharCode(...b.subarray(o, o + n))
+
+// ISO-BMFF box walk. Containers are recursed (stsd after its 8-byte
+// full-box header + entry count); every box must fit its parent and
+// the top level must consume the segment exactly.
+function parseMp4(bytes) {
+  const info = { container: 'mp4', boxes: [], errors: [] }
+  const containers = new Set(['moov', 'trak', 'mdia', 'minf', 'stbl', 'mvex', 'moof',
+    'traf', 'edts', 'dinf', 'udta', 'mfra'])
+  const walk = (start, end, depth) => {
+    let offset = start
+    while (offset < end) {
+      if (offset + 8 > end) { info.errors.push(`truncated box header at ${offset}`); return }
+      let size = u32(bytes, offset)
+      const type = ascii(bytes, offset + 4, 4)
+      let header = 8
+      if (size === 1) { size = u64(bytes, offset + 8); header = 16 }
+      else if (size === 0) size = end - offset
+      if (size < header || offset + size > end) {
+        info.errors.push(`box ${type} size ${size} overruns parent at ${offset}`)
+        return
+      }
+      if (depth === 0) info.boxes.push(type)
+      const body = offset + header
+      const boxEnd = offset + size
+      if (type === 'ftyp') {
+        info.majorBrand = ascii(bytes, body, 4)
+        info.compatibleBrands = []
+        for (let o = body + 8; o + 4 <= boxEnd; o += 4) info.compatibleBrands.push(ascii(bytes, o, 4))
+      } else if (type === 'mvhd' || type === 'mdhd') {
+        const v = bytes[body]
+        const o = body + 4 + (v === 1 ? 16 : 8)
+        info[type === 'mvhd' ? 'movieTimescale' : 'mediaTimescale'] = u32(bytes, o)
+        info[type === 'mvhd' ? 'movieDuration' : 'mediaDuration'] =
+          v === 1 ? u64(bytes, o + 4) : u32(bytes, o + 4)
+      } else if (type === 'hdlr') info.handler = ascii(bytes, body + 8, 4)
+      else if (type === 'avcC') {
+        // SPS/PPS counts after configVersion/profile/compat/level/lengthSize.
+        info.avcCBytes = size - header
+        info.spsCount = bytes[body + 5] & 0x1f
+        let o = body + 6
+        for (let i = 0; i < info.spsCount && o + 2 <= boxEnd; i++) {
+          o += 2 + ((bytes[o] << 8) | bytes[o + 1])
+        }
+        info.ppsCount = o < boxEnd ? bytes[o] : null
+      } else if (type === 'mfhd') info.fragmentSequence = u32(bytes, body + 4)
+      else if (type === 'tfhd') {
+        info.trackId = u32(bytes, body + 4)
+        info.tfhdFlags = u32(bytes, body) & 0xffffff
+      } else if (type === 'tfdt') {
+        info.baseDecodeTime = bytes[body] === 1 ? u64(bytes, body + 4) : u32(bytes, body + 4)
+      } else if (type === 'trun') {
+        info.sampleCount = (info.sampleCount ?? 0) + u32(bytes, body + 4)
+      } else if (type === 'mdat') info.mdatBytes = size - header
+      if (containers.has(type)) walk(body, boxEnd, depth + 1)
+      else if (type === 'stsd') {
+        info.sampleEntry = boxEnd - body >= 16 ? ascii(bytes, body + 12, 4) : null
+        walk(body + 8, boxEnd, depth + 1)
+      } else if (['avc1', 'mp4a', 'vp09', 'av01'].includes(type)) {
+        info.sampleEntry = type
+        // Codec config box sits after the fixed sample-entry fields
+        // (78 bytes video, 28 audio); scan child boxes from there.
+        walk(body + (type === 'mp4a' ? 28 : 78), boxEnd, depth + 1)
+      } else if (type === 'esds') info.esdsBytes = size - header
+      else if (type === 'trex') info.trexTrackId = u32(bytes, body + 4)
+      offset = boxEnd
+    }
+    if (offset !== end) info.errors.push(`box walk ended at ${offset}, parent ends ${end}`)
+  }
+  walk(0, bytes.length, 0)
+  return info
+}
+
+// EBML element walk (WebM). IDs keep their length-marker bits, sizes
+// strip them; all-ones size means unknown (Segment/Cluster run to
+// the end of what was captured). Only structure is reported.
+function parseWebm(bytes) {
+  const info = { container: 'webm', elements: [], errors: [] }
+  const names = {
+    0x1a45dfa3: 'EBML', 0x18538067: 'Segment', 0x114d9b74: 'SeekHead',
+    0x1549a966: 'Info', 0x1654ae6b: 'Tracks', 0xae: 'TrackEntry',
+    0x1f43b675: 'Cluster', 0xe7: 'Timestamp', 0xa3: 'SimpleBlock',
+    0x4282: 'DocType', 0x86: 'CodecID', 0x63a2: 'CodecPrivate',
+    0x83: 'TrackType', 0x2ad7b1: 'TimestampScale', 0x4489: 'Duration'
+  }
+  const containers = new Set(['EBML', 'Segment', 'SeekHead', 'Info', 'Tracks',
+    'TrackEntry', 'Cluster'])
+  const vint = (offset, keepMarker) => {
+    const first = bytes[offset]
+    if (first === undefined) return null
+    let length = 1
+    while (length <= 8 && !(first & (0x80 >> (length - 1)))) length++
+    if (length > 8 || offset + length > bytes.length) return null
+    let value = keepMarker ? first : first & (0xff >> length)
+    let unknown = !keepMarker && value === (0xff >> length)
+    for (let i = 1; i < length; i++) {
+      value = value * 256 + bytes[offset + i]
+      if (bytes[offset + i] !== 0xff) unknown = false
+    }
+    return { value, length, unknown }
+  }
+  const walk = (start, end, depth) => {
+    let offset = start
+    while (offset < end) {
+      const id = vint(offset, true)
+      const size = id && vint(offset + id.length, false)
+      if (!id || !size) { info.errors.push(`truncated EBML element at ${offset}`); return }
+      const name = names[id.value] ?? `0x${id.value.toString(16)}`
+      const body = offset + id.length + size.length
+      let elemEnd = size.unknown ? end : body + size.value
+      if (elemEnd > end) {
+        // Streaming WebM: Segment (in the init segment) and Cluster
+        // declare the whole stream's size, of which this segment is
+        // only the captured prefix. Clamp and record, not an error;
+        // any other element overrunning its parent is corruption.
+        if (name !== 'Segment' && name !== 'Cluster') {
+          info.errors.push(`element ${name} size ${size.value} overruns parent at ${offset}`)
+          return
+        }
+        info[`${name.toLowerCase()}DeclaredBytes`] = size.value
+        elemEnd = end
+      }
+      if (depth === 0) info.elements.push(name)
+      if (name === 'DocType') info.docType = ascii(bytes, body, size.value)
+      else if (name === 'CodecID') info.codecId = ascii(bytes, body, size.value)
+      else if (name === 'CodecPrivate') {
+        info.codecPrivateBytes = size.value
+        info.codecPrivateHead = size.value >= 8 ? ascii(bytes, body, 8) : null
+      } else if (name === 'TrackType') info.trackType = bytes[body]
+      else if (name === 'TimestampScale' || name === 'Timestamp') {
+        let v = 0
+        for (let i = 0; i < size.value; i++) v = v * 256 + bytes[body + i]
+        info[name === 'Timestamp' ? 'clusterTimestamp' : 'timestampScale'] = v
+      } else if (name === 'SimpleBlock') {
+        info.blockCount = (info.blockCount ?? 0) + 1
+        info.blockBytes = (info.blockBytes ?? 0) + size.value
+        if (info.firstBlockKeyframe == null && size.value >= 4) {
+          info.firstBlockKeyframe = !!(bytes[body + 3] & 0x80)
+          info.firstBlockTimecode = (bytes[body + 1] << 8) | bytes[body + 2]
+          if (info.firstBlockTimecode >= 0x8000) info.firstBlockTimecode -= 0x10000
+        }
+      }
+      if (containers.has(name)) walk(body, elemEnd, depth + 1)
+      offset = elemEnd
+      if (size.unknown) break
+    }
+  }
+  walk(0, bytes.length, 0)
+  return info
+}
+
+// WebM init starts with the EBML header, media with a Cluster.
+const parseSegment = bytes =>
+  (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) ||
+  (bytes[0] === 0x1f && bytes[1] === 0x43 && bytes[2] === 0xb6 && bytes[3] === 0x75)
+    ? parseWebm(bytes)
+    : parseMp4(bytes)
+
+// One track's append-readiness: complete init before complete media,
+// both parsing as the container/codec the full mimeType claims.
+function trackVerdict(role, format, init, media) {
+  const mimeType = format.codecs
+    ? `${format.mimeType}; codecs="${format.codecs}"`
+    : format.mimeType
+  const view = (segment, isInit) => {
+    if (!segment) return { present: false, valid: false, errors: ['segment not received'] }
+    const parsed = parseSegment(concatChunks(segment))
+    const errors = [...parsed.errors]
+    if (!segment.complete) errors.push('MEDIA_END not received')
+    if (segment.expectedBytes != null && segment.bytes !== segment.expectedBytes) {
+      errors.push(`bytes ${segment.bytes} != MediaHeader ${segment.expectedBytes}`)
+    }
+    if (parsed.container === 'mp4') {
+      if (isInit) {
+        if (parsed.boxes[0] !== 'ftyp' || !parsed.boxes.includes('moov')) {
+          errors.push(`init boxes ${parsed.boxes.join(',')} lack ftyp+moov`)
+        }
+        if (!parsed.sampleEntry) errors.push('no stsd sample entry')
+        if (parsed.handler !== (role === 'video' ? 'vide' : 'soun')) {
+          errors.push(`handler ${parsed.handler} does not match ${role}`)
+        }
+        if (parsed.trexTrackId == null) errors.push('no mvex/trex: not a fragmented init')
+        if (format.codecs?.startsWith('avc1') &&
+            !(parsed.sampleEntry === 'avc1' && parsed.spsCount > 0 && parsed.ppsCount > 0)) {
+          errors.push('avc1 mimeType without avcC SPS/PPS in init')
+        }
+        if (format.codecs?.startsWith('mp4a') && !parsed.esdsBytes) {
+          errors.push('mp4a mimeType without esds in init')
+        }
+      } else {
+        if (!parsed.boxes.includes('moof') || !parsed.boxes.includes('mdat')) {
+          errors.push(`media boxes ${parsed.boxes.join(',')} lack moof+mdat`)
+        }
+        if (!(parsed.sampleCount > 0)) errors.push('trun sample count is 0/missing')
+        if (!(parsed.mdatBytes > 0)) errors.push('mdat is empty/missing')
+        if (parsed.baseDecodeTime == null) errors.push('no tfdt base decode time')
+      }
+    } else if (isInit) {
+      if (parsed.docType !== 'webm') errors.push(`DocType ${parsed.docType} is not webm`)
+      if (!parsed.codecId) errors.push('no Tracks CodecID')
+      if (format.codecs === 'opus' &&
+          !(parsed.codecId === 'A_OPUS' && parsed.codecPrivateHead === 'OpusHead')) {
+        errors.push('opus mimeType without A_OPUS + OpusHead CodecPrivate')
+      }
+    } else {
+      if (!parsed.elements.includes('Cluster')) errors.push('no Cluster element')
+      if (!(parsed.blockCount > 0)) errors.push('no SimpleBlock in Cluster')
+    }
+    return {
+      present: true, valid: errors.length === 0, errors,
+      bytes: segment.bytes, expectedBytes: segment.expectedBytes ?? null,
+      complete: segment.complete, sequenceNumber: segment.sequenceNumber ?? null,
+      startMs: segment.startMs ?? null, durationMs: segment.durationMs ?? null,
+      ...parsed
+    }
+  }
+  const initView = view(init, true)
+  const mediaView = view(media, false)
+  const checks = {
+    mimeTypeWithCodecs: !!format.codecs,
+    initValid: initView.valid,
+    mediaValid: mediaView.valid,
+    mediaStartsAtZero: media?.startMs === 0,
+    appendOrder: ['init', 'media']
+  }
+  return {
+    role, itag: format.itag, mimeType, codecs: format.codecs ?? null,
+    bitrate: format.bitrate,
+    init: initView, media: mediaView, checks,
+    appendReady: checks.mimeTypeWithCodecs && checks.initValid &&
+      checks.mediaValid && checks.mediaStartsAtZero
+  }
+}
+
+// MSE probe: reuse a real jsdom window when --po --jsdom stood one
+// up, otherwise load jsdom (JSDOM_PATH or bare) just to probe. The
+// window stub is not a browser and is never probed as one.
+async function probeMse(mimeTypes) {
+  const probe = { environment: 'node', jsdomVersion: null, mediaSource: false,
+    sourceBuffer: false, isTypeSupported: {}, canPlayType: {} }
+  let win = typeof globalThis.window !== 'undefined' &&
+    globalThis.window !== globalThis && globalThis.window.document?.createElement
+    ? globalThis.window
+    : null
+  if (win) probe.environment = 'jsdom-window'
+  else {
+    try {
+      const loaded = await loadPackage('JSDOM_PATH', 'jsdom')
+      probe.jsdomVersion = loaded.version
+      win = new loaded.mod.JSDOM('<!DOCTYPE html><body></body>').window
+      probe.environment = 'jsdom'
+    } catch (error) {
+      probe.environment = 'node-no-jsdom'
+      probe.error = String(error.message ?? error).slice(0, 200)
+    }
+  }
+  for (const [role, mimeType] of Object.entries(mimeTypes)) {
+    probe.isTypeSupported[role] = null
+    probe.canPlayType[role] = null
+  }
+  if (!win) return probe
+  probe.mediaSource = typeof win.MediaSource === 'function'
+  probe.sourceBuffer = typeof win.SourceBuffer === 'function'
+  for (const [role, mimeType] of Object.entries(mimeTypes)) {
+    if (probe.mediaSource) {
+      try { probe.isTypeSupported[role] = !!win.MediaSource.isTypeSupported(mimeType) }
+      catch { probe.isTypeSupported[role] = null }
+    }
+    try {
+      probe.canPlayType[role] =
+        win.document.createElement(role).canPlayType(mimeType) || ''
+    } catch { probe.canPlayType[role] = null }
+  }
+  return probe
+}
+
+function playbackVerdict({ audioFormat, videoFormat, captured, mse }) {
+  const tracks = {
+    audio: trackVerdict('audio', audioFormat, captured['audio:init'], captured['audio:media']),
+    video: trackVerdict('video', videoFormat, captured['video:init'], captured['video:media'])
+  }
+  const appendReady = tracks.audio.appendReady && tracks.video.appendReady
+  const blockers = []
+  if (!appendReady) blockers.push('segments-not-append-ready')
+  if (!mse.mediaSource) blockers.push(`no-mediasource-in-${mse.environment}`)
+  blockers.push('shaka-not-run', 'appendbuffer-not-run', 'decode-not-proven')
+  return {
+    status: appendReady
+      ? 'segments-append-ready-playback-unproven'
+      : 'segments-not-append-ready',
+    appendReady,
+    // Never true here: no MSE append, no Shaka, no decode in Node/jsdom.
+    playbackProven: false,
+    shakaRun: false,
+    decodeProven: false,
+    mse,
+    tracks,
+    blockers
+  }
+}
+
 if (flags.has('--sabr')) {
   await step('sabr-segment', async () => {
     const info = sabrSource?.info
@@ -901,9 +1252,21 @@ if (flags.has('--sabr')) {
       mediaBytes: null,
       streamProtectionStatus: null
     }
+    // First complete init/media per selected track, bytes in-process
+    // only, for the playback verdict; mse is probed once formats are
+    // known. A failure still reports whatever was captured.
+    const captured = {}
+    let mse = null
+    const finish = () => {
+      detail.playback = playbackVerdict({
+        audioFormat: detail.audioFormat, videoFormat: detail.videoFormat,
+        captured, mse: mse ?? { environment: 'not-probed', mediaSource: false }
+      })
+      return detail
+    }
     const fail = message => {
       const error = new Error(message)
-      error.detail = detail
+      error.detail = detail.audioFormat ? finish() : detail
       throw error
     }
     if (!info?.serverAbrStreamingUrl) {
@@ -922,6 +1285,8 @@ if (flags.has('--sabr')) {
       lastModified: Number(f.lastModifiedMs) || 0,
       xtags: f.xtags ?? null,
       mimeType: f.mimeType?.split(';')[0] ?? null,
+      // Codec string for the MSE SourceBuffer mimeType Shaka opens.
+      codecs: f.mimeType?.match(/codecs="([^"]+)"/)?.[1] ?? null,
       bitrate: f.bitrate ?? null,
       width: f.width ?? null,
       height: f.height ?? null,
@@ -930,6 +1295,14 @@ if (flags.has('--sabr')) {
     })
     detail.audioFormat = pick(audio)
     detail.videoFormat = pick(video)
+    mse = await probeMse({
+      audio: detail.audioFormat.codecs
+        ? `${detail.audioFormat.mimeType}; codecs="${detail.audioFormat.codecs}"`
+        : detail.audioFormat.mimeType,
+      video: detail.videoFormat.codecs
+        ? `${detail.videoFormat.mimeType}; codecs="${detail.videoFormat.codecs}"`
+        : detail.videoFormat.mimeType
+    })
 
     const startUrl = new URL(info.serverAbrStreamingUrl)
     if (info.cpn) startUrl.searchParams.set('cpn', info.cpn)
@@ -1026,7 +1399,14 @@ if (flags.has('--sabr')) {
         detail.mediaBytes = media.bytes
         detail.mediaSegment = segmentView(media)
       }
-      if (detail.initBytes != null && detail.mediaBytes != null) return detail
+      for (const [role, format] of [['audio', audio], ['video', video]]) {
+        for (const segment of complete) {
+          if (segment.itag !== format.itag) continue
+          const key = `${role}:${segment.isInitialization ? 'init' : 'media'}`
+          captured[key] ??= segment
+        }
+      }
+      if (detail.initBytes != null && detail.mediaBytes != null) return finish()
       if (parsed.streamProtectionStatus === 3 && !complete.length) {
         fail('STREAM_PROTECTION_STATUS 3 (attestation required): the PO token ' +
           (mintedToken ? 'minted for this run' : '(none was sent)') + ' was not accepted')

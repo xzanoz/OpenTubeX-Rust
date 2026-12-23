@@ -586,6 +586,12 @@ pub fn route_api_urls(instance: &str, route: &Route) -> Vec<String> {
             vec![format!("{base}/search/?q={}&page=1", percent_encode(query))]
         }
         Route::Watch { id } => vec![format!("{base}/videos/{}", percent_encode(id))],
+        // `getInvidiousPopularFeed`: resource `popular`, no ID.
+        // Home/Subscriptions fetch per subscribed channel and
+        // Trending is local-only, so neither has one route URL;
+        // see `subscription_feed_urls` and
+        // `innertube_trending_request`.
+        Route::Popular => vec![format!("{base}/popular")],
         Route::Playlist { id } => vec![format!("{base}/playlists/{}", percent_encode(id))],
         Route::Post { id } => vec![format!("{base}/post/{}", percent_encode(id))],
         Route::Hashtag { tag } => {
@@ -663,6 +669,13 @@ pub fn merge_route_documents(route: &Route, mut docs: Vec<Value>) -> Result<Valu
     }
     if docs.is_empty() {
         return Err("no document fetched for this route".to_owned());
+    }
+    if matches!(route, Route::Popular) {
+        // No clock here, so a live row keeps its reported
+        // `published`; callers with a clock use
+        // `popular_feed_document` directly for the JS
+        // live-means-now timestamp.
+        return popular_feed_document(&docs[0], 0);
     }
     if let Route::Hashtag { tag } = route {
         let mut doc = docs.remove(0);
@@ -1666,14 +1679,40 @@ pub fn innertube_context_from_settings(data: &AppData) -> Option<InnertubeContex
 /// browser, where a direct Innertube POST to youtube.com is
 /// cross-origin with custom headers and fails CORS, so the plan
 /// is Invidious only instead of paying that failure before (or
-/// after) the fallback. Every other route keeps the Invidious
-/// path, whatever the preference says.
+/// after) the fallback. The feed routes plan by their JS
+/// source: Popular is Invidious-only, Trending is local-only
+/// (empty plan = the unsupported-backend error state, when the
+/// preference is Invidious without fallback or no shell
+/// transport exists), and Home/Subscriptions follow the
+/// preference order per channel, the second backend retrying
+/// only the channels that failed on the first. Every other
+/// route keeps the Invidious path, whatever the preference
+/// says.
 pub fn route_backend_plan(data: &AppData, route: &Route) -> Vec<Backend> {
     let shell_transport =
         valid_innertube_client_version(data.setting_str("innertubeClientVersion", "")).is_some();
-    let supports_local =
-        shell_transport && matches!(route, Route::Watch { .. } | Route::Search { .. });
-    api_order(data, supports_local)
+    match route {
+        Route::Popular => vec![Backend::Invidious],
+        Route::Trending => {
+            let supported = shell_transport
+                && (data.setting_bool("backendFallback", false)
+                    || !matches!(
+                        data.setting_str("backendPreference", "local"),
+                        "invidious" | "yattee"
+                    ));
+            if supported {
+                vec![Backend::Local]
+            } else {
+                Vec::new()
+            }
+        }
+        Route::Home | Route::Subscriptions => api_order(data, shell_transport),
+        _ => {
+            let supports_local =
+                shell_transport && matches!(route, Route::Watch { .. } | Route::Search { .. });
+            api_order(data, supports_local)
+        }
+    }
 }
 
 /// A raw Innertube answer for `route` as the document its screen
@@ -1828,6 +1867,24 @@ fn collect_search_rows(value: &Value, rows: &mut Vec<Value>, continuation: &mut 
                         "isShort": true,
                         "videoThumbnails": innertube_thumbnails(renderer.get("thumbnail")),
                     }));
+                }
+                return;
+            }
+            if let Some(renderer) = map.get("lockupViewModel") {
+                if let Some(row) = lockup_video_row(renderer) {
+                    rows.push(row);
+                }
+                return;
+            }
+            if let Some(renderer) = map.get("playlistVideoRenderer") {
+                if let Some(row) = playlist_video_row(renderer) {
+                    rows.push(row);
+                }
+                return;
+            }
+            if let Some(renderer) = map.get("musicResponsiveListItemRenderer") {
+                if let Some(row) = music_list_item_row(renderer) {
+                    rows.push(row);
                 }
                 return;
             }
@@ -2088,6 +2145,741 @@ pub fn innertube_player_document(raw: &Value) -> Result<Value, String> {
         "playabilityReason": innertube_str(playability, "reason"),
         "playbackRoute": route,
     }))
+}
+
+// ---- Home / Subscriptions / Trending / Popular feeds ----
+//
+// The fetch/parse layer the four feed screens share. Popular is
+// Invidious-only (`getInvidiousPopularFeed`); Trending is
+// local-only (`getLocalTrending`, one `/browse` per tab, music
+// through the charts playlist); Home and Subscriptions read the
+// same per-channel subscription feed (`refreshSubscription*-
+// FromRemote` in `helpers/subscriptions.js`: one channel-tab
+// request per subscribed channel on either backend, failures
+// collected per channel instead of failing the feed). Home's
+// shelves/recommendations rank these rows (core
+// `home_recommendations`); signed-in YouTube recommendations
+// need account auth and are not fetched here. RSS refresh
+// (`useRssFeeds`) is a third per-channel source the shell can
+// feed into `subscription_feed_document` as Invidious-shaped
+// rows; its XML parser is core `feed_rss`.
+
+/// One subscribed channel a feed refresh fetches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeedChannel {
+    pub id: String,
+    pub name: String,
+}
+
+/// Channels of the active profile whose `feed` type is enabled
+/// (`getSubscriptionsForFeed`): a missing `feedTypes` array
+/// enables every feed, an explicit array only its members.
+/// Invalid and duplicate channel IDs drop out, first wins.
+/// `feed` is `videos`, `shorts`, `live`, or `posts`; anything
+/// else enables every channel, like the JS check.
+pub fn subscription_channels(data: &AppData, feed: &str) -> Vec<FeedChannel> {
+    let mut seen = std::collections::HashSet::new();
+    data.active_profile()
+        .subscriptions
+        .iter()
+        .filter_map(|channel| {
+            let id = channel.get("id").and_then(Value::as_str)?;
+            if id.is_empty() || !seen.insert(id.to_owned()) {
+                return None;
+            }
+            let enabled = !matches!(feed, "videos" | "shorts" | "live" | "posts")
+                || match channel.get("feedTypes").and_then(Value::as_array) {
+                    None => true,
+                    Some(types) => types.iter().any(|kind| kind.as_str() == Some(feed)),
+                };
+            enabled.then(|| FeedChannel {
+                id: id.to_owned(),
+                name: channel
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Invidious channel-tab URLs for one subscription feed, paired
+/// with the channel each answers for (`getInvidiousChannel-
+/// Videos/Shorts/Live`, community posts): `channels/{id}/videos`,
+/// `shorts`, `streams`, or `community`. Empty for an unknown
+/// feed. Fetch them in any order/concurrency; hand the answers
+/// to `subscription_feed_document` with their channel IDs.
+pub fn subscription_feed_urls(instance: &str, data: &AppData, feed: &str) -> Vec<(String, String)> {
+    let endpoint = match feed {
+        "videos" => "videos",
+        "shorts" => "shorts",
+        "live" => "streams",
+        "posts" => "community",
+        _ => return Vec::new(),
+    };
+    subscription_channels(data, feed)
+        .into_iter()
+        .map(|channel| {
+            let url = format!(
+                "{instance}/api/v1/channels/{}/{endpoint}",
+                percent_encode(&channel.id)
+            );
+            (channel.id, url)
+        })
+        .collect()
+}
+
+/// Innertube `/browse` requests for one subscription feed,
+/// paired with their channel (`getLocalChannelVideos`,
+/// `getLocalChannelLiveStreams`, `getLocalChannelCommunity`:
+/// the channel's tab protobuf params; shorts browse the
+/// channel's shorts uploads playlist, `UUSH…`, like
+/// `getChannelShortsLocal`). Empty for an unknown feed.
+pub fn innertube_subscription_requests(
+    context: &InnertubeContext,
+    data: &AppData,
+    feed: &str,
+) -> Vec<(String, InnertubeRequest)> {
+    if !matches!(feed, "videos" | "shorts" | "live" | "posts") {
+        return Vec::new();
+    }
+    subscription_channels(data, feed)
+        .into_iter()
+        .map(|channel| {
+            let request = match feed {
+                "shorts" => innertube_playlist_browse_request(
+                    context,
+                    &channel_playlist_id(&channel.id, "shorts"),
+                ),
+                _ => {
+                    let params = match feed {
+                        "live" => "EgdzdHJlYW1z8gYECgJ6AA%3D%3D",
+                        "posts" => "EgVwb3N0c_IGBAoCSgA%3D",
+                        _ => "EgZ2aWRlb3PyBgQKAjoA",
+                    };
+                    innertube_browse_request(context, &channel.id, Some(params), None)
+                }
+            };
+            (channel.id, request)
+        })
+        .collect()
+}
+
+/// `getChannelPlaylistId(channelId, type, 'newest')`: the
+/// uploads-playlist ID a channel ID maps to (`UC…` prefix swap).
+fn channel_playlist_id(channel_id: &str, feed: &str) -> String {
+    let prefix = match feed {
+        "live" => "UULV",
+        "shorts" => "UUSH",
+        _ => "UULF",
+    };
+    match channel_id.strip_prefix("UC") {
+        Some(rest) => format!("{prefix}{rest}"),
+        None => channel_id.to_owned(),
+    }
+}
+
+/// One Innertube `POST /browse` spec: `browseId`, optional tab
+/// `params`, optional music-charts `formData`.
+fn innertube_browse_request(
+    context: &InnertubeContext,
+    browse_id: &str,
+    params: Option<&str>,
+    form_data: Option<Value>,
+) -> InnertubeRequest {
+    let mut body = Map::new();
+    body.insert("context".into(), innertube_context_json(context));
+    body.insert("browseId".into(), Value::String(browse_id.to_owned()));
+    if let Some(params) = params {
+        body.insert("params".into(), Value::String(params.to_owned()));
+    }
+    if let Some(form_data) = form_data {
+        body.insert("formData".into(), form_data);
+    }
+    innertube_request(context, "/browse", Value::Object(body))
+}
+
+/// `POST /browse` for a playlist (`innertube.getPlaylist`): the
+/// browse ID is `VL{playlistId}`, kept as-is when the ID already
+/// carries the prefix (music chart IDs do).
+pub fn innertube_playlist_browse_request(
+    context: &InnertubeContext,
+    playlist_id: &str,
+) -> InnertubeRequest {
+    let browse_id = if playlist_id.starts_with("VL") {
+        playlist_id.to_owned()
+    } else {
+        format!("VL{playlist_id}")
+    };
+    innertube_browse_request(context, &browse_id, None, None)
+}
+
+/// The trending region: the `region` setting uppercased
+/// (`Trending.vue`), `US` when unset (the settings default).
+pub fn trending_region(data: &AppData) -> String {
+    let region = data.setting_str("region", "US").trim();
+    if region.is_empty() {
+        "US".to_owned()
+    } else {
+        region.to_ascii_uppercase()
+    }
+}
+
+/// The Innertube request one trending tab needs
+/// (`getLocalTrending` via core `trending_browse`): gaming,
+/// sports, and podcasts browse their destination; music
+/// browses `FEmusic_charts` with the region as the selected
+/// country, and its answer goes to
+/// `innertube_music_chart_playlist_id` before the playlist
+/// browse. The session location is the context's `gl`, which
+/// the caller sets from `trending_region`. `Err` for an unknown
+/// tab, the JS `Unknown trending tab`. The music request names
+/// the `YTMUSIC` client the JS `actions.execute` option picks;
+/// the shell/bridge session supplies that client's version, as
+/// it does the WEB one.
+pub fn innertube_trending_request(
+    context: &InnertubeContext,
+    region: &str,
+    tab: &str,
+) -> Result<InnertubeRequest, String> {
+    use opentubex_core::local_browse_search_requests::{
+        trending_browse, trending_tab, TrendingBrowse,
+    };
+    let tab = trending_tab(tab).map_err(str::to_owned)?;
+    Ok(match trending_browse(tab, region) {
+        TrendingBrowse::Destination { browse_id, params } => {
+            innertube_browse_request(context, browse_id, Some(params), None)
+        }
+        TrendingBrowse::MusicCharts {
+            browse_id,
+            selected_values,
+            client,
+            ..
+        } => {
+            let mut music = context.clone();
+            music.client_name = client.to_owned();
+            music.client_name_id = None;
+            innertube_browse_request(
+                &music,
+                browse_id,
+                None,
+                Some(serde_json::json!({ "selectedValues": selected_values })),
+            )
+        }
+    })
+}
+
+/// The chart playlist a raw `FEmusic_charts` answer names
+/// (`getLocalMusicChartPlaylistId`, core
+/// `local_music_charts`): the auto-generated trending chart
+/// when present, else the first video chart. `Err` is the JS
+/// `No music chart found`, or the Innertube error payload.
+pub fn innertube_music_chart_playlist_id(raw: &Value) -> Result<String, String> {
+    if let Some(error) = innertube_error(raw) {
+        return Err(error);
+    }
+    let mut items = Vec::new();
+    collect_music_chart_items(raw, &mut items);
+    opentubex_core::local_music_charts::get_local_music_chart_playlist_id(&items)
+        .map(str::to_owned)
+        .ok_or_else(|| "No music chart found".to_owned())
+}
+
+fn collect_music_chart_items(
+    value: &Value,
+    items: &mut Vec<opentubex_core::local_music_charts::ChartItem>,
+) {
+    match value {
+        Value::Object(map) => {
+            if let Some(renderer) = map.get("musicTwoRowItemRenderer") {
+                let endpoint = renderer
+                    .get("navigationEndpoint")
+                    .and_then(|endpoint| endpoint.get("browseEndpoint"));
+                if let Some(id) = endpoint.and_then(|endpoint| innertube_str(endpoint, "browseId"))
+                {
+                    let page_type = endpoint
+                        .and_then(|endpoint| endpoint.get("browseEndpointContextSupportedConfigs"))
+                        .and_then(|configs| configs.get("browseEndpointContextMusicConfig"))
+                        .and_then(|config| innertube_str(config, "pageType"))
+                        .unwrap_or_default();
+                    items.push(opentubex_core::local_music_charts::ChartItem {
+                        id,
+                        item_type: if page_type == "MUSIC_PAGE_TYPE_PLAYLIST" {
+                            "playlist".to_owned()
+                        } else {
+                            "other".to_owned()
+                        },
+                    });
+                }
+                return;
+            }
+            for child in map.values() {
+                collect_music_chart_items(child, items);
+            }
+        }
+        Value::Array(values) => {
+            for child in values {
+                collect_music_chart_items(child, items);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A raw trending `/browse` answer (or the music chart
+/// playlist's) as `{videos, continuation?}` of Invidious-shaped
+/// rows, deduplicated by video ID, order kept
+/// (`feed.videos.map(parseLocalListVideo).filter(Boolean)`).
+/// An Innertube `{error}` payload, or a channel alert with no
+/// videos, is the error state; an answer with no recognizable
+/// rows is an empty feed, not an error.
+pub fn innertube_trending_document(raw: &Value) -> Result<Value, String> {
+    if let Some(error) = innertube_error(raw) {
+        return Err(error);
+    }
+    let (videos, continuation) = innertube_feed_rows(raw, None);
+    if videos.is_empty() {
+        if let Some(alert) = innertube_alert(raw) {
+            return Err(alert);
+        }
+    }
+    let mut doc = Map::new();
+    doc.insert("videos".into(), Value::Array(videos));
+    if let Some(token) = continuation {
+        doc.insert("continuation".into(), Value::String(token));
+    }
+    Ok(Value::Object(doc))
+}
+
+/// Video rows of a raw Innertube browse answer, deduplicated,
+/// with the channel filled in when the renderer omits it
+/// (channel tabs), plus the continuation token if one rides
+/// along.
+fn innertube_feed_rows(raw: &Value, channel: Option<&FeedChannel>) -> (Vec<Value>, Option<String>) {
+    let mut rows = Vec::new();
+    let mut continuation = None;
+    collect_search_rows(raw, &mut rows, &mut continuation);
+    let mut videos = Vec::new();
+    for mut row in rows {
+        if row.get("type").and_then(Value::as_str) != Some("video") {
+            continue;
+        }
+        if let Some(channel) = channel {
+            if let Some(object) = row.as_object_mut() {
+                for (key, value) in [("authorId", &channel.id), ("author", &channel.name)] {
+                    if object
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+                        && !value.is_empty()
+                    {
+                        object.insert(key.to_owned(), Value::String(value.clone()));
+                    }
+                }
+            }
+        }
+        merge_page_items(&mut videos, &[row]);
+    }
+    (videos, continuation)
+}
+
+/// A channel alert (`alerts[].alertRenderer.text`), the
+/// deleted/terminated channel answer youtubei.js throws as a
+/// `ChannelError`.
+fn innertube_alert(raw: &Value) -> Option<String> {
+    raw.get("alerts")?.as_array()?.iter().find_map(|alert| {
+        let text = innertube_text(
+            alert
+                .get("alertRenderer")
+                .and_then(|renderer| renderer.get("text")),
+        );
+        (!text.is_empty()).then_some(text)
+    })
+}
+
+/// A lockup video (`lockupViewModel`, the current browse
+/// shape): ID from `contentId`/watch endpoint, title and
+/// metadata lines from the lockup metadata, thumbnails from
+/// the content image. Non-video lockups (playlists, channels)
+/// are not feed rows here.
+fn lockup_video_row(renderer: &Value) -> Option<Value> {
+    let content_type = innertube_str(renderer, "contentType").unwrap_or_default();
+    if !content_type.is_empty() && !content_type.contains("VIDEO") {
+        return None;
+    }
+    let id = innertube_str(renderer, "contentId").or_else(|| {
+        renderer
+            .get("rendererContext")
+            .and_then(|context| context.get("commandContext"))
+            .and_then(|context| context.get("onTap"))
+            .and_then(|tap| tap.get("innertubeCommand"))
+            .and_then(|command| command.get("watchEndpoint"))
+            .and_then(|endpoint| innertube_str(endpoint, "videoId"))
+    })?;
+    let metadata = renderer
+        .get("metadata")
+        .and_then(|metadata| metadata.get("lockupMetadataViewModel"));
+    let title = metadata
+        .and_then(|metadata| metadata.get("title"))
+        .and_then(|title| innertube_str(title, "content"))
+        .unwrap_or_default();
+    // Metadata rows are text parts: channel name first, then
+    // views/age lines, in whatever order the layout chose.
+    let mut parts = Vec::new();
+    if let Some(rows) = metadata
+        .and_then(|metadata| metadata.get("metadata"))
+        .and_then(|metadata| metadata.get("contentMetadataViewModel"))
+        .and_then(|model| model.get("metadataRows"))
+        .and_then(Value::as_array)
+    {
+        for row in rows {
+            if let Some(row_parts) = row.get("metadataParts").and_then(Value::as_array) {
+                for part in row_parts {
+                    if let Some(text) = part
+                        .get("text")
+                        .and_then(|text| innertube_str(text, "content"))
+                    {
+                        parts.push(text);
+                    }
+                }
+            }
+        }
+    }
+    let author = parts.first().cloned().unwrap_or_default();
+    let published_text = parts
+        .iter()
+        .find(|part| part.contains("ago") || part.contains("Streamed"))
+        .cloned()
+        .unwrap_or_default();
+    let view_count = parts
+        .iter()
+        .find(|part| part.to_ascii_lowercase().contains("view"))
+        .and_then(|part| innertube_count(part));
+    let thumbnails = renderer
+        .get("contentImage")
+        .and_then(|image| image.get("thumbnailViewModel"))
+        .and_then(|model| model.get("image"))
+        .and_then(|image| image.get("sources"))
+        .and_then(Value::as_array)
+        .map(|sources| {
+            sources
+                .iter()
+                .filter(|source| innertube_str(source, "url").is_some())
+                .cloned()
+                .collect::<Vec<Value>>()
+        })
+        .unwrap_or_default();
+    let badge = renderer
+        .get("contentImage")
+        .and_then(|image| image.get("thumbnailViewModel"))
+        .and_then(|model| model.get("overlays"))
+        .map(Value::to_string)
+        .unwrap_or_default();
+    Some(serde_json::json!({
+        "type": "video",
+        "videoId": id,
+        "title": title,
+        "author": author,
+        "lengthSeconds": innertube_duration(&badge_duration(&badge)),
+        "viewCount": view_count,
+        "publishedText": published_text,
+        "liveNow": badge.contains("LIVE"),
+        "videoThumbnails": thumbnails,
+    }))
+}
+
+/// The duration badge text inside a serialized overlays blob
+/// (`"3:33"`), or empty. The badge shape varies by layout; the
+/// text itself is the stable part.
+fn badge_duration(overlays: &str) -> String {
+    overlays
+        .split('"')
+        .find(|text| {
+            let parts: Vec<&str> = text.split(':').collect();
+            (2..=3).contains(&parts.len())
+                && parts
+                    .iter()
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// A playlist video (`playlistVideoRenderer`, uploads and
+/// chart playlists): byline carries author and channel ID.
+fn playlist_video_row(renderer: &Value) -> Option<Value> {
+    let byline = renderer.get("shortBylineText");
+    let author_id = byline
+        .and_then(|byline| byline.get("runs"))
+        .and_then(Value::as_array)
+        .and_then(|runs| runs.first())
+        .and_then(|run| run.get("navigationEndpoint"))
+        .and_then(|endpoint| endpoint.get("browseEndpoint"))
+        .and_then(|browse| innertube_str(browse, "browseId"));
+    Some(serde_json::json!({
+        "type": "video",
+        "videoId": innertube_str(renderer, "videoId")?,
+        "title": innertube_text(renderer.get("title")),
+        "author": innertube_text(byline),
+        "authorId": author_id,
+        "lengthSeconds": innertube_duration(&innertube_text(renderer.get("lengthText"))),
+        "videoThumbnails": innertube_thumbnails(renderer.get("thumbnail")),
+    }))
+}
+
+/// A YouTube Music list item (`musicResponsiveListItem-
+/// Renderer`, chart playlists): title/author in the flex
+/// columns, duration in the fixed column.
+fn music_list_item_row(renderer: &Value) -> Option<Value> {
+    let id = renderer
+        .get("playlistItemData")
+        .and_then(|data| innertube_str(data, "videoId"))
+        .or_else(|| {
+            renderer
+                .get("navigationEndpoint")
+                .and_then(|endpoint| endpoint.get("watchEndpoint"))
+                .and_then(|endpoint| innertube_str(endpoint, "videoId"))
+        })?;
+    let column_text = |columns: Option<&Value>, index: usize| -> String {
+        columns
+            .and_then(Value::as_array)
+            .and_then(|columns| columns.get(index))
+            .and_then(|column| column.get("musicResponsiveListItemFlexColumnRenderer"))
+            .map(|column| innertube_text(column.get("text")))
+            .unwrap_or_default()
+    };
+    let duration = renderer
+        .get("fixedColumns")
+        .and_then(Value::as_array)
+        .and_then(|columns| columns.first())
+        .and_then(|column| column.get("musicResponsiveListItemFixedColumnRenderer"))
+        .map(|column| innertube_text(column.get("text")))
+        .unwrap_or_default();
+    Some(serde_json::json!({
+        "type": "video",
+        "videoId": id,
+        "title": column_text(renderer.get("flexColumns"), 0),
+        "author": column_text(renderer.get("flexColumns"), 1),
+        "lengthSeconds": innertube_duration(&duration),
+        "videoThumbnails": innertube_thumbnails(
+            renderer
+                .get("thumbnail")
+                .and_then(|thumbnail| thumbnail.get("musicThumbnailRenderer"))
+                .and_then(|renderer| renderer.get("thumbnail")),
+        ),
+    }))
+}
+
+/// Normalizes one Invidious feed row in place, the
+/// `normalizeOneInvidiousVideoAttributes` +
+/// `setPublishedTimestamp` pair: empty `authorId` takes the
+/// channel fallback, `isPremiere` marks a live row with a
+/// premiere time, and `published` becomes milliseconds (live
+/// rows stamp `now_ms` when the caller has a clock, upcoming
+/// rows their premiere time). Shorts rows lose their dates
+/// and upcoming flag, the Invidious shorts workaround.
+fn normalize_feed_row(row: &mut Value, channel_id: Option<&str>, feed: &str, now_ms: i64) {
+    let Some(object) = row.as_object_mut() else {
+        return;
+    };
+    if feed == "shorts" {
+        object.insert("isUpcoming".into(), Value::Bool(false));
+        object.insert("isShort".into(), Value::Bool(true));
+        object.remove("published");
+        object.remove("premiereTimestamp");
+    }
+    if object.get("authorId").and_then(Value::as_str) == Some("") {
+        if let Some(channel_id) = channel_id.filter(|id| !id.is_empty()) {
+            object.insert("authorId".into(), Value::String(channel_id.to_owned()));
+        }
+    }
+    let flag = |object: &Map<String, Value>, key: &str| {
+        object.get(key).and_then(Value::as_bool).unwrap_or(false)
+    };
+    let seconds = |object: &Map<String, Value>, key: &str| {
+        object.get(key).and_then(Value::as_f64).filter(|n| *n > 0.0)
+    };
+    let premiere = seconds(object, "premiereTimestamp");
+    let live = flag(object, "liveNow");
+    object.insert("isPremiere".into(), Value::Bool(live && premiere.is_some()));
+    if feed != "shorts" {
+        let published_ms = if live && now_ms > 0 {
+            Some(now_ms as f64)
+        } else if flag(object, "isUpcoming") {
+            premiere.map(|time| time * 1000.0)
+        } else {
+            seconds(object, "published").map(|time| {
+                if time < 10_000_000_000.0 {
+                    time * 1000.0
+                } else {
+                    time
+                }
+            })
+        };
+        if let Some(published_ms) = published_ms {
+            object.insert("published".into(), serde_json::json!(published_ms));
+        }
+    }
+}
+
+/// The Popular feed document (`getInvidiousPopularFeed`):
+/// `{results, videos}` where `results` keeps the video,
+/// short, channel, and playlist rows in answer order,
+/// deduplicated, and `videos` is the video/short subset the
+/// screen lists. Video rows are normalized with `now_ms` as
+/// the live timestamp. An `{error}` payload or a non-array
+/// answer is the error state, never an empty feed.
+pub fn popular_feed_document(doc: &Value, now_ms: i64) -> Result<Value, String> {
+    if let Some(error) = document_error(doc) {
+        return Err(error);
+    }
+    let Some(rows) = doc.as_array() else {
+        return Err("popular feed answer is not a list".to_owned());
+    };
+    let mut results = Vec::new();
+    for row in rows {
+        let kind = row.get("type").and_then(Value::as_str).unwrap_or_default();
+        if !matches!(kind, "video" | "shortVideo" | "channel" | "playlist") {
+            continue;
+        }
+        let mut row = row.clone();
+        if matches!(kind, "video" | "shortVideo") {
+            normalize_feed_row(&mut row, None, "videos", now_ms);
+        }
+        merge_page_items(&mut results, &[row]);
+    }
+    let videos: Vec<Value> = results
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.get("type").and_then(Value::as_str),
+                Some("video" | "shortVideo")
+            )
+        })
+        .cloned()
+        .collect();
+    Ok(serde_json::json!({ "results": results, "videos": videos }))
+}
+
+/// The merged Home/Subscriptions feed from per-channel answers:
+/// `{videos, errors, channelCount, failedCount}`. Each answer
+/// is `(channel, result)` where the document is an Invidious
+/// channel-tab answer (`{videos: [...]}` / `{comments: [...]}`
+/// for posts), a bare row list (RSS rows), or a raw Innertube
+/// browse answer; all three fold to the same rows. A failed
+/// channel (transport error, `{error}` payload, channel alert)
+/// lands in `errors` as `{channelId, error}` and never takes
+/// the other channels down, like `SubscriptionChannelErrors`;
+/// the caller shows the error state when `videos` is empty and
+/// `errors` is not, and retries failed channels on the other
+/// backend when `route_backend_plan` allows a second one.
+/// Videos deduplicate by ID (collaborations keep the first
+/// channel's row) and sort newest first by `published`
+/// milliseconds, undated rows last in answer order. Posts keep
+/// answer order under `videos` too, deduplicated by post ID.
+pub fn subscription_feed_document(
+    answers: Vec<(FeedChannel, Result<Value, String>)>,
+    feed: &str,
+    now_ms: i64,
+) -> Value {
+    let channel_count = answers.len();
+    let mut videos: Vec<Value> = Vec::new();
+    let mut errors = Vec::new();
+    for (channel, answer) in answers {
+        let rows = answer.and_then(|doc| channel_feed_rows(&doc, &channel, feed, now_ms));
+        match rows {
+            Ok(rows) => {
+                merge_page_items(&mut videos, &rows);
+            }
+            Err(error) => errors.push(serde_json::json!({
+                "channelId": channel.id,
+                "error": error,
+            })),
+        }
+    }
+    if feed != "posts" {
+        // Stable: equal/undated rows keep answer order.
+        videos.sort_by(|a, b| {
+            let published = |row: &Value| {
+                row.get("published")
+                    .and_then(Value::as_f64)
+                    .filter(|time| *time > 0.0)
+            };
+            match (published(a), published(b)) {
+                (Some(a), Some(b)) => b.total_cmp(&a),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+        });
+    }
+    serde_json::json!({
+        "videos": videos,
+        "failedCount": errors.len(),
+        "channelCount": channel_count,
+        "errors": errors,
+    })
+}
+
+/// One channel's rows from whichever backend answered.
+fn channel_feed_rows(
+    doc: &Value,
+    channel: &FeedChannel,
+    feed: &str,
+    now_ms: i64,
+) -> Result<Vec<Value>, String> {
+    if let Some(error) = document_error(doc).or_else(|| innertube_error(doc)) {
+        return Err(error);
+    }
+    // Invidious tab answers and bare row lists carry their rows
+    // under a known key; a raw Innertube browse answer does not.
+    let listed = doc.as_array().map(|rows| rows.as_slice()).or_else(|| {
+        ["videos", "comments", "posts", "results"]
+            .iter()
+            .find_map(|key| doc.get(key).and_then(Value::as_array).map(|r| r.as_slice()))
+    });
+    if let Some(rows) = listed {
+        return Ok(rows
+            .iter()
+            .filter(|row| {
+                feed == "posts"
+                    || matches!(
+                        row.get("type").and_then(Value::as_str),
+                        Some("video" | "shortVideo") | None
+                    )
+            })
+            .map(|row| {
+                let mut row = row.clone();
+                if feed != "posts" {
+                    normalize_feed_row(&mut row, Some(&channel.id), feed, now_ms);
+                    if let Some(object) = row.as_object_mut() {
+                        if object
+                            .get("author")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)
+                            && !channel.name.is_empty()
+                        {
+                            object.insert("author".into(), Value::String(channel.name.clone()));
+                        }
+                    }
+                }
+                row
+            })
+            .collect());
+    }
+    let (mut rows, _) = innertube_feed_rows(doc, Some(channel));
+    if rows.is_empty() {
+        if let Some(alert) = innertube_alert(doc) {
+            return Err(alert);
+        }
+    }
+    if feed == "shorts" {
+        for row in &mut rows {
+            normalize_feed_row(row, Some(&channel.id), feed, now_ms);
+        }
+    }
+    Ok(rows)
 }
 
 /// What the shell (Tauri commands or web fetch) supplies. Methods
@@ -3566,6 +4358,279 @@ mod tests {
         fn save_profiles(&self, _data: &AppData) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn popular_feed_filters_normalizes_and_dedupes() {
+        let doc = popular_feed_document(
+            &json!([
+                { "type": "video", "videoId": "v1", "title": "One", "authorId": "",
+                  "published": 1_700_000_000, "liveNow": false },
+                { "type": "video", "videoId": "v1", "title": "Dupe" },
+                { "type": "shortVideo", "videoId": "s1", "published": 1_700_000_100 },
+                { "type": "channel", "authorId": "UC1", "author": "Chan" },
+                { "type": "hashtag", "title": "#x" },
+                { "type": "video", "videoId": "live1", "liveNow": true,
+                  "premiereTimestamp": 1_700_000_200, "published": 1_600_000_000 },
+            ]),
+            1_800_000_000_000,
+        )
+        .unwrap();
+        let results = doc["results"].as_array().unwrap();
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0]["published"], json!(1_700_000_000_000.0));
+        assert_eq!(results[0]["isPremiere"], json!(false));
+        // Live rows stamp now and flag the premiere.
+        assert_eq!(results[3]["published"], json!(1_800_000_000_000.0));
+        assert_eq!(results[3]["isPremiere"], json!(true));
+        assert_eq!(doc["videos"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            popular_feed_document(&json!({ "error": "Instance down" }), 0),
+            Err("Instance down".into())
+        );
+        assert!(popular_feed_document(&json!({ "videos": [] }), 0).is_err());
+        assert_eq!(
+            route_api_urls("https://inv.example", &Route::Popular),
+            ["https://inv.example/api/v1/popular"]
+        );
+        let merged = merge_route_documents(
+            &Route::Popular,
+            vec![json!([{ "type": "video", "videoId": "v9" }])],
+        )
+        .unwrap();
+        assert_eq!(merged["videos"][0]["videoId"], "v9");
+    }
+
+    #[test]
+    fn trending_requests_and_document_mirror_get_local_trending() {
+        let context = innertube_context();
+        let gaming = innertube_trending_request(&context, "MY", "gaming").unwrap();
+        assert!(gaming.url.contains("/youtubei/v1/browse"));
+        assert_eq!(gaming.body["browseId"], "UCOpNcN46UbXVtpKMrmU4Abg");
+        assert_eq!(gaming.body["params"], "Egh0cmVuZGluZ7gBAJIDAPIGBAoCMgA");
+        let music = innertube_trending_request(&context, "MY", "music").unwrap();
+        assert_eq!(music.body["browseId"], "FEmusic_charts");
+        assert_eq!(music.body["formData"]["selectedValues"], json!(["MY"]));
+        assert_eq!(music.body["context"]["client"]["clientName"], "YTMUSIC");
+        assert_eq!(
+            innertube_trending_request(&context, "MY", "news"),
+            Err("Unknown trending tab".into())
+        );
+
+        let chart_item = |id: &str, page_type: &str| {
+            json!({ "musicTwoRowItemRenderer": {
+                "navigationEndpoint": { "browseEndpoint": {
+                    "browseId": id,
+                    "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": { "pageType": page_type }
+                    }
+                } }
+            } })
+        };
+        let charts = json!({ "contents": [
+            chart_item("VLPLdaily", "MUSIC_PAGE_TYPE_PLAYLIST"),
+            chart_item("VLOLAK5uy_trending", "MUSIC_PAGE_TYPE_PLAYLIST"),
+            chart_item("UCartist", "MUSIC_PAGE_TYPE_ARTIST"),
+        ] });
+        assert_eq!(
+            innertube_music_chart_playlist_id(&charts).unwrap(),
+            "VLOLAK5uy_trending"
+        );
+        assert_eq!(
+            innertube_music_chart_playlist_id(&json!({ "contents": [] })),
+            Err("No music chart found".into())
+        );
+        assert_eq!(
+            innertube_playlist_browse_request(&context, "VLOLAK5uy_trending").body["browseId"],
+            "VLOLAK5uy_trending"
+        );
+        assert_eq!(
+            innertube_playlist_browse_request(&context, "PL1").body["browseId"],
+            "VLPL1"
+        );
+
+        let raw = json!({ "contents": [
+            { "videoRenderer": { "videoId": "v1", "title": { "simpleText": "One" },
+                "lengthText": { "simpleText": "3:33" },
+                "viewCountText": { "simpleText": "1.2M views" } } },
+            { "lockupViewModel": {
+                "contentId": "v2", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                "metadata": { "lockupMetadataViewModel": {
+                    "title": { "content": "Two" },
+                    "metadata": { "contentMetadataViewModel": { "metadataRows": [
+                        { "metadataParts": [{ "text": { "content": "Chan" } }] },
+                        { "metadataParts": [
+                            { "text": { "content": "3K views" } },
+                            { "text": { "content": "2 days ago" } }
+                        ] }
+                    ] } }
+                } },
+                "contentImage": { "thumbnailViewModel": {
+                    "image": { "sources": [{ "url": "https://img/v2" }] },
+                    "overlays": [{ "thumbnailOverlayBadgeViewModel": {
+                        "thumbnailBadges": [{ "thumbnailBadgeViewModel": { "text": "4:05" } }]
+                    } }]
+                } }
+            } },
+            { "playlistVideoRenderer": { "videoId": "v1", "title": { "simpleText": "Dupe" } } },
+            { "musicResponsiveListItemRenderer": {
+                "playlistItemData": { "videoId": "v3" },
+                "flexColumns": [
+                    { "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": { "runs": [{ "text": "Three" }] } } },
+                    { "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": { "runs": [{ "text": "Artist" }] } } }
+                ],
+                "fixedColumns": [
+                    { "musicResponsiveListItemFixedColumnRenderer": {
+                        "text": { "runs": [{ "text": "2:10" }] } } }
+                ]
+            } },
+            { "continuationItemRenderer": { "continuationEndpoint": {
+                "continuationCommand": { "token": "next-1" } } } },
+        ] });
+        let doc = innertube_trending_document(&raw).unwrap();
+        let videos = doc["videos"].as_array().unwrap();
+        assert_eq!(videos.len(), 3);
+        assert_eq!(videos[1]["title"], "Two");
+        assert_eq!(videos[1]["author"], "Chan");
+        assert_eq!(videos[1]["lengthSeconds"], json!(245));
+        assert_eq!(videos[1]["viewCount"], json!(3000));
+        assert_eq!(videos[2]["author"], "Artist");
+        assert_eq!(doc["continuation"], "next-1");
+        assert_eq!(
+            innertube_trending_document(&json!({
+                "alerts": [{ "alertRenderer": { "text": { "simpleText": "Channel gone" } } }]
+            })),
+            Err("Channel gone".into())
+        );
+    }
+
+    #[test]
+    fn subscription_feed_merges_backends_and_collects_errors() {
+        let mut data = AppData::default();
+        data.profiles[0].subscriptions = vec![
+            json!({ "id": "UCaaa", "name": "A" }),
+            json!({ "id": "UCbbb", "name": "B", "feedTypes": ["shorts"] }),
+            json!({ "id": "UCaaa", "name": "A again" }),
+            json!({ "id": "", "name": "No id" }),
+        ];
+        // B opted out of videos; the duplicate and id-less drop.
+        assert_eq!(
+            subscription_channels(&data, "videos"),
+            [FeedChannel {
+                id: "UCaaa".into(),
+                name: "A".into()
+            }]
+        );
+        assert_eq!(subscription_channels(&data, "shorts").len(), 2);
+        assert_eq!(
+            subscription_feed_urls("https://inv.example", &data, "live"),
+            [(
+                "UCaaa".to_owned(),
+                "https://inv.example/api/v1/channels/UCaaa/streams".to_owned()
+            )]
+        );
+        let context = innertube_context();
+        let requests = innertube_subscription_requests(&context, &data, "videos");
+        assert_eq!(requests[0].1.body["browseId"], "UCaaa");
+        assert_eq!(requests[0].1.body["params"], "EgZ2aWRlb3PyBgQKAjoA");
+        let shorts = innertube_subscription_requests(&context, &data, "shorts");
+        assert_eq!(shorts[1].1.body["browseId"], "VLUUSHbbb");
+
+        let channel = |id: &str, name: &str| FeedChannel {
+            id: id.into(),
+            name: name.into(),
+        };
+        let doc = subscription_feed_document(
+            vec![
+                (
+                    channel("UCaaa", "A"),
+                    Ok(json!({ "videos": [
+                        { "type": "video", "videoId": "old", "authorId": "",
+                          "published": 1_700_000_000 },
+                        { "type": "video", "videoId": "shared", "authorId": "UCaaa",
+                          "published": 1_700_100_000 },
+                    ] })),
+                ),
+                (
+                    channel("UCbbb", "B"),
+                    Ok(json!({ "contents": [
+                        { "videoRenderer": { "videoId": "shared",
+                            "title": { "simpleText": "Collab dupe" } } },
+                        { "videoRenderer": { "videoId": "new",
+                            "title": { "simpleText": "Newest" },
+                            "publishedTimeText": { "simpleText": "1 hour ago" } } },
+                    ] })),
+                ),
+                (channel("UCccc", "C"), Err("HTTP 500".into())),
+                (
+                    channel("UCddd", "D"),
+                    Ok(json!({ "error": "Channel not found" })),
+                ),
+            ],
+            "videos",
+            1_800_000_000_000,
+        );
+        let videos = doc["videos"].as_array().unwrap();
+        // Newest dated first, undated Innertube row last, the
+        // collaboration dupe keeps the first channel's row.
+        let ids: Vec<&str> = videos
+            .iter()
+            .map(|video| video["videoId"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["shared", "old", "new"]);
+        assert_eq!(videos[1]["authorId"], "UCaaa");
+        assert_eq!(videos[1]["author"], "A");
+        assert_eq!(videos[1]["published"], json!(1_700_000_000_000.0));
+        assert_eq!(videos[2]["authorId"], "UCbbb");
+        assert_eq!(doc["channelCount"], json!(4));
+        assert_eq!(doc["failedCount"], json!(2));
+        assert_eq!(doc["errors"][0]["channelId"], "UCccc");
+        assert_eq!(doc["errors"][1]["error"], "Channel not found");
+    }
+
+    #[test]
+    fn feed_backend_plans_mirror_the_js_sources() {
+        let mut data = AppData::default();
+        // Plain browser: Popular and the subscription feed plan
+        // Invidious, Trending has no supported backend.
+        assert_eq!(
+            route_backend_plan(&data, &Route::Popular),
+            [Backend::Invidious]
+        );
+        assert_eq!(
+            route_backend_plan(&data, &Route::Home),
+            [Backend::Invidious]
+        );
+        assert!(route_backend_plan(&data, &Route::Trending).is_empty());
+        data.settings
+            .insert("innertubeClientVersion".into(), json!("2.20261223.01.00"));
+        assert_eq!(
+            route_backend_plan(&data, &Route::Trending),
+            [Backend::Local]
+        );
+        assert_eq!(
+            route_backend_plan(&data, &Route::Subscriptions),
+            [Backend::Local]
+        );
+        // Invidious preference without fallback: Trending is the
+        // unsupported-backend state, Popular unchanged.
+        data.settings
+            .insert("backendPreference".into(), json!("invidious"));
+        assert!(route_backend_plan(&data, &Route::Trending).is_empty());
+        data.settings.insert("backendFallback".into(), json!(true));
+        assert_eq!(
+            route_backend_plan(&data, &Route::Trending),
+            [Backend::Local]
+        );
+        assert_eq!(
+            route_backend_plan(&data, &Route::Home),
+            [Backend::Invidious, Backend::Local]
+        );
+        assert_eq!(trending_region(&data), "US");
+        data.settings.insert("region".into(), json!("my"));
+        assert_eq!(trending_region(&data), "MY");
     }
 
     #[test]

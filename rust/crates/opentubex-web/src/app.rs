@@ -80,7 +80,17 @@
 //! per `startupBehavior`, saved whenever tabs change, an
 //! explicitly opened hash appended after the restored tabs);
 //! only the menu is a no-op there. The web session holds
-//! open tabs and the active id, not the closed stack.
+//! open tabs and the active id, not the closed stack. Shell
+//! deep links land the same way: at startup the renderer
+//! takes the queued link through `deep_link_take` and then
+//! listens for `deep-link` events, mapping each YouTube URL
+//! onto the hash routes above (`destination_from_deep_link`);
+//! on the plain web neither runs. Home, Subscriptions,
+//! Trending, and Popular read their videos from the settings
+//! carrier (`homeVideos`, `subscriptionVideos`,
+//! `trendingVideos`, `popularVideos`, each a video array or
+//! a `{videos: [...]}` document), like `ytDlpDownloads`;
+//! absent carriers keep the screens' empty states.
 
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -97,7 +107,10 @@ use crate::data::merge_route_documents;
 use crate::data::route_api_urls;
 #[cfg(target_arch = "wasm32")]
 use crate::data::{
-    branding_response, dearrow_branding_request, segments_response, sponsor_segments_request,
+    branding_response, dearrow_branding_request, innertube_subscription_requests,
+    innertube_trending_document, innertube_trending_request, segments_response,
+    sponsor_segments_request, subscription_channels, subscription_feed_document,
+    subscription_feed_urls, trending_region, FeedChannel,
 };
 use crate::data::{
     channel_search_url, comments_next_page_url, continuation_from_document,
@@ -242,6 +255,184 @@ pub fn hash_for_destination(destination: &Destination) -> String {
         Destination::About => "#/about".to_owned(),
         Destination::Downloads => "#/downloads".to_owned(),
         Destination::Unknown(hash) => hash.clone(),
+    }
+}
+
+/// Percent/`+` decoding for one deep-link query value or path
+/// segment; malformed escapes stay literal instead of failing
+/// the whole link.
+fn deep_link_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => match u8::from_str_radix(&raw[i + 1..i + 3], 16) {
+                Ok(byte) => {
+                    out.push(byte);
+                    i += 3;
+                }
+                Err(_) => {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            },
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn deep_link_query(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (name == key && !value.is_empty()).then(|| deep_link_decode(value))
+    })
+}
+
+/// YouTube ids (video, channel, playlist, post) and handles:
+/// the characters those ids actually use, nothing that could
+/// smuggle another path segment into a hash route.
+fn deep_link_id(raw: &str) -> Option<String> {
+    let id = deep_link_decode(raw);
+    (!id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@')))
+    .then_some(id)
+}
+
+/// The destination a shell deep link opens, or `None` when the
+/// link is not one this renderer can show (unknown host,
+/// missing id, junk): the caller then stays where it is
+/// instead of navigating somewhere invented. The shell
+/// already normalized the link to a web URL
+/// (`get_normalized_link_arg`); the app-protocol prefixes and
+/// internal hash/path forms are accepted too so an event
+/// carrying them still lands. Watch wins over a playlist the
+/// same link also names, like YouTube itself.
+pub fn destination_from_deep_link(url: &str) -> Option<Destination> {
+    let mut link = url.trim();
+    for prefix in ["opentubex://", "freetube://", "opentubex:", "freetube:"] {
+        if let Some(rest) = link.strip_prefix(prefix) {
+            link = rest;
+            break;
+        }
+    }
+    // Qt-style links that lost the colon: `https//www.youtube…`.
+    let repaired;
+    if link.starts_with("https//") || link.starts_with("http//") {
+        let (scheme, rest) = link.split_once("//").unwrap_or((link, ""));
+        repaired = format!("{scheme}://{rest}");
+        link = &repaired;
+    }
+    if link.starts_with('#') || link.starts_with('/') {
+        return match destination_from_hash(link) {
+            Destination::Unknown(_) => None,
+            destination => Some(destination),
+        };
+    }
+    let (scheme, rest) = link.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let short_host = matches!(host.as_str(), "youtu.be" | "www.youtu.be");
+    if !short_host
+        && !matches!(
+            host.as_str(),
+            "youtube.com"
+                | "www.youtube.com"
+                | "m.youtube.com"
+                | "music.youtube.com"
+                | "youtube-nocookie.com"
+                | "www.youtube-nocookie.com"
+        )
+    {
+        return None;
+    }
+    let (path, query) = match tail.split_once('?') {
+        Some((path, query)) => (path, query.split('#').next().unwrap_or_default()),
+        None => (tail.split('#').next().unwrap_or_default(), ""),
+    };
+    let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let route = |route: Route| Some(Destination::Route(route));
+    if short_host {
+        return deep_link_id(segments.first()?).map(|id| Destination::Route(Route::Watch { id }));
+    }
+    let channel_tab = |rest: &[&str]| {
+        rest.first()
+            .copied()
+            .filter(|tab| {
+                matches!(
+                    *tab,
+                    "videos" | "shorts" | "streams" | "live" | "playlists" | "community" | "about"
+                )
+            })
+            .map(str::to_owned)
+    };
+    match segments.as_slice() {
+        [] => route(Route::Home),
+        ["watch"] => match deep_link_query(query, "v").and_then(|id| deep_link_id(&id)) {
+            Some(id) => route(Route::Watch { id }),
+            None => deep_link_query(query, "list")
+                .and_then(|id| deep_link_id(&id))
+                .map(|id| Destination::Route(Route::Playlist { id })),
+        },
+        ["shorts" | "live" | "embed" | "v", id, ..] => {
+            deep_link_id(id).map(|id| Destination::Route(Route::Watch { id }))
+        }
+        ["playlist"] => deep_link_query(query, "list")
+            .and_then(|id| deep_link_id(&id))
+            .map(|id| Destination::Route(Route::Playlist { id })),
+        ["results"] => deep_link_query(query, "search_query")
+            .filter(|query| !query.trim().is_empty())
+            .map(|query| Destination::Route(Route::Search { query })),
+        ["channel", id, rest @ ..] => deep_link_id(id).map(|id| {
+            Destination::Route(Route::Channel {
+                id,
+                tab: channel_tab(rest),
+            })
+        }),
+        // Handles and legacy names ride as the channel id; the
+        // channel fetch resolves or honestly errors on them.
+        [handle, rest @ ..] if handle.starts_with('@') => deep_link_id(handle).map(|id| {
+            Destination::Route(Route::Channel {
+                id,
+                tab: channel_tab(rest),
+            })
+        }),
+        ["c" | "user", name, ..] => {
+            deep_link_id(name).map(|id| Destination::Route(Route::Channel { id, tab: None }))
+        }
+        ["hashtag", tag, ..] => {
+            let tag = deep_link_decode(tag);
+            (!tag.trim().is_empty()).then_some(Destination::Route(Route::Hashtag { tag }))
+        }
+        ["post", id, ..] => deep_link_id(id).map(|id| Destination::Route(Route::Post { id })),
+        ["feed", "subscriptions"] => route(Route::Subscriptions),
+        ["feed", "trending"] => route(Route::Trending),
+        ["feed", "popular"] => route(Route::Popular),
+        _ => None,
     }
 }
 
@@ -639,6 +830,23 @@ fn downloads_from_data(data: &AppData) -> Vec<Download> {
     data.setting("ytDlpDownloads")
         .map(downloads_from_value)
         .unwrap_or_default()
+}
+
+/// Feed videos from one settings-carrier key (`homeVideos`,
+/// `subscriptionVideos`, `trendingVideos`, `popularVideos`):
+/// a video array or a `{videos: [...]}` document, parsed by
+/// the same reader the route documents use. Absent (the shell
+/// supplied no feed) is the screen's empty state, not an error.
+fn feed_state(state: FetchState) -> (Vec<crate::model::VideoItem>, FeedStatus) {
+    match state {
+        FetchState::Loading => (Vec::new(), FeedStatus::Loading),
+        FetchState::Error(message) => (Vec::new(), FeedStatus::Error(message)),
+        FetchState::Ready(page) => (videos_from_value(&page.doc), FeedStatus::Ready),
+    }
+}
+
+fn feed_videos(data: &AppData, key: &str) -> Vec<crate::model::VideoItem> {
+    data.setting(key).map(videos_from_value).unwrap_or_default()
 }
 
 /// Idle cast protocol states from the `castProtocols` setting
@@ -1078,6 +1286,48 @@ fn listen_app_menu(handler: impl Fn(String) + 'static) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn listen_app_menu(_handler: impl Fn(String) + 'static) {}
+
+/// Listens for the shell's `deep-link` events
+/// (`window.__TAURI__.event.listen`, payload is the normalized
+/// link string) for the app's lifetime, like `listen_app_menu`.
+/// No shell, no listener: the plain web build stays a no-op.
+#[cfg(target_arch = "wasm32")]
+fn listen_deep_link(handler: impl Fn(String) + 'static) {
+    use wasm_bindgen::JsValue;
+    let Some(event) = leptos::web_sys::window()
+        .map(JsValue::from)
+        .and_then(|window| promise::get(&window, "__TAURI__"))
+        .and_then(|tauri| promise::get(&tauri, "event"))
+        .filter(|event| promise::get(event, "listen").is_some())
+    else {
+        return;
+    };
+    let callback = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: JsValue| {
+        let payload = promise::get(&event, "payload");
+        let url = payload
+            .as_ref()
+            .and_then(|payload| payload.as_string())
+            .or_else(|| {
+                payload
+                    .as_ref()
+                    .and_then(|payload| promise::get(payload, "url"))
+                    .and_then(|url| url.as_string())
+            });
+        if let Some(url) = url {
+            handler(url);
+        }
+    }) as Box<dyn FnMut(JsValue)>);
+    let _ = promise::call(
+        &event,
+        "listen",
+        &[JsValue::from_str("deep-link"), callback.as_ref().clone()],
+    );
+    // The listener lives as long as the app.
+    callback.forget();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn listen_deep_link(_handler: impl Fn(String) + 'static) {}
 
 /// `window.history.back()` / `forward()` / `location.reload()`
 /// for the menu actions the renderer owns; no-ops off wasm.
@@ -1706,6 +1956,7 @@ fn route_fetch(cache: RouteFetchCache, route: &Route, snapshot: &AppData) -> Fet
         instance,
         plan,
         innertube_context_from_settings(snapshot),
+        snapshot.clone(),
         cache,
     );
     FetchState::Loading
@@ -2031,6 +2282,54 @@ fn fetch_api_url(instance: String, url: String, done: Box<dyn FnOnce(Result<Valu
     fetch_json(url, done);
 }
 
+/// One Innertube browse POST: shell command in Tauri (CORS-free),
+/// web POST otherwise (needs the extension, error names it).
+#[cfg(target_arch = "wasm32")]
+fn fetch_innertube_browse(
+    context: &InnertubeContext,
+    request: crate::data::InnertubeRequest,
+    done: Box<dyn FnOnce(Result<Value, String>)>,
+) {
+    if in_tauri_shell() {
+        invoke_shell(
+            "innertube_fetch",
+            json!({"endpoint": "browse", "body": request.body, "apiKey": context.api_key}),
+            done,
+        );
+    } else {
+        fetch_post_json(request, done);
+    }
+}
+
+/// Sequential per-channel feed fetch collecting every answer;
+/// one channel failing never drops the rest.
+#[cfg(target_arch = "wasm32")]
+fn fetch_feed_answers<T: 'static>(
+    mut items: Vec<(FeedChannel, T)>,
+    fetch_one: std::rc::Rc<dyn Fn(T, Box<dyn FnOnce(Result<Value, String>)>)>,
+    done: Box<dyn FnOnce(Vec<(FeedChannel, Result<Value, String>)>)>,
+) {
+    if items.is_empty() {
+        done(Vec::new());
+        return;
+    }
+    let (channel, item) = items.remove(0);
+    let next = fetch_one.clone();
+    fetch_one(
+        item,
+        Box::new(move |result| {
+            fetch_feed_answers(
+                items,
+                next,
+                Box::new(move |mut answers| {
+                    answers.insert(0, (channel, result));
+                    done(answers);
+                }),
+            );
+        }),
+    );
+}
+
 /// Runs the fetch and stores its outcome under `key`, unless the
 /// user has already moved to another route (its key wins).
 #[cfg(target_arch = "wasm32")]
@@ -2040,6 +2339,7 @@ fn start_route_fetch(
     instance: Option<String>,
     plan: Vec<Backend>,
     context: Option<InnertubeContext>,
+    snapshot: AppData,
     cache: RouteFetchCache,
 ) {
     let done_route = route.clone();
@@ -2057,7 +2357,14 @@ fn start_route_fetch(
             )));
         }
     });
-    attempt_route_fetch(route, instance, plan, context, promise::share(done));
+    attempt_route_fetch(
+        route,
+        instance,
+        plan,
+        context,
+        snapshot,
+        promise::share(done),
+    );
 }
 
 /// Arguments for the shell's `innertube_fetch` command for a
@@ -2093,6 +2400,7 @@ fn attempt_route_fetch(
     instance: Option<String>,
     mut plan: Vec<Backend>,
     context: Option<InnertubeContext>,
+    snapshot: AppData,
     done: promise::SharedDone<Result<Value, String>>,
 ) {
     if plan.is_empty() {
@@ -2105,6 +2413,7 @@ fn attempt_route_fetch(
         let instance = instance.clone();
         let plan = plan.clone();
         let context = context.clone();
+        let snapshot = snapshot.clone();
         let done = done.clone();
         std::rc::Rc::new(move |message: String| {
             if plan.is_empty() {
@@ -2116,6 +2425,7 @@ fn attempt_route_fetch(
                     instance.clone(),
                     plan.clone(),
                     context.clone(),
+                    snapshot.clone(),
                     promise::share(Box::new(move |result| {
                         promise::finish(
                             &done,
@@ -2133,6 +2443,65 @@ fn attempt_route_fetch(
                 retry("the local API has no session for this route".to_owned());
                 return;
             };
+            if matches!(route, Route::Trending) {
+                let request = match innertube_trending_request(
+                    context,
+                    &trending_region(&snapshot),
+                    "gaming",
+                ) {
+                    Ok(request) => request,
+                    Err(message) => {
+                        retry(message);
+                        return;
+                    }
+                };
+                let done2 = done.clone();
+                let retry2 = retry.clone();
+                fetch_innertube_browse(
+                    context,
+                    request,
+                    Box::new(move |result| {
+                        match result.and_then(|raw| innertube_trending_document(&raw)) {
+                            Ok(doc) => promise::finish(&done2, Ok(doc)),
+                            Err(message) => {
+                                retry2(format!("Local API (Innertube) failed: {message}"))
+                            }
+                        }
+                    }),
+                );
+                return;
+            }
+            if matches!(route, Route::Home | Route::Subscriptions) {
+                let channels = subscription_channels(&snapshot, "videos");
+                let requests: std::collections::HashMap<String, _> =
+                    innertube_subscription_requests(context, &snapshot, "videos")
+                        .into_iter()
+                        .collect();
+                let items: Vec<(FeedChannel, crate::data::InnertubeRequest)> = channels
+                    .into_iter()
+                    .filter_map(|channel| {
+                        requests
+                            .get(&channel.id)
+                            .cloned()
+                            .map(|request| (channel, request))
+                    })
+                    .collect();
+                let context = context.clone();
+                let done2 = done.clone();
+                fetch_feed_answers(
+                    items,
+                    std::rc::Rc::new(move |request, done| {
+                        fetch_innertube_browse(&context, request, done);
+                    }),
+                    Box::new(move |answers| {
+                        promise::finish(
+                            &done2,
+                            Ok(subscription_feed_document(answers, "videos", now_ms())),
+                        );
+                    }),
+                );
+                return;
+            }
             // In the Tauri shell the CORS-free `innertube_fetch`
             // command answers; without a shell, the web POST is
             // the only local path, and a plain browser origin
@@ -2177,10 +2546,38 @@ fn attempt_route_fetch(
                 return;
             };
             let retry = retry.clone();
+            let done_finish = done.clone();
             let finish = Box::new(move |result: Result<Value, String>| match result {
-                Ok(doc) => promise::finish(&done, Ok(doc)),
+                Ok(doc) => promise::finish(&done_finish, Ok(doc)),
                 Err(message) => retry(message),
             });
+            if matches!(route, Route::Home | Route::Subscriptions) {
+                let channels: std::collections::HashMap<String, FeedChannel> =
+                    subscription_channels(&snapshot, "videos")
+                        .into_iter()
+                        .map(|channel| (channel.id.clone(), channel))
+                        .collect();
+                let items: Vec<(FeedChannel, String)> =
+                    subscription_feed_urls(&instance, &snapshot, "videos")
+                        .into_iter()
+                        .filter_map(|(id, url)| channels.get(&id).cloned().map(|c| (c, url)))
+                        .collect();
+                let instance2 = instance.clone();
+                let done2 = done.clone();
+                fetch_feed_answers(
+                    items,
+                    std::rc::Rc::new(move |url, done| {
+                        fetch_api_url(instance2.clone(), url, done);
+                    }),
+                    Box::new(move |answers| {
+                        promise::finish(
+                            &done2,
+                            Ok(subscription_feed_document(answers, "videos", now_ms())),
+                        );
+                    }),
+                );
+                return;
+            }
             // In Tauri allowlisted routes go through the shell
             // command; every route fetches the instance directly
             // on the plain web.
@@ -2219,6 +2616,7 @@ fn start_route_fetch(
     _instance: Option<String>,
     _plan: Vec<Backend>,
     _context: Option<InnertubeContext>,
+    _snapshot: AppData,
     cache: RouteFetchCache,
 ) {
     cache.set(Some((
@@ -2769,6 +3167,7 @@ fn fetch_urls(urls: Vec<String>, done: Box<dyn FnOnce(Result<Vec<Value>, String>
 #[cfg(any(target_arch = "wasm32", test))]
 fn invidious_shell_paths(route: &Route) -> Vec<(String, Option<String>)> {
     match route {
+        Route::Popular => vec![("popular".to_owned(), None)],
         Route::Search { query } => vec![("search".to_owned(), Some(query.clone()))],
         Route::Watch { id } => vec![(format!("videos/{id}"), None)],
         Route::Playlist { id } => vec![(format!("playlists/{id}"), None)],
@@ -3213,21 +3612,67 @@ fn render_destination(
         }
         .into_any(),
         Destination::Route(route) => match route {
-            Route::Default | Route::Home => view! { <Home/> }.into_any(),
-            // No feed documents in AppData yet; the screens show
-            // their empty states until the shell fetches feeds.
-            Route::Subscriptions => view! {
-                <Subscriptions
-                    now_ms=now_ms()
-                    utc_offset_minutes=utc_offset_minutes() as i32
-                />
+            Route::Default | Route::Home => {
+                let carrier = feed_videos(&snapshot, "homeVideos");
+                if !carrier.is_empty() {
+                    view! { <Home videos=carrier/> }.into_any()
+                } else {
+                    let (videos, status) =
+                        feed_state(route_fetch(fetch_cache, &Route::Home, &snapshot));
+                    view! { <Home videos=videos status=status/> }.into_any()
+                }
             }
-            .into_any(),
+            Route::Subscriptions => {
+                let carrier = feed_videos(&snapshot, "subscriptionVideos");
+                let has_subscriptions = !snapshot.subscriptions().is_empty();
+                if !carrier.is_empty() {
+                    view! {
+                        <Subscriptions
+                            videos=carrier
+                            now_ms=now_ms()
+                            utc_offset_minutes=utc_offset_minutes() as i32
+                            has_subscriptions=has_subscriptions
+                        />
+                    }
+                    .into_any()
+                } else {
+                    let (videos, status) =
+                        feed_state(route_fetch(fetch_cache, &Route::Subscriptions, &snapshot));
+                    view! {
+                        <Subscriptions
+                            videos=videos
+                            status=status
+                            now_ms=now_ms()
+                            utc_offset_minutes=utc_offset_minutes() as i32
+                            has_subscriptions=has_subscriptions
+                        />
+                    }
+                    .into_any()
+                }
+            }
             Route::SubscribedChannels => {
                 view! { <SubscribedChannels channels=snapshot.subscriptions()/> }.into_any()
             }
-            Route::Trending => view! { <Trending/> }.into_any(),
-            Route::Popular => view! { <Popular/> }.into_any(),
+            Route::Trending => {
+                let carrier = feed_videos(&snapshot, "trendingVideos");
+                if !carrier.is_empty() {
+                    view! { <Trending videos=carrier/> }.into_any()
+                } else {
+                    let (videos, status) =
+                        feed_state(route_fetch(fetch_cache, &Route::Trending, &snapshot));
+                    view! { <Trending videos=videos status=status/> }.into_any()
+                }
+            }
+            Route::Popular => {
+                let carrier = feed_videos(&snapshot, "popularVideos");
+                if !carrier.is_empty() {
+                    view! { <Popular videos=carrier/> }.into_any()
+                } else {
+                    let (videos, status) =
+                        feed_state(route_fetch(fetch_cache, &Route::Popular, &snapshot));
+                    view! { <Popular videos=videos status=status/> }.into_any()
+                }
+            }
             Route::History => view! {
                 <History
                     entries=snapshot.history.clone()
@@ -4311,7 +4756,12 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         if let Some((saved, active, saved_closed)) =
                             reply.ok().and_then(|session| tabs_from_session(&session))
                         {
+                            // A deep link (or any navigation) that
+                            // landed while the session loaded
+                            // keeps its tab through the merge path
+                            // instead of being replaced.
                             if restore_replaces(&initial)
+                                && destination.get_untracked() == initial
                                 && tabs.get_untracked().len() == 1
                                 && active_tab.get_untracked() == "main"
                             {
@@ -4363,6 +4813,30 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             ),
             None => {}
         });
+        // Deep links: listen first so a link arriving during
+        // startup is not lost, then take the one queued before
+        // this renderer existed. Both navigate the active tab
+        // through the hash route; an unmappable link is ignored
+        // and the current screen stays. This whole block is
+        // shell-only, so the plain web never invokes or listens.
+        listen_deep_link(move |url| {
+            if let Some(target) = destination_from_deep_link(&url) {
+                navigate.run(target);
+            }
+        });
+        invoke_shell(
+            "deep_link_take",
+            json!({}),
+            Box::new(move |reply| {
+                if let Some(target) = reply
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .and_then(|url| destination_from_deep_link(&url))
+                {
+                    navigate.run(target);
+                }
+            }),
+        );
     }
     Effect::new(move |previous: Option<String>| {
         let session = tabs_session_value(&tabs.get(), &active_tab.get(), &closed_tabs.get());
@@ -4545,6 +5019,117 @@ mod tests {
             .history
             .iter()
             .any(|entry| entry.video_id == format!("old{}", HISTORY_CAP - 1)));
+    }
+
+    #[test]
+    fn deep_links_map_to_hash_routes() {
+        let watch = |id: &str| Some(Destination::Route(Route::Watch { id: id.into() }));
+        for (url, expected) in [
+            (
+                "https://www.youtube.com/watch?v=abc123_-X&t=42",
+                watch("abc123_-X"),
+            ),
+            // Watch wins over the playlist the link also names.
+            ("https://www.youtube.com/watch?list=PL9&v=abc", watch("abc")),
+            ("https://youtu.be/abc123?si=share", watch("abc123")),
+            ("https://www.youtube.com/shorts/abc123", watch("abc123")),
+            ("https://m.youtube.com/live/abc123", watch("abc123")),
+            (
+                "https://www.youtube-nocookie.com/embed/abc123",
+                watch("abc123"),
+            ),
+            (
+                "opentubex://https://www.youtube.com/watch?v=abc",
+                watch("abc"),
+            ),
+            (
+                "https://www.youtube.com/playlist?list=PLabc_-1",
+                Some(Destination::Route(Route::Playlist {
+                    id: "PLabc_-1".into(),
+                })),
+            ),
+            (
+                "https://www.youtube.com/watch?list=PLabc",
+                Some(Destination::Route(Route::Playlist { id: "PLabc".into() })),
+            ),
+            (
+                "https://www.youtube.com/channel/UCabc/videos",
+                Some(Destination::Route(Route::Channel {
+                    id: "UCabc".into(),
+                    tab: Some("videos".into()),
+                })),
+            ),
+            (
+                "https://www.youtube.com/@Some.Handle/shorts",
+                Some(Destination::Route(Route::Channel {
+                    id: "@Some.Handle".into(),
+                    tab: Some("shorts".into()),
+                })),
+            ),
+            (
+                "https://www.youtube.com/results?search_query=rust+lang%20tutorial",
+                Some(Destination::Route(Route::Search {
+                    query: "rust lang tutorial".into(),
+                })),
+            ),
+            (
+                "https://www.youtube.com/feed/subscriptions",
+                Some(Destination::Route(Route::Subscriptions)),
+            ),
+            (
+                "https://www.youtube.com/",
+                Some(Destination::Route(Route::Home)),
+            ),
+            ("#/watch/abc", watch("abc")),
+        ] {
+            assert_eq!(destination_from_deep_link(url), expected, "{url}");
+            // Every mapped link lands on a real hash route.
+            if let Some(target) = expected {
+                assert_eq!(
+                    destination_from_hash(&hash_for_destination(&target)),
+                    target
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deep_links_reject_junk_and_other_hosts() {
+        for url in [
+            "",
+            "not a link",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://example.com/watch?v=abc",
+            "https://youtube.com.evil.example/watch?v=abc",
+            "https://www.youtube.com/watch",
+            "https://www.youtube.com/watch?v=",
+            "https://www.youtube.com/playlist",
+            "https://www.youtube.com/results?search_query=",
+            "https://www.youtube.com/unknown/path",
+            "#/nope",
+        ] {
+            assert_eq!(destination_from_deep_link(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn feed_carriers_reach_the_screens() {
+        let mut data = AppData::default();
+        assert!(feed_videos(&data, "homeVideos").is_empty());
+        data.settings.insert(
+            "homeVideos".into(),
+            json!([{"videoId": "a", "title": "A"}, {"videoId": "a"}, {"title": "no id"}]),
+        );
+        data.settings.insert(
+            "trendingVideos".into(),
+            json!({"videos": [{"videoId": "t1"}]}),
+        );
+        let home = feed_videos(&data, "homeVideos");
+        assert_eq!(home.len(), 1);
+        assert_eq!(home[0].video_id, "a");
+        assert_eq!(feed_videos(&data, "trendingVideos")[0].video_id, "t1");
+        assert!(feed_videos(&data, "popularVideos").is_empty());
     }
 
     #[test]

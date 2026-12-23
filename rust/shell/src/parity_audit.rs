@@ -1,6 +1,6 @@
 //! Desktop-shell parity audit: Electron `src/main` versus this Tauri
-//! shell, first audited at HEAD `67ad864`, refreshed at `cc20a66`
-//! plus the deep-link wiring in `lib.rs`.
+//! shell, first audited at HEAD `67ad864`, refreshed at `b363f29`
+//! (web tabs, SABR ranges/segments, data shell).
 //!
 //! This module is documentation plus the pure decisions the wiring
 //! uses (`menu_spec`, `tauri_accelerator`, `classify_launch_args`).
@@ -14,9 +14,12 @@
 //! claiming the `opentubex://` scheme with the OS (packaging),
 //! the context menu, tray preferences and media controls, the
 //! power-save blocker, custom schemes, and the session /
-//! permission / proxy surface. Renderer-side listeners for the
-//! shell's `deep-link` event and `deep_link_take` command are
-//! still needed before a delivered link opens a tab.
+//! permission / proxy surface. The renderer listens for
+//! `app-menu` and `deep-link`, calls `deep_link_take` on
+//! startup, and persists tab sessions, so a delivered link
+//! navigates the active tab; live Tauri delivery is unproven. SABR ranges/segments and the data shell landed in the
+//! web/net crates and shell commands; their shell-side limits
+//! are audited below, playback itself is not shell parity.
 //!
 //! Tauri facts checked against Context7 (`/tauri-apps/tauri`,
 //! 2026-12-23): menus are built in `setup` (`MenuBuilder`,
@@ -138,18 +141,24 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
         electron: "Tray icon/menu with hide-to-tray, dock and Windows \
                    thumbnail-toolbar media buttons (src/main/tray.js, \
                    dockMedia.js).",
-        shell_rust: "Tray icon with tooltip, left-click toggle, and a \
-                     context menu (window submenu with Show/Hide and \
-                     Close, Show/Hide All Windows, Quit) wired in \
-                     tray.rs; labels are English only. No \
+        shell_rust: "Tray icon with tooltip, left-click toggle of \
+                     `main`, and a context menu (main-window submenu \
+                     with Show/Hide and Close, Show/Hide All Windows \
+                     acting on every window, Quit) wired in tray.rs; \
+                     labels are English only. No per-window submenus \
+                     for tab hosts, new-window item, \
                      hide-on-close/minimize preferences, selectable \
                      icons, media items, dock, or thumbnail toolbar.",
         status: ParityStatus::Partial,
-        next_step: "Read the tray preferences and locale from settings \
-                    and honor hide-on-close/minimize in the window \
-                    event handler; media/dock/thumbnail controls \
-                    need the media-session state the renderer owns, \
-                    so they follow the tab/player wiring.",
+        next_step: "Biggest remaining tray gap: hide-to-tray \
+                    preferences (useTrayIcon, hideToTrayOnClose/\
+                    Minimize) read from settings and honored in \
+                    lib.rs on_window_event, plus not creating the \
+                    tray when disabled; that is lib.rs work, tray.rs \
+                    alone cannot intercept close. Per-window \
+                    submenus need menu rebuilds Linux tray cannot \
+                    replace; media/dock/thumbnail need the \
+                    media-session state the renderer owns.",
     },
     ParityItem {
         area: "System notifications",
@@ -239,11 +248,11 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      read from the settings datastore, and the link \
                      is queued per window (`deep-link` event plus \
                      deep_link_take). The scheme is still not \
-                     claimed with the OS, macOS open-url is not \
-                     handled, and the renderer does not listen yet.",
+                     claimed with the OS and macOS open-url is not \
+                     handled; the renderer listens for `deep-link` \
+                     and calls deep_link_take on startup.",
         status: ParityStatus::Partial,
-        next_step: "Renderer: listen for `deep-link` and call \
-                    deep_link_take on startup. Packaging: claim \
+        next_step: "Packaging: claim \
                     opentubex:// per platform (desktop file, \
                     registry, Info.plist) and handle macOS \
                     open-url; neither is shell-src work alone.",
@@ -264,6 +273,59 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                     allows. Treat as per-item decisions, not one \
                     wiring batch, and do not claim Electron's \
                     permission model carries over.",
+    },
+    ParityItem {
+        area: "Datastore and settings data",
+        electron: "NeDB datastores with IPC CRUD, sync, backup, and \
+                   import/export (datastoreIpc.js, datastoreSync.js, \
+                   backupArchive.js).",
+        shell_rust: "datastore_documents/upsert/remove commands over \
+                     the Rust datastore; the shell reads individual \
+                     settings (openDeepLinksInNewWindow). No sync, \
+                     backup archive, or import/export wiring.",
+        status: ParityStatus::Partial,
+        next_step: "Renderer data screens decide what is missing; \
+                    sync/backup need their own design, not a shell \
+                    command copy.",
+    },
+    ParityItem {
+        area: "Downloads and yt-dlp",
+        electron: "Download queue with pause/resume/cancel and \
+                   downloadmedia:// streaming (downloadQueue.js).",
+        shell_rust: "download_start/list/cancel/pause/resume/remove \
+                     plus ytdlp_* commands; finished downloads \
+                     notify. No downloadmedia:// scheme.",
+        status: ParityStatus::Partial,
+        next_step: "Verify queue persistence and resume across \
+                    restarts on a real desktop; scheme only if the \
+                    renderer requests those URLs.",
+    },
+    ParityItem {
+        area: "Cast and external playback",
+        electron: "DLNA, Chromecast, and FCast senders with media \
+                   servers and power-save hold (castIpc.js, \
+                   dlnaCast.js, chromecast.js, fcast.js).",
+        shell_rust: "cast_discover/select_device/start/stop commands \
+                     over the Rust cast code; no power-save hold \
+                     (see blocker item).",
+        status: ParityStatus::Partial,
+        next_step: "Needs physical DLNA/Chromecast/FCast receivers \
+                    to claim parity; CI cannot prove discovery or \
+                    playback on a LAN.",
+    },
+    ParityItem {
+        area: "Innertube and SABR data path",
+        electron: "Renderer youtubei.js with PO token generation in \
+                   an isolated partition (poTokenGenerator.js).",
+        shell_rust: "innertube_fetch/client-version commands and a \
+                     page-load injection; SABR init/index/ranges/\
+                     segments in opentubex-net. PO token minting is \
+                     not proven in the shell and there is no \
+                     isolated partition.",
+        status: ParityStatus::Partial,
+        next_step: "Real playback proof needs the browser gate and \
+                    a desktop build; do not claim SABR parity from \
+                    segment unit tests alone.",
     },
 ];
 
