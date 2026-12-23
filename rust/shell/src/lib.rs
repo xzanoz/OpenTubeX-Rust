@@ -1444,6 +1444,7 @@ struct WindowState {
 /// from a minimized window and is rejected, not restored.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MIN_WINDOW_WIDTH: u32 = 340;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MIN_WINDOW_HEIGHT: u32 = 380;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1728,7 +1729,9 @@ fn should_notify_download(status: &str) -> bool {
 /// Emits the job snapshot as `download-finished` for the renderer
 /// (toast/history) and flashes the taskbar/dock when unfocused.
 fn notify_download_finished(app: &tauri::AppHandle, job: &DownloadJob) {
-    use tauri::{Emitter, Manager};
+    use tauri::Emitter;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    use tauri::Manager;
     let _ = app.emit("download-finished", job.snapshot());
     let status = job.status.lock().map(|s| s.clone()).unwrap_or_default();
     let title = if status == "error" {
@@ -2496,11 +2499,11 @@ fn presentation_apply(
         // Tauri mobile webview windows have no fullscreen API;
         // report that honestly instead of pretending.
         let _ = (&state, &window);
-        return Err(format!(
+        Err(format!(
             "presentation mode {} needs desktop window state; \
              mobile has no Tauri fullscreen API",
             mode.as_str()
-        ));
+        ))
     }
 }
 
@@ -3252,6 +3255,7 @@ fn bool_setting(app: &tauri::AppHandle, key: &str) -> Option<bool> {
     .flatten()
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn string_setting(app: &tauri::AppHandle, key: &str) -> Option<String> {
     use tauri::Manager;
     let state = app.try_state::<AppState>()?;

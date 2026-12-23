@@ -6,13 +6,13 @@
 //
 // Run: node --test rust/bridge/player-bridge.test.mjs
 
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   BridgeError, OpenTubeXBridge, SABR_MANIFEST_MIME_TYPE, SabrManifestParser,
   attachPlayer, createExtractor, createPlayer, createSabrInitIndexResolver,
@@ -22,6 +22,26 @@ import {
   setSabrUmpRequest, setupSabr,
   mountExternalMedia, unmountExternalMedia, getExternalMount
 } from './player-bridge.js'
+
+// Mock bgutils-js modules as local files in the shipped
+// `bgutils/<key>.js` layout: mintPoToken refuses remote/inline
+// (data:) URLs, so mocks must be local assets like the vendor copy.
+const mockBgutilsDirs = []
+function mockBgutilsUrls(sources) {
+  const dir = mkdtempSync(join(tmpdir(), 'opentubex-bgutils-'))
+  mockBgutilsDirs.push(dir)
+  mkdirSync(join(dir, 'bgutils'))
+  const urls = {}
+  for (const key of ['botguard', 'utils', 'webpo']) {
+    const file = join(dir, 'bgutils', `${key}.js`)
+    writeFileSync(file, sources[key])
+    urls[key] = pathToFileURL(file).href
+  }
+  return urls
+}
+after(() => {
+  for (const dir of mockBgutilsDirs) rmSync(dir, { recursive: true, force: true })
+})
 
 function mockLibrary({ poHook, createError, basicInfoError } = {}) {
   const calls = { create: [], getBasicInfo: [], poHook: [] }
@@ -1530,6 +1550,87 @@ test('SABR VOD segments from sidx/cues: derivation, fallback, honest errors', as
   await bare.stop()
 })
 
+// No supplied init/index documents and no segment estimate: the
+// parser fetches the init+index document through the scheme plugin /
+// host hook itself (the app's SabrManifestParser does the same), so a
+// host supplying only sabrUmpRequest/sabrSegmentRequest can play a
+// plain VOD manifest. A hook failure surfaces as itself, not as a
+// missing-references manifest defect. Mock Shaka + mock documents.
+test('SABR init/index via host hook: derivation and honest hook errors', async () => {
+  const u32 = value => [(value >>> 24) & 255, (value >>> 16) & 255,
+    (value >>> 8) & 255, value & 255]
+  const u16 = value => [(value >>> 8) & 255, value & 255]
+  const sidx = refs => {
+    const body = [0, 0, 0, 0, ...u32(1), ...u32(1000), ...u32(0), ...u32(0),
+      ...u16(0), ...u16(refs.length),
+      ...refs.flatMap(([size, duration]) =>
+        [...u32(size), ...u32(duration), ...u32(0x80000000)])]
+    return [...u32(body.length + 8), ...new TextEncoder().encode('sidx'), ...body]
+  }
+  const init = [...u32(16), ...new TextEncoder().encode('ftyp'),
+    0, 0, 0, 0, 0, 0, 0, 0]
+  const index = sidx([[100, 5000], [140, 7000]])
+  const documentBytes = new Uint8Array([...init, ...index])
+  const format = (itag, mimeType, extra = {}) => ({
+    itag, lastModified: '1700000000000', bitrate: 128000, mimeType,
+    initRange: { start: 0, end: init.length - 1 },
+    indexRange: { start: init.length, end: init.length + index.length - 1 },
+    ...extra
+  })
+  const manifest = {
+    scheme: 'sabr0', duration: 12,
+    formats: [
+      format(140, 'audio/mp4; codecs="mp4a.40.2"', { language: 'en', isOriginal: true }),
+      format(137, 'video/mp4; codecs="avc1.640028"', { width: 1920, height: 1080 })
+    ]
+  }
+  const sabrData = { scheme: 'sabr0', url: 'https://example.invalid/sabr' }
+
+  const { shaka, calls } = mockShaka()
+  const hookRequests = []
+  const hosted = setupSabr(shaka, sabrData, {
+    manifestData: manifest,
+    segmentRequest: async request => {
+      hookRequests.push(request)
+      return { data: documentBytes.buffer.slice(0) }
+    }
+  })
+  assert.equal(hosted.hasInitIndexSource, true)
+  const parser = calls.parsers.get(SABR_MANIFEST_MIME_TYPE)()
+  parser.configure({})
+  const built = await parser.start(`data:${SABR_MANIFEST_MIME_TYPE},%7B%7D`, {})
+  const { audio, video } = built.variants[0]
+  await audio.createSegmentIndex()
+  await video.createSegmentIndex()
+  assert.deepEqual(audio.segmentIndex.references.map(r => [r.startTime, r.endTime]),
+    [[0, 5], [5, 12]])
+  assert.deepEqual(video.segmentIndex.references.map(r => [r.startTime, r.endTime]),
+    [[0, 5], [5, 12]])
+  // One &init hook fetch per format, naming the format it serves.
+  assert.deepEqual(hookRequests.map(r => [r.format?.itag, r.isInit]),
+    [[140, true], [137, true]])
+  await parser.stop()
+  hosted.cleanup()
+
+  // The hook failing (redirect handshake, attestation, network) is
+  // the reported error, not a generic missing-references rejection.
+  const failing = mockShaka()
+  const hostedFailing = setupSabr(failing.shaka, sabrData, {
+    manifestData: manifest,
+    segmentRequest: async () => { throw new Error('host SABR down') }
+  })
+  const failingParser = failing.calls.parsers.get(SABR_MANIFEST_MIME_TYPE)()
+  failingParser.configure({})
+  const failingBuilt = await failingParser.start(
+    `data:${SABR_MANIFEST_MIME_TYPE},%7B%7D`, {})
+  await assert.rejects(
+    failingBuilt.variants[0].audio.createSegmentIndex(),
+    error => error.code === 'player/operation-failed' &&
+      error.message.includes('host SABR down'))
+  await failingParser.stop()
+  hostedFailing.cleanup()
+})
+
 // Host injection: the Rust host creates the player with only
 // { shakaUrl, video, onEvent } and loadSabr crosses send() as JSON, so
 // the UMP hook arrives out of band via setSabrUmpRequest or
@@ -1832,7 +1933,10 @@ test('po-token: validation rejects before any import or mint; no attestation is 
   await rejectsWithCode(mintFromAttestation(''), 'po-token/invalid-argument')
   // bgutilsUrls point nowhere: reaching the import would change the code,
   // so invalid-argument proves validation ran first and nothing minted.
-  const nowhere = { botguard: 'node:nope-a', utils: 'node:nope-b', webpo: 'node:nope-c' }
+  const nowhere = {
+    botguard: './bgutils/botguard.js', utils: './bgutils/utils.js',
+    webpo: './bgutils/webpo.js'
+  }
   await rejectsWithCode(mintPoToken({ bgutilsUrls: nowhere }),
     'po-token/invalid-argument')
   await rejectsWithCode(mintPoToken({
@@ -1845,15 +1949,69 @@ test('po-token: validation rejects before any import or mint; no attestation is 
   }), 'po-token/mint-failed') // no window in Node: refuses, never mints here
 })
 
+// Minting loads only the vendored app-local bgutils-js assets: the
+// old esm.sh CDN pin and every other remote/inline/swapped URL is
+// refused invalid-argument before any import, while each local
+// spelling passes validation (and then stops at the no-window
+// refusal in Node, proving nothing was imported here either).
+test('po-token: remote bgutilsUrls refused, local assets only', async () => {
+  const base = {
+    videoId: 'vid1', context: {},
+    initialAttestationData: { R: {} }, ytConfig: {}
+  }
+  const local = {
+    botguard: './bgutils/botguard.js', utils: './bgutils/utils.js',
+    webpo: './bgutils/webpo.js'
+  }
+  for (const bad of [
+    'https://esm.sh/bgutils-js@4.0.3/botguard',
+    'https://cdn.jsdelivr.net/npm/bgutils-js@4.0.3/dist/exports/botguard.js',
+    'https://example.invalid/bgutils/botguard.js',
+    '//esm.sh/bgutils-js@4.0.3/botguard',
+    'data:text/javascript,export const BotGuardClient = {}',
+    'blob:https://example.invalid/id',
+    'node:fs',
+    './bgutils/utils.js', // swapped module
+    './bgutils/botguard.js?x=1',
+    '../bgutils/botguard.js',
+    'tauri://localhost/other/botguard.js',
+    'file:///tmp/evil/botguard.js'
+  ]) {
+    await rejectsWithCode(
+      mintPoToken({ ...base, bgutilsUrls: { ...local, botguard: bad } }),
+      'po-token/invalid-argument')
+  }
+  // Host-injected remote URLs are refused the same way.
+  globalThis.window = {
+    OpenTubeXHost: {
+      bgutilsUrls: { ...local, webpo: 'https://esm.sh/bgutils-js@4.0.3/webpo' }
+    }
+  }
+  try {
+    await rejectsWithCode(mintPoToken(base), 'po-token/invalid-argument')
+  } finally {
+    delete globalThis.window
+  }
+  for (const spelling of [
+    './bgutils/botguard.js', 'bgutils/botguard.js', '/bgutils/botguard.js',
+    'tauri://localhost/bgutils/botguard.js',
+    'asset://localhost/bgutils/botguard.js',
+    'http://tauri.localhost/bgutils/botguard.js'
+  ]) {
+    await rejectsWithCode(
+      mintPoToken({ ...base, bgutilsUrls: { ...local, botguard: spelling } }),
+      'po-token/mint-failed') // valid URL, no window in Node
+  }
+})
+
 // BotGuardClient.create must get the object that actually holds the
 // interpreter VM as globalObject: window in a browser, globalThis in
 // the jsdom harness, where window is a separate object and the
-// interpreter lands on globalThis. Mock bgutils-js via data: URLs and
+// interpreter lands on globalThis. Mock bgutils-js via local files and
 // a mock interpreter fetch; no network, no real BotGuard.
 test('po-token: globalObject is window, or globalThis when the VM landed there', async () => {
-  const dataUrl = source => `data:text/javascript,${encodeURIComponent(source)}`
-  const bgutilsUrls = {
-    botguard: dataUrl(`
+  const bgutilsUrls = mockBgutilsUrls({
+    botguard: `
       export const BotGuardClient = {
         async create(options) {
           globalThis.__bgCreateOptions = options
@@ -1864,18 +2022,18 @@ test('po-token: globalObject is window, or globalThis when the VM landed there',
             }
           }
         }
-      }`),
-    utils: dataUrl(`
+      }`,
+    utils: `
       export const GOOG_API_KEY = 'mock-key'
-      export const buildURL = () => 'https://example.invalid/GenerateIT'`),
-    webpo: dataUrl(`
+      export const buildURL = () => 'https://example.invalid/GenerateIT'`,
+    webpo: `
       export const WebPoMinter = {
         async create({ integrityToken }, signal) {
           globalThis.__webPoCreate = [integrityToken, signal]
           return { mintAsWebsafeString: async videoId => \`token-for-\${videoId}\` }
         }
-      }`)
-  }
+      }`
+  })
   const realFetch = globalThis.fetch
   try {
     for (const [interpreter, holder] of [
@@ -1932,23 +2090,22 @@ test('po-token: globalObject is window, or globalThis when the VM landed there',
 // po-token/challenge-failed and never carry the response body or a
 // session token; an empty minted token is mint-failed, not a token.
 test('po-token: host bgutilsUrls, coded challenge errors, empty token', async () => {
-  const dataUrl = source => `data:text/javascript,${encodeURIComponent(source)}`
-  const urlsFor = token => ({
-    botguard: dataUrl(`
+  const urlsFor = token => mockBgutilsUrls({
+    botguard: `
       export const BotGuardClient = {
         async create() {
           return { async snapshot() { return 'botguard-response' } }
         }
-      }`),
-    utils: dataUrl(`
+      }`,
+    utils: `
       export const GOOG_API_KEY = 'mock-key'
-      export const buildURL = () => 'https://example.invalid/GenerateIT'`),
-    webpo: dataUrl(`
+      export const buildURL = () => 'https://example.invalid/GenerateIT'`,
+    webpo: `
       export const WebPoMinter = {
         async create() {
           return { mintAsWebsafeString: async () => ${JSON.stringify(token)} }
         }
-      }`)
+      }`
   })
   const challenge = {
     R: {
@@ -2032,11 +2189,10 @@ test('po-token: host bgutilsUrls, coded challenge errors, empty token', async ()
 // URL (protocol-relative URL normalized), reusing the attestation
 // for later videos, and the remaining coded failures (library
 // missing/invalid, interpreter load, no integrity token, plain
-// BotGuard/minter throws wrapped). Mock fetch + data: URLs only.
+// BotGuard/minter throws wrapped). Mock fetch + local mock modules only.
 test('po-token: att/get challenge fetch, attestation reuse, remaining failures', async () => {
-  const dataUrl = source => `data:text/javascript,${encodeURIComponent(source)}`
-  const bgutilsUrls = {
-    botguard: dataUrl(`
+  const bgutilsUrls = mockBgutilsUrls({
+    botguard: `
       export const BotGuardClient = {
         async create() {
           if (globalThis.__poBgFail) throw new Error('botguard create down')
@@ -2045,11 +2201,11 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
             return 'botguard-response'
           } }
         }
-      }`),
-    utils: dataUrl(`
+      }`,
+    utils: `
       export const GOOG_API_KEY = 'mock-key'
-      export const buildURL = () => 'https://example.invalid/GenerateIT'`),
-    webpo: dataUrl(`
+      export const buildURL = () => 'https://example.invalid/GenerateIT'`,
+    webpo: `
       export const WebPoMinter = {
         async create() {
           return { mintAsWebsafeString: async videoId => {
@@ -2058,8 +2214,8 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
             return \`token-for-\${videoId}\`
           } }
         }
-      }`)
-  }
+      }`
+  })
   const context = { client: { visitorData: 'visitor-1', clientVersion: 'mock' } }
   const base = { bgutilsUrls, videoId: 'vid1', context, ytConfig: {} }
   const withInterpreter = url => ({
@@ -2128,13 +2284,18 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
     }), 'po-token/challenge-failed')
     await rejectsWithCode(mintPoToken({
       ...base,
-      bgutilsUrls: { botguard: 'node:nope-a', utils: 'node:nope-b', webpo: 'node:nope-c' },
+      bgutilsUrls: {
+        botguard: './bgutils/botguard.js', utils: './bgutils/utils.js',
+        webpo: './bgutils/webpo.js'
+      },
       initialAttestationData: challenge
     }), 'po-token/library-missing')
-    const emptyModule = dataUrl('export const nothing = true')
+    const emptyModule = 'export const nothing = true'
     await rejectsWithCode(mintPoToken({
       ...base,
-      bgutilsUrls: { botguard: emptyModule, utils: emptyModule, webpo: emptyModule },
+      bgutilsUrls: mockBgutilsUrls({
+        botguard: emptyModule, utils: emptyModule, webpo: emptyModule
+      }),
       initialAttestationData: challenge
     }), 'po-token/library-invalid')
     globalThis.fetch = async () => { throw new Error('connection refused') }
@@ -2403,22 +2564,21 @@ test('po-token remint: default mint, derived delay, throwing callbacks', async (
     // mint, scheduling with no interval/delay is allowed because the
     // lifetime is known, and with an interval the attestation minter
     // delivers without any custom mint function.
-    const dataUrl = source => `data:text/javascript,${encodeURIComponent(source)}`
-    const realFetch = globalThis.fetch
+      const realFetch = globalThis.fetch
     globalThis.window = {}
     globalThis.fetch = async url => url.includes('interpreter')
       ? { text: async () => 'window.MockBgVm = {}' }
       : { json: async () => ['integrity-token', 3700, 100] }
     try {
       assert.equal(await mintPoToken({
-        bgutilsUrls: {
-          botguard: dataUrl(`export const BotGuardClient = { async create() {
-            return { async snapshot() { return 'botguard-response' } } } }`),
-          utils: dataUrl(`export const GOOG_API_KEY = 'mock-key'
-            export const buildURL = () => 'https://example.invalid/GenerateIT'`),
-          webpo: dataUrl(`export const WebPoMinter = { async create() {
-            return { mintAsWebsafeString: async videoId => \`token-for-\${videoId}\` } } }`)
-        },
+        bgutilsUrls: mockBgutilsUrls({
+          botguard: `export const BotGuardClient = { async create() {
+            return { async snapshot() { return 'botguard-response' } } } }`,
+          utils: `export const GOOG_API_KEY = 'mock-key'
+            export const buildURL = () => 'https://example.invalid/GenerateIT'`,
+          webpo: `export const WebPoMinter = { async create() {
+            return { mintAsWebsafeString: async videoId => \`token-for-\${videoId}\` } } }`
+        }),
         videoId: 'vid1',
         context: { client: { visitorData: 'visitor-1', clientVersion: 'mock' } },
         initialAttestationData: { R: { bgChallenge: {

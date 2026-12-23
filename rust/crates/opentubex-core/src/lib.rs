@@ -369,6 +369,7 @@ pub mod external_player_launch;
 pub mod external_player_settings;
 pub mod external_playlist;
 pub mod external_software_settings;
+pub mod external_twitch_models;
 pub mod fake_timers;
 pub mod family_friendly_search_cache;
 pub mod favicon;

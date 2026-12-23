@@ -114,6 +114,7 @@ struct Inner {
 
 /// Managed state: the shared pending window of
 /// `passRumbleChallenge`. One per app run.
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 pub struct RumbleChallengeState {
     inner: Arc<Mutex<Inner>>,
 }

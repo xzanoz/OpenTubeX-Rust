@@ -418,9 +418,12 @@ jobs:
         shell: bash
         run: rm -rf rust/shell/target/release/bundle
 
-  # Mobile: generate the Tauri Android/iOS projects in CI
-  # (gen/android, gen/apple are not committed) and build unsigned
-  # debug artifacts, which needs no certificate from anyone:
+  # Mobile: build the committed Tauri Android project
+  # (rust/shell/gen/android) and the iOS project
+  # (rust/shell/gen/apple, generated in CI until it is
+  # generated on macOS and committed; the Linux Tauri CLI has
+  # no ios subcommand) as unsigned debug artifacts, which
+  # needs no certificate from anyone:
   # Android debug APKs are signed with the Gradle debug key, and
   # the iOS build is a simulator build with --no-sign.
   #
@@ -458,8 +461,9 @@ jobs:
   #   Android: a keystore plus gen/android/keystore.properties
   #     (password, keyAlias, storeFile) and a signingConfigs
   #     block in gen/android/app/build.gradle.kts reading it.
-  #     That needs gen/android committed or a CI step writing
-  #     both from secrets (e.g. ANDROID_KEYSTORE_BASE64,
+  #     gen/android is committed and its .gitignore excludes
+  #     keystore.properties, so that still needs a CI step
+  #     writing both from secrets (e.g. ANDROID_KEYSTORE_BASE64,
   #     ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS,
   #     ANDROID_KEY_PASSWORD); none of that is wired yet, and
   #     the debug APK below does not use it.
@@ -491,9 +495,8 @@ jobs:
     # shell job: a cold run killed by the job timeout never
     # saves its cache. Caches keep the common case far under
     # these numbers: cargo registry and shell target keyed on
-    # the shell lockfile, Gradle caches keyed loosely because
-    # gen/android is generated in-job and has no committed
-    # wrapper files to hash yet.
+    # the shell lockfile, Gradle caches keyed on the committed
+    # gen/android Gradle files plus the shell lockfile.
     timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -515,9 +518,9 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
           # Not a static key: caches are immutable, so the first
-          # save would win forever. The generated Gradle project
-          # tracks the Tauri deps in the shell lockfile.
-          key: android-gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock') }}
+          # save would win forever. Hash the committed Gradle
+          # project and the shell lockfile it tracks.
+          key: android-gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock', 'rust/shell/gen/android/**/*.gradle*', 'rust/shell/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: android-gradle-${{ runner.os }}-${{ runner.arch }}-
       - name: Download real frontendDist from the web job
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -600,14 +603,19 @@ jobs:
       - if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
         run: cargo install --locked tauri-cli --version "^2"
         timeout-minutes: 15
-      # init generates rust/shell/gen/android in the checkout
-      # only; it also rustup-installs the remaining Android
-      # targets. Nothing generated here is committed.
-      - name: Generate Android project and build debug APK
+      # gen/android is committed, so CI builds that project as
+      # checked in instead of re-rendering the template over
+      # it; init runs only if the project is missing (it also
+      # rustup-installs the remaining Android targets). A
+      # template drift after a Tauri upgrade then fails here
+      # instead of being silently regenerated away.
+      - name: Build debug APK from committed Android project
         working-directory: rust/shell
         timeout-minutes: 30
         run: |
-          cargo tauri android init
+          if [ ! -d gen/android ]; then
+            cargo tauri android init
+          fi
           cargo tauri android build --debug --apk --target aarch64
       # The opentubex:// claim on mobile comes from
       # plugins.deep-link in tauri.conf.json through
@@ -615,7 +623,7 @@ jobs:
       # the generated manifest. Assert it landed, like the
       # shell matrix asserts the desktop claim, so a renamed
       # config key cannot silently drop it. The manifest is
-      # generated in this job and never committed.
+      # the committed one, rewritten by the build script.
       - name: Verify opentubex:// scheme claim in AndroidManifest
         timeout-minutes: 5
         run: |
@@ -634,7 +642,7 @@ jobs:
         run: |
           {
             echo "## Android (Tauri)"
-            echo "Hard gate: cargo clippy for aarch64-linux-android plus a debug APK build (aarch64, Gradle debug key), with the opentubex:// scheme asserted in the generated AndroidManifest."
+            echo "Hard gate: cargo clippy for aarch64-linux-android plus a debug APK build (aarch64, Gradle debug key) from the committed gen/android project, with the opentubex:// scheme asserted in AndroidManifest."
             echo "Not covered: emulator or device run, other ABIs, signed release APK/AAB, Play upload."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -731,15 +739,21 @@ jobs:
               sys.exit("no iOS simulator runtime installed on this runner; "
                        "tauri ios build --target aarch64-sim cannot run")
           PY
-      # init generates rust/shell/gen/apple in the checkout only
+      # gen/apple belongs in the repo like gen/android, but
+      # ios init needs macOS (the Linux CLI has no ios
+      # subcommand), so until it is generated on a Mac and
+      # committed, init generates it in this checkout
       # (installing xcodegen via Homebrew if the runner lacks
-      # it). The simulator build is unsigned (--no-sign), so no
-      # team, certificate or provisioning profile is required.
-      - name: Generate iOS project and build simulator app
+      # it); once committed, CI builds it as checked in. The
+      # simulator build is unsigned (--no-sign), so no team,
+      # certificate or provisioning profile is required.
+      - name: Build iOS simulator app
         working-directory: rust/shell
         timeout-minutes: 25
         run: |
-          cargo tauri ios init
+          if [ ! -d gen/apple ]; then
+            cargo tauri ios init
+          fi
           cargo tauri ios build --debug --target aarch64-sim --no-sign
       # Same claim as the android job: the plugin build script
       # writes the custom scheme into the generated project's

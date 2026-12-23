@@ -4461,13 +4461,12 @@ fn peertube_split(id: &str, media: bool) -> Option<(String, String)> {
 /// The first requests that load one external target, in answer
 /// order for [`external_document`]. Media needs none: its page
 /// renders from the URL until the shell supplies playback. A
-/// SoundCloud channel named by permalink and a Bilibili series
-/// name what their page needs only in their first answer, so
-/// this plan is that answer alone and
+/// SoundCloud channel named by permalink, a Bilibili series,
+/// an Odysee channel named by reference, and an Odysee
+/// playlist name what their page needs only in their first
+/// answer, so this plan is that answer alone and
 /// [`external_followup_requests`] names the second round from
-/// it; an Odysee channel named by reference still answers an
-/// honest error instead of an empty page pretending to have
-/// loaded. SoundCloud's api-v2
+/// it. SoundCloud's api-v2
 /// also requires the web app's `client_id`, which the JS scraper
 /// reads from its scripts before calling; the plan names the
 /// api-v2 addresses and the shell/transport must append that ID
@@ -4551,29 +4550,22 @@ pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRe
                 "odysee" => {
                     use opentubex_core::odysee as od;
                     if !od::is_claim_id(id) {
-                        return Err(if od::parse_channel_reference(id).is_some() {
-                            "Odysee channels by name are not wired in this build yet; \
-                             the name must resolve before its videos can load."
-                                .to_owned()
-                        } else {
-                            format!("\"{id}\" is not an Odysee channel.")
-                        });
+                        // `getChannel` in odysee.js: a reference
+                        // resolves first, and its page is the
+                        // follow-up round once the claim ID is
+                        // known.
+                        let Some(reference) = od::parse_channel_reference(id) else {
+                            return Err(format!("\"{id}\" is not an Odysee channel."));
+                        };
+                        return Ok(vec![odysee_rpc_request(
+                            "resolve",
+                            serde_json::json!({
+                                "urls": [od::reference_resolve_url(&reference)],
+                            }),
+                        )]);
                     }
                     // `getChannelWithPage` in odysee.js: a claim ID
                     // loads the channel and its first page alongside.
-                    let claim_type = od::channel_tab_claim_type(tab).unwrap_or("stream");
-                    let mut page = serde_json::json!({
-                        "channel_ids": [id],
-                        "claim_type": [claim_type],
-                        "order_by": ["release_time"],
-                        "page": 1,
-                        "page_size": od::PAGE_SIZE,
-                    });
-                    if claim_type == "stream" {
-                        page["stream_types"] = serde_json::json!(od::STREAM_TYPES);
-                        page["has_source"] = serde_json::json!(true);
-                    }
-                    page["not_tags"] = serde_json::json!(od::excluded_tags(claim_type));
                     Ok(vec![
                         odysee_rpc_request(
                             "claim_search",
@@ -4584,7 +4576,7 @@ pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRe
                                 "no_totals": true,
                             }),
                         ),
-                        odysee_rpc_request("claim_search", page),
+                        odysee_channel_page_request(id, tab),
                     ])
                 }
                 "soundcloud" => {
@@ -4730,6 +4722,24 @@ pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRe
                     None => Err(format!("\"{id}\" is not a Bilibili playlist.")),
                 }
             }
+            "odysee" => {
+                use opentubex_core::odysee as od;
+                // `getPlaylist` in odysee.js: the collection
+                // claim names its member claim IDs, whose lookup
+                // is the follow-up round.
+                if !od::is_claim_id(id) {
+                    return Err(format!("\"{id}\" is not an Odysee playlist."));
+                }
+                Ok(vec![odysee_rpc_request(
+                    "claim_search",
+                    serde_json::json!({
+                        "claim_ids": [id],
+                        "claim_type": ["collection"],
+                        "page_size": 1,
+                        "no_totals": true,
+                    }),
+                )])
+            }
             "twitch" | "mediaccc" | "rumble" => Err(format!(
                 "{} has no playlists.",
                 platform_display_name(platform)
@@ -4805,15 +4815,21 @@ pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRe
 /// The second round for the targets whose first answer names
 /// what their page needs, given that answer as `docs[0]`: a
 /// SoundCloud permalink's resolved user ID names its tab page
-/// (`getChannelPage` in soundcloud.js), and a Bilibili series'
+/// (`getChannelPage` in soundcloud.js), a Bilibili series'
 /// channel names its archives and card (`loadSeries` in
 /// bilibili.js, archives first, card second; the card is
-/// best-effort there, so its document may be `Value::Null`).
-/// Every other target loads in the first round and answers an
+/// best-effort there, so its document may be `Value::Null`),
+/// an Odysee reference's resolved claim ID names its tab page
+/// (`getChannelWithPage` in odysee.js), and an Odysee
+/// collection's member claim IDs name their lookup
+/// (`getPlaylist` there, no claim type so reposts are found
+/// too; an empty collection needs no second round). Every
+/// other target loads in the first round and answers an
 /// empty vec. Append the follow-up answers after the first
 /// round's and hand the whole list to [`external_document`].
-/// A first answer that names no user or series is the same
-/// error that layer would give, never an empty page.
+/// A first answer that names no user, series, channel, or
+/// playlist is the same error that layer would give, never
+/// an empty page.
 pub fn external_followup_requests(
     target: &ExternalTarget,
     docs: &[Value],
@@ -4870,6 +4886,43 @@ pub fn external_followup_requests(
                     &[("mid", &channel_id)],
                 )),
             ])
+        }
+        ExternalTarget::Channel { platform, id, tab } if platform == "odysee" => {
+            use opentubex_core::odysee as od;
+            if od::is_claim_id(id) {
+                return Ok(Vec::new());
+            }
+            let Some(reference) = od::parse_channel_reference(id) else {
+                return Err(format!("\"{id}\" is not an Odysee channel."));
+            };
+            let claim = odysee_resolved_channel(&first, &reference)?
+                .ok_or_else(|| format!("Odysee returned no channel \"{id}\"."))?;
+            let channel_id = external_text(&claim, "claim_id");
+            Ok(vec![odysee_channel_page_request(
+                &channel_id,
+                tab.as_deref().unwrap_or("videos"),
+            )])
+        }
+        ExternalTarget::Playlist { platform, id } if platform == "odysee" => {
+            let claim = odysee_playlist_claim(&first, id)?
+                .ok_or_else(|| format!("Odysee returned no playlist \"{id}\"."))?;
+            let ids = odysee_playlist_member_ids(&claim);
+            let page: Vec<&str> = ids
+                .iter()
+                .take(opentubex_core::odysee::PAGE_SIZE as usize)
+                .map(String::as_str)
+                .collect();
+            if page.is_empty() {
+                return Ok(Vec::new());
+            }
+            Ok(vec![odysee_rpc_request(
+                "claim_search",
+                serde_json::json!({
+                    "claim_ids": page,
+                    "page_size": page.len(),
+                    "no_totals": true,
+                }),
+            )])
         }
         _ => Ok(Vec::new()),
     }
@@ -5497,6 +5550,70 @@ fn odysee_claims(doc: &Value) -> Result<Vec<Value>, String> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default())
+}
+
+/// One channel tab's first page (`getChannelClaims` in
+/// odysee.js), shared by the claim-ID plan and the reference
+/// follow-up.
+fn odysee_channel_page_request(channel_id: &str, tab: &str) -> ExternalRequest {
+    use opentubex_core::odysee as od;
+    let claim_type = od::channel_tab_claim_type(tab).unwrap_or("stream");
+    let mut page = serde_json::json!({
+        "channel_ids": [channel_id],
+        "claim_type": [claim_type],
+        "order_by": ["release_time"],
+        "page": 1,
+        "page_size": od::PAGE_SIZE,
+    });
+    if claim_type == "stream" {
+        page["stream_types"] = serde_json::json!(od::STREAM_TYPES);
+        page["has_source"] = serde_json::json!(true);
+    }
+    page["not_tags"] = serde_json::json!(od::excluded_tags(claim_type));
+    odysee_rpc_request("claim_search", page)
+}
+
+/// The channel claim a `resolve` answer carries for one
+/// reference (`getChannel` in odysee.js): unknown channels
+/// have an error in place of the claim, and a claim that is
+/// not a listable channel is no channel.
+fn odysee_resolved_channel(doc: &Value, reference: &str) -> Result<Option<Value>, String> {
+    let url = opentubex_core::odysee::reference_resolve_url(reference);
+    let Some(claim) = odysee_result(doc)?.get(&url).cloned() else {
+        return Ok(None);
+    };
+    Ok(odysee_channel_value(&claim).map(|_| claim))
+}
+
+/// The collection claim a playlist answer carries, when it is
+/// a listable playlist (`parsePlaylist` in odysee.js).
+fn odysee_playlist_claim(doc: &Value, id: &str) -> Result<Option<Value>, String> {
+    let Some(claim) = odysee_claims(doc)?
+        .into_iter()
+        .find(|claim| external_text(claim, "claim_id") == id)
+    else {
+        return Ok(None);
+    };
+    Ok(odysee_playlist_value(&claim).map(|_| claim))
+}
+
+/// A collection's member claim IDs, in playlist order
+/// (`claim.value.claims` filtered by `isClaimId` in
+/// odysee.js).
+fn odysee_playlist_member_ids(claim: &Value) -> Vec<String> {
+    claim
+        .get("value")
+        .and_then(|value| value.get("claims"))
+        .and_then(Value::as_array)
+        .map(|claims| {
+            claims
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|id| opentubex_core::odysee::is_claim_id(id))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn odysee_tags(claim: &Value) -> Vec<String> {
@@ -6801,11 +6918,24 @@ pub fn external_document(
                     Ok(serde_json::json!({ "channel": channel, "items": items }))
                 }
                 "odysee" => {
-                    let channel = odysee_claims(&doc(0))?
-                        .iter()
-                        .find(|claim| external_text(claim, "claim_id") == *id)
-                        .and_then(odysee_channel_value)
-                        .ok_or_else(|| format!("Odysee returned no channel \"{id}\"."))?;
+                    // A claim ID's first answer is its
+                    // claim_search; a reference's is the resolve
+                    // answer, with the page as the follow-up.
+                    let channel = if opentubex_core::odysee::is_claim_id(id) {
+                        odysee_claims(&doc(0))?
+                            .iter()
+                            .find(|claim| external_text(claim, "claim_id") == *id)
+                            .and_then(odysee_channel_value)
+                    } else if let Some(reference) =
+                        opentubex_core::odysee::parse_channel_reference(id)
+                    {
+                        odysee_resolved_channel(&doc(0), &reference)?
+                            .as_ref()
+                            .and_then(odysee_channel_value)
+                    } else {
+                        None
+                    }
+                    .ok_or_else(|| format!("Odysee returned no channel \"{id}\"."))?;
                     let items: Vec<Value> = odysee_claims(&doc(1))?
                         .iter()
                         .filter_map(|claim| {
@@ -6830,7 +6960,13 @@ pub fn external_document(
                     }))
                 }
                 "rumble" => {
+                    // A 404 page is `null` from the fetch layer, as
+                    // `getChannelWithPage` in rumble.js answers
+                    // null for a channel Rumble does not know.
                     let html = doc(0);
+                    if html.is_null() {
+                        return Err(format!("Rumble returned no channel \"{id}\"."));
+                    }
                     let html = html
                         .as_str()
                         .ok_or_else(|| "Rumble returned no channel page it can read".to_owned())?;
@@ -6963,6 +7099,34 @@ pub fn external_document(
                     .and_then(Value::as_array)
                     .map(|tracks| tracks.iter().filter_map(soundcloud_track).collect())
                     .unwrap_or_default();
+                Ok(serde_json::json!({ "playlist": playlist, "items": items }))
+            }
+            "odysee" => {
+                // `getPlaylist` in odysee.js: the collection,
+                // then its first page of members in playlist
+                // order (claim_search does not keep it; a
+                // repost member parses through its reposted
+                // claim). An empty collection has no follow-up
+                // answer and no items.
+                let claim = odysee_playlist_claim(&doc(0), id)?
+                    .ok_or_else(|| format!("Odysee returned no playlist \"{id}\"."))?;
+                let playlist = odysee_playlist_value(&claim)
+                    .ok_or_else(|| format!("Odysee returned no playlist \"{id}\"."))?;
+                let ids = odysee_playlist_member_ids(&claim);
+                let items: Vec<Value> = if ids.is_empty() {
+                    Vec::new()
+                } else {
+                    let members = odysee_claims(&doc(1))?;
+                    ids.iter()
+                        .take(opentubex_core::odysee::PAGE_SIZE as usize)
+                        .filter_map(|member_id| {
+                            members
+                                .iter()
+                                .find(|member| external_text(member, "claim_id") == *member_id)
+                        })
+                        .filter_map(|member| odysee_item_value(member, now_ms))
+                        .collect()
+                };
                 Ok(serde_json::json!({ "playlist": playlist, "items": items }))
             }
             "bilibili" => {
@@ -10466,13 +10630,129 @@ mod tests {
         );
         assert_eq!(document["items"][0]["itemCount"], 2);
 
-        // References need a resolve round this plan cannot do;
-        // other IDs are not channels; RPC errors surface.
+        // A reference resolves first (`getChannel` in
+        // odysee.js), then its page loads by the resolved
+        // claim ID; an unknown reference errors in place of
+        // the claim and names no channel.
         let target =
             parse_external_target("/external-channel?platform=odysee&id=%40Creator%3Aa").unwrap();
+        let requests = external_fetch_requests(&target).unwrap();
+        assert_eq!(requests.len(), 1);
+        match &requests[0] {
+            ExternalRequest::Post(request) => {
+                assert_eq!(
+                    request.url,
+                    "https://api.na-backend.odysee.com/api/v1/proxy?m=resolve"
+                );
+                assert_eq!(request.body["method"], "resolve");
+                assert_eq!(request.body["params"]["urls"], json!(["lbry://@Creator#a"]));
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        let resolved = json!({ "result": { "lbry://@Creator#a": channel_claim } });
+        let followups = external_followup_requests(&target, &[resolved.clone()]).unwrap();
+        assert_eq!(followups.len(), 1);
+        match &followups[0] {
+            ExternalRequest::Post(request) => {
+                assert_eq!(request.body["params"]["channel_ids"], json!([channel_id]));
+                assert_eq!(request.body["params"]["claim_type"], json!(["stream"]));
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        let document = external_document(
+            &target,
+            &[
+                resolved,
+                json!({ "result": { "items": [stream_claim(1, json!({}))] } }),
+            ],
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(document["channel"]["id"], channel_id);
+        assert_eq!(document["items"][0]["id"], claim_id(1));
+        let unknown = json!({ "result": {
+            "lbry://@Creator#a": { "error": { "name": "NOT_FOUND" } }
+        } });
+        assert!(external_followup_requests(&target, &[unknown])
+            .unwrap_err()
+            .contains("returned no channel"));
+
+        // Playlist: the collection names its members, the
+        // follow-up looks the first page up without a claim
+        // type (reposts included), and the document keeps
+        // playlist order over claim_search order.
+        let target = parse_external_target(&format!(
+            "/external-playlist?platform=odysee&id={playlist_id}"
+        ))
+        .unwrap();
+        let requests = external_fetch_requests(&target).unwrap();
+        assert_eq!(requests.len(), 1);
+        match &requests[0] {
+            ExternalRequest::Post(request) => {
+                assert_eq!(request.body["params"]["claim_ids"], json!([playlist_id]));
+                assert_eq!(request.body["params"]["claim_type"], json!(["collection"]));
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        let collection = json!({ "result": { "items": [{
+            "value_type": "collection", "claim_id": playlist_id,
+            "name": "favorites", "signing_channel": channel_claim,
+            "value": { "title": "Favorites",
+                       "claims": [claim_id(2), "not-a-claim", claim_id(1)] }
+        }] } });
+        let followups = external_followup_requests(&target, &[collection.clone()]).unwrap();
+        assert_eq!(followups.len(), 1);
+        match &followups[0] {
+            ExternalRequest::Post(request) => {
+                assert_eq!(
+                    request.body["params"]["claim_ids"],
+                    json!([claim_id(2), claim_id(1)])
+                );
+                assert!(request.body["params"].get("claim_type").is_none());
+                assert_eq!(request.body["params"]["page_size"], 2);
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        let document = external_document(
+            &target,
+            &[
+                collection,
+                json!({ "result": { "items": [
+                    stream_claim(1, json!({})), stream_claim(2, json!({}))
+                ] } }),
+            ],
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(document["playlist"]["title"], "Favorites");
+        let kept: Vec<&str> = document["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(kept, [claim_id(2), claim_id(1)]);
+        // An empty collection needs no follow-up and no items;
+        // a missing one is an error, never an empty page.
+        let empty = json!({ "result": { "items": [{
+            "value_type": "collection", "claim_id": playlist_id,
+            "name": "favorites",
+            "value": { "title": "Favorites", "claims": [] }
+        }] } });
+        assert!(external_followup_requests(&target, &[empty.clone()])
+            .unwrap()
+            .is_empty());
+        let document = external_document(&target, &[empty], 0).unwrap();
+        assert!(document["items"].as_array().unwrap().is_empty());
+        assert!(
+            external_followup_requests(&target, &[json!({ "result": { "items": [] } })])
+                .unwrap_err()
+                .contains("returned no playlist")
+        );
+        let target = parse_external_target("/external-playlist?platform=odysee&id=nope").unwrap();
         assert!(external_fetch_requests(&target)
             .unwrap_err()
-            .contains("by name are not wired"));
+            .contains("is not an Odysee playlist"));
         let target = parse_external_target("/external-channel?platform=odysee&id=nope").unwrap();
         assert!(external_fetch_requests(&target)
             .unwrap_err()

@@ -577,6 +577,7 @@ impl ProxySettings {
     /// ride in the userinfo (percent-encoded like
     /// `buildProxyUrl`) because Tauri has no `login`
     /// auth-challenge handler to answer with them later.
+    #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
     pub fn proxy_url(&self) -> Result<Option<tauri::Url>, String> {
         if !self.use_proxy {
             return Ok(None);
@@ -626,6 +627,7 @@ impl ProxySettings {
     /// (`protocol://hostname:port`, built by the settings
     /// page) back into settings, so the renderer path and the
     /// startup-settings path store the same shape.
+    #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
     fn from_url(url: &str) -> Result<Self, String> {
         let parsed =
             tauri::Url::parse(url.trim()).map_err(|_| format!("invalid proxy URL {url:?}"))?;
@@ -649,6 +651,7 @@ impl ProxySettings {
 
 /// `encodeURIComponent` for proxy credentials: everything but
 /// the unreserved set is percent-encoded.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 fn percent_encode(value: &str) -> String {
     let mut encoded = String::new();
     for byte in value.bytes() {
@@ -663,6 +666,7 @@ fn percent_encode(value: &str) -> String {
 
 /// Inverse of `percent_encode` for URL userinfo; a malformed
 /// `%` stays literal instead of failing the whole URL.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -1754,7 +1758,7 @@ pub fn power_save_acquire(app: &tauri::AppHandle, label: &str) -> Result<PowerSa
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = app;
+        let _ = (app, label);
         Err("power save blocker is desktop only".to_string())
     }
 }
@@ -1794,7 +1798,7 @@ pub fn power_save_release(app: &tauri::AppHandle, label: &str) -> Result<PowerSa
     {
         // Nothing can be held on mobile, so releasing is the
         // no-op the idempotent contract promises.
-        let _ = app;
+        let _ = (app, label);
         Ok(PowerSaveStatus::unsupported())
     }
 }

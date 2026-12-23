@@ -13,8 +13,10 @@
 //!
 //! Caller boundary, same as the other screens: these components never
 //! fetch. The one fetch below, [`fetch_external_shell_get`], is not a
-//! component: the caller hands it each planned SoundCloud/Bilibili
-//! GET and keeps the loading/error/retry state the screens render
+//! component: the caller hands it each planned SoundCloud,
+//! Bilibili or Rumble GET (a challenged Rumble answer opens the
+//! shell challenge window and retries once) and keeps the
+//! loading/error/retry state the screens render
 //! through `FeedStatus`. The shell supplies documents and callbacks;
 //! the play link is
 //! the `#/external-media?url=...` hash route `ExternalMedia.vue` reads,
@@ -1378,7 +1380,7 @@ pub fn shell_fetch_platform(url: &str) -> Option<ShellFetchPlatform> {
         "api.bilibili.com" | "api.live.bilibili.com" | "app.bilibili.com" => {
             Some(ShellFetchPlatform::Bilibili)
         }
-        "rumble.com" => Some(ShellFetchPlatform::Rumble),
+        "rumble.com" | "www.rumble.com" => Some(ShellFetchPlatform::Rumble),
         _ => None,
     }
 }
@@ -1457,28 +1459,18 @@ fn soundcloud_document(status: u16, body: &str, plain_web: bool) -> Result<Value
     }
 }
 
-/// Runs one planned external GET through the shell when it is a
-/// SoundCloud api-v2 or Bilibili API address, answering `true`;
-/// any other address answers `false` untouched, so the caller
-/// runs its plain fetch. The caller owns the state around this:
-/// loading until `done` fires, the error text under the screen's
-/// retry button after it.
-///
-/// In the Tauri shell, Bilibili goes through `bilibili_fetch` and
-/// SoundCloud first asks `soundcloud_client_id` (no rejected ID),
-/// appends the ID, and on a 401/403 asks once more with that ID
-/// as `rejected` and retries, like `api()` in soundcloud.js. On
-/// the plain web there is no shell to ask, so the GET runs
-/// directly and its real failure is the answer, named as a
-/// plain-web limit where the shell is what is missing; nothing
-/// reports success the platform did not give.
 /// Rumble shell answer `{status, text, challenge}` as document:
-/// challenge or failure status is an honest error, success is text.
+/// success is the page text, 404 is `null` (the folder names the
+/// missing channel, as `request` in rumble.js returns null), a
+/// challenge or another failure status is an honest error.
 pub fn rumble_shell_document(answer: &Value) -> Result<Value, String> {
     if answer.get("challenge").and_then(Value::as_bool) == Some(true) {
         return Err("Rumble presented a challenge the shell session has not passed yet".to_owned());
     }
     let status = answer.get("status").and_then(Value::as_u64).unwrap_or(0);
+    if status == 404 {
+        return Ok(Value::Null);
+    }
     if !(200..300).contains(&status) {
         return Err(format!("Rumble returned HTTP {status}"));
     }
@@ -1489,6 +1481,45 @@ pub fn rumble_shell_document(answer: &Value) -> Result<Value, String> {
         .ok_or_else(|| "Rumble shell answer carried no text".to_owned())
 }
 
+/// What one Rumble shell answer asks for next. A first challenge
+/// opens the shell's challenge window (`passRumbleChallenge` in
+/// the source, `pass_rumble_challenge` in the shell) and retries
+/// the fetch once it settles; a challenge on that retry is the
+/// honest error, never a second window or a loop.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RumbleFetchStep {
+    Document(Value),
+    PassChallenge,
+    Failed(String),
+}
+
+pub fn rumble_fetch_step(answer: &Value, challenge_retried: bool) -> RumbleFetchStep {
+    if answer.get("challenge").and_then(Value::as_bool) == Some(true) && !challenge_retried {
+        return RumbleFetchStep::PassChallenge;
+    }
+    match rumble_shell_document(answer) {
+        Ok(document) => RumbleFetchStep::Document(document),
+        Err(message) => RumbleFetchStep::Failed(message),
+    }
+}
+
+/// Runs one planned external GET through the shell when it is a
+/// SoundCloud api-v2, Bilibili API or Rumble page address,
+/// answering `true`; any other address answers `false` untouched,
+/// so the caller runs its plain fetch. The caller owns the state
+/// around this: loading until `done` fires, the error text under
+/// the screen's retry button after it.
+///
+/// In the Tauri shell, Bilibili goes through `bilibili_fetch`,
+/// SoundCloud first asks `soundcloud_client_id` (no rejected ID),
+/// appends the ID, and on a 401/403 asks once more with that ID
+/// as `rejected` and retries, like `api()` in soundcloud.js, and
+/// Rumble goes through `rumble_fetch`, opening the challenge
+/// window and retrying once when the answer is challenged. On
+/// the plain web there is no shell to ask, so the GET runs
+/// directly and its real failure is the answer, named as a
+/// plain-web limit where the shell is what is missing; nothing
+/// reports success the platform did not give.
 pub fn fetch_external_shell_get(url: String, done: ExternalFetchDone) -> bool {
     let Some(platform) = shell_fetch_platform(&url) else {
         return false;
@@ -1514,8 +1545,8 @@ pub fn fetch_external_shell_get(url: String, done: ExternalFetchDone) -> bool {
 #[cfg(target_arch = "wasm32")]
 mod shell_fetch {
     use super::{
-        bilibili_body_document, bilibili_shell_document, rumble_shell_document,
-        soundcloud_document, soundcloud_url_with_client_id, ExternalFetchDone, ShellFetchPlatform,
+        bilibili_body_document, bilibili_shell_document, rumble_fetch_step, soundcloud_document,
+        soundcloud_url_with_client_id, ExternalFetchDone, RumbleFetchStep, ShellFetchPlatform,
     };
     use leptos::web_sys::js_sys::{Function, Reflect, JSON};
     use serde_json::{json, Value};
@@ -1709,20 +1740,13 @@ mod shell_fetch {
                     }),
                 );
             }
-            (ShellFetchPlatform::Rumble, true) => {
-                invoke(
-                    "rumble_fetch",
-                    json!({ "url": url }),
-                    Box::new(move |result| {
-                        done(result.and_then(|answer| rumble_shell_document(&answer)))
-                    }),
-                );
-            }
+            (ShellFetchPlatform::Rumble, true) => rumble_attempt(url, false, done),
             (ShellFetchPlatform::Rumble, false) => {
                 fetch_text(
                     url,
                     Box::new(move |result| {
                         done(match result {
+                            Ok((404, _)) => Ok(Value::Null),
                             Ok((status, body)) if (200..300).contains(&status) => {
                                 Ok(Value::String(body))
                             }
@@ -1752,6 +1776,33 @@ mod shell_fetch {
                 );
             }
         }
+    }
+
+    /// One Rumble attempt through the shell session. A challenged
+    /// answer opens the challenge window for the same page and
+    /// retries the fetch once that settles, passed or closed, as
+    /// `PlatformRetryButton` retries after `passBrowserCheck`;
+    /// the retry's own answer is final.
+    fn rumble_attempt(url: String, challenge_retried: bool, done: ExternalFetchDone) {
+        let retry_url = url.clone();
+        invoke(
+            "rumble_fetch",
+            json!({ "url": url }),
+            Box::new(move |result| match result {
+                Ok(answer) => match rumble_fetch_step(&answer, challenge_retried) {
+                    RumbleFetchStep::Document(document) => done(Ok(document)),
+                    RumbleFetchStep::Failed(message) => done(Err(message)),
+                    RumbleFetchStep::PassChallenge => {
+                        invoke(
+                            "pass_rumble_challenge",
+                            json!({ "url": retry_url.clone() }),
+                            Box::new(move |_| rumble_attempt(retry_url, true, done)),
+                        );
+                    }
+                },
+                Err(message) => done(Err(message)),
+            }),
+        );
     }
 
     /// One SoundCloud attempt: ask the shell for the client ID
@@ -2524,6 +2575,112 @@ fn external_player_load(
     Ok((player, command))
 }
 
+/// Whether this item is a Rumble watch page, whose embed ID the
+/// page address does not carry: the embed lives only in the page
+/// itself, so playback resolves it through the session fetch
+/// (challenge included) instead of guessing from the slug.
+pub fn rumble_watch_page(item: &ExternalItem) -> bool {
+    (item.platform == "rumble" || item.platform.is_empty())
+        && opentubex_core::rumble_parse_helpers::parse_video_link(Some(&item.url)).is_some()
+}
+
+/// The embed address a Rumble watch page names for itself: the
+/// `embedUrl` of its structured data first, then the
+/// `Rumble("play", { video: "..." })` script the page player
+/// boots from. Only a Rumble embed ID made of the characters
+/// Rumble mints is rebuilt; anything else is `None`, never a
+/// framed address the page merely mentioned.
+pub fn rumble_embed_url_from_page(html: &str) -> Option<String> {
+    // An embed ID may carry a channel prefix (`u4ab.v9xyz8`);
+    // the tail is the video, as yt-dlp's Rumble extractor reads it.
+    let embed = |id: &str| {
+        let (prefix, tail) = match id.split_once('.') {
+            Some((prefix, tail)) => (Some(prefix), tail),
+            None => (None, id),
+        };
+        let token = |part: &str| {
+            !part.is_empty()
+                && part.len() <= 32
+                && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        };
+        (token(tail) && prefix.is_none_or(token))
+            .then(|| format!("https://rumble.com/embed/{tail}/"))
+    };
+    // `"embedUrl": "https://rumble.com/embed/<id>"`, slashes
+    // possibly JSON-escaped.
+    let mut rest = html;
+    while let Some(at) = rest.find("embedUrl") {
+        rest = &rest[at + "embedUrl".len()..];
+        let Some(colon) = rest.find(':') else { break };
+        let value = rest[colon + 1..].trim_start();
+        let Some(quoted) = value.strip_prefix('"').or_else(|| value.strip_prefix('\'')) else {
+            continue;
+        };
+        let quote = value.chars().next().unwrap_or('"');
+        let Some(end) = quoted.find(quote) else { break };
+        let url = quoted[..end].replace("\\/", "/");
+        for host in ["https://rumble.com/embed/", "https://www.rumble.com/embed/"] {
+            if let Some(id) = url.strip_prefix(host) {
+                let id = id.split(['/', '?', '#']).next().unwrap_or_default();
+                if let Some(embed) = embed(id) {
+                    return Some(embed);
+                }
+            }
+        }
+    }
+    // `Rumble("play", { video: "<id>" })` in the page's scripts.
+    let mut rest = html;
+    while let Some(at) = rest.find("Rumble(") {
+        rest = &rest[at + "Rumble(".len()..];
+        let mut end = rest.len().min(300);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let window = &rest[..end];
+        if !window.contains("\"play\"") && !window.contains("'play'") {
+            continue;
+        }
+        let Some(video) = window.find("video") else {
+            continue;
+        };
+        let after = &window[video + "video".len()..];
+        let Some(colon) = after.find(':') else {
+            continue;
+        };
+        let value = after[colon + 1..].trim_start();
+        let Some(quoted) = value.strip_prefix('"').or_else(|| value.strip_prefix('\'')) else {
+            continue;
+        };
+        let quote = value.chars().next().unwrap_or('"');
+        let Some(end) = quoted.find(quote) else {
+            continue;
+        };
+        if let Some(embed) = embed(&quoted[..end]) {
+            return Some(embed);
+        }
+    }
+    None
+}
+
+/// Playback load for a Rumble watch page once its HTML arrived:
+/// the page's own embed through the same load path as every
+/// other embed. A page naming no embed is an honest error.
+pub fn rumble_embed_load(
+    item: &ExternalItem,
+    html: &str,
+    start_seconds: f64,
+) -> Result<(Player, BridgeCommand), String> {
+    let embed = rumble_embed_url_from_page(html)
+        .ok_or_else(|| "this Rumble page names no embed this build can play".to_owned())?;
+    if !embed_src_allowed("rumble", &item.url, &embed) {
+        return Err("this Rumble page names no embed this build can play".to_owned());
+    }
+    let mut resolved = item.clone();
+    resolved.platform = "rumble".to_owned();
+    resolved.url = embed;
+    external_player_load(&resolved, "", start_seconds)
+}
+
 /// Where the external screen's bridge commands go. The shell's
 /// `on_play` wins when given (it may queue or route them itself);
 /// with only the mount callback the screen dispatches to the bridge
@@ -2784,8 +2941,55 @@ pub fn ExternalMediaScreen(
     let embed_item = item.clone();
     let embed_parent_host = parent_host.clone();
     let mount_video_id = video_id.clone();
+    let resolving = StoredValue::new(false);
+    // Mount, register, dispatch: the one start every load takes,
+    // the synchronous embed/direct load and the Rumble page
+    // resolve alike.
+    let start_playback = Callback::new(move |(loaded, command): (Player, BridgeCommand)| {
+        if route == ExternalDispatch::NotWired {
+            set_play_state.set(ExternalPlayState::Error(tr(
+                "External.Playback not wired",
+                "Playback is not wired up in this build yet.",
+            )));
+            return;
+        }
+        // Mount before dispatch, like WatchShell: the shell's
+        // stub queues the command and captures the handler until
+        // the real bridge attaches.
+        if !mounted.get_value() {
+            mounted.set_value(true);
+            if let Some(on_player_bridge) = on_player_bridge {
+                on_player_bridge.run(mount_video_id.clone());
+            }
+        }
+        if !handler_registered.get_value() {
+            #[cfg(target_arch = "wasm32")]
+            handler_registered.set_value(crate::player::bridge::register_event_handler(
+                move |event| {
+                    if !alive.get_value() {
+                        return;
+                    }
+                    let mut commands = Vec::new();
+                    player.update(|player| commands = player.apply_event(event));
+                    for command in commands {
+                        dispatch.run(command);
+                    }
+                },
+            ));
+        }
+        player.set(loaded);
+        requested.set_value(true);
+        dispatch.run(command);
+        set_play_state.set(ExternalPlayState::Requested);
+    });
     let play = move |_| match external_player_load(&play_item, &parent_host, start_seconds) {
-        Ok((loaded, command)) => {
+        Ok(loaded) => start_playback.run(loaded),
+        Err(message) if rumble_watch_page(&play_item) => {
+            // The watch slug names no embed; the page itself does.
+            // Fetch it through the session (challenge window and
+            // one retry included), then dispatch its embed like
+            // any other. Nothing to dispatch into means no fetch
+            // and no challenge window either.
             if route == ExternalDispatch::NotWired {
                 set_play_state.set(ExternalPlayState::Error(tr(
                     "External.Playback not wired",
@@ -2793,34 +2997,39 @@ pub fn ExternalMediaScreen(
                 )));
                 return;
             }
-            // Mount before dispatch, like WatchShell: the shell's
-            // stub queues the command and captures the handler until
-            // the real bridge attaches.
-            if !mounted.get_value() {
-                mounted.set_value(true);
-                if let Some(on_player_bridge) = on_player_bridge {
-                    on_player_bridge.run(mount_video_id.clone());
-                }
+            if resolving.get_value() {
+                return;
             }
-            if !handler_registered.get_value() {
-                #[cfg(target_arch = "wasm32")]
-                handler_registered.set_value(crate::player::bridge::register_event_handler(
-                    move |event| {
-                        if !alive.get_value() {
-                            return;
-                        }
-                        let mut commands = Vec::new();
-                        player.update(|player| commands = player.apply_event(event));
-                        for command in commands {
-                            dispatch.run(command);
-                        }
-                    },
-                ));
-            }
-            player.set(loaded);
-            requested.set_value(true);
-            dispatch.run(command);
+            resolving.set_value(true);
             set_play_state.set(ExternalPlayState::Requested);
+            let item = play_item.clone();
+            let started = fetch_external_shell_get(
+                play_item.url.clone(),
+                Box::new(move |result| {
+                    resolving.set_value(false);
+                    if !alive.get_value() {
+                        return;
+                    }
+                    match result {
+                        Ok(Value::String(html)) => {
+                            match rumble_embed_load(&item, &html, start_seconds) {
+                                Ok(loaded) => start_playback.run(loaded),
+                                Err(message) => {
+                                    set_play_state.set(ExternalPlayState::Error(message))
+                                }
+                            }
+                        }
+                        Ok(_) => set_play_state.set(ExternalPlayState::Error(
+                            "Rumble returned no such video page.".to_owned(),
+                        )),
+                        Err(message) => set_play_state.set(ExternalPlayState::Error(message)),
+                    }
+                }),
+            );
+            if !started {
+                resolving.set_value(false);
+                set_play_state.set(ExternalPlayState::Error(message));
+            }
         }
         Err(message) => set_play_state.set(ExternalPlayState::Error(message)),
     };
@@ -4100,5 +4309,90 @@ mod tests {
             rumble_session_label(&FeedStatus::Ready),
             "Rumble page loaded."
         );
+    }
+
+    #[test]
+    fn rumble_fetch_challenge_retries_once_and_404_is_null() {
+        // Channel and watch pages take the session fetch, www too.
+        for url in [
+            "https://rumble.com/c/ExampleChannel",
+            "https://www.rumble.com/v1abc2-some-slug.html",
+        ] {
+            assert_eq!(shell_fetch_platform(url), Some(ShellFetchPlatform::Rumble));
+        }
+        // First challenge: open the window and retry. The retry's
+        // challenge is final, and a passed retry is the page.
+        let challenged = json!({ "status": 403, "text": "", "challenge": true });
+        assert_eq!(
+            rumble_fetch_step(&challenged, false),
+            RumbleFetchStep::PassChallenge
+        );
+        assert!(matches!(
+            rumble_fetch_step(&challenged, true),
+            RumbleFetchStep::Failed(message) if message.contains("challenge")
+        ));
+        assert_eq!(
+            rumble_fetch_step(
+                &json!({ "status": 200, "text": "<html>page</html>", "challenge": false }),
+                true
+            ),
+            RumbleFetchStep::Document(json!("<html>page</html>"))
+        );
+        // 404 is null, as rumble.js returns; other failures name
+        // the status, and a textless success is not a page.
+        assert_eq!(
+            rumble_shell_document(&json!({ "status": 404, "text": "", "challenge": false })),
+            Ok(Value::Null)
+        );
+        assert_eq!(
+            rumble_shell_document(&json!({ "status": 500, "text": "", "challenge": false })),
+            Err("Rumble returned HTTP 500".to_owned())
+        );
+        assert!(rumble_shell_document(&json!({ "status": 200, "challenge": false })).is_err());
+    }
+
+    #[test]
+    fn rumble_watch_page_resolves_its_own_embed_to_a_load() {
+        let item = ExternalItem {
+            platform: "rumble".to_owned(),
+            id: "v1abc2".to_owned(),
+            url: "https://rumble.com/v1abc2-some-slug.html".to_owned(),
+            ..Default::default()
+        };
+        assert!(rumble_watch_page(&item));
+        // The slug alone still loads nothing; the page names the
+        // embed, in structured data or in its player script.
+        assert!(external_load_command(&item, "", 0.0).is_err());
+        for html in [
+            r#"<script type="application/ld+json">{"embedUrl":"https://rumble.com/embed/v9xyz8/"}</script>"#,
+            r#"<script>{"embedUrl":"https:\/\/www.rumble.com\/embed\/u4ab.v9xyz8"}</script>"#,
+            r#"<script>Rumble("play", { video: "v9xyz8", div: "player" })</script>"#,
+        ] {
+            let (_, command) = rumble_embed_load(&item, html, 15.0).unwrap();
+            assert!(
+                matches!(
+                    &command,
+                    BridgeCommand::LoadExternal { url, embed: true, start_time, .. }
+                        if url.starts_with("https://rumble.com/embed/")
+                            && url.contains("v9xyz8")
+                            && *start_time == 15.0
+                ),
+                "{command:?}"
+            );
+        }
+        // Offsite, malformed and absent embeds stay honest errors,
+        // and a channel page is not a watch page.
+        for html in [
+            r#"<script>{"embedUrl":"https://evil.example/embed/v9xyz8"}</script>"#,
+            r#"<script>Rumble("play", { video: "../etc" })</script>"#,
+            "<html>no player here</html>",
+        ] {
+            assert!(rumble_embed_load(&item, html, 0.0).is_err(), "{html}");
+        }
+        assert!(!rumble_watch_page(&ExternalItem {
+            platform: "rumble".to_owned(),
+            url: "https://rumble.com/c/ExampleChannel".to_owned(),
+            ..Default::default()
+        }));
     }
 }

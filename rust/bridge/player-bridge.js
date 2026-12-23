@@ -1009,13 +1009,14 @@ async function buildMinimalSabrManifest(manifestData, {
       // plugin for `&init`, which surfaces the real error there.
       let initData = null
       let segmentReferences = references
+      let docError = null
       let appendWindowEnd = Infinity
       if (hasInitIndexSource) {
         let doc = null
         try {
           doc = await requestInitIndex(format)
           initData = doc.initData ?? doc.data ?? null
-        } catch { /* the &init request below reports it */ }
+        } catch (error) { docError = error /* &init below reports it */ }
         // The document's own sidx/cues outrank the duration estimate
         // (explicit format.segments still win); a document that does
         // not parse falls back to the estimate when there is one.
@@ -1040,6 +1041,10 @@ async function buildMinimalSabrManifest(manifestData, {
         }
       }
       if (!segmentReferences) {
+        // The document fetch failure is the real cause (redirect
+        // handshake, attestation, network); do not mask it as a
+        // missing-references manifest defect.
+        if (docError) throw docError
         throw sabrUnsupported(
           `SABR format itag ${format.itag ?? '(unknown)'} segment references ` +
           'could not be derived: no format.segments, no segmentDurationSec ' +
@@ -1803,11 +1808,6 @@ export function setupSabr(shaka, sabrData, options = {}) {
     documents: initIndexDocuments ?? data.initIndexDocuments ?? null,
     initIndexRequest, manifestData, sabrData: data
   })
-  const parserFactory = sabrManifestParser ??
-    (() => new SabrManifestParser({
-      manifestData, parseManifest, requestInitIndex: initIndex.resolve,
-      hasInitIndexSource: initIndex.hasSource, sabrData: data, shaka
-    }))
   const schemePlugin = sabrSchemePlugin ?? createSabrSchemePlugin(data, {
     // No explicit hook: fall back to the host-injected one, resolved
     // per segment request so late injection still counts.
@@ -1816,6 +1816,47 @@ export function setupSabr(shaka, sabrData, options = {}) {
     requestInitIndex: initIndex.resolve,
     hasInitIndexSource: initIndex.hasSource
   })
+  // No supplied init/index documents: the parser still derives VOD
+  // segment references from the document the SABR session itself
+  // answers an `&init` request with (init+index bytes, as the app's
+  // SabrManifestParser fetches through its scheme plugin), so a host
+  // that only supplies the UMP/segment hook can play a manifest with
+  // no format.segments and no segmentDurationSec estimate. A hook
+  // injected after this setup is too late for the manifest parse and
+  // does not count here; it still wires segment requests.
+  const hookInitIndex = !initIndex.hasSource &&
+    !!(segmentRequest || umpRequest || hostSabrUmpHook())
+  const hookDocuments = new Map()
+  const requestInitIndex = input => {
+    if (!hookInitIndex) return initIndex.resolve(input)
+    // The parser wraps the format as { format, scheme }.
+    const format = input?.format ?? input
+    const formatId = sabrFormatId(format)
+    if (!hookDocuments.has(formatId)) {
+      const kind = format.mimeType?.startsWith('audio/') ? 'audio' : 'video'
+      const uri = `${data.scheme}:${kind}?formatId=` +
+        `${encodeURIComponent(formatId)}&init`
+      const promise = (async () => {
+        const response = await schemePlugin(
+          uri, { method: 'GET', headers: {} }, null, () => {}).promise
+        return normalizeInitIndexDocument({ data: response.data }, {
+          formatId, itag: format.itag ?? null,
+          initRange: format.initRange ?? null,
+          indexRange: format.indexRange ?? null
+        })
+      })()
+      // A failed fetch must not wedge the format: a retry retries.
+      promise.catch(() => hookDocuments.delete(formatId))
+      hookDocuments.set(formatId, promise)
+    }
+    return hookDocuments.get(formatId)
+  }
+  const hasInitIndexSource = initIndex.hasSource || hookInitIndex
+  const parserFactory = sabrManifestParser ??
+    (() => new SabrManifestParser({
+      manifestData, parseManifest, requestInitIndex,
+      hasInitIndexSource, sabrData: data, shaka
+    }))
   try {
     registerParser.call(shaka.media.ManifestParser, SABR_MANIFEST_MIME_TYPE, parserFactory)
   } catch (error) {
@@ -1837,13 +1878,14 @@ export function setupSabr(shaka, sabrData, options = {}) {
   return {
     scheme: data.scheme,
     sabrData: data,
-    requestInitIndex: initIndex.resolve,
-    hasInitIndexSource: initIndex.hasSource,
+    requestInitIndex,
+    hasInitIndexSource,
     cleanup() {
       if (cleanedUp) return
       cleanedUp = true
       schemePlugin.cleanup?.()
       initIndex.dispose()
+      hookDocuments.clear()
       try { shaka.net.NetworkingEngine.unregisterScheme?.(data.scheme) } catch { /* gone */ }
       try {
         shaka.media.ManifestParser.unregisterParserByMime?.(SABR_MANIFEST_MIME_TYPE)
@@ -3073,14 +3115,37 @@ async function poRequest(deadline, url, init, read) {
   }
 }
 
+// The vendored bgutils-js asset for one module, and only that asset:
+// the shell's app-local spellings, the plain-web dist's relative or
+// root-relative `bgutils/<key>.js`, or a local `file:` copy of that
+// layout (Node harness/tests). Anything else would run remote or
+// inline code at mint time (the old esm.sh CDN pin, data:, blob:),
+// so it is refused; a swapped module is refused by the key check.
+function isLocalBgutilsUrl(key, url) {
+  const asset = `bgutils/${key}.js`
+  if ([asset, `./${asset}`, `/${asset}`,
+    `tauri://localhost/${asset}`, `asset://localhost/${asset}`,
+    `http://tauri.localhost/${asset}`].includes(url)) return true
+  try {
+    const parsed = new URL(url)
+    return parsed.protocol === 'file:' && !parsed.search && !parsed.hash &&
+      decodeURIComponent(parsed.pathname).endsWith(`/${asset}`)
+  } catch {
+    return false
+  }
+}
+
 /**
  * Runs BotGuard and mints a content-bound PO token for videoId.
  * @param {object} options
  * @param {{botguard: string, utils: string, webpo: string}} [options.bgutilsUrls]
- *   URLs of the bgutils-js subpath builds the app ships; a key the
+ *   App-local URLs of the vendored bgutils-js subpath builds the app
+ *   ships as `bgutils/<key>.js` (see isLocalBgutilsUrl); a key the
  *   caller omits falls back to the host shell's injected
  *   window.OpenTubeXHost.bgutilsUrls (the webview/renderer injection
- *   point, like sabrUmpRequest), an explicit key always wins
+ *   point, like sabrUmpRequest), an explicit key always wins. A
+ *   remote or inline URL (https://esm.sh/..., data:, blob:) is
+ *   refused before any import, so minting never loads remote code.
  * @param {string} options.videoId
  * @param {object} options.context Innertube session context (extractor.getContext())
  * @param {object} options.initialAttestationData attestation data from the watch page
@@ -3097,6 +3162,10 @@ async function mintPoTokenInner(options = {}) {
     const url = options?.bgutilsUrls?.[key] ?? hostBgutilsUrls?.[key]
     requireNonEmptyString(url, `bgutilsUrls.${key}`, 'po-token/invalid-argument')
     bgutilsUrls[key] = url.trim()
+    if (!isLocalBgutilsUrl(key, bgutilsUrls[key])) {
+      throw poInvalid(
+        `bgutilsUrls.${key} must be the app-local bgutils/${key}.js asset`)
+    }
   }
   if (!context || typeof context !== 'object') throw poInvalid('context must be an object')
   if (!initialAttestationData?.R || typeof initialAttestationData.R !== 'object') {

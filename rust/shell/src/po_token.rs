@@ -212,6 +212,7 @@ enum Job {
 /// the context and attestation data carry session identifiers
 /// that must not reach a log or panic message.
 #[derive(Clone)]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 struct GenerateArgs {
     video_id: String,
     context: Value,
@@ -385,6 +386,7 @@ fn now_ms() -> i64 {
 /// exact core page (in either its written or URL-canonical
 /// form), not any `data:text/html` document a script in the
 /// window tries to navigate to.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 fn navigation_allowed(url: &str) -> bool {
     url == "about:blank"
         || url == policy::VIEW_DATA_URL
@@ -561,6 +563,7 @@ fn require_renderer_window(window: &tauri::WebviewWindow) -> Result<(), String> 
 /// source used for the bundled BotGuard script. The Tauri globals
 /// are deleted first, best-effort, so BotGuard code has no IPC
 /// handle to reach for.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 fn expose_bridge(source: &str) -> String {
     let mut script = String::from("delete window.__TAURI__;delete window.__TAURI_INTERNALS__;\n");
     for line in source.lines() {
@@ -582,6 +585,7 @@ fn expose_bridge(source: &str) -> String {
 /// host fallback, frozen so page code cannot repoint it. The
 /// generate payload carries the same validated URLs, so the
 /// injection is the fallback, not a second source of truth.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 fn bridge_script() -> String {
     let urls = serde_json::Value::Object(
         BGUTILS_KEYS
@@ -604,6 +608,7 @@ fn bridge_script() -> String {
 /// synchronous throw (a missing bridge, say) settles as an
 /// error result instead of leaving the slot pending until the
 /// generate timeout.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 fn generate_script(args: &GenerateArgs, id: u64) -> String {
     let payload = serde_json::json!({
         "bgutilsUrls": args.bgutils_urls,

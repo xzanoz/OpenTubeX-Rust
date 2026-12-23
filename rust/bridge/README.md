@@ -297,17 +297,26 @@ state, mirroring `src/main/poTokenGenerator.js`:
 explicit option wins, a missing key falls back to the host injection
 `window.OpenTubeXHost.bgutilsUrls`, and all three must end up
 non-empty strings or the call rejects `po-token/invalid-argument`
-before any import. Who injects depends on the host. The Tauri shell
+before any import. Each must also be the vendored app-local asset
+for its own module (`bgutils/<key>.js`: the shell's
+`tauri://localhost` / `http://tauri.localhost` / `asset://localhost`
+spellings, the plain-web dist's relative or root-relative path, or a
+local `file:` copy of that layout for the Node harness); the bridge
+itself refuses any remote or inline URL (the old esm.sh CDN pin,
+`data:`, `blob:`) with the same code, so no caller can make minting
+load remote code. Who injects depends on the host. The Tauri shell
 injects a frozen `window.OpenTubeXHost.bgutilsUrls` (the pinned
 bgutils-js 4.0.3 app-local assets) only into its isolated minting
 window, and the generate payload carries the same shell-validated
 URLs, so the injection is a fallback there, not a second source. The
-shell renderer gets no `bgutilsUrls` injection, and the plain web
-dist bundles no bgutils-js build: on those surfaces the URLs must
-arrive on the watch document or through the settings carrier
-(`sabr_mint_request` in the web crate merges document, then settings,
-then any host injection per key), and with no source the mint request
-is not built at all rather than inventing a URL. bgutils-js 4.0.3 is vendored at `vendor/bgutils-js-4.0.3/` and synced to `dist/bgutils/`; the shell defaults to those app-local assets and rejects remote URLs in the mint window.
+shell renderer gets no `bgutilsUrls` injection: on that surface the
+URLs must arrive on the watch document or through the settings
+carrier (`sabr_mint_request` in the web crate merges document, then
+settings, then any host injection per key), and with no source the
+mint request is not built at all rather than inventing a URL.
+bgutils-js 4.0.3 is vendored at `vendor/bgutils-js-4.0.3/` and synced
+to `dist/bgutils/`; the shell defaults to those app-local assets and
+rejects remote URLs in the mint window.
 
 `initialAttestationData` is the raw watch-page attestation (the
 `window.ytAtN(...)` object a shell/bridge merge lifted; a bare
@@ -756,8 +765,21 @@ SABR playback, as far as this VM has actually proven it:
   segments to Shaka, and the Rust port already carries
   `sabr_manifest_parser.rs` / `sabr_scheme_plugin.rs` in
   `opentubex-core`, with the segment fetch itself in
-  `opentubex-net` `sabr.rs`.
-- Not proven: Shaka playing the result, any of it in a browser or
+  `opentubex-net` `sabr.rs`. Further, 2026-12-24: the harness
+  `--shaka` step ran the real shaka-player 5.3.7 build in jsdom
+  through bridge `createPlayer` + `loadSabr` (manifest shaped as
+  Rust builds it, no segment estimate, no supplied init/index
+  documents) with a host `sabrUmpRequest` POSTing real
+  VideoPlaybackAbrRequests. The load resolved: 16 variants, seek
+  range 0-18.933 s, `loaded`/`trackschanged`/`segmentappended`
+  events, one `sabr:attestation-pending` (protection status 2), and
+  7 appended segments totalling 532,943 bytes (audio mp4a init+2
+  media, video av01 init+3 media) from 2 UMP requests, the server
+  sending segments ahead into the scheme plugin cache. jsdom has no
+  MediaSource, so a labeled stub (`mseStub: true` in the verdict)
+  received the appendBuffer calls; it decodes nothing.
+- Not proven: Shaka decoding/playing the result (`currentTime`
+  stayed 0 in jsdom, `playbackProven: false`), any of it in a browser or
   Tauri webview, a fully attested session (`STREAM_PROTECTION_STATUS`
   stayed 2, attestation pending, in both segment runs, so media
   withholding after about a minute and token refresh over a long
@@ -769,9 +791,10 @@ SABR playback, as far as this VM has actually proven it:
   build, and whether the bgutils-js dynamic imports and BotGuard
   fetches pass CORS from the minting window's data-page origin is
   unproven until run there. On the plain web there is no UMP hook
-  and no bundled bgutils-js, so SABR segment requests reject
-  `player/sabr-unsupported` and no mint request is built until a
-  host supplies both. The phone gate above is likewise unrun: no
+  and no source supplies `bgutilsUrls` yet (the vendored build ships
+  in `dist/bgutils/` but nothing points the mint at it), so SABR
+  segment requests reject `player/sabr-unsupported` and no mint
+  request is built until a host supplies both. The phone gate above is likewise unrun: no
   real-phone or phone-viewport browser run, and none of its six
   manual items (tap play, seek, quality/captions, fullscreen/rotate,
   background/foreground, a real SABR video watched at least 60

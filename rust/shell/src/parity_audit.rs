@@ -572,8 +572,10 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      fetches channel/playlist/category/search \
                      through external_fetch_requests plans \
                      (data.rs: Twitch, Dailymotion, PeerTube, \
-                     media.ccc, Odysee by claim, SoundCloud by \
-                     numeric id, Rumble, Bilibili) over plain \
+                     media.ccc, Odysee by claim or reference \
+                     and its playlists, SoundCloud by numeric \
+                     id or permalink, Rumble, Bilibili \
+                     including series) over plain \
                      webview fetch, screens/external.rs renders \
                      them, external cards link the hash routes, \
                      and the media route mounts the embed/direct \
@@ -585,19 +587,15 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      soundcloud_client_id/bilibili_fetch commands \
                      with honest plain-web fallback; live proof \
                      in a desktop build is still missing. \
-                     Not wired: \
-                     SoundCloud channels by permalink, Odysee \
-                     channels by name, Bilibili series, \
-                     categories for non-Twitch platforms, and \
-                     Twitch chat/rewards/account. Live playback \
-                     on a desktop build is unproven.",
+                     Not wired: Twitch chat/rewards/account \
+                     (categories are Twitch-only in the \
+                     original too). Live playback on a desktop \
+                     build is unproven.",
         status: ParityStatus::Partial,
         next_step: "P1: prove the SoundCloud/Bilibili shell \
-                    invokes live in a desktop build, and wire \
-                    the unwired permalink/\
-                    name/series/category paths. Prove external \
-                    media playback in the browser gate and a \
-                    desktop build.",
+                    invokes live in a desktop build. Prove \
+                    external media playback in the browser \
+                    gate and a desktop build.",
     },
     ParityItem {
         area: "RSS conditional refresh",
@@ -693,7 +691,7 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P1", "Innertube and SABR data path",
      "VOD segments only: the bridge manifest parser (rust/bridge/player-bridge.js buildMinimalSabrManifest) rejects live manifests and needs explicit segments or segmentDurationSec instead of parsing segment indexes, net UmpHost (rust/crates/opentubex-net/src/ump.rs) reports attestation-pending and errors on RELOAD_PLAYER_RESPONSE, and no real mint or SABR/UMP playback is proven in a desktop build or the browser gate."),
     ("P1", "External routes (Twitch and friends)",
-     "SoundCloud channels by permalink, Odysee channels by name, Bilibili series, and non-Twitch categories return not-wired errors in external_fetch_requests (rust/crates/opentubex-web/src/data.rs); Twitch chat/rewards/account unmodeled; embed playback unproven on a desktop build."),
+     "Twitch chat/rewards/account unmodeled; embed playback unproven on a desktop build. (SoundCloud permalink, Odysee reference and playlist, and Bilibili series load through external_followup_requests in rust/crates/opentubex-web/src/data.rs; categories are Twitch-only in the original too.)"),
     ("P1", "Mobile (Android/iOS)",
      "CI builds only: Android debug APK and unsigned iOS simulator app with gen/ generated in-job (.github/workflows/rust.yml), no emulator/simulator/device run and no signed release; mobile window takes no session proxy, PO webview refuses Android (rust/shell/src/po_token.rs), deep-link delivery unproven, tvOS has no Tauri target."),
     ("P2", "Tray, dock, and taskbar media controls",

@@ -30,7 +30,18 @@
 // before a valid media segment, complete bytes), plus an MSE probe
 // of the environment. jsdom has no MediaSource, so append-ready is
 // as far as this VM proves it: `playbackProven` stays false until a
-// real browser/Shaka appends and decodes. The protobuf/UMP wire
+// real browser/Shaka appends and decodes.
+//
+// --shaka goes one step further: the real shaka-player build
+// (SHAKA_PATH) in a jsdom window, through bridge createPlayer +
+// loadSabr, manifest shaped as Rust builds it, host sabrUmpRequest
+// POSTing real VideoPlaybackAbrRequests (redirect/backoff applied
+// and retried by the hook). jsdom has no MediaSource, so a labeled
+// stub (mseStub: true) receives appendBuffer calls with real segment
+// bytes; it decodes nothing and currentTime cannot advance, so
+// `playbackProven` still needs a resolved load plus currentTime
+// advancing and stays false here. Load outcome, sabr:* events, UMP
+// requests and appended segment sizes are the measurement. The protobuf/UMP wire
 // code is a minimal port of rust/crates/opentubex-net/src/sabr.rs
 // (field numbers from the googlevideo protos the app pins), so the
 // harness needs no extra library. Only segment metadata is
@@ -111,7 +122,7 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { createExtractor, mintPoToken, poTokenValidForSecs } from './player-bridge.js'
+import { createExtractor, createPlayer, mintPoToken, poTokenValidForSecs } from './player-bridge.js'
 
 const USAGE = `Usage: node rust/bridge/youtubei-harness.mjs [videoId] [options]
 
@@ -127,6 +138,14 @@ Options:
                              media segments and report a Shaka/MSE
                              append-readiness playback verdict (uses
                              the minted token when --po minted one)
+  --shaka                    also run the real shaka-player build
+                             (SHAKA_PATH package dir) in a jsdom
+                             window through bridge createPlayer +
+                             loadSabr, with a real SABR UMP host hook;
+                             reports load outcome, sabr:* events and
+                             whether currentTime advanced (jsdom has
+                             no MediaSource, so decode stays unproven
+                             there; uses the minted token when present)
   --client-version <version> Innertube WEB client version to inject
                              into each session context (wins over the
                              INNERTUBE_CLIENT_VERSION env var; unset
@@ -134,7 +153,7 @@ Options:
   --dry-run                  print resolved config as JSON, exit 0
   --help                     print this usage, exit 0
 
-Env: YOUTUBEI_PATH, BGUTILS_PATH, JSDOM_PATH (package dirs),
+Env: YOUTUBEI_PATH, BGUTILS_PATH, JSDOM_PATH, SHAKA_PATH (package dirs),
 INNERTUBE_CLIENT_VERSION. Exit 0: harness ran (steps may have
 failed). Exit 2: bad arguments or the library could not be loaded.`
 
@@ -150,7 +169,7 @@ for (let i = 0; i < args.length; i++) {
     if (argClientVersion == null) argError ??= '--client-version needs a version value'
   } else if (a.startsWith('--client-version=')) {
     argClientVersion = a.slice('--client-version='.length)
-  } else if (['--json', '--po', '--jsdom', '--sabr', '--dry-run', '--help'].includes(a)) {
+  } else if (['--json', '--po', '--jsdom', '--sabr', '--shaka', '--dry-run', '--help'].includes(a)) {
     flags.add(a)
   } else if (a.startsWith('--')) {
     // A typo'd flag must not silently measure the wrong thing.
@@ -198,6 +217,7 @@ if (flags.has('--dry-run')) {
     po: flags.has('--po'),
     jsdom: flags.has('--jsdom'),
     sabr: flags.has('--sabr'),
+    shaka: flags.has('--shaka'),
     innertubeClientVersion: { requested: requestedClientVersion, source: clientVersionSource }
   }, null, jsonMode ? 0 : 2))
   process.exit(0)
@@ -236,6 +256,7 @@ function buildVerdict(steps) {
   const po = steps['po-token-mint']
   const feedback = steps['extractor-with-po-token']
   const sabr = steps['sabr-segment']
+  const shaka = steps['shaka-sabr']
   const measured = withPlayer?.ok ? withPlayer : null
   return {
     videoOk: !!(noPlayer?.ok && noPlayer.playability === 'OK'),
@@ -307,6 +328,33 @@ function buildVerdict(steps) {
                   }
                 }
               : {})
+          }
+        }
+      : {}),
+    // Present only when --shaka ran. playbackProven needs a resolved
+    // load AND currentTime advancing; anything less stays false.
+    ...(shaka
+      ? {
+          shaka: {
+            attempted: true,
+            ok: !!shaka.ok,
+            shakaVersion: shaka.shakaVersion ?? null,
+            browserSupported: shaka.browserSupported ?? null,
+            mediaSource: shaka.mediaSource ?? null,
+            mseStub: shaka.mseStub ?? null,
+            appendedSegments: shaka.appendedSegments?.length ?? null,
+            appendedBytes: shaka.appendedSegments
+              ?.reduce((sum, seg) => sum + (seg.bytes ?? 0), 0) ?? null,
+            loadOk: shaka.loadOk ?? null,
+            loadError: shaka.loadError ?? null,
+            umpRequests: shaka.umpRequests?.length ?? null,
+            sabrEvents: shaka.sabrEvents ?? null,
+            streamProtectionStatus: shaka.streamProtectionStatus ?? null,
+            currentTimeStart: shaka.currentTimeStart ?? null,
+            currentTimeEnd: shaka.currentTimeEnd ?? null,
+            currentTimeAdvanced: shaka.currentTimeAdvanced ?? null,
+            playbackProven: shaka.playbackProven ?? null,
+            blockers: shaka.blockers ?? null
           }
         }
       : {})
@@ -620,7 +668,7 @@ if (flags.has('--po')) {
         ...measureInfo(info)
       }
     })
-    if (!flags.has('--sabr')) mintedToken = null
+    if (!flags.has('--sabr') && !flags.has('--shaka')) mintedToken = null
   }
 }
 // --- Real SABR segment fetch (--sabr) ---
@@ -733,7 +781,7 @@ const sabrFormatIdBytes = ({ itag, lastModified, xtags }) => {
   return Uint8Array.from(out)
 }
 
-function encodeSabrRequest({ audio, video, isInit, client, poTokenBytes, session, ustreamerConfig }) {
+function encodeSabrRequest({ audio, video, isInit, client, poTokenBytes, session, ustreamerConfig, playerTimeMs = 0 }) {
   const abrState = []
   if (video.height) {
     protoVarintField(abrState, 16, video.height) // stickyResolution
@@ -743,7 +791,7 @@ function encodeSabrRequest({ audio, video, isInit, client, poTokenBytes, session
   }
   protoVarintField(abrState, 22, 0) // viewport not flexible
   protoVarintField(abrState, 23, 0) // bandwidthEstimate, as at app start
-  protoVarintField(abrState, 28, 0) // playerTimeMs
+  protoVarintField(abrState, 28, playerTimeMs) // playerTimeMs
   const rate = new DataView(new ArrayBuffer(4))
   rate.setFloat32(0, 1, true)
   protoVarint(abrState, (35 << 3) | 5) // playbackRate, fixed32
@@ -1416,6 +1464,463 @@ if (flags.has('--sabr')) {
     }
     fail(`SABR gave no complete ${detail.initBytes == null ? 'init' : 'media'} segment ` +
       `for itag ${video.itag} in ${detail.attempts.length} attempts`)
+  })
+  if (!flags.has('--shaka')) mintedToken = null
+}
+
+// --- Real Shaka + SABR load (--shaka) ---
+//
+// The furthest this VM goes toward end-to-end playback: the real
+// shaka-player build the app pins, in a jsdom window, driven through
+// bridge createPlayer + loadSabr with the manifest shape Rust builds
+// (sabr_manifest_format in opentubex-web) and a host sabrUmpRequest
+// hook that POSTs real VideoPlaybackAbrRequests (the --sabr wire code
+// above, session state applied between answers). jsdom has no
+// MediaSource, so Shaka cannot append or decode here: load outcome,
+// sabr:* events, UMP requests Shaka actually made, and currentTime
+// samples are the measurement, and playbackProven needs a resolved
+// load plus currentTime advancing. A failed load is a result, not a
+// harness failure, so the step returns its detail either way.
+if (flags.has('--shaka')) {
+  await step('shaka-sabr', async () => {
+    const info = sabrSource?.info
+    const detail = {
+      poTokenUsed: !!mintedToken,
+      environment: 'jsdom',
+      shakaVersion: null,
+      browserSupported: null,
+      mediaSource: false,
+      mseStub: false,
+      appendedSegments: [],
+      loadOk: false,
+      loadError: null,
+      umpRequests: [],
+      events: [],
+      sabrEvents: [],
+      streamProtectionStatus: null,
+      currentTimeStart: null,
+      currentTimeEnd: null,
+      currentTimeAdvanced: false,
+      playbackProven: false,
+      blockers: []
+    }
+    const fail = message => {
+      const error = new Error(message)
+      error.detail = detail
+      throw error
+    }
+    if (!info?.serverAbrStreamingUrl) {
+      fail('no serverAbrStreamingUrl in the with-player answer; nothing to load')
+    }
+
+    // A real jsdom window: reuse the --po --jsdom one when it exists,
+    // replace the mint window stub, else stand one up. Shaka's UMD
+    // build reads self/window/document at import time, so the globals
+    // must be in place before createPlayer imports it.
+    let win = typeof globalThis.window !== 'undefined' &&
+      globalThis.window !== globalThis &&
+      globalThis.window.document?.createElement
+      ? globalThis.window
+      : null
+    if (!win) {
+      const { JSDOM } = await loadPackage('JSDOM_PATH', 'jsdom').then(r => r.mod)
+      win = new JSDOM(
+        '<!DOCTYPE html><html><head><title></title></head><body></body></html>',
+        { url: 'https://www.youtube.com/', pretendToBeVisual: true }).window
+    }
+    globalThis.window = win
+    globalThis.self = win
+    globalThis.document = win.document
+    for (const key of Object.getOwnPropertyNames(win)) {
+      if (key in globalThis) continue
+      try { globalThis[key] = win[key] } catch { /* accessor refused */ }
+    }
+    detail.mediaSource = typeof win.MediaSource === 'function'
+    if (!detail.mediaSource) detail.blockers.push('no-mediasource-in-jsdom')
+    // Shaka reads navigator for device detection; Node's navigator
+    // lacks the fields it probes, jsdom's has them.
+    try {
+      Object.defineProperty(globalThis, 'navigator',
+        { value: win.navigator, configurable: true })
+    } catch { /* keep Node navigator */ }
+    // No MediaSource in jsdom: install a labeled stub so Shaka's
+    // streaming engine, the bridge SABR parser/scheme and the real
+    // UMP hook still run and appendBuffer receives real segment
+    // bytes. The stub decodes nothing and currentTime cannot
+    // advance, so playbackProven stays false; appendedSegments is
+    // the measurement. Never installed when a real MediaSource
+    // exists.
+    const msInstances = []
+    if (!detail.mediaSource) {
+      detail.mseStub = true
+      detail.blockers.push('mse-stub-no-decode')
+      class HarnessSourceBuffer extends EventTarget {
+        constructor(mimeType) {
+          super()
+          this.mimeType = mimeType
+          this.mode = 'segments'
+          this.updating = false
+          this.buffered = { length: 0, start: () => 0, end: () => 0 }
+          this.timestampOffset = 0
+          this.appendWindowStart = 0
+          this.appendWindowEnd = Infinity
+        }
+        appendBuffer(data) {
+          detail.appendedSegments.push({
+            mimeType: this.mimeType,
+            bytes: data.byteLength ?? data.length ?? null
+          })
+          this.updating = true
+          setTimeout(() => {
+            this.updating = false
+            this.dispatchEvent(new Event('updateend'))
+          }, 0)
+        }
+        remove() {
+          this.updating = true
+          setTimeout(() => {
+            this.updating = false
+            this.dispatchEvent(new Event('updateend'))
+          }, 0)
+        }
+        abort() {}
+        changeType(mimeType) { this.mimeType = mimeType }
+      }
+      class HarnessMediaSource extends EventTarget {
+        constructor() {
+          super()
+          msInstances.push(this)
+          this.readyState = 'closed'
+          this.duration = NaN
+          this.sourceBuffers = []
+          this.activeSourceBuffers = this.sourceBuffers
+        }
+        addSourceBuffer(mimeType) {
+          const buffer = new HarnessSourceBuffer(mimeType)
+          this.sourceBuffers.push(buffer)
+          return buffer
+        }
+        removeSourceBuffer(buffer) {
+          this.sourceBuffers = this.sourceBuffers.filter(b => b !== buffer)
+          this.activeSourceBuffers = this.sourceBuffers
+        }
+        endOfStream() { this.readyState = 'ended' }
+        static isTypeSupported(mimeType) {
+          return /^(video|audio)\/(mp4|webm)/.test(mimeType)
+        }
+      }
+      win.MediaSource = HarnessMediaSource
+      globalThis.MediaSource = HarnessMediaSource
+      win.SourceBuffer = HarnessSourceBuffer
+      globalThis.SourceBuffer = HarnessSourceBuffer
+      // jsdom URL.createObjectURL is unimplemented; Shaka only needs
+      // an opaque blob: string to hand the video element.
+      let objectUrls = 0
+      win.URL.createObjectURL = () => `blob:harness-${++objectUrls}`
+      win.URL.revokeObjectURL = () => {}
+      globalThis.URL = win.URL
+    }
+    // The stub never fires sourceopen by itself (no media element
+    // load behind it); open each instance Shaka creates.
+    const sourceOpenPoller = setInterval(() => {
+      for (const ms of msInstances) {
+        if (ms.readyState === 'closed') {
+          ms.readyState = 'open'
+          ms.dispatchEvent(new Event('sourceopen'))
+        }
+      }
+    }, 50)
+
+    const shakaDir = process.env.SHAKA_PATH
+    const shakaUrl = shakaDir
+      ? pathToFileURL(join(shakaDir, 'dist', 'shaka-player.compiled.js')).href
+      : import.meta.resolve('shaka-player')
+    summary.library.shakaUrl = shakaDir ? 'SHAKA_PATH/dist/shaka-player.compiled.js' : 'bare:shaka-player'
+    // Same module createPlayer imports (cached); read version/support
+    // off it so the verdict names the build that ran.
+    const shakaMod = await import(shakaUrl)
+    const shaka = shakaMod.default ?? globalThis.shaka ?? win.shaka
+    detail.shakaVersion = shaka?.Player?.version ?? null
+    try { shaka?.polyfill?.installAll() } catch { /* createPlayer retries */ }
+    detail.browserSupported = (() => {
+      try { return !!shaka?.Player?.isBrowserSupported() } catch { return false }
+    })()
+    if (!detail.browserSupported) detail.blockers.push('shaka-browser-unsupported')
+
+    // Manifest as Rust builds it from the bridge format view
+    // (sabr_manifest_format): no segmentDurationSec on VOD answers,
+    // so the bridge parser must derive references from the init/index
+    // document it asks the scheme plugin for.
+    const adaptive = (info.adaptiveFormats ?? [])
+      .filter(f => !f.hasText && f.itag !== 387 && f.mimeType && f.initRange && f.indexRange)
+    const manifestFormat = f => Object.fromEntries(Object.entries({
+      itag: f.itag,
+      lastModified: f.lastModifiedMs != null ? String(f.lastModifiedMs) : undefined,
+      mimeType: f.mimeType,
+      xtags: f.xtags ?? undefined,
+      bitrate: f.bitrate,
+      initRange: f.initRange,
+      indexRange: f.indexRange,
+      width: f.width,
+      height: f.height,
+      frameRate: f.fps,
+      quality: f.qualityLabel,
+      language: f.language,
+      audioSampleRate: f.audioSampleRate,
+      audioChannels: f.audioChannels,
+      isDrc: f.isDrc,
+      isVoiceBoost: f.isVoiceBoost,
+      label: f.label
+    }).filter(([, v]) => v !== undefined))
+    const durations = adaptive.map(f => f.approxDurationMs).filter(ms => ms > 0)
+    const scheme = 'sabr-harness'
+    const manifest = {
+      scheme,
+      duration: durations.length ? Math.min(...durations) / 1000 : 0,
+      formats: adaptive.map(manifestFormat),
+      // Captions omitted: this step measures SABR media, and a caption
+      // fetch would add a second network path to the result.
+      captions: []
+    }
+    detail.manifestFormats = manifest.formats.length
+    detail.manifestDuration = manifest.duration
+
+    const startUrl = new URL(info.serverAbrStreamingUrl)
+    if (info.cpn) startUrl.searchParams.set('cpn', info.cpn)
+    const session = {
+      url: startUrl.toString(), requestNumber: 0, playbackCookie: null,
+      contexts: new Map(), activeContextTypes: new Set()
+    }
+    const poTokenBytes = mintedToken
+      ? Uint8Array.from(Buffer.from(mintedToken.replace(/-/g, '+').replace(/_/g, '/'), 'base64'))
+      : new Uint8Array()
+    const ustreamerConfig = info.ustreamerConfig
+      ? Uint8Array.from(Buffer.from(info.ustreamerConfig, 'base64'))
+      : new Uint8Array()
+    const byBitrate = (a, b) => (a.bitrate ?? Infinity) - (b.bitrate ?? Infinity)
+    const pick = f => ({
+      itag: f.itag,
+      lastModified: Number(f.lastModifiedMs) || 0,
+      xtags: f.xtags ?? null,
+      width: f.width ?? null,
+      height: f.height ?? null,
+      isDrc: !!f.isDrc,
+      isVoiceBoost: !!f.isVoiceBoost
+    })
+    const lowestAudio = adaptive.filter(f => f.mimeType.startsWith('audio/')).sort(byBitrate)[0]
+    const lowestVideo = adaptive.filter(f => f.mimeType.startsWith('video/')).sort(byBitrate)[0]
+    if (!lowestAudio || !lowestVideo) {
+      fail(`no audio/video adaptive format pair (audio ${!!lowestAudio}, video ${!!lowestVideo})`)
+    }
+
+    // Host UMP hook: one real POST per scheme-plugin request, session
+    // state (redirect, playback cookie, contexts, backoff) applied
+    // from each answer before the next, exactly as the --sabr step.
+    // The raw UMP bytes go back to the bridge, which extracts the
+    // wanted segment and emits the sabr:* session events.
+    const sabrUmpRequest = async (request, { signal } = {}) => {
+      if (detail.umpRequests.length >= 40) {
+        throw new Error('harness UMP request cap (40) reached')
+      }
+      const wanted = adaptive.find(f => f.itag === request.format?.itag)
+      const audio = wanted?.mimeType.startsWith('audio/') ? pick(wanted) : pick(lowestAudio)
+      const video = wanted?.mimeType.startsWith('video/') ? pick(wanted) : pick(lowestVideo)
+      const record = {
+        formatId: request.formatId ?? null,
+        itag: request.format?.itag ?? null,
+        isInit: !!request.isInit,
+        sequenceNumber: request.sequenceNumber ?? null,
+        startTimeMs: request.startTimeMs ?? null,
+        attempts: 0,
+        httpStatus: null,
+        responseBytes: null,
+        streamProtectionStatus: null
+      }
+      detail.umpRequests.push(record)
+      // The host applies redirect/backoff handshake answers and
+      // retries the POST (bridge contract); the final UMP bytes go
+      // back to the bridge for segment extraction + sabr:* events.
+      for (let attempt = 0; attempt < 4; attempt++) {
+        record.attempts++
+        const url = new URL(session.url)
+        url.searchParams.set('rn', String(session.requestNumber++))
+        const body = encodeSabrRequest({
+          audio, video,
+          isInit: !!request.isInit,
+          client: sabrSource.client,
+          poTokenBytes, session, ustreamerConfig,
+          playerTimeMs: request.startTimeMs ?? 0
+        })
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/x-protobuf',
+            'accept-encoding': 'identity',
+            accept: 'application/vnd.yt-ump'
+          },
+          body,
+          signal: signal ?? AbortSignal.timeout(30000)
+        })
+        const bytes = new Uint8Array(await response.arrayBuffer())
+        record.httpStatus = response.status
+        record.responseBytes = bytes.length
+        if (!response.ok) throw new Error(`SABR UMP request answered HTTP ${response.status}`)
+        if (bytes.length > SABR_MAX_RESPONSE_BYTES) {
+          throw new Error('SABR response over the 128 MiB budget')
+        }
+        const parsed = parseSabrResponse(bytes)
+        record.streamProtectionStatus = parsed.streamProtectionStatus
+        record.segments = parsed.segments.map(segmentView)
+        record.redirect = !!parsed.redirectUrl
+        record.backoffTimeMs = parsed.backoffTimeMs
+        if (parsed.streamProtectionStatus != null) {
+          detail.streamProtectionStatus = parsed.streamProtectionStatus
+        }
+        if (parsed.redirectUrl) session.url = parsed.redirectUrl
+        if (parsed.playbackCookie) session.playbackCookie = parsed.playbackCookie
+        for (const update of parsed.contextUpdates) {
+          if (!update.value.length) continue
+          if (!(update.keepExisting && session.contexts.has(update.type))) {
+            session.contexts.set(update.type, update.value)
+          }
+          if (update.sendByDefault) session.activeContextTypes.add(update.type)
+        }
+        const complete = parsed.segments.some(seg => seg.complete && seg.bytes > 0)
+        if (!complete && attempt < 3 &&
+            (parsed.redirectUrl || parsed.backoffTimeMs > 0)) {
+          if (parsed.backoffTimeMs > 0 && parsed.backoffTimeMs <= 30000) {
+            await new Promise(resolve => setTimeout(resolve, parsed.backoffTimeMs))
+          }
+          continue
+        }
+        return { data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) }
+      }
+      throw new Error('SABR UMP handshake did not settle in 4 attempts')
+    }
+
+    const video = win.document.createElement('video')
+    video.muted = true
+    // jsdom track lists exist without addEventListener; Shaka listens
+    // on any list present and dies on the stub. Hide those lists.
+    for (const key of ['audioTracks', 'videoTracks', 'textTracks']) {
+      const tracks = video[key]
+      if (tracks && typeof tracks.addEventListener !== 'function') {
+        try {
+          Object.defineProperty(video, key,
+            { value: undefined, configurable: true })
+        } catch { /* Shaka will report it */ }
+      }
+    }
+    win.document.body.appendChild(video)
+    const onEvent = (type, detailEvent) => {
+      if (detail.events.length < 200) {
+        detail.events.push({
+          type,
+          ...(type.startsWith('sabr:')
+            ? { streamProtectionStatus: detailEvent?.streamProtectionStatus ?? null }
+            : {}),
+          ...(type === 'error' || type === 'video:error'
+            ? { error: detailEvent?.error ?? null }
+            : {}),
+          currentTime: detailEvent?.currentTime ?? null
+        })
+      }
+      if (type.startsWith('sabr:')) detail.sabrEvents.push(type)
+    }
+
+    let player = null
+    try {
+      player = await createPlayer({
+        shakaUrl,
+        video,
+        sabrUmpRequest,
+        onEvent,
+        config: {
+          ...(sabrSource.client?.clientVersion
+            ? { innertubeClientVersion: sabrSource.client.clientVersion }
+            : {}),
+          // Small goals: the stub reports nothing buffered, so Shaka
+          // would otherwise fetch the whole presentation.
+          streaming: { bufferingGoal: 10, rebufferingGoal: 2 }
+        }
+      })
+      detail.createPlayerOk = true
+    } catch (error) {
+      detail.createPlayerOk = false
+      detail.loadError = {
+        code: error.code ?? null,
+        message: String(error.message ?? error).slice(0, 500)
+      }
+      detail.blockers.push('create-player-failed')
+      clearInterval(sourceOpenPoller)
+      return detail
+    }
+
+    detail.currentTimeStart = video.currentTime
+    try {
+      await Promise.race([
+        player.loadSabr(manifest, {
+          sabrData: {
+            scheme,
+            url: startUrl.toString(),
+            ...(mintedToken ? { poToken: mintedToken } : {}),
+            ustreamerConfig: info.ustreamerConfig ?? undefined
+          }
+        }),
+        new Promise((_resolve, reject) => setTimeout(
+          () => reject(new Error('loadSabr did not settle in 90 s')), 90000))
+      ])
+      detail.loadOk = true
+    } catch (error) {
+      detail.loadError = {
+        code: error.code ?? null,
+        message: String(error.message ?? error).slice(0, 500)
+      }
+      detail.blockers.push('load-failed')
+    }
+    detail.stateAfterLoad = (() => {
+      try {
+        const state = player.getState()
+        const variants = player.getVariantTracks()
+        return {
+          duration: state.duration ?? null,
+          currentTime: state.currentTime ?? null,
+          buffered: state.buffered ?? null,
+          seekRange: state.seekRange ?? null,
+          manifestType: state.manifestType ?? null,
+          variantCount: variants.length,
+          activeVariant: variants.find(v => v.active) ?? null
+        }
+      } catch { return null }
+    })()
+
+    // Play + sample: currentTime advancing is the only playback proof
+    // that counts; jsdom play() is unimplemented and says so.
+    try {
+      await player.play()
+      detail.playOk = true
+    } catch (error) {
+      detail.playOk = false
+      detail.playError = String(error.message ?? error).slice(0, 300)
+    }
+    const samples = []
+    for (let i = 0; i < 30; i++) {
+      samples.push(video.currentTime)
+      // Enough appended segments prove the engine ran; do not drain
+      // the whole presentation through the stub.
+      if (detail.loadOk && detail.appendedSegments.length >= 6 &&
+          samples.length >= 4) break
+      await new Promise(resolve => setTimeout(resolve, 500))
+    }
+    detail.currentTimeSamples = samples
+    detail.currentTimeEnd = video.currentTime
+    detail.currentTimeAdvanced =
+      detail.currentTimeEnd - detail.currentTimeStart > 0.5
+    if (!detail.currentTimeAdvanced) detail.blockers.push('currenttime-not-advanced')
+    detail.playbackProven = detail.loadOk && detail.currentTimeAdvanced
+    try { await player.destroy() } catch { /* measurement already taken */ }
+    clearInterval(sourceOpenPoller)
+    return detail
   })
   mintedToken = null
 }
