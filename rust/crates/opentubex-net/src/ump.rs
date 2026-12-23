@@ -50,6 +50,7 @@
 //! in [`UmpHostResponse`], and `RELOAD_PLAYER_RESPONSE` is an error
 //! naming itself. Errors never carry the session URL or the token.
 
+use std::fmt;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -67,6 +68,15 @@ pub const MAX_UMP_ATTEMPTS: usize = 8;
 /// attempts; a longer one is capped, not obeyed blindly.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
+/// Longest decoded PO token / ustreamer config accepted from the
+/// bridge. Real values are well under a kilobyte; the cap stops a
+/// broken or hostile bridge payload from being copied into every
+/// segment request of the session.
+const MAX_SESSION_BYTES: usize = 64 * 1024;
+
+/// Longest bridge-supplied string kept (xtags, client-info fields).
+const MAX_BRIDGE_STRING_BYTES: usize = 256;
+
 /// `SABR_LIVE_HEAD_TIME_MS`: the live head is asked for with
 /// `Number.MAX_SAFE_INTEGER` player time in the source.
 const LIVE_HEAD_TIME_MS: i64 = 9_007_199_254_740_991;
@@ -74,7 +84,7 @@ const LIVE_HEAD_TIME_MS: i64 = 9_007_199_254_740_991;
 /// One bridge segment request, parsed and validated. Byte fields are
 /// already base64-decoded, as `base64ToU8` decodes them in the
 /// source.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct UmpHostRequest {
     /// `serverAbrStreamingUrl` from `sabrData.url`.
     pub url: String,
@@ -93,6 +103,22 @@ pub struct UmpHostRequest {
     pub po_token: Vec<u8>,
     pub ustreamer_config: Vec<u8>,
     pub client_info: Option<ClientInfo>,
+}
+
+/// Redacted: URL, PO token, and ustreamer config are session
+/// material and must not reach a log through `{:?}`.
+impl fmt::Debug for UmpHostRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UmpHostRequest")
+            .field("url", &"<redacted>")
+            .field("format", &self.format)
+            .field("is_init", &self.is_init)
+            .field("stream_kind", &self.stream_kind)
+            .field("sequence_number", &self.sequence_number)
+            .field("po_token_bytes", &self.po_token.len())
+            .field("ustreamer_config_bytes", &self.ustreamer_config.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl UmpHostRequest {
@@ -132,9 +158,12 @@ impl UmpHostRequest {
                 .get("isInit")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            // Only the three kinds the manifest URIs carry; any
+            // other bridge string is dropped, not stored or echoed.
             stream_kind: request
                 .get("streamKind")
                 .and_then(Value::as_str)
+                .filter(|kind| matches!(*kind, "audio" | "video" | "live"))
                 .map(str::to_owned),
             sequence_number: request
                 .get("sequenceNumber")
@@ -190,7 +219,7 @@ fn parse_format(format: Option<&Value>, format_id: Option<&Value>) -> Option<For
         let xtags = format
             .get("xtags")
             .and_then(Value::as_str)
-            .filter(|xtags| !xtags.is_empty())
+            .filter(|xtags| !xtags.is_empty() && xtags.len() <= MAX_BRIDGE_STRING_BYTES)
             .map(str::to_owned);
         return Some(FormatId {
             itag: i32::try_from(itag).ok()?,
@@ -205,7 +234,7 @@ fn parse_client_info(request: &Value, client_info: Option<&Value>) -> Option<Cli
     let text = |info: &Value, name: &str| {
         info.get(name)
             .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && value.len() <= MAX_BRIDGE_STRING_BYTES)
             .map(str::to_owned)
     };
     let mut info = ClientInfo::default();
@@ -235,7 +264,7 @@ fn parse_client_info(request: &Value, client_info: Option<&Value>) -> Option<Cli
                     .and_then(|headers| headers.get("X-Youtube-Client-Version"))
                     .and_then(Value::as_str)
             })
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && value.len() <= MAX_BRIDGE_STRING_BYTES)
             .map(str::to_owned);
     }
     (info != ClientInfo::default()).then_some(info)
@@ -257,8 +286,18 @@ fn client_name_id(name: &str) -> Option<i32> {
 fn decode_base64_field(value: Option<&Value>, name: &str) -> Result<Vec<u8>, Error> {
     match value {
         None => Ok(Vec::new()),
-        Some(Value::String(text)) => decode_base64(text)
-            .ok_or_else(|| Error::Protocol(format!("UMP host request {name} is not base64"))),
+        Some(Value::String(text)) => {
+            // Reject by encoded length first so an oversized value
+            // is never decoded into a session-sized allocation.
+            if text.len() > MAX_SESSION_BYTES.div_ceil(3) * 4 {
+                return Err(Error::Protocol(format!(
+                    "UMP host request {name} is too large"
+                )));
+            }
+            decode_base64(text)
+                .filter(|bytes| bytes.len() <= MAX_SESSION_BYTES)
+                .ok_or_else(|| Error::Protocol(format!("UMP host request {name} is not base64")))
+        }
         Some(_) => Err(Error::Protocol(format!(
             "UMP host request {name} is not a base64 string"
         ))),
@@ -408,6 +447,11 @@ impl UmpHost {
     /// echoing the session state gathered so far. Advances the
     /// session request number, as each POST consumes one.
     pub fn segment_request(&mut self, request: &UmpHostRequest) -> Result<SegmentRequest, Error> {
+        // `from_bridge_json` already validated, but the fields are
+        // public: a hand-built request must not start a session on
+        // an off-allowlist URL either.
+        validate_sabr_url(&request.url)
+            .map_err(|_| Error::Protocol("UMP host request url is not a SABR endpoint".into()))?;
         let (audio_format, video_format) = self.pair(request)?;
         if self.session_source_url.as_deref() != Some(request.url.as_str()) {
             // A different stream URL is a different session; redirect
@@ -493,7 +537,11 @@ impl UmpHost {
         let wanted = request.wanted();
         let mut protection_status = None;
         let mut backoff = Duration::ZERO;
-        for attempt in 1..=self.max_attempts.max(1) {
+        // The harness cap is a ceiling, not just a default: a
+        // larger field value must not let handshake answers loop
+        // (and re-POST the token) without bound.
+        let max_attempts = self.max_attempts.clamp(1, MAX_UMP_ATTEMPTS);
+        for attempt in 1..=max_attempts {
             if self.honor_backoff && !backoff.is_zero() {
                 std::thread::sleep(backoff);
             }
@@ -541,7 +589,7 @@ impl UmpHost {
             "SABR gave no complete {} segment for itag {} in {} attempts",
             if request.is_init { "init" } else { "media" },
             request.format.itag,
-            self.max_attempts.max(1)
+            max_attempts
         )))
     }
 }
@@ -846,6 +894,53 @@ mod tests {
         let error = host.handle(&transport, &bridge_request()).unwrap_err();
         assert!(error.to_string().contains("3 attempts"), "{error}");
         assert_eq!(transport.seen.borrow().len(), 3);
+    }
+
+    #[test]
+    fn oversized_session_bytes_and_attempts_are_capped() {
+        // A token past the session-byte cap is refused by field
+        // name, without echoing any of its value.
+        let mut bad = bridge_request();
+        bad["poToken"] = json!("QQ".repeat(MAX_SESSION_BYTES));
+        let error = UmpHostRequest::from_bridge_json(&bad).unwrap_err();
+        assert!(error.to_string().contains("poToken"), "{error}");
+        assert!(error.to_string().contains("too large"), "{error}");
+
+        // An unknown stream kind is dropped, not stored.
+        let mut odd = bridge_request();
+        odd["streamKind"] = json!("secret-kind");
+        let request = UmpHostRequest::from_bridge_json(&odd).unwrap();
+        assert_eq!(request.stream_kind, None);
+        assert!(!format!("{request:?}").contains("mock-cpn"));
+        assert!(!format!("{request:?}").contains("googlevideo.com"));
+
+        // A hand-built request with an off-allowlist URL cannot
+        // start a session through segment_request either.
+        let mut forged = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
+        forged.url = "https://evil.example/videoplayback?cpn=secret".to_owned();
+        let error = host().segment_request(&forged).unwrap_err();
+        assert!(!error.to_string().contains("secret"), "{error}");
+
+        // max_attempts above the harness cap is clamped to it.
+        let mut redirect = Vec::new();
+        bytes_field(
+            &mut redirect,
+            1,
+            b"https://rr2---sn-def.googlevideo.com/videoplayback?sabr=2",
+        );
+        let mut handshake = Vec::new();
+        encode_ump_part(&mut handshake, part_id::SABR_REDIRECT, &redirect);
+        let transport = QueueTransport::new(vec![handshake; MAX_UMP_ATTEMPTS]);
+        let mut host = host();
+        host.max_attempts = 100;
+        let error = host.handle(&transport, &bridge_request()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("{MAX_UMP_ATTEMPTS} attempts")),
+            "{error}"
+        );
+        assert_eq!(transport.seen.borrow().len(), MAX_UMP_ATTEMPTS);
     }
 
     #[test]

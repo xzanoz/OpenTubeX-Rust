@@ -110,8 +110,10 @@ begin_mutation() {
 # fixed names the app hardcodes (./player-bridge.js, ./shaka-player.js,
 # static/locales/<code>.yaml, static/invidious-instances.json,
 # static/external-player-map.json) plus
-# every local reference in dist/index.html, dist/*.css, and the
-# wasm-bindgen glue (hashed names under Trunk, fixed names here).
+# every local reference in dist/index.html (attributes, inline
+# styles, meta refresh), every dist/**/*.css, and every shipped
+# script but the vendored Shaka build (wasm-bindgen glue, player
+# bridge, service worker; hashed names under Trunk).
 # There is no static #player-bridge to check: WatchShell creates it
 # at runtime, so the player gate is bridge + Shaka being present and
 # really being the bridge/Shaka builds. CSP and viewport in
@@ -225,9 +227,11 @@ if not [p for p in dist.glob("*.js")
         if p.name not in ("player-bridge.js", "shaka-player.js")]:
     problems.append("no wasm-bindgen glue .js in dist/")
 
-def check_ref(ref, where):
-    if any(ch.isspace() for ch in ref) or ref.endswith("="):
-        return
+def check_ref(ref, where, base=""):
+    # No whitespace/trailing-= exemption: href="missing.css?x="
+    # and href="missing file.css" are missing files the browser
+    # will request, not prose. Comments are stripped before the
+    # index scan, so nothing legitimate needs the exemption.
     ref = ref.split("?")[0].split("#")[0]
     if not ref:
         return
@@ -246,9 +250,16 @@ def check_ref(ref, where):
         problems.append(f"{where} references with backslash: {ref}")
         return
     # Trunk emits root-absolute refs (/styles-<hash>.css); they are
-    # dist-relative once the leading slash is dropped.
-    rel = ref.removeprefix("./").lstrip("/")
-    if rel == ".." or rel.startswith("../") or "/../" in rel:
+    # dist-relative once the leading slash is dropped. Other refs
+    # resolve against the referencing file's directory (base),
+    # so a nested css/js file's ../styles.css is checked where
+    # the browser would load it from, and only escaping dist/
+    # after normalization is a problem.
+    if ref.startswith("/"):
+        rel = ref.lstrip("/")
+    else:
+        rel = os.path.normpath(os.path.join(base, ref.removeprefix("./")))
+    if rel == ".." or rel.startswith("../"):
         problems.append(f"{where} references outside dist/: {ref}")
         return
     # The wasm-bindgen glue's default new URL('opentubex-web_bg.wasm')
@@ -303,6 +314,15 @@ if index.is_file():
         r"['\"`]([^'\"`]+)['\"`]", html)
     refs += re.findall(
         r"\bnew\s+(?:URL|Worker)\s*\(\s*['\"`]([^'\"`]+)['\"`]", html)
+    # <style> blocks and inline style attributes load through
+    # url(...) with no src/href anywhere; a missing file there
+    # is the same broken dist as a missing stylesheet link.
+    refs += re.findall(r"url\(\s*['\"]?([^'\")]+)", html)
+    # A meta refresh navigates to its url= target on load.
+    for content in metas(html, "refresh"):
+        match = re.search(r"url\s*=\s*['\"]?([^'\"]+)", content or "", re.I)
+        if match:
+            refs.append(match.group(1).strip())
     for ref in refs:
         check_ref(ref, "dist/index.html")
     # Presence in dist/ is not enough: an index that stopped
@@ -385,25 +405,43 @@ if index.is_file():
         if csps != metas(src, "Content-Security-Policy"):
             problems.append("dist/index.html CSP drifts from index.html")
 
-for css in sorted(dist.glob("*.css")):
-    text = css.read_text()
+# Recursive, not top-level only: a stylesheet or script under
+# static/ or snippets/ referencing a missing sibling is just as
+# broken, and its refs resolve against its own directory.
+for css in sorted(dist.rglob("*.css")):
+    text = css.read_text(errors="replace")
     refs = re.findall(r"url\(\s*['\"]?([^'\")]+)", text)
     refs += re.findall(r"@import\s+['\"]([^'\"]+)['\"]", text)
+    base = css.parent.relative_to(dist).as_posix()
     for ref in refs:
-        check_ref(ref, f"dist/{css.name}")
-for glue in sorted(dist.glob("opentubex*.js")):
-    text = glue.read_text()
-    for ref in re.findall(r"new URL\(\s*['\"`]([^'\"`]+)['\"`]", text):
-        check_ref(ref, f"dist/{glue.name}")
-    # Static, side-effect, and dynamic imports of local files,
-    # plus relative fetch/worker loads, any quote style.
-    for ref in re.findall(
-            r"\b(?:from|import|fetch|importScripts)\s*\(?\s*"
-            r"['\"`](\.[^'\"`]+)['\"`]", text):
-        check_ref(ref, f"dist/{glue.name}")
-    for ref in re.findall(
-            r"\bnew\s+Worker\s*\(\s*['\"`](\.[^'\"`]+)['\"`]", text):
-        check_ref(ref, f"dist/{glue.name}")
+        check_ref(ref, f"dist/{css.relative_to(dist)}",
+                  "" if base == "." else base)
+# Every shipped script except the vendored Shaka build (checked
+# for presence, size, and version above; its internal strings
+# are not dist references): the wasm-bindgen glue, the player
+# bridge, the service worker, and any snippets/ modules. The
+# parenthesis is required so prose like [fetchFunc, 'fetch']
+# in the bridge cannot scan as a load, and a bare ref is only
+# checked when it names a file (has an extension), so runtime
+# API paths and bare module specifiers are not false alarms.
+for js in sorted(dist.rglob("*.js")):
+    if js.name == "shaka-player.js":
+        continue
+    text = js.read_text(errors="replace")
+    refs = re.findall(
+        r"\bnew\s+(?:URL|Worker)\s*\(\s*['\"`]([^'\"`]+)['\"`]", text)
+    refs += re.findall(
+        r"\b(?:import|fetch|importScripts)\s*\(\s*['\"`]([^'\"`]+)['\"`]",
+        text)
+    refs += re.findall(
+        r"(?:^|[;\n])\s*import\s+['\"`]([^'\"`]+)['\"`]", text)
+    refs += re.findall(r"\bfrom\s+['\"`](\.[^'\"`]+)['\"`]", text)
+    base = js.parent.relative_to(dist).as_posix()
+    for ref in refs:
+        if not ref.startswith((".", "/")) and "." not in ref.rsplit("/", 1)[-1].split("?")[0].split("#")[0]:
+            continue
+        check_ref(ref, f"dist/{js.relative_to(dist)}",
+                  "" if base == "." else base)
 
 if problems:
     print("dist verification FAILED:", file=sys.stderr)

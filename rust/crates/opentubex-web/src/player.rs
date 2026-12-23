@@ -61,6 +61,10 @@
 //! shell's power-save blocker (`power_save_blocker_start`, released
 //! by `power_save_blocker_stop` on pause/stop/any other state),
 //! invoked on transitions only and a no-op on the plain web.
+//! Presentation changes likewise invoke the shell's
+//! `presentation_apply` with `{mode}` (the shell's mode
+//! vocabulary) on transitions only, a no-op on the plain web,
+//! and a shell refusal is logged, never blocking the layout.
 //! On `wasm32` the thin binding at the bottom forwards command JSON to
 //! `window.OpenTubeXBridge.send` and parses event JSON strings from
 //! `window.OpenTubeXBridge.onEvent`; the bridge object must exist
@@ -359,6 +363,52 @@ pub enum PresentationMode {
     Fullscreen,
     PictureInPicture,
     MiniPlayer,
+}
+
+impl PresentationMode {
+    /// The shell's `presentation_apply` mode vocabulary
+    /// (`PresentationMode::parse` in `rust/shell/src/lib.rs`):
+    /// the `defaultViewingMode` spellings, plus `default` and
+    /// `miniplayer`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Theatre => "theatre",
+            Self::FullWindow => "fullwindow",
+            Self::Fullscreen => "fullscreen",
+            Self::PictureInPicture => "pip",
+            Self::MiniPlayer => "miniplayer",
+        }
+    }
+
+    /// Arguments for the shell's `presentation_apply(window,
+    /// state, mode)` command; `window`/`state` are injected by
+    /// Tauri, so only `mode` crosses IPC.
+    pub fn tauri_invoke_args(self) -> Value {
+        json!({ "mode": self.as_str() })
+    }
+}
+
+/// Whether a presentation change invokes the shell, and with
+/// what: only a real transition, never a repeat of the mode
+/// last asked for. `None` is also the plain-web answer once
+/// the caller finds no Tauri core to invoke through.
+pub fn presentation_apply_invoke(
+    applied: PresentationMode,
+    wanted: PresentationMode,
+) -> Option<Value> {
+    (applied != wanted).then(|| wanted.tauri_invoke_args())
+}
+
+/// The message a refused `presentation_apply` carries: the
+/// shell's error string as-is, anything else a plain failure
+/// naming the mode that did not apply natively. The layout
+/// itself already changed; this only reports the native half.
+pub fn presentation_apply_error(mode: PresentationMode, error: &Value) -> String {
+    match error.as_str().filter(|text| !text.is_empty()) {
+        Some(text) => text.to_owned(),
+        None => format!("presentation_apply({}) failed", mode.as_str()),
+    }
 }
 
 /// The `defaultViewingMode` setting, verbatim from Watch.js
@@ -2941,6 +2991,10 @@ pub struct Player {
     /// (`power_save_blocker_start`/`stop`); only transitions of
     /// [`PlayerState::Playing`] invoke, never repeats.
     power_save_held: bool,
+    /// The presentation mode last asked of the shell
+    /// (`presentation_apply`); only transitions invoke, never
+    /// repeats, the same contract as `power_save_held`.
+    presentation_applied: PresentationMode,
 }
 
 impl Default for Player {
@@ -2996,6 +3050,7 @@ impl Default for Player {
             apply_default_theatre_after_load: false,
             start_next_in: None,
             power_save_held: false,
+            presentation_applied: PresentationMode::Default,
         }
     }
 }
@@ -3024,6 +3079,32 @@ impl Player {
         self.power_save_held = wanted;
         #[cfg(target_arch = "wasm32")]
         bridge::power_save(wanted);
+    }
+
+    /// The presentation mode last asked of the shell, as
+    /// invoked; the plain web asks nothing and this still
+    /// tracks the wanted mode, like `power_save_held`.
+    pub fn presentation_applied(&self) -> PresentationMode {
+        self.presentation_applied
+    }
+
+    /// Applies the current presentation mode to the shell
+    /// window (`presentation_apply`): theatre/full-window/
+    /// fullscreen/PiP/miniplayer and the return to default
+    /// all cross on the transition only. On the plain web
+    /// there is no shell and this is a no-op beyond
+    /// remembering the wanted mode; a shell refusal is logged
+    /// by the bridge binding and never rolls the layout back.
+    fn sync_presentation(&mut self) {
+        let Some(args) = presentation_apply_invoke(self.presentation_applied, self.presentation)
+        else {
+            return;
+        };
+        self.presentation_applied = self.presentation;
+        #[cfg(target_arch = "wasm32")]
+        bridge::presentation_apply(self.presentation, &args);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = args;
     }
 
     pub fn current(&self) -> Option<&QueueItem> {
@@ -3672,6 +3753,7 @@ impl Player {
         self.presentation_return = PresentationMode::Default;
         self.start_next_in = None;
         self.apply_default_theatre_after_load = false;
+        self.sync_presentation();
         self.sync_power_save();
         vec![BridgeCommand::Stop]
     }
@@ -4261,6 +4343,7 @@ impl Player {
             }
         }
         self.presentation = mode;
+        self.sync_presentation();
         true
     }
 
@@ -4274,6 +4357,7 @@ impl Player {
             return false;
         }
         self.presentation = self.presentation_return;
+        self.sync_presentation();
         true
     }
 
@@ -5301,8 +5385,8 @@ pub fn skip_segments_url(base: &str, hash_prefix: &str, categories: &[&str]) -> 
 #[cfg(target_arch = "wasm32")]
 pub mod bridge {
     use super::{
-        po_token_from_value, po_token_mint_error, po_token_mint_route, BridgeCommand, BridgeEvent,
-        PoTokenMintRequest, PoTokenMintRoute,
+        po_token_from_value, po_token_mint_error, po_token_mint_route, presentation_apply_error,
+        BridgeCommand, BridgeEvent, PoTokenMintRequest, PoTokenMintRoute, PresentationMode,
     };
     use leptos::web_sys::js_sys::{Function, Object, Reflect, JSON};
     use wasm_bindgen::prelude::*;
@@ -5474,6 +5558,69 @@ pub mod bridge {
             if let Ok(invoke) = invoke.dyn_into::<Function>() {
                 let _ = invoke.call2(&core, &JsValue::from_str(command), &detail(&[]));
             }
+        }
+    }
+
+    /// One fire-and-forget shell command applying a presentation
+    /// mode to the window (`presentation_apply` in the shell).
+    /// No `window.__TAURI__` on the plain web means no invoke at
+    /// all, so the layout stays a renderer-only one there. A
+    /// refusal (unknown mode, a mode mobile does not offer, a
+    /// window call the OS rejected) is logged to the console
+    /// with the shell's own message and dropped: the renderer
+    /// layout already changed and must not block on, or roll
+    /// back for, the native half; the next transition asks
+    /// again.
+    pub fn presentation_apply(mode: PresentationMode, args: &serde_json::Value) {
+        let Some(core) = tauri_core() else {
+            return;
+        };
+        let log = |message: String| {
+            if let Some(window) = leptos::web_sys::window() {
+                let window = JsValue::from(window);
+                if let Ok(console) = Reflect::get(&window, &JsValue::from_str("console")) {
+                    if let Ok(error) = Reflect::get(&console, &JsValue::from_str("error"))
+                        .and_then(|error| error.dyn_into::<Function>())
+                    {
+                        let _ = error.call1(&console, &JsValue::from_str(&message));
+                    }
+                }
+            }
+        };
+        let invoked = JSON::parse(&args.to_string())
+            .map_err(|_| presentation_apply_error(mode, &serde_json::Value::Null))
+            .and_then(|args| {
+                let invoke = Reflect::get(&core, &JsValue::from_str("invoke"))
+                    .ok()
+                    .and_then(|invoke| invoke.dyn_into::<Function>().ok())
+                    .ok_or_else(|| presentation_apply_error(mode, &serde_json::Value::Null))?;
+                invoke
+                    .call2(&core, &JsValue::from_str("presentation_apply"), &args)
+                    .map_err(|error| {
+                        presentation_apply_error(
+                            mode,
+                            &to_json_value(&error).unwrap_or(serde_json::Value::Null),
+                        )
+                    })
+            });
+        match invoked {
+            Ok(promise) => {
+                // Attach the refusal logger; resolution (the
+                // shell's readback) needs no action here.
+                if let Ok(catch) = Reflect::get(&promise, &JsValue::from_str("catch"))
+                    .and_then(|catch| catch.dyn_into::<Function>())
+                {
+                    let on_err = Closure::once_into_js(move |error: JsValue| {
+                        log(presentation_apply_error(
+                            mode,
+                            &to_json_value(&error).unwrap_or(serde_json::Value::Null),
+                        ));
+                        JsValue::UNDEFINED
+                    });
+                    let _ = catch.call1(&promise, &on_err);
+                }
+            }
+            Err(message) => log(message),
         }
     }
 
@@ -8240,6 +8387,87 @@ mod tests {
             assert_eq!(BridgeEvent::from_json(&doc), Some(event.clone()));
             assert_eq!(BridgeEvent::from_json(&event.to_json()), Some(event));
         }
+    }
+
+    #[test]
+    fn presentation_apply_payload_uses_shell_mode_vocabulary() {
+        // Exactly the spellings the shell's parser accepts, and
+        // only `mode` crosses: window/state are Tauri-injected.
+        for (mode, spelling) in [
+            (PresentationMode::Default, "default"),
+            (PresentationMode::Theatre, "theatre"),
+            (PresentationMode::FullWindow, "fullwindow"),
+            (PresentationMode::Fullscreen, "fullscreen"),
+            (PresentationMode::PictureInPicture, "pip"),
+            (PresentationMode::MiniPlayer, "miniplayer"),
+        ] {
+            assert_eq!(mode.as_str(), spelling);
+            assert_eq!(mode.tauri_invoke_args(), json!({ "mode": spelling }));
+        }
+        // A repeat of the applied mode invokes nothing; every
+        // real transition carries the wanted mode.
+        assert_eq!(
+            presentation_apply_invoke(PresentationMode::Theatre, PresentationMode::Theatre),
+            None
+        );
+        assert_eq!(
+            presentation_apply_invoke(PresentationMode::Fullscreen, PresentationMode::Default),
+            Some(json!({ "mode": "default" }))
+        );
+        // The shell's refusal is reported as-is; anything else
+        // still names the mode that did not apply.
+        assert_eq!(
+            presentation_apply_error(
+                PresentationMode::MiniPlayer,
+                &json!("miniplayer is not available on mobile")
+            ),
+            "miniplayer is not available on mobile"
+        );
+        assert_eq!(
+            presentation_apply_error(PresentationMode::Fullscreen, &json!(null)),
+            "presentation_apply(fullscreen) failed"
+        );
+    }
+
+    #[test]
+    fn presentation_apply_follows_transitions_only() {
+        let mut player = Player::new();
+        assert_eq!(player.presentation_applied(), PresentationMode::Default);
+        // Refused toggles (nothing loaded) ask the shell nothing.
+        assert!(!player.toggle_fullscreen());
+        assert_eq!(player.presentation_applied(), PresentationMode::Default);
+
+        player.set_default_viewing_mode("theatre", ViewingPlatform::DesktopWeb);
+        player.apply_default_viewing_mode(true);
+        assert_eq!(player.presentation_applied(), PresentationMode::Theatre);
+        player.load("a", None, 0.0, true);
+        // Full-window, fullscreen, PiP, miniplayer each apply on
+        // entry and the inline return applies on leave, however
+        // the leave arrives (toggle or browser event).
+        assert!(player.toggle_full_window());
+        assert_eq!(player.presentation_applied(), PresentationMode::FullWindow);
+        assert!(player.toggle_fullscreen());
+        assert_eq!(player.presentation_applied(), PresentationMode::Fullscreen);
+        player.apply_event(BridgeEvent::FullscreenChanged { fullscreen: false });
+        assert_eq!(player.presentation_applied(), PresentationMode::Theatre);
+        assert!(player.toggle_picture_in_picture());
+        assert_eq!(
+            player.presentation_applied(),
+            PresentationMode::PictureInPicture
+        );
+        assert!(player.toggle_picture_in_picture());
+        assert_eq!(player.presentation_applied(), PresentationMode::Theatre);
+        assert!(player.set_mini_player(true));
+        assert_eq!(player.presentation_applied(), PresentationMode::MiniPlayer);
+        // Stop leaves the layout natively too, back to default.
+        player.stop();
+        assert_eq!(player.presentation_applied(), PresentationMode::Default);
+        // An armed start-next layout applies on the load that
+        // consumes it, not when armed.
+        assert!(player.arm_start_next_in(PresentationMode::Fullscreen));
+        assert_eq!(player.presentation_applied(), PresentationMode::Default);
+        player.load("b", None, 0.0, true);
+        assert_eq!(player.presentation_applied(), PresentationMode::Fullscreen);
     }
 
     #[test]

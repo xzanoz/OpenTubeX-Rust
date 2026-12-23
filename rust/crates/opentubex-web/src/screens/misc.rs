@@ -14,6 +14,7 @@ use leptos::prelude::*;
 use serde_json::Value;
 
 use crate::i18n::{tr, tr_count, tr_format, ACTIVE_LOCALES};
+use crate::screens::sabr_status::SabrStatusIndicator;
 
 // ---------------------------------------------------------------- helpers
 
@@ -1270,6 +1271,353 @@ pub fn setting_visible(key: &str, defs: &[SettingDef]) -> bool {
     }
 }
 
+/// Proxy setting keys, `ProxySettings.vue`. A change to any of
+/// them reconfigures the shell proxy at once, like Electron's
+/// `enable-proxy` / `disable-proxy` IPC.
+pub const PROXY_SETTING_KEYS: &[&str] = &[
+    "useProxy",
+    "proxyProtocol",
+    "proxyHostname",
+    "proxyPort",
+    "proxyUsername",
+    "proxyPassword",
+];
+
+/// The shell command one proxy change forwards to. The shell
+/// registers `proxy_enable(url)` / `proxy_disable()` in
+/// `rust/shell/src/lib.rs` (the `configure_proxy` helper behind
+/// them is not itself a command); both apply to windows created
+/// after the call only. `clear_credentials_first` runs
+/// `proxy_disable` before the enable: a URL without userinfo
+/// keeps the credentials the shell already stored, so clearing
+/// the username would otherwise leave the old password in
+/// force for new windows.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ProxyShellCommand {
+    Enable {
+        url: String,
+        clear_credentials_first: bool,
+    },
+    Disable,
+}
+
+// The URL can carry the proxy password in its userinfo, so it
+// never reaches a log or a panic message through `Debug`.
+impl std::fmt::Debug for ProxyShellCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Enable {
+                clear_credentials_first,
+                ..
+            } => f
+                .debug_struct("Enable")
+                .field("url", &"<redacted>")
+                .field("clear_credentials_first", clear_credentials_first)
+                .finish(),
+            Self::Disable => write!(f, "Disable"),
+        }
+    }
+}
+
+impl ProxyShellCommand {
+    /// Tauri command name and camelCase argument object.
+    pub fn invoke_args(&self) -> (&'static str, Value) {
+        match self {
+            Self::Enable { url, .. } => ("proxy_enable", serde_json::json!({ "url": url })),
+            Self::Disable => ("proxy_disable", serde_json::json!({})),
+        }
+    }
+}
+
+/// `encodeURIComponent` for proxy credentials, unreserved set
+/// only, matching the shell's own encoder in `tray.rs`.
+fn proxy_percent_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Validates the proxy host field and returns it ready for a
+/// URL authority (IPv6 bracketed). A bare host only: no scheme,
+/// userinfo, port, path, query, or fragment, so a pasted URL
+/// cannot smuggle any of those into the shell command.
+fn proxy_host(raw: &str) -> Result<String, String> {
+    let host = raw.trim();
+    let host = if host.is_empty() { "127.0.0.1" } else { host };
+    let invalid = || "Proxy host must be a hostname or IP address without a path.".to_owned();
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '@'))
+    {
+        return Err(invalid());
+    }
+    // IPv6, bracketed or bare. A zone id (`%eth0`) is refused:
+    // the shell URL parser cannot carry one either.
+    let ipv6 = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .or_else(|| host.contains(':').then_some(host));
+    if let Some(addr) = ipv6 {
+        return addr
+            .parse::<std::net::Ipv6Addr>()
+            .map(|addr| format!("[{addr}]"))
+            .map_err(|_| invalid());
+    }
+    if host.starts_with('[') || host.ends_with(']') {
+        return Err(invalid());
+    }
+    // A dotted quad must be a real one, not `999.1.1.1`.
+    if host.chars().all(|c| c.is_ascii_digit() || c == '.') && host.contains('.') {
+        return host
+            .parse::<std::net::Ipv4Addr>()
+            .map(|addr| addr.to_string())
+            .map_err(|_| invalid());
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    let valid_label = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    };
+    if name.len() > 253 || !name.split('.').all(valid_label) {
+        return Err(invalid());
+    }
+    Ok(host.to_ascii_lowercase())
+}
+
+/// Validates the proxy port field (text or number); empty is
+/// the `9050` default, like the shell's `resolved()`.
+fn proxy_port(defs: &[SettingDef]) -> Result<u16, String> {
+    let invalid = || "Proxy port must be a number from 1 to 65535.".to_owned();
+    match setting_value(defs, "proxyPort") {
+        None => Ok(9050),
+        Some(Value::String(text)) if text.trim().is_empty() => Ok(9050),
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            text.parse::<u16>()
+                .ok()
+                .filter(|port| *port > 0)
+                .ok_or_else(invalid)
+        }
+        Some(value) => value
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0)
+            .ok_or_else(invalid),
+    }
+}
+
+/// The shell command for one accepted Settings change, or
+/// `None` when the key is not a proxy key. Validation mirrors
+/// the shell (`ProxySettings::proxy_url` in `tray.rs`): only
+/// `http` and `socks5` reach the webview proxy, so Electron's
+/// `https` / `socks4` choices are an error here instead of a
+/// silent no-proxy, and the previous shell proxy stays in
+/// force until a valid change replaces it. Missing or empty
+/// fields take the defaults (`socks5`, `127.0.0.1`, `9050`).
+/// Error text never carries the username or password.
+pub fn proxy_shell_command(
+    changed_key: &str,
+    defs: &[SettingDef],
+) -> Option<Result<ProxyShellCommand, String>> {
+    if !PROXY_SETTING_KEYS.contains(&changed_key) {
+        return None;
+    }
+    if !setting_flag(defs, "useProxy", false) {
+        return Some(Ok(ProxyShellCommand::Disable));
+    }
+    let protocol = setting_text(defs, "proxyProtocol", "socks5")
+        .trim()
+        .to_ascii_lowercase();
+    let protocol = if protocol.is_empty() {
+        "socks5".to_owned()
+    } else {
+        protocol
+    };
+    if protocol != "http" && protocol != "socks5" {
+        return Some(Err("The shell proxy supports http and socks5 only; \
+             the change was not applied."
+            .to_owned()));
+    }
+    let host = match proxy_host(setting_text(defs, "proxyHostname", "")) {
+        Ok(host) => host,
+        Err(message) => return Some(Err(message)),
+    };
+    let port = match proxy_port(defs) {
+        Ok(port) => port,
+        Err(message) => return Some(Err(message)),
+    };
+    let username = setting_text(defs, "proxyUsername", "");
+    let password = setting_text(defs, "proxyPassword", "");
+    // Credentials ride in the userinfo because the shell has no
+    // auth-challenge handler to answer with them later; they
+    // go to the shell command only, never to a log or status.
+    let credentials = if username.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{}:{}@",
+            proxy_percent_encode(username),
+            proxy_percent_encode(password)
+        )
+    };
+    Some(Ok(ProxyShellCommand::Enable {
+        url: format!("{protocol}://{credentials}{host}:{port}"),
+        clear_credentials_first: username.is_empty(),
+    }))
+}
+
+/// Sends one proxy command to the shell. On the plain web
+/// there is no shell, so this is a true no-op, validation
+/// error included: the setting is stored and nothing pretends
+/// a proxy was applied. Shell error text is dropped, never
+/// shown, because the shell's invalid-URL error echoes the
+/// URL, credentials included. `generation` drops the chained
+/// enable and the status of a change a newer one superseded.
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_proxy_shell_command(
+    _result: Result<ProxyShellCommand, String>,
+    _generation: StoredValue<u64>,
+    _set_status: WriteSignal<String>,
+) {
+}
+
+#[cfg(target_arch = "wasm32")]
+fn dispatch_proxy_shell_command(
+    result: Result<ProxyShellCommand, String>,
+    generation: StoredValue<u64>,
+    set_status: WriteSignal<String>,
+) {
+    use leptos::web_sys::js_sys::{Function, Reflect, JSON};
+    use wasm_bindgen::{JsCast, JsValue};
+
+    fn get(object: &JsValue, name: &str) -> Option<JsValue> {
+        Reflect::get(object, &JsValue::from_str(name))
+            .ok()
+            .filter(|value| !value.is_undefined() && !value.is_null())
+    }
+
+    // `window.__TAURI__.core` when the shell injected it; its
+    // absence is the plain web build.
+    let Some(core) = leptos::web_sys::window()
+        .map(JsValue::from)
+        .and_then(|window| get(&window, "__TAURI__"))
+        .and_then(|tauri| get(&tauri, "core"))
+        .filter(|core| get(core, "invoke").is_some())
+    else {
+        return;
+    };
+
+    let mine = generation.try_with_value(|value| *value).unwrap_or(0) + 1;
+    generation.set_value(mine);
+    let current = move || generation.try_with_value(|value| *value) == Some(mine);
+    let report = move |ok: bool, applied: &'static str| {
+        if current() {
+            let _ = set_status.try_set(if ok {
+                applied.to_owned()
+            } else {
+                "The shell rejected the proxy settings; they were not applied.".to_owned()
+            });
+        }
+    };
+
+    fn invoke(core: &JsValue, command: &'static str, args: Value, done: Box<dyn FnOnce(bool)>) {
+        let promise = JSON::parse(&args.to_string()).ok().and_then(|args| {
+            let function = get(core, "invoke")?.dyn_into::<Function>().ok()?;
+            function
+                .call2(core, &JsValue::from_str(command), &args)
+                .ok()
+        });
+        let Some(promise) = promise else {
+            done(false);
+            return;
+        };
+        let Some(then) = get(&promise, "then").and_then(|value| value.dyn_into::<Function>().ok())
+        else {
+            done(false);
+            return;
+        };
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));
+        let ok_shared = shared.clone();
+        let ok = wasm_bindgen::closure::Closure::once_into_js(move |_: JsValue| {
+            if let Some(done) = ok_shared.borrow_mut().take() {
+                done(true);
+            }
+            JsValue::UNDEFINED
+        });
+        let err = wasm_bindgen::closure::Closure::once_into_js(move |_: JsValue| {
+            if let Some(done) = shared.borrow_mut().take() {
+                done(false);
+            }
+            JsValue::UNDEFINED
+        });
+        let _ = then.call2(&promise, &ok, &err);
+    }
+
+    match result {
+        Err(message) => {
+            let _ = set_status.try_set(message);
+        }
+        Ok(ProxyShellCommand::Disable) => {
+            let (command, args) = ProxyShellCommand::Disable.invoke_args();
+            invoke(
+                &core,
+                command,
+                args,
+                Box::new(move |ok| report(ok, "Proxy off for new windows.")),
+            );
+        }
+        Ok(command @ ProxyShellCommand::Enable { .. }) => {
+            let clear_first = matches!(
+                command,
+                ProxyShellCommand::Enable {
+                    clear_credentials_first: true,
+                    ..
+                }
+            );
+            let (name, args) = command.invoke_args();
+            let enable = move |core: &JsValue| {
+                invoke(
+                    core,
+                    name,
+                    args,
+                    Box::new(move |ok| report(ok, "Proxy saved; it applies to new windows.")),
+                );
+            };
+            if clear_first {
+                let core = core.clone();
+                invoke(
+                    &core.clone(),
+                    "proxy_disable",
+                    serde_json::json!({}),
+                    Box::new(move |ok| {
+                        if !ok {
+                            report(false, "");
+                        } else if current() {
+                            enable(&core);
+                        }
+                    }),
+                );
+            } else {
+                enable(&core);
+            }
+        }
+    }
+}
+
 /// Settings that never leave the device, `NON_TRANSFERABLE_SETTINGS`
 /// in `src/settingTraits.js` (secrets included).
 const NON_TRANSFERABLE_SETTINGS: &[&str] = &[
@@ -2199,10 +2547,71 @@ pub fn Settings(
             defs.push(def);
         }
     }
+    // Proxy rows live in Advanced like `ProxySettings.vue`,
+    // even when the shell handed them over in the general
+    // panel, and exist with their defaults when the shell only
+    // supplied stored values it knew about.
+    for (key, label, kind, value) in [
+        (
+            "useProxy",
+            "Enable Tor / Proxy",
+            SettingKind::Toggle,
+            Value::Bool(false),
+        ),
+        (
+            "proxyProtocol",
+            "Proxy Protocol",
+            SettingKind::Text,
+            Value::String("socks5".to_owned()),
+        ),
+        (
+            "proxyHostname",
+            "Proxy Host",
+            SettingKind::Text,
+            Value::String("127.0.0.1".to_owned()),
+        ),
+        (
+            "proxyPort",
+            "Proxy Port Number",
+            SettingKind::Text,
+            Value::String("9050".to_owned()),
+        ),
+        (
+            "proxyUsername",
+            "Proxy Username",
+            SettingKind::Text,
+            Value::String(String::new()),
+        ),
+        (
+            "proxyPassword",
+            "Proxy Password",
+            SettingKind::Text,
+            Value::String(String::new()),
+        ),
+    ] {
+        match defs.iter_mut().find(|def| def.key == key) {
+            Some(def) => {
+                def.panel = "advanced".to_owned();
+                if def.label.is_empty() || def.label == def.key {
+                    def.label = label.to_owned();
+                }
+            }
+            None => defs.push(SettingDef {
+                key: key.to_owned(),
+                label: label.to_owned(),
+                panel: "advanced".to_owned(),
+                description: String::new(),
+                kind,
+                value,
+            }),
+        }
+    }
     enrich_setting_defs(&mut defs);
     let (defs, set_defs) = signal(defs);
     let (import_text, set_import_text) = signal(String::new());
     let (data_status, set_data_status) = signal(String::new());
+    let (proxy_status, set_proxy_status) = signal(String::new());
+    let proxy_generation = StoredValue::new(0_u64);
     let (pairing_code, set_pairing_code) = signal(String::new());
     let (pairing_status, set_pairing_status) = signal(String::new());
     let (theme_status, set_theme_status) = signal(String::new());
@@ -2242,8 +2651,15 @@ pub fn Settings(
         let stored = accepted.is_some();
         if let Some(value) = accepted {
             let change = theme_change(&key, &value);
+            // A proxy change reconfigures the shell at once,
+            // from the full stored set, like `ProxySettings.vue`
+            // sending `protocol://hostname:port` on every edit.
+            let proxy = proxy_shell_command(&key, &defs.get_untracked());
             if let Some(on_change) = on_change {
                 on_change.run((key, value));
+            }
+            if let Some(proxy) = proxy {
+                dispatch_proxy_shell_command(proxy, proxy_generation, set_proxy_status);
             }
             if let Some(change) = change {
                 applied_theme.set(Some(change.clone()));
@@ -2287,6 +2703,15 @@ pub fn Settings(
                     })
                     .collect_view()}
             </nav>
+            {move || {
+                (!proxy_status.get().is_empty()).then(|| {
+                    view! {
+                        <p class="setting-status" role="status">
+                            {proxy_status.get()}
+                        </p>
+                    }
+                })
+            }}
             <div class="settings-rows">
                 {move || {
                     let all = defs.get();
@@ -3125,9 +3550,16 @@ pub fn Settings(
                                         other => other.to_string(),
                                     };
                                     let aria = def.label.clone();
+                                    // The proxy password is a secret,
+                                    // not a plain text row.
+                                    let input_type = if def.key == "proxyPassword" {
+                                        "password"
+                                    } else {
+                                        "text"
+                                    };
                                     view! {
                                         <input
-                                            type="text"
+                                            type=input_type
                                             aria-label=aria
                                             prop:value=current
                                             on:change=move |ev| {
@@ -4120,6 +4552,7 @@ pub fn WatchShell(
                             )}
                         </span>
                         <span class="player-status" role="status">{status}</span>
+                        <SabrStatusIndicator session=state.sabr_session.clone() />
                         {prompt.map(|category| {
                             view! {
                                 <button
@@ -4471,6 +4904,130 @@ mod tests {
                 "advanced"
             ]
         );
+    }
+
+    fn proxy_defs(pairs: &[(&str, Value)]) -> Vec<SettingDef> {
+        pairs
+            .iter()
+            .map(|(key, value)| SettingDef {
+                key: (*key).to_owned(),
+                label: (*key).to_owned(),
+                panel: "advanced".to_owned(),
+                description: String::new(),
+                kind: SettingKind::Text,
+                value: value.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn proxy_change_builds_shell_command() {
+        // Not a proxy key, and proxy off, whatever else is stored.
+        assert_eq!(proxy_shell_command("autoplay", &[]), None);
+        let off = proxy_defs(&[
+            ("useProxy", json!(false)),
+            ("proxyHostname", json!("bad/host")),
+        ]);
+        let command = proxy_shell_command("useProxy", &off).unwrap().unwrap();
+        assert_eq!(command, ProxyShellCommand::Disable);
+        assert_eq!(command.invoke_args(), ("proxy_disable", json!({})));
+
+        // Defaults fill missing fields; no username means the
+        // stored shell credentials are cleared first.
+        let on = proxy_defs(&[("useProxy", json!(true))]);
+        let command = proxy_shell_command("proxyPort", &on).unwrap().unwrap();
+        assert_eq!(
+            command,
+            ProxyShellCommand::Enable {
+                url: "socks5://127.0.0.1:9050".to_owned(),
+                clear_credentials_first: true,
+            }
+        );
+        assert_eq!(
+            command.invoke_args(),
+            ("proxy_enable", json!({ "url": "socks5://127.0.0.1:9050" }))
+        );
+
+        // Credentials percent-encode into the userinfo and
+        // never reach `Debug`.
+        let with_creds = proxy_defs(&[
+            ("useProxy", json!(true)),
+            ("proxyProtocol", json!("HTTP")),
+            ("proxyHostname", json!("Proxy.Example")),
+            ("proxyPort", json!(3128)),
+            ("proxyUsername", json!("user name")),
+            ("proxyPassword", json!("p@ss:word")),
+        ]);
+        let command = proxy_shell_command("proxyPassword", &with_creds)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            command.invoke_args().1,
+            json!({ "url": "http://user%20name:p%40ss%3Aword@proxy.example:3128" })
+        );
+        let debug = format!("{command:?}");
+        assert!(!debug.contains("user"), "{debug}");
+        assert!(!debug.contains("p@ss"), "{debug}");
+
+        // Clearing the username drops the password from the URL
+        // and clears the shell's stored credentials first.
+        let cleared = proxy_defs(&[
+            ("useProxy", json!(true)),
+            ("proxyUsername", json!("")),
+            ("proxyPassword", json!("leftover")),
+        ]);
+        let command = proxy_shell_command("proxyUsername", &cleared)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            command,
+            ProxyShellCommand::Enable {
+                url: "socks5://127.0.0.1:9050".to_owned(),
+                clear_credentials_first: true,
+            }
+        );
+
+        // IPv6 hosts bracket for the authority.
+        for host in ["::1", "[2001:DB8::1]"] {
+            let defs = proxy_defs(&[("useProxy", json!(true)), ("proxyHostname", json!(host))]);
+            let command = proxy_shell_command("proxyHostname", &defs)
+                .unwrap()
+                .unwrap();
+            let url = command.invoke_args().1["url"].as_str().unwrap().to_owned();
+            assert!(url.starts_with("socks5://["), "{url}");
+            assert!(url.ends_with("]:9050"), "{url}");
+        }
+    }
+
+    #[test]
+    fn proxy_change_rejects_unsupported_and_malformed() {
+        for (key, value) in [
+            ("proxyProtocol", json!("https")),
+            ("proxyProtocol", json!("socks4")),
+            ("proxyHostname", json!("example.com/path")),
+            ("proxyHostname", json!("example.com?query")),
+            ("proxyHostname", json!("example.com#fragment")),
+            ("proxyHostname", json!("user@example.com")),
+            ("proxyHostname", json!("http://example.com")),
+            ("proxyHostname", json!("example.com:8080")),
+            ("proxyHostname", json!("999.1.1.1")),
+            ("proxyHostname", json!("bad host")),
+            ("proxyPort", json!("0")),
+            ("proxyPort", json!("65536")),
+            ("proxyPort", json!("-1")),
+            ("proxyPort", json!("80x")),
+            ("proxyPort", json!(0)),
+        ] {
+            let defs = proxy_defs(&[
+                ("useProxy", json!(true)),
+                ("proxyUsername", json!("someone")),
+                ("proxyPassword", json!("secret-value")),
+                (key, value),
+            ]);
+            let error = proxy_shell_command(key, &defs).unwrap().unwrap_err();
+            assert!(!error.contains("someone"), "{key}: {error}");
+            assert!(!error.contains("secret-value"), "{key}: {error}");
+        }
     }
 
     #[test]

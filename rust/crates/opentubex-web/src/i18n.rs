@@ -885,7 +885,7 @@ Wrapped: 'first part
                 .unwrap_or_else(|e| panic!("read {code}.yaml: {e}"))
         };
         let en = Locale::from_yaml("en-US", &read("en-US"));
-        assert_eq!(en.messages.len(), 4718);
+        assert_eq!(en.messages.len(), 4727);
         assert_eq!(
             en.get("Global.Counts.View Count"),
             Some("1 view | {count} views")

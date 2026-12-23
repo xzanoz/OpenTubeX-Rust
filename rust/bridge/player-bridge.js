@@ -1362,11 +1362,20 @@ export function createSabrSchemePlugin(sabrData, {
       if (result == null) {
         throw sabrUnsupported(`SABR segment request for ${uri} returned nothing`)
       }
+      // Cleanup can land after the host answered but before this
+      // continuation runs: the scheme is unregistered, so neither
+      // the segment nor its session events may still be delivered.
+      if (cleanedUp) {
+        throw bridgeFail('player/operation-failed',
+          'SABR scheme plugin already cleaned up')
+      }
       if (segmentRequest) {
         return {
           uri: result.uri ?? uri,
           originalUri: uri,
-          data: await segmentDataBuffer(result, uri),
+          // arrayBuffer() can hang after the host answered; cleanup
+          // abort must still cancel the delivery.
+          data: await Promise.race([segmentDataBuffer(result, uri), aborted]),
           headers: result.headers ?? {},
           timeMs: result.timeMs ?? (Date.now() - startedAt),
           fromCache: false

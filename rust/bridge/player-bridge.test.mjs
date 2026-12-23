@@ -1631,6 +1631,32 @@ test('loadSabr attestation events, dedupe, cleanup aborts in-flight', async () =
   })
   assert.deepEqual(
     [...new Uint8Array((await noisy(uri(1), {}, 1).promise).data)], [4])
+
+  // Cleanup landing after the host answered but before the plugin
+  // continuation runs: no segment, no session event for the dead
+  // scheme.
+  const lateEvents = []
+  const late = createSabrSchemePlugin(sabrData, {
+    onSabrEvent: (type, detail) => lateEvents.push([type, detail]),
+    umpRequest: async () => new Uint8Array([
+      ...protection(2, 1),
+      ...umpSegment(1, format, { sequence: 1, data: [5] })
+    ])
+  })
+  const latePending = late(uri(1), {}, 1)
+  late.cleanup()
+  await rejectsWithCode(latePending.promise, 'player/operation-failed')
+  assert.deepEqual(lateEvents, [])
+
+  // Cleanup while a segmentRequest result's arrayBuffer() hangs
+  // still cancels the delivery.
+  const buffering = createSabrSchemePlugin(sabrData, {
+    segmentRequest: async () => ({ arrayBuffer: () => new Promise(() => {}) })
+  })
+  const bufferingPending = buffering(uri(1), {}, 1)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  buffering.cleanup()
+  await rejectsWithCode(bufferingPending.promise, 'player/operation-failed')
 })
 
 test('emitEvent: type cannot be overridden by detail', () => {

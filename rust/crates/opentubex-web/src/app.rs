@@ -2511,6 +2511,167 @@ pub fn autoplay_host_config(data: &AppData) -> AutoplayHostConfig {
     }
 }
 
+/// The PO-token mint request for one watch page, or `None` when
+/// playback is not SABR or the watch document lacks the data a
+/// mint needs. SABR is active when the document's
+/// `playbackRoute` says `sabr` (the Innertube classification in
+/// `data::innertube_player_document`); a document without that
+/// field counts as SABR only with a `serverAbrStreamingUrl` or a
+/// populated `sabrData`. The mint fields ride on the document
+/// under the bridge's names (`context`, `initialAttestationData`,
+/// `ytConfig`, `bgutilsUrls`); `context` falls back to the
+/// Innertube session the settings carrier holds, and each
+/// `bgutilsUrls` key falls back to the settings carrier, then to
+/// the host shell's `window.OpenTubeXHost.bgutilsUrls` injection,
+/// like the bridge's own per-key fallback. Without attestation
+/// data or a yt config there is nothing honest to mint from, so
+/// the request stays `None` and mint decisions stay stored in
+/// `WatchShell` while reloads still go out. The reason is a
+/// placeholder: the SABR session replaces it with its own when
+/// it decides a mint (`PoTokenMintRequest::with_reason`).
+pub fn sabr_mint_request(
+    data: &AppData,
+    doc: Option<&Value>,
+    video_id: &str,
+) -> Option<crate::player::PoTokenMintRequest> {
+    sabr_mint_request_from(data, doc, video_id, host_bgutils_urls().as_ref())
+}
+
+/// `window.OpenTubeXHost.bgutilsUrls` as JSON, when the host
+/// shell injected it; `None` on the plain web and off wasm.
+fn host_bgutils_urls() -> Option<Value> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsValue;
+        let window = leptos::web_sys::window().map(JsValue::from)?;
+        let host = promise::get(&window, "OpenTubeXHost")?;
+        let urls = promise::get(&host, "bgutilsUrls")?;
+        promise::to_json(&urls).ok().filter(Value::is_object)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    None
+}
+
+fn sabr_mint_request_from(
+    data: &AppData,
+    doc: Option<&Value>,
+    video_id: &str,
+    host_bgutils: Option<&Value>,
+) -> Option<crate::player::PoTokenMintRequest> {
+    use crate::player::{BgutilsUrls, PoTokenMintRequest, SabrMintReason};
+
+    let doc = doc?;
+    let text = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let sabr_active = match text(doc.get("playbackRoute")) {
+        Some(route) => route == "sabr",
+        None => {
+            text(doc.get("serverAbrStreamingUrl")).is_some()
+                || text(
+                    doc.get("streamingData")
+                        .and_then(|data| data.get("serverAbrStreamingUrl")),
+                )
+                .is_some()
+                || doc
+                    .get("sabrData")
+                    .is_some_and(|data| data.is_object() && !data.as_object().unwrap().is_empty())
+        }
+    };
+    if !sabr_active {
+        return None;
+    }
+    let bgutils_sources = [
+        doc.get("bgutilsUrls"),
+        data.setting("bgutilsUrls"),
+        host_bgutils,
+    ];
+    let bgutils_key = |key: &str| {
+        bgutils_sources
+            .iter()
+            .find_map(|source| text(source.and_then(|source| source.get(key))))
+    };
+    let bgutils_urls = BgutilsUrls::new(
+        &bgutils_key("botguard")?,
+        &bgutils_key("utils")?,
+        &bgutils_key("webpo")?,
+    )?;
+    let context = doc
+        .get("context")
+        .filter(|context| context.is_object())
+        .cloned()
+        .or_else(|| {
+            let session = innertube_context_from_settings(data)?;
+            let mut client = json!({
+                "clientName": session.client_name,
+                "clientVersion": session.client_version,
+                "hl": session.hl,
+                "gl": session.gl,
+            });
+            if let Some(visitor) = session.visitor_data {
+                client["visitorData"] = json!(visitor);
+            }
+            Some(json!({ "client": client }))
+        })?;
+    let video_id = if video_id.trim().is_empty() {
+        text(doc.get("videoId"))?
+    } else {
+        video_id.to_owned()
+    };
+    PoTokenMintRequest::new(
+        &video_id,
+        bgutils_urls,
+        context,
+        doc.get("initialAttestationData")?.clone(),
+        doc.get("ytConfig")?.clone(),
+        SabrMintReason::AttestationPending,
+    )
+}
+
+/// The ready watch page's `WatchShell`, with the SABR mint
+/// request when one was built. The prop is
+/// `#[prop(optional)] Option<PoTokenMintRequest>`, whose setter
+/// takes the inner request, so a runtime `Option` branches here
+/// instead of crossing as a value; omitting the prop is the
+/// `None` the loading/error shells rely on.
+fn watch_shell_with_sabr(
+    info: WatchInfo,
+    queue: Vec<VideoRow>,
+    autoplay: AutoplayHostConfig,
+    sabr_request: Option<crate::player::PoTokenMintRequest>,
+    on_queue_open: Callback<VideoRow>,
+) -> impl IntoView {
+    match sabr_request {
+        Some(request) => view! {
+            <WatchShell
+                info=info
+                queue=queue
+                autoplay_next=autoplay.autoplay_next
+                autoplay_interval_secs=autoplay.interval_secs
+                sabr_mint_request=request
+                on_player_bridge=player_bridge_callback()
+                on_queue_open=on_queue_open
+            />
+        }
+        .into_any(),
+        None => view! {
+            <WatchShell
+                info=info
+                queue=queue
+                autoplay_next=autoplay.autoplay_next
+                autoplay_interval_secs=autoplay.interval_secs
+                on_player_bridge=player_bridge_callback()
+                on_queue_open=on_queue_open
+            />
+        }
+        .into_any(),
+    }
+}
+
 /// One external-screen bridge command as the bridge host takes
 /// it. `loadExternal` becomes `mountExternal` against the
 /// screen's own `#player-bridge` container: the bridge host
@@ -6415,18 +6576,19 @@ fn render_destination(
                                 );
                             });
                         let autoplay = autoplay_host_config(&snapshot);
+                        let sabr_request =
+                            sabr_mint_request(&snapshot, Some(&page.doc), &info.video_id);
                         view! {
                             <div>
-                                <WatchShell
-                                    info=info
-                                    queue=queue
-                                    autoplay_next=autoplay.autoplay_next
-                                    autoplay_interval_secs=autoplay.interval_secs
-                                    on_player_bridge=player_bridge_callback()
-                                    on_queue_open=Callback::new(move |item: VideoRow| {
+                                {watch_shell_with_sabr(
+                                    info,
+                                    queue,
+                                    autoplay,
+                                    sabr_request,
+                                    Callback::new(move |item: VideoRow| {
                                         go.run(Route::Watch { id: item.video_id });
-                                    })
-                                />
+                                    }),
+                                )}
                                 {move || {
                                     let states = cast_states.get();
                                     (!states.is_empty()).then(|| {
@@ -7158,6 +7320,70 @@ mod tests {
         data.settings
             .insert("defaultInterval".into(), json!("soon"));
         assert_eq!(autoplay_host_config(&data).interval_secs, 5.0);
+    }
+
+    #[test]
+    fn sabr_mint_request_only_for_sabr_with_mint_data() {
+        let urls = json!({
+            "botguard": "https://example.invalid/botguard.js",
+            "utils": "https://example.invalid/utils.js",
+            "webpo": "https://example.invalid/webpo.js",
+        });
+        let doc = json!({
+            "videoId": "v1",
+            "playbackRoute": "sabr",
+            "serverAbrStreamingUrl": "https://example.invalid/sabr",
+            "initialAttestationData": { "R": { "bgChallenge": {} } },
+            "ytConfig": { "EVENT_ID": "e1" },
+        });
+        // bgutilsUrls split across the settings carrier and the
+        // host injection fill in per key; context falls back to
+        // the settings Innertube session.
+        let mut data = AppData::default();
+        data.settings.insert(
+            "bgutilsUrls".into(),
+            json!({ "botguard": "https://example.invalid/botguard.js" }),
+        );
+        let host = json!({
+            "utils": "https://example.invalid/utils.js",
+            "webpo": "https://example.invalid/webpo.js",
+        });
+        let request = sabr_mint_request_from(&data, Some(&doc), "v1", Some(&host))
+            .expect("SABR doc with mint data builds a request");
+        assert_eq!(request.video_id, "v1");
+        assert_eq!(request.bgutils_urls.botguard, urls["botguard"]);
+        assert_eq!(request.bgutils_urls.utils, urls["utils"]);
+        assert_eq!(request.bgutils_urls.webpo, urls["webpo"]);
+        assert_eq!(request.context["client"]["clientName"], "WEB");
+        assert_eq!(request.yt_config["EVENT_ID"], "e1");
+
+        // Not SABR, no document, and missing mint data all stay
+        // None, however complete the rest is.
+        let mut direct = doc.clone();
+        direct["playbackRoute"] = json!("direct");
+        direct["bgutilsUrls"] = urls.clone();
+        assert!(sabr_mint_request_from(&data, Some(&direct), "v1", Some(&host)).is_none());
+        assert!(sabr_mint_request_from(&data, None, "v1", Some(&host)).is_none());
+        let mut bare = doc.clone();
+        bare.as_object_mut()
+            .unwrap()
+            .remove("initialAttestationData");
+        bare["bgutilsUrls"] = urls.clone();
+        assert!(sabr_mint_request_from(&data, Some(&bare), "v1", None).is_none());
+        assert!(sabr_mint_request_from(&AppData::default(), Some(&doc), "v1", None).is_none());
+
+        // Without a playbackRoute, a SABR URL alone marks the
+        // session active; an empty sabrData does not.
+        let mut unrouted = doc.clone();
+        unrouted.as_object_mut().unwrap().remove("playbackRoute");
+        unrouted["bgutilsUrls"] = urls;
+        assert!(sabr_mint_request_from(&data, Some(&unrouted), "", None).is_some());
+        unrouted
+            .as_object_mut()
+            .unwrap()
+            .remove("serverAbrStreamingUrl");
+        unrouted["sabrData"] = json!({});
+        assert!(sabr_mint_request_from(&data, Some(&unrouted), "v1", None).is_none());
     }
 
     #[test]

@@ -217,7 +217,13 @@ jobs:
           - os: macos-latest
             bundles: app,dmg
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # Above the sum of the step timeouts below (105 with the
+    # Linux apt step): actions/cache only saves in a post step
+    # on success, so a job timeout below that sum kills a
+    # cold-cache macOS run before its cache is saved and every
+    # retry starts cold and dies the same way. The per-step
+    # timeouts are the hang guard; this only bounds the total.
+    timeout-minutes: 110
     env:
       # Steps with working-directory rust/shell would otherwise pick
       # rust/rust-toolchain.toml (1.85); shell deps need newer rustc.
@@ -371,6 +377,15 @@ jobs:
           path: rust/shell/target/release/bundle
           if-no-files-found: error
           retention-days: 7
+      # The cargo cache above saves rust/shell/target in a post
+      # step after all steps; the installers were just uploaded
+      # and the bundle step deletes any restored bundle before
+      # rebuilding, so caching them only bloats the cache and
+      # evicts the registry/target entries that matter.
+      - name: Drop bundle installers before cache save
+        if: always()
+        shell: bash
+        run: rm -rf rust/shell/target/release/bundle
 
   # Mobile: generate the Tauri Android/iOS projects in CI
   # (gen/android, gen/apple are not committed) and build unsigned
@@ -439,12 +454,15 @@ jobs:
     # Job timeout bounds execution only, not queue time (the
     # concurrency group above handles that); the per-step
     # timeouts below fail a hung step early instead of holding
-    # the runner for the whole job budget. Caches keep the
-    # common case far under these numbers: cargo registry and
-    # shell target keyed on the shell lockfile, Gradle caches
-    # keyed loosely because gen/android is generated in-job and
-    # has no committed wrapper files to hash yet.
-    timeout-minutes: 50
+    # the runner for the whole job budget. It stays above the
+    # step-timeout sum (70) for the same cache reason as the
+    # shell job: a cold run killed by the job timeout never
+    # saves its cache. Caches keep the common case far under
+    # these numbers: cargo registry and shell target keyed on
+    # the shell lockfile, Gradle caches keyed loosely because
+    # gen/android is generated in-job and has no committed
+    # wrapper files to hash yet.
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
@@ -589,8 +607,11 @@ jobs:
     # per-step timeouts below release the runner sooner when a
     # single step hangs, and the cargo cache (registry plus
     # shell target, keyed on the shell lockfile) keeps the
-    # common case well under the budget.
-    timeout-minutes: 40
+    # common case well under the budget. Above the step-timeout
+    # sum (60) so a cold-cache run can finish and save its
+    # cache instead of being killed and retrying cold forever
+    # (see the shell job timeout).
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable

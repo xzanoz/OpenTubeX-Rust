@@ -305,6 +305,11 @@ impl UreqTransport {
         let config = ureq::Agent::config_builder()
             // fetch semantics: error statuses are responses.
             .http_status_as_error(false)
+            // ureq reads a proxy from the environment by default;
+            // the module contract above is that none is used, and
+            // a SABR body carrying the PO token must never be
+            // routed through an environment-named proxy.
+            .proxy(None)
             .timeout_resolve(Some(RESOLVE_TIMEOUT))
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .build();
@@ -331,28 +336,34 @@ impl UreqTransport {
             builder = builder.header(*name, *value);
         }
         // SABR bodies carry the PO token: never follow an HTTP
-        // redirect past the caller's URL allowlist.
+        // redirect past the caller's URL allowlist, and send no
+        // automatic User-Agent beyond the caller's header allowlist
+        // (an empty value disables ureq's auto header).
         let builder = builder
             .config()
             .timeout_global(timeout)
             .max_redirects(0)
+            .user_agent("")
             .build();
-        let mut response = builder
-            .send(body)
-            .map_err(|error| match map_ureq_error(error) {
+        let mut response = builder.send(body).map_err(|error| {
+            match map_ureq_error(error) {
                 Error::Timeout => crate::sabr::Error::Timeout,
                 Error::Http { status, .. } => crate::sabr::Error::Http { status },
-                other => crate::sabr::Error::Network(other.to_string()),
-            })?;
+                // ureq error text can embed the request URI (whose
+                // query is session material) or a proxy URI; the
+                // SABR error carries no such detail.
+                _ => crate::sabr::Error::Network("network error".to_owned()),
+            }
+        })?;
         let status = response.status().as_u16();
         use std::io::Read as _;
         let mut bytes = Vec::new();
         response
             .body_mut()
             .as_reader()
-            .take(cap as u64 + 1)
+            .take((cap as u64).saturating_add(1))
             .read_to_end(&mut bytes)
-            .map_err(|error| crate::sabr::Error::Network(error.to_string()))?;
+            .map_err(|_| crate::sabr::Error::Network("network error".to_owned()))?;
         if bytes.len() > cap {
             return Err(crate::sabr::Error::TooLarge);
         }
@@ -440,8 +451,11 @@ fn map_ureq_error(error: ureq::Error) -> Error {
             status,
             body: String::new(),
         },
-        // BadUri echoes the URL, which can carry credentials.
+        // BadUri echoes the URL, which can carry credentials; the
+        // proxy and https-only errors embed URIs the same way.
         ureq::Error::BadUri(_) => Error::Network("bad URI".to_owned()),
+        ureq::Error::RequireHttpsOnly(_) => Error::Network("https only".to_owned()),
+        ureq::Error::ConnectProxyFailed(_) => Error::Network("proxy connection failed".to_owned()),
         other => Error::Network(other.to_string()),
     }
 }
@@ -772,6 +786,69 @@ mod tests {
         assert_eq!(timeouts.resolve, Some(RESOLVE_TIMEOUT));
         assert_eq!(timeouts.connect, Some(CONNECT_TIMEOUT));
         assert!(!RESOLVE_TIMEOUT.is_zero() && !CONNECT_TIMEOUT.is_zero());
+    }
+
+    #[test]
+    fn ureq_agent_reads_no_proxy_from_the_environment() {
+        // ureq's default config picks a proxy up from the
+        // environment; this transport's contract is that none is
+        // used, so a SABR body never routes through one.
+        let transport = UreqTransport::new();
+        assert!(transport.agent.config().proxy().is_none());
+    }
+
+    #[test]
+    fn post_bytes_capped_refuses_redirect_and_over_cap_body() {
+        let transport = UreqTransport::new();
+        // A redirect is returned as the response, never followed
+        // past the caller's allowlist: following this one would
+        // fail to connect instead of answering 302.
+        let (url, server) =
+            serve_once_headed("302 Found", "Location: http://127.0.0.1:1/evil\r\n", "");
+        let response = transport
+            .post_bytes_capped(
+                &format!("{url}/videoplayback?cpn=secret"),
+                &crate::sabr::SABR_HEADERS,
+                b"protobuf",
+                Some(Duration::from_secs(5)),
+                1024,
+            )
+            .unwrap();
+        assert_eq!(response.status, 302);
+        let raw = server.join().unwrap().to_ascii_lowercase();
+        // Exactly the caller's headers: no automatic User-Agent,
+        // no Cookie.
+        assert!(!raw.contains("user-agent:"), "{raw}");
+        assert!(!raw.contains("cookie:"), "{raw}");
+        assert!(raw.contains("accept-encoding: identity"), "{raw}");
+        assert!(raw.contains("accept: application/vnd.yt-ump"), "{raw}");
+
+        // Exactly at the cap passes; one byte over is TooLarge.
+        let (url, server) = serve_once("200 OK", "abcd");
+        let response = transport
+            .post_bytes_capped(&url, &[], b"", Some(Duration::from_secs(5)), 4)
+            .unwrap();
+        assert_eq!(response.body, b"abcd");
+        server.join().unwrap();
+        let (url, server) = serve_once("200 OK", "abcde");
+        assert_eq!(
+            transport.post_bytes_capped(&url, &[], b"", Some(Duration::from_secs(5)), 4),
+            Err(crate::sabr::Error::TooLarge)
+        );
+        server.join().unwrap();
+
+        // A transport failure carries no URI detail.
+        let error = transport
+            .post_bytes_capped(
+                "http://127.0.0.1:1/videoplayback?cpn=secret",
+                &[],
+                b"",
+                Some(Duration::from_secs(5)),
+                4,
+            )
+            .unwrap_err();
+        assert!(!error.to_string().contains("secret"), "{error}");
+        assert!(!error.to_string().contains("127.0.0.1"), "{error}");
     }
 
     #[test]

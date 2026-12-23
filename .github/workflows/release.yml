@@ -98,6 +98,10 @@ jobs:
           os: windows-latest
 
     runs-on: ${{ matrix.os }}
+    # Bound execution (default is 360): the macOS legs queue for
+    # scarce runners, and a hung build must not hold one for 6h.
+    # timeout-minutes does not bound queue time.
+    timeout-minutes: 120
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

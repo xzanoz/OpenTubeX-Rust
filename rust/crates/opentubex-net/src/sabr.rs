@@ -82,6 +82,23 @@ use crate::innertube::{Format, SabrFormatRanges};
 /// maximum: one response supplies one requested segment.
 pub const MAX_SABR_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 
+/// Longest session/redirect URL accepted. Real `serverAbrStreamingUrl`
+/// values are a few hundred bytes; the cap only stops a hostile or
+/// broken bridge/server from making the client store, copy, and POST
+/// to an unbounded string.
+const MAX_SABR_URL_BYTES: usize = 8 * 1024;
+
+/// Stored non-media entries per response (context events, cuepoints,
+/// unknown part types). A 128 MiB body of two-byte unknown parts
+/// would otherwise expand into tens of millions of stored entries;
+/// real responses carry a handful of each.
+const MAX_UMP_METADATA_ENTRIES: usize = 4096;
+
+/// Copied non-media payload bytes per response (context values,
+/// cuepoints, live metadata, playback cookie). Each is echoed or
+/// handed to the caller, so none may ride the full media budget.
+const MAX_UMP_METADATA_BYTES: usize = 1024 * 1024;
+
 /// The only headers a SABR POST carries (`SabrSchemePlugin.js`
 /// request init). Anonymous by construction: no `Authorization`, no
 /// `Cookie`, nothing the bridge forwards in its own header map.
@@ -310,7 +327,7 @@ impl BufferedRange {
 /// ustreamer config are raw bytes the caller obtained from the
 /// bridge; an empty token is sent as-is, exactly as the source sends
 /// whatever it holds.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SegmentRequest {
     /// `serverAbrStreamingUrl`, after bridge decipher.
     pub server_abr_url: String,
@@ -344,6 +361,29 @@ pub struct SegmentRequest {
     pub unsent_sabr_context_types: Vec<i32>,
     pub ustreamer_config: Vec<u8>,
     pub timeout: Option<Duration>,
+}
+
+/// Redacted: the URL query, PO token, ustreamer config, playback
+/// cookie, and context values are session material and must not
+/// reach a log through `{:?}`.
+impl fmt::Debug for SegmentRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SegmentRequest")
+            .field("server_abr_url", &"<redacted>")
+            .field("request_number", &self.request_number)
+            .field("audio_format", &self.audio_format)
+            .field("video_format", &self.video_format)
+            .field("caption_format", &self.caption_format)
+            .field("player_time_ms", &self.player_time_ms)
+            .field("po_token_bytes", &self.po_token.len())
+            .field(
+                "playback_cookie_bytes",
+                &self.playback_cookie.as_ref().map(Vec::len),
+            )
+            .field("sabr_contexts", &self.sabr_contexts.len())
+            .field("ustreamer_config_bytes", &self.ustreamer_config.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SegmentRequest {
@@ -471,10 +511,22 @@ pub struct MediaSegment {
 
 /// `NextRequestPolicy`: wait this long before the next request and
 /// echo the cookie in it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NextRequestPolicy {
     pub backoff_time_ms: i32,
     pub playback_cookie: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for NextRequestPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NextRequestPolicy")
+            .field("backoff_time_ms", &self.backoff_time_ms)
+            .field(
+                "playback_cookie_bytes",
+                &self.playback_cookie.as_ref().map(Vec::len),
+            )
+            .finish()
+    }
 }
 
 /// One `SABR_CONTEXT_UPDATE` part.
@@ -511,7 +563,7 @@ pub enum SabrContextEvent {
 /// Everything one UMP response said. `media` is `None` for the
 /// handshake answers (redirect, policy, context update) the caller
 /// retries after applying them to the session.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ParsedResponse {
     pub media: Option<MediaSegment>,
     pub redirect_url: Option<String>,
@@ -531,16 +583,56 @@ pub struct ParsedResponse {
     pub other_part_types: Vec<u64>,
 }
 
+/// Redacted: the redirect URL is session material, and the cookie
+/// and context values are echoed to the server, not logged.
+impl fmt::Debug for ParsedResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedResponse")
+            .field("media_bytes", &self.media.as_ref().map(|m| m.data.len()))
+            .field(
+                "redirect_url",
+                &self.redirect_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field("next_request_policy", &self.next_request_policy)
+            .field("stream_protection_status", &self.stream_protection_status)
+            .field("context_events", &self.context_events.len())
+            .field("reload_player", &self.reload_player)
+            .field("cuepoint_lists", &self.cuepoint_lists.len())
+            .field(
+                "live_metadata_bytes",
+                &self.live_metadata.as_ref().map(Vec::len),
+            )
+            .field("other_part_types", &self.other_part_types)
+            .finish()
+    }
+}
+
 /// Session fields a response updates, mirroring `sabrStreamState`:
 /// the URL after redirects, the playback cookie, and the contexts
 /// (active ones are echoed, the rest reported as unsent).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SabrSession {
     pub url: String,
     pub request_number: u64,
     pub playback_cookie: Option<Vec<u8>>,
     pub contexts: BTreeMap<i32, Vec<u8>>,
     pub active_context_types: Vec<i32>,
+}
+
+/// Redacted for the same reason as [`SegmentRequest`].
+impl fmt::Debug for SabrSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SabrSession")
+            .field("url", &"<redacted>")
+            .field("request_number", &self.request_number)
+            .field(
+                "playback_cookie_bytes",
+                &self.playback_cookie.as_ref().map(Vec::len),
+            )
+            .field("contexts", &self.contexts.len())
+            .field("active_context_types", &self.active_context_types)
+            .finish()
+    }
 }
 
 impl SabrSession {
@@ -567,23 +659,31 @@ impl SabrSession {
         if let Some(cookie) = response
             .next_request_policy
             .as_ref()
-            .and_then(|policy| policy.playback_cookie.clone())
+            .and_then(|policy| policy.playback_cookie.as_ref())
+            .filter(|cookie| cookie.len() <= MAX_UMP_METADATA_BYTES)
         {
-            self.playback_cookie = Some(cookie);
+            self.playback_cookie = Some(cookie.clone());
         }
         for event in &response.context_events {
             match event {
                 SabrContextEvent::Update(update) => {
-                    if update.value.is_empty() {
+                    if update.value.is_empty() || update.value.len() > MAX_UMP_METADATA_BYTES {
                         continue;
                     }
-                    if !(update.keep_existing && self.contexts.contains_key(&update.context_type)) {
+                    // A long session must not accumulate unbounded
+                    // distinct context types across responses; the
+                    // per-response cap alone does not bound that.
+                    let known = self.contexts.contains_key(&update.context_type);
+                    if !(update.keep_existing && known)
+                        && (known || self.contexts.len() < MAX_UMP_METADATA_ENTRIES)
+                    {
                         self.contexts
                             .insert(update.context_type, update.value.clone());
                     }
                     // Activation applies even when KEEP_EXISTING
                     // retains the value, as in the source.
                     if update.send_by_default
+                        && self.active_context_types.len() < MAX_UMP_METADATA_ENTRIES
                         && !self.active_context_types.contains(&update.context_type)
                     {
                         self.active_context_types.push(update.context_type);
@@ -591,7 +691,9 @@ impl SabrSession {
                 }
                 SabrContextEvent::SendingPolicy(policy) => {
                     for context_type in &policy.start {
-                        if !self.active_context_types.contains(context_type) {
+                        if self.active_context_types.len() < MAX_UMP_METADATA_ENTRIES
+                            && !self.active_context_types.contains(context_type)
+                        {
                             self.active_context_types.push(*context_type);
                         }
                     }
@@ -635,6 +737,9 @@ impl SabrSession {
 /// URL (its query is session material).
 pub fn validate_sabr_url(url: &str) -> Result<(), Error> {
     let reject = || Error::Protocol("SABR URL is not an https googlevideo URL".into());
+    if url.len() > MAX_SABR_URL_BYTES {
+        return Err(reject());
+    }
     if url
         .bytes()
         .any(|byte| byte <= b' ' || byte == b'\\' || byte == 0x7f)
@@ -657,11 +762,15 @@ pub fn validate_sabr_url(url: &str) -> Result<(), Error> {
     if port.is_some_and(|port| port != "443") {
         return Err(reject());
     }
+    if host.len() > 253 {
+        return Err(reject());
+    }
     let host = host.to_ascii_lowercase();
     let node = host.strip_suffix(".googlevideo.com").ok_or_else(reject)?;
     if node.is_empty()
         || !node.split('.').all(|label| {
             !label.is_empty()
+                && label.len() <= 63
                 && !label.starts_with('-')
                 && !label.ends_with('-')
                 && label
@@ -706,10 +815,15 @@ pub fn googlevideo_fallback_url(url: &str) -> Option<String> {
     if host.eq_ignore_ascii_case(&hostname) {
         return None;
     }
-    Some(match port {
+    let candidate = match port {
         Some(port) => format!("https://{hostname}:{port}{tail}"),
         None => format!("https://{hostname}{tail}"),
-    })
+    };
+    // `mn`/`fvip` are server-supplied: the constructed host must
+    // pass the same allowlist (label length included) as any
+    // other POST target before it is handed back.
+    validate_sabr_url(&candidate).ok()?;
+    Some(candidate)
 }
 
 /// One stream parameter from the query, else from `/name/value`
@@ -805,6 +919,7 @@ pub fn post_segment(
     validate_sabr_url(&url)?;
     let body = request.encode();
     let attempt = |target: &str| -> Result<BytesResponse, Error> {
+        validate_sabr_url(target)?;
         let response = transport.post_bytes(target, &SABR_HEADERS, &body, request.timeout)?;
         if response.body.len() > MAX_SABR_RESPONSE_BYTES {
             return Err(Error::TooLarge);
@@ -856,6 +971,19 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
     let mut header: Option<MediaHeader> = None;
     let mut media: Vec<u8> = Vec::new();
     let mut complete = false;
+    // Stored-entry and copied-byte budgets for non-media parts, so
+    // a body inside the media cap cannot expand into unbounded
+    // metadata allocations (see the constants).
+    let mut metadata_entries = 0usize;
+    let mut metadata_bytes = 0usize;
+    let mut charge_metadata = |entries: usize, copied: usize| -> Result<(), Error> {
+        metadata_entries = metadata_entries.saturating_add(entries);
+        metadata_bytes = metadata_bytes.saturating_add(copied);
+        if metadata_entries > MAX_UMP_METADATA_ENTRIES || metadata_bytes > MAX_UMP_METADATA_BYTES {
+            return Err(Error::TooLarge);
+        }
+        Ok(())
+    };
 
     let mut rest = bytes;
     while !rest.is_empty() {
@@ -888,6 +1016,20 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                                 .sequence_number
                                 .is_none_or(|sequence| sequence == candidate.sequence_number)
                         {
+                            // The declared length is server input:
+                            // reject a negative or over-budget one
+                            // before any media is buffered for it.
+                            match candidate.segment_length_bytes {
+                                Some(expected) if expected < 0 => {
+                                    return Err(Error::Protocol(
+                                        "segment length is negative".into(),
+                                    ));
+                                }
+                                Some(expected) if expected > MAX_SABR_RESPONSE_BYTES as i64 => {
+                                    return Err(Error::TooLarge);
+                                }
+                                _ => {}
+                            }
                             header = Some(candidate);
                         }
                     }
@@ -898,10 +1040,13 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                     let (header_id, used) = read_ump_varint(payload)
                         .ok_or_else(|| Error::Protocol("MEDIA part without header id".into()))?;
                     if header_id == u64::from(selected.header_id) {
-                        media.extend_from_slice(&payload[used..]);
-                        if media.len() > MAX_SABR_RESPONSE_BYTES {
+                        // Check before copying: extending first
+                        // would briefly hold up to twice the cap.
+                        let data = &payload[used..];
+                        if data.len() > MAX_SABR_RESPONSE_BYTES - media.len() {
                             return Err(Error::TooLarge);
                         }
+                        media.extend_from_slice(data);
                     }
                 }
             }
@@ -919,14 +1064,40 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 }
             }
             part_id::NEXT_REQUEST_POLICY => {
-                parsed.next_request_policy = Some(NextRequestPolicy::decode(payload));
+                let policy = NextRequestPolicy::decode(payload);
+                charge_metadata(1, policy.playback_cookie.as_ref().map_or(0, Vec::len))?;
+                parsed.next_request_policy = Some(policy);
             }
             part_id::SABR_REDIRECT => {
-                parsed.redirect_url = proto_string_field(payload, 1);
+                // Only an allowlisted target is stored at all, so
+                // no caller can follow a server-supplied URL the
+                // session apply step would have ignored. A later
+                // valid redirect still replaces an earlier one; an
+                // invalid one leaves the stored value untouched.
+                if let Some(url) = proto_string_field(payload, 1) {
+                    if validate_sabr_url(&url).is_ok() {
+                        charge_metadata(1, url.len())?;
+                        parsed.redirect_url = Some(url);
+                    }
+                }
             }
             part_id::SABR_ERROR => {
+                // The type string is server input echoed in the
+                // error: keep only the short identifier shape the
+                // server actually sends, never arbitrary text.
+                let kind = proto_string_field(payload, 1).unwrap_or_default();
+                let kind = if !kind.is_empty()
+                    && kind.len() <= 64
+                    && kind
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    kind
+                } else {
+                    "unknown".to_owned()
+                };
                 return Err(Error::Sabr {
-                    kind: proto_string_field(payload, 1).unwrap_or_default(),
+                    kind,
                     code: proto_varint_field(payload, 2).unwrap_or_default() as i32,
                 });
             }
@@ -936,18 +1107,33 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
             }
             part_id::SABR_CONTEXT_UPDATE => {
                 if let Some(update) = SabrContextUpdate::decode(payload) {
+                    charge_metadata(1, update.value.len())?;
                     parsed.context_events.push(SabrContextEvent::Update(update));
                 }
             }
             part_id::SABR_CONTEXT_SENDING_POLICY => {
-                parsed.context_events.push(SabrContextEvent::SendingPolicy(
-                    SabrContextSendingPolicy::decode(payload),
-                ));
+                let policy = SabrContextSendingPolicy::decode(payload);
+                charge_metadata(
+                    1 + policy.start.len() + policy.stop.len() + policy.discard.len(),
+                    0,
+                )?;
+                parsed
+                    .context_events
+                    .push(SabrContextEvent::SendingPolicy(policy));
             }
             part_id::RELOAD_PLAYER_RESPONSE => parsed.reload_player = true,
-            part_id::CUEPOINT_LIST => parsed.cuepoint_lists.push(payload.to_vec()),
-            part_id::LIVE_METADATA => parsed.live_metadata = Some(payload.to_vec()),
-            other => parsed.other_part_types.push(other),
+            part_id::CUEPOINT_LIST => {
+                charge_metadata(1, payload.len())?;
+                parsed.cuepoint_lists.push(payload.to_vec());
+            }
+            part_id::LIVE_METADATA => {
+                charge_metadata(1, payload.len())?;
+                parsed.live_metadata = Some(payload.to_vec());
+            }
+            other => {
+                charge_metadata(1, 0)?;
+                parsed.other_part_types.push(other);
+            }
         }
     }
 
@@ -958,7 +1144,7 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
             }
         } else {
             if let Some(expected) = selected.segment_length_bytes {
-                if expected >= 0 && media.len() as i64 != expected {
+                if media.len() as i64 != expected {
                     return Err(Error::Protocol(format!(
                         "segment length mismatch: expected {expected}, received {}",
                         media.len()
@@ -1030,14 +1216,22 @@ impl SabrContextSendingPolicy {
                 3 => &mut policy.discard,
                 _ => continue,
             };
+            // Store at most one past the metadata entry cap: a
+            // packed run of one-byte varints must not expand into
+            // an unbounded list before the caller can reject it.
+            let capped = |list: &mut Vec<i32>, value: i32| {
+                if list.len() <= MAX_UMP_METADATA_ENTRIES {
+                    list.push(value);
+                }
+            };
             match value {
                 // proto2 repeated int32: unpacked varints, but a
                 // packed length-delimited run means the same list.
-                ProtoValue::Varint(v) => list.push(v as i32),
+                ProtoValue::Varint(v) => capped(list, v as i32),
                 ProtoValue::Bytes(packed) => {
                     let mut rest = ProtoFields { rest: packed };
                     while let Some(v) = rest.take_varint() {
-                        list.push(v as i32);
+                        capped(list, v as i32);
                     }
                 }
                 _ => {}
@@ -2177,7 +2371,14 @@ impl<'a> Iterator for ProtoFields<'a> {
             return None;
         }
         let tag = self.take_varint()?;
-        let number = (tag >> 3) as u32;
+        // Field numbers are 29 bits; a wider tag must not truncate
+        // into aliasing a real field (e.g. the redirect URL).
+        let number = u32::try_from(tag >> 3)
+            .ok()
+            .filter(|n| (1..=536_870_911).contains(n));
+        let Some(number) = number else {
+            return Some(Err(()));
+        };
         let value = match tag & 7 {
             0 => ProtoValue::Varint(self.take_varint()?),
             2 => {
@@ -2209,18 +2410,29 @@ impl<'a> Iterator for ProtoFields<'a> {
     }
 }
 
+// Both stop at the first malformed field: scanning past it would
+// reinterpret payload bytes as fields and could surface a value
+// the sender never framed as one.
 fn proto_varint_field(bytes: &[u8], wanted: u32) -> Option<u64> {
-    ProtoFields::new(bytes).find_map(|field| match field {
-        Ok((number, ProtoValue::Varint(value))) if number == wanted => Some(value),
-        _ => None,
-    })
+    for field in ProtoFields::new(bytes) {
+        match field {
+            Ok((number, ProtoValue::Varint(value))) if number == wanted => return Some(value),
+            Ok(_) => {}
+            Err(()) => return None,
+        }
+    }
+    None
 }
 
 fn proto_bytes_field(bytes: &[u8], wanted: u32) -> Option<&[u8]> {
-    ProtoFields::new(bytes).find_map(|field| match field {
-        Ok((number, ProtoValue::Bytes(value))) if number == wanted => Some(value),
-        _ => None,
-    })
+    for field in ProtoFields::new(bytes) {
+        match field {
+            Ok((number, ProtoValue::Bytes(value))) if number == wanted => return Some(value),
+            Ok(_) => {}
+            Err(()) => return None,
+        }
+    }
+    None
 }
 
 fn proto_string_field(bytes: &[u8], wanted: u32) -> Option<String> {
@@ -2788,6 +3000,152 @@ mod tests {
         assert_eq!(
             session.url,
             "https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=1"
+        );
+    }
+
+    #[test]
+    fn ump_metadata_parts_cannot_expand_past_their_budget() {
+        // Thousands of two-byte unknown parts: inside the media
+        // cap, but the stored entry list must not grow with them.
+        let mut body = Vec::new();
+        for _ in 0..=MAX_UMP_METADATA_ENTRIES {
+            body.extend(part(99, &[]));
+        }
+        assert_eq!(parse_ump_response(&body, &wanted()), Err(Error::TooLarge));
+
+        // One copied metadata payload over its byte budget.
+        let body = part(part_id::CUEPOINT_LIST, &vec![0; MAX_UMP_METADATA_BYTES + 1]);
+        assert_eq!(parse_ump_response(&body, &wanted()), Err(Error::TooLarge));
+
+        // A packed sending-policy list of one-byte varints.
+        let mut payload = Vec::new();
+        put_bytes_field(&mut payload, 1, &vec![1; MAX_UMP_METADATA_ENTRIES + 1]);
+        let body = part(part_id::SABR_CONTEXT_SENDING_POLICY, &payload);
+        assert_eq!(parse_ump_response(&body, &wanted()), Err(Error::TooLarge));
+
+        // A playback cookie over the budget is refused, not echoed
+        // into every later request.
+        let mut policy = Vec::new();
+        put_bytes_field(&mut policy, 7, &vec![0; MAX_UMP_METADATA_BYTES + 1]);
+        let body = part(part_id::NEXT_REQUEST_POLICY, &policy);
+        assert_eq!(parse_ump_response(&body, &wanted()), Err(Error::TooLarge));
+    }
+
+    #[test]
+    fn redirect_is_stored_only_when_allowlisted() {
+        let redirect_part = |url: &str| {
+            let mut payload = Vec::new();
+            put_bytes_field(&mut payload, 1, url.as_bytes());
+            part(part_id::SABR_REDIRECT, &payload)
+        };
+        // Off-allowlist: not stored for any caller to follow.
+        let parsed =
+            parse_ump_response(&redirect_part("https://evil.example/x?secret=1"), &wanted())
+                .unwrap();
+        assert_eq!(parsed.redirect_url, None);
+        // Valid then invalid: the valid target stands.
+        let mut body = redirect_part("https://rr2---sn-def.googlevideo.com/videoplayback?sabr=2");
+        body.extend(redirect_part("https://evil.example/x"));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(
+            parsed.redirect_url.as_deref(),
+            Some("https://rr2---sn-def.googlevideo.com/videoplayback?sabr=2")
+        );
+        // A field number wide enough to truncate into field 1 does
+        // not alias the redirect URL, and a malformed field stops
+        // the scan instead of reframing its payload.
+        let mut payload = Vec::new();
+        put_proto_varint(&mut payload, (((1u64 << 32) + 1) << 3) | 2);
+        let url = b"https://rr2---sn-def.googlevideo.com/videoplayback";
+        put_proto_varint(&mut payload, url.len() as u64);
+        payload.extend_from_slice(url);
+        let parsed =
+            parse_ump_response(&part(part_id::SABR_REDIRECT, &payload), &wanted()).unwrap();
+        assert_eq!(parsed.redirect_url, None);
+        let mut payload = vec![0x0b]; // field 1, invalid wire type 3
+        put_bytes_field(&mut payload, 1, url);
+        let parsed =
+            parse_ump_response(&part(part_id::SABR_REDIRECT, &payload), &wanted()).unwrap();
+        assert_eq!(parsed.redirect_url, None);
+    }
+
+    #[test]
+    fn sabr_error_kind_and_debug_never_echo_session_material() {
+        let mut payload = Vec::new();
+        put_bytes_field(&mut payload, 1, b"secret token\nforged log line");
+        put_varint_field(&mut payload, 2, 7);
+        let error =
+            parse_ump_response(&part(part_id::SABR_ERROR, &payload), &wanted()).unwrap_err();
+        assert_eq!(
+            error,
+            Error::Sabr {
+                kind: "unknown".to_owned(),
+                code: 7
+            }
+        );
+        assert!(!error.to_string().contains("secret"));
+
+        let mut req = request();
+        req.server_abr_url =
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?cpn=SECRETURL".to_owned();
+        req.po_token = b"SECRETTOKEN".to_vec();
+        req.ustreamer_config = b"SECRETCONFIG".to_vec();
+        req.playback_cookie = Some(b"SECRETCOOKIE".to_vec());
+        let debug = format!("{req:?}");
+        for secret in ["SECRETURL", "SECRETTOKEN", "SECRETCONFIG", "SECRETCOOKIE"] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+        let mut session = SabrSession::new(req.server_abr_url.clone());
+        session.playback_cookie = Some(b"SECRETCOOKIE".to_vec());
+        let debug = format!("{session:?}");
+        assert!(!debug.contains("SECRET"), "{debug}");
+        let parsed = ParsedResponse {
+            redirect_url: Some(req.server_abr_url.clone()),
+            ..ParsedResponse::default()
+        };
+        assert!(!format!("{parsed:?}").contains("SECRETURL"));
+    }
+
+    #[test]
+    fn declared_segment_length_and_url_size_are_bounded() {
+        // Negative and over-budget declared lengths are refused
+        // from the header alone, before media is buffered.
+        let body = media_header(1, &wanted().format_id, 2, false, Some(-1));
+        assert!(matches!(
+            parse_ump_response(&body, &wanted()),
+            Err(Error::Protocol(_))
+        ));
+        let body = media_header(
+            1,
+            &wanted().format_id,
+            2,
+            false,
+            Some(MAX_SABR_RESPONSE_BYTES as i64 + 1),
+        );
+        assert_eq!(parse_ump_response(&body, &wanted()), Err(Error::TooLarge));
+
+        // URL length and host label length caps.
+        let long_query = format!(
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?x={}",
+            "a".repeat(MAX_SABR_URL_BYTES)
+        );
+        assert!(validate_sabr_url(&long_query).is_err());
+        let long_label = format!("https://{}.googlevideo.com/videoplayback", "a".repeat(64));
+        assert!(validate_sabr_url(&long_label).is_err());
+        // Backup-node parameters cannot construct an over-long label.
+        assert_eq!(
+            googlevideo_fallback_url(&format!(
+                "https://rr1---sn-abc.googlevideo.com/videoplayback?mn=sn-abc,sn-def&fvip={}",
+                "9".repeat(80)
+            )),
+            None
+        );
+        assert_eq!(
+            googlevideo_fallback_url(&format!(
+                "https://rr1---sn-abc.googlevideo.com/videoplayback?mn=sn-abc,sn-{}&fvip=2",
+                "a".repeat(80)
+            )),
+            None
         );
     }
 

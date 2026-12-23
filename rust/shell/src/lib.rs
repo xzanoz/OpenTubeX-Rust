@@ -31,6 +31,7 @@ mod invidious_route;
 pub mod native_media;
 pub mod parity_audit;
 mod po_token;
+mod rumble_challenge;
 mod rumble_session;
 mod soundcloud;
 mod tray;
@@ -3439,6 +3440,11 @@ pub fn run() {
         .on_permission_request(tray::permission_handler)
         .on_page_load(|webview, _payload| {
             use tauri::Manager;
+            // The Rumble challenge window shows a remote page;
+            // the renderer injection script never runs there.
+            if webview.label() == rumble_challenge::WINDOW_LABEL {
+                return;
+            }
             if let Some(state) = webview.app_handle().try_state::<AppState>() {
                 let version = state
                     .innertube_client_version
@@ -3462,6 +3468,11 @@ pub fn run() {
             let _ = (&event_state_dir, &last_window_save);
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
+                // The challenge window's geometry is not the
+                // main window's; never save it as such.
+                if _window.label() == rumble_challenge::WINDOW_LABEL {
+                    return;
+                }
                 let force = matches!(_event, tauri::WindowEvent::CloseRequested { .. });
                 if force
                     || matches!(
@@ -3494,6 +3505,7 @@ pub fn run() {
             app.manage(po_token::PoTokenState::new());
             app.manage(soundcloud::SoundCloudState::new());
             app.manage(rumble_session::RumbleState::new());
+            app.manage(rumble_challenge::RumbleChallengeState::new());
             app.manage(AppState {
                 data_dir,
                 opened: Arc::new(Mutex::new(Vec::new())),
@@ -3646,6 +3658,7 @@ pub fn run() {
             bilibili_proxy::bilibili_fetch,
             bilibili_proxy::bilibili_playlist,
             rumble_session::rumble_fetch,
+            rumble_challenge::pass_rumble_challenge,
         ])
         .run(context)
         .expect("error while running OpenTubeX shell");

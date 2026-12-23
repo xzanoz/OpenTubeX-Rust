@@ -844,4 +844,63 @@ mod tests {
         assert_eq!(store.count().unwrap(), 3);
         assert!(store.legacy_ready().unwrap());
     }
+
+    #[test]
+    fn feed_cache_validators_survive_import_and_a_legacy_refresh() {
+        // The feed-cache datastore has no child field; its documents
+        // carry the response validators a conditional refresh sends
+        // back. A corrupt line and a deletion ride along, as an older
+        // version's datafile can hold both.
+        let legacy = "{\"_id\":\"rss:https://example.com/feed\",\"etag\":\"W/\\\"v1\\\"\",\
+                      \"lastModified\":\"Wed, 23 Dec 2026 00:00:00 GMT\",\
+                      \"items\":[{\"id\":\"a\"}],\"seenIds\":[\"a\"]}\n\
+                      {\"_id\":\"platform:chan\",\"etag\":\"\\\"p1\\\"\",\"items\":[]}\n\
+                      {\"_id\":\"rss:gone\",\"etag\":\"\\\"g1\\\"\"}\n\
+                      {\"_id\":\"rss:gone\",\"$$deleted\":true}\n\
+                      {\"_id\":\"rss:broken\",\"etag\":\n";
+        let mut store = store();
+        let imported = store
+            .import_legacy(
+                Some(legacy),
+                LegacyFingerprint::Present("fp1"),
+                None,
+                Some(&hash),
+            )
+            .unwrap();
+        assert_eq!(imported.documents, 2);
+        assert_eq!(
+            doc(&store, "rss:https://example.com/feed"),
+            json!({
+                "_id": "rss:https://example.com/feed",
+                "etag": "W/\"v1\"",
+                "lastModified": "Wed, 23 Dec 2026 00:00:00 GMT",
+                "items": [{"id": "a"}],
+                "seenIds": ["a"],
+            })
+        );
+        assert!(store.get(&"rss:gone".into()).unwrap().is_none());
+
+        // The older version refreshed the RSS feed: only its validator
+        // and items changed. The platform document is untouched, so
+        // exactly one document applies.
+        let refreshed = "{\"_id\":\"rss:https://example.com/feed\",\"etag\":\"W/\\\"v2\\\"\",\
+                         \"lastModified\":\"Thu, 24 Dec 2026 00:00:00 GMT\",\
+                         \"items\":[{\"id\":\"b\"}],\"seenIds\":[\"a\",\"b\"]}\n\
+                         {\"_id\":\"platform:chan\",\"etag\":\"\\\"p1\\\"\",\"items\":[]}\n";
+        let outcome = store
+            .apply_legacy_changes(Some(refreshed), Some("fp2"), None, &hash, &mut || true)
+            .unwrap();
+        assert_eq!(
+            outcome,
+            LegacyChanges::Applied {
+                changed: 1,
+                deleted: 0,
+                indexes: Vec::new()
+            }
+        );
+        let feed = doc(&store, "rss:https://example.com/feed");
+        assert_eq!(feed["etag"], json!("W/\"v2\""));
+        assert_eq!(feed["seenIds"], json!(["a", "b"]));
+        assert_eq!(doc(&store, "platform:chan")["etag"], json!("\"p1\""));
+    }
 }

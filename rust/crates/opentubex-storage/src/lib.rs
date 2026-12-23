@@ -136,6 +136,18 @@ impl DocStore {
         for sql in SCHEMA {
             conn.execute(sql, [])?;
         }
+        // CREATE TABLE IF NOT EXISTS leaves a wrong-shaped table from a
+        // corrupt or partial database untouched. Fail here, before the
+        // version is stamped, instead of marking such a database
+        // migrated and failing every later read and write.
+        for sql in [
+            "SELECT id, data, has_children FROM docs LIMIT 0",
+            "SELECT parent, pos, data FROM children LIMIT 0",
+            "SELECT key, value FROM meta LIMIT 0",
+            "SELECT id, hash FROM legacy_base LIMIT 0",
+        ] {
+            conn.prepare(sql)?;
+        }
         if version < SCHEMA_VERSION {
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         }
@@ -431,5 +443,163 @@ mod tests {
             Ok(_) => panic!("newer schema must be refused"),
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn temp_db(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-storage-test-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("docs.db");
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn old_version_partial_schema_upgrades_and_keeps_feed_cache_validators() {
+        let path = temp_db("old-version");
+        // An interrupted first import: only `docs` exists, the version
+        // was never stamped, and a feed-cache document with its ETag
+        // validator is already stored.
+        let feed = "{\"_id\":\"rss:https://example.com/feed\",\
+                    \"etag\":\"W/\\\"v1\\\"\",\
+                    \"lastModified\":\"Wed, 23 Dec 2026 00:00:00 GMT\",\
+                    \"items\":[{\"id\":\"a\"}],\"seenIds\":[\"a\"]}";
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE docs (id PRIMARY KEY NOT NULL, data TEXT NOT NULL, \
+                 has_children INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO docs (id, data, has_children) VALUES (?, ?, 0)",
+                params!["rss:https://example.com/feed", feed],
+            )
+            .unwrap();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 0);
+        }
+        let store = DocStore::open(&path).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        // The stored document is byte-for-byte what the old version wrote.
+        assert_eq!(
+            store
+                .get(&"rss:https://example.com/feed".into())
+                .unwrap()
+                .unwrap()
+                .data,
+            feed
+        );
+        // The missing tables were created alongside it.
+        store.set_meta("state", "ready").unwrap();
+        assert_eq!(store.get_meta("state").unwrap().as_deref(), Some("ready"));
+        assert!(store
+            .children(&"rss:https://example.com/feed".into())
+            .unwrap()
+            .is_empty());
+        assert!(store.all_legacy_base().unwrap().is_empty());
+        // A refreshed validator replaces the document in place.
+        let refreshed = feed.replace("W/\\\"v1\\\"", "W/\\\"v2\\\"");
+        store
+            .upsert(&"rss:https://example.com/feed".into(), &doc(&refreshed))
+            .unwrap();
+        assert_eq!(store.count().unwrap(), 1);
+        assert_eq!(
+            store
+                .get(&"rss:https://example.com/feed".into())
+                .unwrap()
+                .unwrap()
+                .data,
+            refreshed
+        );
+        drop(store);
+
+        // A table lost after migration is recreated on the next open,
+        // without touching the documents.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("DROP TABLE legacy_base").unwrap();
+        }
+        let store = DocStore::open(&path).unwrap();
+        assert!(store.all_legacy_base().unwrap().is_empty());
+        assert_eq!(store.count().unwrap(), 1);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wrong_shaped_schema_is_refused_without_stamping_the_version() {
+        let path = temp_db("wrong-shape");
+        // `docs` without `has_children`: CREATE TABLE IF NOT EXISTS
+        // leaves it as it is, so opening must fail instead of stamping
+        // the current version onto a database it cannot use.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE docs (id PRIMARY KEY NOT NULL, data TEXT NOT NULL) WITHOUT ROWID; \
+                 INSERT INTO docs (id, data) VALUES ('rss:x', '{\"etag\":\"\\\"v1\\\"\"}')",
+            )
+            .unwrap();
+        }
+        assert!(matches!(DocStore::open(&path), Err(StoreError::Sqlite(_))));
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 0, "a refused database keeps its old version");
+        let data: String = conn
+            .query_row("SELECT data FROM docs WHERE id = 'rss:x'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(data, "{\"etag\":\"\\\"v1\\\"\"}");
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn corrupt_database_file_is_refused_and_left_unchanged() {
+        let path = temp_db("corrupt-file");
+        let garbage = b"this is not a sqlite database, just feed cache bytes";
+        std::fs::write(&path, garbage).unwrap();
+        assert!(matches!(DocStore::open(&path), Err(StoreError::Sqlite(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), garbage);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn corrupt_rows_fail_loudly_without_blocking_other_documents() {
+        let store = DocStore::open_in_memory().unwrap();
+        store
+            .upsert(&"rss:good".into(), &doc("{\"etag\":\"\\\"v1\\\"\"}"))
+            .unwrap();
+        // Rows another writer could leave behind: a blob id, a text
+        // `has_children`, and blob data.
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO docs (id, data, has_children) VALUES (x'00ff', '{}', 0); \
+                 INSERT INTO docs (id, data, has_children) VALUES ('rss:flag', '{}', 'yes'); \
+                 INSERT INTO docs (id, data, has_children) VALUES ('rss:data', x'00ff', 0)",
+            )
+            .unwrap();
+        // A healthy document still reads by id.
+        assert_eq!(
+            store.get(&"rss:good".into()).unwrap().unwrap().data,
+            "{\"etag\":\"\\\"v1\\\"\"}"
+        );
+        // The corrupt rows error instead of being silently dropped or
+        // misread, so a whole-store rewrite cannot lose them unnoticed.
+        assert!(store.get(&"rss:flag".into()).is_err());
+        assert!(store.get(&"rss:data".into()).is_err());
+        assert!(store.all_docs().is_err());
     }
 }

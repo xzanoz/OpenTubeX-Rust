@@ -1048,4 +1048,115 @@ mod tests {
             .unwrap();
         assert_eq!(docs[0], json!({"_id": "a", "date": "2026-01-02"}));
     }
+
+    #[test]
+    fn feed_cache_upsert_updates_validators_without_losing_items() {
+        let store = store();
+        let upsert = UpdateOptions {
+            upsert: true,
+            ..UpdateOptions::default()
+        };
+        store
+            .insert(&json!({
+                "_id": "rss:https://example.com/feed",
+                "etag": "W/\"v1\"",
+                "lastModified": "Wed, 23 Dec 2026 00:00:00 GMT",
+                "items": [{"id": "a"}],
+                "seenIds": ["a"],
+            }))
+            .unwrap();
+        // A 200 refresh stores the new validators on the same document.
+        let result = store
+            .update_with_options(
+                &json!({"_id": "rss:https://example.com/feed"}),
+                &json!({"$set": {
+                    "etag": "W/\"v2\"",
+                    "lastModified": "Thu, 24 Dec 2026 00:00:00 GMT",
+                    "fetchedAt": 1798000000000i64,
+                }}),
+                upsert,
+            )
+            .unwrap();
+        assert!(!result.upsert);
+        let feed = store
+            .find_one(&json!({"_id": "rss:https://example.com/feed"}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(feed["etag"], "W/\"v2\"");
+        assert_eq!(feed["items"], json!([{"id": "a"}]));
+        assert_eq!(feed["seenIds"], json!(["a"]));
+        // A response without an ETag clears the stored one instead of
+        // leaving a stale validator on the new body.
+        store
+            .update(
+                &json!({"_id": "rss:https://example.com/feed"}),
+                &json!({"$unset": {"etag": true}}),
+                false,
+            )
+            .unwrap();
+        let feed = store
+            .find_one(&json!({"_id": "rss:https://example.com/feed"}))
+            .unwrap()
+            .unwrap();
+        assert!(feed.get("etag").is_none());
+        assert_eq!(feed["lastModified"], "Thu, 24 Dec 2026 00:00:00 GMT");
+        // First fetch of a feed: the upsert inserts under the queried
+        // id, validators included.
+        let result = store
+            .update_with_options(
+                &json!({"_id": "rss:https://example.com/other"}),
+                &json!({"$set": {"etag": "\"o1\"", "items": []}}),
+                upsert,
+            )
+            .unwrap();
+        assert!(result.upsert);
+        let inserted = result.affected_documents.unwrap();
+        assert_eq!(inserted["_id"], "rss:https://example.com/other");
+        assert_eq!(inserted["etag"], "\"o1\"");
+        assert_eq!(store.count().unwrap(), 2);
+    }
+
+    #[test]
+    fn corrupt_stored_document_fails_loudly_and_can_be_removed() {
+        let mut store = store();
+        store
+            .insert(&json!({"_id": "rss:good", "etag": "\"v1\""}))
+            .unwrap();
+        // A document whose stored text is not JSON, as a torn write or
+        // another writer could leave behind.
+        store
+            .upsert(
+                &"rss:broken".into(),
+                &Doc {
+                    data: "{\"_id\":\"rss:broken\",\"etag\":".to_owned(),
+                    has_children: false,
+                },
+            )
+            .unwrap();
+        // Parsed reads and writes refuse rather than silently skipping
+        // it, and the refused upsert writes nothing.
+        assert!(matches!(store.find(&json!({})), Err(CrudError::Json(_))));
+        let upsert = UpdateOptions {
+            upsert: true,
+            ..UpdateOptions::default()
+        };
+        assert!(store
+            .update_with_options(
+                &json!({"_id": "rss:new"}),
+                &json!({"$set": {"etag": "\"n1\""}}),
+                upsert,
+            )
+            .is_err());
+        assert_eq!(store.count().unwrap(), 2);
+        // The serialized read still returns every row verbatim, which
+        // is the recovery path, and removing the broken row by id
+        // makes the store readable again.
+        let serialized = store.find_serialized().unwrap();
+        assert_eq!(serialized.len(), 2);
+        assert!(serialized.iter().any(|text| text.contains("rss:broken")));
+        assert!(store.remove(&"rss:broken".into()).unwrap());
+        let docs = store.find(&json!({})).unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["etag"], "\"v1\"");
+    }
 }
