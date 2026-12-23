@@ -6761,6 +6761,181 @@ pub fn external_document(
     }
 }
 
+// ---- SoundCloud / Bilibili shell command results ----
+//
+// The two platform answers only the shell can produce (see
+// `rust/shell/src/soundcloud.rs` and `bilibili_proxy.rs`):
+// `soundcloud_client_id` resolves the web app's client ID as a
+// bare string, and `bilibili_fetch` resolves `{status, body}`
+// with the upstream status unjudged. This layer validates both
+// before anything trusts them, applies the JS retry rules
+// (`api` in soundcloud.js, `request` in bilibili.js), and hands
+// back documents in the shape [`external_document`] already
+// parses into the external models, so a command answer and a
+// fetched answer take the same path from here. A rejected
+// invoke arrives as `Err(String)` from the shell and stays the
+// caller's error; nothing here turns a failure into an empty
+// page.
+
+/// What one SoundCloud/Bilibili command round means. `Document`
+/// is ready for the matching slot of [`external_document`]'s
+/// documents; `Value::Null` is the JS `null` for a thing that
+/// does not exist, which that layer names as an error for a
+/// channel/playlist and as no live stream for the live slot.
+/// The retry variants are the one repeat each JS module allows
+/// itself; the caller performs it (a fresh
+/// `soundcloud_client_id` invoke with `rejected`, or the same
+/// `bilibili_fetch` again) and judges the new answer with
+/// `retried`/`attempt` advanced, so the repeat cannot loop.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExternalCommandOutcome {
+    Document(Value),
+    RetrySoundCloudClientId { rejected: String },
+    RetryBilibiliRiskControl,
+}
+
+/// The client ID a `soundcloud_client_id` invoke resolved,
+/// validated to the scraped shape (32 alphanumerics, the JS
+/// `CLIENT_ID_PATTERN`) before it is appended to an api-v2
+/// address. Anything else is the JS scrape failure, and the
+/// value itself is never echoed: it does not belong in an
+/// error or a log.
+pub fn soundcloud_client_id_from_command(value: &Value) -> Result<String, String> {
+    let id = value.as_str().unwrap_or_default();
+    if id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        Ok(id.to_owned())
+    } else {
+        Err("SoundCloud client ID not found".to_owned())
+    }
+}
+
+/// One api-v2 address from [`external_fetch_requests`] with the
+/// command's client ID set as its `client_id` parameter, like
+/// the JS `api` helper's `searchParams.set`: an existing
+/// `client_id` is replaced, other parameters keep their exact
+/// spelling. Only the api-v2 origin may carry the ID, so a
+/// plan or continuation address naming another host, a
+/// fragment, or whitespace is refused instead of leaking the
+/// ID there; an ID of the wrong shape is refused the same way
+/// as in [`soundcloud_client_id_from_command`].
+pub fn soundcloud_api_url(url: &str, client_id: &str) -> Result<String, String> {
+    let client_id = soundcloud_client_id_from_command(&Value::String(client_id.to_owned()))?;
+    let origin = opentubex_core::soundcloud_path::API_ORIGIN;
+    let rest = url
+        .strip_prefix(origin)
+        .filter(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
+        .filter(|_| !url.contains(['#', '\\']) && !url.chars().any(char::is_whitespace))
+        .ok_or_else(|| "SoundCloud API address is not allowed".to_owned())?;
+    let (path, query) = match rest.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (rest, ""),
+    };
+    let mut pairs: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            !pair.is_empty()
+                && percent_decode(pair.split('=').next().unwrap_or_default()) != "client_id"
+        })
+        .collect();
+    let client_pair = format!("client_id={client_id}");
+    pairs.push(&client_pair);
+    Ok(format!("{origin}{path}?{}", pairs.join("&")))
+}
+
+/// What one api-v2 answer means (`api` in soundcloud.js): a
+/// 401/403 on the first attempt asks for one retry with a
+/// fresh client ID, naming the rejected one for the command's
+/// `rejected` argument; the same answer after that retry, and
+/// every other non-2xx but 404, is the JS
+/// `SoundCloud returned HTTP {status}`. A 404 is the JS `null`
+/// document. A 2xx body must be JSON, as `response.json()`
+/// required; which shape it must have is
+/// [`external_document`]'s call, like the JS parsers'.
+pub fn soundcloud_response_outcome(
+    status: u16,
+    body: &str,
+    client_id: &str,
+    retried: bool,
+) -> Result<ExternalCommandOutcome, String> {
+    if matches!(status, 401 | 403) && !retried {
+        // The rejected ID goes back to the command, so it must
+        // be one the command could have produced.
+        let rejected = soundcloud_client_id_from_command(&Value::String(client_id.to_owned()))?;
+        return Ok(ExternalCommandOutcome::RetrySoundCloudClientId { rejected });
+    }
+    if status == 404 {
+        return Ok(ExternalCommandOutcome::Document(Value::Null));
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("SoundCloud returned HTTP {status}"));
+    }
+    let doc: Value = serde_json::from_str(body)
+        .map_err(|error| format!("SoundCloud response is not JSON: {error}"))?;
+    Ok(ExternalCommandOutcome::Document(doc))
+}
+
+/// What one `bilibili_fetch` answer means (`request` in
+/// bilibili.js over `readPlatformResponse`): the envelope must
+/// be `{status, body}` with a real HTTP status and a text
+/// body, or the command itself is broken and says so. A 412,
+/// or a risk-control code (`-352`/`-412`) in a 2xx answer,
+/// asks for a repeat while `attempt` (counting from 1) is
+/// under the JS three attempts, then is the JS risk-control
+/// error. A 404 and the not-found codes (`-404`, `147002`) are
+/// the JS `null` document; other non-2xx answers are
+/// `Bilibili returned HTTP {status}` with the body unread, as
+/// in the JS. A 2xx body that is not a JSON object carrying an
+/// integer `code` is `Bilibili returned no data`, never a
+/// not-found; a remaining non-zero code is the JS
+/// `Bilibili returned code {code}`. Code 0 hands the whole
+/// answer over, `data` included, for [`external_document`].
+/// The live-status slot is the caller's to soften: the JS
+/// catches a failed live lookup into no stream, so a caller
+/// filling that slot maps an `Err` here to a `Null` document
+/// instead of failing the channel page.
+pub fn bilibili_command_outcome(
+    value: &Value,
+    attempt: u32,
+) -> Result<ExternalCommandOutcome, String> {
+    let malformed = || "Bilibili command response is not {status, body}".to_owned();
+    let status = value
+        .get("status")
+        .and_then(Value::as_u64)
+        .filter(|status| (100..=599).contains(status))
+        .ok_or_else(malformed)? as u16;
+    let body = value
+        .get("body")
+        .and_then(Value::as_str)
+        .ok_or_else(malformed)?;
+    if status == 412 {
+        return if attempt < 3 {
+            Ok(ExternalCommandOutcome::RetryBilibiliRiskControl)
+        } else {
+            Err("Bilibili's risk control rejected the request".to_owned())
+        };
+    }
+    if status == 404 {
+        return Ok(ExternalCommandOutcome::Document(Value::Null));
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("Bilibili returned HTTP {status}"));
+    }
+    let answer: Value =
+        serde_json::from_str(body).map_err(|_| "Bilibili returned no data".to_owned())?;
+    let code = answer
+        .as_object()
+        .and_then(|_| answer.get("code"))
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "Bilibili returned no data".to_owned())?;
+    match code {
+        0 => Ok(ExternalCommandOutcome::Document(answer)),
+        -404 | 147002 => Ok(ExternalCommandOutcome::Document(Value::Null)),
+        -352 | -412 if attempt < 3 => Ok(ExternalCommandOutcome::RetryBilibiliRiskControl),
+        -352 | -412 => Err("Bilibili's risk control rejected the request".to_owned()),
+        other => Err(format!("Bilibili returned code {other}")),
+    }
+}
+
 /// What the shell (Tauri commands or web fetch) supplies. Methods
 /// are synchronous at this layer: an async shell resolves its
 /// futures before handing state over, keeping screens testable on
@@ -9938,6 +10113,174 @@ mod tests {
         assert!(external_fetch_requests(&target)
             .unwrap_err()
             .contains("series"));
+    }
+
+    #[test]
+    fn soundcloud_bilibili_command_outcomes_follow_the_js_rules() {
+        let client_id = "a".repeat(32);
+        // The command's bare string, validated and never echoed.
+        assert_eq!(
+            soundcloud_client_id_from_command(&json!(client_id)),
+            Ok(client_id.clone())
+        );
+        for value in [
+            json!("short"),
+            json!("a".repeat(31) + "!"),
+            json!(42),
+            Value::Null,
+        ] {
+            let error = soundcloud_client_id_from_command(&value).unwrap_err();
+            assert_eq!(error, "SoundCloud client ID not found");
+        }
+        // The ID is set on api-v2 addresses only, replacing a
+        // stale one and keeping the rest verbatim.
+        assert_eq!(
+            soundcloud_api_url(
+                "https://api-v2.soundcloud.com/users/183/tracks?limit=20&linked_partitioning=1",
+                &client_id
+            )
+            .unwrap(),
+            format!(
+                "https://api-v2.soundcloud.com/users/183/tracks?limit=20&linked_partitioning=1&client_id={client_id}"
+            )
+        );
+        assert_eq!(
+            soundcloud_api_url(
+                "https://api-v2.soundcloud.com/users/183?client_id=stale&x=1",
+                &client_id
+            )
+            .unwrap(),
+            format!("https://api-v2.soundcloud.com/users/183?x=1&client_id={client_id}")
+        );
+        for url in [
+            "https://soundcloud.com/artist",
+            "https://api-v2.soundcloud.com.evil.example/users/183",
+            "https://api-v2.soundcloud.com@evil.example/users/183",
+            "https://api-v2.soundcloud.com/users/183#frag",
+            "http://api-v2.soundcloud.com/users/183",
+        ] {
+            assert!(soundcloud_api_url(url, &client_id).is_err(), "{url}");
+        }
+        assert!(soundcloud_api_url("https://api-v2.soundcloud.com/users/183", "short").is_err());
+
+        // api() in soundcloud.js: one fresh-ID retry on 401/403,
+        // then the status is the error; 404 is null.
+        assert_eq!(
+            soundcloud_response_outcome(401, "", &client_id, false),
+            Ok(ExternalCommandOutcome::RetrySoundCloudClientId {
+                rejected: client_id.clone()
+            })
+        );
+        assert_eq!(
+            soundcloud_response_outcome(403, "", &client_id, true),
+            Err("SoundCloud returned HTTP 403".to_owned())
+        );
+        assert_eq!(
+            soundcloud_response_outcome(404, "<html>", &client_id, false),
+            Ok(ExternalCommandOutcome::Document(Value::Null))
+        );
+        assert_eq!(
+            soundcloud_response_outcome(500, "{}", &client_id, false),
+            Err("SoundCloud returned HTTP 500".to_owned())
+        );
+        assert!(
+            soundcloud_response_outcome(200, "<html>", &client_id, false)
+                .unwrap_err()
+                .contains("not JSON")
+        );
+        // A judged answer feeds the existing external models.
+        let user = json!({
+            "kind": "user", "id": 183, "username": "Artist",
+            "permalink_url": "https://soundcloud.com/artist"
+        });
+        let ExternalCommandOutcome::Document(user_doc) =
+            soundcloud_response_outcome(200, &user.to_string(), &client_id, false).unwrap()
+        else {
+            panic!("expected a document");
+        };
+        let target = parse_external_target("/external-channel?platform=soundcloud&id=183").unwrap();
+        let document =
+            external_document(&target, &[user_doc, json!({ "collection": [] })], 0).unwrap();
+        let channel = ExternalChannel::from_value(&document["channel"]).unwrap();
+        assert_eq!(channel.platform, "soundcloud");
+        assert_eq!(channel.name, "Artist");
+
+        // request() in bilibili.js over the {status, body}
+        // envelope: risk control repeats twice, then errors.
+        let envelope = |status: u64, body: &str| json!({ "status": status, "body": body });
+        for attempt in [1, 2] {
+            assert_eq!(
+                bilibili_command_outcome(&envelope(412, "<html>"), attempt),
+                Ok(ExternalCommandOutcome::RetryBilibiliRiskControl)
+            );
+            assert_eq!(
+                bilibili_command_outcome(&envelope(200, r#"{"code":-352}"#), attempt),
+                Ok(ExternalCommandOutcome::RetryBilibiliRiskControl)
+            );
+        }
+        for value in [envelope(412, ""), envelope(200, r#"{"code":-412}"#)] {
+            assert_eq!(
+                bilibili_command_outcome(&value, 3),
+                Err("Bilibili's risk control rejected the request".to_owned())
+            );
+        }
+        assert_eq!(
+            bilibili_command_outcome(&envelope(404, "<html>"), 1),
+            Ok(ExternalCommandOutcome::Document(Value::Null))
+        );
+        for body in [r#"{"code":-404}"#, r#"{"code":147002}"#] {
+            assert_eq!(
+                bilibili_command_outcome(&envelope(200, body), 1),
+                Ok(ExternalCommandOutcome::Document(Value::Null))
+            );
+        }
+        assert_eq!(
+            bilibili_command_outcome(&envelope(503, r#"{"code":0}"#), 1),
+            Err("Bilibili returned HTTP 503".to_owned())
+        );
+        assert_eq!(
+            bilibili_command_outcome(&envelope(200, r#"{"code":-101,"message":"x"}"#), 1),
+            Err("Bilibili returned code -101".to_owned())
+        );
+        // Broken answers are errors, never a not-found page.
+        for body in ["<html>", "null", "[1]", r#"{"data":{}}"#, r#"{"code":"0"}"#] {
+            assert_eq!(
+                bilibili_command_outcome(&envelope(200, body), 1),
+                Err("Bilibili returned no data".to_owned()),
+                "{body}"
+            );
+        }
+        for value in [
+            json!(null),
+            json!({ "body": "{}" }),
+            json!({ "status": "200", "body": "{}" }),
+            json!({ "status": 99, "body": "{}" }),
+            json!({ "status": 200 }),
+            json!({ "status": 200, "body": { "code": 0 } }),
+        ] {
+            assert_eq!(
+                bilibili_command_outcome(&value, 1),
+                Err("Bilibili command response is not {status, body}".to_owned()),
+                "{value}"
+            );
+        }
+        // Code 0 hands the answer to the existing models.
+        let space = json!({ "code": 0, "data": {
+            "card": { "mid": "123456", "name": "Example User" },
+            "archive": { "item": [] }
+        }});
+        let ExternalCommandOutcome::Document(space_doc) =
+            bilibili_command_outcome(&envelope(200, &space.to_string()), 1).unwrap()
+        else {
+            panic!("expected a document");
+        };
+        let target =
+            parse_external_target("/external-channel?platform=bilibili&id=123456").unwrap();
+        let document = external_document(&target, &[space_doc, Value::Null], 0).unwrap();
+        let channel = ExternalChannel::from_value(&document["channel"]).unwrap();
+        assert_eq!(channel.platform, "bilibili");
+        assert_eq!(channel.name, "Example User");
+        assert!(document["items"].as_array().unwrap().is_empty());
     }
 
     fn cached_feed() -> FeedCache {

@@ -36,7 +36,11 @@
 //! when chosen, minimizing hides when chosen, and disabling the
 //! tray restores hidden windows before the icon goes away, like
 //! Electron's `updateEnabled`. An explicit tray Close still
-//! closes (`closingWindowIds` in Electron), and a window hidden
+//! closes (`closingWindowIds` in Electron); when the renderer
+//! aborts that close, `tray_cancel_closing` forgets the mark
+//! idempotently (Electron's `cancelClosing` on a declined
+//! confirmation), so the next close is judged on the
+//! preferences again. A window hidden
 //! while maximized is maximized again when shown. The renderer
 //! tray commands (`tray_state`, `tray_set_visible`,
 //! `tray_toggle`, `power_save_blocker_start` /
@@ -122,7 +126,7 @@
 //! locale setting). Quit exits immediately; Electron routes
 //! it through the renderer's quit confirmation.
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 use std::collections::HashSet;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::Mutex;
@@ -219,6 +223,40 @@ impl ResolvedPreferences {
         already_hidden: bool,
     ) -> bool {
         self.hide_on_minimize && self.tray_enabled(refreshing_in_background) && !already_hidden
+    }
+}
+
+/// Windows closing from the tray menu, Electron's
+/// `closingWindowIds`: hide-on-close must not intercept them.
+/// Kept pure so the mark/cancel cycle is testable without a
+/// running tray.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+#[derive(Default)]
+struct ClosingWindows {
+    labels: HashSet<String>,
+}
+
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+impl ClosingWindows {
+    /// Marks a window closing from the tray, idempotently:
+    /// marking twice is one mark. True when newly marked.
+    fn mark(&mut self, label: &str) -> bool {
+        self.labels.insert(label.to_string())
+    }
+
+    fn is_closing(&self, label: &str) -> bool {
+        self.labels.contains(label)
+    }
+
+    /// Forgets the mark, Electron's `cancelClosing`, when the
+    /// renderer aborts the close (its confirmation was
+    /// declined) or the window is destroyed. Idempotent:
+    /// cancelling a window that is not closing, or cancelling
+    /// twice, changes nothing. True when a mark was removed,
+    /// so the caller can tell a real cancellation from a
+    /// repeat. Other windows keep their marks.
+    fn cancel(&mut self, label: &str) -> bool {
+        self.labels.remove(label)
     }
 }
 
@@ -833,7 +871,7 @@ struct TrayInner {
     maximized: HashSet<String>,
     /// Labels closing from the tray menu, which hide-on-close
     /// must not intercept (`closingWindowIds`).
-    closing: HashSet<String>,
+    closing: ClosingWindows,
     power_holders: PowerSaveHolders,
     inhibitor: Option<Inhibitor>,
     /// The session proxy in force, Electron's `proxyUrl`
@@ -990,15 +1028,23 @@ pub fn session_proxy_url(app: &tauri::AppHandle) -> Option<tauri::Url> {
 
 /// Forgets a tray Close the renderer aborted, so the next close
 /// is judged on the preferences again (Electron's
-/// `cancelClosing`).
+/// `cancelClosing`, called there when the close confirmation
+/// is declined). Idempotent: cancelling a window that is not
+/// closing, or cancelling twice, changes nothing and returns
+/// false; true means a mark was removed. No tray state yet
+/// also means nothing was marked, so that is false too, not
+/// an error. A no-op returning false on mobile.
 #[allow(dead_code)]
-pub fn cancel_closing(app: &tauri::AppHandle, label: &str) {
+pub fn cancel_closing(app: &tauri::AppHandle, label: &str) -> bool {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    with_inner(app, (), |inner| {
-        inner.closing.remove(label);
-    });
+    {
+        with_inner(app, false, |inner| inner.closing.cancel(label))
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    let _ = (app, label);
+    {
+        let _ = (app, label);
+        false
+    }
 }
 
 /// The tray presentation in force, for `lib.rs` callers that
@@ -1127,17 +1173,21 @@ pub fn tray_set_background_refresh(
 
 /// Forgets a tray Close the calling window's renderer aborted,
 /// so its next close is judged on the preferences again
-/// (Electron's `cancelClosing`).
+/// (Electron's `cancelClosing`). The calling window is the
+/// only one it can cancel, so one window cannot clear
+/// another's mark. Idempotent: repeats and cancels with no
+/// tray Close in flight return false and change nothing;
+/// true means a mark was removed. A renderer that ignores
+/// the return sees the old behavior.
 #[tauri::command]
 pub fn tray_cancel_closing(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if !renderer_window(window.label()) {
         return Err(format!("unknown window label {:?}", window.label()));
     }
-    cancel_closing(&app, window.label());
-    Ok(())
+    Ok(cancel_closing(&app, window.label()))
 }
 
 /// The session proxy state for the renderer, credentials
@@ -1357,7 +1407,7 @@ pub fn attach_window(app: &tauri::AppHandle, window: &WebviewWindow) {
             let hide = with_inner(&handle, false, |inner| {
                 inner.preferences.should_hide_on_close(
                     inner.refreshing_in_background,
-                    inner.closing.contains(&label),
+                    inner.closing.is_closing(&label),
                 )
             });
             if hide {
@@ -1399,7 +1449,7 @@ pub fn attach_window(app: &tauri::AppHandle, window: &WebviewWindow) {
             with_inner(&handle, (), |inner| {
                 inner.hidden.remove(&label);
                 inner.maximized.remove(&label);
-                inner.closing.remove(&label);
+                inner.closing.cancel(&label);
             });
             let _ = power_save_release(&handle, &label);
             refresh(&handle);
@@ -1612,17 +1662,24 @@ fn apply(app: &tauri::AppHandle, action: TrayAction) {
                 toggle_window(app, &window);
             }
         }
-        // Electron shows the window first, then closes it so
-        // the close confirmation can appear, and marks it
-        // closing so hide-on-close does not intercept the
-        // explicit Close.
+        // Electron shows the window first, then marks it
+        // closing and closes it so the close confirmation can
+        // appear, with hide-on-close not intercepting the
+        // explicit Close. If the close itself fails, the mark
+        // is cancelled again: a leaked mark would let every
+        // later manual close bypass hide-on-close. A close
+        // the renderer aborts instead is cancelled through
+        // `tray_cancel_closing`, like Electron's declined
+        // confirmation calling `cancelClosing`.
         TrayAction::CloseWindow(label) => {
             if let Some(window) = app.get_webview_window(&label) {
-                with_inner(app, (), |inner| {
-                    inner.closing.insert(label);
-                });
                 show_window(app, &window);
-                let _ = window.close();
+                with_inner(app, (), |inner| {
+                    inner.closing.mark(&label);
+                });
+                if window.close().is_err() {
+                    cancel_closing(app, &label);
+                }
             }
         }
     }
@@ -2127,6 +2184,43 @@ mod tests {
         assert!(preferences.should_hide_on_minimize(true, false));
         assert!(preferences.tray_enabled(true));
         assert!(!preferences.tray_enabled(false));
+    }
+
+    #[test]
+    fn cancel_closing_forgets_only_that_window_idempotently() {
+        let mut preferences = ResolvedPreferences::default();
+        preferences.configure(TrayPreferences {
+            hide_to_tray_on_close: Some(true),
+            ..Default::default()
+        });
+        let mut closing = ClosingWindows::default();
+        // Cancelling with no tray Close in flight is a no-op.
+        assert!(!closing.cancel("main"));
+        assert!(!closing.is_closing("main"));
+        // A tray Close marks the window, so hide-on-close does
+        // not intercept it; marking twice is one mark.
+        assert!(closing.mark("main"));
+        assert!(!closing.mark("main"));
+        assert!(closing.mark("window-1"));
+        assert!(!preferences.should_hide_on_close(false, closing.is_closing("main")));
+        // The renderer aborts (declined confirmation): the mark
+        // goes, the next close hides again, and the other
+        // window keeps its mark.
+        assert!(closing.cancel("main"));
+        assert!(!closing.is_closing("main"));
+        assert!(preferences.should_hide_on_close(false, closing.is_closing("main")));
+        assert!(closing.is_closing("window-1"));
+        // Repeating the cancel, or cancelling an unknown
+        // window, changes nothing.
+        assert!(!closing.cancel("main"));
+        assert!(!closing.cancel("window-2"));
+        assert!(closing.is_closing("window-1"));
+        // A later tray Close marks it again, and destroying
+        // the window forgets the mark the same way.
+        assert!(closing.mark("main"));
+        assert!(closing.cancel("main"));
+        assert!(closing.cancel("window-1"));
+        assert!(!closing.is_closing("window-1"));
     }
 
     #[test]

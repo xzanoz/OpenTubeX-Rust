@@ -10,14 +10,22 @@
 //! that do not parse, as the source does.
 //!
 //! Caller boundary: the fetch itself is [`crate::http::Transport`].
-//! Two source behaviors that transport cannot carry yet: the source
-//! sends `credentials: 'include'` because Rumble's Cloudflare front
-//! redirects requests without its cookie to the same page, and the
-//! session fetch of `platformFetch.js` keeps that cookie outside the
-//! renderer; the ureq transport keeps no cookies, so a caller that
-//! needs the cookie session must supply a transport that does. The
-//! source's abort signal is the transport's per-request timeout here,
-//! set to the source's 15 seconds.
+//! The source sends `credentials: 'include'` because Rumble's
+//! Cloudflare front redirects requests without its cookie to the
+//! same page, and the session fetch of `platformFetch.js` keeps that
+//! cookie outside the renderer (`useSessionCookies` in
+//! `src/main/rumblePages.js`). [`SessionTransport`] is that session
+//! here: it wraps a transport, keeps the anonymous cookies Rumble
+//! sets in memory, sends them back on later requests, and follows
+//! redirects itself, only to other Rumble pages. The wrapped
+//! transport must return redirect responses instead of following
+//! them, or the cookie on the redirect is lost before this module
+//! sees it; the ureq transport follows redirects by default, so it
+//! needs a no-redirect setting before it can sit under a session.
+//! One session has to be shared across requests for the cookie to
+//! survive between them. The source's abort signal is the
+//! transport's per-request timeout here, set to the source's 15
+//! seconds, spent across the whole redirect chain.
 //!
 //! Safety narrowings against the source, deliberate: every request URL
 //! is built here from a validated channel ID or an encoded search
@@ -33,7 +41,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -1373,6 +1382,452 @@ fn now_ms() -> i64 {
         .map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
+// ---------------------------------------------------------------------
+// The anonymous cookie session
+// ---------------------------------------------------------------------
+
+/// Redirects followed per request, the source's `MAX_REDIRECTS`.
+pub const MAX_REDIRECTS: u32 = 10;
+/// Cookies kept at once. The source's Electron session bounds its
+/// store itself; a Rumble session needs a handful, and the cap keeps
+/// a hostile or broken endpoint from growing it without bound. The
+/// oldest cookie goes first when a new one needs the room.
+pub const MAX_SESSION_COOKIES: usize = 50;
+/// Largest cookie kept, name and value together, the size RFC 6265
+/// asks user agents to support. Cloudflare's cookies are far below
+/// it. A larger one is dropped, not truncated.
+pub const MAX_COOKIE_BYTES: usize = 4096;
+/// Largest total of kept cookie names and values.
+pub const MAX_SESSION_COOKIE_BYTES: usize = 32 * 1024;
+/// Longest `Set-Cookie` header read, and most read per response, so
+/// parsing stays bounded whatever the endpoint sends.
+const MAX_SET_COOKIE_BYTES: usize = 8192;
+const MAX_SET_COOKIES_PER_RESPONSE: usize = 64;
+/// Longest lifetime kept, whatever `Max-Age` or `Expires` asks for.
+const MAX_COOKIE_LIFETIME_MS: i64 = 400 * 24 * 60 * 60 * 1000;
+
+/// One kept cookie. No `Debug`: values never reach a log, an error,
+/// or a debug print.
+struct Cookie {
+    name: String,
+    value: String,
+    /// Lowercase host the cookie belongs to.
+    domain: String,
+    /// Set without a `Domain` attribute: only that exact host.
+    host_only: bool,
+    path: String,
+    secure: bool,
+    /// Epoch milliseconds; `None` is a session cookie, kept while
+    /// the session lives and never written to disk.
+    expires: Option<i64>,
+    /// Insertion order, for eviction and send order.
+    seq: u64,
+}
+
+#[derive(Default)]
+struct CookieJar {
+    cookies: Vec<Cookie>,
+    next_seq: u64,
+}
+
+/// The Rumble session of `fetchRumblePage`: wraps a transport, keeps
+/// the cookies Rumble sets, sends them on later requests, and
+/// follows redirects manually so a redirect can set the cookie the
+/// next hop needs, as Cloudflare's redirect back to the same page
+/// does. Redirects may only lead to other Rumble pages.
+///
+/// The wrapped transport must surface redirect responses and
+/// `Set-Cookie` headers instead of following redirects itself (for
+/// ureq, `max_redirects(0)`). Cookies live in memory only, are sent
+/// only to Rumble hosts, and are stripped from the headers handed
+/// back, so they cannot leak into a caller's logs. A `Cookie`
+/// header on the caller's request is replaced, never forwarded: the
+/// session owns it, as the source's session fetch ignores renderer
+/// headers.
+pub struct SessionTransport<T> {
+    inner: T,
+    jar: Mutex<CookieJar>,
+}
+
+impl<T> SessionTransport<T> {
+    pub fn new(inner: T) -> Self {
+        Self {
+            inner,
+            jar: Mutex::new(CookieJar::default()),
+        }
+    }
+
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
+
+    fn lock_jar(&self) -> std::sync::MutexGuard<'_, CookieJar> {
+        // A poisoned lock still holds a usable jar; refusing every
+        // later request over one panicked holder helps nobody.
+        self.jar.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+impl<T> fmt::Debug for SessionTransport<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionTransport")
+            .field("cookies", &self.lock_jar().cookies.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A page the session may load, the source's `rumblePageUrl`: https
+/// on `rumble.com` or one subdomain label of it, no port, no
+/// credentials.
+fn is_rumble_page(address: &Address) -> bool {
+    if address.scheme != "https" || address.port.is_some() || address.has_credentials {
+        return false;
+    }
+    match address.host.strip_suffix(".rumble.com") {
+        Some(label) => {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        }
+        None => address.host == "rumble.com",
+    }
+}
+
+fn domain_matches(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn path_matches(request_path: &str, cookie_path: &str) -> bool {
+    request_path == cookie_path
+        || (request_path.starts_with(cookie_path)
+            && (cookie_path.ends_with('/')
+                || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')))
+}
+
+/// The path a cookie without a `Path` attribute belongs to, RFC 6265
+/// section 5.1.4.
+fn default_cookie_path(request_path: &str) -> String {
+    match request_path.rfind('/') {
+        Some(0) | None => "/".to_owned(),
+        Some(at) => request_path[..at].to_owned(),
+    }
+}
+
+/// Epoch milliseconds for an `Expires` date in IMF-fixdate form, the
+/// form Cloudflare sends. Other date forms read as no expiry.
+fn expires_timestamp(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let value = value.split_once(", ").map_or(value, |(_, rest)| rest);
+    let mut fields = value.split_whitespace();
+    let day: u32 = fields.next()?.parse().ok()?;
+    let month = match fields.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = fields.next()?.parse().ok()?;
+    let mut time = fields.next()?.split(':');
+    let hour: i64 = time.next()?.parse().ok()?;
+    let minute: i64 = time.next()?.parse().ok()?;
+    let second: i64 = time.next()?.parse().ok()?;
+    if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(((days * 24 + hour) * 60 + minute) * 60_000 + second * 1000)
+}
+
+impl CookieJar {
+    /// The `Cookie` header for a request, longest path first, then
+    /// oldest first. Expired cookies are dropped on the way.
+    fn header_for(&mut self, address: &Address, now: i64) -> Option<String> {
+        self.cookies
+            .retain(|cookie| cookie.expires.is_none_or(|expires| expires > now));
+        let mut sending: Vec<&Cookie> = self
+            .cookies
+            .iter()
+            .filter(|cookie| {
+                let domain = if cookie.host_only {
+                    address.host == cookie.domain
+                } else {
+                    domain_matches(&address.host, &cookie.domain)
+                };
+                domain
+                    && path_matches(&address.path, &cookie.path)
+                    && (!cookie.secure || address.scheme == "https")
+            })
+            .collect();
+        sending.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then(a.seq.cmp(&b.seq)));
+        if sending.is_empty() {
+            return None;
+        }
+        Some(
+            sending
+                .iter()
+                .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    }
+
+    /// Keeps what a response set, under the caps. Anything malformed,
+    /// oversized, or scoped outside Rumble is dropped, as a browser
+    /// drops it; an expired cookie deletes the one it names.
+    fn store(&mut self, address: &Address, headers: &[(String, String)], now: i64) {
+        for (_, header) in headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+            .take(MAX_SET_COOKIES_PER_RESPONSE)
+        {
+            if header.len() > MAX_SET_COOKIE_BYTES {
+                continue;
+            }
+            let mut segments = header.split(';');
+            let Some((name, value)) = segments.next().and_then(|pair| pair.split_once('=')) else {
+                continue;
+            };
+            let name = name.trim();
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .unwrap_or(value);
+            let name_ok = !name.is_empty()
+                && name.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(
+                            b,
+                            b'!' | b'#'
+                                | b'$'
+                                | b'%'
+                                | b'&'
+                                | b'\''
+                                | b'*'
+                                | b'+'
+                                | b'-'
+                                | b'.'
+                                | b'^'
+                                | b'_'
+                                | b'`'
+                                | b'|'
+                                | b'~'
+                        )
+                });
+            // No controls, spaces, or separators: the value goes back
+            // out in a header exactly as stored.
+            let value_ok = value
+                .bytes()
+                .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b';' | b'\\'));
+            if !name_ok || !value_ok {
+                continue;
+            }
+
+            let mut domain = None;
+            let mut path = None;
+            let mut max_age = None;
+            let mut expires = None;
+            let mut secure = false;
+            for attribute in segments {
+                let (key, attribute_value) = match attribute.split_once('=') {
+                    Some((key, value)) => (key.trim(), value.trim()),
+                    None => (attribute.trim(), ""),
+                };
+                match key.to_ascii_lowercase().as_str() {
+                    "domain" => domain = Some(attribute_value),
+                    "path" => path = Some(attribute_value),
+                    "max-age" => max_age = attribute_value.parse::<i64>().ok(),
+                    "expires" => expires = expires_timestamp(attribute_value),
+                    "secure" => secure = true,
+                    _ => {}
+                }
+            }
+
+            let (domain, host_only) = match domain {
+                Some(domain) => {
+                    let domain = domain
+                        .strip_prefix('.')
+                        .unwrap_or(domain)
+                        .to_ascii_lowercase();
+                    // Only Rumble's own domain: `Domain=com` matches
+                    // the request host too, and this session must
+                    // never carry a cookie scoped wider than Rumble.
+                    let own = domain == "rumble.com" || domain.ends_with(".rumble.com");
+                    if !own || !domain_matches(&address.host, &domain) {
+                        continue;
+                    }
+                    (domain, false)
+                }
+                None => (address.host.clone(), true),
+            };
+            let path = match path {
+                Some(path) if path.starts_with('/') => path.to_owned(),
+                _ => default_cookie_path(&address.path),
+            };
+            // The name prefixes a browser enforces.
+            let lower_name = name.to_ascii_lowercase();
+            if lower_name.starts_with("__secure-") && !secure {
+                continue;
+            }
+            if lower_name.starts_with("__host-") && (!secure || path != "/" || !host_only) {
+                continue;
+            }
+
+            let expires = match max_age {
+                Some(max_age) => Some(
+                    now.saturating_add(
+                        max_age
+                            .saturating_mul(1000)
+                            .clamp(-MAX_COOKIE_LIFETIME_MS, MAX_COOKIE_LIFETIME_MS),
+                    ),
+                ),
+                None => expires.map(|expires| expires.min(now + MAX_COOKIE_LIFETIME_MS)),
+            };
+            self.cookies.retain(|cookie| {
+                !(cookie.name == name && cookie.domain == domain && cookie.path == path)
+            });
+            if expires.is_some_and(|expires| expires <= now)
+                || name.len() + value.len() > MAX_COOKIE_BYTES
+            {
+                continue;
+            }
+            let size = name.len() + value.len();
+            loop {
+                let total: usize = self
+                    .cookies
+                    .iter()
+                    .map(|cookie| cookie.name.len() + cookie.value.len())
+                    .sum();
+                if self.cookies.len() < MAX_SESSION_COOKIES
+                    && total + size <= MAX_SESSION_COOKIE_BYTES
+                {
+                    break;
+                }
+                let oldest = self
+                    .cookies
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, cookie)| cookie.seq)
+                    .map(|(index, _)| index);
+                match oldest {
+                    Some(index) => {
+                        self.cookies.remove(index);
+                    }
+                    None => break,
+                }
+            }
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            self.cookies.push(Cookie {
+                name: name.to_owned(),
+                value: value.to_owned(),
+                domain,
+                host_only,
+                path,
+                secure,
+                expires,
+                seq,
+            });
+        }
+    }
+}
+
+impl<T: Transport> SessionTransport<T> {
+    fn exchange(
+        &self,
+        request: &Request,
+    ) -> std::result::Result<http::ResponseWithHeaders, http::Error> {
+        let mut current = request.clone();
+        // The whole chain shares the caller's budget, as the source's
+        // one timer covers its redirects.
+        let deadline = request.timeout.map(|timeout| Instant::now() + timeout);
+        let mut redirects = 0;
+        loop {
+            let address = parse_address(&current.url, None)
+                .filter(is_rumble_page)
+                .ok_or_else(|| http::Error::Network("not a Rumble page".to_owned()))?;
+            let mut hop = current.clone();
+            hop.headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
+            if let Some(cookie) = self.lock_jar().header_for(&address, now_ms()) {
+                hop.headers.push(("Cookie".to_owned(), cookie));
+            }
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(http::Error::Timeout);
+                }
+                hop.timeout = Some(remaining);
+            }
+            let mut headed = self.inner.send_with_headers(&hop)?;
+            self.lock_jar().store(&address, &headed.headers, now_ms());
+
+            let location = headed.header("location").map(str::to_owned);
+            let is_redirect = matches!(headed.response.status, 301 | 302 | 303 | 307 | 308);
+            let Some(location) = location.filter(|_| is_redirect) else {
+                // Kept cookies are the session's, not the caller's:
+                // they stay out of headers a caller might log.
+                headed
+                    .headers
+                    .retain(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"));
+                return Ok(headed);
+            };
+            redirects += 1;
+            if redirects > MAX_REDIRECTS {
+                return Err(http::Error::Network("too many redirects".to_owned()));
+            }
+            let target = parse_address(&location, Some(&address))
+                .filter(is_rumble_page)
+                .ok_or_else(|| http::Error::Network("redirect left Rumble".to_owned()))?;
+            let mut url = format!("https://{}{}", target.host, target.path);
+            if let Some(query) = &target.query {
+                url.push('?');
+                url.push_str(query);
+            }
+            current.url = url;
+            // A 303, and a 301 or 302 answering a POST, continue as
+            // a GET without the body, as `fetch` follows them.
+            if headed.response.status == 303
+                || (matches!(headed.response.status, 301 | 302)
+                    && current.method == http::Method::Post)
+            {
+                current.method = http::Method::Get;
+                current.body = None;
+                current.headers.retain(|(name, _)| {
+                    !name.eq_ignore_ascii_case("content-type")
+                        && !name.eq_ignore_ascii_case("content-length")
+                });
+            }
+        }
+    }
+}
+
+impl<T: Transport> Transport for SessionTransport<T> {
+    fn send(&self, request: &Request) -> std::result::Result<http::Response, http::Error> {
+        Ok(self.exchange(request)?.response)
+    }
+
+    fn send_with_headers(
+        &self,
+        request: &Request,
+    ) -> std::result::Result<http::ResponseWithHeaders, http::Error> {
+        self.exchange(request)
+    }
+}
+
 /// The source's `getChannel`: `None` for an ID that is not a channel
 /// ID or a channel Rumble doesn't know.
 pub fn get_channel(transport: &dyn Transport, id: &str) -> Result<Option<Channel>> {
@@ -1967,5 +2422,238 @@ Second line</p></a></article>
         );
         assert_eq!(date_timestamp(Some("1970-01-01T00:00:00Z")), Some(0));
         assert_eq!(date_timestamp(Some("not a date")), None);
+    }
+
+    fn headed(
+        status: u16,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> std::result::Result<ResponseWithHeaders, http::Error> {
+        Ok(ResponseWithHeaders {
+            response: Response {
+                status,
+                body: body.to_owned(),
+            },
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+        })
+    }
+
+    fn session_with(
+        responses: Vec<std::result::Result<ResponseWithHeaders, http::Error>>,
+    ) -> SessionTransport<FakeTransport> {
+        SessionTransport::new(FakeTransport {
+            responses: Mutex::new(responses.into()),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn sent_cookies(session: &SessionTransport<FakeTransport>) -> Vec<Option<String>> {
+        session
+            .inner()
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                request
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                    .map(|(_, value)| value.clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn session_keeps_the_cookie_cloudflare_sets_on_its_redirect() {
+        // The source's flow: no cookie, a redirect back to the same
+        // page that sets one, then the page. The cookie is still
+        // there for the next request, and never shows in a debug
+        // print or the headers handed back.
+        let session = session_with(vec![
+            headed(
+                302,
+                &[
+                    ("Location", "/search/video?q=example"),
+                    (
+                        "Set-Cookie",
+                        "__cf_bm=bm-secret; Domain=.rumble.com; Path=/; Secure; HttpOnly",
+                    ),
+                ],
+                "",
+            ),
+            headed(200, &[("Content-Type", "text/html")], VIDEO_SEARCH_PAGE),
+            headed(200, &[("Content-Type", "text/html")], VIDEO_SEARCH_PAGE),
+        ]);
+        let page = search(&session, "example", SearchType::Videos, None).unwrap();
+        assert_eq!(page.results.len(), 2);
+        search(&session, "example", SearchType::Videos, None).unwrap();
+        assert_eq!(
+            session.inner().urls(),
+            [
+                "https://rumble.com/search/video?q=example",
+                "https://rumble.com/search/video?q=example",
+                "https://rumble.com/search/video?q=example",
+            ]
+        );
+        assert_eq!(
+            sent_cookies(&session),
+            [
+                None,
+                Some("__cf_bm=bm-secret".to_owned()),
+                Some("__cf_bm=bm-secret".to_owned()),
+            ]
+        );
+        assert!(!format!("{session:?}").contains("bm-secret"));
+
+        let session = session_with(vec![headed(
+            200,
+            &[("Set-Cookie", "session=kept-secret; Path=/; Secure")],
+            "<html></html>",
+        )]);
+        let response = session
+            .send_with_headers(&Request::get("https://rumble.com/c/ExampleChannel"))
+            .unwrap();
+        assert!(response.headers.is_empty());
+    }
+
+    #[test]
+    fn session_redirects_stay_on_rumble_and_stop_at_the_cap() {
+        // A redirect off Rumble is refused before it is followed,
+        // and the error echoes neither the target nor the cookie.
+        let session = session_with(vec![headed(
+            302,
+            &[
+                ("Location", "https://evil.example.test/steal"),
+                ("Set-Cookie", "session=kept-secret; Path=/"),
+            ],
+            "",
+        )]);
+        let error = session
+            .send(&Request::get("https://rumble.com/c/ExampleChannel"))
+            .unwrap_err();
+        assert_eq!(session.inner().urls().len(), 1);
+        assert!(!format!("{error} {error:?}").contains("evil"));
+        assert!(!format!("{error} {error:?}").contains("kept-secret"));
+
+        // A page that is not Rumble's is never sent at all, and a
+        // caller's own Cookie header is not forwarded.
+        let session = session_with(vec![headed(200, &[], "<html></html>")]);
+        assert!(session
+            .send(&Request::get("https://evil.example.test/"))
+            .is_err());
+        assert!(session.inner().urls().is_empty());
+        let request =
+            Request::get("https://rumble.com/c/ExampleChannel").header("Cookie", "caller=1");
+        session.send(&request).unwrap();
+        assert_eq!(sent_cookies(&session), [None]);
+
+        // The source follows ten redirects and fails on the next.
+        let session = session_with(
+            (0..=MAX_REDIRECTS)
+                .map(|_| headed(302, &[("Location", "/c/ExampleChannel")], ""))
+                .collect(),
+        );
+        assert!(session
+            .send(&Request::get("https://rumble.com/c/ExampleChannel"))
+            .is_err());
+        assert_eq!(
+            session.inner().urls().len(),
+            usize::try_from(MAX_REDIRECTS).unwrap() + 1
+        );
+    }
+
+    #[test]
+    fn session_cookies_keep_their_domain_and_path_scope() {
+        let session = session_with(vec![
+            headed(
+                200,
+                &[
+                    ("Set-Cookie", "wide=1; Domain=.rumble.com; Path=/"),
+                    ("Set-Cookie", "host=1; Path=/"),
+                    ("Set-Cookie", "scoped=1; Path=/search"),
+                    (
+                        "Set-Cookie",
+                        "elsewhere=1; Domain=evil.example.test; Path=/",
+                    ),
+                    ("Set-Cookie", "suffix=1; Domain=com; Path=/"),
+                ],
+                "",
+            ),
+            headed(200, &[], ""),
+            headed(200, &[], ""),
+        ]);
+        session
+            .send(&Request::get("https://rumble.com/search/video?q=example"))
+            .unwrap();
+        // www gets the domain cookie only: the host cookie belongs
+        // to rumble.com itself, the scoped one to /search.
+        session
+            .send(&Request::get("https://www.rumble.com/c/ExampleChannel"))
+            .unwrap();
+        session
+            .send(&Request::get("https://rumble.com/search/video?q=example"))
+            .unwrap();
+        let sent = sent_cookies(&session);
+        assert_eq!(sent[1].as_deref(), Some("wide=1"));
+        // Longest path first.
+        assert_eq!(sent[2].as_deref(), Some("scoped=1; wide=1; host=1"));
+    }
+
+    #[test]
+    fn session_cookie_caps_expiry_and_replacement() {
+        let mut headers: Vec<(String, String)> = (0..MAX_SESSION_COOKIES + 5)
+            .map(|index| ("Set-Cookie".to_owned(), format!("c{index}=v; Path=/")))
+            .collect();
+        headers.push((
+            "Set-Cookie".to_owned(),
+            format!("big={}; Path=/", "x".repeat(MAX_COOKIE_BYTES)),
+        ));
+        let session = session_with(vec![
+            Ok(ResponseWithHeaders {
+                response: Response {
+                    status: 200,
+                    body: String::new(),
+                },
+                headers,
+            }),
+            headed(200, &[], ""),
+            // Max-Age wins over a past Expires, then Max-Age=0
+            // deletes; a past Expires alone stores nothing.
+            headed(
+                200,
+                &[
+                    (
+                        "Set-Cookie",
+                        "kept=1; Path=/; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+                    ),
+                    (
+                        "Set-Cookie",
+                        "gone=1; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+                    ),
+                ],
+                "",
+            ),
+            headed(200, &[], ""),
+            headed(200, &[("Set-Cookie", "kept=; Path=/; Max-Age=0")], ""),
+            headed(200, &[], ""),
+        ]);
+        for _ in 0..6 {
+            session
+                .send(&Request::get("https://rumble.com/c/ExampleChannel"))
+                .unwrap();
+        }
+        let sent = sent_cookies(&session);
+        // Capped at the count, oldest evicted, oversized dropped.
+        let capped = sent[1].clone().unwrap();
+        assert_eq!(capped.matches('=').count(), MAX_SESSION_COOKIES);
+        assert!(!capped.contains("c0="));
+        assert!(!capped.contains("big="));
+        assert!(sent[3].clone().unwrap().contains("kept=1"));
+        assert!(!sent[3].clone().unwrap().contains("gone="));
+        assert!(!sent[5].clone().unwrap().contains("kept="));
     }
 }

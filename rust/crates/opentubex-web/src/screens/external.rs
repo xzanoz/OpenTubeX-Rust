@@ -12,7 +12,11 @@
 //! `ExternalCategory`, `TwitchPage` under `src/renderer/views`.
 //!
 //! Caller boundary, same as the other screens: these components never
-//! fetch. The shell supplies documents and callbacks; the play link is
+//! fetch. The one fetch below, [`fetch_external_shell_get`], is not a
+//! component: the caller hands it each planned SoundCloud/Bilibili
+//! GET and keeps the loading/error/retry state the screens render
+//! through `FeedStatus`. The shell supplies documents and callbacks;
+//! the play link is
 //! the `#/external-media?url=...` hash route `ExternalMedia.vue` reads,
 //! and the original page stays one anchor away. On that route the
 //! screen owns the player bridge host the way `WatchShell` does: it
@@ -1320,6 +1324,429 @@ pub fn twitch_redeem_plan(
         input["emoteID"] = Value::String(emote_id.to_owned());
     }
     Ok(TwitchRedeemPlan { field, input })
+}
+
+// ---------------------------------------------------------------- shell fetch
+
+/// Answer callback for one external GET, the shape the caller's
+/// parallel fetch round already hands each request.
+pub type ExternalFetchDone = Box<dyn FnOnce(Result<Value, String>)>;
+
+/// The two platforms whose planned GETs cannot run as a plain
+/// webview fetch: SoundCloud's api-v2 needs the web app's
+/// `client_id`, which only the shell scrapes
+/// (`soundcloud_client_id` in `rust/shell/src/soundcloud.rs`), and
+/// Bilibili's APIs reject a foreign origin, which only the shell
+/// proxy avoids (`bilibili_fetch` in
+/// `rust/shell/src/bilibili_proxy.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellFetchPlatform {
+    SoundCloud,
+    Bilibili,
+}
+
+impl ShellFetchPlatform {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::SoundCloud => "soundcloud",
+            Self::Bilibili => "bilibili",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        platform_name(self.id())
+    }
+}
+
+/// Which shell path one planned GET takes, by exact https host:
+/// SoundCloud's api-v2, or one of the three Bilibili API hosts the
+/// shell proxy allowlists. Page hosts, lookalike suffixes, ports
+/// and credentials answer `None`, so the caller keeps its plain
+/// fetch for everything else.
+pub fn shell_fetch_platform(url: &str) -> Option<ShellFetchPlatform> {
+    if !url
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        return None;
+    }
+    let page = site_page(url, false, |_| true)?;
+    match page.host.as_str() {
+        "api-v2.soundcloud.com" => Some(ShellFetchPlatform::SoundCloud),
+        "api.bilibili.com" | "api.live.bilibili.com" | "app.bilibili.com" => {
+            Some(ShellFetchPlatform::Bilibili)
+        }
+        _ => None,
+    }
+}
+
+/// `url` with its `client_id` query parameter set to `client_id`,
+/// replacing any earlier one, as `searchParams.set` in
+/// soundcloud.js does. The ID is the public web-app identifier;
+/// it still never appears in an error this file builds.
+pub fn soundcloud_url_with_client_id(url: &str, client_id: &str) -> String {
+    let (before_fragment, fragment) = match url.split_once('#') {
+        Some((before, fragment)) => (before, format!("#{fragment}")),
+        None => (url, String::new()),
+    };
+    let (base, query) = match before_fragment.split_once('?') {
+        Some((base, query)) => (base, query),
+        None => (before_fragment, ""),
+    };
+    let mut pairs: Vec<String> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some("client_id"))
+        .map(str::to_owned)
+        .collect();
+    pairs.push(format!("client_id={}", encode_query(client_id)));
+    format!("{base}?{}{fragment}", pairs.join("&"))
+}
+
+/// One Bilibili answer body as the document the data layer folds.
+/// A JSON body passes through whatever the status: Bilibili names
+/// its failures in the body's `code` (412 risk control included),
+/// and the folder turns that into the message. A body that is not
+/// JSON is the HTTP status, or invalid JSON on a success status.
+fn bilibili_body_document(status: u16, body: &str) -> Result<Value, String> {
+    match serde_json::from_str(body) {
+        Ok(doc) => Ok(doc),
+        Err(_) if (200..300).contains(&status) => Err("Bilibili returned invalid JSON".to_owned()),
+        Err(_) => Err(format!("Bilibili returned HTTP {status}")),
+    }
+}
+
+/// The `{status, body}` answer of the shell's `bilibili_fetch`
+/// command as a document; a malformed answer is an error, never
+/// an empty document pretending the platform answered.
+pub fn bilibili_shell_document(answer: &Value) -> Result<Value, String> {
+    let status = answer
+        .get("status")
+        .and_then(Value::as_u64)
+        .filter(|status| *status <= u64::from(u16::MAX))
+        .ok_or_else(|| "Bilibili shell answer carried no status".to_owned())?
+        as u16;
+    let body = answer
+        .get("body")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Bilibili shell answer carried no body".to_owned())?;
+    bilibili_body_document(status, body)
+}
+
+/// One SoundCloud api-v2 answer as a document, mirroring `api()`
+/// in soundcloud.js: 404 is `null` (the folder names the missing
+/// channel or playlist), another failure status is the HTTP
+/// error, a success body must be JSON. On the plain web a
+/// 401/403 also says why: without the shell there is no client
+/// ID to send, so retrying in the browser cannot fix it.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn soundcloud_document(status: u16, body: &str, plain_web: bool) -> Result<Value, String> {
+    match status {
+        404 => Ok(Value::Null),
+        401 | 403 if plain_web => Err(format!(
+            "SoundCloud returned HTTP {status}. The plain web build \
+             cannot read SoundCloud's client ID; this page needs the \
+             Tauri shell."
+        )),
+        _ if (200..300).contains(&status) => {
+            serde_json::from_str(body).map_err(|_| "SoundCloud returned invalid JSON".to_owned())
+        }
+        _ => Err(format!("SoundCloud returned HTTP {status}")),
+    }
+}
+
+/// Runs one planned external GET through the shell when it is a
+/// SoundCloud api-v2 or Bilibili API address, answering `true`;
+/// any other address answers `false` untouched, so the caller
+/// runs its plain fetch. The caller owns the state around this:
+/// loading until `done` fires, the error text under the screen's
+/// retry button after it.
+///
+/// In the Tauri shell, Bilibili goes through `bilibili_fetch` and
+/// SoundCloud first asks `soundcloud_client_id` (no rejected ID),
+/// appends the ID, and on a 401/403 asks once more with that ID
+/// as `rejected` and retries, like `api()` in soundcloud.js. On
+/// the plain web there is no shell to ask, so the GET runs
+/// directly and its real failure is the answer, named as a
+/// plain-web limit where the shell is what is missing; nothing
+/// reports success the platform did not give.
+pub fn fetch_external_shell_get(url: String, done: ExternalFetchDone) -> bool {
+    let Some(platform) = shell_fetch_platform(&url) else {
+        return false;
+    };
+    #[cfg(target_arch = "wasm32")]
+    shell_fetch::start(platform, url, done);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = &url;
+        done(Err(format!(
+            "{} needs the browser or the Tauri shell; this host \
+             build has neither.",
+            platform.name()
+        )));
+    }
+    true
+}
+
+/// The wasm half: `window.__TAURI__.core.invoke` for the shell
+/// commands and `window.fetch` for the SoundCloud api-v2 call
+/// (and the plain-web attempts), through `Reflect` like the
+/// caller's promise plumbing, so no new dependency enters.
+#[cfg(target_arch = "wasm32")]
+mod shell_fetch {
+    use super::{
+        bilibili_body_document, bilibili_shell_document, soundcloud_document,
+        soundcloud_url_with_client_id, ExternalFetchDone, ShellFetchPlatform,
+    };
+    use leptos::web_sys::js_sys::{Function, Reflect, JSON};
+    use serde_json::{json, Value};
+    use wasm_bindgen::{JsCast, JsValue};
+
+    fn get(object: &JsValue, name: &str) -> Option<JsValue> {
+        Reflect::get(object, &JsValue::from_str(name))
+            .ok()
+            .filter(|value| !value.is_undefined() && !value.is_null())
+    }
+
+    fn error_text(value: &JsValue) -> String {
+        if let Some(text) = value.as_string() {
+            return text;
+        }
+        if let Some(text) = get(value, "message").and_then(|message| message.as_string()) {
+            if !text.is_empty() {
+                return text;
+            }
+        }
+        JSON::stringify(value)
+            .ok()
+            .and_then(|text| JsValue::from(text).as_string())
+            .unwrap_or_else(|| "request failed".to_owned())
+    }
+
+    fn call(object: &JsValue, name: &str, args: &[JsValue]) -> Result<JsValue, String> {
+        let function = get(object, name)
+            .and_then(|value| value.dyn_into::<Function>().ok())
+            .ok_or_else(|| format!("{name} is not available"))?;
+        match args {
+            [] => function.call0(object),
+            [one] => function.call1(object, one),
+            [one, two] => function.call2(object, one, two),
+            _ => return Err(format!("too many arguments for {name}")),
+        }
+        .map_err(|error| error_text(&error))
+    }
+
+    /// A callback both promise branches can hold; whichever fires
+    /// first takes it, the other finds nothing.
+    type SharedDone<T> = std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce(T)>>>>;
+
+    fn share<T>(done: Box<dyn FnOnce(T)>) -> SharedDone<T> {
+        std::rc::Rc::new(std::cell::RefCell::new(Some(done)))
+    }
+
+    fn finish<T>(done: &SharedDone<T>, result: T) {
+        if let Some(done) = done.borrow_mut().take() {
+            done(result);
+        }
+    }
+
+    fn then(promise: &JsValue, on_ok: Box<dyn FnOnce(JsValue)>, on_err: Box<dyn FnOnce(JsValue)>) {
+        let Some(then) = get(promise, "then").and_then(|value| value.dyn_into::<Function>().ok())
+        else {
+            on_err(JsValue::from_str("request did not return a promise"));
+            return;
+        };
+        let ok = wasm_bindgen::closure::Closure::once_into_js(move |value: JsValue| {
+            on_ok(value);
+            JsValue::UNDEFINED
+        });
+        let err = wasm_bindgen::closure::Closure::once_into_js(move |value: JsValue| {
+            on_err(value);
+            JsValue::UNDEFINED
+        });
+        let _ = then.call2(promise, &ok, &err);
+    }
+
+    fn to_json(value: &JsValue) -> Result<Value, String> {
+        let text = JSON::stringify(value)
+            .map_err(|error| error_text(&error))?
+            .as_string()
+            .ok_or_else(|| "response was not JSON".to_owned())?;
+        serde_json::from_str(&text).map_err(|error| error.to_string())
+    }
+
+    /// `window.__TAURI__.core` when the shell injected it; its
+    /// absence is the plain web build.
+    fn tauri_core() -> Option<JsValue> {
+        let window: JsValue = leptos::web_sys::window()?.into();
+        get(&window, "__TAURI__").and_then(|tauri| get(&tauri, "core"))
+    }
+
+    /// One shell command with camelCase argument keys; a rejected
+    /// promise is the command's error text, unchanged.
+    fn invoke(command: &'static str, args: Value, done: ExternalFetchDone) {
+        let Some(core) = tauri_core() else {
+            done(Err(format!(
+                "The {command} shell command is not available in \
+                 this build."
+            )));
+            return;
+        };
+        let promise = JSON::parse(&args.to_string())
+            .map_err(|error| error_text(&error))
+            .and_then(|args| call(&core, "invoke", &[JsValue::from_str(command), args]));
+        match promise {
+            Ok(promise) => {
+                let done = share(done);
+                let done_ok = done.clone();
+                then(
+                    &promise,
+                    Box::new(move |value| finish(&done_ok, to_json(&value))),
+                    Box::new(move |error| finish(&done, Err(error_text(&error)))),
+                );
+            }
+            Err(message) => done(Err(message)),
+        }
+    }
+
+    /// One plain GET as status plus body text. Transport errors
+    /// come back as text; the caller decides whether naming them
+    /// could leak anything (the SoundCloud caller does not).
+    fn fetch_text(url: String, done: Box<dyn FnOnce(Result<(u16, String), String>)>) {
+        let Some(window) = leptos::web_sys::window() else {
+            done(Err("no browser window".to_owned()));
+            return;
+        };
+        let window: JsValue = window.into();
+        let promise = match call(&window, "fetch", &[JsValue::from_str(&url)]) {
+            Ok(promise) => promise,
+            Err(message) => {
+                done(Err(message));
+                return;
+            }
+        };
+        let done = share(done);
+        let done_ok = done.clone();
+        then(
+            &promise,
+            Box::new(move |response| {
+                let status = get(&response, "status")
+                    .and_then(|status| status.as_f64())
+                    .unwrap_or(0.0) as u16;
+                match call(&response, "text", &[]) {
+                    Ok(body_promise) => {
+                        let done_body = done_ok.clone();
+                        then(
+                            &body_promise,
+                            Box::new(move |body| {
+                                finish(
+                                    &done_body,
+                                    Ok((status, body.as_string().unwrap_or_default())),
+                                )
+                            }),
+                            Box::new(move |error| {
+                                finish(
+                                    &done_ok,
+                                    Err(format!(
+                                        "HTTP {status} without a readable body: {}",
+                                        error_text(&error)
+                                    )),
+                                )
+                            }),
+                        );
+                    }
+                    Err(message) => finish(&done_ok, Err(message)),
+                }
+            }),
+            Box::new(move |error| finish(&done, Err(error_text(&error)))),
+        );
+    }
+
+    pub fn start(platform: ShellFetchPlatform, url: String, done: ExternalFetchDone) {
+        let in_shell = tauri_core().is_some();
+        match (platform, in_shell) {
+            (ShellFetchPlatform::Bilibili, true) => {
+                invoke(
+                    "bilibili_fetch",
+                    json!({ "url": url }),
+                    Box::new(move |result| {
+                        done(result.and_then(|answer| bilibili_shell_document(&answer)))
+                    }),
+                );
+            }
+            (ShellFetchPlatform::Bilibili, false) => {
+                fetch_text(
+                    url,
+                    Box::new(move |result| {
+                        done(match result {
+                            Ok((status, body)) => bilibili_body_document(status, &body),
+                            Err(message) => Err(format!(
+                                "Bilibili could not be reached from the \
+                                 plain web build ({message}); its API \
+                                 rejects foreign origins, so this page \
+                                 needs the Tauri shell."
+                            )),
+                        })
+                    }),
+                );
+            }
+            (ShellFetchPlatform::SoundCloud, true) => soundcloud_attempt(url, None, done),
+            (ShellFetchPlatform::SoundCloud, false) => {
+                fetch_text(
+                    url,
+                    Box::new(move |result| {
+                        done(match result {
+                            Ok((status, body)) => soundcloud_document(status, &body, true),
+                            Err(_) => Err("SoundCloud could not be reached from the \
+                                 plain web build; this page needs the \
+                                 Tauri shell."
+                                .to_owned()),
+                        })
+                    }),
+                );
+            }
+        }
+    }
+
+    /// One SoundCloud attempt: ask the shell for the client ID
+    /// (naming the rejected one on the retry), call api-v2 with
+    /// it, and on a 401/403 retry once with a fresh ID. The ID
+    /// itself reaches no error text.
+    fn soundcloud_attempt(url: String, rejected: Option<String>, done: ExternalFetchDone) {
+        let retried = rejected.is_some();
+        invoke(
+            "soundcloud_client_id",
+            json!({ "rejected": rejected }),
+            Box::new(move |result| {
+                let client_id = match result {
+                    Ok(Value::String(id))
+                        if id.len() == 32
+                            && id.bytes().all(|byte| byte.is_ascii_alphanumeric()) =>
+                    {
+                        id
+                    }
+                    Ok(_) => {
+                        done(Err("SoundCloud client ID not found".to_owned()));
+                        return;
+                    }
+                    Err(message) => {
+                        done(Err(message));
+                        return;
+                    }
+                };
+                let request = soundcloud_url_with_client_id(&url, &client_id);
+                fetch_text(
+                    request,
+                    Box::new(move |result| match result {
+                        Ok((401 | 403, _)) if !retried => {
+                            soundcloud_attempt(url, Some(client_id), done)
+                        }
+                        Ok((status, body)) => done(soundcloud_document(status, &body, false)),
+                        Err(_) => done(Err("SoundCloud request failed".to_owned())),
+                    }),
+                );
+            }),
+        );
+    }
 }
 
 // ---------------------------------------------------------------- components
@@ -3293,5 +3720,141 @@ mod tests {
         assert_eq!(cards_from_value(&json!({ "kind": "item" })), []);
         assert_eq!(playlists_from_value(&json!(null)), []);
         assert_eq!(channels_from_value(&json!("nope")), []);
+    }
+
+    #[test]
+    fn shell_fetch_takes_only_the_api_hosts() {
+        assert_eq!(
+            shell_fetch_platform("https://api-v2.soundcloud.com/users/1/tracks?limit=20"),
+            Some(ShellFetchPlatform::SoundCloud)
+        );
+        for url in [
+            "https://api.bilibili.com/x/web-interface/card?mid=1",
+            "https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids?uids%5B%5D=1",
+            "https://app.bilibili.com/x/v2/space?mid=1",
+        ] {
+            assert_eq!(
+                shell_fetch_platform(url),
+                Some(ShellFetchPlatform::Bilibili),
+                "{url}"
+            );
+        }
+        // Page hosts, lookalikes and non-https stay on the
+        // caller's plain fetch.
+        for url in [
+            "https://soundcloud.com/artist",
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "https://api.bilibili.com.evil.example/x",
+            "https://evilapi.bilibili.com/x",
+            "http://api.bilibili.com/x",
+            "https://api.bilibili.com:8443/x",
+            "https://user@api-v2.soundcloud.com/users/1",
+            "https://api.media.ccc.de/public/conferences/38c3",
+        ] {
+            assert_eq!(shell_fetch_platform(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn client_id_is_set_not_duplicated() {
+        assert_eq!(
+            soundcloud_url_with_client_id(
+                "https://api-v2.soundcloud.com/users/1/tracks?limit=20&linked_partitioning=1",
+                "abc"
+            ),
+            "https://api-v2.soundcloud.com/users/1/tracks?limit=20&linked_partitioning=1&client_id=abc"
+        );
+        // A rejected ID is replaced, other parameters keep order.
+        assert_eq!(
+            soundcloud_url_with_client_id(
+                "https://api-v2.soundcloud.com/users/1?client_id=old&x=1",
+                "new"
+            ),
+            "https://api-v2.soundcloud.com/users/1?x=1&client_id=new"
+        );
+        assert_eq!(
+            soundcloud_url_with_client_id("https://api-v2.soundcloud.com/playlists/9", "abc"),
+            "https://api-v2.soundcloud.com/playlists/9?client_id=abc"
+        );
+    }
+
+    #[test]
+    fn bilibili_shell_answer_becomes_a_document_or_an_error() {
+        assert_eq!(
+            bilibili_shell_document(&json!({
+                "status": 200,
+                "body": "{\"code\":0,\"data\":{\"mid\":1}}"
+            })),
+            Ok(json!({ "code": 0, "data": { "mid": 1 } }))
+        );
+        // Risk control keeps its JSON body for the folder to name.
+        assert_eq!(
+            bilibili_shell_document(&json!({
+                "status": 412,
+                "body": "{\"code\":-412,\"message\":\"risk\"}"
+            })),
+            Ok(json!({ "code": -412, "message": "risk" }))
+        );
+        assert_eq!(
+            bilibili_shell_document(&json!({ "status": 500, "body": "<html>" })),
+            Err("Bilibili returned HTTP 500".to_owned())
+        );
+        assert!(bilibili_shell_document(&json!({ "body": "{}" })).is_err());
+        assert!(bilibili_shell_document(&json!({ "status": 200 })).is_err());
+        assert!(bilibili_shell_document(&json!(null)).is_err());
+    }
+
+    #[test]
+    fn soundcloud_answer_mirrors_the_js_api_helper() {
+        assert_eq!(
+            soundcloud_document(200, "{\"id\":1}", false),
+            Ok(json!({ "id": 1 }))
+        );
+        assert_eq!(soundcloud_document(404, "", false), Ok(Value::Null));
+        assert_eq!(
+            soundcloud_document(500, "", false),
+            Err("SoundCloud returned HTTP 500".to_owned())
+        );
+        assert!(soundcloud_document(200, "not json", false).is_err());
+        // Plain web 401 names the missing shell instead of
+        // pretending a browser retry can fix it.
+        let plain = soundcloud_document(401, "", true).unwrap_err();
+        assert!(
+            plain.contains("HTTP 401") && plain.contains("Tauri shell"),
+            "{plain}"
+        );
+        assert_eq!(
+            soundcloud_document(403, "", false),
+            Err("SoundCloud returned HTTP 403".to_owned())
+        );
+    }
+
+    #[test]
+    fn shell_get_leaves_other_hosts_to_the_caller() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let called = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&called);
+        assert!(!fetch_external_shell_get(
+            "https://api.media.ccc.de/public/conferences/38c3".to_owned(),
+            Box::new(move |_| flag.set(true)),
+        ));
+        assert!(!called.get());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shell_get_on_the_host_build_answers_an_honest_error() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let answer = Rc::new(RefCell::new(None));
+        let slot = Rc::clone(&answer);
+        assert!(fetch_external_shell_get(
+            "https://api.bilibili.com/x/web-interface/card?mid=1".to_owned(),
+            Box::new(move |result| *slot.borrow_mut() = Some(result)),
+        ));
+        let binding = answer.borrow();
+        let message = binding.as_ref().expect("done fired").as_ref().unwrap_err();
+        assert!(message.contains("Bilibili"), "{message}");
     }
 }

@@ -1174,6 +1174,42 @@ pub enum BridgeEvent {
     /// A `getState()` snapshot (or bare position detail) to merge;
     /// see [`Player::merge_get_state`].
     Snapshot(PlayerSnapshot),
+    /// SABR `STREAM_PROTECTION_STATUS` from a UMP answer
+    /// (`sabr:attestation-pending` status 2,
+    /// `sabr:attestation-required` status 3,
+    /// `sabr:stream-protection` otherwise, in `player-bridge.js`).
+    /// `scheme` names the stream it belongs to; a scheme that is
+    /// not the current session's is a stale stream's answer.
+    /// `now_ms` is the host's clock stamp (`nowMs`) when it adds
+    /// one; the bridge does not, so it defaults to 0 and mint
+    /// backoff then only advances through [`Player::sabr_tick`].
+    SabrStreamProtection {
+        scheme: String,
+        status: i64,
+        now_ms: u64,
+    },
+    /// SABR backoff answer (`sabr:backoff`, `backoffTimeMs`):
+    /// counted toward withheld-media detection.
+    SabrBackoff {
+        scheme: String,
+        backoff_ms: u64,
+        now_ms: u64,
+    },
+    /// Server asked for a player reload (`sabr:reload-player`,
+    /// `RELOAD_PLAYER_RESPONSE`).
+    SabrReloadPlayer {
+        scheme: String,
+    },
+    /// SABR error part (`sabr:error`, `sabrError {type, code}`).
+    SabrError {
+        scheme: String,
+        message: String,
+    },
+    /// SABR redirect part (`sabr:redirect`); the host's UMP hook
+    /// follows it, Rust only records that it happened.
+    SabrRedirect {
+        scheme: String,
+    },
 }
 
 impl BridgeEvent {
@@ -1231,6 +1267,37 @@ impl BridgeEvent {
                 "inPictureInPicture": in_picture_in_picture,
             }),
             Self::Snapshot(snapshot) => snapshot.to_json(),
+            Self::SabrStreamProtection {
+                scheme,
+                status,
+                now_ms,
+            } => json!({
+                "type": match status {
+                    2 => "sabr:attestation-pending",
+                    3 => "sabr:attestation-required",
+                    _ => "sabr:stream-protection",
+                },
+                "scheme": scheme, "streamProtectionStatus": status,
+                "attestationPending": *status == 2,
+                "attestationRequired": *status == 3, "nowMs": now_ms,
+            }),
+            Self::SabrBackoff {
+                scheme,
+                backoff_ms,
+                now_ms,
+            } => json!({
+                "type": "sabr:backoff", "scheme": scheme,
+                "backoffTimeMs": backoff_ms, "nowMs": now_ms,
+            }),
+            Self::SabrReloadPlayer { scheme } => json!({
+                "type": "sabr:reload-player", "scheme": scheme, "reloadPlayer": true,
+            }),
+            Self::SabrError { scheme, message } => json!({
+                "type": "sabr:error", "scheme": scheme, "message": message,
+            }),
+            Self::SabrRedirect { scheme } => json!({
+                "type": "sabr:redirect", "scheme": scheme, "redirect": true,
+            }),
         }
     }
 
@@ -1366,6 +1433,55 @@ impl BridgeEvent {
                     in_picture_in_picture: false,
                 }
             }
+            // SABR session signals join the same event stream in
+            // the bridge (`emit(type, detail)` in `loadSabr`), with
+            // `{scheme, formatId, isInit, sequenceNumber}` plus the
+            // signal fields; no URL or token rides them.
+            "sabr:attestation-pending" | "sabr:attestation-required" | "sabr:stream-protection" => {
+                Self::SabrStreamProtection {
+                    scheme: text(doc, &["scheme"]),
+                    status: match number(doc, "streamProtectionStatus") {
+                        Some(status) => status as i64,
+                        None => match text(doc, &["type"]).as_str() {
+                            "sabr:attestation-pending" => 2,
+                            "sabr:attestation-required" => 3,
+                            _ => return None,
+                        },
+                    },
+                    now_ms: number(doc, "nowMs").unwrap_or(0.0).max(0.0) as u64,
+                }
+            }
+            "sabr:backoff" => Self::SabrBackoff {
+                scheme: text(doc, &["scheme"]),
+                backoff_ms: number(doc, "backoffTimeMs")?.max(0.0) as u64,
+                now_ms: number(doc, "nowMs").unwrap_or(0.0).max(0.0) as u64,
+            },
+            "sabr:reload-player" => Self::SabrReloadPlayer {
+                scheme: text(doc, &["scheme"]),
+            },
+            "sabr:error" => Self::SabrError {
+                scheme: text(doc, &["scheme"]),
+                message: {
+                    let nested = doc.get("sabrError");
+                    let kind = nested
+                        .map(|error| text(error, &["type"]))
+                        .unwrap_or_default();
+                    let code = nested.and_then(|error| number(error, "code"));
+                    let message = text(doc, &["message"]);
+                    if !message.is_empty() {
+                        message
+                    } else if kind.is_empty() {
+                        "SABR_ERROR".to_owned()
+                    } else if let Some(code) = code {
+                        format!("SABR_ERROR {kind} code {}", code as i64)
+                    } else {
+                        format!("SABR_ERROR {kind}")
+                    }
+                },
+            },
+            "sabr:redirect" => Self::SabrRedirect {
+                scheme: text(doc, &["scheme"]),
+            },
             _ => return None,
         })
     }
@@ -1570,6 +1686,12 @@ pub const SABR_MAX_MINT_RETRIES: u32 = 5;
 /// segment answers.
 pub const SABR_MINT_RETRY_BASE_MS: u64 = 1_000;
 pub const SABR_MINT_RETRY_MAX_MS: u64 = 30_000;
+/// SABR reloads allowed per load (`MAX_SABR_RELOADS` in
+/// `playbackRecovery.js`), of which at most one is the
+/// withheld-media reload (`withheldSabrReload` budget 1): an
+/// unattested session only gets media up to the same point, so a
+/// second withheld reload cannot help.
+pub const SABR_MAX_RELOADS: u32 = 3;
 
 /// Why the host is being asked to mint another PO token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2572,10 +2694,27 @@ pub struct Player {
     /// the shell can tell a SABR session from a plain URL load.
     pub source: Option<PlaybackSource>,
     /// SABR attestation/token-refresh state for the current load;
-    /// `Some` only while [`Player::source`] is SABR. The host feeds
-    /// it `STREAM_PROTECTION_STATUS` answers and mint results and
-    /// acts on [`SabrSessionAction`] (minting stays in the bridge).
+    /// `Some` only while [`Player::source`] is SABR. Bridge
+    /// `sabr:*` events feed it through [`Player::apply_event`];
+    /// minting itself stays in the bridge/host.
     pub sabr_session: Option<SabrSession>,
+    /// Last SABR decision the host must service (mint now, mint
+    /// after backoff, attestation failed, invalid token), set by
+    /// `sabr:*` events and [`Player::sabr_tick`]. Reload decisions
+    /// are issued as commands directly instead. Take it with
+    /// [`Player::take_sabr_action`], or pass a mint request to
+    /// [`Player::sabr_tick`] and get the command back.
+    pub sabr_action: Option<SabrSessionAction>,
+    /// Video of the current load, also when it is not queued:
+    /// a SABR reload re-issues the load under this id.
+    pub current_video_id: String,
+    /// Backoff answers since the last reload/mint, and their
+    /// total, for withheld-media detection (`note_backoff`).
+    sabr_backoff_rounds: u32,
+    sabr_backoff_ms: u64,
+    /// SABR reloads issued for this load; see [`SABR_MAX_RELOADS`].
+    sabr_reloads: u32,
+    sabr_withheld_reload_used: bool,
     pub current_time: f64,
     pub duration: f64,
     /// Buffered ranges from the last position detail or snapshot.
@@ -2663,6 +2802,12 @@ impl Default for Player {
             index: None,
             source: None,
             sabr_session: None,
+            sabr_action: None,
+            current_video_id: String::new(),
+            sabr_backoff_rounds: 0,
+            sabr_backoff_ms: 0,
+            sabr_reloads: 0,
+            sabr_withheld_reload_used: false,
             current_time: 0.0,
             duration: 0.0,
             buffered: Vec::new(),
@@ -2760,6 +2905,162 @@ impl Player {
             }),
             _ => None,
         }
+    }
+
+    /// Drops the SABR session and every per-load SABR counter;
+    /// the old session is cleaned up first so no mint can start
+    /// for a stream that is gone.
+    fn clear_sabr(&mut self) {
+        if let Some(session) = &mut self.sabr_session {
+            session.cleanup();
+        }
+        self.sabr_session = None;
+        self.sabr_action = None;
+        self.sabr_backoff_rounds = 0;
+        self.sabr_backoff_ms = 0;
+        self.sabr_reloads = 0;
+        self.sabr_withheld_reload_used = false;
+    }
+
+    /// Takes the pending SABR decision, if any. A
+    /// [`SabrSessionAction::MintPoToken`] becomes a command
+    /// through [`Player::po_token_mint_command`]; a scheduled
+    /// one is serviced by [`Player::sabr_tick`] after its delay.
+    pub fn take_sabr_action(&mut self) -> Option<SabrSessionAction> {
+        self.sabr_action.take()
+    }
+
+    /// Host clock tick for the SABR session: a scheduled re-mint
+    /// whose backoff elapsed, else an attestation about to
+    /// expire, else withheld media with a nearly empty buffer.
+    /// With a mint `request` an immediate mint returns as a
+    /// command; without one it stays in [`Player::sabr_action`]
+    /// for the host to service. A withheld reload returns as a
+    /// fresh `loadSabr` at the playhead, bounded by
+    /// [`SABR_MAX_RELOADS`].
+    pub fn sabr_tick(
+        &mut self,
+        now_ms: u64,
+        request: Option<&PoTokenMintRequest>,
+    ) -> Vec<BridgeCommand> {
+        let Some(session) = &mut self.sabr_session else {
+            return Vec::new();
+        };
+        let mut action = session.mint_retry_due(now_ms);
+        if action == SabrSessionAction::None {
+            action = session.refresh_due(now_ms);
+        }
+        if action != SabrSessionAction::None {
+            return self.service_sabr_action(action, request);
+        }
+        let buffered = self.buffered_ahead();
+        match self
+            .sabr_session
+            .as_ref()
+            .map(|session| session.reload_action(buffered))
+        {
+            Some(SabrSessionAction::Reload { .. }) => self.sabr_reload(true),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A mint the session asked for finished. An accepted token
+    /// also replaces the one in the kept source, so a later
+    /// reload sends the fresh token, not the stale one; an
+    /// empty/absent token schedules the bounded retry instead.
+    pub fn sabr_mint_result(
+        &mut self,
+        token: Option<&str>,
+        now_ms: u64,
+        valid_for_secs: Option<f64>,
+    ) {
+        let Some(session) = &mut self.sabr_session else {
+            return;
+        };
+        let action = session.on_token_minted(token, now_ms, valid_for_secs);
+        if let Some(token) = token.filter(|token| !token.is_empty()) {
+            if let Some(PlaybackSource::Sabr(sabr)) = &mut self.source {
+                if let Some(data) = sabr.sabr_data.as_object_mut() {
+                    data.insert("poToken".to_owned(), json!(token));
+                }
+            }
+            // The new token may get the media the old one was
+            // backed off from; JS resets the counters the same way.
+            self.sabr_backoff_rounds = 0;
+            self.sabr_backoff_ms = 0;
+        }
+        self.sabr_action = (action != SabrSessionAction::None).then_some(action);
+    }
+
+    /// A mint the session asked for failed; the bounded re-mint
+    /// is scheduled in [`Player::sabr_action`].
+    pub fn sabr_mint_failed(&mut self, now_ms: u64) {
+        if let Some(session) = &mut self.sabr_session {
+            let action = session.on_mint_failed(now_ms);
+            self.sabr_action = (action != SabrSessionAction::None).then_some(action);
+        }
+    }
+
+    /// Stores a session decision for the host, turning an
+    /// immediate mint into its command when a request is at hand.
+    fn service_sabr_action(
+        &mut self,
+        action: SabrSessionAction,
+        request: Option<&PoTokenMintRequest>,
+    ) -> Vec<BridgeCommand> {
+        if let (SabrSessionAction::MintPoToken { .. }, Some(request)) = (action, request) {
+            self.sabr_action = None;
+            return self
+                .po_token_mint_command(action, request)
+                .into_iter()
+                .collect();
+        }
+        self.sabr_action = (action != SabrSessionAction::None).then_some(action);
+        Vec::new()
+    }
+
+    /// Re-issues the current SABR load at the playhead, within
+    /// the reload budgets. The session and source survive (same
+    /// scheme, freshest token); backoff counting restarts.
+    fn sabr_reload(&mut self, media_withheld: bool) -> Vec<BridgeCommand> {
+        if self.sabr_reloads >= SABR_MAX_RELOADS
+            || (media_withheld && self.sabr_withheld_reload_used)
+            || self.current_video_id.is_empty()
+        {
+            return Vec::new();
+        }
+        let Some(source) = self.source.clone() else {
+            return Vec::new();
+        };
+        if !source.is_sabr() {
+            return Vec::new();
+        }
+        self.sabr_reloads += 1;
+        if media_withheld {
+            self.sabr_withheld_reload_used = true;
+        }
+        self.sabr_backoff_rounds = 0;
+        self.sabr_backoff_ms = 0;
+        if let Some(session) = &mut self.sabr_session {
+            session.media_withheld = false;
+        }
+        let autoplay = matches!(
+            self.state,
+            PlayerState::Playing | PlayerState::Buffering | PlayerState::Loading
+        );
+        self.state = PlayerState::Loading;
+        self.seek_pending = Some((self.current_time, self.current_time));
+        self.stale_ticks = 0;
+        vec![source.load_command(&self.current_video_id.clone(), self.current_time, autoplay)]
+    }
+
+    /// Whether a `sabr:*` event belongs to the current session:
+    /// no session, or a named scheme that is not this stream's,
+    /// is a stale answer and changes nothing.
+    fn sabr_event_current(&self, scheme: &str) -> bool {
+        self.sabr_session
+            .as_ref()
+            .is_some_and(|session| scheme.is_empty() || scheme == session.scheme)
     }
 
     /// The shell loaded the bridge/Shaka; returns the queued
@@ -2948,10 +3249,8 @@ impl Player {
         // A route change aborts the countdown (`handleRouteChange`).
         self.autoplay_countdown = None;
         self.source = None;
-        if let Some(session) = &mut self.sabr_session {
-            session.cleanup();
-        }
-        self.sabr_session = None;
+        self.clear_sabr();
+        self.current_video_id = video_id.to_owned();
         self.state = PlayerState::Loading;
         // Updates still reporting the previous video are stale
         // against this start until `loaded` confirms the new media.
@@ -3004,7 +3303,7 @@ impl Player {
         if let PlaybackSource::External { url, .. } = &source {
             if !external_url_playable(url) {
                 self.source = None;
-                self.sabr_session = None;
+                self.clear_sabr();
                 self.state =
                     PlayerState::Error(format!("external source is not a playable URL: {url}"));
                 self.sync_power_save();
@@ -3038,7 +3337,7 @@ impl Player {
         if video_id.trim().is_empty() {
             let error = "no video id to load".to_owned();
             self.source = None;
-            self.sabr_session = None;
+            self.clear_sabr();
             self.state = PlayerState::Error(error.clone());
             self.sync_power_save();
             return Err(error);
@@ -3059,7 +3358,7 @@ impl Player {
             }
             Err(error) => {
                 self.source = None;
-                self.sabr_session = None;
+                self.clear_sabr();
                 self.state = PlayerState::Error(error.clone());
                 self.sync_power_save();
                 Err(error)
@@ -3084,7 +3383,7 @@ impl Player {
         if video_id.trim().is_empty() {
             let error = "no video id to load".to_owned();
             self.source = None;
-            self.sabr_session = None;
+            self.clear_sabr();
             self.state = PlayerState::Error(error.clone());
             self.sync_power_save();
             return Err(error);
@@ -3106,7 +3405,7 @@ impl Player {
             }
             Err(error) => {
                 self.source = None;
-                self.sabr_session = None;
+                self.clear_sabr();
                 self.state = PlayerState::Error(error.clone());
                 self.sync_power_save();
                 Err(error)
@@ -3203,7 +3502,7 @@ impl Player {
         self.autoplay_countdown = None;
         self.state = PlayerState::Idle;
         self.source = None;
-        self.sabr_session = None;
+        self.clear_sabr();
         self.current_time = 0.0;
         self.buffered.clear();
         self.seek_range = None;
@@ -4556,6 +4855,83 @@ impl Player {
                 Vec::new()
             }
             BridgeEvent::Snapshot(snapshot) => self.merge_snapshot(snapshot),
+            // SABR session signals: status 2 asks the host to mint
+            // (stored in `sabr_action`, serviced by `sabr_tick`
+            // with a request or `take_sabr_action`), status 3
+            // schedules the bounded re-mint, status 1 clears it.
+            // Attestation failure does not stop playback here: JS
+            // plays on while it falls back, so the host decides.
+            BridgeEvent::SabrStreamProtection {
+                scheme,
+                status,
+                now_ms,
+            } => {
+                if !self.sabr_event_current(&scheme) {
+                    return Vec::new();
+                }
+                let session = self.sabr_session.as_mut().unwrap();
+                let generation = session.token_generation;
+                let action = session.on_stream_protection_status(status, generation, now_ms);
+                self.service_sabr_action(action, None)
+            }
+            BridgeEvent::SabrBackoff {
+                scheme,
+                backoff_ms,
+                now_ms: _,
+            } => {
+                if !self.sabr_event_current(&scheme) {
+                    return Vec::new();
+                }
+                self.sabr_backoff_rounds = self.sabr_backoff_rounds.saturating_add(1);
+                self.sabr_backoff_ms = self.sabr_backoff_ms.saturating_add(backoff_ms);
+                // Media already delivered (buffered or played) is
+                // what makes later backoffs withheld media rather
+                // than a stream that never started.
+                let delivered = self.buffered_ahead() > 0.0 || self.current_time > 0.0;
+                let rounds = self.sabr_backoff_rounds;
+                let total = self.sabr_backoff_ms;
+                let withheld = self
+                    .sabr_session
+                    .as_mut()
+                    .unwrap()
+                    .note_backoff(rounds, total, delivered);
+                if withheld
+                    && self.sabr_session.as_ref().is_some_and(|session| {
+                        session.reload_action(self.buffered_ahead())
+                            == SabrSessionAction::Reload {
+                                media_withheld: true,
+                            }
+                    })
+                {
+                    self.sabr_reload(true)
+                } else {
+                    Vec::new()
+                }
+            }
+            BridgeEvent::SabrReloadPlayer { scheme } => {
+                if self.sabr_event_current(&scheme) {
+                    self.sabr_reload(false)
+                } else {
+                    Vec::new()
+                }
+            }
+            BridgeEvent::SabrError { scheme, message } => {
+                // A SABR error part can ride an answer that still
+                // delivered media; only a session with no media
+                // and no buffer is honestly an error state.
+                if self.sabr_event_current(&scheme)
+                    && self.current_time <= 0.0
+                    && self.buffered_ahead() <= 0.0
+                    && matches!(self.state, PlayerState::Loading | PlayerState::Buffering)
+                {
+                    self.state = PlayerState::Error(message);
+                    self.autoplay_countdown = None;
+                }
+                Vec::new()
+            }
+            // The host's UMP hook follows the redirect; the
+            // session state does not change.
+            BridgeEvent::SabrRedirect { .. } => Vec::new(),
         }
     }
 }
@@ -6735,6 +7111,159 @@ mod tests {
             SabrSessionAction::MintPoToken {
                 reason: SabrMintReason::AttestationPending
             }
+        );
+    }
+
+    #[test]
+    fn sabr_bridge_events_drive_mint_remint_and_withheld_reload() {
+        let mut player = Player::new();
+        let commands = player
+            .load_from_innertube("v1", &sabr_document(), true, 0.0, true)
+            .unwrap();
+        assert!(matches!(commands[0], BridgeCommand::LoadSabr { .. }));
+        let scheme = player.sabr_session.as_ref().unwrap().scheme.clone();
+        let request = mint_request();
+        let event = |doc: Value| {
+            BridgeEvent::from_json(&doc).unwrap_or_else(|| panic!("unparsed event {doc}"))
+        };
+
+        // A stale stream's answer changes nothing; the current
+        // stream's status 2 (bridge shape) asks for a mint.
+        player.apply_event(event(json!({
+            "type": "sabr:attestation-pending", "scheme": "sabr-old",
+            "streamProtectionStatus": 2, "attestationPending": true,
+        })));
+        assert_eq!(player.sabr_action, None);
+        player.apply_event(event(json!({
+            "type": "sabr:attestation-pending", "scheme": scheme,
+            "formatId": "137-1", "isInit": false, "sequenceNumber": 1,
+            "streamProtectionStatus": 2, "streamProtectionMaxRetries": 5,
+            "attestationPending": true, "attestationRequired": false,
+        })));
+        let action = player.take_sabr_action().unwrap();
+        assert_eq!(
+            action,
+            SabrSessionAction::MintPoToken {
+                reason: SabrMintReason::AttestationPending
+            }
+        );
+        assert_eq!(
+            player
+                .po_token_mint_command(action, &request)
+                .unwrap()
+                .to_json()["reason"],
+            "attestationPending"
+        );
+
+        // The minted token replaces the source's, so a reload
+        // never resends the stale one; its lifetime arms refresh.
+        player.sabr_mint_result(Some("fresh-token"), 0, Some(43_100.0));
+        let PlaybackSource::Sabr(sabr) = player.source.as_ref().unwrap() else {
+            panic!("expected SABR");
+        };
+        assert_eq!(sabr.sabr_data["poToken"], "fresh-token");
+        let refresh_at = 43_100_000 - SABR_TOKEN_REFRESH_LEAD_MS;
+        assert!(player.sabr_tick(refresh_at - 1, Some(&request)).is_empty());
+        let commands = player.sabr_tick(refresh_at, Some(&request));
+        assert_eq!(commands[0].to_json()["reason"], "expiring");
+        player.sabr_mint_result(Some("fresh-token-2"), refresh_at, Some(43_100.0));
+
+        // Status 3 schedules the bounded re-mint; the tick only
+        // mints once the backoff elapsed, and a failed mint
+        // reschedules with a longer backoff.
+        player.apply_event(event(json!({
+            "type": "sabr:attestation-required", "scheme": scheme,
+            "streamProtectionStatus": 3, "attestationRequired": true,
+            "nowMs": 1_000,
+        })));
+        assert_eq!(
+            player.sabr_action,
+            Some(SabrSessionAction::InvalidPoToken {
+                retry_delay_ms: Some(1_000)
+            })
+        );
+        assert!(player.sabr_tick(1_999, Some(&request)).is_empty());
+        let commands = player.sabr_tick(2_000, Some(&request));
+        assert_eq!(commands[0].to_json()["reason"], "invalidPoToken");
+        player.sabr_mint_failed(2_000);
+        assert_eq!(
+            player.sabr_action,
+            Some(SabrSessionAction::ScheduleMintPoToken {
+                reason: SabrMintReason::InvalidPoToken,
+                delay_ms: 2_000,
+            })
+        );
+        assert!(player.sabr_tick(3_999, Some(&request)).is_empty());
+        assert_eq!(player.sabr_tick(4_000, Some(&request)).len(), 1);
+        player.sabr_mint_result(Some("fresh-token-3"), 4_000, None);
+
+        // Pending again, media delivered, buffer nearly out:
+        // repeated backoff answers mark media withheld and the
+        // sixth reloads once at the playhead with the fresh token.
+        player.state = PlayerState::Playing;
+        player.current_time = 50.0;
+        player.buffered = vec![(50.0, 55.0)];
+        player.apply_event(event(json!({
+            "type": "sabr:attestation-pending", "scheme": scheme,
+            "streamProtectionStatus": 2, "nowMs": 5_000,
+        })));
+        player.take_sabr_action();
+        player.sabr_mint_result(Some(&"x".repeat(121)), 5_000, None);
+        let mut reloads = Vec::new();
+        for _ in 0..6 {
+            reloads.extend(player.apply_event(event(json!({
+                "type": "sabr:backoff", "scheme": scheme, "backoffTimeMs": 100,
+            }))));
+        }
+        assert_eq!(reloads.len(), 1);
+        let wire = reloads[0].to_json();
+        assert_eq!(wire["type"], "loadSabr");
+        assert_eq!(wire["videoId"], "v1");
+        assert_eq!(wire["startTime"], 50.0);
+        assert_eq!(wire["sabrData"]["poToken"], "x".repeat(121));
+
+        // Reload-player answers share the per-load budget
+        // (MAX_SABR_RELOADS): two more, then silence.
+        let mut issued = 0;
+        for _ in 0..4 {
+            issued += player
+                .apply_event(event(json!({
+                    "type": "sabr:reload-player", "scheme": scheme, "reloadPlayer": true,
+                })))
+                .len();
+        }
+        assert_eq!(issued, SABR_MAX_RELOADS as usize - 1);
+
+        // Wire shapes round-trip; a backoff without its duration
+        // and a protection event without a status are refused.
+        for doc in [
+            json!({ "type": "sabr:stream-protection", "scheme": scheme,
+                    "streamProtectionStatus": 1 }),
+            json!({ "type": "sabr:backoff", "scheme": scheme, "backoffTimeMs": 250 }),
+            json!({ "type": "sabr:redirect", "scheme": scheme, "redirect": true }),
+        ] {
+            let parsed = event(doc);
+            assert_eq!(BridgeEvent::from_json(&parsed.to_json()), Some(parsed));
+        }
+        assert_eq!(
+            event(json!({
+                "type": "sabr:error", "scheme": scheme,
+                "sabrError": { "type": "SABR_ERROR_TYPE", "code": 7 },
+            })),
+            BridgeEvent::SabrError {
+                scheme: scheme.clone(),
+                message: "SABR_ERROR SABR_ERROR_TYPE code 7".to_owned(),
+            }
+        );
+        assert_eq!(
+            BridgeEvent::from_json(&json!({ "type": "sabr:backoff", "scheme": scheme })),
+            None
+        );
+        assert_eq!(
+            BridgeEvent::from_json(&json!({
+                "type": "sabr:stream-protection", "scheme": scheme,
+            })),
+            None
         );
     }
 

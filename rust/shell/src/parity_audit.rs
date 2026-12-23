@@ -9,14 +9,18 @@
 //! proxy startup, native context menu, external media load,
 //! presentation host, per-window tray submenus), and `ab8ee9d`
 //! (`main` built in `setup` so the stored proxy reaches it,
-//! external bridge host).
+//! external bridge host), and `76f5cad` (external embed and
+//! SoundCloud/Rumble/Bilibili fetch plans, shell
+//! `soundcloud_client_id`/`bilibili_fetch` commands, tray
+//! background-refresh invoke, PO webview host, SABR UMP host
+//! injection, mobile CI gates).
 //!
 //! This module is documentation plus the pure decisions the wiring
 //! uses (`menu_spec`, `menu_item_visible`, `tauri_accelerator`,
 //! `classify_launch_args`). Nothing here calls Tauri, the OS, or
 //! the network.
 //!
-//! Headline finding, refreshed at `ab8ee9d`: the shell wires the
+//! Headline finding, refreshed at `76f5cad`: the shell wires the
 //! application menu, multi-window tab hosts with per-window
 //! tab-session persistence, the tray with per-window submenus
 //! (rebuilt on signature change; Tauri replaces a tray menu on
@@ -27,16 +31,20 @@
 //! menu covering link/image/edit/search items, external media
 //! load, a presentation host, the stored proxy applied at
 //! creation to `main` and later windows (not macOS, not
-//! retroactively), and renderer power-save calls on play/pause.
-//! What remains, ranked P0-P3 in `NEXT_GAPS`: the renderer
-//! never calls tray_set_background_refresh/tray_cancel_closing,
-//! tray media items/new-window/selectable icons/quit
-//! confirmation, menu locale/shortcut overrides/blocked-window
-//! rule, session user-agent/webRequest/spellchecker, cast
-//! power-save hold, RSS validators have no caller, and
-//! live-desktop proof (deep-link delivery, SABR mint/playback,
-//! presentation transitions) is missing. SABR ranges/segments
-//! and the data shell landed in the web/net crates and shell
+//! retroactively), renderer power-save calls on play/pause,
+//! the tray background-refresh invoke, external fetch plans
+//! and embed playback, the SABR UMP host hook, and mobile
+//! build gates. What remains, ranked P0-P3 in `NEXT_GAPS`:
+//! two wired shell paths the renderer never triggers (the
+//! isolated PO webview commands and `tray_cancel_closing`), tray media
+//! items/new-window/selectable icons/quit confirmation, menu
+//! locale/shortcut overrides/blocked-window rule, session
+//! user-agent/webRequest/spellchecker, cast power-save hold,
+//! RSS validators have no caller, mobile has no device run
+//! or signed build, and live-desktop proof (deep-link
+//! delivery, PO mint, SABR/UMP playback, presentation
+//! transitions) is missing. SABR ranges/segments and the
+//! data shell landed in the web/net crates and shell
 //! commands; their shell-side limits are audited below,
 //! playback itself is not shell parity.
 //!
@@ -213,13 +221,15 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      (lib.rs window creation is private and the \
                      renderer ignores an emitted new-window id), \
                      selectable/monochrome icons, dock, \
-                     thumbnail toolbar, or quit confirmation; \
-                     tray_set_background_refresh and \
-                     tray_cancel_closing are registered but no \
-                     opentubex-web code invokes them.",
+                     thumbnail toolbar, or quit confirmation. \
+                     tray_set_background_refresh is invoked by \
+                     the renderer feed-fetch transitions \
+                     (app.rs refcount); tray_cancel_closing is \
+                     registered but no opentubex-web code \
+                     invokes it, so cancel-closing never fires.",
         status: ParityStatus::Partial,
-        next_step: "P0: call tray_set_background_refresh and \
-                    tray_cancel_closing from the renderer. \
+        next_step: "P0: call tray_cancel_closing from the \
+                    renderer quit/close flow. \
                     Media items need the media-session state \
                     the renderer owns; new-window needs lib.rs \
                     to expose window creation to tray.rs; \
@@ -434,16 +444,35 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    an isolated partition (poTokenGenerator.js).",
         shell_rust: "innertube_fetch/client-version commands and a \
                      page-load injection; SABR init/index/ranges/\
-                     segments in opentubex-net. PO remint timers \
-                     landed at 2a1bb36 (po_token.rs arm_remint/\
-                     remint_retry, wake loop remints before expiry \
-                     with capped retries), but a real mint is still \
-                     not proven in the shell and there is no \
-                     isolated partition.",
+                     segments in opentubex-net. The UMP host is \
+                     wired end to end on paper: lib.rs injects \
+                     window.OpenTubeXHost.sabrUmpRequest into \
+                     every renderer, it invokes the registered \
+                     sabr_ump_request command, and the bridge \
+                     resolves that hook at segment-request time \
+                     (player-bridge.js). The isolated PO webview \
+                     host also exists (po_token.rs: hidden \
+                     incognito window, own data directory, \
+                     navigation denied, remint timers with capped \
+                     retries) and its po_token_generate/\
+                     po_token_mint_from_attestation/\
+                     po_token_discard_attestation commands are \
+                     registered, but no opentubex-web code \
+                     invokes them and Player::\
+                     po_token_mint_command has no caller outside \
+                     player.rs tests, so no mint is ever \
+                     requested. A real mint and UMP playback are \
+                     unproven in a desktop build; there is no \
+                     Electron partition session, referer/CORS \
+                     header rewrite, or copied user agent.",
         status: ParityStatus::Partial,
-        next_step: "P1: real mint + playback proof needs the browser gate and \
-                    a desktop build; do not claim SABR parity from \
-                    segment unit tests alone.",
+        next_step: "P0: dispatch a mint from the renderer (shell \
+                    po_token_* commands or the bridge command) \
+                    and feed the token into the SABR session. \
+                    P1: real mint + UMP playback proof needs the \
+                    browser gate and a desktop build; do not \
+                    claim SABR parity from segment unit tests \
+                    alone.",
     },
     ParityItem {
         area: "External routes (Twitch and friends)",
@@ -451,13 +480,34 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    from other platforms in the renderer.",
         shell_rust: "external_view in opentubex-web app.rs \
                      fetches channel/playlist/category/search \
-                     through external_fetch, screens/external.rs \
-                     renders them, and the media route renders \
-                     from its URL; live playback on a desktop \
-                     build is unproven.",
+                     through external_fetch_requests plans \
+                     (data.rs: Twitch, Dailymotion, PeerTube, \
+                     media.ccc, Odysee by claim, SoundCloud by \
+                     numeric id, Rumble, Bilibili) over plain \
+                     webview fetch, screens/external.rs renders \
+                     them, external cards link the hash routes, \
+                     and the media route mounts the embed/direct \
+                     bridge host (frame-src https: in \
+                     tauri.conf.json). SoundCloud api-v2 and \
+                     Bilibili API GETs now route through \
+                     fetch_external_shell_get (screens/external.rs, \
+                     called from app.rs) to the shell \
+                     soundcloud_client_id/bilibili_fetch commands \
+                     with honest plain-web fallback; live proof \
+                     in a desktop build is still missing. \
+                     Not wired: \
+                     SoundCloud channels by permalink, Odysee \
+                     channels by name, Bilibili series, \
+                     categories for non-Twitch platforms, and \
+                     Twitch chat/rewards/account. Live playback \
+                     on a desktop build is unproven.",
         status: ParityStatus::Partial,
-        next_step: "Prove external media playback in the browser \
-                    gate and a desktop build.",
+        next_step: "P1: prove the SoundCloud/Bilibili shell \
+                    invokes live in a desktop build, and wire \
+                    the unwired permalink/\
+                    name/series/category paths. Prove external \
+                    media playback in the browser gate and a \
+                    desktop build.",
     },
     ParityItem {
         area: "RSS conditional refresh",
@@ -490,15 +540,53 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                     the browser gate and a desktop build; the \
                     state machine alone is not presentation parity.",
     },
+    ParityItem {
+        area: "Mobile (Android/iOS)",
+        electron: "Capacitor Android and iOS apps (android/, ios/) \
+                   beside the Electron desktop build; tvOS is a \
+                   native Swift app (tvos/).",
+        shell_rust: "One Tauri shell: run() behind \
+                     cfg_attr(mobile, tauri::mobile_entry_point), \
+                     library crate (staticlib/cdylib/rlib), \
+                     desktop-only menu/tray cfg-gated out, \
+                     deep-link mobile scheme claimed in \
+                     tauri.conf.json, bundle android/iOS config \
+                     present. CI hard gates (.github/workflows/\
+                     rust.yml): Android cargo check plus a debug \
+                     APK and an iOS cargo check plus an unsigned \
+                     simulator build, both with gen/android and \
+                     gen/apple generated in-job, never committed. \
+                     No emulator, simulator, or device run, no \
+                     signed release/IPA, other Android ABIs \
+                     unbuilt. Mobile limits: config-created \
+                     window with no session proxy, the PO \
+                     webview refuses Android (incognito \
+                     unsupported there), tray and app menu are \
+                     desktop-only, and OS deep-link delivery is \
+                     unproven. tvOS has no Tauri target; the CI \
+                     tvos job builds nothing.",
+        status: ParityStatus::Partial,
+        next_step: "P1: run the debug APK and simulator build on \
+                    an emulator/simulator (then a device), prove \
+                    deep-link delivery and playback there, and \
+                    decide signing before any release claim. \
+                    tvOS stays native or is dropped by decision, \
+                    not by silence.",
+    },
 ];
 
-/// The remaining gaps at HEAD `ab8ee9d`, ranked P0 (wired shell
+/// The remaining gaps at HEAD `76f5cad`, ranked P0 (wired shell
 /// behavior the renderer never triggers) through P3 (polish and
 /// dedupe). Each entry is (priority, area in `PARITY_AUDIT`,
-/// file evidence), in priority order. Closed since `84bf502`
-/// and therefore absent: the stored proxy reaching `main`
-/// (lib.rs build_main_window, config create flag off).
+/// file evidence), in priority order. Closed since `ab8ee9d`
+/// and therefore absent: the tray background-refresh invoke
+/// (opentubex-web app.rs), external fetch plans/cards/embed,
+/// the SABR UMP host injection, and the mobile CI build gates;
+/// what is left of each is the untriggered or unproven half
+/// named below.
 pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
+    ("P0", "Innertube and SABR data path",
+     "po_token_generate/po_token_mint_from_attestation/po_token_discard_attestation registered in rust/shell/src/lib.rs with the isolated webview host in rust/shell/src/po_token.rs, but no opentubex-web code invokes them and Player::po_token_mint_command (rust/crates/opentubex-web/src/player.rs) has no caller outside its tests: no PO mint is ever requested."),
     ("P0", "Tray, dock, and taskbar media controls",
      "tray_set_background_refresh now invoked by renderer feed fetch transitions (app.rs refcount); tray_cancel_closing still has no renderer invoke, so cancel-closing never fires."),
     ("P1", "Session, permissions, proxy, and request hooks",
@@ -510,7 +598,11 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P1", "RSS conditional refresh",
      "refresh_rss_feed in rust/crates/opentubex-net/src/rss.rs has no caller in opentubex-web or the shell outside its own tests."),
     ("P1", "Innertube and SABR data path",
-     "Remint timers in rust/shell/src/po_token.rs, but no proven real mint or SABR playback in a desktop build."),
+     "UMP host wired on paper (sabrUmpRequest injection and sabr_ump_request in rust/shell/src/lib.rs, hook resolution in rust/bridge/player-bridge.js) and remint timers in rust/shell/src/po_token.rs, but no proven real mint or SABR/UMP playback in a desktop build."),
+    ("P1", "External routes (Twitch and friends)",
+     "SoundCloud channels by permalink, Odysee channels by name, Bilibili series, and non-Twitch categories return not-wired errors in external_fetch_requests (rust/crates/opentubex-web/src/data.rs); Twitch chat/rewards/account unmodeled; embed playback unproven on a desktop build."),
+    ("P1", "Mobile (Android/iOS)",
+     "CI builds only: Android debug APK and unsigned iOS simulator app with gen/ generated in-job (.github/workflows/rust.yml), no emulator/simulator/device run and no signed release; mobile window takes no session proxy, PO webview refuses Android (rust/shell/src/po_token.rs), deep-link delivery unproven, tvOS has no Tauri target."),
     ("P2", "Tray, dock, and taskbar media controls",
      "Media items, new-window item, SET_TRAY_ICON selectable/monochrome icons, dock/thumbnail-toolbar buttons, and quit confirmation absent from rust/shell/src/tray.rs; labels English only."),
     ("P2", "Application menu",
@@ -1170,14 +1262,61 @@ mod tests {
                 "no {priority} gap listed"
             );
         }
+        // The P0s after the SoundCloud/Bilibili renderer wiring,
+        // in rank order: the two wired shell paths no renderer
+        // code triggers. If one gets its caller, this list
+        // must shrink with it.
+        let p0: Vec<&str> = NEXT_GAPS
+            .iter()
+            .filter(|gap| gap.0 == "P0")
+            .map(|gap| gap.1)
+            .collect();
+        assert_eq!(
+            p0,
+            [
+                "Innertube and SABR data path",
+                "Tray, dock, and taskbar media controls",
+            ]
+        );
+        for (area, needle) in [
+            ("Innertube and SABR data path", "po_token_generate"),
+            (
+                "Tray, dock, and taskbar media controls",
+                "tray_cancel_closing",
+            ),
+        ] {
+            let gap = NEXT_GAPS
+                .iter()
+                .find(|gap| gap.0 == "P0" && gap.1 == area)
+                .unwrap_or_else(|| panic!("{area} P0 listed"));
+            assert!(
+                gap.2.contains(needle) && gap.2.contains("no"),
+                "{area} P0 evidence must name the untriggered {needle}"
+            );
+        }
+        // External, Innertube, and mobile are partial, never
+        // wired, until the P0 callers and device proof land.
+        for area in [
+            "External routes (Twitch and friends)",
+            "Innertube and SABR data path",
+            "Mobile (Android/iOS)",
+        ] {
+            let item = PARITY_AUDIT
+                .iter()
+                .find(|item| item.area == area)
+                .unwrap_or_else(|| panic!("{area} audited"));
+            assert_eq!(item.status, ParityStatus::Partial, "{area}");
+        }
         // Registration landed at 2a1bb36 and the main-window
         // proxy at ab8ee9d; the audit must not still claim
-        // either is missing.
+        // either is missing. Same for the tray background-
+        // refresh invoke and the UMP host at 76f5cad.
         for item in PARITY_AUDIT {
             assert!(
                 !item.shell_rust.contains("not yet registered")
                     && !item.shell_rust.contains("not yet in lib.rs")
-                    && !item.shell_rust.contains("never reaches it"),
+                    && !item.shell_rust.contains("never reaches it")
+                    && !item.shell_rust.contains("tray_set_background_refresh and"),
                 "{} still claims closed work is missing",
                 item.area
             );

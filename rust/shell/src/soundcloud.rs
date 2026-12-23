@@ -38,6 +38,9 @@
 //! fetch and the Tauri command, which need the shell crate; a
 //! normal shell build compiles them.
 
+// The standalone test cfg below is not a Cargo feature.
+#![allow(unexpected_cfgs)]
+
 use std::sync::{Arc, Mutex};
 
 /// The page whose scripts carry the client ID, as in the JS.
@@ -66,11 +69,9 @@ pub const MAX_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
 /// the cap bounds the work a page full of script tags can cause.
 pub const MAX_SCRIPTS: usize = 32;
 /// Redirect hops followed per request, each revalidated.
-#[allow(unexpected_cfgs)]
 #[cfg(not(soundcloud_standalone))]
 const MAX_REDIRECTS: usize = 3;
 /// Per-request timeout, matching `PLATFORM_REQUEST_TIMEOUT_MS`.
-#[allow(unexpected_cfgs)]
 #[cfg(not(soundcloud_standalone))]
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -145,9 +146,13 @@ pub fn extract_script_urls(html: &str) -> Vec<String> {
         let tag = &rest[start..];
         let Some(end) = tag.find('>') else { break };
         let tag = &tag[..end];
-        // `[^>]+` between `<script` and `src=` in the JS pattern:
-        // the attribute must follow something inside the tag.
-        if let Some(src_at) = tag[7..].find("src=\"") {
+        // The `src` attribute itself, not the tail of another
+        // attribute name (`data-src=`, say): it follows whitespace
+        // inside the tag, as the JS pattern's `[^>]+` intended.
+        let src_at = tag[7..].match_indices("src=\"").find_map(|(at, _)| {
+            (at > 0 && tag.as_bytes()[7 + at - 1].is_ascii_whitespace()).then_some(at)
+        });
+        if let Some(src_at) = src_at {
             let value = &tag[7 + src_at + 5..];
             if let Some(value) = value.split('"').next() {
                 if !value.contains(['?', '#'])
@@ -328,7 +333,6 @@ impl Default for ClientIdCache {
 
 /// Managed state: the one client ID cache for the run.
 pub struct SoundCloudState {
-    #[allow(unexpected_cfgs)]
     #[cfg_attr(soundcloud_standalone, allow(dead_code))]
     cache: Arc<ClientIdCache>,
 }
@@ -343,7 +347,6 @@ impl SoundCloudState {
     /// Blocking form of the command, for a coordinator that wants
     /// the ID in Rust (appending it to an api-v2 request itself)
     /// instead of handing it to the renderer.
-    #[allow(unexpected_cfgs)]
     #[cfg(not(soundcloud_standalone))]
     pub fn client_id_blocking(&self, rejected: Option<&str>) -> Result<String, String> {
         self.cache
@@ -357,7 +360,6 @@ impl Default for SoundCloudState {
     }
 }
 
-#[allow(unexpected_cfgs)]
 #[cfg(not(soundcloud_standalone))]
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -369,7 +371,6 @@ fn now_ms() -> u64 {
 /// One allowlisted GET with manual, revalidated redirects and a
 /// capped body. Error statuses come back as responses, like
 /// `fetch`; transport errors are generic and echo no URL.
-#[allow(unexpected_cfgs)]
 #[cfg(not(soundcloud_standalone))]
 fn fetch_text(url: &str, kind: FetchKind) -> Result<(u16, String), String> {
     use std::io::Read;
@@ -426,26 +427,45 @@ fn fetch_text(url: &str, kind: FetchKind) -> Result<(u16, String), String> {
     Err("SoundCloud redirected too many times".to_string())
 }
 
-/// A redirect target: an absolute URL, or a path on the same
-/// origin. Anything else (protocol-relative, relative path,
-/// fragment) is refused; the caller revalidates the result
-/// against the fetch allowlist before requesting it.
-#[allow(unexpected_cfgs)]
-#[cfg(not(soundcloud_standalone))]
+/// A redirect target, resolved as `fetch` would: an absolute URL,
+/// a path on the same origin, or a relative reference against the
+/// current path. Protocol-relative targets, other schemes, and
+/// fragments are refused; the caller revalidates the result
+/// against the fetch allowlist before requesting it, so an
+/// absolute target on another host still never gets fetched.
+#[cfg_attr(soundcloud_standalone, allow(dead_code))]
 fn resolve_redirect(current: &str, location: &str) -> Result<String, String> {
     if location.starts_with("https://") {
-        Ok(location.to_string())
-    } else if location.starts_with('/') && !location.starts_with("//") {
-        // `current` passed the allowlist, so its authority is the
-        // text between the scheme and the first path slash.
-        let authority = current["https://".len()..]
-            .split('/')
-            .next()
-            .unwrap_or_default();
-        Ok(format!("https://{authority}{location}"))
-    } else {
-        Err("SoundCloud redirect is not allowed".to_string())
+        return Ok(location.to_string());
     }
+    if location.is_empty()
+        || location.starts_with("//")
+        || location.starts_with('#')
+        || location.contains("://")
+    {
+        return Err("SoundCloud redirect is not allowed".to_string());
+    }
+    // `current` passed the allowlist, so its authority is the text
+    // between the scheme and the first path slash, and what
+    // follows is the path (plus any query).
+    let rest = &current["https://".len()..];
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, path),
+        None => (rest, ""),
+    };
+    let path = path.split('?').next().unwrap_or_default();
+    if location.starts_with('/') {
+        return Ok(format!("https://{authority}{location}"));
+    }
+    if location.starts_with('?') {
+        return Ok(format!("https://{authority}/{path}{location}"));
+    }
+    // Relative to the current path's directory.
+    let directory = match path.rfind('/') {
+        Some(at) => &path[..=at],
+        None => "",
+    };
+    Ok(format!("https://{authority}/{directory}{location}"))
 }
 
 /// The SoundCloud web-app client ID for api-v2 requests: the
@@ -453,7 +473,6 @@ fn resolve_redirect(current: &str, location: &str) -> Result<String, String> {
 /// or it is the `rejected` ID api-v2 just answered 401/403 for.
 /// The scrape runs off the main thread and is shared between
 /// concurrent callers through the cache lock.
-#[allow(unexpected_cfgs)]
 #[cfg(not(soundcloud_standalone))]
 #[tauri::command]
 pub async fn soundcloud_client_id(
@@ -502,6 +521,31 @@ mod tests {
         assert!(
             extract_script_urls("<script src=\"https://a-v2.sndcdn.com/assets/x.css\">").is_empty()
         );
+        // A `data-src` (or any attribute ending in `src`) is not the
+        // script source and must not shadow the real `src`.
+        assert_eq!(
+            extract_script_urls(concat!(
+                "<script data-src=\"https://a-v2.sndcdn.com/assets/fake.js\"",
+                " src=\"https://a-v2.sndcdn.com/assets/real.js\"></script>",
+                "<script xsrc=\"https://a-v2.sndcdn.com/assets/fake2.js\"></script>",
+            )),
+            ["https://a-v2.sndcdn.com/assets/real.js"]
+        );
+        // Query strings are outside the JS pattern, and the scrape
+        // list is capped latest first.
+        assert!(extract_script_urls(
+            "<script src=\"https://a-v2.sndcdn.com/assets/x.js?v=1\"></script>"
+        )
+        .is_empty());
+        let many: String = (0..MAX_SCRIPTS + 8)
+            .map(|n| format!("<script src=\"https://a-v2.sndcdn.com/assets/{n}.js\"></script>"))
+            .collect();
+        let capped = extract_script_urls(&many);
+        assert_eq!(capped.len(), MAX_SCRIPTS);
+        assert_eq!(
+            capped[0],
+            format!("https://a-v2.sndcdn.com/assets/{}.js", MAX_SCRIPTS + 7)
+        );
     }
 
     #[test]
@@ -533,6 +577,20 @@ mod tests {
             None
         );
         assert_eq!(parse_client_id("nothing here"), None);
+        // Tabs and newlines around the colon, non-ASCII text before
+        // the match, and a truncated candidate at the very end.
+        assert_eq!(
+            parse_client_id(&format!("caf\u{e9} {{client_id\t:\n\"{CLIENT_A}\"}}")),
+            Some(CLIENT_A.to_string())
+        );
+        assert_eq!(
+            parse_client_id(&format!("e={{client_id:\"{CLIENT_A}")),
+            None
+        );
+        assert_eq!(
+            parse_client_id(&format!("e={{client_id:\"{}\"}}", &CLIENT_A[..31])),
+            None
+        );
     }
 
     #[test]
@@ -574,6 +632,22 @@ mod tests {
                 Err("SoundCloud request failed".to_string())
             }
             "https://a-v2.sndcdn.com/assets/2-app.js" => Ok((500, String::new())),
+            _ => Ok((200, format!("a={{client_id:\"{CLIENT_B}\"}}"))),
+        })
+        .unwrap();
+        assert_eq!(id, CLIENT_B);
+
+        // An oversized script is skipped like a failed one, even
+        // when it carries the ID past the cap.
+        let id = scrape_client_id_with(|url, _kind| match url {
+            HOME_URL => Ok((200, HOME.to_string())),
+            "https://a-v2.sndcdn.com/assets/3-late.js" => Ok((
+                200,
+                format!(
+                    "{}a={{client_id:\"{CLIENT_A}\"}}",
+                    "x".repeat(MAX_SCRIPT_BYTES)
+                ),
+            )),
             _ => Ok((200, format!("a={{client_id:\"{CLIENT_B}\"}}"))),
         })
         .unwrap();
@@ -664,9 +738,58 @@ mod tests {
     }
 
     #[test]
+    fn redirects_resolve_like_fetch_and_stay_revalidatable() {
+        let current = "https://soundcloud.com/discover/charts?genre=rock";
+        for (location, expected) in [
+            ("https://www.soundcloud.com/", "https://www.soundcloud.com/"),
+            ("/discover", "https://soundcloud.com/discover"),
+            ("trending", "https://soundcloud.com/discover/trending"),
+            (
+                "?genre=pop",
+                "https://soundcloud.com/discover/charts?genre=pop",
+            ),
+        ] {
+            assert_eq!(
+                resolve_redirect(current, location).as_deref(),
+                Ok(expected),
+                "{location}"
+            );
+        }
+        assert_eq!(
+            resolve_redirect(HOME_URL, "discover").as_deref(),
+            Ok("https://soundcloud.com/discover")
+        );
+        assert_eq!(
+            resolve_redirect("https://soundcloud.com", "?x=1").as_deref(),
+            Ok("https://soundcloud.com/?x=1")
+        );
+        for location in [
+            "",
+            "//evil.example.test/",
+            "http://soundcloud.com/",
+            "#fragment",
+        ] {
+            assert!(resolve_redirect(current, location).is_err(), "{location}");
+        }
+        // An absolute target elsewhere resolves, then the caller's
+        // allowlist check is what refuses to fetch it.
+        let elsewhere = resolve_redirect(current, "https://evil.example.test/").unwrap();
+        assert!(validate_fetch_url(&elsewhere, FetchKind::Page).is_err());
+    }
+
+    #[test]
     fn fetch_urls_are_allowlisted() {
         assert!(validate_fetch_url(HOME_URL, FetchKind::Page).is_ok());
+        assert!(validate_fetch_url("https://soundcloud.com", FetchKind::Page).is_ok());
+        assert!(validate_fetch_url("https://SOUNDCLOUD.COM/", FetchKind::Page).is_ok());
         assert!(validate_fetch_url("https://www.soundcloud.com/", FetchKind::Page).is_ok());
+        // A query on a script URL passes validation (redirects may
+        // add one); extraction from the page stays stricter.
+        assert!(validate_fetch_url(
+            "https://a-v2.sndcdn.com/assets/2-app.js?v=1",
+            FetchKind::Script
+        )
+        .is_ok());
         assert!(
             validate_fetch_url("https://a-v2.sndcdn.com/assets/2-app.js", FetchKind::Script)
                 .is_ok()
@@ -676,7 +799,16 @@ mod tests {
             ("https://soundcloud.com.evil.example.test/", FetchKind::Page),
             ("https://user:pass@soundcloud.com/", FetchKind::Page),
             ("https://soundcloud.com:8443/", FetchKind::Page),
+            ("https://soundcloud.com./", FetchKind::Page),
+            (
+                "https://soundcloud.com\\@evil.example.test/",
+                FetchKind::Page,
+            ),
             ("https://soundcloud.com/#fragment", FetchKind::Page),
+            (
+                "https://a-v2.sndcdn.com/assets/2-app.js#fragment",
+                FetchKind::Script,
+            ),
             ("https://a-v2.sndcdn.com/assets/2-app.js", FetchKind::Page),
             ("https://soundcloud.com/assets/2-app.js", FetchKind::Script),
             ("https://a-v2.sndcdn.com/other/2-app.js", FetchKind::Script),

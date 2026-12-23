@@ -22,7 +22,7 @@
 
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The only hosts a Bilibili proxy request may reach: the bases in
 /// `src/platforms/bilibili.js`, the same set `bilibiliApiOrigin.js`
@@ -134,12 +134,59 @@ pub fn redirect_target(current: &BilibiliUrl, location: &str) -> Result<Bilibili
     if let Some(rest) = location.strip_prefix("//") {
         return validate_bilibili_url(&format!("https://{rest}"));
     }
-    if location.starts_with('/') {
-        return validate_bilibili_url(&format!("https://{}{location}", current.host));
-    }
     let base_path = current.path_query.split('?').next().unwrap_or("/");
-    let dir = &base_path[..base_path.rfind('/').map(|i| i + 1).unwrap_or(1)];
-    validate_bilibili_url(&format!("https://{}{dir}{location}", current.host))
+    // A query-only reference keeps the current path, as `URL` resolves it.
+    if location.starts_with('?') {
+        return validate_bilibili_url(&format!("https://{}{base_path}{location}", current.host));
+    }
+    let path_query = if location.starts_with('/') {
+        location.to_string()
+    } else {
+        let dir = &base_path[..base_path.rfind('/').map(|i| i + 1).unwrap_or(1)];
+        format!("{dir}{location}")
+    };
+    let (path, query) = match path_query.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (path_query.as_str(), None),
+    };
+    let mut target = format!("https://{}{}", current.host, normalize_path(path));
+    if let Some(query) = query {
+        target.push('?');
+        target.push_str(query);
+    }
+    validate_bilibili_url(&target)
+}
+
+/// Resolves `.` and `..` segments (including their `%2e` spellings,
+/// which `URL` also treats as dot segments) in an absolute path, so
+/// a relative redirect lands where a browser would send it instead
+/// of handing the dots to the server. `..` at the root stays there.
+fn normalize_path(path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/').skip(1) {
+        match segment.to_ascii_lowercase().as_str() {
+            "." | "%2e" => {}
+            ".." | ".%2e" | "%2e." | "%2e%2e" => {
+                segments.pop();
+            }
+            _ => segments.push(segment),
+        }
+    }
+    let mut normalized = format!("/{}", segments.join("/"));
+    // A trailing dot segment leaves a trailing slash, as `URL` does.
+    let last = path
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(
+        last.as_str(),
+        "." | "%2e" | ".." | ".%2e" | "%2e." | "%2e%2e"
+    ) && !normalized.ends_with('/')
+    {
+        normalized.push('/');
+    }
+    normalized
 }
 
 /// Whether an address is not a public unicast address. Mirrors the
@@ -268,14 +315,28 @@ pub struct BilibiliResponse {
     pub body: String,
 }
 
+/// The budget left at `now` of the end-to-end deadline, or `None`
+/// once it has passed. Each hop gets only what is left, so a chain
+/// of redirects cannot stretch the 15 seconds per hop.
+fn remaining(deadline: Instant, now: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|left| !left.is_zero())
+}
+
 /// Blocking GET of one allowlisted Bilibili API URL, following at
 /// most [`MAX_REDIRECTS`] redirects that stay inside the
 /// allowlist. Runs on the caller's thread; the Tauri command puts
 /// it on `spawn_blocking`.
 pub fn fetch_bilibili(url: &str) -> Result<BilibiliResponse, String> {
     let mut current = validate_bilibili_url(url)?;
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
     for _ in 0..=MAX_REDIRECTS {
         let addresses = resolve_host(current.host)?;
+        // Resolution counts against the budget too; it is the one
+        // step that cannot be interrupted once started.
+        let budget = remaining(deadline, Instant::now())
+            .ok_or_else(|| "Bilibili request timed out".to_string())?;
         let config = ureq::Agent::config_builder()
             // Redirects are followed by hand above, so each target
             // is revalidated and repinned; error statuses come
@@ -283,7 +344,7 @@ pub fn fetch_bilibili(url: &str) -> Result<BilibiliResponse, String> {
             .max_redirects(0)
             .http_status_as_error(false)
             .proxy(None)
-            .timeout_global(Some(REQUEST_TIMEOUT))
+            .timeout_global(Some(budget))
             .build();
         let agent = ureq::Agent::with_parts(
             config,
@@ -434,6 +495,33 @@ mod tests {
         }
         let relative = redirect_target(&current, "archives?pn=2").unwrap();
         assert_eq!(relative.path_query, "/x/series/archives?pn=2");
+        // Query-only keeps the path; dot segments resolve like `URL`.
+        for (location, path_query) in [
+            ("?pn=2", "/x/series/series?pn=2"),
+            ("./archives?pn=2", "/x/series/archives?pn=2"),
+            ("../card?mid=1", "/x/card?mid=1"),
+            ("/x/%2e%2e/card", "/card"),
+            ("../../card", "/card"),
+        ] {
+            assert_eq!(
+                redirect_target(&current, location).unwrap().path_query,
+                path_query,
+                "{location}"
+            );
+        }
+    }
+
+    #[test]
+    fn redirect_hops_share_one_budget() {
+        let start = Instant::now();
+        let deadline = start + REQUEST_TIMEOUT;
+        assert_eq!(remaining(deadline, start), Some(REQUEST_TIMEOUT));
+        assert_eq!(
+            remaining(deadline, start + Duration::from_secs(14)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(remaining(deadline, deadline), None);
+        assert_eq!(remaining(deadline, deadline + Duration::from_secs(1)), None);
     }
 
     #[test]

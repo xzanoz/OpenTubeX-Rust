@@ -170,10 +170,12 @@ use crate::data::{
     ExternalRequest, ExternalTarget, InnertubeContext, Route,
 };
 use crate::screens::external::{
-    categories_from_value, items_from_value, ExternalCategory, ExternalCategoryScreen,
-    ExternalChannel, ExternalChannelScreen, ExternalItem, ExternalMediaScreen, ExternalPlaylist,
-    ExternalPlaylistScreen, TwitchScreen,
+    categories_from_value, channels_from_value, items_from_value, playlists_from_value,
+    ExternalCategory, ExternalCategoryScreen, ExternalChannel, ExternalChannelScreen, ExternalItem,
+    ExternalMediaScreen, ExternalPlaylist, ExternalPlaylistScreen, TwitchScreen,
 };
+#[cfg(target_arch = "wasm32")]
+use crate::screens::external::{fetch_external_shell_get, shell_fetch_platform};
 use crate::screens::extra::{
     cast_protocols, channel_search_results_from_value, community_page_from_value, date_key,
     downloads_from_value, normalize_hashtag, normalize_timestamp_notes, normalize_trending_tab,
@@ -3420,14 +3422,20 @@ fn start_external_fetch(
     requests: Vec<ExternalRequest>,
     cache: RouteFetchCache,
 ) {
-    // Plain web fetch: public platform APIs answer CORS-enabled
-    // or the failure is the error shown, like the Invidious path.
-    // In the Tauri shell these hosts are outside the Invidious
-    // allowlist, so the webview fetch is still the transport.
+    // SoundCloud api-v2 and Bilibili API GETs go through the
+    // shell commands when present (client_id scrape, origin
+    // strip); everything else is plain web fetch, and plain-web
+    // failure for those hosts is reported honestly.
     fetch_all(
         requests,
         std::rc::Rc::new(|request, done| match request {
-            ExternalRequest::Get(url) => fetch_json(url, done),
+            ExternalRequest::Get(url) => {
+                if shell_fetch_platform(&url).is_some() {
+                    fetch_external_shell_get(url, done);
+                } else {
+                    fetch_json(url, done)
+                }
+            }
             ExternalRequest::Post(request) => fetch_post_json(request, done),
         }),
         Box::new(move |result| {
@@ -3469,6 +3477,38 @@ fn start_external_fetch(
     )));
 }
 
+/// The three card lists one external channel document carries, for
+/// `ExternalChannelScreen`'s `items`/`playlists`/`channels` props.
+/// `external_document` folds a playlists tab's rows into `items` in
+/// playlist shape, so that tab's rows go to `playlists` (their cards
+/// open the playlist page, never the media route a video card
+/// would); a document that already names `playlists`/`channels`
+/// arrays passes those through as they are.
+fn external_channel_lists(
+    doc: &Value,
+    tab: Option<&str>,
+) -> (
+    Vec<ExternalItem>,
+    Vec<ExternalPlaylist>,
+    Vec<ExternalChannel>,
+) {
+    let channels = channels_from_value(doc.get("channels").unwrap_or(&Value::Null));
+    let named = playlists_from_value(doc.get("playlists").unwrap_or(&Value::Null));
+    if tab == Some("playlists") && named.is_empty() {
+        (
+            Vec::new(),
+            playlists_from_value(doc.get("items").unwrap_or(&Value::Null)),
+            channels,
+        )
+    } else {
+        (
+            items_from_value(doc.get("items").unwrap_or(&Value::Null)),
+            named,
+            channels,
+        )
+    }
+}
+
 /// One external/Twitch route: media renders from its URL in the
 /// single `ExternalMediaScreen` UI (its play command mounts the
 /// embed/direct host through [`external_host_command`]), the rest
@@ -3508,11 +3548,28 @@ fn external_view(
             }
             .into_any()
         }
-        ExternalTarget::Channel { platform, id, .. } => {
+        ExternalTarget::Channel { platform, id, tab } => {
             let placeholder = ExternalChannel {
                 platform: platform.clone(),
                 id: id.clone(),
                 ..Default::default()
+            };
+            // The tab bar and its playlist/channel cards only render
+            // when the shell hands the screen the active tab, the
+            // tab callback, and the lists for that tab, the same
+            // pass-through the local channel header gets.
+            // Empty names no tab; the screen falls back to its first.
+            let active_tab = tab.clone().unwrap_or_default();
+            let on_tab = {
+                let platform = platform.clone();
+                let id = id.clone();
+                Callback::new(move |tab: String| {
+                    go.run(Route::External(ExternalTarget::Channel {
+                        platform: platform.clone(),
+                        id: id.clone(),
+                        tab: Some(tab),
+                    }));
+                })
             };
             match external_fetch(fetch_cache, &target) {
                 FetchState::Loading => view! {
@@ -3520,6 +3577,8 @@ fn external_view(
                         channel=placeholder
                         items=Vec::new()
                         status=FeedStatus::Loading
+                        active_tab=active_tab
+                        on_tab=on_tab
                     />
                 }
                 .into_any(),
@@ -3529,20 +3588,28 @@ fn external_view(
                         items=Vec::new()
                         status=FeedStatus::Error(message)
                         on_retry=retry
+                        active_tab=active_tab
+                        on_tab=on_tab
                     />
                 }
                 .into_any(),
-                FetchState::Ready(page) => view! {
-                    <ExternalChannelScreen
-                        channel=ExternalChannel::from_value(
-                            page.doc.get("channel").unwrap_or(&Value::Null),
-                        )
-                        items=items_from_value(
-                            page.doc.get("items").unwrap_or(&Value::Null),
-                        )
-                    />
+                FetchState::Ready(page) => {
+                    let (items, playlists, channels) =
+                        external_channel_lists(&page.doc, tab.as_deref());
+                    view! {
+                        <ExternalChannelScreen
+                            channel=ExternalChannel::from_value(
+                                page.doc.get("channel").unwrap_or(&Value::Null),
+                            )
+                            items=items
+                            active_tab=active_tab
+                            on_tab=on_tab
+                            playlists=playlists
+                            channels=channels
+                        />
+                    }
+                    .into_any()
                 }
-                .into_any(),
             }
         }
         ExternalTarget::Playlist { platform, id } => {
@@ -5034,6 +5101,57 @@ fn load_locale_yaml(code: String, requested: RwSignal<Option<String>>) {
     );
 }
 
+/// One local channel-playlist row's card props: id and title to open
+/// it, plus the author, thumbnail, and video count the row carries
+/// (Invidious names a thumbnail string, Innertube a thumbnail list),
+/// like a video card shows its author and thumbnail. `None` without
+/// a playlist id, which no card can open.
+type ChannelPlaylistCard = (String, String, String, Option<String>, Option<i64>);
+
+fn channel_playlist_card(item: &Value) -> Option<ChannelPlaylistCard> {
+    let text = |key: &str| {
+        item.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    let id = text("playlistId");
+    if id.is_empty() {
+        return None;
+    }
+    let title = {
+        let title = text("title");
+        if title.is_empty() {
+            id.clone()
+        } else {
+            title
+        }
+    };
+    let thumbnail = match item.get("playlistThumbnail") {
+        Some(Value::String(url)) => Some(url.trim().to_owned()),
+        Some(Value::Array(thumbs)) => thumbs
+            .iter()
+            .rev()
+            .find_map(|thumb| thumb.get("url").and_then(Value::as_str))
+            .map(|url| url.trim().to_owned()),
+        _ => None,
+    }
+    .filter(|url| url.starts_with("https://") || url.starts_with("http://"));
+    let count = item.get("videoCount").and_then(|count| {
+        count
+            .as_i64()
+            .or_else(|| count.as_str().and_then(|text| text.trim().parse().ok()))
+    });
+    Some((
+        id,
+        title,
+        text("author"),
+        thumbnail,
+        count.filter(|n| *n >= 0),
+    ))
+}
+
 /// Channel tab body from the merged channel document and the
 /// pagination state's merged rows: video rows for
 /// home/videos/shorts/live, playlist rows for playlists, the
@@ -5067,12 +5185,23 @@ fn channel_tab_content(
                     {items
                         .into_iter()
                         .filter_map(|item| {
-                            let id = item.get("playlistId")?.as_str()?.to_owned();
-                            let title = item
-                                .get("title")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned();
+                            let (id, title, author, thumbnail, count) =
+                                channel_playlist_card(&item)?;
+                            let meta = [
+                                (!author.is_empty()).then_some(author),
+                                count.map(|count| {
+                                    crate::i18n::tr_count(
+                                        "Global.Counts.Video Count",
+                                        "{count} videos",
+                                        count,
+                                        &count.to_string(),
+                                    )
+                                }),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" \u{b7} ");
                             Some(view! {
                                 <li>
                                     <button
@@ -5082,7 +5211,19 @@ fn channel_tab_content(
                                             go.run(Route::Playlist { id: id.clone() });
                                         }
                                     >
+                                        {thumbnail.map(|src| view! {
+                                            <img
+                                                class="thumbnailImage"
+                                                src=src
+                                                alt=""
+                                                loading="lazy"
+                                                decoding="async"
+                                            />
+                                        })}
                                         <span class="result-title">{title}</span>
+                                        {(!meta.is_empty()).then(|| view! {
+                                            <span class="result-subtitle">{meta}</span>
+                                        })}
                                     </button>
                                 </li>
                             })
@@ -7278,6 +7419,70 @@ mod tests {
         assert_eq!(NAV_ITEMS[10].1, Destination::Route(Route::RedirectRoot));
         assert_eq!(screen_for_destination(&NAV_ITEMS[10].1), Screen::Settings);
         assert_eq!(screen_for_destination(&NAV_ITEMS[11].1), Screen::About);
+    }
+
+    #[test]
+    fn external_channel_playlists_tab_rows_become_playlist_cards() {
+        let doc = json!({
+            "items": [{
+                "platform": "peertube", "id": "pl1@host", "title": "List",
+                "author": "Chan", "channelId": "c1@host",
+                "thumbnail": "https://host/t.jpg", "itemCount": 3,
+                "url": "https://host/w/p/pl1"
+            }]
+        });
+        let (items, playlists, channels) = external_channel_lists(&doc, Some("playlists"));
+        assert!(items.is_empty());
+        assert!(channels.is_empty());
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].id, "pl1@host");
+        assert_eq!(playlists[0].item_count, Some(3));
+        // The same rows on a videos tab stay video items.
+        let (items, playlists, _) = external_channel_lists(&doc, Some("videos"));
+        assert_eq!(items.len(), 1);
+        assert!(playlists.is_empty());
+        // Named arrays pass through on any tab.
+        let doc = json!({
+            "items": [],
+            "playlists": [{ "platform": "odysee", "id": "p2", "title": "Named" }],
+            "channels": [{ "platform": "odysee", "id": "c2", "name": "Other" }]
+        });
+        let (_, playlists, channels) = external_channel_lists(&doc, None);
+        assert_eq!(playlists[0].id, "p2");
+        assert_eq!(channels[0].id, "c2");
+    }
+
+    #[test]
+    fn channel_playlist_card_carries_author_thumbnail_and_count() {
+        let card = channel_playlist_card(&json!({
+            "playlistId": "PL1", "title": "List", "author": "Chan",
+            "playlistThumbnail": "https://img/t.jpg", "videoCount": 4
+        }))
+        .unwrap();
+        assert_eq!(
+            card,
+            (
+                "PL1".to_owned(),
+                "List".to_owned(),
+                "Chan".to_owned(),
+                Some("https://img/t.jpg".to_owned()),
+                Some(4)
+            )
+        );
+        // Innertube thumbnail list: the largest (last) entry wins,
+        // a string count parses, a missing title falls back to id.
+        let card = channel_playlist_card(&json!({
+            "playlistId": "PL2",
+            "playlistThumbnail": [
+                { "url": "https://img/s.jpg" }, { "url": "https://img/l.jpg" }
+            ],
+            "videoCount": "12"
+        }))
+        .unwrap();
+        assert_eq!(card.1, "PL2");
+        assert_eq!(card.3.as_deref(), Some("https://img/l.jpg"));
+        assert_eq!(card.4, Some(12));
+        assert!(channel_playlist_card(&json!({ "title": "No id" })).is_none());
     }
 
     #[test]
