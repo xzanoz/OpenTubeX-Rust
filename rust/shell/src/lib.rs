@@ -2458,9 +2458,9 @@ mod tests {
     fn innertube_proxy_allowlists_endpoint_and_host() {
         assert_eq!(innertube_endpoint("player").unwrap(), "/player");
         assert_eq!(innertube_endpoint("/search").unwrap(), "/search");
+        assert_eq!(innertube_endpoint("browse").unwrap(), "/browse");
         for bad in [
             "",
-            "browse",
             "player/../search",
             "https://youtubei.googleapis.com/youtubei/v1/player",
         ] {
@@ -2476,7 +2476,6 @@ mod tests {
             "https://youtubei.googleapis.com@evil.example/youtubei/v1/player",
             "https://youtubei.googleapis.com:8443/youtubei/v1/player",
             "https://www.youtube.com/youtubei/v1/player",
-            "https://youtubei.googleapis.com/youtubei/v1/browse",
             "https://youtubei.googleapis.com/youtubei/v1/player/extra",
         ] {
             assert!(validate_innertube_url(bad).is_err(), "{bad}");

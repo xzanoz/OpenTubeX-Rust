@@ -758,6 +758,7 @@ pub fn power_save_start(app: &tauri::AppHandle, label: &str) -> Result<(), Strin
         if needs {
             // Take the inhibitor before recording the hold, so a
             // failed start leaves no holder behind.
+            #[allow(clippy::let_unit_value)]
             let inhibitor = start_inhibitor()?;
             with_inner(app, (), |inner| {
                 inner.inhibitor = Some(inhibitor);
