@@ -421,10 +421,7 @@ fn worker(app: tauri::AppHandle, receiver: Receiver<Job>, attested: Arc<AtomicBo
             },
         };
         match job {
-            Job::Generate {
-                args: Box::new(args),
-                reply,
-            } => {
+            Job::Generate { args, reply } => {
                 let _ = reply.send(host.generate(&args));
             }
             Job::MintFromAttestation {
@@ -726,7 +723,13 @@ pub async fn po_token_generate(
         proxy_url,
     )?;
     let (reply, receiver) = std::sync::mpsc::channel();
-    state.enqueue(&app, Job::Generate { args, reply })?;
+    state.enqueue(
+        &app,
+        Job::Generate {
+            args: Box::new(args),
+            reply,
+        },
+    )?;
     tauri::async_runtime::spawn_blocking(move || {
         receiver
             .recv()
