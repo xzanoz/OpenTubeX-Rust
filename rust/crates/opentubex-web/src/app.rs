@@ -173,9 +173,11 @@ use crate::data::{
 };
 use crate::data::{
     channel_search_url, comments_next_page_url, continuation_from_document,
-    external_fetch_requests, innertube_context_from_settings, invidious_instance, merge_page_items,
-    next_page_url, page_items, paged_route_url, parse_route, route_backend_plan, AppData, Backend,
-    ExternalRequest, ExternalTarget, InnertubeContext, Route,
+    external_fetch_requests, feed_cache_after_response, feed_cache_revalidation,
+    innertube_context_from_settings, invidious_instance, merge_page_items, next_page_url,
+    page_items, paged_route_url, parse_route, route_backend_plan, AppData, Backend,
+    ExternalRequest, ExternalTarget, FeedCache, FeedCacheError, FeedRevalidation, InnertubeContext,
+    Route,
 };
 use crate::screens::external::{
     categories_from_value, channels_from_value, items_from_value, playlists_from_value,
@@ -1423,88 +1425,73 @@ fn rss_cache_id(url: &str) -> String {
 }
 
 /// Conditional request headers for a cached feed: the stored
-/// validators as `If-None-Match`/`If-Modified-Since`, mirroring
-/// `FeedValidators::conditional_headers` in `opentubex-net`'s
-/// `rss.rs` (this crate does not depend on the net crate).
-/// Validators go out only with cached rows to serve on a 304;
-/// a quota-trimmed entry keeps its validators but no rows, and
-/// sending them would answer an empty feed. Blank values drop.
+/// validators as `If-None-Match`/`If-Modified-Since`, decided
+/// by [`feed_cache_revalidation`] with no freshness window
+/// (every Home/Subscriptions refresh revalidates, like the
+/// source). This is the renderer caller of the conditional
+/// refresh `refresh_rss_feed` in `opentubex-net`'s `rss.rs`
+/// models end to end; this crate does not depend on the net
+/// crate (its transport is synchronous, the renderer's fetch
+/// is not), so the shared rules live in [`crate::data`] and
+/// the fetch below supplies the request. Validators go out
+/// only with cached rows to serve on a 304, and blank,
+/// overlong, or control-character values drop.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn rss_conditional_headers(
-    cached: Option<&crate::persist::FeedCacheEntry>,
-) -> Vec<(String, String)> {
-    let Some(cached) = cached.filter(|entry| !entry.items.is_empty()) else {
-        return Vec::new();
-    };
-    let mut headers = Vec::new();
-    for (name, value) in [
-        ("If-None-Match", &cached.etag),
-        ("If-Modified-Since", &cached.last_modified),
-    ] {
-        if let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-            headers.push((name.to_owned(), value.to_owned()));
-        }
+fn rss_conditional_headers(cached: Option<&FeedCache>) -> Vec<(String, String)> {
+    match feed_cache_revalidation(cached, now_ms(), 0) {
+        FeedRevalidation::Conditional(headers) => headers,
+        FeedRevalidation::Fresh | FeedRevalidation::Full => Vec::new(),
     }
-    headers
 }
 
 /// One RSS response folded against the cache, returning the
-/// channel document and the cache entry to store. A 304 serves
-/// the cached rows and folds its validators into the stored
-/// pair (a repeated field replaces, an omitted one keeps the
-/// sent value); a 304 with nothing cached is the channel's
-/// error, for the backend retry. A 2xx body parses fresh and
-/// replaces rows, seen IDs, and validators wholesale, so a
-/// server that stops sending validators clears them instead of
-/// leaving a stale `ETag` on a new body. Any other status is
-/// its HTTP error, never an empty feed.
+/// channel document and the cache entry to store. The fold
+/// itself is [`feed_cache_after_response`]: a 304 serves the
+/// cached rows and folds its validators into the stored
+/// pair, a 2xx replaces rows, seen IDs, and validators
+/// wholesale, and anything else is its HTTP error, never an
+/// empty feed. A 2xx body that is not a subscription feed is
+/// the channel's parse error, for the backend retry, and the
+/// cache keeps its old entry.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn rss_feed_outcome(
     status: i64,
-    etag: Option<String>,
-    last_modified: Option<String>,
+    response_headers: &[(String, String)],
     body: &str,
     channel_id: &str,
     url: &str,
-    cached: Option<&crate::persist::FeedCacheEntry>,
+    cached: Option<&FeedCache>,
 ) -> Result<(Value, crate::persist::FeedCacheEntry), String> {
-    let validator = |value: Option<String>| {
-        value
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
+    let fresh_doc = if (200..=299).contains(&status) {
+        Some(rss_feed_document(body, channel_id)?)
+    } else {
+        None
     };
-    match status {
-        304 => {
-            let cached = cached
-                .filter(|entry| !entry.items.is_empty())
-                .ok_or_else(|| "HTTP 304".to_owned())?;
-            let entry = crate::persist::FeedCacheEntry {
-                id: rss_cache_id(url),
-                items: cached.items.clone(),
-                seen: cached.seen.clone(),
-                etag: validator(etag).or_else(|| cached.etag.clone()),
-                last_modified: validator(last_modified).or_else(|| cached.last_modified.clone()),
-            };
-            Ok((json!({ "videos": entry.items }), entry))
+    let fresh = fresh_doc.as_ref().map(|doc| {
+        let items = doc["videos"].as_array().cloned().unwrap_or_default();
+        let seen = items
+            .iter()
+            .filter_map(|video| video["videoId"].as_str().map(str::to_owned))
+            .collect();
+        (items, seen)
+    });
+    let entry = feed_cache_after_response(
+        cached,
+        &rss_cache_id(url),
+        u16::try_from(status).unwrap_or(0),
+        response_headers,
+        fresh,
+        now_ms(),
+    )
+    .map_err(|error| match error {
+        FeedCacheError::Http(status) => format!("HTTP {status}"),
+        FeedCacheError::NotModifiedWithoutCache => "HTTP 304".to_owned(),
+        FeedCacheError::MissingItems | FeedCacheError::InvalidId => {
+            format!("HTTP {status}")
         }
-        200..=299 => {
-            let doc = rss_feed_document(body, channel_id)?;
-            let items = doc["videos"].as_array().cloned().unwrap_or_default();
-            let seen = items
-                .iter()
-                .filter_map(|video| video["videoId"].as_str().map(str::to_owned))
-                .collect();
-            let entry = crate::persist::FeedCacheEntry {
-                id: rss_cache_id(url),
-                items,
-                seen,
-                etag: validator(etag),
-                last_modified: validator(last_modified),
-            };
-            Ok((doc, entry))
-        }
-        status => Err(format!("HTTP {status}")),
-    }
+    })?;
+    let doc = fresh_doc.unwrap_or_else(|| json!({ "videos": entry.items.clone() }));
+    Ok((doc, entry.to_persist_entry()))
 }
 
 /// Stores one refreshed feed in the persisted feed cache,
@@ -5206,9 +5193,13 @@ fn fetch_text(url: String, done: Box<dyn FnOnce(Result<String, String>)>) {
 /// so the backend retry and the next refresh still see it.
 #[cfg(target_arch = "wasm32")]
 fn fetch_rss_feed(channel_id: String, url: String, done: Box<dyn FnOnce(Result<Value, String>)>) {
+    // The persisted feed cache is the validator store: the
+    // entry for this feed URL, restored with unknown fetch
+    // time (persist keeps no timestamp), so it revalidates.
     let cached = crate::persist::feed_cache()
         .into_iter()
-        .find(|entry| entry.id == rss_cache_id(&url));
+        .find(|entry| entry.id == rss_cache_id(&url))
+        .map(|entry| FeedCache::from_persist_entry(entry, 0));
     let headers = rss_conditional_headers(cached.as_ref());
     fetch_body_with_headers(
         url.clone(),
@@ -5217,19 +5208,15 @@ fn fetch_rss_feed(channel_id: String, url: String, done: Box<dyn FnOnce(Result<V
         headers,
         Box::new(move |result| {
             done(result.and_then(|(status, body, response_headers)| {
-                let pick = |name: &str| {
-                    response_headers
-                        .iter()
-                        .find(|(key, _)| key == name)
-                        .map(|(_, value)| value.clone())
-                };
                 // A 304 body is empty by definition; a 2xx body
                 // that is not text parses as no feed and errors.
+                // The outcome folds the response validators
+                // into the cache entry, which the save effect
+                // persists when the route fetch settles.
                 let body = body.as_string().unwrap_or_default();
                 let (doc, entry) = rss_feed_outcome(
                     status,
-                    pick("etag"),
-                    pick("last-modified"),
+                    &response_headers,
                     &body,
                     &channel_id,
                     &url,
@@ -7970,8 +7957,13 @@ mod tests {
         // A fresh body stores its rows, seen IDs, and validators.
         let (doc, entry) = rss_feed_outcome(
             200,
-            Some(" \"v1\" ".to_owned()),
-            Some("Wed, 23 Dec 2026 00:00:00 GMT".to_owned()),
+            &[
+                ("etag".to_owned(), " \"v1\" ".to_owned()),
+                (
+                    "last-modified".to_owned(),
+                    "Wed, 23 Dec 2026 00:00:00 GMT".to_owned(),
+                ),
+            ],
             xml,
             "UCabc",
             url,
@@ -7985,8 +7977,9 @@ mod tests {
         assert_eq!(entry.etag.as_deref(), Some("\"v1\""));
 
         // The next refresh sends both validators back.
+        let cached = FeedCache::from_persist_entry(entry.clone(), 0);
         assert_eq!(
-            rss_conditional_headers(Some(&entry)),
+            rss_conditional_headers(Some(&cached)),
             [
                 ("If-None-Match".to_owned(), "\"v1\"".to_owned()),
                 (
@@ -7998,22 +7991,26 @@ mod tests {
         assert!(rss_conditional_headers(None).is_empty());
         // Validators without cached rows (a quota trim) are not
         // sent: a 304 would have nothing to serve.
-        let trimmed = crate::persist::FeedCacheEntry {
-            items: Vec::new(),
-            ..entry.clone()
-        };
+        let mut trimmed = cached.clone();
+        trimmed.items.clear();
         assert!(rss_conditional_headers(Some(&trimmed)).is_empty());
+        // A poisoned validator (control character, overlong)
+        // drops instead of failing every refresh, like
+        // `FeedValidators` in opentubex-net.
+        let mut poisoned = cached.clone();
+        poisoned.etag = Some("bad\u{7}etag".to_owned());
+        poisoned.last_modified = Some("x".repeat(513));
+        assert!(rss_conditional_headers(Some(&poisoned)).is_empty());
 
         // A 304 serves the cached rows; a repeated validator
         // replaces, an omitted one keeps the sent value.
         let (doc, folded) = rss_feed_outcome(
             304,
-            Some("\"v2\"".to_owned()),
-            None,
+            &[("ETag".to_owned(), "\"v2\"".to_owned())],
             "",
             "UCabc",
             url,
-            Some(&entry),
+            Some(&cached),
         )
         .expect("304 serves the cache");
         assert_eq!(doc["videos"][0]["videoId"], json!("v1"));
@@ -8024,11 +8021,11 @@ mod tests {
         // A 304 with nothing cached and any other status are
         // the channel's error, never an empty feed.
         assert_eq!(
-            rss_feed_outcome(304, None, None, "", "UCabc", url, None),
+            rss_feed_outcome(304, &[], "", "UCabc", url, None),
             Err("HTTP 304".to_owned())
         );
         assert_eq!(
-            rss_feed_outcome(500, None, None, "nope", "UCabc", url, Some(&entry)),
+            rss_feed_outcome(500, &[], "nope", "UCabc", url, Some(&cached)),
             Err("HTTP 500".to_owned())
         );
 

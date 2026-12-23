@@ -1,0 +1,260 @@
+// Anonymous live harness for the external/Twitch fetch path.
+//
+// The Rust app does not use a Twitch library: `external_fetch_requests`
+// in rust/crates/opentubex-web/src/data.rs builds plain POST specs for
+// https://gql.twitch.tv/gql (Client-ID + Content-Type headers only, no
+// account token) and app.rs sends them with browser fetch,
+// credentials: 'omit'. This harness replays those exact specs in Node
+// (global fetch, no dependencies, no account, no cookies) and reports
+// status, item counts, and which fields came back. Client-ID values,
+// tokens, and cookies are never printed; there is no token to print.
+//
+//   node rust/bridge/twitch-harness.mjs [--login <login>]
+//     [--category <slug>] [--search <query>] [--clips]
+//     [--help] [--dry-run]
+//
+// Default run: the Twitch home plan (top streams via the TV client,
+// top games via the website client), then the channel plan for the
+// first stream's broadcaster (or --login). --category/--search add
+// those plans from data.rs. Behind a proxy that Node must honor, run
+// with NODE_USE_ENV_PROXY=1 (Node 24+); the app itself relies on the
+// browser/shell transport for that.
+//
+// Exit code 0 only when every request answers HTTP 200 with no
+// GraphQL errors and the home lists are non-empty. Failures (blocked
+// network, integrity wall, schema drift) are reported as-is.
+
+const GQL_URL = 'https://gql.twitch.tv/gql'
+// Public client IDs, copied from twitch_gql_request in data.rs: the
+// website client reads signed-out data, the TV client the lists that
+// need no integrity token. Neither is an account credential.
+const CLIENT_IDS = {
+  tv: 'ue6666qo983tsx6so1t0vnawi233wa',
+  web: 'kimne78kx3ncx6brgo4mv6wki5h1ko'
+}
+
+// Field sets copied verbatim from data.rs (TWITCH_*_FIELDS).
+const CHANNEL_FIELDS =
+  'id login displayName profileImageURL(width: 300) bannerImageURL description followers { totalCount }'
+const VIDEO_FIELDS =
+  'id title publishedAt createdAt lengthSeconds viewCount previewThumbnailURL(width: 640, height: 360) game { displayName slug }'
+const CLIP_FIELDS =
+  'slug title createdAt durationSeconds viewCount thumbnailURL(width: 480, height: 272) game { displayName slug }'
+const STREAM_FIELDS =
+  'id title createdAt viewersCount previewImageURL(width: 640, height: 360) game { displayName slug } archiveVideo { id }'
+const CATEGORY_FIELDS =
+  'slug displayName viewersCount boxArtURL(width: 285, height: 380)'
+const BROADCASTER_FIELDS = 'id login displayName profileImageURL(width: 70)'
+
+function gqlRequest(name, query, variables, tvClient) {
+  return {
+    name,
+    client: tvClient ? 'tv' : 'web',
+    url: GQL_URL,
+    headers: {
+      'Client-ID': tvClient ? CLIENT_IDS.tv : CLIENT_IDS.web,
+      'Content-Type': 'application/json'
+    },
+    body: { query, variables }
+  }
+}
+
+// The plans below mirror external_fetch_requests in data.rs.
+const homeStreams = () =>
+  gqlRequest(
+    'home-streams',
+    `query { streams(first: 30) { edges { node { ${STREAM_FIELDS} broadcaster { ${BROADCASTER_FIELDS} } } } } }`,
+    {},
+    true
+  )
+const homeGames = () =>
+  gqlRequest(
+    'home-games',
+    `query { games(first: 100) { edges { node { ${CATEGORY_FIELDS} } } } }`,
+    {},
+    false
+  )
+const channel = (login, clips = false) =>
+  gqlRequest(
+    `channel:${login}`,
+    clips
+      ? `query($id: ID, $login: String) { user(id: $id, login: $login) { ${CHANNEL_FIELDS} clips(first: 30, criteria: { period: ALL_TIME, sort: VIEWS_DESC }) { edges { node { ${CLIP_FIELDS} } } } } }`
+      : `query($id: ID, $login: String) { user(id: $id, login: $login) { ${CHANNEL_FIELDS} stream { ${STREAM_FIELDS} } videos(first: 30, sort: TIME) { edges { node { ${VIDEO_FIELDS} } } } } }`,
+    { login },
+    true
+  )
+const category = (slug) =>
+  gqlRequest(
+    `category:${slug}`,
+    `query($slug: String!) { game(slug: $slug) { ${CATEGORY_FIELDS} description followersCount streams(first: 30) { edges { node { ${STREAM_FIELDS} broadcaster { ${BROADCASTER_FIELDS} } } } } } }`,
+    { slug },
+    true
+  )
+const search = (query) =>
+  gqlRequest(
+    `search:${query}`,
+    `query($query: String!) { searchFor(userQuery: $query, platform: "web", target: { index: VOD, limit: 20 }) { videos { items { ${VIDEO_FIELDS} owner { ${BROADCASTER_FIELDS} } } } } }`,
+    { query },
+    true
+  )
+
+const edges = (node) =>
+  Array.isArray(node?.edges) ? node.edges.map((e) => e?.node).filter(Boolean) : []
+const present = (obj, keys) => keys.filter((k) => obj?.[k] != null && obj[k] !== '')
+
+function summarize(name, data) {
+  if (!data || typeof data !== 'object') return { items: 0 }
+  if (name === 'home-streams') {
+    const streams = edges(data.streams)
+    const first = streams[0]
+    return {
+      items: streams.length,
+      fields: present(first, ['id', 'title', 'viewersCount', 'createdAt', 'previewImageURL']),
+      broadcasterFields: present(first?.broadcaster, ['id', 'login', 'displayName']),
+      gameFields: present(first?.game, ['displayName', 'slug']),
+      sample: first && {
+        login: first.broadcaster?.login,
+        title: first.title,
+        viewersCount: first.viewersCount,
+        game: first.game?.displayName
+      }
+    }
+  }
+  if (name === 'home-games') {
+    const games = edges(data.games)
+    return {
+      items: games.length,
+      fields: present(games[0], ['slug', 'displayName', 'viewersCount', 'boxArtURL']),
+      sample: games[0] && {
+        slug: games[0].slug,
+        displayName: games[0].displayName,
+        viewersCount: games[0].viewersCount
+      }
+    }
+  }
+  if (name.startsWith('channel:')) {
+    const user = data.user
+    const videos = edges(user?.videos).length ? edges(user?.videos) : edges(user?.clips)
+    return {
+      items: videos.length,
+      // A channel with no VODs is a valid answer, not a failure:
+      // the gate checks the channel was found, items stays honest.
+      found: Boolean(user?.login),
+      fields: present(user, ['id', 'login', 'displayName', 'profileImageURL', 'description']),
+      followers: user?.followers?.totalCount ?? null,
+      live: user?.stream != null,
+      videoFields: present(videos[0], ['id', 'title', 'publishedAt', 'lengthSeconds', 'viewCount']),
+      sample: user && { login: user.login, displayName: user.displayName }
+    }
+  }
+  if (name.startsWith('category:')) {
+    const game = data.game
+    return {
+      items: edges(game?.streams).length,
+      fields: present(game, ['slug', 'displayName', 'viewersCount', 'boxArtURL', 'followersCount']),
+      sample: game && { slug: game.slug, displayName: game.displayName }
+    }
+  }
+  if (name.startsWith('search:')) {
+    const items = data.searchFor?.videos?.items ?? []
+    return {
+      items: items.length,
+      fields: present(items[0], ['id', 'title', 'viewCount']),
+      sample: items[0] && { title: items[0].title, owner: items[0].owner?.login }
+    }
+  }
+  return { items: 0 }
+}
+
+async function run(request) {
+  const started = Date.now()
+  try {
+    const response = await fetch(request.url, {
+      method: 'POST',
+      headers: request.headers,
+      body: JSON.stringify(request.body),
+      credentials: 'omit',
+      signal: AbortSignal.timeout(30000)
+    })
+    const text = await response.text()
+    let doc = null
+    try {
+      doc = JSON.parse(text)
+    } catch {
+      // Non-JSON answer (proxy block page, integrity wall): report the
+      // status and a short plain-text head, never the whole body.
+    }
+    return {
+      name: request.name,
+      client: request.client,
+      httpStatus: response.status,
+      ms: Date.now() - started,
+      graphqlErrors: (doc?.errors ?? []).map((e) => e?.message ?? String(e)),
+      ...(doc
+        ? summarize(request.name, doc.data)
+        : { items: 0, nonJsonBodyHead: text.slice(0, 200) }),
+      data: doc?.data ?? null
+    }
+  } catch (error) {
+    return {
+      name: request.name,
+      client: request.client,
+      httpStatus: null,
+      ms: Date.now() - started,
+      items: 0,
+      error: `${error?.name ?? 'Error'}: ${error?.cause?.code ?? error?.message ?? error}`
+    }
+  }
+}
+
+const args = process.argv.slice(2)
+const opt = (flag) => {
+  const i = args.indexOf(flag)
+  return i >= 0 ? args[i + 1] : undefined
+}
+if (args.includes('--help')) {
+  console.log(
+    'Usage: node rust/bridge/twitch-harness.mjs [--login <login>] [--category <slug>] [--search <query>] [--clips] [--dry-run]'
+  )
+  process.exit(0)
+}
+
+const planned = [homeStreams(), homeGames()]
+if (opt('--category')) planned.push(category(opt('--category')))
+if (opt('--search')) planned.push(search(opt('--search')))
+if (args.includes('--dry-run')) {
+  console.log(
+    JSON.stringify(
+      planned.map(({ name, client, url }) => ({ name, client, url })),
+      null,
+      2
+    )
+  )
+  process.exit(0)
+}
+
+const results = []
+for (const request of planned) results.push(await run(request))
+
+// Channel plan: --login, else the first home stream's broadcaster,
+// so the default run also proves the channel path on a live login.
+const login =
+  opt('--login') ?? results[0]?.data?.streams?.edges?.[0]?.node?.broadcaster?.login
+if (login) results.push(await run(channel(login, args.includes('--clips'))))
+
+const ok = results.every(
+  (r) =>
+    r.httpStatus === 200 &&
+    !(r.graphqlErrors?.length > 0) &&
+    (r.found ?? r.items > 0)
+)
+const report = {
+  harness: 'twitch-harness',
+  anonymous: true,
+  accountTokenSent: false,
+  cookiesSent: false,
+  ok,
+  results: results.map(({ data, ...rest }) => rest)
+}
+console.log(JSON.stringify(report, null, 2))
+process.exit(ok ? 0 : 1)

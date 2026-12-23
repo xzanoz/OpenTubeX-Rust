@@ -1,0 +1,347 @@
+// Anonymous live harness for the external platforms SoundCloud,
+// Bilibili, Dailymotion, PeerTube, and media.ccc.de.
+//
+// It mirrors the app's own fetch path, nothing else: the channel
+// requests `external_fetch_requests` plans in
+// rust/crates/opentubex-web/src/data.rs (plus the SoundCloud
+// permalink follow-up round from `external_followup_requests`),
+// sent the way the shell sends them (User-Agent: OpenTubeX,
+// Accept: application/json, no Origin header, no cookies, no
+// account token). SoundCloud's api-v2 additionally needs the web
+// app's `client_id`, scraped from its home-page scripts exactly
+// as rust/shell/src/soundcloud.rs does; the value stays in memory
+// and is never printed, and neither is the Bilibili app-API
+// signature. Only host + path, HTTP status, and item counts are
+// reported.
+//
+//   node rust/bridge/external-platforms-harness.mjs [--json]
+//     [--soundcloud <permalink>] [--bilibili <mid>]
+//     [--dailymotion <user>] [--peertube <name@host>]
+//     [--mediaccc <acronym>] [--dry-run]
+//
+// --dry-run prints the planned requests (redacted) and exits
+// without touching the network. A live run exits 0 when every
+// platform answered as the app expects, 1 otherwise; a platform
+// that blocks or errors is reported as-is, that is the point.
+
+const PAGE_SIZE = 20; // soundcloud_path / bilibili / dailymotion PAGE_SIZE
+const TIMEOUT_MS = 30_000;
+const HEADERS = { 'User-Agent': 'OpenTubeX', Accept: 'application/json' };
+
+const defaults = {
+  soundcloud: 'marshmello',
+  bilibili: '2',
+  dailymotion: 'dailymotion',
+  peertube: 'thelinuxexperiment_channel@tilvids.com',
+  mediaccc: '38c3',
+};
+
+function parseArgs(argv) {
+  const opts = { ...defaults, json: false, dryRun: false };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--json') opts.json = true;
+    else if (arg === '--dry-run') opts.dryRun = true;
+    else if (arg === '--help') opts.help = true;
+    else if (arg.startsWith('--') && arg.slice(2) in defaults) {
+      opts[arg.slice(2)] = argv[++i];
+    } else throw new Error(`unknown argument: ${arg}`);
+  }
+  return opts;
+}
+
+// One anonymous GET. Returns { status, json } or throws with a
+// message that carries no URL query (signatures stay unprinted).
+async function getJson(url, label) {
+  let response;
+  try {
+    response = await fetch(url, {
+      headers: HEADERS,
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new Error(`${label}: ${error.cause?.code || error.name || error.message}`);
+  }
+  const text = await response.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    // Judged by the caller from the status alone.
+  }
+  return { status: response.status, json, bytes: text.length };
+}
+
+const pathOf = (url) => {
+  const u = new URL(url);
+  return `${u.host}${u.pathname}`;
+};
+
+// --- SoundCloud -------------------------------------------------
+// external_fetch_requests: permalink -> api-v2 /resolve; the
+// follow-up round names /users/<id>/tracks?limit=20&
+// linked_partitioning=1. The shell appends the scraped client_id
+// to both (without it api-v2 answers HTTP 401).
+
+async function scrapeSoundCloudClientId() {
+  const home = await fetch('https://soundcloud.com/', {
+    headers: HEADERS,
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  if (!home.ok) throw new Error(`home page HTTP ${home.status}`);
+  const html = await home.text();
+  const scripts = [];
+  for (const match of html.matchAll(/<script[^>]*\ssrc="([^"]+)"/g)) {
+    const url = match[1];
+    if (
+      url.startsWith('https://a-v2.sndcdn.com/assets/') &&
+      url.endsWith('.js') &&
+      !scripts.includes(url)
+    ) {
+      scripts.push(url);
+    }
+  }
+  // Latest scripts first, as the shell scrape does.
+  for (const url of scripts.reverse().slice(0, 32)) {
+    try {
+      const script = await fetch(url, {
+        headers: HEADERS,
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+      if (!script.ok) continue;
+      const body = await script.text();
+      const found = body.match(/client_id\s*:\s*"([A-Za-z0-9]{32})"/);
+      if (found) return found[1];
+    } catch {
+      // A failed script is skipped, like the shell scrape.
+    }
+  }
+  throw new Error('SoundCloud client ID not found');
+}
+
+async function soundcloud(permalink) {
+  const clientId = await scrapeSoundCloudClientId();
+  const resolveUrl =
+    'https://api-v2.soundcloud.com/resolve?url=' +
+    encodeURIComponent(`https://soundcloud.com/${encodeURIComponent(permalink)}`) +
+    `&client_id=${clientId}`;
+  const resolved = await getJson(resolveUrl, 'resolve');
+  const steps = [{ request: pathOf(resolveUrl), status: resolved.status }];
+  const userId = resolved.json?.id;
+  if (resolved.status !== 200 || userId == null) {
+    return { ok: false, steps, items: 0, note: 'resolve gave no user' };
+  }
+  const tracksUrl =
+    `https://api-v2.soundcloud.com/users/${userId}/tracks` +
+    `?limit=${PAGE_SIZE}&linked_partitioning=1&client_id=${clientId}`;
+  const tracks = await getJson(tracksUrl, 'tracks');
+  steps.push({ request: pathOf(tracksUrl), status: tracks.status });
+  const items = Array.isArray(tracks.json?.collection)
+    ? tracks.json.collection.length
+    : 0;
+  return {
+    ok: tracks.status === 200 && items > 0,
+    steps,
+    items,
+    note: `user id resolved, ${items} tracks on first page`,
+  };
+}
+
+// --- Bilibili ---------------------------------------------------
+// external_fetch_requests (videos tab): the signed app-API space
+// answer (card + first uploads) and the live-room status. The
+// signature is the app secret MD5 from bilibili_space_url in
+// data.rs; it is computed here and never printed.
+
+import { createHash } from 'node:crypto';
+
+function bilibiliSpaceUrl(mid) {
+  const query =
+    `appkey=1d8b6e7d45233436&build=7000000&mobi_app=android` +
+    `&platform=android&ps=${PAGE_SIZE}&ts=1700000000&vmid=${mid}`;
+  const sign = createHash('md5')
+    .update(`${query}560c52ccd288fed045859ed18bffd973`)
+    .digest('hex');
+  return `https://app.bilibili.com/x/v2/space?${query}&sign=${sign}`;
+}
+
+async function bilibili(mid) {
+  const spaceUrl = bilibiliSpaceUrl(mid);
+  const space = await getJson(spaceUrl, 'space');
+  const steps = [{ request: pathOf(spaceUrl), status: space.status }];
+  const uploads = space.json?.data?.archive?.item;
+  const items = Array.isArray(uploads) ? uploads.length : 0;
+  const liveUrl =
+    `https://api.live.bilibili.com/room/v1/Room/` +
+    `get_status_info_by_uids?uids%5B%5D=${mid}`;
+  const live = await getJson(liveUrl, 'live status');
+  steps.push({ request: pathOf(liveUrl), status: live.status });
+  const liveKnown =
+    live.json?.data != null && typeof live.json.data === 'object';
+  return {
+    ok:
+      space.status === 200 &&
+      space.json?.code === 0 &&
+      items > 0 &&
+      live.status === 200 &&
+      liveKnown,
+    steps,
+    items,
+    note:
+      `space code ${space.json?.code}, ${items} uploads on first page, ` +
+      `live status code ${live.json?.code}`,
+  };
+}
+
+// --- Dailymotion ------------------------------------------------
+// dm::channel_request + dm::user_page_request (videos tab) from
+// opentubex-core, field lists included.
+
+const DM_USER_FIELDS =
+  'id,username,screenname,url,avatar_360_url,cover_url,description,followers_total,status';
+const DM_VIDEO_FIELDS =
+  'id,title,owner,owner.screenname,owner.username,owner.avatar_80_url,thumbnail_360_url,created_time,start_time,duration,views_total,mode,onair,private,published';
+
+async function dailymotion(user) {
+  const channelUrl =
+    `https://api.dailymotion.com/user/${encodeURIComponent(user)}` +
+    `?fields=${encodeURIComponent(DM_USER_FIELDS)}`;
+  const channel = await getJson(channelUrl, 'channel');
+  const steps = [{ request: pathOf(channelUrl), status: channel.status }];
+  const pageUrl =
+    `https://api.dailymotion.com/user/${encodeURIComponent(user)}/videos` +
+    `?fields=${encodeURIComponent(DM_VIDEO_FIELDS)}&sort=recent` +
+    `&limit=${PAGE_SIZE}&page=1`;
+  const page = await getJson(pageUrl, 'videos page');
+  steps.push({ request: pathOf(pageUrl), status: page.status });
+  const items = Array.isArray(page.json?.list) ? page.json.list.length : 0;
+  return {
+    ok: channel.status === 200 && channel.json?.id != null && page.status === 200 && items > 0,
+    steps,
+    items,
+    note: `channel resolved, ${items} videos on first page`,
+  };
+}
+
+// --- PeerTube ---------------------------------------------------
+// external_fetch_requests: the instance's video-channel document
+// and its first videos page.
+
+async function peertube(id) {
+  const at = id.lastIndexOf('@');
+  const name = id.slice(0, at);
+  const host = id.slice(at + 1);
+  const base = `https://${host}/api/v1/video-channels/${encodeURIComponent(name)}`;
+  const channel = await getJson(base, 'channel');
+  const steps = [{ request: pathOf(base), status: channel.status }];
+  const pageUrl = `${base}/videos?start=0&count=20&sort=-publishedAt`;
+  const page = await getJson(pageUrl, 'videos page');
+  steps.push({ request: pathOf(pageUrl), status: page.status });
+  const items = Array.isArray(page.json?.data) ? page.json.data.length : 0;
+  return {
+    ok: channel.status === 200 && channel.json?.id != null && page.status === 200 && items > 0,
+    steps,
+    items,
+    note:
+      channel.json?.id != null
+        ? `channel resolved, ${items} videos on first page (total ${page.json?.total})`
+        : 'channel not resolved',
+  };
+}
+
+// --- media.ccc.de -----------------------------------------------
+// mediaccc_conference_url in screens/external.rs: one conference
+// document carrying its talks.
+
+async function mediaccc(acronym) {
+  const url = `https://api.media.ccc.de/public/conferences/${encodeURIComponent(acronym)}`;
+  const conference = await getJson(url, 'conference');
+  const steps = [{ request: pathOf(url), status: conference.status }];
+  const items = Array.isArray(conference.json?.events)
+    ? conference.json.events.length
+    : 0;
+  return {
+    ok: conference.status === 200 && items > 0,
+    steps,
+    items,
+    note: `${items} talks in the conference document`,
+  };
+}
+
+const platforms = [
+  ['soundcloud', soundcloud],
+  ['bilibili', bilibili],
+  ['dailymotion', dailymotion],
+  ['peertube', peertube],
+  ['mediaccc', mediaccc],
+];
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    console.log(
+      'usage: node external-platforms-harness.mjs [--json] [--dry-run] ' +
+        '[--soundcloud <permalink>] [--bilibili <mid>] [--dailymotion <user>] ' +
+        '[--peertube <name@host>] [--mediaccc <acronym>]',
+    );
+    return;
+  }
+  if (opts.dryRun) {
+    console.log(
+      JSON.stringify(
+        {
+          anonymous: true,
+          targets: Object.fromEntries(
+            platforms.map(([name]) => [name, opts[name]]),
+          ),
+          note: 'planned requests are built per platform at run time; ' +
+            'SoundCloud client_id and the Bilibili signature are ' +
+            'computed in memory and never printed',
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  const results = [];
+  for (const [name, run] of platforms) {
+    try {
+      const result = await run(opts[name]);
+      results.push({ platform: name, target: opts[name], ...result });
+    } catch (error) {
+      results.push({
+        platform: name,
+        target: opts[name],
+        ok: false,
+        steps: [],
+        items: 0,
+        note: error.message,
+      });
+    }
+  }
+
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        { harness: 'opentubex-external-platforms-harness', anonymous: true, results },
+        null,
+        2,
+      ),
+    );
+  } else {
+    for (const result of results) {
+      const steps = result.steps
+        .map((step) => `${step.request} -> HTTP ${step.status}`)
+        .join('; ');
+      console.log(
+        `${result.platform} (${result.target}): ${result.ok ? 'OK' : 'FAILED'}` +
+          `${steps ? ` [${steps}]` : ''} items=${result.items} ${result.note}`,
+      );
+    }
+  }
+  process.exitCode = results.every((result) => result.ok) ? 0 : 1;
+}
+
+await main();

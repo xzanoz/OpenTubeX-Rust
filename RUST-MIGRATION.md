@@ -6,14 +6,17 @@ be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
 first ported module; the application still runs the existing JavaScript/Vue
 code unchanged.
 
-## Status snapshot (2026-12-24, HEAD `c0a5c07`)
+## Status snapshot (2026-12-24, HEAD `1d00f9f`)
 
-This is a phase report, not "full Rust done". As of HEAD `c0a5c07`
+This is a phase report, not "full Rust done". As of HEAD `1d00f9f`
 (2026-12-24): logic and wiring keep moving, but no P0 below is closed;
 every P0 still waits on live evidence (real playback, a mint inside the
 packaged app, a real phone, real devices). Test counts at this HEAD:
-web 350, net 151, storage 83, bridge 46/46. Rising test counts close logic
-regressions, not P0s.
+web 352, net 152, storage 88, bridge 51/51. Rising test counts close logic
+regressions, not P0s. CI at this HEAD: Conflicts, web, rust, tvos,
+android, and shell on Ubuntu and Windows succeeded; macOS and iOS were
+still queued, so neither is claimed green here. The tvos success is the
+existing Swift workflow, not a Rust tvOS build.
 
 - **Pure logic (phase 2): done.** Every `src/` JavaScript, Vue, CSS, and
   SCSS file has a Rust module in `opentubex-core`: 1,908 modules,
@@ -21,13 +24,16 @@ regressions, not P0s.
 - **Storage (phase 3): started.** `opentubex-storage` mirrors the
   `sqlite.js` schema on rusqlite, with NeDB-style query/update handling,
   legacy NeDB migration, document and child-row operations, the datastore
-  catalog, and the unified backup format with import conversions
-  (83 storage tests).
+  catalog, the unified backup format with import conversions, and desktop
+  datastore open that imports a legacy NeDB file in place without losing
+  documents (88 storage tests).
 - **Networking (phase 4): started.** `opentubex-net` holds the HTTP
   transport (ureq, fetch semantics), the Invidious client and parsers,
   the Innertube transport, the subscription RSS parser, SponsorBlock,
-  SABR/UMP, and the raw attestation producer in front of PO-token
-  minting (151 tests). The local extractor stays in the JS bridge
+  SABR/UMP (including pushing a fresh PO token into the running SABR
+  plugin for later segment requests), and the raw attestation producer
+  in front of PO-token minting (152 tests). The local extractor stays
+  in the JS bridge
   (phase 7).
 - **Web renderer (phase 6): started, not yet the live site.** The Leptos
   screens with parameters (search, channel, playlist, watch) fetch real
@@ -42,21 +48,24 @@ regressions, not P0s.
   channel-search tabs wired end to end; Settings fetches the public
   Invidious instance list for its picker with the JavaScript store's
   15-second timeout, CORS filter on plain web, and bundled
-  `static/invidious-instances.json` fallback (350 web tests). A local
+  `static/invidious-instances.json` fallback (352 web tests). A local
   release `dist` can be rebuilt without Trunk by
   `rust/crates/opentubex-web/build-dist.sh` for the real-browser
   fetch, locale, and phone-layout gate; that gate has not passed yet.
   CI also builds the dist with Trunk and hands it to the shell matrix
   instead of a placeholder frontend.
-- **Tauri shell (phase 5): started, desktop CI only so far.** Datastore
+- **Tauri shell (phase 5): started, desktop CI only so far (Ubuntu and
+  Windows green at this HEAD, macOS queued).** Datastore
   and Invidious commands run over `opentubex-storage` and
   `opentubex-net`, with a strict Invidious route allowlist (including
   community, channel search, comments, and hashtag), native downloads
   over http and https, DLNA discovery, and a local casting media proxy
   (unguessable token path, discovered-device address only, GET/HEAD/
   Range forwarded to the one validated media URL, upstream addresses
-  resolved once, checked, and pinned per redirect hop). CI runs shell clippy and tests on Ubuntu, Windows, and macOS with
-  the real Trunk dist embedded and the shell lockfile committed;
+  resolved once, checked, and pinned per redirect hop). CI runs shell
+  clippy and tests on Ubuntu, Windows, and macOS with the real Trunk
+  dist embedded and the shell lockfile committed; at this HEAD the
+  Ubuntu and Windows shell jobs succeeded and macOS was still queued;
   the Tauri global is exposed so the renderer can reach shell
   commands instead of falling back to web behavior; no physical DLNA device
   or audio mux is proven. First green shell build 2026-12-23 (run 51177968978,
@@ -65,41 +74,49 @@ regressions, not P0s.
   is the one documented bridge (Shaka Player, Innertube/youtubei.js
   extractor, PO-token/BotGuard hook); the Rust player state machine,
   queue, quality, caption, and SponsorBlock logic sits around it. The
-  bridge surface is mock-tested 46/46
+  bridge surface is mock-tested 51/51
   (`rust/bridge/player-bridge.test.mjs`). bgutils-js 4.0.3 is vendored
   under `rust/bridge/vendor/bgutils-js-4.0.3/` and synced to
   `dist/bgutils/`; minting is vendor-only everywhere (the bridge and
   the shell refuse remote or inline bgutils URLs), plain web defaults
   each missing key to the local `./bgutils/<key>.js` asset, and the
   shell injects the app-local URLs only into its isolated minting
-  window, not the renderer. Plain web still has no UMP hook, so SABR
-  segment requests there reject honestly instead of pretending. A browser-gate
-  harness is ready but its manual items have not been run on a real
-  phone; its `passed` stays `false` by design until that manual
-  evidence is recorded. The youtubei.js and PO-token paths have not
+  window, not the renderer. The bridge exposes a UMP injection point
+  (`setSabrUmpRequest` / `window.OpenTubeXHost.sabrUmpRequest`) and the
+  shell injects it, but plain web ships no injector, so SABR segment
+  requests there still reject honestly instead of pretending. A
+  one-command packaged-desktop session script
+  (`rust/bridge/desktop-session.sh`, with `desktop-session-console.js`)
+  and a load-measurement script (`rust/bridge/gate-measure.mjs`) are
+  ready as gate preparation; neither is gate evidence, the measurement
+  JSON always carries `passed: false`, and no recorded run of either
+  closes a gate below. A browser-gate harness is ready but its manual
+  items have not been run on a real phone; its `passed` stays `false`
+  by design until that manual evidence is recorded. The youtubei.js and PO-token paths have not
   been proven end to end against live YouTube in the packaged app.
 - **Not switched over:** yt.nazuaf.com still serves the existing build
   and has not been pointed at the Rust build, and the repository
   README has not been replaced (phase 8 gate below). The real-phone
   browser gate has not passed.
 
-### Platform parity (honest status, 2026-12-24, HEAD `c0a5c07`)
+### Platform parity (honest status, 2026-12-24, HEAD `1d00f9f`)
 
 | Platform | Proven so far | Not yet proven / not done |
 | --- | --- | --- |
-| Web | Release WASM (1.2 MB) rendered in Camoucat at 390x844: Home with CSS and bottom navigation, hash routes to History and Subscriptions, no console errors. Parameterized screens fetch real Invidious documents; i18n (195 keys, locale YAML, reload), "Load more" pagination, channel community/search tabs, comments/hashtag/community pagination, and the public-instance picker fetch with timeout and bundled fallback are implemented with 350 web tests. A public DASH manifest played through the bridge with real shaka-player 5.3.7 in Camoucat. | Live-browser check on a real phone including the player; the browser-gate harness run; youtubei.js/PO-token against the real libraries and live YouTube; yt.nazuaf.com switch-over; load measurement against the current build. |
-| Desktop | Tauri shell builds green in Ubuntu CI (run 51177968978) with datastore and Invidious commands, a strict Invidious route allowlist, native downloads over http and https, DLNA discovery, and a local casting media proxy. CI runs shell clippy and tests on Ubuntu, Windows, and macOS with the real Trunk dist embedded. | A packaged desktop app exercised end to end in a real browser/webview with the Leptos frontend and player; casting on a physical DLNA device; audio mux. |
-| Android | `rust/shell/gen/android` is committed (40 tracked files) and CI builds that project as an unsigned debug artifact, asserting the `opentubex://` scheme claim; the generated `BuildTask.kt` no longer bakes in the generation machine's Tauri CLI path (`cargo tauri` instead). The existing Java/Capacitor shell remains authoritative. | Installing that artifact on an emulator or device, and parity of downloads, casting, and playback there. |
-| iOS | CI builds a Tauri iOS artifact from a project still generated in CI (`rust/shell/gen/apple` is not committed); the existing Swift shell remains authoritative. | Any simulator or device run of the Rust build, and parity of downloads, casting, and playback there. |
-| tvOS | Nothing Rust-side yet; the existing Swift tvOS shell remains authoritative. | Any Tauri tvOS target or run (Tauri has no tvOS target today), and the keep-native-or-drop decision; parity there is unproven. |
+| Web | Release WASM (1.2 MB) rendered in Camoucat at 390x844: Home with CSS and bottom navigation, hash routes to History and Subscriptions, no console errors. Parameterized screens fetch real Invidious documents; i18n (195 keys, locale YAML, reload), "Load more" pagination, channel community/search tabs, comments/hashtag/community pagination, and the public-instance picker fetch with timeout and bundled fallback are implemented with 352 web tests. A public DASH manifest played through the bridge with real shaka-player 5.3.7 in Camoucat. | Live-browser check on a real phone including the player; the browser-gate harness run; youtubei.js/PO-token against the real libraries and live YouTube; yt.nazuaf.com switch-over; load measurement against the current build. |
+| Desktop | Tauri shell builds green in Ubuntu CI (first green run 51177968978) with datastore and Invidious commands, a strict Invidious route allowlist, native downloads over http and https, DLNA discovery, and a local casting media proxy. CI runs shell clippy and tests on Ubuntu, Windows, and macOS with the real Trunk dist embedded; at this HEAD Ubuntu and Windows succeeded and macOS was still queued. | A packaged desktop app exercised end to end in a real browser/webview with the Leptos frontend and player; casting on a physical DLNA device; audio mux. |
+| Android | `rust/shell/gen/android` is committed (40 tracked files) and CI builds that project as an unsigned debug artifact (android CI succeeded at this HEAD), asserting the `opentubex://` scheme claim; the generated `BuildTask.kt` no longer bakes in the generation machine's Tauri CLI path (`cargo tauri` instead). The existing Java/Capacitor shell remains authoritative. | Installing that artifact on an emulator or device, and parity of downloads, casting, and playback there. |
+| iOS | CI builds a Tauri iOS artifact from a project still generated in CI (`rust/shell/gen/apple` is not committed), but the iOS job was still queued at this HEAD and is not claimed green here; the existing Swift shell remains authoritative. | Any simulator or device run of the Rust build, and parity of downloads, casting, and playback there. |
+| tvOS | Nothing Rust-side yet; the tvos CI success at this HEAD is the existing Swift workflow, and the existing Swift tvOS shell remains authoritative. | Any Tauri tvOS target or run (Tauri has no tvOS target today), and the keep-native-or-drop decision; parity there is unproven. |
 
 ### Remaining gates
 
-Open P0s at HEAD `c0a5c07`, in impact order; none is closed:
+Open P0s at HEAD `1d00f9f`, in impact order; none is closed:
 
 1. **PO-token mint inside the packaged app:** the code chain is wired
    (hidden incognito webview, Rust attestation producer, vendor-only
-   bgutils-js with remote URLs refused), but a live mint in the
+   bgutils-js with remote URLs refused, a one-command desktop session
+   script to run the check), but a live mint in the
    packaged app is unproven, whether the local assets' dynamic
    `import()` and the bridge fetches pass CORS from the data-page
    origin is still a runtime question, macOS proxy needs the
@@ -124,24 +141,29 @@ Open P0s at HEAD `c0a5c07`, in impact order; none is closed:
    generated in CI); no emulator or device install is recorded, and
    tvOS has no Tauri target.
 5. **External platforms and Twitch rendered:** routes, screens, and
-   the Twitch model are wired (including Rumble session cookies and
-   Rumble/Odysee/Twitch external paths), but live proof per platform
-   in a desktop build is open, live external playback is unproven,
-   and Twitch chat/rewards/account are not wired.
+   the Twitch model are wired (including Rumble session cookies,
+   Rumble/Odysee/Twitch external paths, the anonymous live Twitch chat
+   panel over the IRC WebSocket, the channel-points rewards panel, and
+   the Twitch account row), but live proof per platform in a desktop
+   build is open, live external playback is unproven, and Twitch
+   sending, redeeming, and sign-in itself still need the account
+   wiring; without it those controls name the missing wiring.
 
 - **Live browser, phone plus player:** open and exercise the Leptos/WASM
   build, including the thin JS player bridge, in a real browser on a
   phone (mobile layout included), and run the ready browser-gate
   harness. Green `cargo` runs and the Camoucat check do not close this.
 - **Real extractor libraries:** exercise youtubei.js and the PO-token
-  path against the real libraries and live YouTube; mock tests (46/46)
+  path against the real libraries and live YouTube; mock tests (51/51)
   do not close this.
 - **yt.nazuaf.com switch-over:** only after the live-browser gate above;
   it has not been pointed at the Rust build yet.
 - **README replacement:** only after the port works normally and is
   verified in a real browser (phase 8); it has not been replaced yet.
 - **Load measurement and telling the original creator:** measure load
-  against the current build first. The original OpenTubeX creator is
+  against the current build first (`rust/bridge/gate-measure.mjs`
+  records fetch numbers with `passed: false`; that is preparation, not
+  a phone measurement). The original OpenTubeX creator is
   told only if the Rust build runs normally, has no disruptive bugs,
   and is proven faster; not before, and not on unmeasured claims.
 
@@ -195,13 +217,15 @@ below keep the app working at every point.
    document CRUD, child-row member operations, the datastore catalog
    (desktop set and separate-profile files), and the unified backup
    format with its ZIP container and the FreeTube/Invidious/LibreTube/
-   NewPipe/Takeout import conversions (83 storage tests).
+   NewPipe/Takeout import conversions (88 storage tests at HEAD
+   `1d00f9f`, with desktop legacy datastore open since).
 4. **Networking and API backends.** Invidious/local API clients in Rust,
    behind the same interfaces the renderer already uses.
    Started 2026-12-23: `opentubex-net` holds the HTTP transport
    (ureq, fetch semantics), the Invidious client and parsers, and the
-   subscription RSS parser (151 tests at HEAD `c0a5c07`, with
-   Innertube, SponsorBlock, SABR/UMP, and attestation since). The
+   subscription RSS parser (152 tests at HEAD `1d00f9f`, with
+   Innertube, SponsorBlock, SABR/UMP including fresh-token push, and
+   attestation since). The
    local extractor stays in the JS bridge (phase 7).
 5. **Tauri shell.** A Tauri 2 shell that hosts the existing renderer first,
    so packaging, updates, and platform integration are proven before the UI
@@ -211,13 +235,14 @@ below keep the app working at every point.
    commands over `opentubex-storage` (documents/upsert/remove) and
    `opentubex-net` (Invidious popular/search-suggestions/video-info),
    a strict Invidious route allowlist for search/channel/playlist,
-   native downloads over http (https still to come), and DLNA
-   discovery. CI job `shell` builds it on Ubuntu with the webview
-   libraries (placeholder frontendDist; the real Trunk build is
-   browser-gated; stable toolchain because current Tauri deps need
-   rustc 1.92). First green shell build 2026-12-23 (run 51177968978).
-   No Android, iOS, or tvOS Tauri build is proven yet; see the
-   platform parity table above.
+   native downloads over http and https, and DLNA discovery. CI job
+   `shell` builds it with the webview libraries and the real Trunk
+   dist embedded (stable toolchain because current Tauri deps need
+   rustc 1.92); at HEAD `1d00f9f` the Ubuntu and Windows shell jobs
+   succeeded and macOS was still queued. First green shell build
+   2026-12-23 (run 51177968978). Android and iOS Tauri artifacts build
+   in CI only (iOS queued at this HEAD), no device install is proven,
+   and tvOS has no Tauri target; see the platform parity table above.
 6. **Leptos renderer.** Screen by screen, starting with simple list views.
    The Vue renderer stays shippable until parity is reached.
    Started 2026-12-23: `opentubex-web` (Leptos 0.7 CSR, the newest
@@ -263,7 +288,7 @@ below keep the app working at every point.
    the bridge (currentTime advancing, 50 variant tracks, full event
    stream, no console errors). The extractor surface (host-global youtubei.js, getBasicInfo with
    deciphered DASH/HLS/format URLs, optional PO-token hook, coded
-   BridgeError) is implemented and mock-tested 46/46 at HEAD `c0a5c07` in
+   BridgeError) is implemented and mock-tested 51/51 at HEAD `1d00f9f` in
    rust/bridge/player-bridge.test.mjs; youtubei.js/PO-token paths are
    not yet exercised against the real libraries or live YouTube. A
    browser-gate harness for the bridge is ready but has not been run

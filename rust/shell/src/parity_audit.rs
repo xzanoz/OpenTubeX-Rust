@@ -17,7 +17,9 @@
 //! bgutils injection, plain-web `sabrUmpRequest`, attestation
 //! `/att/get`, and VOD segment status of the Innertube/SABR
 //! item and `NEXT_GAPS`; the other items stand as audited at
-//! `76f5cad` and were not re-audited).
+//! `76f5cad` and were not re-audited), and `1d00f9f`
+//! (external/Twitch and RSS items and their `NEXT_GAPS`
+//! entries only; the other items stand as last audited).
 //!
 //! This module is documentation plus the pure decisions the wiring
 //! uses (`menu_spec`, `menu_item_visible`, `tauri_accelerator`,
@@ -54,7 +56,8 @@
 //! items/new-window/selectable icons/quit confirmation, menu
 //! locale/shortcut overrides/blocked-window rule, session
 //! user-agent/webRequest/spellchecker, cast power-save hold,
-//! RSS validators have no caller, mobile has no device run
+//! RSS conditional refresh is wired in the renderer but
+//! has no live-desktop proof, mobile has no device run
 //! or signed build, and live-desktop proof (deep-link
 //! delivery, PO mint, SABR/UMP playback, presentation
 //! transitions) is missing. SABR ranges/segments and the
@@ -399,10 +402,11 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      known-default port where validate_proxy_url \
                      demands an explicit one).",
         status: ParityStatus::Partial,
-        next_step: "P1 proxy: macOS still starts direct with a \
-                    log line (macos-proxy feature not enabled in \
-                    Cargo.toml, macOS 14+); enabling it is a \
-                    Cargo.toml + desktop-proof step. Tauri takes \
+        next_step: "P1 proxy: macos-proxy is now a default \
+                    feature with a runtime macOS 14+ guard, so \
+                    proxied windows and mint apply on macOS 14+ \
+                    and log direct below it; desktop proof on a \
+                    real Mac is still missing. Tauri takes \
                     the proxy only at window creation, so unlike \
                     Electron's session.setProxy + \
                     closeAllConnections, proxy_enable/disable \
@@ -580,37 +584,69 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      them, external cards link the hash routes, \
                      and the media route mounts the embed/direct \
                      bridge host (frame-src https: in \
-                     tauri.conf.json). SoundCloud api-v2 and \
-                     Bilibili API GETs now route through \
-                     fetch_external_shell_get (screens/external.rs, \
-                     called from app.rs) to the shell \
-                     soundcloud_client_id/bilibili_fetch commands \
-                     with honest plain-web fallback; live proof \
-                     in a desktop build is still missing. \
-                     Twitch anonymous chat read + rewards/account panels wired in renderer; not wired: Twitch sign-in/send/redeem/follow \
-                     (categories are Twitch-only in the \
-                     original too). Live playback on a desktop \
-                     build is unproven.",
+                     tauri.conf.json). SoundCloud api-v2, \
+                     Bilibili API, and Rumble page GETs route \
+                     through fetch_external_shell_get \
+                     (screens/external.rs, called from app.rs) \
+                     to the shell soundcloud_client_id, \
+                     bilibili_fetch, and rumble_fetch commands; \
+                     a challenged Rumble answer opens the shell \
+                     challenge window (pass_rumble_challenge, \
+                     session cookies in the shell) and retries \
+                     once, and the plain web gets an honest \
+                     error instead. A live Twitch stream mounts \
+                     the anonymous IRC chat panel (read-only) \
+                     and the rewards panel, and the Twitch page \
+                     mounts the account row, but external_view \
+                     supplies no twitch_account, twitch_rewards, \
+                     or send/redeem/sign-in callbacks, so \
+                     rewards and account render their signed-out \
+                     gate and sign-in/send/redeem/follow stay \
+                     unwired (categories are Twitch-only in the \
+                     original too). Live proof in a desktop \
+                     build is still missing: no platform has a \
+                     recorded open/challenge/play run, and live \
+                     playback there is unproven.",
         status: ParityStatus::Partial,
-        next_step: "P1: prove the SoundCloud/Bilibili shell \
-                    invokes live in a desktop build. Prove \
-                    external media playback in the browser \
-                    gate and a desktop build.",
+        next_step: "P1: prove one platform end to end in a \
+                    desktop build first (Rumble: open a \
+                    channel, pass the challenge, play), with a \
+                    screenshot; then the SoundCloud/Bilibili \
+                    shell invokes the same way. Wire the Twitch \
+                    account next: pass account, rewards, and \
+                    sign-in/send/redeem callbacks from \
+                    external_view instead of the signed-out \
+                    defaults. Do not raise this past Partial \
+                    on unit tests alone.",
     },
     ParityItem {
         area: "RSS conditional refresh",
         electron: "Subscription RSS feeds refresh with conditional \
                    requests so unchanged feeds cost no body.",
-        shell_rust: "Validators landed at 2a1bb36 in opentubex-net \
-                     rss.rs (ETag/Last-Modified captured, \
-                     If-None-Match/If-Modified-Since sent, 304 \
-                     classified, stale validators cleared), but \
-                     refresh_rss_feed has no caller outside rss.rs \
-                     in the web or shell crates.",
-        status: ParityStatus::CoreOnly,
-        next_step: "P1: call refresh_rss_feed from the subscription \
-                    refresh flow and persist validators per feed; \
-                    until then ETag support changes no traffic.",
+        shell_rust: "Wired in the renderer, not CoreOnly: \
+                     with useRssFeeds each Home/Subscriptions \
+                     channel fetch in opentubex-web app.rs is \
+                     conditional on the persisted feed cache \
+                     (persist.rs FeedCacheEntry etag/\
+                     last_modified, rss:<feedUrl>): stored \
+                     validators go out as If-None-Match/\
+                     If-Modified-Since, a 304 serves the cached \
+                     rows and folds validators, and a fresh \
+                     body replaces rows and validators wholesale \
+                     (rss_conditional_headers/rss_feed_outcome, \
+                     unit-tested). The opentubex-net rss.rs \
+                     refresh_rss_feed helper still has no caller \
+                     (the web crate does not depend on net and \
+                     mirrors the logic), and no live desktop run \
+                     proves a second refresh actually sends the \
+                     validators and is answered 304.",
+        status: ParityStatus::Partial,
+        next_step: "P1: prove it live in a desktop build: \
+                    refresh one subscribed feed twice and record \
+                    If-None-Match/If-Modified-Since on the second \
+                    request and the 304 serving cached rows. \
+                    Then dedupe: call one implementation (net \
+                    refresh_rss_feed or the web mirror), not both.",
     },
     ParityItem {
         area: "Player presentation state",
@@ -681,17 +717,17 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P0", "Innertube and SABR data path",
      "sabrUmpRequest exists only in the shell (ump_host_injection_script and sabr_ump_request in rust/shell/src/lib.rs); the plain web has no injected hook and no fetch fallback, so bridge segment requests reject player/sabr-unsupported (rust/bridge/player-bridge.js) and plain-web BotGuard would run in the page, not an isolated session."),
     ("P1", "Session, permissions, proxy, and request hooks",
-     "macOS proxy starts direct with a log line: macos-proxy feature absent from rust/shell/Cargo.toml (lib.rs build_main_window cfg branch); proxy_enable/disable cannot retarget open windows (creation-time proxy_url only)."),
+     "macOS proxy applies only on macOS 14+ (macos-proxy default feature, runtime guard in po_token.rs proxy_url_supported); below 14 windows log direct, and no real-Mac proof exists yet; proxy_enable/disable cannot retarget open windows (creation-time proxy_url only)."),
     ("P1", "Deep links (opentubex://)",
      "Plugin initialized, scheme claimed in rust/shell/tauri.conf.json, macOS on_open_url handled in rust/shell/src/lib.rs, but OS delivery to deep_link_take is unproven on packaged builds and there is no portable-build claim skip."),
     ("P1", "Power save blocker",
      "Renderer play/pause calls wired (opentubex-web player.rs), but the inhibitor in rust/shell/src/tray.rs is unproven on a real Linux/Windows/macOS desktop."),
     ("P1", "RSS conditional refresh",
-     "refresh_rss_feed in rust/crates/opentubex-net/src/rss.rs has no caller in opentubex-web or the shell outside its own tests."),
+     "Conditional refresh is wired in opentubex-web app.rs/persist.rs (persisted ETag/Last-Modified, 304 serves cached rows) and the shell rss_refresh_feed command now calls opentubex-net refresh_rss_feed, but the renderer does not invoke that command yet and neither path is proven live in a desktop build."),
     ("P1", "Innertube and SABR data path",
      "VOD segments only: the bridge manifest parser (rust/bridge/player-bridge.js buildMinimalSabrManifest) rejects live manifests and needs explicit segments or segmentDurationSec instead of parsing segment indexes, net UmpHost (rust/crates/opentubex-net/src/ump.rs) reports attestation-pending and errors on RELOAD_PLAYER_RESPONSE, and no real mint or SABR/UMP playback is proven in a desktop build or the browser gate."),
     ("P1", "External routes (Twitch and friends)",
-     "Twitch chat/rewards/account unmodeled; embed playback unproven on a desktop build. (SoundCloud permalink, Odysee reference and playlist, and Bilibili series load through external_followup_requests in rust/crates/opentubex-web/src/data.rs; categories are Twitch-only in the original too.)"),
+     "Twitch chat/rewards/account are modeled and their panels mount (screens/external.rs, external_twitch_models.rs), but external_view in app.rs supplies no account, rewards, or sign-in/send/redeem callbacks, so they render signed-out; no platform has a recorded desktop open/challenge/play run and embed/live playback is unproven there. (SoundCloud permalink, Odysee reference and playlist, and Bilibili series load through external_followup_requests in rust/crates/opentubex-web/src/data.rs; categories are Twitch-only in the original too.)"),
     ("P1", "Mobile (Android/iOS)",
      "CI builds only: Android debug APK and unsigned iOS simulator app with gen/ generated in-job (.github/workflows/rust.yml), no emulator/simulator/device run and no signed release; mobile window takes no session proxy, PO webview refuses Android (rust/shell/src/po_token.rs), deep-link delivery unproven, tvOS has no Tauri target."),
     ("P2", "Tray, dock, and taskbar media controls",
@@ -1409,6 +1445,30 @@ mod tests {
                     && !item.shell_rust.contains("cancel-closing never fires"),
                 "{} still claims closed work is missing",
                 item.area
+            );
+        }
+        // Refreshed at 1d00f9f: RSS conditional refresh is
+        // wired in the renderer (Partial, not CoreOnly) and
+        // Twitch chat/rewards/account are modeled panels
+        // awaiting account data, not unmodeled.
+        let rss = PARITY_AUDIT
+            .iter()
+            .find(|item| item.area == "RSS conditional refresh")
+            .expect("rss audited");
+        assert_eq!(rss.status, ParityStatus::Partial);
+        for item in PARITY_AUDIT {
+            assert!(
+                !item.shell_rust.contains("has no caller outside rss.rs")
+                    && !item.shell_rust.contains("unmodeled"),
+                "{} still claims refreshed work is missing",
+                item.area
+            );
+        }
+        for (_, _, evidence) in NEXT_GAPS {
+            assert!(
+                !evidence.contains("unmodeled")
+                    && !evidence.contains("has no caller in opentubex-web"),
+                "NEXT_GAPS still claims refreshed work is missing"
             );
         }
         let session = PARITY_AUDIT

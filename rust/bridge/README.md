@@ -846,6 +846,59 @@ Next steps, in order:
    the manual items: Node success does not cover CORS, the eval CSP
    the decipher evaluator needs, Shaka playback, or a real phone.
 
+## External/Twitch anonymous harness (`twitch-harness.mjs`, 2026-12-24)
+
+Twitch is not part of the JS bridge surface above: the Rust data layer
+(`external_fetch_requests` in `rust/crates/opentubex-web/src/data.rs`)
+builds plain POST specs for `https://gql.twitch.tv/gql` with only the
+public `Client-ID` (website client for signed-out data, TV client for
+the lists that need no integrity token) and `Content-Type` headers,
+no account token, and `app.rs` sends them with browser fetch,
+`credentials: 'omit'`. `twitch-harness.mjs` replays those exact specs
+in Node (global fetch, no dependencies, no account, no cookies) so
+the anonymous path can be proven without the browser gate. It never
+prints client IDs, tokens, or cookies.
+
+```sh
+node rust/bridge/twitch-harness.mjs [--login <login>] [--clips]
+  [--category <slug>] [--search <query>] [--dry-run]
+```
+
+The default run is the Twitch home plan (top streams, top games),
+then the channel plan for the first stream's broadcaster (or
+`--login`; `--clips` selects the clips tab plan). `--dry-run` prints
+the plan and touches no network. Behind a proxy Node must honor, run
+with `NODE_USE_ENV_PROXY=1` (Node 24+); the app relies on the
+browser/shell transport for that instead. Exit code 0 requires every
+request to answer HTTP 200 with no GraphQL errors and non-empty home
+lists; a found channel with zero VODs still passes, with the zero
+reported.
+
+Live result on the VM, 2026-12-24, anonymous, one run
+(`NODE_USE_ENV_PROXY=1`):
+
+- `home-streams` (TV client): HTTP 200 in 7,809 ms, no GraphQL
+  errors, 30 streams. First stream carried `id`, `title`,
+  `viewersCount`, `createdAt`, `previewImageURL`, broadcaster
+  `id`/`login`/`displayName`, and game `displayName`/`slug`
+  (login `eliasn97`, 32,883 viewers).
+- `home-games` (website client): HTTP 200 in 641 ms, no GraphQL
+  errors, 100 games with `slug`, `displayName`, `viewersCount`,
+  `boxArtURL` (first `just-chatting`, 448,807 viewers).
+- `channel:eliasn97` (TV client): HTTP 200 in 750 ms, no GraphQL
+  errors, channel fields `id`, `login`, `displayName`,
+  `profileImageURL`, `description` present, 2,494,406 followers,
+  `stream` present (live), and 0 VODs in the first videos page.
+
+So the signed-out GraphQL path the app ships answers with real public
+data from this network, no integrity-token wall on these three plans.
+That run exited 1 only because the harness gate then required a
+non-empty videos page; the gate now checks the channel was found
+instead, and the harness was not rerun after that fix. Category,
+search, and clips plans are wired from the same `data.rs` specs but
+were not part of this live run. One run, one network: an integrity
+wall elsewhere would still be reported as-is, not retried around.
+
 ## Packaged desktop session (mint + SABR)
 
 The one-command session for the evidence the Node harness cannot
@@ -996,6 +1049,70 @@ Per library, the moving parts that must change together:
   `./build-dist.sh --verify` requires `dist/player-bridge.js` to
   byte-match the source and fails on a stale copy.
 
+## External platforms live result (`external-harness.mjs`, 2026-12-24)
+
+`external-harness.mjs` is a diagnostic, not bridge surface: it adds
+no call to `player-bridge.js` and ships nothing. It exercises the
+Rumble and Odysee fetch paths the Rust app already owns, anonymously
+(no account, no stored cookies, no bypass), so a failure names the
+app code it indicts:
+
+- Rumble search and channel page mirror `search` /
+  `get_channel_with_page` in `opentubex-net` `rumble_text.rs` over
+  its `SessionTransport`: anonymous cookies kept in memory, redirects
+  followed by hand only to Rumble hosts, `Accept: text/html`, 15 s
+  budget; the channel address is the `external_fetch_requests` plan
+  in `opentubex-web` `data.rs`. Result counting is marker-level
+  (`article.video-item` blocks, `rum-videos-grid` JSON), not the
+  Rust parse.
+- Odysee search mirrors `search_params` in `opentubex-core`
+  `odysee.rs` against the lighthouse index; the channel round
+  mirrors `odysee_rpc_request` / `odysee_channel_page_request` in
+  `data.rs` (JSON-RPC POST to the public proxy, `resolve` the
+  reference, then `claim_search` its first videos page). The public
+  proxy needs no account token.
+
+```sh
+node rust/bridge/external-harness.mjs [--json]
+  [--rumble-query <q>] [--odysee-query <q>] [--odysee-channel @Name[:prefix]]
+node --test rust/bridge/external-harness.test.mjs   # offline, mock fetch
+```
+
+`--help` and `--dry-run` touch no network. Exit 0 means the harness
+ran (steps may have failed and say so); exit 2 means bad arguments.
+Cookie values and tokens are never printed, only cookie names and
+counts; the JSON verdict is `rumble.searchOk` / `browserCheck` /
+`channelOk` and `odysee.searchOk` / `resolveOk` / `channelPageOk`
+with their counts.
+
+Run anonymously on the VM on 2026-12-24 with Zan's approval for
+anonymous harnesses (defaults: query `lofi`, channel `@Odysee`).
+What actually happened:
+
+- **Odysee: all three steps answered.** Lighthouse search returned
+  HTTP 200 with 20 hits; `resolve` of `lbry://@Odysee` returned
+  HTTP 200 with a channel claim; the follow-up `claim_search`
+  returned HTTP 200 with 20 items. So the anonymous Odysee search
+  and channel-page paths work from this network as the app builds
+  them.
+- **Rumble: Cloudflare challenge, no data.** The search request
+  answered HTTP 403 with `cf-mitigated: challenge` and
+  `server: cloudflare`, setting an anonymous `__cf_bm` cookie
+  (name only recorded), and the challenge body itself failed to
+  read (`body read failed: TypeError (HTTPParserError)` in the
+  harness summary). That is the browser check `rumble_text.rs`
+  surfaces as `Error::BrowserCheck`; no search results and no
+  channel page were read, so Rumble data fetch is **not** proven
+  from this network. The harness does not try to pass the
+  challenge: in the app that is the shell challenge window's job
+  (`passRumbleChallenge`), whose earned cookies
+  `SessionTransport::import_session_cookies` then seeds.
+
+Read that narrowly: one run, one network, default queries. Odysee
+anonymous fetch is proven for search, resolve, and a channel page;
+Rumble anonymous fetch without a passed browser check is proven
+blocked here, not proven impossible everywhere.
+
 ## What must not enter the bridge
 
 - UI, controls, overlays, or any DOM beyond the `<video>` element the
@@ -1015,3 +1132,65 @@ Per library, the moving parts that must change together:
 
 If a change seems to need one of these in JS, it belongs in Rust, with
 at most a new plain-data call or event added here and documented above.
+
+## SoundCloud, Bilibili, Dailymotion, PeerTube, media.ccc.de live result (`external-platforms-harness.mjs`, 2026-12-24)
+
+`external-platforms-harness.mjs` is a diagnostic, not bridge
+surface: it adds no call to `player-bridge.js` and ships nothing.
+It exercises the channel fetch paths the Rust app already owns for
+these five platforms, anonymously (no account, no cookies, no
+bypass), mirroring the requests `external_fetch_requests` plans in
+`opentubex-web` `data.rs` plus the SoundCloud permalink follow-up
+round from `external_followup_requests`, sent the way the shell
+sends them (`User-Agent: OpenTubeX`, `Accept: application/json`,
+no `Origin` header):
+
+- SoundCloud: permalink `resolve` on api-v2, then the follow-up
+  `/users/<id>/tracks` page. The web app's `client_id` is scraped
+  from the home-page scripts exactly as `rust/shell/src/soundcloud.rs`
+  does and appended in memory only; it is never printed.
+- Bilibili: the signed app-API space answer (card + first uploads,
+  signature computed as `bilibili_space_url` in `data.rs` builds it
+  and never printed) plus the live-room status request.
+- Dailymotion: `channel_request` + `user_page_request` (videos tab)
+  from `opentubex-core` `dailymotion.rs`, field lists included.
+- PeerTube: the instance's `/api/v1/video-channels/<name>` document
+  and its first videos page.
+- media.ccc.de: the one conference document
+  `mediaccc_conference_url` in `screens/external.rs` names.
+
+```sh
+node rust/bridge/external-platforms-harness.mjs [--json] [--dry-run]
+  [--soundcloud <permalink>] [--bilibili <mid>] [--dailymotion <user>]
+  [--peertube <name@host>] [--mediaccc <acronym>]
+```
+
+`--dry-run` touches no network. Exit 0 means every platform
+answered as the app expects; exit 1 means at least one did not,
+and the per-platform line says which step and status. Only host +
+path, HTTP status, and item counts are reported: no `client_id`,
+no Bilibili signature, no cookie or token values.
+
+Run anonymously on the VM on 2026-12-24 with Zan's approval for
+anonymous harnesses (defaults: SoundCloud `marshmello`, Bilibili
+mid `2`, Dailymotion `dailymotion`, PeerTube
+`thelinuxexperiment_channel@tilvids.com`, media.ccc.de `38c3`).
+All five platforms answered HTTP 200 on every step:
+
+| Platform | Steps | Items |
+| --- | --- | --- |
+| SoundCloud | `api-v2.soundcloud.com/resolve` 200, `/users/83761/tracks` 200 | 5 tracks on the first page |
+| Bilibili | `app.bilibili.com/x/v2/space` 200 (code 0), `api.live.bilibili.com/room/v1/Room/get_status_info_by_uids` 200 (code 0) | 20 uploads on the first page |
+| Dailymotion | `api.dailymotion.com/user/dailymotion` 200, `/user/dailymotion/videos` 200 | 20 videos on the first page |
+| PeerTube | `tilvids.com/api/v1/video-channels/thelinuxexperiment_channel` 200, `.../videos` 200 | 20 videos on the first page, 494 total |
+| media.ccc.de | `api.media.ccc.de/public/conferences/38c3` 200 | 222 talks in the conference document |
+
+Read that narrowly: one run, one network, one public channel per
+platform, first pages only. It proves the anonymous channel fetch
+paths as the app builds them return public data today; it says
+nothing about playlists, search, playback, or rate limits. A first
+run the same day used the PeerTube handle
+`thelinuxexperiment@tilvids.com` and got HTTP 404 on both steps:
+that is the account name, not the channel handle, and the instance
+search API names the channel `thelinuxexperiment_channel`. The
+default above is the corrected handle, and the table is the rerun.

@@ -7846,13 +7846,18 @@ impl FeedCache {
 /// Whether a refresh may serve `cached`, must revalidate it
 /// conditionally, or must fetch in full. `ttl_ms` is the
 /// caller's freshness window (the auto-refresh interval when
-/// one is set); non-positive always revalidates.
+/// one is set); non-positive always revalidates. Validators
+/// go out only with cached rows to serve on a 304: a
+/// quota-trimmed entry keeps its validators but no rows, so
+/// it refetches in full instead of answering an empty feed.
 pub fn feed_cache_revalidation(
     cached: Option<&FeedCache>,
     now_ms: i64,
     ttl_ms: i64,
 ) -> FeedRevalidation {
-    let Some(cached) = cached.filter(|entry| feed_cache_id_valid(&entry.id)) else {
+    let Some(cached) =
+        cached.filter(|entry| feed_cache_id_valid(&entry.id) && !entry.items.is_empty())
+    else {
         return FeedRevalidation::Full;
     };
     if cached.is_fresh(now_ms, ttl_ms) {
@@ -7888,7 +7893,7 @@ pub fn feed_cache_after_response(
     match status {
         304 => {
             let cached = cached
-                .filter(|entry| entry.id == id)
+                .filter(|entry| entry.id == id && !entry.items.is_empty())
                 .ok_or(FeedCacheError::NotModifiedWithoutCache)?;
             let (etag, last_modified) = feed_validators_from_headers(headers);
             Ok(FeedCache::new(
@@ -11546,6 +11551,12 @@ mod tests {
         let mut trimmed = cached.clone();
         trimmed.items.clear();
         assert!(!trimmed.is_fresh(1_500, 1_000));
+        // Trimmed rows refetch in full: sending the kept
+        // validators would answer a 304 with nothing to serve.
+        assert_eq!(
+            feed_cache_revalidation(Some(&trimmed), 9_999, 0),
+            FeedRevalidation::Full
+        );
     }
 
     #[test]
@@ -11582,6 +11593,14 @@ mod tests {
                 None,
                 5_000
             ),
+            Err(FeedCacheError::NotModifiedWithoutCache)
+        );
+        // A 304 against trimmed-away rows is the same error:
+        // there is nothing cached to serve.
+        let mut trimmed = cached.clone();
+        trimmed.items.clear();
+        assert_eq!(
+            feed_cache_after_response(Some(&trimmed), &cached.id, 304, &[], None, 5_000),
             Err(FeedCacheError::NotModifiedWithoutCache)
         );
         // 2xx replaces items and validators wholesale: a server

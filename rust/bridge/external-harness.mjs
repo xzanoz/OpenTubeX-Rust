@@ -1,0 +1,416 @@
+// Anonymous live harness for the Rumble and Odysee fetch paths.
+//
+// Unlike the unit tests (fixtures), this talks to the real services
+// the way the Rust app does, with no account, no stored cookies, and
+// no bypass. Bot checks / Cloudflare challenges are reported as-is;
+// that is the point. Cookie values and tokens are never printed,
+// only cookie names and counts.
+//
+// Paths mirrored, so a failure here names the app code it indicts:
+// - Rumble search + channel page: `search` / `get_channel_with_page`
+//   in rust/crates/opentubex-net/src/rumble_text.rs over its
+//   SessionTransport (anonymous cookies kept in memory, redirects
+//   followed by hand only to Rumble hosts, `Accept: text/html`,
+//   15 s budget), and the channel plan of `external_fetch_requests`
+//   in rust/crates/opentubex-web/src/data.rs (GET https://rumble.com/<id>).
+//   Result counting mirrors `parse_video_results` /
+//   `parse_channel_videos` at the marker level, not a full parse.
+// - Odysee search: `search_params` in
+//   rust/crates/opentubex-core/src/odysee.rs against the lighthouse
+//   index. Odysee channel: `odysee_rpc_request` /
+//   `odysee_channel_page_request` in data.rs (JSON-RPC POST to the
+//   public proxy, `resolve` a reference, then `claim_search` its
+//   first page). The public proxy needs no account token.
+//
+//   node rust/bridge/external-harness.mjs [--json]
+//     [--rumble-query <q>] [--odysee-query <q>]
+//     [--odysee-channel @Name[:prefix]]
+//
+// --help prints usage; --dry-run prints the resolved plan as JSON.
+// Neither touches the network. Exit 0 means the harness ran (steps
+// may have failed and say so); exit 2 means bad arguments.
+
+const RUMBLE_ORIGIN = 'https://rumble.com'
+const RUMBLE_HOSTS = ['rumble.com', 'www.rumble.com']
+const ODYSEE_API_URL = 'https://api.na-backend.odysee.com/api/v1/proxy'
+const ODYSEE_SEARCH_URL = 'https://lighthouse.odysee.tv/search'
+const ODYSEE_PAGE_SIZE = 20
+const TIMEOUT_MS = 15_000
+const MAX_REDIRECTS = 10
+const CHALLENGE_PREFIX_BYTES = 64_000
+
+const DEFAULTS = {
+  rumbleQuery: 'lofi',
+  odyseeQuery: 'lofi',
+  odyseeChannel: '@Odysee'
+}
+
+function usage () {
+  return 'usage: node rust/bridge/external-harness.mjs [--json] [--dry-run] ' +
+    '[--rumble-query <q>] [--odysee-query <q>] [--odysee-channel @Name[:prefix]]'
+}
+
+export function parseArgs (argv) {
+  const config = { ...DEFAULTS, json: false, dryRun: false, help: false }
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    const take = (name) => {
+      const value = argv[++i]
+      if (value === undefined || value.startsWith('--')) {
+        throw new Error(`${name} needs a value`)
+      }
+      return value
+    }
+    if (arg === '--json') config.json = true
+    else if (arg === '--dry-run') config.dryRun = true
+    else if (arg === '--help' || arg === '-h') config.help = true
+    else if (arg === '--rumble-query') config.rumbleQuery = take(arg)
+    else if (arg === '--odysee-query') config.odyseeQuery = take(arg)
+    else if (arg === '--odysee-channel') config.odyseeChannel = take(arg)
+    else throw new Error(`unknown option: ${arg}`)
+  }
+  if (!/^@[^\s/:]+(:[0-9a-fA-F]{1,40})?$/.test(config.odyseeChannel)) {
+    throw new Error('--odysee-channel must look like @Name or @Name:prefix')
+  }
+  return config
+}
+
+// `is_browser_check` in rumble_text.rs: Cloudflare marks challenges
+// with a header; its challenge pages name it in their head.
+export function isBrowserCheck (status, headers, body) {
+  if (headers.get('cf-mitigated') === 'challenge') return true
+  if (status >= 200 && status < 300) return false
+  if (!(headers.get('content-type') ?? '').includes('text/html')) return false
+  const prefix = body.slice(0, CHALLENGE_PREFIX_BYTES).toLowerCase()
+  return prefix.includes('challenges.cloudflare.com') ||
+    prefix.includes('_cf_chl_opt') ||
+    prefix.includes('<title>just a moment...</title>')
+}
+
+function errorText (error) {
+  // Never echo a URL or body: a search URL holds the query, and a
+  // transport error can carry either. Name and cause code only.
+  const cause = error?.cause?.code ?? error?.cause?.name
+  return cause ? `${error.name} (${cause})` : String(error?.name ?? 'Error')
+}
+
+function shortTitle (value) {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim()
+  return text ? text.slice(0, 80) : null
+}
+
+// The anonymous Rumble session: cookies Rumble sets are kept in
+// memory and sent back, redirects followed by hand so a redirect can
+// set the cookie the next hop needs, only to Rumble hosts.
+class RumbleSession {
+  constructor (fetchImpl) {
+    this.fetch = fetchImpl
+    this.cookies = new Map() // name -> value, never printed
+    this.hops = []
+  }
+
+  cookieNames () {
+    return [...this.cookies.keys()].sort()
+  }
+
+  async getPage (url) {
+    let current = url
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const host = new URL(current).hostname
+      if (!RUMBLE_HOSTS.includes(host)) {
+        return { ok: false, error: 'redirect left Rumble hosts', hops: this.hops }
+      }
+      const headers = { Accept: 'text/html' }
+      if (this.cookies.size) {
+        headers.Cookie = [...this.cookies].map(([n, v]) => `${n}=${v}`).join('; ')
+      }
+      let response
+      try {
+        response = await this.fetch(current, {
+          headers,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(TIMEOUT_MS)
+        })
+      } catch (error) {
+        return { ok: false, error: errorText(error), hops: this.hops }
+      }
+      for (const setCookie of response.headers.getSetCookie?.() ?? []) {
+        const pair = setCookie.split(';', 1)[0]
+        const eq = pair.indexOf('=')
+        if (eq > 0) this.cookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim())
+      }
+      this.hops.push(response.status)
+      const location = response.headers.get('location')
+      if (response.status >= 300 && response.status < 400 && location) {
+        await response.text().catch(() => '')
+        current = new URL(location, current).href
+        continue
+      }
+      let body
+      try {
+        body = await response.text()
+      } catch (error) {
+        return {
+          ok: false,
+          status: response.status,
+          browserCheck: isBrowserCheck(response.status, response.headers, ''),
+          cfMitigated: response.headers.get('cf-mitigated'),
+          server: response.headers.get('server'),
+          error: `body read failed: ${errorText(error)}`,
+          hops: this.hops
+        }
+      }
+      return {
+        ok: response.ok,
+        status: response.status,
+        browserCheck: isBrowserCheck(response.status, response.headers, body),
+        cfMitigated: response.headers.get('cf-mitigated'),
+        server: response.headers.get('server'),
+        bytes: body.length,
+        body,
+        hops: this.hops
+      }
+    }
+    return { ok: false, error: `more than ${MAX_REDIRECTS} redirects`, hops: this.hops }
+  }
+}
+
+// Marker-level mirrors of parse_video_results / parse_channel_videos:
+// enough to say the page carried readable results, not a full parse.
+export function countRumbleSearchResults (html) {
+  const blocks = html.split(/<article\b[^>]*class="[^"]*\bvideo-item\b/).slice(1)
+  let results = 0
+  let firstTitle = null
+  let firstChannelId = null
+  for (const block of blocks) {
+    if (!/\/v[0-9a-zA-Z]{1,20}[-.]/.test(block)) continue
+    results++
+    if (!firstTitle) {
+      firstTitle = shortTitle(
+        block.match(/<h3\b[^>]*class="[^"]*\bvideo-item--title\b[^"]*"[^>]*>([\s\S]*?)<\/h3>/)
+          ?.[1]?.replace(/<[^>]+>/g, ' '))
+      const channel = block.match(/href="\/(c|user)\/([A-Za-z0-9_.-]+)/)
+      firstChannelId = channel ? `${channel[1]}/${channel[2]}` : null
+    }
+  }
+  return { results, firstTitle, firstChannelId }
+}
+
+export function countRumbleChannelVideos (html) {
+  let videos = 0
+  let grids = 0
+  for (const match of html.matchAll(/<rum-videos-grid\b[^>]*>\s*<script\b[^>]*>([\s\S]*?)<\/script>/g)) {
+    grids++
+    try {
+      const items = JSON.parse(match[1]).items
+      if (Array.isArray(items)) {
+        videos += items.filter(item =>
+          item?.object_type === 'video' || item?.object_type === undefined).length
+      }
+    } catch { /* an unreadable grid counts as no videos, as in Rust */ }
+  }
+  return { grids, videos }
+}
+
+async function rumbleSteps (config, fetchImpl) {
+  const session = new RumbleSession(fetchImpl)
+  const steps = []
+  // URLSearchParams encoding, as encode_query in rumble_text.rs.
+  const query = new URLSearchParams({ q: config.rumbleQuery }).toString()
+  const search = await session.getPage(`${RUMBLE_ORIGIN}/search/video?${query}`)
+  const step = {
+    step: 'rumble-search',
+    ok: false,
+    status: search.status ?? null,
+    hops: search.hops,
+    browserCheck: search.browserCheck ?? false,
+    cfMitigated: search.cfMitigated ?? null,
+    server: search.server ?? null,
+    bytes: search.bytes ?? null,
+    cookieNames: session.cookieNames(),
+    error: search.error ?? null
+  }
+  let channelId = null
+  if (search.body && !search.browserCheck) {
+    const counted = countRumbleSearchResults(search.body)
+    step.results = counted.results
+    step.firstTitle = counted.firstTitle
+    channelId = counted.firstChannelId
+    step.firstChannelId = channelId
+    step.ok = search.ok && counted.results > 0
+  }
+  steps.push(step)
+
+  if (channelId) {
+    const page = await session.getPage(`${RUMBLE_ORIGIN}/${channelId}`)
+    const channelStep = {
+      step: 'rumble-channel',
+      channelId,
+      ok: false,
+      status: page.status ?? null,
+      hops: page.hops,
+      browserCheck: page.browserCheck ?? false,
+      cfMitigated: page.cfMitigated ?? null,
+      bytes: page.bytes ?? null,
+      cookieNames: session.cookieNames(),
+      error: page.error ?? null
+    }
+    if (page.body && !page.browserCheck) {
+      const counted = countRumbleChannelVideos(page.body)
+      channelStep.grids = counted.grids
+      channelStep.videos = counted.videos
+      channelStep.ok = page.ok && counted.videos > 0
+    }
+    steps.push(channelStep)
+  }
+  return steps
+}
+
+async function odyseeRpc (fetchImpl, method, params) {
+  // odysee_rpc_request in data.rs, verbatim shape.
+  const response = await fetchImpl(`${ODYSEE_API_URL}?m=${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', method, params }),
+    signal: AbortSignal.timeout(TIMEOUT_MS)
+  })
+  const doc = await response.json().catch(() => null)
+  return { status: response.status, doc }
+}
+
+function rpcError (doc) {
+  const message = doc?.error?.message
+  return typeof message === 'string' && message ? shortTitle(message) : null
+}
+
+async function odyseeSteps (config, fetchImpl) {
+  const steps = []
+  // search_params in odysee.rs, videos, first page.
+  const params = new URLSearchParams({
+    s: config.odyseeQuery,
+    size: String(ODYSEE_PAGE_SIZE),
+    from: '0',
+    claimType: 'file',
+    nsfw: 'false',
+    free_only: 'true',
+    mediaType: 'video,audio'
+  })
+  const searchStep = { step: 'odysee-search', ok: false, status: null, error: null }
+  try {
+    const response = await fetchImpl(`${ODYSEE_SEARCH_URL}?${params}`, {
+      signal: AbortSignal.timeout(TIMEOUT_MS)
+    })
+    searchStep.status = response.status
+    const hits = await response.json().catch(() => null)
+    if (Array.isArray(hits)) {
+      searchStep.hits = hits.length
+      searchStep.firstName = shortTitle(hits[0]?.name ?? hits[0]?.title)
+      searchStep.ok = response.ok && hits.length > 0
+    } else {
+      searchStep.error = 'search answer was not a hit list'
+    }
+  } catch (error) {
+    searchStep.error = errorText(error)
+  }
+  steps.push(searchStep)
+
+  // external_fetch_requests for an Odysee channel by reference:
+  // resolve first, then the channel page round once the claim ID
+  // is known (odysee_channel_page_request, videos tab).
+  const resolveUrl = `lbry://${config.odyseeChannel.replace(':', '#')}`
+  const resolveStep = {
+    step: 'odysee-resolve', channel: config.odyseeChannel, ok: false, status: null, error: null
+  }
+  let claimId = null
+  try {
+    const { status, doc } = await odyseeRpc(fetchImpl, 'resolve', { urls: [resolveUrl] })
+    resolveStep.status = status
+    const claim = doc?.result?.[resolveUrl]
+    claimId = typeof claim?.claim_id === 'string' ? claim.claim_id : null
+    resolveStep.claimFound = Boolean(claim && !claim.error)
+    resolveStep.claimType = claim?.value_type ?? null
+    resolveStep.error = rpcError(doc) ??
+      (claim?.error ? shortTitle(claim.error.name ?? 'resolve error') : null)
+    resolveStep.ok = status === 200 && resolveStep.claimFound && Boolean(claimId)
+  } catch (error) {
+    resolveStep.error = errorText(error)
+  }
+  steps.push(resolveStep)
+
+  if (claimId) {
+    const pageStep = { step: 'odysee-channel-page', ok: false, status: null, error: null }
+    try {
+      const { status, doc } = await odyseeRpc(fetchImpl, 'claim_search', {
+        channel_ids: [claimId],
+        claim_type: ['stream'],
+        order_by: ['release_time'],
+        page: 1,
+        page_size: ODYSEE_PAGE_SIZE,
+        stream_types: ['video', 'audio'],
+        has_source: true,
+        not_tags: ['c:unlisted', 'c:private', 'c:members-only']
+      })
+      pageStep.status = status
+      const items = doc?.result?.items
+      if (Array.isArray(items)) {
+        pageStep.items = items.length
+        pageStep.firstTitle = shortTitle(items[0]?.value?.title ?? items[0]?.name)
+        pageStep.ok = status === 200 && items.length > 0
+      }
+      pageStep.error = rpcError(doc)
+    } catch (error) {
+      pageStep.error = errorText(error)
+    }
+    steps.push(pageStep)
+  }
+  return steps
+}
+
+export async function run (config, fetchImpl = fetch) {
+  const steps = [
+    ...await rumbleSteps(config, fetchImpl),
+    ...await odyseeSteps(config, fetchImpl)
+  ]
+  const byName = Object.fromEntries(steps.map(step => [step.step, step]))
+  return {
+    schemaVersion: 1,
+    kind: 'opentubex-external-harness',
+    anonymous: true,
+    steps,
+    verdict: {
+      rumble: {
+        searchOk: byName['rumble-search']?.ok ?? false,
+        results: byName['rumble-search']?.results ?? null,
+        browserCheck: steps.some(step =>
+          step.step.startsWith('rumble') && step.browserCheck),
+        channelOk: byName['rumble-channel']?.ok ?? null,
+        channelVideos: byName['rumble-channel']?.videos ?? null
+      },
+      odysee: {
+        searchOk: byName['odysee-search']?.ok ?? false,
+        hits: byName['odysee-search']?.hits ?? null,
+        resolveOk: byName['odysee-resolve']?.ok ?? false,
+        channelPageOk: byName['odysee-channel-page']?.ok ?? null,
+        channelItems: byName['odysee-channel-page']?.items ?? null
+      }
+    }
+  }
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  let config
+  try {
+    config = parseArgs(process.argv.slice(2))
+  } catch (error) {
+    console.error(`${error.message}\n${usage()}`)
+    process.exit(2)
+  }
+  if (config.help) {
+    console.log(usage())
+  } else if (config.dryRun) {
+    console.log(JSON.stringify({ ...config, network: false }))
+  } else {
+    const report = await run(config)
+    console.log(config.json ? JSON.stringify(report) : JSON.stringify(report, null, 2))
+  }
+}

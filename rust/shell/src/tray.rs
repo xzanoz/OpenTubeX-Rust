@@ -79,8 +79,9 @@
 //! retargets every live request at once. Applying it at
 //! startup therefore needs `lib.rs` to build `main` itself
 //! (or accept new-windows-only), and macOS additionally
-//! needs Tauri's `macos-proxy` feature (macOS 14+), which
-//! `Cargo.toml` does not enable. Tauri also accepts only
+//! needs Tauri's `macos-proxy` feature (enabled by default)
+//! on macOS 14+, gated at runtime by
+//! `po_token::proxy_url_supported`. Tauri also accepts only
 //! `http://` and `socks5://` proxy URLs, so Electron's
 //! `https` and `socks4` protocols are refused with an error
 //! instead of being silently dropped, and credentials ride

@@ -103,15 +103,16 @@
 //! page only. Live minting in this webview is still unproven
 //! until run in the packaged app.
 //! `proxy_url` needs the `macos-proxy` Tauri feature to take
-//! effect on macOS. The shell exposes it as an opt-in Cargo
-//! feature of the same name, off by default: wry's macOS proxy
-//! calls `nw_proxy_config_create_*` (macOS 14+) with no runtime
-//! version guard, and the bundle sets no macOS
-//! `minimumSystemVersion`, so enabling it by default could
-//! crash a pre-14 Mac that sets a proxy. Until the coordinator
-//! enables the feature together with a macOS 14 floor, a
-//! proxied mint on macOS is refused here instead of silently
-//! attesting the direct IP. `incognito` is unsupported on
+//! effect on macOS. The shell enables it by default (Cargo
+//! feature of the same name): wry's macOS proxy calls
+//! `nw_proxy_config_create_*` (macOS 14+) with no runtime
+//! version guard of its own, so [`proxy_url_supported`] checks
+//! the running macOS version before any window in the shell
+//! applies a proxy, and a proxied mint on a pre-14 Mac (or a
+//! build without the feature) is refused here instead of
+//! silently attesting the direct IP. The bundle floor is not
+//! raised to 14, so pre-14 Macs keep running without a webview
+//! proxy. `incognito` is unsupported on
 //! Android (and a second isolated window is not a Tauri
 //! mobile shape), so mobile generate refuses with
 //! `po-token/unsupported-platform` and mint-from-attestation
@@ -520,24 +521,67 @@ fn both_origins_refused(first: &str, second: &str) -> String {
     )
 }
 
+/// Whether wry's macOS proxy path may run: the `macos-proxy`
+/// feature compiled in and macOS 14 or newer running, because
+/// that path calls `nw_proxy_config_create_*` (macOS 14+) with
+/// no version guard of its own. An unknown version fails
+/// closed.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn macos_proxy_supported_for(feature_enabled: bool, macos_major: Option<u32>) -> bool {
+    feature_enabled && macos_major.is_some_and(|major| major >= 14)
+}
+
+/// The major version out of a `kern.osproductversion` answer
+/// (`14.4.1`, `10.15.7`); anything else is unknown.
+#[cfg(any(test, target_os = "macos"))]
+fn parse_macos_major(version: &str) -> Option<u32> {
+    version.trim().split('.').next()?.parse().ok()
+}
+
+/// Whether any shell window may apply `proxy_url` on this
+/// machine. Every platform but macOS always may; macOS only
+/// through [`macos_proxy_supported_for`], checked once per
+/// process. All `proxy_url` call sites (the mint window here,
+/// the app windows in `lib.rs`, the Rumble challenge window)
+/// go through this, so enabling the feature by default cannot
+/// reach the macOS 14 symbols on an older Mac.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn proxy_url_supported() -> bool {
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::OnceLock;
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            let major = std::process::Command::new("/usr/sbin/sysctl")
+                .args(["-n", "kern.osproductversion"])
+                .output()
+                .ok()
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .and_then(|version| parse_macos_major(&version));
+            macos_proxy_supported_for(cfg!(feature = "macos-proxy"), major)
+        })
+    }
+}
+
 /// Why a proxied mint is refused on this platform, if it is.
-/// macOS without the opt-in `macos-proxy` feature would mint
+/// macOS where [`proxy_url_supported`] is false would mint
 /// over the direct route while claiming the proxy's IP, so it
 /// refuses; every other platform applies `proxy_url` (or, on
 /// mobile, refuses minting outright before this matters).
 #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
-fn proxy_refusal_for(macos_without_proxy_feature: bool, has_proxy: bool) -> Option<&'static str> {
-    (macos_without_proxy_feature && has_proxy).then_some(
-        "po-token/proxy-unsupported: a proxied PO token mint needs the shell's macos-proxy feature (macOS 14+) on macOS; refusing to attest the direct IP",
+fn proxy_refusal_for(proxy_unsupported: bool, has_proxy: bool) -> Option<&'static str> {
+    (proxy_unsupported && has_proxy).then_some(
+        "po-token/proxy-unsupported: a proxied PO token mint needs macOS 14+ with the shell's macos-proxy feature on macOS; refusing to attest the direct IP",
     )
 }
 
-#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn proxy_refusal(has_proxy: bool) -> Option<&'static str> {
-    proxy_refusal_for(
-        cfg!(all(target_os = "macos", not(feature = "macos-proxy"))),
-        has_proxy,
-    )
+    proxy_refusal_for(!proxy_url_supported(), has_proxy)
 }
 
 /// Why mobile minting is refused, per platform. The renderer
@@ -1849,7 +1893,7 @@ mod tests {
 
     #[test]
     fn platform_refusals_are_honest_and_coded() {
-        // macOS without the opt-in feature refuses a proxied
+        // macOS where proxy_url cannot run refuses a proxied
         // mint rather than attesting the direct IP; unproxied
         // macOS and proxied elsewhere proceed.
         assert!(proxy_refusal_for(true, true)
@@ -1857,6 +1901,17 @@ mod tests {
             .starts_with("po-token/proxy-unsupported:"));
         assert_eq!(proxy_refusal_for(true, false), None);
         assert_eq!(proxy_refusal_for(false, true), None);
+        // The macOS 14 gate: feature and version both required,
+        // an unknown version fails closed.
+        assert!(macos_proxy_supported_for(true, Some(14)));
+        assert!(macos_proxy_supported_for(true, Some(26)));
+        assert!(!macos_proxy_supported_for(true, Some(13)));
+        assert!(!macos_proxy_supported_for(true, None));
+        assert!(!macos_proxy_supported_for(false, Some(14)));
+        assert_eq!(parse_macos_major("14.4.1\n"), Some(14));
+        assert_eq!(parse_macos_major("10.15.7"), Some(10));
+        assert_eq!(parse_macos_major(""), None);
+        assert_eq!(parse_macos_major("unknown"), None);
         // Android names the missing incognito session and the
         // tokenless fallback; neither mobile refusal offers
         // minting in the main window.

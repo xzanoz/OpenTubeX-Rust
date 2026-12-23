@@ -32,6 +32,7 @@ pub mod native_media;
 pub mod parity_audit;
 mod po_token;
 mod rumble_challenge;
+mod rss_refresh;
 mod rumble_session;
 mod soundcloud;
 mod tray;
@@ -2000,7 +2001,15 @@ fn open_app_window(app: &tauri::AppHandle, route: &str) -> Result<String, String
             .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
             .initialization_script(renderer_injection_script(version.as_deref()));
     if let Some(proxy) = validated_proxy_url(tray::session_proxy_url(app)) {
-        builder = builder.proxy_url(proxy);
+        if po_token::proxy_url_supported() {
+            builder = builder.proxy_url(proxy);
+        } else {
+            eprintln!(
+                "OpenTubeX: proxy is configured but not applied on this \
+                 macOS (webview proxy needs macOS 14+); \
+                 opening the window without a proxy"
+            );
+        }
     }
     let window = builder.build().map_err(|e| e.to_string())?;
     // Hide-to-tray preferences follow every shell window, not
@@ -2048,9 +2057,9 @@ fn validated_proxy_url(proxy: Option<tauri::Url>) -> Option<tauri::Url> {
 /// `setup` can restore saved geometry before showing it, and it
 /// carries the same initialization script as later windows. An
 /// invalid proxy falls back to no proxy (see
-/// `validated_proxy_url`); on macOS `proxy_url` needs Tauri's
-/// `macos-proxy` feature, which `Cargo.toml` does not enable, so
-/// the proxy is reported as not applied instead of pretended.
+/// `validated_proxy_url`); on a Mac where `proxy_url` cannot
+/// run (pre-14, see `po_token::proxy_url_supported`) the proxy
+/// is reported as not applied instead of pretended.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn build_main_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, String> {
     use tauri::Manager;
@@ -2067,23 +2076,18 @@ fn build_main_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, Str
         .lock()
         .map(|slot| slot.clone())
         .unwrap_or_default();
-    #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut builder = tauri::WebviewWindowBuilder::from_config(app, config)
         .map_err(|e| e.to_string())?
         .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
         .visible(false)
         .initialization_script(renderer_injection_script(version.as_deref()));
     if let Some(proxy) = validated_proxy_url(tray::session_proxy_url(app)) {
-        #[cfg(not(target_os = "macos"))]
-        {
+        if po_token::proxy_url_supported() {
             builder = builder.proxy_url(proxy);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = proxy;
+        } else {
             eprintln!(
-                "OpenTubeX: proxy is configured but not applied on macOS \
-                 (Tauri's macos-proxy feature is not enabled); \
+                "OpenTubeX: proxy is configured but not applied on this \
+                 macOS (webview proxy needs macOS 14+); \
                  starting without a proxy"
             );
         }
@@ -3671,6 +3675,7 @@ pub fn run() {
             bilibili_proxy::bilibili_playlist,
             rumble_session::rumble_fetch,
             rumble_challenge::pass_rumble_challenge,
+            rss_refresh::rss_refresh_feed,
         ])
         .run(context)
         .expect("error while running OpenTubeX shell");

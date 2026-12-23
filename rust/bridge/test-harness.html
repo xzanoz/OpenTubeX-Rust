@@ -128,9 +128,17 @@
     actually mounts (a <code>video</code>/<code>audio</code> element,
     a platform embed frame, or the honest cannot-play note), the
     original-page link is present, and nothing overflows
-    horizontally; screenshot it. This is the app route mounting its
-    player, separate from the bridge <code>loadExternal</code>
-    command above, and this page cannot run it:
+    horizontally; screenshot it. Keep the evidence tiers separate:
+    an anonymous live fetch (for example a Twitch live playlist
+    fetched with no credentials) proves only that fetch, a mount
+    proves only the mount, and an advancing position proves only
+    that playback advanced; none of them proves the render a human
+    sees and hears, so this item stays
+    <code>manual-pending</code> and <code>passed</code> stays
+    <code>false</code> until that human check is recorded. This is
+    the app route mounting its player, separate from the bridge
+    <code>loadExternal</code> command above, and this page cannot
+    run it:
     <span id="check-external-route" class="todo">manual-pending</span></li>
   <li>Manual, human only: in the dist app watch page at phone width,
     tap play, then run

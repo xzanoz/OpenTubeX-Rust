@@ -17,7 +17,8 @@ import {
   BridgeError, OpenTubeXBridge, SABR_MANIFEST_MIME_TYPE, SabrManifestParser,
   attachPlayer, createExtractor, createPlayer, createSabrInitIndexResolver,
   createSabrSchemePlugin, parseSabrUmpResponse, parseSabrSegmentIndex,
-  browserGate, cancelPoTokenRemint, discardAttestation, emitEvent, mintFromAttestation,
+  browserGate, externalGateVerdict, cancelPoTokenRemint, discardAttestation,
+  emitEvent, mintFromAttestation,
   mintPoToken, onEvent, poTokenValidForSecs, schedulePoTokenRemint, send,
   setSabrUmpRequest, setupSabr,
   mountExternalMedia, unmountExternalMedia, getExternalMount
@@ -3065,6 +3066,133 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   assert.equal(byId(errored)['player-live'].status, 'fail')
   assert.equal(errored.verdict, 'blocked')
   assert.equal(errored.passed, false)
+})
+
+// External/Twitch gate verdict tiers: an anonymous live fetch, a
+// mount, and an advancing position each prove only their own tier.
+// Render/playback stays manual-pending and passed stays false in
+// every tier, including the strongest one.
+test('externalGateVerdict: fetch/mount/playback tiers never pass', async () => {
+  const cases = [
+    [{}, 'none', 'not-run',
+      'external-not-run-render-manual-pending'],
+    // Anonymous live fetch proven: that tier only.
+    [{ platform: 'twitch',
+       fetch: { anonymous: true, live: true, status: 200 } },
+     'anonymous-live-fetch-observed', 'proven',
+     'external-anonymous-live-fetch-observed-render-manual-pending'],
+    [{ fetch: { anonymous: true, live: true, ok: true,
+                credentials: 'omit' } },
+     'anonymous-live-fetch-observed', 'proven',
+     'external-anonymous-live-fetch-observed-render-manual-pending'],
+    // Authenticated, credentialed, VOD, failed, or bare claims are
+    // not an anonymous live fetch, however they are labeled.
+    [{ platform: 'twitch',
+       fetch: { anonymous: false, live: true, status: 200 } },
+     'none', 'not-proven',
+     'external-fetch-not-anonymous-live-render-manual-pending'],
+    [{ fetch: { anonymous: true, live: true, status: 200,
+                credentials: 'include' } },
+     'none', 'not-proven',
+     'external-fetch-not-anonymous-live-render-manual-pending'],
+    [{ fetch: { anonymous: true, live: false, status: 200 } },
+     'none', 'not-proven',
+     'external-fetch-not-anonymous-live-render-manual-pending'],
+    [{ fetch: { anonymous: true, live: true, status: 403, ok: true } },
+     'none', 'not-proven',
+     'external-fetch-failed-render-manual-pending'],
+    [{ fetch: { anonymous: true, live: true } },
+     'none', 'not-proven',
+     'external-fetch-not-anonymous-live-render-manual-pending'],
+    // A mount (embed included) proves neither fetch nor playback.
+    [{ mount: { kind: 'embed', mimeType: null } },
+     'mounted-or-loaded-only', 'not-run',
+     'external-mounted-only-render-manual-pending'],
+    // Advancing playback is the strongest tier and still not a
+    // pass; it also does not prove the fetch was anonymous.
+    [{ platform: 'twitch',
+       mount: { kind: 'direct', mimeType: 'application/x-mpegurl' },
+       playback: { advancing: true, isLive: true, readyState: 4 } },
+     'playback-advancing-observed', 'not-run',
+     'external-playback-advancing-observed-render-manual-pending'],
+    // Frozen, errored, or not-ready playback earns no tier.
+    [{ mount: { kind: 'direct', mimeType: 'application/x-mpegurl' },
+       playback: { advancing: false, isLive: true, readyState: 4 } },
+     'mounted-or-loaded-only', 'not-run',
+     'external-mounted-only-render-manual-pending'],
+    [{ playback: { advancing: true, readyState: 4, error: true } },
+     'none', 'not-run', 'external-not-run-render-manual-pending'],
+    [{ playback: { advancing: true, readyState: 2 } },
+     'none', 'not-run', 'external-not-run-render-manual-pending']
+  ]
+  for (const [evidence, tier, fetchState, verdict] of cases) {
+    const result = externalGateVerdict(evidence)
+    assert.equal(result.passed, false, verdict)
+    assert.equal(result.status, 'manual-pending', verdict)
+    assert.equal(result.evidenceTier, tier, verdict)
+    assert.equal(result.anonymousLiveFetch, fetchState, verdict)
+    assert.equal(result.verdict, verdict)
+    assert.equal(result.renderPlayback, 'manual-pending', verdict)
+    assert.equal(result.countsAsRenderPlayback, false, verdict)
+    assert.deepEqual(result.manualPending, ['external-route'], verdict)
+  }
+  assert.equal(OpenTubeXBridge.externalGateVerdict, externalGateVerdict)
+  // Raw fetch evidence is never echoed (URLs can be signed).
+  const withUrl = externalGateVerdict({
+    platform: 'twitch',
+    fetch: { anonymous: true, live: true, status: 200,
+             url: 'https://example.invalid/live.m3u8?sig=secret' }
+  })
+  assert.ok(!JSON.stringify(withUrl).includes('secret'))
+  assert.equal(withUrl.platformEvidence, 'caller-reported')
+
+  // Through browserGate: even advancing external playback plus a
+  // proven anonymous live fetch leaves external-route manual and
+  // passed false; without fetch evidence the fetch stays unproven.
+  const state = {
+    currentTime: 5, duration: null, paused: false, ended: false,
+    readyState: 4, playbackRate: 1, buffered: [{ start: 0, end: 30 }],
+    isLive: true, isBuffering: false, manifestType: 'hls', error: null,
+    external: { kind: 'direct', mimeType: 'application/x-mpegurl' }
+  }
+  const player = { getState: () => ({ ...state }) }
+  const byId = report =>
+    Object.fromEntries(report.checks.map(check => [check.id, check]))
+  setTimeout(() => { state.currentTime = 5.04 }, 10)
+  const proven = await browserGate({
+    player, sampleMs: 40, externalPlatform: 'twitch',
+    externalFetch: { anonymous: true, live: true, status: 200 }
+  })
+  assert.equal(proven.passed, false)
+  assert.ok(proven.manualPending.includes('external-route'))
+  assert.equal(byId(proven)['external-route'].status, 'manual')
+  assert.equal(byId(proven)['external-route'].detail.evidenceTier,
+    'playback-advancing-observed')
+  assert.equal(byId(proven)['external-route'].detail.anonymousLiveFetch,
+    'proven')
+  assert.equal(byId(proven)['external-route'].detail.renderPlayback,
+    'manual-pending')
+  setTimeout(() => { state.currentTime += 0.04 }, 10)
+  const noFetch = await browserGate({
+    player, sampleMs: 40, externalPlatform: 'twitch'
+  })
+  assert.equal(noFetch.passed, false)
+  assert.equal(byId(noFetch)['external-route'].detail.anonymousLiveFetch,
+    'not-run')
+  assert.equal(byId(noFetch)['external-route'].detail.evidenceTier,
+    'playback-advancing-observed')
+  // The send() JSON path carries the same evidence and validation.
+  const viaSend = await send(JSON.stringify({
+    type: 'browserGate', externalPlatform: 'twitch',
+    externalFetch: { anonymous: true, live: true, status: 200 }
+  }))
+  assert.equal(viaSend.passed, false)
+  assert.equal(byId(viaSend)['external-route'].detail.anonymousLiveFetch,
+    'proven')
+  await rejectsWithCode(
+    browserGate({ externalFetch: 'yes' }), 'bridge/invalid-argument')
+  await rejectsWithCode(
+    browserGate({ externalPlatform: '' }), 'bridge/invalid-argument')
 })
 
 // External media against the mock Shaka only: loadExternal classifies

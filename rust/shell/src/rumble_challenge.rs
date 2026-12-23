@@ -286,17 +286,13 @@ fn build_window(
                 }
             });
     if let Some(proxy) = crate::validated_proxy_url(crate::tray::session_proxy_url(app)) {
-        #[cfg(not(target_os = "macos"))]
-        {
+        if crate::po_token::proxy_url_supported() {
             builder = builder.proxy_url(proxy);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = proxy;
+        } else {
             eprintln!(
                 "OpenTubeX: proxy is configured but not applied to the Rumble \
-                 challenge window on macOS (Tauri's macos-proxy feature is \
-                 not enabled); the check runs without a proxy"
+                 challenge window on this macOS (webview proxy needs \
+                 macOS 14+); the check runs without a proxy"
             );
         }
     }

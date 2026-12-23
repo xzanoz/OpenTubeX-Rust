@@ -4022,18 +4022,101 @@ const GATE_MANUAL_CHECKLIST = [
 ]
 
 /**
+ * Verdict for the external-route (for example Twitch) evidence, kept
+ * in tiers so one kind of proof is never read as another:
+ *   - an anonymous live fetch is proven only by fetch evidence that
+ *     says so itself (anonymous, live, a 2xx/ok answer, and no
+ *     credentials); an authenticated, VOD, failed, or merely claimed
+ *     fetch proves nothing here;
+ *   - a mount/load alone proves neither that fetch nor playback
+ *     (an embed iframe loading is not the stream playing);
+ *   - an advancing position proves playback advanced, but not that
+ *     the fetch behind it was anonymous.
+ * Render/playback as a human sees and hears it (the player visible
+ * at phone width, video moving, audio, controls, no overflow) is
+ * manual-pending in every tier, so `passed` is always false: no
+ * evidence object handed to this function can close the gate. The
+ * platform name is caller-reported only; the bridge keeps no
+ * external URL, so it cannot prove a mount was Twitch. Raw fetch
+ * evidence (URLs, headers) is never echoed back.
+ */
+export function externalGateVerdict(evidence = {}) {
+  const fetchEvidence = evidence?.fetch ?? null
+  const mount = evidence?.mount ?? null
+  const playback = evidence?.playback ?? null
+  const status = fetchEvidence?.status
+  const fetchFailed = !!fetchEvidence &&
+    (fetchEvidence.ok === false ||
+      (typeof status === 'number' && status >= 400))
+  const anonymousLiveFetchProven = !!fetchEvidence && !fetchFailed &&
+    fetchEvidence.anonymous === true &&
+    fetchEvidence.live === true &&
+    fetchEvidence.authenticated !== true &&
+    fetchEvidence.credentials !== 'include' &&
+    (typeof status === 'number'
+      ? status >= 200 && status < 300
+      : fetchEvidence.ok === true)
+  const playbackAdvancing = playback?.advancing === true &&
+    !playback?.error &&
+    typeof playback?.readyState === 'number' && playback.readyState >= 3
+  const evidenceTier = playbackAdvancing
+    ? 'playback-advancing-observed'
+    : anonymousLiveFetchProven
+      ? 'anonymous-live-fetch-observed'
+      : mount
+        ? 'mounted-or-loaded-only'
+        : 'none'
+  return {
+    passed: false,
+    status: 'manual-pending',
+    verdict: playbackAdvancing
+      ? 'external-playback-advancing-observed-render-manual-pending'
+      : anonymousLiveFetchProven
+        ? 'external-anonymous-live-fetch-observed-render-manual-pending'
+        : mount
+          ? 'external-mounted-only-render-manual-pending'
+          : fetchFailed
+            ? 'external-fetch-failed-render-manual-pending'
+            : fetchEvidence
+              ? 'external-fetch-not-anonymous-live-render-manual-pending'
+              : 'external-not-run-render-manual-pending',
+    evidenceTier,
+    platform: typeof evidence?.platform === 'string' && evidence.platform
+      ? evidence.platform : null,
+    platformEvidence: 'caller-reported',
+    anonymousLiveFetch: anonymousLiveFetchProven
+      ? 'proven'
+      : fetchEvidence ? 'not-proven' : 'not-run',
+    mount: mount
+      ? { kind: mount.kind ?? null, mimeType: mount.mimeType ?? null }
+      : null,
+    playbackAdvancing,
+    renderPlayback: 'manual-pending',
+    countsAsRenderPlayback: false,
+    manualPending: ['external-route'],
+    note: 'fetch, mount, and advancing-position evidence are ' +
+      'separate tiers; none of them is the human render/playback ' +
+      'check, so passed stays false'
+  }
+}
+
+/**
  * Runs the phone-browser gate and resolves to the versioned JSON
  * report described above. Options: player (defaults to the attached
  * player), shaka / video / window / navigator / document overrides
  * for harnesses, sampleMs (0-10000; when > 0 and a player is present,
  * state is sampled twice that far apart so advancing playback is
  * measured, not assumed from paused === false), probeSupport
- * (opt-in Shaka EME/media probe). Never claims a pass: see the
- * honesty rules above.
+ * (opt-in Shaka EME/media probe), externalPlatform /
+ * externalFetch (caller-observed external-route evidence, judged
+ * by externalGateVerdict; the external-route check stays manual
+ * whatever they say). Never claims a pass: see the honesty rules
+ * above.
  */
 export async function browserGate(options = {}) {
   const {
-    player = attachedPlayer, sampleMs = 0, probeSupport = false
+    player = attachedPlayer, sampleMs = 0, probeSupport = false,
+    externalPlatform = null, externalFetch = null
   } = options ?? {}
   if (typeof sampleMs !== 'number' || !Number.isFinite(sampleMs) ||
       sampleMs < 0 || sampleMs > 10000) {
@@ -4041,6 +4124,14 @@ export async function browserGate(options = {}) {
   }
   if (typeof probeSupport !== 'boolean') {
     throw bridgeInvalid('probeSupport must be a boolean')
+  }
+  if (externalPlatform != null &&
+      (typeof externalPlatform !== 'string' || !externalPlatform)) {
+    throw bridgeInvalid('externalPlatform must be a non-empty string')
+  }
+  if (externalFetch != null &&
+      (typeof externalFetch !== 'object' || Array.isArray(externalFetch))) {
+    throw bridgeInvalid('externalFetch must be an object')
   }
   const win = options?.window ?? globalThis.window ?? globalThis
   const nav = options?.navigator ?? win?.navigator ?? globalThis.navigator ?? null
@@ -4208,6 +4299,8 @@ export async function browserGate(options = {}) {
   // Live player status. A snapshot alone can lie (paused === false on
   // a frozen frame), so sampleMs measures the position delta.
   let liveObserved = false
+  let externalMountEvidence = null
+  let externalPlaybackEvidence = null
   if (!player || typeof player.getState !== 'function') {
     checks.push(gateCheck('player-live', 'warn', {
       attached: !!player,
@@ -4276,6 +4369,19 @@ export async function browserGate(options = {}) {
         state.readyState >= 3 && Number.isFinite(state.currentTime) &&
         !state.error
       liveObserved = playing && (!sample.sampled || sample.advancing)
+      // External evidence for the tiered verdict below: the loaded
+      // external source (kind/mimeType only, never the URL) and an
+      // advancing position measured over the sample window. A
+      // single snapshot is not advancing evidence.
+      externalMountEvidence = state.external ?? null
+      externalPlaybackEvidence = state.external
+        ? {
+            advancing: sample.sampled && sample.advancing,
+            isLive: state.isLive === true,
+            readyState: state.readyState ?? null,
+            error: !!state.error
+          }
+        : null
       checks.push(gateCheck('player-live',
         state.error ? 'fail' : liveObserved ? 'pass' : 'warn', {
           state, bufferedAheadSec, tracks, stats, sample,
@@ -4298,6 +4404,23 @@ export async function browserGate(options = {}) {
   }
 
   checks.push(await sabrMockCheck())
+  // External route (for example a Twitch live stream): always a
+  // manual check, whatever tier the evidence reached. An anonymous
+  // live fetch, a mount, or an advancing position each prove only
+  // their own tier; the human render/playback check is still owed,
+  // so this can never turn the report into a pass.
+  checks.push(gateCheck('external-route', 'manual', {
+    ...externalGateVerdict({
+      platform: externalPlatform,
+      fetch: externalFetch,
+      mount: externalMountEvidence ?? getExternalMount(),
+      playback: externalPlaybackEvidence
+    }),
+    instruction: 'Open the external route at phone width and ' +
+      'confirm the player renders and plays (video moving, audio, ' +
+      'controls, no horizontal overflow); fetch/mount/advancing ' +
+      'evidence above does not replace watching it.'
+  }))
   for (const [id, instruction] of GATE_MANUAL_CHECKLIST) {
     checks.push(gateCheck(id, 'manual', { instruction }))
   }
@@ -4351,7 +4474,9 @@ export async function send(json) {
     }
     return browserGate({
       sampleMs: command.sampleMs ?? 0,
-      probeSupport: command.probeSupport ?? false
+      probeSupport: command.probeSupport ?? false,
+      externalPlatform: command.externalPlatform ?? null,
+      externalFetch: command.externalFetch ?? null
     })
   }
   // External route host mount: mountExternal needs no attached
@@ -4535,7 +4660,7 @@ export const OpenTubeXBridge = {
   createPlayer, createExtractor,
   mintPoToken, mintFromAttestation, poTokenValidForSecs, discardAttestation,
   schedulePoTokenRemint, cancelPoTokenRemint,
-  attachPlayer, onEvent, emitEvent, send, browserGate,
+  attachPlayer, onEvent, emitEvent, send, browserGate, externalGateVerdict,
   mountExternalMedia, unmountExternalMedia, getExternalMount
 }
 

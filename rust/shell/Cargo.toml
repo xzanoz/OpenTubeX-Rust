@@ -20,16 +20,20 @@ description = "Tauri 2 shell for the OpenTubeX Rust migration"
 name = "opentubex_shell_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
-# Opt-in, off by default: makes WebviewWindowBuilder::proxy_url
-# take effect on macOS (src/po_token.rs, and the main window in
-# src/lib.rs). wry's macOS proxy calls nw_proxy_config_create_*
-# (macOS 14+) with no runtime version guard, and tauri.conf.json
-# sets no macOS minimumSystemVersion, so enabling this by
-# default could crash a pre-14 Mac that sets a proxy. Enable it
-# only together with a macOS 14 bundle floor; until then
-# po_token.rs refuses a proxied mint on macOS instead of
-# attesting the direct IP.
+# On by default: makes WebviewWindowBuilder::proxy_url take
+# effect on macOS (src/po_token.rs, the windows in src/lib.rs,
+# the Rumble challenge window). wry's macOS proxy calls
+# nw_proxy_config_create_* (macOS 14+) with no runtime version
+# guard of its own, so every proxy_url call site goes through
+# po_token::proxy_url_supported(), which checks the running
+# macOS version and keeps pre-14 Macs off that path (a proxied
+# mint is refused there instead of attesting the direct IP).
+# The bundle floor in tauri.conf.json is deliberately not
+# raised to 14: pre-14 Macs keep running, just without a
+# webview proxy. Building with --no-default-features drops the
+# feature and restores the refusal on every macOS version.
 [features]
+default = ["macos-proxy"]
 macos-proxy = ["tauri/macos-proxy"]
 
 [dependencies]
