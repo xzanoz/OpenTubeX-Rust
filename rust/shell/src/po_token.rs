@@ -526,7 +526,7 @@ fn both_origins_refused(first: &str, second: &str) -> String {
 /// that path calls `nw_proxy_config_create_*` (macOS 14+) with
 /// no version guard of its own. An unknown version fails
 /// closed.
-#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn macos_proxy_supported_for(feature_enabled: bool, macos_major: Option<u32>) -> bool {
     feature_enabled && macos_major.is_some_and(|major| major >= 14)
 }
