@@ -10,13 +10,29 @@
 //!
 //! Caller boundary: the coordinator registers `mod soundcloud;`,
 //! manages one [`SoundCloudState`], and adds
-//! `soundcloud_client_id` to `generate_handler!`. The renderer
-//! passes `rejected` (the ID api-v2 just answered 401/403 for, or
-//! `null`) and appends the returned ID as the `client_id` query
-//! parameter, exactly as the JS `api()` helper does. The ID is the
-//! public web-app identifier every visitor's browser receives, not
-//! an account credential; it is still never logged or echoed in an
-//! error, and [`CachedClientId`]'s `Debug` is redacted.
+//! `soundcloud_client_id` and `soundcloud_resolve_permalink` to
+//! `generate_handler!`. The renderer passes `rejected` (the ID
+//! api-v2 just answered 401/403 for, or `null`) and appends the
+//! returned ID as the `client_id` query parameter, exactly as the
+//! JS `api()` helper does. The ID is the public web-app identifier
+//! every visitor's browser receives, not an account credential; it
+//! is still never logged or echoed in an error, and
+//! [`CachedClientId`]'s `Debug` is redacted.
+//!
+//! Permalink resolution is the dependent round the web crate's
+//! one-round external plan cannot do (`data.rs` answers channel
+//! permalinks with a not-wired error): the renderer hands
+//! `soundcloud_resolve_permalink` a user permalink (`artist`,
+//! `@123`), a track path (`artist/track`), a set path
+//! (`artist/sets/name`), or a SoundCloud page URL for any of
+//! those, and gets `{kind, id, permalink, url}` back, so it can
+//! route to the numeric-ID channel, media, or playlist target.
+//! The JS original resolves only users (`getChannel`) and sets
+//! (`getPlaylist`) through api-v2 `/resolve`; tracks take the
+//! same endpoint, which SoundCloud documents for track, playlist,
+//! and user permalinks alike. Errors stay honest and distinct:
+//! not a permalink, not found (404), private track/set, a kind
+//! mismatch, or the HTTP status api-v2 answered.
 //!
 //! Safety over the JS original, which trusted `fetch`: only
 //! `https` URLs on the SoundCloud page hosts or
@@ -75,11 +91,20 @@ const MAX_REDIRECTS: usize = 3;
 #[cfg(not(soundcloud_standalone))]
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// api-v2 origin, as in the JS `API_ORIGIN`.
+pub const API_ORIGIN: &str = "https://api-v2.soundcloud.com";
+/// The only host api-v2 requests are read from.
+const API_HOST: &str = "api-v2.soundcloud.com";
+/// Resolve answer cap. A set answer carries its track stubs, so
+/// this matches the script cap rather than a small JSON budget.
+pub const MAX_RESOLVE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Which allowlist a fetch must satisfy.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FetchKind {
     Page,
     Script,
+    Api,
 }
 
 /// Whether `url` may be fetched for `kind`: `https`, exactly an
@@ -105,9 +130,23 @@ pub fn validate_fetch_url(url: &str, kind: FetchKind) -> Result<(), String> {
     let allowed = match kind {
         FetchKind::Page => PAGE_HOSTS.contains(&host.as_str()),
         FetchKind::Script => host == SCRIPT_HOST,
+        FetchKind::Api => host == API_HOST,
     };
     if !allowed {
         return Err("SoundCloud URL host is not allowed".to_string());
+    }
+    if kind == FetchKind::Api {
+        // Only the resolve request this module builds, plus the
+        // numeric resource paths a resolve redirect may land on.
+        let path = path.split('?').next().unwrap_or_default();
+        let resource = ["users/", "tracks/", "playlists/"].iter().any(|prefix| {
+            path.strip_prefix(prefix).is_some_and(|id| {
+                (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
+            })
+        });
+        if path != "resolve" && !resource {
+            return Err("SoundCloud API path is not allowed".to_string());
+        }
     }
     if kind == FetchKind::Script {
         let path = path.split('?').next().unwrap_or_default();
@@ -352,6 +391,17 @@ impl SoundCloudState {
         self.cache
             .get_or_scrape(now_ms(), rejected, || scrape_client_id_with(fetch_text))
     }
+
+    /// Blocking form of the resolve command, for a coordinator
+    /// that routes in Rust instead of the renderer.
+    #[cfg(not(soundcloud_standalone))]
+    pub fn resolve_permalink_blocking(&self, input: &str) -> Result<ResolvedPermalink, String> {
+        resolve_permalink_with(
+            input,
+            |rejected| self.client_id_blocking(rejected),
+            |url| fetch_text(url, FetchKind::Api),
+        )
+    }
 }
 
 impl Default for SoundCloudState {
@@ -378,6 +428,7 @@ fn fetch_text(url: &str, kind: FetchKind) -> Result<(u16, String), String> {
     let cap = match kind {
         FetchKind::Page => MAX_HOME_BYTES,
         FetchKind::Script => MAX_SCRIPT_BYTES,
+        FetchKind::Api => MAX_RESOLVE_BYTES,
     };
     let config = ureq::Agent::config_builder()
         .max_redirects(0)
@@ -487,6 +538,464 @@ pub async fn soundcloud_client_id(
     })
     .await
     .map_err(|_| "SoundCloud client ID lookup failed".to_string())?
+}
+
+/// Resolves a SoundCloud user, track, or set permalink (bare path
+/// or page URL) to `{kind, id, permalink, url}` through api-v2
+/// `/resolve`, using the cached web-app client ID and refreshing
+/// it once on a 401/403, as the JS `api()` helper did. The
+/// renderer routes the numeric `id` to the channel, media, or
+/// playlist target for `kind`; a missing, private, or mismatched
+/// permalink answers its honest error instead of an empty page.
+#[cfg(not(soundcloud_standalone))]
+#[tauri::command]
+pub async fn soundcloud_resolve_permalink(
+    state: tauri::State<'_, SoundCloudState>,
+    permalink: String,
+) -> Result<serde_json::Value, String> {
+    let cache = Arc::clone(&state.cache);
+    let resolved = tauri::async_runtime::spawn_blocking(move || {
+        resolve_permalink_with(
+            &permalink,
+            |rejected| {
+                cache.get_or_scrape(now_ms(), rejected, || scrape_client_id_with(fetch_text))
+            },
+            |url| fetch_text(url, FetchKind::Api),
+        )
+    })
+    .await
+    .map_err(|_| "SoundCloud permalink lookup failed".to_string())??;
+    Ok(serde_json::json!({
+        "kind": resolved.kind.as_str(),
+        "id": resolved.id,
+        "permalink": resolved.permalink,
+        "url": format!("https://soundcloud.com/{}", resolved.permalink),
+    }))
+}
+
+/// First path segments of SoundCloud pages that aren't users, as
+/// in the JS `RESERVED_PATHS`.
+const RESERVED_PATHS: &[&str] = &[
+    "apps",
+    "artists",
+    "charts",
+    "checkout",
+    "community-guidelines",
+    "connect",
+    "creators",
+    "discover",
+    "embed",
+    "feed",
+    "for",
+    "go",
+    "help",
+    "imprint",
+    "jobs",
+    "legal",
+    "library",
+    "login",
+    "logout",
+    "messages",
+    "mobile",
+    "notifications",
+    "oauth",
+    "pages",
+    "people",
+    "player",
+    "popular",
+    "premium",
+    "press",
+    "pro",
+    "search",
+    "settings",
+    "signin",
+    "signup",
+    "stations",
+    "stream",
+    "tags",
+    "terms-of-use",
+    "upgrade",
+    "upload",
+    "you",
+];
+/// Pages below a user's page that still show the user, as in the
+/// JS `USER_SUBPAGES`: `artist/tracks` is the user, not a track
+/// named `tracks`.
+const USER_SUBPAGES: &[&str] = &[
+    "albums",
+    "comments",
+    "followers",
+    "following",
+    "likes",
+    "popular-tracks",
+    "reposts",
+    "sets",
+    "spotlight",
+    "tracks",
+];
+
+/// What a permalink names, in api-v2's `kind` wording.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PermalinkKind {
+    User,
+    Track,
+    Playlist,
+}
+
+impl PermalinkKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Track => "track",
+            Self::Playlist => "playlist",
+        }
+    }
+}
+
+/// A validated permalink: its kind and canonical lowercase path
+/// (`artist`, `artist/track`, `artist/sets/name`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Permalink {
+    pub kind: PermalinkKind,
+    pub path: String,
+}
+
+impl Permalink {
+    /// The page address api-v2 resolves, as the JS built it from
+    /// `WEB_URL` plus the encoded segments. The validated path
+    /// holds only word characters, `-`, and `/`, so it needs no
+    /// encoding of its own.
+    pub fn web_url(&self) -> String {
+        format!("https://soundcloud.com/{}", self.path)
+    }
+
+    /// The api-v2 `/resolve` request for this permalink, with the
+    /// web-app client ID appended as the JS `api()` helper did.
+    /// A client ID of any other shape is refused rather than sent.
+    pub fn resolve_api_url(&self, client_id: &str) -> Result<String, String> {
+        if !is_client_id(client_id) {
+            return Err("SoundCloud client ID not found".to_string());
+        }
+        Ok(format!(
+            "{API_ORIGIN}/resolve?url={}&client_id={client_id}",
+            percent_encode(&self.web_url())
+        ))
+    }
+}
+
+/// `encodeURIComponent` for the one query value built here.
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// The JS `PERMALINK_PATTERN`, `^[\w-]{1,100}$`, at a given cap:
+/// set names run to 255 in `PLAYLIST_PATH_PATTERN`, and track
+/// slugs take the same cap here.
+fn is_permalink_segment(segment: &str, max: usize) -> bool {
+    (1..=max).contains(&segment.len())
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn not_a_permalink() -> String {
+    "That is not a SoundCloud user, track, or set permalink.".to_string()
+}
+
+/// Reads a permalink the external routes can carry: a bare user
+/// permalink or `@`-prefixed all-digit one (the form
+/// `parseChannelUrl` hands over), `user/track`, `user/sets/name`,
+/// or a SoundCloud page URL (scheme optional, `www`/`m` hosts,
+/// user subpages) for any of those. Paths are lowercased, as the
+/// JS lowercased them. A bare number is already a user ID in the
+/// JS, not a permalink, and says so instead of resolving to
+/// whoever owns that digit permalink. Reserved first segments
+/// (`discover`, `search`, ...) are SoundCloud's own pages, so
+/// system playlists under them are refused like the JS refused
+/// them as channels. The input is never echoed in an error: a
+/// pasted URL may carry credentials.
+pub fn parse_permalink(input: &str) -> Result<Permalink, String> {
+    let value = input.trim();
+    if value.is_empty() || value.bytes().any(|b| b <= b' ' || b == b'\\') {
+        return Err(not_a_permalink());
+    }
+    // Reduce a page URL to its path; anything else stays as the
+    // bare path it claims to be and is judged segment by segment.
+    let path = if let Some((scheme, rest)) = value.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+            return Err(not_a_permalink());
+        }
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if !PAGE_HOSTS.contains(&authority.to_ascii_lowercase().as_str()) {
+            return Err(not_a_permalink());
+        }
+        path
+    } else if let Some((first, rest)) = value.split_once('/') {
+        if PAGE_HOSTS.contains(&first.to_ascii_lowercase().as_str()) {
+            rest
+        } else {
+            value
+        }
+    } else {
+        value
+    };
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let segments: Vec<String> = path
+        .to_ascii_lowercase()
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_string)
+        .collect();
+    let (user, rest) = match segments.split_first() {
+        Some((user, rest)) => (user.strip_prefix('@').unwrap_or(user), rest),
+        None => return Err(not_a_permalink()),
+    };
+    if !is_permalink_segment(user, 100)
+        || RESERVED_PATHS.contains(&user)
+        || (segments[0].starts_with('@') && !rest.is_empty())
+    {
+        return Err(not_a_permalink());
+    }
+    let user = user.to_string();
+    match rest {
+        [] => {
+            if !segments[0].starts_with('@') && user.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(
+                    "That is already a numeric SoundCloud user ID, not a permalink.".to_string(),
+                );
+            }
+            Ok(Permalink {
+                kind: PermalinkKind::User,
+                path: user,
+            })
+        }
+        [subpage] if USER_SUBPAGES.contains(&subpage.as_str()) => Ok(Permalink {
+            kind: PermalinkKind::User,
+            path: user,
+        }),
+        [track] if is_permalink_segment(track, 255) => Ok(Permalink {
+            kind: PermalinkKind::Track,
+            path: format!("{user}/{track}"),
+        }),
+        [sets, name] if sets == "sets" && is_permalink_segment(name, 255) => Ok(Permalink {
+            kind: PermalinkKind::Playlist,
+            path: format!("{user}/sets/{name}"),
+        }),
+        _ => Err(not_a_permalink()),
+    }
+}
+
+/// A permalink resolved to the numeric ID the external routes
+/// load by, with the canonical path it came from.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ResolvedPermalink {
+    pub kind: PermalinkKind,
+    pub id: String,
+    pub permalink: String,
+}
+
+#[derive(Clone, Copy)]
+enum TopField<'a> {
+    Text(&'a str),
+    Raw(&'a str),
+}
+
+/// One top-level field of a JSON object body: the string, number,
+/// or boolean written for `key` at depth one, so a track's nested
+/// `user.id` never stands in for the track's own. `None` when the
+/// body is not an object or the field is absent or another type.
+/// This reads only the three shapes `/resolve` answers need, in
+/// place of a JSON dependency the standalone tests cannot link.
+fn top_level_field<'a>(body: &'a str, key: &str) -> Option<TopField<'a>> {
+    use TopField::*;
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    let skip_ws = |mut i: usize| {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    // One JSON string starting at the quote; returns its raw
+    // contents (escapes undecoded: the values read here, kinds
+    // and digit IDs, never carry any) and the index past it.
+    let read_string = |mut i: usize| -> Option<(&'a str, usize)> {
+        if bytes.get(i) != Some(&b'"') {
+            return None;
+        }
+        let start = i + 1;
+        i = start;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => return Some((&body[start..i], i + 1)),
+                _ => i += 1,
+            }
+        }
+        None
+    };
+    // Skips one JSON value of any shape.
+    fn skip_value(body: &str, mut i: usize) -> Option<usize> {
+        let bytes = body.as_bytes();
+        match *bytes.get(i)? {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        b'"' => return Some(i + 1),
+                        _ => i += 1,
+                    }
+                }
+                None
+            }
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'"' => i = skip_value(body, i)?,
+                        b'{' | b'[' => {
+                            depth += 1;
+                            i += 1;
+                        }
+                        b'}' | b']' => {
+                            depth -= 1;
+                            i += 1;
+                            if depth == 0 {
+                                return Some(i);
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+                None
+            }
+            _ => {
+                while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b']') {
+                    i += 1;
+                }
+                Some(i)
+            }
+        }
+    }
+    i = skip_ws(i);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        i = skip_ws(i);
+        if bytes.get(i) == Some(&b'}') {
+            return None;
+        }
+        let (name, next) = read_string(i)?;
+        i = skip_ws(next);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(i + 1);
+        let end = skip_value(body, i)?;
+        if name == key {
+            let raw = body[i..end].trim();
+            return Some(match read_string(i) {
+                Some((text, _)) => Text(text),
+                None => Raw(raw),
+            });
+        }
+        i = skip_ws(end);
+        match bytes.get(i) {
+            Some(b',') => i += 1,
+            _ => return None,
+        }
+    }
+}
+
+/// The resolved ID from one `/resolve` answer, checked against
+/// the kind the permalink named. Mirrors the JS parsers: the
+/// answer's `kind` must match, its `id` must be a SoundCloud
+/// numeric ID (number or digit string, at most 20 digits), and a
+/// private track or set is refused as the JS refused to list it.
+/// A 404 is the JS `api()` null: the permalink names nothing.
+pub fn parse_resolved(permalink: &Permalink, status: u16, body: &str) -> Result<String, String> {
+    if status == 404 {
+        return Err(format!(
+            "SoundCloud has no {} at that permalink.",
+            permalink.kind.as_str()
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("SoundCloud returned HTTP {status}"));
+    }
+    if body.len() > MAX_RESOLVE_BYTES {
+        return Err("SoundCloud response is too large".to_string());
+    }
+    let text_field = |key: &str| match top_level_field(body, key) {
+        Some(TopField::Text(text)) => Some(text),
+        _ => None,
+    };
+    let kind = text_field("kind").ok_or("SoundCloud returned an unreadable answer.")?;
+    if kind != permalink.kind.as_str() {
+        return Err(format!(
+            "That permalink is a SoundCloud {kind}, not a {}.",
+            permalink.kind.as_str()
+        ));
+    }
+    let private = matches!(
+        top_level_field(body, "public"),
+        Some(TopField::Raw("false"))
+    ) || text_field("sharing") == Some("private");
+    if private && permalink.kind != PermalinkKind::User {
+        return Err(format!(
+            "That SoundCloud {} is private.",
+            permalink.kind.as_str()
+        ));
+    }
+    let id = match top_level_field(body, "id") {
+        Some(TopField::Text(id)) | Some(TopField::Raw(id)) => id,
+        None => "",
+    };
+    if (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()) {
+        Ok(id.to_string())
+    } else {
+        Err("SoundCloud returned an unreadable answer.".to_string())
+    }
+}
+
+/// Resolves one permalink to its numeric ID, mirroring the JS
+/// `api()` round: ask with the cached client ID, and once more
+/// with a fresh one when api-v2 rejects it (401/403). A second
+/// rejection is reported as its HTTP status, not retried again.
+/// `client_id` answers the cached or freshly scraped ID, taking
+/// the rejected one; `fetch` returns the status and capped body
+/// of one allowlisted api-v2 GET.
+pub fn resolve_permalink_with(
+    input: &str,
+    mut client_id: impl FnMut(Option<&str>) -> Result<String, String>,
+    mut fetch: impl FnMut(&str) -> Result<(u16, String), String>,
+) -> Result<ResolvedPermalink, String> {
+    let permalink = parse_permalink(input)?;
+    let id = client_id(None)?;
+    let (status, body) = fetch(&permalink.resolve_api_url(&id)?)?;
+    let (status, body) = if matches!(status, 401 | 403) {
+        let fresh = client_id(Some(&id))?;
+        fetch(&permalink.resolve_api_url(&fresh)?)?
+    } else {
+        (status, body)
+    };
+    Ok(ResolvedPermalink {
+        kind: permalink.kind,
+        id: parse_resolved(&permalink, status, &body)?,
+        permalink: permalink.path,
+    })
 }
 
 #[cfg(test)]
@@ -822,6 +1331,222 @@ mod tests {
             ),
         ] {
             assert!(validate_fetch_url(url, kind).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn permalinks_parse_user_track_and_set() {
+        for (input, kind, path) in [
+            ("Artist", PermalinkKind::User, "artist"),
+            ("@123", PermalinkKind::User, "123"),
+            (
+                "https://soundcloud.com/Artist/tracks?x=1",
+                PermalinkKind::User,
+                "artist",
+            ),
+            (
+                "www.soundcloud.com/artist/sets/",
+                PermalinkKind::User,
+                "artist",
+            ),
+            (
+                "https://m.soundcloud.com/artist/My-Track",
+                PermalinkKind::Track,
+                "artist/my-track",
+            ),
+            ("123/my-track", PermalinkKind::Track, "123/my-track"),
+            (
+                "https://soundcloud.com/artist/sets/Night-Mix#top",
+                PermalinkKind::Playlist,
+                "artist/sets/night-mix",
+            ),
+        ] {
+            let parsed = parse_permalink(input).unwrap();
+            assert_eq!((parsed.kind, parsed.path.as_str()), (kind, path), "{input}");
+            assert_eq!(parsed.web_url(), format!("https://soundcloud.com/{path}"));
+        }
+        let set = parse_permalink("artist/sets/night-mix").unwrap();
+        assert_eq!(
+            set.resolve_api_url(CLIENT_A).unwrap(),
+            format!(
+                "https://api-v2.soundcloud.com/resolve?url=\
+                 https%3A%2F%2Fsoundcloud.com%2Fartist%2Fsets%2Fnight-mix\
+                 &client_id={CLIENT_A}"
+            )
+        );
+        assert!(set.resolve_api_url("short").is_err());
+    }
+
+    #[test]
+    fn permalinks_refuse_what_the_js_refused() {
+        // A bare number is an ID already, and says so.
+        assert!(parse_permalink("123")
+            .unwrap_err()
+            .contains("numeric SoundCloud user ID"));
+        for input in [
+            "",
+            "discover",
+            "https://soundcloud.com/discover/sets/stations",
+            "search/artist",
+            "https://evil.example.test/artist",
+            "https://soundcloud.com.evil.example.test/artist",
+            "https://user:pass@soundcloud.com/artist",
+            "https://soundcloud.com:8443/artist",
+            "ftp://soundcloud.com/artist",
+            "artist/track/extra",
+            "artist/albums/name",
+            "artist/sets/name/extra",
+            "artist/../discover",
+            "art ist",
+            "@@artist",
+            "@artist/track-name/extra",
+        ] {
+            assert!(parse_permalink(input).is_err(), "{input}");
+        }
+        // The `@` marker belongs to a lone channel permalink;
+        // track and set paths never carry it.
+        assert!(parse_permalink("@artist/track").is_err());
+    }
+
+    #[test]
+    fn resolved_answers_check_kind_id_and_privacy() {
+        let track = parse_permalink("artist/my-track").unwrap();
+        // The nested user ID never stands in for the track's.
+        assert_eq!(
+            parse_resolved(
+                &track,
+                200,
+                r#"{"user":{"id":7,"kind":"user"},"kind":"track","id":42,"sharing":"public"}"#
+            ),
+            Ok("42".to_string())
+        );
+        assert_eq!(
+            parse_resolved(&track, 200, r#"{"kind":"track","id":"42"}"#),
+            Ok("42".to_string())
+        );
+        assert!(parse_resolved(&track, 404, "")
+            .unwrap_err()
+            .contains("no track"));
+        assert_eq!(
+            parse_resolved(&track, 500, ""),
+            Err("SoundCloud returned HTTP 500".to_string())
+        );
+        assert!(parse_resolved(&track, 200, r#"{"kind":"user","id":42}"#)
+            .unwrap_err()
+            .contains("is a SoundCloud user, not a track"));
+        assert!(parse_resolved(
+            &track,
+            200,
+            r#"{"kind":"track","id":42,"sharing":"private"}"#
+        )
+        .unwrap_err()
+        .contains("private"));
+        let set = parse_permalink("artist/sets/night-mix").unwrap();
+        assert!(parse_resolved(
+            &set,
+            200,
+            r#"{"kind":"playlist","id":9,"public":false,"tracks":[{"id":1}]}"#
+        )
+        .unwrap_err()
+        .contains("private"));
+        // A user's own `public` flag is not the JS privacy check.
+        let user = parse_permalink("artist").unwrap();
+        assert_eq!(
+            parse_resolved(&user, 200, r#"{"kind":"user","id":7,"public":false}"#),
+            Ok("7".to_string())
+        );
+        for body in [
+            "not json",
+            r#"{"kind":"track"}"#,
+            r#"{"kind":"track","id":-1}"#,
+            r#"{"kind":"track","id":1.5}"#,
+            r#"{"kind":"track","id":123456789012345678901}"#,
+            r#"[{"kind":"track","id":42}]"#,
+        ] {
+            assert!(parse_resolved(&track, 200, body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn resolve_retries_once_with_a_fresh_client_id() {
+        let asked = RefCell::new(Vec::new());
+        let fetched = RefCell::new(Vec::new());
+        let resolved = resolve_permalink_with(
+            "https://soundcloud.com/Artist",
+            |rejected| {
+                asked.borrow_mut().push(rejected.map(str::to_string));
+                Ok(if rejected.is_some() {
+                    CLIENT_B.into()
+                } else {
+                    CLIENT_A.into()
+                })
+            },
+            |url| {
+                fetched.borrow_mut().push(url.to_string());
+                Ok(if url.contains(CLIENT_A) {
+                    (403, String::new())
+                } else {
+                    (200, r#"{"kind":"user","id":7}"#.to_string())
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            resolved,
+            ResolvedPermalink {
+                kind: PermalinkKind::User,
+                id: "7".into(),
+                permalink: "artist".into(),
+            }
+        );
+        assert_eq!(
+            asked.borrow().as_slice(),
+            [None, Some(CLIENT_A.to_string())]
+        );
+        assert_eq!(fetched.borrow().len(), 2);
+
+        // A second rejection is the honest HTTP error, not a loop.
+        let attempts = RefCell::new(0);
+        assert_eq!(
+            resolve_permalink_with(
+                "artist",
+                |_| Ok(CLIENT_A.into()),
+                |_| {
+                    *attempts.borrow_mut() += 1;
+                    Ok((401, String::new()))
+                },
+            ),
+            Err("SoundCloud returned HTTP 401".to_string())
+        );
+        assert_eq!(*attempts.borrow(), 2);
+
+        // An invalid permalink never reaches the client ID or API.
+        assert!(resolve_permalink_with(
+            "discover",
+            |_| Err("must not ask".to_string()),
+            |_| Err("must not fetch".to_string()),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn api_fetch_urls_are_allowlisted() {
+        assert!(validate_fetch_url(
+            "https://api-v2.soundcloud.com/resolve?url=x&client_id=y",
+            FetchKind::Api
+        )
+        .is_ok());
+        assert!(
+            validate_fetch_url("https://api-v2.soundcloud.com/users/123", FetchKind::Api).is_ok()
+        );
+        for url in [
+            "https://api-v2.soundcloud.com/search/tracks?q=x",
+            "https://api-v2.soundcloud.com/users/abc",
+            "https://api-v2.soundcloud.com/users/123/tracks",
+            "https://soundcloud.com/resolve?url=x",
+            "http://api-v2.soundcloud.com/resolve?url=x",
+        ] {
+            assert!(validate_fetch_url(url, FetchKind::Api).is_err(), "{url}");
         }
     }
 }

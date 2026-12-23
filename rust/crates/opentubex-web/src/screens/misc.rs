@@ -3799,6 +3799,37 @@ pub fn watch_player(
     (player, commands)
 }
 
+/// One SABR host-clock tick for [`WatchShell`]'s interval: the
+/// commands to dispatch, empty while no SABR session is active.
+/// An immediate mint a `sabr:*` event stored in
+/// [`crate::player::Player::sabr_action`] is serviced first (the
+/// session already counts it as in flight, so
+/// [`crate::player::Player::sabr_tick`] alone would never issue
+/// it); the tick itself then covers a scheduled re-mint whose
+/// backoff elapsed, an expiring attestation, and withheld-media
+/// reload. Without a mint `request` a mint decision stays stored
+/// for a later tick that has one; reloads need none.
+pub fn sabr_tick_commands(
+    player: &mut crate::player::Player,
+    now_ms: u64,
+    mint_request: Option<&crate::player::PoTokenMintRequest>,
+) -> Vec<crate::player::BridgeCommand> {
+    use crate::player::SabrSessionAction;
+
+    if player.sabr_session.is_none() {
+        return Vec::new();
+    }
+    if let (Some(action @ SabrSessionAction::MintPoToken { .. }), Some(request)) =
+        (player.sabr_action, mint_request)
+    {
+        player.sabr_action = None;
+        if let Some(command) = player.po_token_mint_command(action, request) {
+            return vec![command];
+        }
+    }
+    player.sabr_tick(now_ms, mint_request)
+}
+
 /// Watch page wired to the phase 7 player bridge: the shell mounts
 /// the JS player into `#player-bridge` (signalled once through
 /// `on_player_bridge` with the video id), bridge events drive the
@@ -3808,7 +3839,11 @@ pub fn watch_player(
 /// different queue video routes through `on_queue_open` instead, so
 /// next/previous/autoplay navigate like a queue click. Without the
 /// bridge loaded, dispatch fails soft and the controls still track
-/// state locally.
+/// state locally. While a SABR session is active a one-second
+/// interval ticks it (see [`sabr_tick_commands`]) and dispatches
+/// the mint/re-mint/reload commands it decides; `sabr_mint_request`
+/// carries the watch data a mint needs, and without one mint
+/// decisions stay stored while reloads still go out.
 #[component]
 pub fn WatchShell(
     info: WatchInfo,
@@ -3817,6 +3852,7 @@ pub fn WatchShell(
     #[prop(optional)] on_queue_open: Option<Callback<VideoRow>>,
     #[prop(optional)] autoplay_next: bool,
     #[prop(optional)] autoplay_interval_secs: f64,
+    #[prop(optional)] sabr_mint_request: Option<crate::player::PoTokenMintRequest>,
 ) -> impl IntoView {
     use crate::player::{BridgeCommand, PlayerState};
 
@@ -3848,6 +3884,25 @@ pub fn WatchShell(
                 }
             }
             #[cfg(target_arch = "wasm32")]
+            if let BridgeCommand::MintPoToken { request } = command {
+                // PO mint returns a token, so it cannot ride the
+                // fire-and-forget bridge dispatch: shell invoke in
+                // Tauri, bridge hook on plain web.
+                let request = request.clone();
+                crate::player::bridge::mint_po_token(
+                    &request,
+                    None,
+                    Box::new(move |result| {
+                        let now = leptos::web_sys::js_sys::Date::now().max(0.0) as u64;
+                        player.update(|player| match &result {
+                            Ok(token) => player.sabr_mint_result(Some(token), now, None),
+                            Err(_) => player.sabr_mint_failed(now),
+                        });
+                    }),
+                );
+                continue;
+            }
+            #[cfg(target_arch = "wasm32")]
             crate::player::bridge::dispatch(command);
         }
     });
@@ -3874,6 +3929,42 @@ pub fn WatchShell(
         });
         dispatch.run(initial_commands.clone());
     });
+
+    // SABR host clock: tick every second so a mint a `sabr:*`
+    // event asked for, a scheduled re-mint, an expiring
+    // attestation, or withheld media becomes a bridge command
+    // through the same dispatch path as controls and events.
+    // The tick is untracked and no-ops without a SABR session,
+    // so plain loads neither re-render nor pay for it; a tick
+    // that did decide something wakes subscribers itself. The
+    // interval is cleared on unmount, and the `try_` accessors
+    // keep a callback queued past disposal from panicking.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mint_request = StoredValue::new(sabr_mint_request);
+        if let Ok(handle) = set_interval_with_handle(
+            move || {
+                let now_ms = leptos::web_sys::js_sys::Date::now().max(0.0) as u64;
+                let commands = mint_request
+                    .try_with_value(|request| {
+                        player.try_update_untracked(|player| {
+                            sabr_tick_commands(player, now_ms, request.as_ref())
+                        })
+                    })
+                    .flatten()
+                    .unwrap_or_default();
+                if !commands.is_empty() {
+                    player.notify();
+                    dispatch.run(commands);
+                }
+            },
+            std::time::Duration::from_secs(1),
+        ) {
+            on_cleanup(move || handle.clear());
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = sabr_mint_request;
 
     let act = Callback::new(move |commands: Vec<BridgeCommand>| dispatch.run(commands));
     let title_info = info.clone();
@@ -5396,5 +5487,78 @@ mod tests {
         let (player, _) = watch_player(&info, &[]);
         assert!(player.chapters.is_empty());
         assert_eq!(player.looped_chapter_index(), None);
+    }
+
+    #[test]
+    fn sabr_tick_commands_mints_remints_and_idles_without_a_session() {
+        use crate::player::{
+            BgutilsUrls, BridgeCommand, BridgeEvent, PlaybackSource, Player, PoTokenMintRequest,
+            SabrMintReason, SabrSessionAction, SabrSource,
+        };
+        let request = PoTokenMintRequest::new(
+            "v1",
+            BgutilsUrls::new(
+                "https://example.invalid/botguard.js",
+                "https://example.invalid/utils.js",
+                "https://example.invalid/webpo.js",
+            )
+            .unwrap(),
+            json!({}),
+            json!({ "R": {} }),
+            json!({}),
+            SabrMintReason::Expiring,
+        )
+        .unwrap();
+        let sabr_player = || {
+            let mut player = Player::new();
+            player.load_source(
+                "v1",
+                PlaybackSource::Sabr(SabrSource {
+                    scheme: "sabr1".into(),
+                    url: "https://example.invalid/sabr".into(),
+                    manifest: json!({ "scheme": "sabr1" }),
+                    sabr_data: json!({ "scheme": "sabr1", "poToken": "token-1" }),
+                }),
+                0.0,
+                true,
+            );
+            player
+        };
+        let protection = |status: i64, now_ms: u64| BridgeEvent::SabrStreamProtection {
+            scheme: "sabr1".into(),
+            status,
+            now_ms,
+        };
+
+        // No SABR session: the interval tick decides nothing.
+        let info = WatchInfo::from_value(&json!({ "videoId": "v1" }));
+        let (mut player, _) = watch_player(&info, &[]);
+        assert!(sabr_tick_commands(&mut player, 1_000, Some(&request)).is_empty());
+
+        // Status 2 stores an immediate mint; a tick without a
+        // request leaves it stored, the next tick with one issues
+        // it exactly once.
+        let mut player = sabr_player();
+        player.apply_event(protection(2, 0));
+        assert!(matches!(
+            player.sabr_action,
+            Some(SabrSessionAction::MintPoToken { .. })
+        ));
+        assert!(sabr_tick_commands(&mut player, 1_000, None).is_empty());
+        assert!(player.sabr_action.is_some());
+        let commands = sabr_tick_commands(&mut player, 2_000, Some(&request));
+        assert!(matches!(commands[0], BridgeCommand::MintPoToken { .. }));
+        assert_eq!(commands[0].to_json()["reason"], "attestationPending");
+        assert_eq!(player.sabr_action, None);
+        assert!(sabr_tick_commands(&mut player, 3_000, Some(&request)).is_empty());
+
+        // Status 3 schedules the re-mint; ticks before the
+        // backoff elapses stay silent, the due tick mints.
+        let mut player = sabr_player();
+        player.apply_event(protection(3, 1_000));
+        assert!(sabr_tick_commands(&mut player, 1_999, Some(&request)).is_empty());
+        let commands = sabr_tick_commands(&mut player, 2_000, Some(&request));
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].to_json()["reason"], "invalidPoToken");
     }
 }

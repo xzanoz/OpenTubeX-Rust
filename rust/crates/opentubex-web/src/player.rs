@@ -448,6 +448,27 @@ impl BgutilsUrls {
             })
     }
 
+    /// The URLs as the shell's `po_token_generate` accepts them
+    /// (`validate_bgutils_urls` in `rust/shell/src/po_token.rs`),
+    /// checked here so a bad set fails in the renderer with the
+    /// same message instead of crossing IPC first: only `https://`
+    /// (the shipped CDN build) and the app's own local schemes
+    /// (`tauri://`, `asset://`, `tauri.localhost`) may load code
+    /// into the isolated minting webview; `data:`, `blob:`,
+    /// `file:`, plain `http://`, and credential-bearing URLs are
+    /// refused. Errors never echo the URL: a refused one can
+    /// carry a password. The shell re-validates regardless; this
+    /// is the renderer's half of the same check, and it is
+    /// deliberately stricter about spelling (no whitespace,
+    /// backslashes, or scheme-relative forms) than a URL parser.
+    pub fn validated(&self) -> Result<Self, String> {
+        Ok(Self {
+            botguard: validated_bgutils_url("botguard", &self.botguard)?,
+            utils: validated_bgutils_url("utils", &self.utils)?,
+            webpo: validated_bgutils_url("webpo", &self.webpo)?,
+        })
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "botguard": self.botguard, "utils": self.utils, "webpo": self.webpo,
@@ -514,6 +535,137 @@ impl PoTokenMintRequest {
             reason,
             ..self.clone()
         }
+    }
+
+    /// Arguments for the shell's `po_token_generate` command
+    /// (`rust/shell/src/po_token.rs`), camelCase keys per Tauri's
+    /// command macro. The bgutils URLs are validated first
+    /// ([`BgutilsUrls::validated`]), so a refused set never
+    /// crosses IPC; `proxy_url` is the shell's optional minting
+    /// proxy (`None` mints direct, the shell validates the rest).
+    /// The mint reason stays renderer-side: the shell neither
+    /// needs nor accepts it.
+    pub fn tauri_invoke_args(&self, proxy_url: Option<&str>) -> Result<Value, String> {
+        Ok(json!({
+            "videoId": self.video_id,
+            "context": self.context,
+            "initialAttestationData": self.initial_attestation_data,
+            "ytConfig": self.yt_config,
+            "bgutilsUrls": self.bgutils_urls.validated()?.to_json(),
+            "proxyUrl": proxy_url,
+        }))
+    }
+
+    /// Options for the bridge's `mintPoToken` hook on the plain
+    /// web, where there is no shell webview to isolate the
+    /// BotGuard run in. No proxy (the bridge has none) and no
+    /// reason; the URLs go as supplied, the bridge itself
+    /// requires all three non-empty.
+    pub fn bridge_options(&self) -> Value {
+        json!({
+            "videoId": self.video_id,
+            "bgutilsUrls": self.bgutils_urls.to_json(),
+            "context": self.context,
+            "initialAttestationData": self.initial_attestation_data,
+            "ytConfig": self.yt_config,
+        })
+    }
+}
+
+/// One bgutils URL under the shell's rule; see
+/// [`BgutilsUrls::validated`]. Returns the trimmed URL.
+fn validated_bgutils_url(key: &str, raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err(format!("bgutilsUrls.{key} must be a non-empty string"));
+    }
+    let invalid = || format!("bgutilsUrls.{key} must be a valid URL");
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Err(invalid());
+    }
+    let (scheme, rest) = url.split_once("://").ok_or_else(invalid)?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme.is_empty()
+        || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return Err(invalid());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return Err(format!(
+            "bgutilsUrls.{key} must be an https:// or app-local URL"
+        ));
+    }
+    // Host without its port; an IPv6 literal keeps its brackets
+    // off, anything else splits at the first colon.
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    }
+    .to_ascii_lowercase();
+    let local = matches!(scheme.as_str(), "tauri" | "asset") || host == "tauri.localhost";
+    if !(scheme == "https" || local) || (scheme == "https" && host.is_empty()) {
+        return Err(format!(
+            "bgutilsUrls.{key} must be an https:// or app-local URL"
+        ));
+    }
+    Ok(url.to_owned())
+}
+
+/// Where a PO-token mint runs. In the Tauri shell it always runs
+/// in the shell's isolated webview (`po_token_generate`), never
+/// in the renderer: a shell failure is reported, not retried
+/// against the bridge, because BotGuard in the main webview
+/// would run with the user's session. Only the plain web, which
+/// has no shell, mints through the bridge hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoTokenMintRoute {
+    TauriShell,
+    Bridge,
+}
+
+pub fn po_token_mint_route(tauri_invoke_present: bool) -> PoTokenMintRoute {
+    if tauri_invoke_present {
+        PoTokenMintRoute::TauriShell
+    } else {
+        PoTokenMintRoute::Bridge
+    }
+}
+
+/// The minted token out of a `po_token_generate` / bridge
+/// `mintPoToken` resolution: a non-empty string, anything else
+/// is an honest failure. The value is never echoed into the
+/// error.
+pub fn po_token_from_value(value: &Value) -> Result<String, String> {
+    value
+        .as_str()
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "PO token minting returned no token".to_owned())
+}
+
+/// The message a failed mint carries: the shell's error string
+/// as-is, the bridge's `BridgeError` JSON (`{name, code,
+/// message}`) as `code: message`, anything else a plain
+/// failure. Neither side puts the token in an error, and this
+/// adds nothing of its own beyond the fallback.
+pub fn po_token_mint_error(error: &Value) -> String {
+    if let Some(text) = error.as_str().filter(|text| !text.is_empty()) {
+        return text.to_owned();
+    }
+    let code = text(error, &["code"]);
+    let message = text(error, &["message"]);
+    match (code.is_empty(), message.is_empty()) {
+        (false, false) => format!("{code}: {message}"),
+        (false, true) => code,
+        (true, false) => message,
+        (true, true) => "PO token minting failed".to_owned(),
     }
 }
 
@@ -2892,8 +3044,13 @@ impl Player {
     /// `InvalidPoToken` and `ScheduleMintPoToken` first wait out
     /// their backoff in the session, which then answers
     /// `MintPoToken` from [`SabrSession::mint_retry_due`], so this
-    /// mapping cannot bypass the bounded re-mint loop. Route the
-    /// command through [`Player::submit`] like any other.
+    /// mapping cannot bypass the bounded re-mint loop. The host
+    /// intercepts the command instead of dispatching it: the
+    /// minted token cannot return through the bridge's
+    /// fire-and-forget `send`, so it goes through
+    /// `bridge::mint_po_token` (shell invoke in Tauri, bridge
+    /// hook on the plain web) and the result feeds
+    /// [`Player::sabr_mint_result`] / [`Player::sabr_mint_failed`].
     pub fn po_token_mint_command(
         &self,
         action: SabrSessionAction,
@@ -5143,7 +5300,10 @@ pub fn skip_segments_url(base: &str, hash_prefix: &str, categories: &[&str]) -> 
 /// `emitEvent(type, detail)` for the host call below.
 #[cfg(target_arch = "wasm32")]
 pub mod bridge {
-    use super::{BridgeCommand, BridgeEvent};
+    use super::{
+        po_token_from_value, po_token_mint_error, po_token_mint_route, BridgeCommand, BridgeEvent,
+        PoTokenMintRequest, PoTokenMintRoute,
+    };
     use leptos::web_sys::js_sys::{Function, Object, Reflect, JSON};
     use wasm_bindgen::prelude::*;
 
@@ -5317,10 +5477,158 @@ pub mod bridge {
         }
     }
 
+    /// `window.__TAURI__.core` when the shell injected it (the
+    /// shell enables `withGlobalTauri`) and it can invoke;
+    /// `None` on the plain web.
+    fn tauri_core() -> Option<JsValue> {
+        let window = leptos::web_sys::window().map(JsValue::from)?;
+        let core = Reflect::get(&window, &JsValue::from_str("__TAURI__"))
+            .ok()
+            .and_then(|tauri| Reflect::get(&tauri, &JsValue::from_str("core")).ok())?;
+        Reflect::get(&core, &JsValue::from_str("invoke"))
+            .ok()
+            .filter(|invoke| invoke.is_function())
+            .map(|_| core)
+    }
+
+    /// A JS value as plain JSON, for the pure parsers above.
+    fn to_json_value(value: &JsValue) -> Option<serde_json::Value> {
+        if let Some(text) = value.as_string() {
+            return Some(serde_json::Value::String(text));
+        }
+        let text = JSON::stringify(value).ok()?;
+        serde_json::from_str(&JsValue::from(text).as_string()?).ok()
+    }
+
+    /// Attaches `done` to a mint promise: resolution must carry
+    /// the token string, rejection the shell/bridge error. The
+    /// token goes only to `done`; nothing here logs or emits it.
+    fn settle_mint(
+        promise: &JsValue,
+        done: std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce(Result<String, String>)>>>>,
+    ) -> Result<(), String> {
+        let then = Reflect::get(promise, &JsValue::from_str("then"))
+            .ok()
+            .and_then(|then| then.dyn_into::<Function>().ok())
+            .ok_or_else(|| "PO token minting did not return a promise".to_owned())?;
+        let done_ok = done.clone();
+        let on_ok = Closure::once_into_js(move |value: JsValue| {
+            if let Some(done) = done_ok.borrow_mut().take() {
+                done(to_json_value(&value).map_or_else(
+                    || Err("PO token minting returned no token".to_owned()),
+                    |value| po_token_from_value(&value),
+                ));
+            }
+            JsValue::UNDEFINED
+        });
+        let on_err = Closure::once_into_js(move |error: JsValue| {
+            if let Some(done) = done.borrow_mut().take() {
+                done(Err(to_json_value(&error).map_or_else(
+                    || "PO token minting failed".to_owned(),
+                    |error| po_token_mint_error(&error),
+                )));
+            }
+            JsValue::UNDEFINED
+        });
+        then.call2(promise, &on_ok, &on_err)
+            .map(|_| ())
+            .map_err(|_| "PO token minting could not start".to_owned())
+    }
+
+    /// Mints one PO token for `request`, handing the token (or
+    /// the honest failure) to `done` exactly once. In the Tauri
+    /// shell this invokes `po_token_generate` in the shell's
+    /// isolated webview with validated bgutils URLs, and a
+    /// failure there is final: it never falls back to minting
+    /// in the renderer, where BotGuard would run with the
+    /// user's session. On the plain web it calls the bridge's
+    /// `mintPoToken` hook, the only minter that build has.
+    /// `proxy_url` only reaches the shell command.
+    pub fn mint_po_token(
+        request: &PoTokenMintRequest,
+        proxy_url: Option<&str>,
+        done: Box<dyn FnOnce(Result<String, String>)>,
+    ) {
+        let core = tauri_core();
+        let promise = match po_token_mint_route(core.is_some()) {
+            PoTokenMintRoute::TauriShell => {
+                let core = core.expect("route checked the core");
+                request.tauri_invoke_args(proxy_url).and_then(|args| {
+                    let args = JSON::parse(&args.to_string())
+                        .map_err(|_| "PO token minting could not start".to_owned())?;
+                    let invoke = Reflect::get(&core, &JsValue::from_str("invoke"))
+                        .ok()
+                        .and_then(|invoke| invoke.dyn_into::<Function>().ok())
+                        .ok_or_else(|| "PO token minting could not start".to_owned())?;
+                    invoke
+                        .call2(&core, &JsValue::from_str("po_token_generate"), &args)
+                        .map_err(|error| {
+                            to_json_value(&error).map_or_else(
+                                || "PO token minting failed".to_owned(),
+                                |error| po_token_mint_error(&error),
+                            )
+                        })
+                })
+            }
+            PoTokenMintRoute::Bridge => {
+                let bridge = leptos::web_sys::window()
+                    .map(JsValue::from)
+                    .and_then(|window| {
+                        Reflect::get(&window, &JsValue::from_str("OpenTubeXBridge")).ok()
+                    })
+                    .filter(|bridge| {
+                        Reflect::get(bridge, &JsValue::from_str("mintPoToken"))
+                            .is_ok_and(|mint| mint.is_function())
+                    });
+                match bridge {
+                    Some(bridge) => JSON::parse(&request.bridge_options().to_string())
+                        .map_err(|_| "PO token minting could not start".to_owned())
+                        .and_then(|options| {
+                            let mint = Reflect::get(&bridge, &JsValue::from_str("mintPoToken"))
+                                .ok()
+                                .and_then(|mint| mint.dyn_into::<Function>().ok())
+                                .ok_or_else(|| {
+                                    "player bridge is not loaded; cannot mint a PO token".to_owned()
+                                })?;
+                            mint.call1(&bridge, &options).map_err(|error| {
+                                to_json_value(&error).map_or_else(
+                                    || "PO token minting failed".to_owned(),
+                                    |error| po_token_mint_error(&error),
+                                )
+                            })
+                        }),
+                    None => Err("player bridge is not loaded; cannot mint a PO token".to_owned()),
+                }
+            }
+        };
+        match promise {
+            Ok(promise) => {
+                let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));
+                if let Err(message) = settle_mint(&promise, slot.clone()) {
+                    // Attaching failed before either callback
+                    // could fire, so `done` is still in the slot.
+                    if let Some(done) = slot.borrow_mut().take() {
+                        done(Err(message));
+                    }
+                }
+            }
+            Err(message) => done(Err(message)),
+        }
+    }
+
     /// False when the bridge is absent or refuses the command; the
     /// caller keeps its state either way and the next command (or a
-    /// later mount) retries against the then-current bridge.
+    /// later mount) retries against the then-current bridge. A
+    /// `MintPoToken` command is always false here: the bridge's
+    /// `send` has no such case and the minted token cannot return
+    /// through a fire-and-forget dispatch, so the caller must
+    /// route it through [`mint_po_token`] and feed the result to
+    /// `Player::sabr_mint_result` / `sabr_mint_failed` instead of
+    /// losing the token silently.
     pub fn dispatch(command: &BridgeCommand) -> bool {
+        if matches!(command, BridgeCommand::MintPoToken { .. }) {
+            return false;
+        }
         send(&command.to_json().to_string()).is_ok()
     }
 
@@ -7018,6 +7326,142 @@ mod tests {
             .unwrap();
         player.submit(vec![newer.clone()]);
         assert_eq!(player.bridge.queued(), [newer]);
+    }
+
+    #[test]
+    fn po_token_mint_routes_to_shell_invoke_or_bridge_hook() {
+        // The shell mints in its isolated webview; only the
+        // plain web uses the bridge hook.
+        assert_eq!(po_token_mint_route(true), PoTokenMintRoute::TauriShell);
+        assert_eq!(po_token_mint_route(false), PoTokenMintRoute::Bridge);
+
+        let request = mint_request();
+        // Invoke arguments: camelCase keys for the shell's
+        // `po_token_generate`, validated URLs, proxy as given,
+        // and no mint reason crossing IPC.
+        let args = request
+            .tauri_invoke_args(Some("http://127.0.0.1:8080"))
+            .unwrap();
+        assert_eq!(args["videoId"], "v1");
+        assert_eq!(args["context"], request.context);
+        assert_eq!(
+            args["initialAttestationData"],
+            request.initial_attestation_data
+        );
+        assert_eq!(args["ytConfig"], request.yt_config);
+        assert_eq!(
+            args["bgutilsUrls"],
+            json!({
+                "botguard": "https://example.invalid/botguard.js",
+                "utils": "https://example.invalid/utils.js",
+                "webpo": "https://example.invalid/webpo.js",
+            })
+        );
+        assert_eq!(args["proxyUrl"], "http://127.0.0.1:8080");
+        assert!(args.get("reason").is_none());
+        assert_eq!(
+            request.tauri_invoke_args(None).unwrap()["proxyUrl"],
+            Value::Null
+        );
+
+        // Bridge options carry the hook's five fields only.
+        let options = request.bridge_options();
+        assert_eq!(options["videoId"], "v1");
+        assert_eq!(options["bgutilsUrls"], args["bgutilsUrls"]);
+        assert!(options.get("proxyUrl").is_none());
+        assert!(options.get("reason").is_none());
+
+        // App-local bgutils builds pass, exactly as the shell
+        // accepts them; trimming matches the shell too.
+        for local in [
+            "tauri://localhost/bgutils/botguard.js",
+            "asset://localhost/bgutils/botguard.js",
+            "http://tauri.localhost/bgutils/botguard.js",
+            " https://cdn.example.invalid/botguard.js ",
+        ] {
+            let urls = BgutilsUrls::new(
+                local,
+                "https://example.invalid/u.js",
+                "https://example.invalid/w.js",
+            )
+            .unwrap();
+            assert!(urls.validated().is_ok(), "{local}");
+        }
+        assert_eq!(
+            BgutilsUrls::new(
+                " https://example.invalid/b.js ",
+                "https://example.invalid/u.js",
+                "https://example.invalid/w.js"
+            )
+            .unwrap()
+            .validated()
+            .unwrap()
+            .botguard,
+            "https://example.invalid/b.js"
+        );
+
+        // Anything that would run arbitrary code in the minting
+        // webview is refused before IPC, with the shell's
+        // message and without echoing the refused URL.
+        for refused in [
+            "http://cdn.example.invalid/botguard.js",
+            "data:text/javascript,evil()",
+            "blob:https://example.invalid/1234",
+            "file:///tmp/botguard.js",
+            "//cdn.example.invalid/botguard.js",
+            "./bgutils/botguard.js",
+            "https:///botguard.js",
+            "https://user:hunter2@cdn.example.invalid/botguard.js",
+        ] {
+            let urls = BgutilsUrls::new(
+                refused,
+                "https://example.invalid/u.js",
+                "https://example.invalid/w.js",
+            )
+            .unwrap();
+            let error = urls.validated().unwrap_err();
+            assert!(error.starts_with("bgutilsUrls.botguard must be"), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+            assert!(!error.contains("cdn.example.invalid"), "{error}");
+            // The invoke arguments refuse the same set.
+            let bad = PoTokenMintRequest {
+                bgutils_urls: urls,
+                ..request.clone()
+            };
+            assert!(bad.tauri_invoke_args(None).is_err(), "{refused}");
+        }
+
+        // A resolution is a token only as a non-empty string;
+        // failures keep the shell string / bridge code, and no
+        // error invents or echoes a token.
+        assert_eq!(po_token_from_value(&json!("tok-1")).unwrap(), "tok-1");
+        for empty in [
+            json!(""),
+            json!(null),
+            json!(42),
+            json!({ "token": "tok-1" }),
+        ] {
+            assert_eq!(
+                po_token_from_value(&empty).unwrap_err(),
+                "PO token minting returned no token"
+            );
+        }
+        assert_eq!(
+            po_token_mint_error(&json!(
+                "bgutilsUrls.webpo must be an https:// or app-local URL"
+            )),
+            "bgutilsUrls.webpo must be an https:// or app-local URL"
+        );
+        assert_eq!(
+            po_token_mint_error(&json!({
+                "name": "BridgeError",
+                "code": "po-token/mint-failed",
+                "message": "PO-token minting failed",
+            })),
+            "po-token/mint-failed: PO-token minting failed"
+        );
+        assert_eq!(po_token_mint_error(&json!(null)), "PO token minting failed");
+        assert_eq!(po_token_mint_error(&json!("")), "PO token minting failed");
     }
 
     #[test]

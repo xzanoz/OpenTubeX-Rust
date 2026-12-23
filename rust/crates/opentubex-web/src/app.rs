@@ -139,7 +139,13 @@
 //! `hideToTrayOnClose`, `hideToTrayOnMinimize`) also write
 //! through the shell's `datastore_upsert`, which applies them to
 //! the tray at once; on the plain web that write is a no-op and
-//! only the local setting changes.
+//! only the local setting changes. Closing a shell window asks
+//! first when `confirmCloseApp` /
+//! `confirmCloseWindowWithMultipleTabs` say so (never when
+//! hide-to-tray will hide it instead); declining prevents the
+//! close and invokes the shell's `tray_cancel_closing` so a
+//! tray Close mark cannot leak into the next close. The plain
+//! web intercepts nothing.
 
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -148,6 +154,8 @@ use serde_json::{json, Value};
 use crate::data::comments_first_page_url;
 #[cfg(target_arch = "wasm32")]
 use crate::data::external_document;
+#[cfg(target_arch = "wasm32")]
+use crate::data::external_followup_requests;
 #[cfg(target_arch = "wasm32")]
 use crate::data::innertube_document_for_route;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -1306,6 +1314,54 @@ fn note_tray_background_refresh(started: bool) {
     }
 }
 
+/// The confirmation a window close asks for, if any: Electron's
+/// `confirmCloseApp` for the last window and
+/// `confirmCloseWindowWithMultipleTabs` for a window holding
+/// several tabs (`src/main/index.js` close handler). The
+/// renderer cannot see the other shell windows, so one tab
+/// stands in for the last window and several tabs for the
+/// multiple-tabs case. Hide-to-tray wins first, like Electron:
+/// the shell hides the window instead of closing it, so no
+/// prompt shows. A tray Close is marked closing in the shell
+/// and bypasses the hide there, but the renderer cannot tell
+/// it from the window's own close button, so with
+/// hide-to-tray on it closes without a prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClosePrompt {
+    App,
+    Window,
+}
+
+fn close_prompt(
+    tab_count: usize,
+    confirm_close_app: bool,
+    confirm_close_window: bool,
+    use_tray_icon: bool,
+    hide_to_tray_on_close: bool,
+) -> Option<ClosePrompt> {
+    if use_tray_icon && hide_to_tray_on_close && tab_count > 0 {
+        None
+    } else if tab_count > 1 {
+        confirm_close_window.then_some(ClosePrompt::Window)
+    } else {
+        confirm_close_app.then_some(ClosePrompt::App)
+    }
+}
+
+/// Tells the shell tray the user declined this window's close
+/// (`tray_cancel_closing`, Electron's `cancelClosing`), so an
+/// explicit tray Close the prompt aborted stops bypassing
+/// hide-to-tray and the next close is judged on the
+/// preferences again. Idempotent in the shell; on the plain
+/// web there is no tray, so the invoke is skipped entirely
+/// and this is a true no-op.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn note_tray_cancel_closing() {
+    if in_tauri_shell() {
+        invoke_shell("tray_cancel_closing", json!({}), Box::new(|_| {}));
+    }
+}
+
 /// One channel's RSS feed URL for a backend (`useRssFeeds`):
 /// YouTube's channel feed on the local backend
 /// (`getChannelVideosLocalRSS`), the instance's
@@ -2295,6 +2351,79 @@ fn listen_deep_link(handler: impl Fn(String) + 'static) {
 /// tab action object `context_menu_action` maps.
 fn listen_context_menu(handler: impl Fn(Value) + 'static) {
     listen_shell_event("context-menu", handler);
+}
+
+/// Asks before this shell window closes
+/// (`window.__TAURI__.window.getCurrentWindow()
+/// .onCloseRequested`): `handler` returns whether the close
+/// may proceed, showing the confirmation itself. A declined
+/// close is prevented and reported to the tray through
+/// `tray_cancel_closing`, so a tray Close mark does not leak
+/// into the next close; an allowed close falls through to
+/// the Tauri wrapper, which destroys the window. Registering
+/// the listener makes the shell hold every close for this
+/// answer, so it is only registered in the Tauri shell; on
+/// the plain web there is no window to intercept and this is
+/// a no-op.
+#[cfg(target_arch = "wasm32")]
+fn listen_close_requested(handler: impl Fn() -> bool + 'static) {
+    use wasm_bindgen::JsValue;
+    let Some(current) = leptos::web_sys::window()
+        .map(JsValue::from)
+        .and_then(|window| promise::get(&window, "__TAURI__"))
+        .and_then(|tauri| promise::get(&tauri, "window"))
+        .and_then(|window| promise::call(&window, "getCurrentWindow", &[]).ok())
+        .filter(|current| promise::get(current, "onCloseRequested").is_some())
+    else {
+        return;
+    };
+    let callback = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: JsValue| {
+        if !handler() {
+            let _ = promise::call(&event, "preventDefault", &[]);
+            note_tray_cancel_closing();
+        }
+        JsValue::UNDEFINED
+    })
+        as Box<dyn FnMut(JsValue) -> JsValue>);
+    let _ = promise::call(&current, "onCloseRequested", &[callback.as_ref().clone()]);
+    // The listener lives as long as the app.
+    callback.forget();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn listen_close_requested(_handler: impl Fn() -> bool + 'static) {}
+
+/// The native confirmation for one close prompt, in the
+/// renderer's locale where the context reaches. Off wasm
+/// there is no window to ask through, so the close proceeds.
+fn confirm_close(prompt: ClosePrompt, tab_count: usize) -> bool {
+    let message = match prompt {
+        ClosePrompt::App => crate::i18n::tr(
+            "Close Confirmation.Message",
+            "Are you sure you want to quit OpenTubeX?",
+        ),
+        ClosePrompt::Window => crate::i18n::tr_format(
+            "Close Window Confirmation.Message",
+            "This window contains {count} tabs. Are you sure you want to close it?",
+            &[("count", &tab_count.to_string())],
+        ),
+    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsValue;
+        leptos::web_sys::window()
+            .map(JsValue::from)
+            .and_then(|window| {
+                promise::call(&window, "confirm", &[JsValue::from_str(&message)]).ok()
+            })
+            .and_then(|answer| answer.as_bool())
+            .unwrap_or(true)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = message;
+        true
+    }
 }
 
 /// `window.history.back()` / `forward()` / `location.reload()`
@@ -3439,23 +3568,59 @@ fn start_external_fetch(
             ExternalRequest::Post(request) => fetch_post_json(request, done),
         }),
         Box::new(move |result| {
-            if cache
-                .get_untracked()
-                .is_some_and(|(cached_key, _)| cached_key == key)
-            {
-                cache.set(Some((
-                    key,
-                    match result.and_then(|docs| external_document(&target, &docs, now_ms())) {
-                        Ok(doc) => FetchState::Ready(RoutePage {
-                            doc,
-                            items: Vec::new(),
-                            next: None,
-                            loading_more: false,
-                            load_error: None,
-                        }),
-                        Err(message) => FetchState::Error(message),
-                    },
-                )));
+            // Dependent second round (SoundCloud permalink resolve,
+            // Bilibili series meta): fetch follow-ups, then fold all.
+            let finish_target = target.clone();
+            let finish = move |result: Result<Vec<Value>, String>| {
+                if cache
+                    .get_untracked()
+                    .is_some_and(|(cached_key, _)| cached_key == key)
+                {
+                    cache.set(Some((
+                        key,
+                        match result
+                            .and_then(|docs| external_document(&finish_target, &docs, now_ms()))
+                        {
+                            Ok(doc) => FetchState::Ready(RoutePage {
+                                doc,
+                                items: Vec::new(),
+                                next: None,
+                                loading_more: false,
+                                load_error: None,
+                            }),
+                            Err(message) => FetchState::Error(message),
+                        },
+                    )));
+                }
+            };
+            match result {
+                Ok(docs) => match external_followup_requests(&target, &docs) {
+                    Ok(followups) if !followups.is_empty() => {
+                        fetch_all(
+                            followups,
+                            std::rc::Rc::new(|request, done| match request {
+                                ExternalRequest::Get(url) => {
+                                    if shell_fetch_platform(&url).is_some() {
+                                        fetch_external_shell_get(url, done);
+                                    } else {
+                                        fetch_json(url, done)
+                                    }
+                                }
+                                ExternalRequest::Post(request) => fetch_post_json(request, done),
+                            }),
+                            Box::new(move |rest| {
+                                finish(rest.map(|mut more| {
+                                    let mut all = docs;
+                                    all.append(&mut more);
+                                    all
+                                }))
+                            }),
+                        );
+                    }
+                    Ok(_) => finish(Ok(docs)),
+                    Err(message) => finish(Err(message)),
+                },
+                Err(message) => finish(Err(message)),
             }
         }),
     );
@@ -6780,6 +6945,29 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 open_tab_at.run((destination, incognito));
             }
         });
+        // Closing this window asks first when the confirmation
+        // settings say so, like Electron's close handler;
+        // declining prevents the close and cancels any tray
+        // Close mark through `tray_cancel_closing`. Settings
+        // and tab count are read at close time, not captured
+        // at startup. Shell-only, like the listeners above:
+        // the plain web never intercepts a close.
+        listen_close_requested(move || {
+            let tab_count = tabs.get_untracked().len();
+            let prompt = data.with_untracked(|data| {
+                close_prompt(
+                    tab_count,
+                    data.setting_bool("confirmCloseApp", true),
+                    data.setting_bool("confirmCloseWindowWithMultipleTabs", true),
+                    data.setting_bool("useTrayIcon", true),
+                    data.setting_bool("hideToTrayOnClose", false),
+                )
+            });
+            match prompt {
+                Some(prompt) => confirm_close(prompt, tab_count),
+                None => true,
+            }
+        });
     }
     Effect::new(move |previous: Option<String>| {
         let session = tabs_session_value(&tabs.get(), &active_tab.get(), &closed_tabs.get());
@@ -7276,6 +7464,36 @@ mod tests {
         assert!(refreshes_subscriptions(&Route::Subscriptions));
         assert!(!refreshes_subscriptions(&Route::Trending));
         assert!(!refreshes_subscriptions(&Route::Popular));
+    }
+
+    #[test]
+    fn close_prompt_follows_the_confirmation_settings() {
+        // One tab is the quit prompt, several tabs the window
+        // prompt, each gated by its own setting (Electron's
+        // confirmCloseApp / confirmCloseWindowWithMultipleTabs).
+        assert_eq!(
+            close_prompt(1, true, true, true, false),
+            Some(ClosePrompt::App)
+        );
+        assert_eq!(close_prompt(1, false, true, true, false), None);
+        assert_eq!(
+            close_prompt(3, true, true, true, false),
+            Some(ClosePrompt::Window)
+        );
+        assert_eq!(close_prompt(3, true, false, true, false), None);
+        // Hide-to-tray hides instead of closing, so no prompt;
+        // without the tray icon the hide setting does nothing.
+        assert_eq!(close_prompt(3, true, true, true, true), None);
+        assert_eq!(close_prompt(1, true, true, true, true), None);
+        assert_eq!(
+            close_prompt(1, true, true, false, true),
+            Some(ClosePrompt::App)
+        );
+        // No tabs cannot hide, so the quit prompt still asks.
+        assert_eq!(
+            close_prompt(0, true, true, true, true),
+            Some(ClosePrompt::App)
+        );
     }
 
     #[test]

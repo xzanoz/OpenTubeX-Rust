@@ -394,6 +394,473 @@ pub fn fetch_bilibili(url: &str) -> Result<BilibiliResponse, String> {
     ))
 }
 
+// --- Season/series episode lists (`getPlaylist` in bilibili.js) ---
+//
+// In bilibili.js a "season" is a channel collection and a
+// "series" a channel series; there is no bangumi (anime season)
+// route, ID shape, or parser anywhere in the JS platform, so
+// none is invented here. A season lists every video in one
+// answer. A series names its channel only in its own answer, so
+// its episode page and the channel card are a dependent second
+// round the one-parallel-round fetch plan in data.rs cannot
+// express; that round runs here, over the same validated proxy
+// fetch, and the result is the `{playlist, items, continuation}`
+// document shape `external_document` already produces for a
+// season, plus the JS page continuation. Field extraction and
+// validation reuse `opentubex_core::bilibili`, the pure port of
+// bilibili.js, so an episode is kept or dropped exactly as
+// `videoItem` decides. The JS season cache is not mirrored:
+// later season pages refetch the one listing instead of holding
+// it in shell state.
+
+use opentubex_core::bilibili as bili;
+use serde_json::Value;
+
+/// The season (collection) listing route, `loadSeason`'s only
+/// request. `None` for an ID that is not a Bilibili numeric ID,
+/// so no caller can aim the proxy with a crafted one.
+pub fn season_url(id: &str) -> Option<String> {
+    bili::is_mid(id).then(|| {
+        bili::api_url(
+            bili::WEB_API_URL,
+            "/x/space/fav/season/list",
+            &[("season_id", id)],
+        )
+    })
+}
+
+/// The series metadata route, `loadSeries`'s first request; its
+/// answer names the channel the episode page needs.
+pub fn series_url(id: &str) -> Option<String> {
+    bili::is_mid(id)
+        .then(|| bili::api_url(bili::WEB_API_URL, "/x/series/series", &[("series_id", id)]))
+}
+
+/// One page of a series' episodes, newest first, as `loadSeries`
+/// asks for it. The page is the JS `PAGE_PATTERN` range.
+pub fn series_archives_url(mid: &str, series_id: &str, page: u32) -> Option<String> {
+    (bili::is_mid(mid) && bili::is_mid(series_id) && (1..=99_999).contains(&page)).then(|| {
+        bili::api_url(
+            bili::WEB_API_URL,
+            "/x/series/archives",
+            &[
+                ("mid", mid),
+                ("series_id", series_id),
+                ("pn", &page.to_string()),
+                ("ps", &bili::PAGE_SIZE.to_string()),
+                ("sort", "desc"),
+                ("only_normal", "true"),
+            ],
+        )
+    })
+}
+
+/// The channel card route that names a series' channel.
+pub fn channel_card_url(mid: &str) -> Option<String> {
+    bili::is_mid(mid)
+        .then(|| bili::api_url(bili::WEB_API_URL, "/x/web-interface/card", &[("mid", mid)]))
+}
+
+/// A numeric-or-string ID field as the JS `mid` reads it: the ID,
+/// or empty for anything else.
+fn mid_value(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::Number(number)) => bili::mid_from_number(number.as_f64()),
+        Some(Value::String(text)) => bili::mid_from_str(Some(text)).to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn text_field<'a>(value: Option<&'a Value>, key: &str) -> &'a str {
+    bili::text(
+        value
+            .and_then(|object| object.get(key))
+            .and_then(Value::as_str),
+    )
+}
+
+/// The dependent second round of `loadSeries` from its `meta`
+/// object: the episode page and the channel card routes.
+/// `None` when the metadata is not an object naming a channel, or
+/// names a different series than the one asked for, which the JS
+/// would have shown under the requested ID.
+pub fn series_followup_urls(series_id: &str, meta: &Value, page: u32) -> Option<(String, String)> {
+    if !meta.is_object() {
+        return None;
+    }
+    if let Some(named) = meta.get("series_id") {
+        if mid_value(Some(named)) != series_id {
+            return None;
+        }
+    }
+    let mid = mid_value(meta.get("mid"));
+    Some((
+        series_archives_url(&mid, series_id, page)?,
+        channel_card_url(&mid)?,
+    ))
+}
+
+/// One JSON object without its null fields, the shape data.rs
+/// folds platform answers into.
+fn object(pairs: Vec<(&str, Value)>) -> Value {
+    Value::Object(
+        pairs
+            .into_iter()
+            .filter(|(_, value)| !value.is_null())
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    )
+}
+
+fn opt_count(value: Option<f64>) -> Value {
+    value.map_or(Value::Null, |count| serde_json::json!(count))
+}
+
+/// One episode in the document shape, as data.rs renders a
+/// `videoItem`.
+fn episode_value(item: bili::VideoItem) -> Value {
+    object(vec![
+        ("platform", Value::String(bili::PLATFORM.into())),
+        ("id", Value::String(item.id)),
+        ("url", Value::String(item.url)),
+        ("title", Value::String(item.title)),
+        ("author", Value::String(item.author)),
+        ("channelId", Value::String(item.channel_id)),
+        (
+            "authorAvatar",
+            item.author_avatar.map_or(Value::Null, Value::String),
+        ),
+        ("thumbnail", Value::String(item.thumbnail)),
+        ("published", opt_count(item.published_ms)),
+        ("duration", opt_count(item.duration_seconds)),
+        ("viewCount", opt_count(item.view_count)),
+    ])
+}
+
+fn playlist_document(playlist: Value, items: Vec<Value>, continuation: Option<String>) -> Value {
+    serde_json::json!({
+        "playlist": playlist,
+        "items": items,
+        "continuation": continuation,
+    })
+}
+
+/// The JS `{playlist: null, page: emptyPage()}` in document shape:
+/// an ID, page, or answer that names no playlist.
+fn no_playlist() -> Value {
+    playlist_document(Value::Null, Vec::new(), None)
+}
+
+/// `loadSeason` over its answer's `data`, one 50-episode page of
+/// the listing the API returns whole. `None` when the answer
+/// names no collection owner, as the JS returns null then.
+pub fn parse_season(data: &Value, id: &str, page: u32) -> Option<Value> {
+    let info = data.get("info").filter(|info| info.is_object())?;
+    let upper = info.get("upper");
+    let channel_id = mid_value(upper.and_then(|upper| upper.get("mid")));
+    if channel_id.is_empty() {
+        return None;
+    }
+    let author = text_field(upper, "name").to_owned();
+    let playlist = object(vec![
+        ("platform", Value::String(bili::PLATFORM.into())),
+        ("id", Value::String(format!("season:{id}"))),
+        (
+            "url",
+            Value::String(format!(
+                "{}/{channel_id}/lists/{id}?type=season",
+                bili::SPACE_URL
+            )),
+        ),
+        (
+            "title",
+            Value::String(text_field(Some(info), "title").into()),
+        ),
+        ("author", Value::String(author.clone())),
+        ("channelId", Value::String(channel_id.clone())),
+        (
+            "thumbnail",
+            Value::String(bili::image_url(
+                info.get("cover").and_then(Value::as_str),
+                bili::THUMBNAIL_SIZE,
+            )),
+        ),
+        (
+            "itemCount",
+            opt_count(bili::count(info.get("media_count").and_then(Value::as_f64))),
+        ),
+    ]);
+    let items: Vec<Value> = data
+        .get("medias")
+        .and_then(Value::as_array)
+        .map(|medias| {
+            medias
+                .iter()
+                .filter_map(|media| {
+                    let media_upper = media.get("upper");
+                    let media_author = {
+                        let name = text_field(media_upper, "name");
+                        if name.is_empty() {
+                            author.as_str()
+                        } else {
+                            name
+                        }
+                    };
+                    let media_channel = {
+                        let mid = mid_value(media_upper.and_then(|upper| upper.get("mid")));
+                        if mid.is_empty() {
+                            channel_id.clone()
+                        } else {
+                            mid
+                        }
+                    };
+                    bili::video_item(&bili::VideoFields {
+                        bvid: media.get("bvid").and_then(Value::as_str),
+                        title: media.get("title").and_then(Value::as_str),
+                        cover: media.get("cover").and_then(Value::as_str),
+                        published: media.get("pubtime").and_then(Value::as_f64),
+                        duration_text: media.get("duration").and_then(Value::as_str),
+                        duration_number: media.get("duration").and_then(Value::as_f64),
+                        views: media
+                            .get("cnt_info")
+                            .and_then(|cnt| cnt.get("play"))
+                            .and_then(Value::as_f64),
+                        author: media_author,
+                        channel_id: &media_channel,
+                        author_avatar: None,
+                    })
+                    .map(episode_value)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let (start, end, continuation) = bili::season_page(items.len(), page);
+    Some(playlist_document(
+        playlist,
+        items[start..end].to_vec(),
+        continuation,
+    ))
+}
+
+/// `loadSeries` over its three answers' `data`: the metadata, one
+/// episode page, and the channel card. A missing archives or card
+/// answer is the JS empty page and unnamed channel, not a failed
+/// series; a metadata answer naming no channel, or another
+/// series, is no series at all.
+pub fn parse_series(
+    meta: &Value,
+    archives: Option<&Value>,
+    card: Option<&Value>,
+    id: &str,
+    page: u32,
+) -> Option<Value> {
+    // The follow-up routes validate the metadata the same way;
+    // rechecking here keeps this parser safe on its own.
+    series_followup_urls(id, meta, page)?;
+    let channel_id = mid_value(meta.get("mid"));
+    let card = card.and_then(|data| data.get("card"));
+    let author = text_field(card, "name").to_owned();
+    let author_avatar = bili::image_url(
+        card.and_then(|card| card.get("face"))
+            .and_then(Value::as_str),
+        bili::AVATAR_SIZE,
+    );
+    let entries: &[Value] = archives
+        .and_then(|data| data.get("archives"))
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice);
+    let items: Vec<Value> = entries
+        .iter()
+        .filter_map(|entry| {
+            bili::video_item(&bili::VideoFields {
+                bvid: entry.get("bvid").and_then(Value::as_str),
+                title: entry.get("title").and_then(Value::as_str),
+                cover: entry.get("pic").and_then(Value::as_str),
+                published: entry.get("pubdate").and_then(Value::as_f64),
+                duration_text: entry.get("duration").and_then(Value::as_str),
+                duration_number: entry.get("duration").and_then(Value::as_f64),
+                views: entry
+                    .get("stat")
+                    .and_then(|stat| stat.get("view"))
+                    .and_then(Value::as_f64),
+                author: &author,
+                channel_id: &channel_id,
+                author_avatar: Some(&author_avatar),
+            })
+            .map(episode_value)
+        })
+        .collect();
+    let playlist = object(vec![
+        ("platform", Value::String(bili::PLATFORM.into())),
+        ("id", Value::String(format!("series:{id}"))),
+        (
+            "url",
+            Value::String(format!(
+                "{}/{channel_id}/lists/{id}?type=series",
+                bili::SPACE_URL
+            )),
+        ),
+        (
+            "title",
+            Value::String(text_field(Some(meta), "name").into()),
+        ),
+        ("author", Value::String(author)),
+        ("channelId", Value::String(channel_id)),
+        (
+            "authorAvatar",
+            if author_avatar.is_empty() {
+                Value::Null
+            } else {
+                Value::String(author_avatar)
+            },
+        ),
+        (
+            "thumbnail",
+            Value::String(bili::image_url(
+                entries
+                    .first()
+                    .and_then(|entry| entry.get("pic"))
+                    .and_then(Value::as_str),
+                bili::THUMBNAIL_SIZE,
+            )),
+        ),
+        (
+            "itemCount",
+            opt_count(bili::count(meta.get("total").and_then(Value::as_f64))),
+        ),
+    ]);
+    let continuation = bili::numbered_continuation(
+        entries.len(),
+        page,
+        bili::PAGE_SIZE,
+        archives
+            .and_then(|data| data.get("page"))
+            .and_then(|page| page.get("total"))
+            .and_then(Value::as_f64),
+    );
+    Some(playlist_document(playlist, items, continuation))
+}
+
+/// What one answer means for `request` in bilibili.js: its
+/// `data` (`None` for a thing that does not exist), a risk-control
+/// repeat, or the JS error. A body that is not a JSON object
+/// carrying an integer `code` is `Bilibili returned no data`,
+/// never a not-found.
+enum Answer {
+    Data(Option<Value>),
+    Retry,
+}
+
+fn classify_answer(status: u16, body: &str, attempt: u32) -> Result<Answer, String> {
+    // `readPlatformResponse`: a 404 is the null answer, any other
+    // failure status is the HTTP error, body unread. A 412 is
+    // risk control's HTML page, judged before either.
+    if status == 404 {
+        return Ok(Answer::Data(None));
+    }
+    if status != 412 && !(200..300).contains(&status) {
+        return Err(format!("Bilibili returned HTTP {status}"));
+    }
+    let doc: Value = if status == 412 {
+        Value::Null
+    } else {
+        serde_json::from_str(body).map_err(|_| "Bilibili returned no data".to_owned())?
+    };
+    let code = if status == 412 {
+        None
+    } else {
+        Some(
+            doc.get("code")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| "Bilibili returned no data".to_owned())?,
+        )
+    };
+    Ok(match bili::request_outcome(status, code, attempt) {
+        bili::RequestOutcome::Retry => Answer::Retry,
+        bili::RequestOutcome::RiskControlError => {
+            return Err("Bilibili's risk control rejected the request".to_owned())
+        }
+        bili::RequestOutcome::NotFound => Answer::Data(None),
+        bili::RequestOutcome::CodeError(code) => {
+            return Err(format!("Bilibili returned code {code}"))
+        }
+        bili::RequestOutcome::Data => {
+            Answer::Data(doc.get("data").filter(|data| !data.is_null()).cloned())
+        }
+    })
+}
+
+/// One `request` in bilibili.js over a fetch: risk control is
+/// repeated up to the JS three attempts, a not-found answer is
+/// `None`, and every other failure is its error, never an empty
+/// page. The fetch is a parameter so tests drive the rounds
+/// without the network; production passes [`fetch_bilibili`].
+fn request_data(
+    url: &str,
+    fetch: &impl Fn(&str) -> Result<BilibiliResponse, String>,
+) -> Result<Option<Value>, String> {
+    for attempt in 1..=bili::RISK_CONTROL_ATTEMPTS {
+        let response = fetch(url)?;
+        match classify_answer(response.status, &response.body, attempt)? {
+            Answer::Data(data) => return Ok(data),
+            Answer::Retry => continue,
+        }
+    }
+    Err("Bilibili's risk control rejected the request".to_owned())
+}
+
+/// `getPlaylist` in bilibili.js as a document: a `season:<id>` or
+/// `series:<id>` playlist and one page of its episodes, the
+/// continuation naming the next page. An ID or continuation of
+/// the wrong shape, and a playlist that does not exist, answer
+/// the null-playlist document without a request or after the one
+/// that proved it; transport and API failures are errors. A
+/// failed channel-card lookup leaves the series unnamed, as the
+/// JS catches it; a failed episode page fails the series.
+pub fn playlist_page(
+    id: &str,
+    continuation: Option<&str>,
+    fetch: &impl Fn(&str) -> Result<BilibiliResponse, String>,
+) -> Result<Value, String> {
+    let Some((kind, playlist_id)) = bili::parse_playlist_id(id) else {
+        return Ok(no_playlist());
+    };
+    let page = match continuation {
+        None => 1,
+        Some(page) if bili::is_page(page) => page.parse().unwrap_or(1),
+        Some(_) => return Ok(no_playlist()),
+    };
+    match kind {
+        bili::PlaylistKind::Season => {
+            let url = season_url(playlist_id).expect("a parsed playlist ID is a mid");
+            let Some(data) = request_data(&url, fetch)? else {
+                return Ok(no_playlist());
+            };
+            Ok(parse_season(&data, playlist_id, page).unwrap_or_else(no_playlist))
+        }
+        bili::PlaylistKind::Series => {
+            let url = series_url(playlist_id).expect("a parsed playlist ID is a mid");
+            let Some(data) = request_data(&url, fetch)? else {
+                return Ok(no_playlist());
+            };
+            // `loadSeries` reads the metadata under `data.meta`.
+            let Some(meta) = data.get("meta").cloned() else {
+                return Ok(no_playlist());
+            };
+            let Some((archives_url, card_url)) = series_followup_urls(playlist_id, &meta, page)
+            else {
+                return Ok(no_playlist());
+            };
+            let archives = request_data(&archives_url, fetch)?;
+            let card = request_data(&card_url, fetch).ok().flatten();
+            Ok(
+                parse_series(&meta, archives.as_ref(), card.as_ref(), playlist_id, page)
+                    .unwrap_or_else(no_playlist),
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,6 +1038,286 @@ mod tests {
         assert!(read_capped(Cursor::new(b"12345"), 4).is_err());
         assert_eq!(read_capped(Cursor::new(b""), 4).unwrap(), b"");
     }
+
+    #[test]
+    fn season_and_series_routes_are_validated_and_allowlisted() {
+        assert_eq!(
+            season_url("11").as_deref(),
+            Some("https://api.bilibili.com/x/space/fav/season/list?season_id=11")
+        );
+        assert_eq!(
+            series_url("22").as_deref(),
+            Some("https://api.bilibili.com/x/series/series?series_id=22")
+        );
+        assert_eq!(
+            series_archives_url("123456", "22", 2).as_deref(),
+            Some(
+                "https://api.bilibili.com/x/series/archives?mid=123456&series_id=22&pn=2&ps=20&sort=desc&only_normal=true"
+            )
+        );
+        assert_eq!(
+            channel_card_url("123456").as_deref(),
+            Some("https://api.bilibili.com/x/web-interface/card?mid=123456")
+        );
+        for url in [
+            season_url("11").unwrap(),
+            series_url("22").unwrap(),
+            series_archives_url("123456", "22", 1).unwrap(),
+            channel_card_url("123456").unwrap(),
+        ] {
+            assert!(validate_bilibili_url(&url).is_ok(), "{url}");
+        }
+        // Crafted IDs and pages build no route at all.
+        for id in ["", "0", "01", "-1", "11&season_id=12", "11/../card", " 11"] {
+            assert_eq!(season_url(id), None, "{id}");
+            assert_eq!(series_url(id), None, "{id}");
+            assert_eq!(channel_card_url(id), None, "{id}");
+        }
+        assert_eq!(series_archives_url("123456", "22", 0), None);
+        assert_eq!(series_archives_url("123456", "22", 100_000), None);
+        assert_eq!(series_archives_url("0", "22", 1), None);
+    }
+
+    fn season_data(episodes: usize) -> Value {
+        let medias: Vec<Value> = (0..episodes)
+            .map(|index| {
+                serde_json::json!({
+                    "bvid": "BV1xx411c7mD",
+                    "title": format!("Video {index}"),
+                    "cover": "https://i0.hdslb.com/bfs/archive/0.jpg",
+                    "duration": 10,
+                    "pubtime": 1_700_000_000,
+                    "upper": { "mid": 123456, "name": "Example User" },
+                    "cnt_info": { "play": 1 },
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "info": {
+                "title": "Collection",
+                "cover": "https://i0.hdslb.com/bfs/archive/s.jpg",
+                "media_count": episodes,
+                "upper": { "mid": 123456, "name": "Example User" },
+            },
+            "medias": medias,
+        })
+    }
+
+    #[test]
+    fn season_parser_pages_the_whole_listing() {
+        let data = season_data(51);
+        let first = parse_season(&data, "11", 1).unwrap();
+        assert_eq!(first["playlist"]["id"], "season:11");
+        assert_eq!(
+            first["playlist"]["url"],
+            "https://space.bilibili.com/123456/lists/11?type=season"
+        );
+        assert_eq!(first["playlist"]["itemCount"], 51.0);
+        assert_eq!(
+            first["playlist"]["thumbnail"],
+            "https://i0.hdslb.com/bfs/archive/s.jpg@480w_270h_1c.webp"
+        );
+        assert_eq!(first["items"].as_array().unwrap().len(), 50);
+        assert_eq!(first["items"][0]["title"], "Video 0");
+        assert_eq!(first["items"][0]["viewCount"], 1.0);
+        assert_eq!(first["continuation"], "2");
+        let second = parse_season(&data, "11", 2).unwrap();
+        assert_eq!(second["items"].as_array().unwrap().len(), 1);
+        assert_eq!(second["items"][0]["title"], "Video 50");
+        assert_eq!(second["continuation"], Value::Null);
+        // An episode without a valid BV ID is dropped, and an
+        // answer naming no owner is no collection.
+        let mut broken = season_data(1);
+        broken["medias"][0]["bvid"] = Value::String("not-a-bvid".into());
+        assert_eq!(
+            parse_season(&broken, "11", 1).unwrap()["items"],
+            serde_json::json!([])
+        );
+        broken["info"]["upper"]["mid"] = Value::from(0);
+        assert_eq!(parse_season(&broken, "11", 1), None);
+        assert_eq!(parse_season(&serde_json::json!({}), "11", 1), None);
+    }
+
+    fn series_meta() -> Value {
+        serde_json::json!({ "series_id": 22, "mid": 123456, "name": "Series", "total": 21 })
+    }
+
+    #[test]
+    fn series_parser_names_the_channel_and_pages_episodes() {
+        let archives = serde_json::json!({
+            "page": { "num": 1, "size": 20, "total": 21 },
+            "archives": [{
+                "bvid": "BV1xx411c7mD",
+                "title": "Video",
+                "pic": "https://i0.hdslb.com/bfs/archive/0.jpg",
+                "pubdate": 1_700_000_000,
+                "duration": 5,
+                "stat": { "view": 3 },
+            }],
+        });
+        let card = serde_json::json!({
+            "card": { "name": "Example User", "face": "https://i0.hdslb.com/bfs/face/a.jpg" },
+        });
+        let document = parse_series(&series_meta(), Some(&archives), Some(&card), "22", 1).unwrap();
+        assert_eq!(document["playlist"]["id"], "series:22");
+        assert_eq!(
+            document["playlist"]["url"],
+            "https://space.bilibili.com/123456/lists/22?type=series"
+        );
+        assert_eq!(document["playlist"]["author"], "Example User");
+        assert_eq!(
+            document["playlist"]["authorAvatar"],
+            "https://i0.hdslb.com/bfs/face/a.jpg@176w_176h_1c.webp"
+        );
+        assert_eq!(
+            document["playlist"]["thumbnail"],
+            "https://i0.hdslb.com/bfs/archive/0.jpg@480w_270h_1c.webp"
+        );
+        assert_eq!(document["playlist"]["itemCount"], 21.0);
+        assert_eq!(document["items"][0]["author"], "Example User");
+        assert_eq!(document["items"][0]["channelId"], "123456");
+        assert_eq!(document["items"][0]["viewCount"], 3.0);
+        assert_eq!(document["continuation"], "2");
+        // No card and no archives answer: unnamed, empty, still a
+        // series, as loadSeries leaves it.
+        let bare = parse_series(&series_meta(), None, None, "22", 1).unwrap();
+        assert_eq!(bare["playlist"]["author"], "");
+        assert_eq!(bare["playlist"].get("authorAvatar"), None);
+        assert_eq!(bare["items"], serde_json::json!([]));
+        assert_eq!(bare["continuation"], Value::Null);
+        // Metadata naming no channel, or another series, is none.
+        let mut meta = series_meta();
+        meta["mid"] = Value::from(0);
+        assert_eq!(
+            parse_series(&meta, Some(&archives), Some(&card), "22", 1),
+            None
+        );
+        assert_eq!(
+            parse_series(&series_meta(), Some(&archives), Some(&card), "23", 1),
+            None
+        );
+        assert_eq!(
+            series_followup_urls("22", &serde_json::json!({ "mid": "123456" }), 1)
+                .map(|(archives, _)| archives),
+            series_archives_url("123456", "22", 1)
+        );
+    }
+
+    fn answer(code: i64, data: Value) -> BilibiliResponse {
+        BilibiliResponse {
+            status: 200,
+            body: serde_json::json!({ "code": code, "data": data }).to_string(),
+        }
+    }
+
+    #[test]
+    fn playlist_page_loads_series_and_season_documents() {
+        use std::cell::RefCell;
+        let requested = RefCell::new(Vec::new());
+        let meta_attempts = RefCell::new(0);
+        let fetch = |url: &str| {
+            requested.borrow_mut().push(url.to_owned());
+            if url.contains("/x/series/series") {
+                // Risk control answers the first attempt, as the
+                // web APIs do at random without cookies.
+                *meta_attempts.borrow_mut() += 1;
+                if *meta_attempts.borrow() == 1 {
+                    return Ok(answer(-352, Value::Null));
+                }
+                return Ok(answer(0, serde_json::json!({ "meta": series_meta() })));
+            }
+            if url.contains("/x/series/archives") {
+                // The episode page is aimed by the channel the
+                // metadata named, never by the caller.
+                assert!(url.contains("mid=123456"), "{url}");
+                return Ok(answer(
+                    0,
+                    serde_json::json!({
+                        "page": { "total": 1 },
+                        "archives": [{ "bvid": "BV1xx411c7mD", "title": "Video" }],
+                    }),
+                ));
+            }
+            if url.contains("/x/space/fav/season/list") {
+                return Ok(answer(0, season_data(1)));
+            }
+            assert!(url.contains("/x/web-interface/card?mid=123456"), "{url}");
+            Ok(answer(
+                0,
+                serde_json::json!({ "card": { "name": "Example User" } }),
+            ))
+        };
+        let series = playlist_page("series:22", None, &fetch).unwrap();
+        assert_eq!(series["playlist"]["id"], "series:22");
+        assert_eq!(series["items"][0]["author"], "Example User");
+        // Metadata (twice, past risk control), then the dependent
+        // episode page and card.
+        assert_eq!(requested.borrow().len(), 4);
+        let season = playlist_page("season:11", Some("1"), &fetch).unwrap();
+        assert_eq!(season["playlist"]["id"], "season:11");
+        assert_eq!(season["items"].as_array().unwrap().len(), 1);
+        // Wrong shapes answer the null playlist with no request.
+        let before = requested.borrow().len();
+        for (id, continuation) in [
+            ("other:11", None),
+            ("series:0", None),
+            ("series:22", Some("0")),
+            ("series:22", Some("next")),
+        ] {
+            let document = playlist_page(id, continuation, &fetch).unwrap();
+            assert_eq!(document["playlist"], Value::Null, "{id}");
+            assert_eq!(document["items"], serde_json::json!([]));
+        }
+        assert_eq!(requested.borrow().len(), before);
+    }
+
+    #[test]
+    fn playlist_page_not_found_and_failures_stay_honest() {
+        // The not-found code is the null playlist after one ask.
+        let gone = |_: &str| Ok(answer(147002, Value::Null));
+        assert_eq!(
+            playlist_page("series:23", None, &gone).unwrap()["playlist"],
+            Value::Null
+        );
+        // Other codes, HTTP failures, and non-JSON bodies are
+        // errors, never an empty page.
+        let coded = |_: &str| Ok(answer(-400, Value::Null));
+        assert_eq!(
+            playlist_page("season:11", None, &coded).unwrap_err(),
+            "Bilibili returned code -400"
+        );
+        let http = |_: &str| {
+            Ok(BilibiliResponse {
+                status: 500,
+                body: String::new(),
+            })
+        };
+        assert_eq!(
+            playlist_page("season:11", None, &http).unwrap_err(),
+            "Bilibili returned HTTP 500"
+        );
+        let garbage = |_: &str| {
+            Ok(BilibiliResponse {
+                status: 200,
+                body: "<html>".into(),
+            })
+        };
+        assert_eq!(
+            playlist_page("season:11", None, &garbage).unwrap_err(),
+            "Bilibili returned no data"
+        );
+        // Risk control past the third attempt is its error.
+        let rejected = |_: &str| {
+            Ok(BilibiliResponse {
+                status: 412,
+                body: String::new(),
+            })
+        };
+        assert_eq!(
+            playlist_page("series:22", None, &rejected).unwrap_err(),
+            "Bilibili's risk control rejected the request"
+        );
+    }
 }
 
 // --- Tauri command (registration snippet in the batch report) ---
@@ -586,6 +1333,26 @@ pub async fn bilibili_fetch(url: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         fetch_bilibili(&url)
             .map(|response| serde_json::json!({"status": response.status, "body": response.body}))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// One season/series playlist page for the renderer: `id` is
+/// `season:<id>` or `series:<id>` and `continuation` the page
+/// `getPlaylist` in bilibili.js would be handed, or null for the
+/// first. Returns the `{playlist, items, continuation}` document
+/// [`playlist_page`] builds, running the series' dependent
+/// second round in the shell. The blocking fetches run off the
+/// main thread.
+#[allow(dead_code)] // registered by the coordinator in lib.rs
+#[tauri::command]
+pub async fn bilibili_playlist(
+    id: String,
+    continuation: Option<String>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        playlist_page(&id, continuation.as_deref(), &fetch_bilibili)
     })
     .await
     .map_err(|e| e.to_string())?

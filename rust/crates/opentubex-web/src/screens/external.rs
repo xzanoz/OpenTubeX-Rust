@@ -1343,6 +1343,7 @@ pub type ExternalFetchDone = Box<dyn FnOnce(Result<Value, String>)>;
 pub enum ShellFetchPlatform {
     SoundCloud,
     Bilibili,
+    Rumble,
 }
 
 impl ShellFetchPlatform {
@@ -1350,6 +1351,7 @@ impl ShellFetchPlatform {
         match self {
             Self::SoundCloud => "soundcloud",
             Self::Bilibili => "bilibili",
+            Self::Rumble => "rumble",
         }
     }
 
@@ -1376,6 +1378,7 @@ pub fn shell_fetch_platform(url: &str) -> Option<ShellFetchPlatform> {
         "api.bilibili.com" | "api.live.bilibili.com" | "app.bilibili.com" => {
             Some(ShellFetchPlatform::Bilibili)
         }
+        "rumble.com" => Some(ShellFetchPlatform::Rumble),
         _ => None,
     }
 }
@@ -1469,6 +1472,23 @@ fn soundcloud_document(status: u16, body: &str, plain_web: bool) -> Result<Value
 /// directly and its real failure is the answer, named as a
 /// plain-web limit where the shell is what is missing; nothing
 /// reports success the platform did not give.
+/// Rumble shell answer `{status, text, challenge}` as document:
+/// challenge or failure status is an honest error, success is text.
+pub fn rumble_shell_document(answer: &Value) -> Result<Value, String> {
+    if answer.get("challenge").and_then(Value::as_bool) == Some(true) {
+        return Err("Rumble presented a challenge the shell session has not passed yet".to_owned());
+    }
+    let status = answer.get("status").and_then(Value::as_u64).unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return Err(format!("Rumble returned HTTP {status}"));
+    }
+    answer
+        .get("text")
+        .and_then(Value::as_str)
+        .map(|t| Value::String(t.to_owned()))
+        .ok_or_else(|| "Rumble shell answer carried no text".to_owned())
+}
+
 pub fn fetch_external_shell_get(url: String, done: ExternalFetchDone) -> bool {
     let Some(platform) = shell_fetch_platform(&url) else {
         return false;
@@ -1494,8 +1514,8 @@ pub fn fetch_external_shell_get(url: String, done: ExternalFetchDone) -> bool {
 #[cfg(target_arch = "wasm32")]
 mod shell_fetch {
     use super::{
-        bilibili_body_document, bilibili_shell_document, soundcloud_document,
-        soundcloud_url_with_client_id, ExternalFetchDone, ShellFetchPlatform,
+        bilibili_body_document, bilibili_shell_document, rumble_shell_document,
+        soundcloud_document, soundcloud_url_with_client_id, ExternalFetchDone, ShellFetchPlatform,
     };
     use leptos::web_sys::js_sys::{Function, Reflect, JSON};
     use serde_json::{json, Value};
@@ -1689,6 +1709,33 @@ mod shell_fetch {
                     }),
                 );
             }
+            (ShellFetchPlatform::Rumble, true) => {
+                invoke(
+                    "rumble_fetch",
+                    json!({ "url": url }),
+                    Box::new(move |result| {
+                        done(result.and_then(|answer| rumble_shell_document(&answer)))
+                    }),
+                );
+            }
+            (ShellFetchPlatform::Rumble, false) => {
+                fetch_text(
+                    url,
+                    Box::new(move |result| {
+                        done(match result {
+                            Ok((status, body)) if (200..300).contains(&status) => {
+                                Ok(Value::String(body))
+                            }
+                            Ok((status, _)) => Err(format!(
+                                "Rumble returned HTTP {status} from the plain web build;                                  its session challenge needs the Tauri shell."
+                            )),
+                            Err(message) => Err(format!(
+                                "Rumble could not be reached from the plain web build ({message})"
+                            )),
+                        })
+                    }),
+                );
+            }
             (ShellFetchPlatform::SoundCloud, true) => soundcloud_attempt(url, None, done),
             (ShellFetchPlatform::SoundCloud, false) => {
                 fetch_text(
@@ -1751,6 +1798,57 @@ mod shell_fetch {
 
 // ---------------------------------------------------------------- components
 
+/// The permalink a SoundCloud channel resolved to, once the
+/// channel document names both its numeric user ID and its
+/// permalink page. A placeholder carrying only the requested
+/// permalink (loading, or an error before resolve) answers
+/// `None`, so the screen never claims a resolve that has not
+/// happened. An all-digit permalink keeps its `@`, as
+/// `parseChannelUrl` in soundcloud.js marks it apart from an ID.
+pub fn soundcloud_resolved_permalink(channel: &ExternalChannel) -> Option<String> {
+    if channel.platform != "soundcloud" || !opentubex_core::soundcloud_path::is_id(&channel.id) {
+        return None;
+    }
+    parse_external_channel_url("soundcloud", &channel.url)
+}
+
+/// Episode number of one entry in a Bilibili series list. Series
+/// load newest first (`loadSeries` in bilibili.js), so the first
+/// entry shown is the last episode: numbering needs the series
+/// total, and without a total that covers the entries shown the
+/// number stays unknown rather than counting up from the newest.
+pub fn bilibili_episode_number(total: Option<i64>, index: usize, shown: usize) -> Option<i64> {
+    let total = total.filter(|total| *total >= shown as i64 && *total > 0)?;
+    (index < shown).then(|| total - index as i64)
+}
+
+fn is_bilibili_series(playlist: &ExternalPlaylist) -> bool {
+    playlist.platform == "bilibili"
+        && matches!(
+            opentubex_core::bilibili::parse_playlist_id(&playlist.id),
+            Some((opentubex_core::bilibili::PlaylistKind::Series, _))
+        )
+}
+
+/// What the Rumble session state says on screen. Rumble pages
+/// load through a cookie session the renderer cannot inspect
+/// (`useSessionCookies` in the source), so loading and failure
+/// name the session request, and ready claims only that the page
+/// loaded, never that a cookie was kept or sent.
+pub fn rumble_session_label(status: &FeedStatus) -> String {
+    match status {
+        FeedStatus::Loading => tr(
+            "Platforms.Rumble Session Loading",
+            "Loading Rumble through its session…",
+        ),
+        FeedStatus::Error(_) => tr(
+            "Platforms.Rumble Session Error",
+            "The Rumble session request failed.",
+        ),
+        FeedStatus::Ready => tr("Platforms.Rumble Session Ready", "Rumble page loaded."),
+    }
+}
+
 fn status_view(
     status: &FeedStatus,
     platform: &str,
@@ -1759,7 +1857,13 @@ fn status_view(
     match status {
         FeedStatus::Loading => Some(
             view! {
-                <p class="externalStatus" role="status">{tr("Global.Loading", "Loading…")}</p>
+                <p class="externalStatus" role="status">
+                    {if platform == "rumble" {
+                        rumble_session_label(status)
+                    } else {
+                        tr("Global.Loading", "Loading…")
+                    }}
+                </p>
             }
             .into_any(),
         ),
@@ -1773,9 +1877,11 @@ fn status_view(
             } else {
                 message.clone()
             };
+            let session = (platform == "rumble").then(|| rumble_session_label(status));
             Some(
                 view! {
                     <div class="externalStatus" role="alert">
+                        {session.map(|label| view! { <p>{label}</p> })}
                         <p>{message}</p>
                         {on_retry.map(|retry| view! {
                             <button on:click=move |_| retry.run(())>
@@ -1885,6 +1991,63 @@ fn item_list(items: Vec<ExternalItem>, empty: String, status: &FeedStatus) -> An
         }
         .into_any()
     }
+}
+
+/// A Bilibili series' episodes, newest first as loaded, each
+/// numbered from the series total when it is known. A partial
+/// page says how much of the series it shows; while loading or
+/// after an error with nothing loaded, the status above speaks
+/// and no empty claim is made here.
+fn series_episode_list(
+    items: Vec<ExternalItem>,
+    total: Option<i64>,
+    status: &FeedStatus,
+) -> AnyView {
+    let shown = items.len();
+    let partial = total.filter(|total| *total > shown as i64).map(|total| {
+        tr_format(
+            "Platforms.Episodes Shown",
+            "Showing {shown} of {total} episodes.",
+            &[("shown", &shown.to_string()), ("total", &total.to_string())],
+        )
+    });
+    view! {
+        <section class="externalEpisodes">
+            <h3>{tr("Platforms.Episodes", "Episodes")}</h3>
+            {partial.map(|text| view! { <p class="externalItemMeta">{text}</p> })}
+            {if items.is_empty() {
+                if *status == FeedStatus::Ready {
+                    view! { <p class="externalEmpty" role="status">{empty_text()}</p> }.into_any()
+                } else {
+                    ().into_any()
+                }
+            } else {
+                view! {
+                    <ol class="externalEpisodeList">
+                        {items.into_iter().enumerate().map(|(index, item)| {
+                            let label = bilibili_episode_number(total, index, shown).map(|number| {
+                                tr_format(
+                                    "Platforms.Episode Number",
+                                    "Episode {number}",
+                                    &[("number", &number.to_string())],
+                                )
+                            });
+                            view! {
+                                <li class="externalEpisode">
+                                    {label.map(|label| view! {
+                                        <p class="externalEpisodeNumber">{label}</p>
+                                    })}
+                                    <ExternalItemCard item=item />
+                                </li>
+                            }
+                        }).collect_view()}
+                    </ol>
+                }
+                .into_any()
+            }}
+        </section>
+    }
+    .into_any()
 }
 
 /// One card in a mixed external list: a video/track/clip, a
@@ -2125,10 +2288,33 @@ pub fn ExternalChannelScreen(
         .filter(|tab| tabs.contains(&tab.as_str()))
         .unwrap_or_else(|| tabs.first().copied().unwrap_or_default().to_owned());
     let busy = (status == FeedStatus::Loading).to_string();
+    let resolved_permalink = soundcloud_resolved_permalink(&channel);
+    let rumble_ready = channel.platform == "rumble" && status == FeedStatus::Ready;
     view! {
         <section class="externalChannelPage" aria-busy=busy>
             <h2>{heading.clone()}</h2>
             <p class="externalPlatform">{platform_name(&channel.platform).to_owned()}</p>
+            {resolved_permalink.map(|permalink| {
+                let page = format!(
+                    "soundcloud.com/{}",
+                    permalink.strip_prefix('@').unwrap_or(&permalink)
+                );
+                let label = tr_format(
+                    "Platforms.Resolved Permalink",
+                    "Resolved permalink: {page} (ID {id})",
+                    &[("page", &page), ("id", &channel.id)],
+                );
+                view! {
+                    <p class="externalResolvedPermalink">
+                        <a href=channel.url.clone() target="_blank" rel="noreferrer">{label}</a>
+                    </p>
+                }
+            })}
+            {rumble_ready.then(|| view! {
+                <p class="externalStatus" role="status">
+                    {rumble_session_label(&FeedStatus::Ready)}
+                </p>
+            })}
             {(!channel.avatar.is_empty()).then(|| view! {
                 <img class="externalAvatar" src=channel.avatar.clone() alt="" loading="lazy" />
             })}
@@ -2220,7 +2406,11 @@ pub fn ExternalPlaylistScreen(
             })}
             {original_link(&playlist.url, &playlist.platform)}
             {status_view(&status, &playlist.platform, on_retry)}
-            {item_list(items, empty_text(), &status)}
+            {if is_bilibili_series(&playlist) {
+                series_episode_list(items, playlist.item_count, &status)
+            } else {
+                item_list(items, empty_text(), &status)
+            }}
         </section>
     }
 }
@@ -3856,5 +4046,59 @@ mod tests {
         let binding = answer.borrow();
         let message = binding.as_ref().expect("done fired").as_ref().unwrap_err();
         assert!(message.contains("Bilibili"), "{message}");
+    }
+
+    #[test]
+    fn resolved_permalink_series_episodes_and_rumble_session_stay_honest() {
+        // Resolved only once the document names the numeric ID
+        // and the permalink page; the requested-permalink
+        // placeholder and offsite pages claim nothing.
+        let channel = |id: &str, url: &str| ExternalChannel {
+            platform: "soundcloud".to_owned(),
+            id: id.to_owned(),
+            url: url.to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            soundcloud_resolved_permalink(&channel("183", "https://soundcloud.com/artist"))
+                .as_deref(),
+            Some("artist")
+        );
+        assert_eq!(
+            soundcloud_resolved_permalink(&channel("183", "https://soundcloud.com/123")).as_deref(),
+            Some("@123")
+        );
+        assert_eq!(soundcloud_resolved_permalink(&channel("artist", "")), None);
+        assert_eq!(
+            soundcloud_resolved_permalink(&channel("183", "https://example.com/artist")),
+            None
+        );
+
+        // Series episodes load newest first: with the total
+        // known the first shown is the last episode, and without
+        // a covering total no number is invented.
+        assert_eq!(bilibili_episode_number(Some(12), 0, 5), Some(12));
+        assert_eq!(bilibili_episode_number(Some(12), 4, 5), Some(8));
+        assert_eq!(bilibili_episode_number(None, 0, 5), None);
+        assert_eq!(bilibili_episode_number(Some(3), 0, 5), None);
+        assert!(is_bilibili_series(&ExternalPlaylist {
+            platform: "bilibili".to_owned(),
+            id: "series:22".to_owned(),
+            ..Default::default()
+        }));
+        assert!(!is_bilibili_series(&ExternalPlaylist {
+            platform: "bilibili".to_owned(),
+            id: "season:22".to_owned(),
+            ..Default::default()
+        }));
+
+        // The Rumble label names the session while loading and
+        // on failure, and claims only a loaded page when ready.
+        assert!(rumble_session_label(&FeedStatus::Loading).contains("session"));
+        assert!(rumble_session_label(&FeedStatus::Error("boom".to_owned())).contains("session"));
+        assert_eq!(
+            rumble_session_label(&FeedStatus::Ready),
+            "Rumble page loaded."
+        );
     }
 }

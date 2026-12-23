@@ -31,6 +31,7 @@ mod invidious_route;
 pub mod native_media;
 pub mod parity_audit;
 mod po_token;
+mod rumble_session;
 mod soundcloud;
 mod tray;
 mod ytdlp;
@@ -3492,6 +3493,7 @@ pub fn run() {
             }
             app.manage(po_token::PoTokenState::new());
             app.manage(soundcloud::SoundCloudState::new());
+            app.manage(rumble_session::RumbleState::new());
             app.manage(AppState {
                 data_dir,
                 opened: Arc::new(Mutex::new(Vec::new())),
@@ -3640,7 +3642,10 @@ pub fn run() {
             tray::proxy_disable,
             tray::proxy_state,
             soundcloud::soundcloud_client_id,
+            soundcloud::soundcloud_resolve_permalink,
             bilibili_proxy::bilibili_fetch,
+            bilibili_proxy::bilibili_playlist,
+            rumble_session::rumble_fetch,
         ])
         .run(context)
         .expect("error while running OpenTubeX shell");

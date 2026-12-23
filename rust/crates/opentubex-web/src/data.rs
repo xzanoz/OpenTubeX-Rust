@@ -4158,14 +4158,16 @@ fn peertube_split(id: &str, media: bool) -> Option<(String, String)> {
     )
 }
 
-/// The requests that load one external target, in answer order
-/// for [`external_document`]. Media needs none: its page renders
-/// from the URL until the shell supplies playback. Shapes whose
-/// second request depends on the first answer (an Odysee channel
-/// named by reference, a SoundCloud channel named by permalink,
-/// a Bilibili series) answer an honest error instead of an empty
-/// page pretending to have loaded: this plan is one parallel
-/// round, like the other platforms here. SoundCloud's api-v2
+/// The first requests that load one external target, in answer
+/// order for [`external_document`]. Media needs none: its page
+/// renders from the URL until the shell supplies playback. A
+/// SoundCloud channel named by permalink and a Bilibili series
+/// name what their page needs only in their first answer, so
+/// this plan is that answer alone and
+/// [`external_followup_requests`] names the second round from
+/// it; an Odysee channel named by reference still answers an
+/// honest error instead of an empty page pretending to have
+/// loaded. SoundCloud's api-v2
 /// also requires the web app's `client_id`, which the JS scraper
 /// reads from its scripts before calling; the plan names the
 /// api-v2 addresses and the shell/transport must append that ID
@@ -4289,8 +4291,8 @@ pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRe
                     use opentubex_core::soundcloud_path as sc;
                     // `getChannelWithPage` in soundcloud.js: a user
                     // ID loads its page alongside the channel; a
-                    // permalink must resolve to that ID first,
-                    // which one parallel round cannot do.
+                    // permalink resolves first (`getChannel`), and
+                    // its page is the follow-up round.
                     let path = sc::channel_tab_path(tab, id)
                         .ok_or_else(|| format!("SoundCloud channels have no {tab} tab"))?;
                     match sc::channel_lookup(id) {
@@ -4302,12 +4304,15 @@ pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRe
                                 sc::PAGE_SIZE
                             )),
                         ]),
-                        sc::ChannelLookup::ByPermalink(_) => {
-                            Err("SoundCloud channels by permalink are not wired in this \
-                             build yet; the permalink must resolve to a user ID \
-                             before its tracks can load."
-                                .to_owned())
-                        }
+                        sc::ChannelLookup::ByPermalink(permalink) => Ok(vec![get(format!(
+                            "{}/resolve?url={}",
+                            sc::API_ORIGIN,
+                            percent_encode(&format!(
+                                "{}/{}",
+                                sc::WEB_URL,
+                                percent_encode(&permalink)
+                            ))
+                        ))]),
                         sc::ChannelLookup::Invalid => {
                             Err(format!("\"{id}\" is not a SoundCloud channel."))
                         }
@@ -4408,19 +4413,20 @@ pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRe
                 use opentubex_core::bilibili as bili;
                 // `getPlaylist` in bilibili.js: a collection lists
                 // its videos at once; a series names its channel
-                // only in its own answer, so its videos and the
-                // channel card are a dependent second round.
+                // only in its own answer (`loadSeries`), so its
+                // videos and the channel card are the follow-up
+                // round.
                 match bili::parse_playlist_id(id) {
                     Some((bili::PlaylistKind::Season, season_id)) => Ok(vec![get(bili::api_url(
                         bili::WEB_API_URL,
                         "/x/space/fav/season/list",
                         &[("season_id", season_id)],
                     ))]),
-                    Some((bili::PlaylistKind::Series, _)) => {
-                        Err("Bilibili series are not wired in this build yet; the \
-                         series must load before its videos can."
-                            .to_owned())
-                    }
+                    Some((bili::PlaylistKind::Series, series_id)) => Ok(vec![get(bili::api_url(
+                        bili::WEB_API_URL,
+                        "/x/series/series",
+                        &[("series_id", series_id)],
+                    ))]),
                     None => Err(format!("\"{id}\" is not a Bilibili playlist.")),
                 }
             }
@@ -4493,6 +4499,79 @@ pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRe
                 )])
             }
         }
+    }
+}
+
+/// The second round for the targets whose first answer names
+/// what their page needs, given that answer as `docs[0]`: a
+/// SoundCloud permalink's resolved user ID names its tab page
+/// (`getChannelPage` in soundcloud.js), and a Bilibili series'
+/// channel names its archives and card (`loadSeries` in
+/// bilibili.js, archives first, card second; the card is
+/// best-effort there, so its document may be `Value::Null`).
+/// Every other target loads in the first round and answers an
+/// empty vec. Append the follow-up answers after the first
+/// round's and hand the whole list to [`external_document`].
+/// A first answer that names no user or series is the same
+/// error that layer would give, never an empty page.
+pub fn external_followup_requests(
+    target: &ExternalTarget,
+    docs: &[Value],
+) -> Result<Vec<ExternalRequest>, String> {
+    let first = docs.first().cloned().unwrap_or(Value::Null);
+    match target {
+        ExternalTarget::Channel { platform, id, tab } if platform == "soundcloud" => {
+            use opentubex_core::soundcloud_path as sc;
+            if !matches!(sc::channel_lookup(id), sc::ChannelLookup::ByPermalink(_)) {
+                return Ok(Vec::new());
+            }
+            let tab = tab.as_deref().unwrap_or("tracks");
+            let channel = soundcloud_user(&first)
+                .ok_or_else(|| format!("SoundCloud returned no user \"{id}\"."))?;
+            let user_id = external_text(&channel, "id");
+            let path = sc::channel_tab_path(tab, &user_id)
+                .ok_or_else(|| format!("SoundCloud channels have no {tab} tab"))?;
+            Ok(vec![ExternalRequest::Get(format!(
+                "{}{path}?limit={}&linked_partitioning=1",
+                sc::API_ORIGIN,
+                sc::PAGE_SIZE
+            ))])
+        }
+        ExternalTarget::Playlist { platform, id } if platform == "bilibili" => {
+            use opentubex_core::bilibili as bili;
+            let Some((bili::PlaylistKind::Series, series_id)) = bili::parse_playlist_id(id) else {
+                return Ok(Vec::new());
+            };
+            let data = bilibili_data(&first)?
+                .ok_or_else(|| format!("Bilibili returned no playlist \"{id}\"."))?;
+            let channel_id = data
+                .get("meta")
+                .map(|meta| bilibili_mid(meta.get("mid")))
+                .unwrap_or_default();
+            if channel_id.is_empty() {
+                return Err(format!("Bilibili returned no playlist \"{id}\"."));
+            }
+            Ok(vec![
+                ExternalRequest::Get(bili::api_url(
+                    bili::WEB_API_URL,
+                    "/x/series/archives",
+                    &[
+                        ("mid", &channel_id),
+                        ("series_id", series_id),
+                        ("pn", "1"),
+                        ("ps", &bili::PAGE_SIZE.to_string()),
+                        ("sort", "desc"),
+                        ("only_normal", "true"),
+                    ],
+                )),
+                ExternalRequest::Get(bili::api_url(
+                    bili::WEB_API_URL,
+                    "/x/web-interface/card",
+                    &[("mid", &channel_id)],
+                )),
+            ])
+        }
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -6588,14 +6667,94 @@ pub fn external_document(
             }
             "bilibili" => {
                 use opentubex_core::bilibili as bili;
-                // `loadSeason` in bilibili.js.
                 let (kind, season_id) = bili::parse_playlist_id(id)
                     .ok_or_else(|| format!("\"{id}\" is not a Bilibili playlist."))?;
-                if kind != bili::PlaylistKind::Season {
-                    return Err("Bilibili series are not wired in this build yet; the \
-                         series must load before its videos can."
-                        .to_owned());
+                if kind == bili::PlaylistKind::Series {
+                    // `loadSeries` in bilibili.js: the series
+                    // answer, then its archives and the channel
+                    // card (best-effort; a failed card is no
+                    // author, not a failed page). A not-found
+                    // archives answer is an empty page there.
+                    let data = bilibili_data(&doc(0))?
+                        .ok_or_else(|| format!("Bilibili returned no playlist \"{id}\"."))?;
+                    let meta = data.get("meta").cloned().unwrap_or(Value::Null);
+                    let channel_id = bilibili_mid(meta.get("mid"));
+                    if channel_id.is_empty() {
+                        return Err(format!("Bilibili returned no playlist \"{id}\"."));
+                    }
+                    let card = bilibili_data(&doc(2))
+                        .ok()
+                        .flatten()
+                        .and_then(|data| data.get("card").cloned())
+                        .unwrap_or(Value::Null);
+                    let author = external_text(&card, "name");
+                    let author_avatar = bili::image_url(
+                        card.get("face").and_then(Value::as_str),
+                        bili::AVATAR_SIZE,
+                    );
+                    let archives = bilibili_data(&doc(1))?.unwrap_or(Value::Null);
+                    let entries: Vec<Value> = archives
+                        .get("archives")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let items: Vec<Value> = entries
+                        .iter()
+                        .filter_map(|entry| {
+                            bili::video_item(&bili::VideoFields {
+                                bvid: entry.get("bvid").and_then(Value::as_str),
+                                title: entry.get("title").and_then(Value::as_str),
+                                cover: entry.get("pic").and_then(Value::as_str),
+                                published: entry.get("pubdate").and_then(Value::as_f64),
+                                duration_text: entry.get("duration").and_then(Value::as_str),
+                                duration_number: entry.get("duration").and_then(Value::as_f64),
+                                views: entry
+                                    .get("stat")
+                                    .and_then(|stat| stat.get("view"))
+                                    .and_then(Value::as_f64),
+                                author: &author,
+                                channel_id: &channel_id,
+                                author_avatar: Some(&author_avatar),
+                            })
+                            .map(bilibili_video_value)
+                        })
+                        .collect();
+                    let playlist = ext_value(vec![
+                        ("platform", Value::String("bilibili".into())),
+                        ("id", Value::String(format!("series:{season_id}"))),
+                        (
+                            "url",
+                            Value::String(format!(
+                                "{}/{channel_id}/lists/{season_id}?type=series",
+                                bili::SPACE_URL
+                            )),
+                        ),
+                        ("title", Value::String(external_text(&meta, "name"))),
+                        ("author", Value::String(author)),
+                        ("channelId", Value::String(channel_id)),
+                        (
+                            "authorAvatar",
+                            if author_avatar.is_empty() {
+                                Value::Null
+                            } else {
+                                Value::String(author_avatar)
+                            },
+                        ),
+                        (
+                            "thumbnail",
+                            Value::String(bili::image_url(
+                                entries
+                                    .first()
+                                    .and_then(|entry| entry.get("pic"))
+                                    .and_then(Value::as_str),
+                                bili::THUMBNAIL_SIZE,
+                            )),
+                        ),
+                        ("itemCount", opt_count(external_count(&meta, "total"))),
+                    ]);
+                    return Ok(serde_json::json!({ "playlist": playlist, "items": items }));
                 }
+                // `loadSeason` in bilibili.js.
                 let data = bilibili_data(&doc(0))?
                     .ok_or_else(|| format!("Bilibili returned no playlist \"{id}\"."))?;
                 let info = data
@@ -9881,12 +10040,60 @@ mod tests {
             document["items"][0]["thumbnail"],
             "https://i1.sndcdn.com/avatars-183-t500x500.jpg"
         );
-        // A permalink must resolve first; a set resolves in one.
+        // A permalink resolves first, then its page loads by the
+        // resolved ID; a set resolves in one round.
         let target =
             parse_external_target("/external-channel?platform=soundcloud&id=artist").unwrap();
-        assert!(external_fetch_requests(&target)
+        assert_eq!(
+            external_fetch_requests(&target).unwrap(),
+            vec![ExternalRequest::Get(
+                "https://api-v2.soundcloud.com/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fartist"
+                    .into()
+            )]
+        );
+        assert_eq!(
+            external_followup_requests(&target, &[user.clone()]).unwrap(),
+            vec![ExternalRequest::Get(
+                "https://api-v2.soundcloud.com/users/183/tracks?limit=20&linked_partitioning=1"
+                    .into()
+            )]
+        );
+        let document = external_document(
+            &target,
+            &[user.clone(), json!({ "collection": [track(1, json!({}))] })],
+            0,
+        )
+        .unwrap();
+        assert_eq!(document["channel"]["id"], "183");
+        assert_eq!(document["items"][0]["id"], "1");
+        // A resolve that names no user, and an all-digit
+        // permalink on the playlists tab.
+        assert!(external_followup_requests(&target, &[Value::Null])
             .unwrap_err()
-            .contains("permalink"));
+            .contains("returned no user"));
+        let target =
+            parse_external_target("/external-channel?platform=soundcloud&id=%40123&tab=playlists")
+                .unwrap();
+        assert_eq!(
+            external_fetch_requests(&target).unwrap(),
+            vec![ExternalRequest::Get(
+                "https://api-v2.soundcloud.com/resolve?url=https%3A%2F%2Fsoundcloud.com%2F123"
+                    .into()
+            )]
+        );
+        assert_eq!(
+            external_followup_requests(&target, &[user.clone()]).unwrap(),
+            vec![ExternalRequest::Get(
+                "https://api-v2.soundcloud.com/users/183/playlists?limit=20&linked_partitioning=1"
+                    .into()
+            )]
+        );
+        // Targets that load in one round have no follow-up.
+        let target = parse_external_target("/external-channel?platform=soundcloud&id=183").unwrap();
+        assert_eq!(
+            external_followup_requests(&target, &[user]).unwrap(),
+            Vec::new()
+        );
         let target = parse_external_target(
             "/external-playlist?platform=soundcloud&id=artist%2Fsets%2Fnight-mix",
         )
@@ -10063,7 +10270,7 @@ mod tests {
         .unwrap_err()
         .contains("risk control"));
 
-        // Playlists tab and a collection; a series stays honest.
+        // Playlists tab, a collection, and a series.
         let target =
             parse_external_target("/external-channel?platform=bilibili&id=123456&tab=playlists")
                 .unwrap();
@@ -10108,11 +10315,75 @@ mod tests {
         .unwrap();
         assert_eq!(document["playlist"]["id"], "season:11");
         assert_eq!(document["items"][0]["viewCount"], 1.0);
+        // A series loads first, then its archives and the
+        // channel card it doesn't name.
         let target =
             parse_external_target("/external-playlist?platform=bilibili&id=series%3A22").unwrap();
-        assert!(external_fetch_requests(&target)
+        assert_eq!(
+            external_fetch_requests(&target).unwrap(),
+            vec![ExternalRequest::Get(
+                "https://api.bilibili.com/x/series/series?series_id=22".into()
+            )]
+        );
+        let series = json!({ "code": 0, "data": {
+            "meta": { "series_id": 22, "mid": 123456, "name": "Series", "total": 21 }
+        }});
+        assert_eq!(
+            external_followup_requests(&target, &[series.clone()]).unwrap(),
+            vec![
+                ExternalRequest::Get(
+                    "https://api.bilibili.com/x/series/archives?mid=123456&series_id=22&pn=1&ps=20&sort=desc&only_normal=true"
+                        .into()
+                ),
+                ExternalRequest::Get(
+                    "https://api.bilibili.com/x/web-interface/card?mid=123456".into()
+                ),
+            ]
+        );
+        let archives = json!({ "code": 0, "data": {
+            "page": { "num": 1, "size": 20, "total": 21 },
+            "archives": [{ "bvid": "BV1xx411cAAA", "title": "Video",
+                           "pic": "https://i0.hdslb.com/bfs/archive/0.jpg",
+                           "pubdate": 1700000000, "duration": 5,
+                           "stat": { "view": 3 } }]
+        }});
+        let card = json!({ "code": 0, "data": { "card": {
+            "name": "Example User", "face": "https://i0.hdslb.com/bfs/face/a.jpg"
+        }}});
+        let document =
+            external_document(&target, &[series.clone(), archives.clone(), card], 0).unwrap();
+        assert_eq!(document["playlist"]["id"], "series:22");
+        assert_eq!(
+            document["playlist"]["url"],
+            "https://space.bilibili.com/123456/lists/22?type=series"
+        );
+        assert_eq!(document["playlist"]["title"], "Series");
+        assert_eq!(document["playlist"]["author"], "Example User");
+        assert_eq!(document["playlist"]["channelId"], "123456");
+        assert_eq!(
+            document["playlist"]["authorAvatar"],
+            "https://i0.hdslb.com/bfs/face/a.jpg@176w_176h_1c.webp"
+        );
+        assert_eq!(
+            document["playlist"]["thumbnail"],
+            "https://i0.hdslb.com/bfs/archive/0.jpg@480w_270h_1c.webp"
+        );
+        assert_eq!(document["playlist"]["itemCount"], 21.0);
+        assert_eq!(document["items"][0]["id"], "BV1xx411cAAA");
+        assert_eq!(document["items"][0]["author"], "Example User");
+        assert_eq!(document["items"][0]["viewCount"], 3.0);
+        // A failed card is no author, not a failed page; a
+        // series that doesn't exist is an error naming it.
+        let document = external_document(&target, &[series, archives, Value::Null], 0).unwrap();
+        assert_eq!(document["playlist"]["author"], "");
+        assert!(document["playlist"].get("authorAvatar").is_none());
+        let gone = json!({ "code": 147002, "message": "Gone" });
+        assert!(external_followup_requests(&target, &[gone.clone()])
             .unwrap_err()
-            .contains("series"));
+            .contains("returned no playlist"));
+        assert!(external_document(&target, &[gone], 0)
+            .unwrap_err()
+            .contains("returned no playlist"));
     }
 
     #[test]
