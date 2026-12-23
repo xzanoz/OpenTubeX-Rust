@@ -356,10 +356,11 @@ fn with_inner<T>(app: &tauri::AppHandle, fallback: T, f: impl FnOnce(&mut TrayIn
     let Some(state) = app.try_state::<TrayState>() else {
         return fallback;
     };
-    match state.inner.lock() {
+    let result = match state.inner.lock() {
         Ok(mut inner) => f(&mut inner),
         Err(_) => fallback,
-    }
+    };
+    result
 }
 
 /// Applies a preference update and the tray visibility that
@@ -545,7 +546,7 @@ pub fn attach_window(app: &tauri::AppHandle, window: &WebviewWindow) {
     let handle = app.clone();
     let label = window.label().to_string();
     window.on_window_event(move |event| match event {
-        WindowEvent::CloseRequested { api } => {
+        WindowEvent::CloseRequested { api, .. } => {
             let hide = with_inner(&handle, false, |inner| {
                 inner.preferences.should_hide_on_close(
                     inner.refreshing_in_background,
