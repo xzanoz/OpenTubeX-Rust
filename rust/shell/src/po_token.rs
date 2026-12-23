@@ -2142,10 +2142,13 @@ mod tests {
         let injected = script.lines().next().expect("injection line");
         assert_eq!(
             injected,
-            "window.OpenTubeXHost=Object.freeze({bgutilsUrls:Object.freeze(\
-             {\"botguard\":\"tauri://localhost/bgutils/botguard.js\",\
-             \"utils\":\"tauri://localhost/bgutils/utils.js\",\
-             \"webpo\":\"tauri://localhost/bgutils/webpo.js\"})});"
+            format!(
+                "window.OpenTubeXHost=Object.freeze({{bgutilsUrls:Object.freeze(\
+                 {{\"botguard\":\"{}\",\"utils\":\"{}\",\"webpo\":\"{}\"}})}});",
+                default_bgutils_url("botguard"),
+                default_bgutils_url("utils"),
+                default_bgutils_url("webpo"),
+            )
         );
         assert!(!injected.contains("esm.sh"), "{injected}");
         assert!(!injected.contains("https://"), "{injected}");
