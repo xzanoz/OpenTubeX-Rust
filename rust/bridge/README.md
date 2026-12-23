@@ -123,9 +123,16 @@ map to the youtubei.js session options (`lang`, `location`,
 `enable_safety_mode`, `client_type`, `generate_session_locally`,
 `fetch`, `retrieve_player`); `poToken` maps to
 `SessionOptions.po_token`. `evalShim` replaces `Platform.shim.eval`
-(local.js installs its player-script evaluator there); omit it to use
-youtubei.js's default, and a library without `Platform.shim` rejects
-it as invalid.
+(local.js installs its player-script evaluator there). It is required
+for deciphering: youtubei.js 18's default evaluator throws "must
+provide your own JavaScript evaluator". The native evaluator is
+`data => new Function(data.output)()` — youtubei.js appends a
+top-level `return process(n, sp, s)` to the extracted player script,
+so evaluating it as a function body returns the `{ sig, n }` result.
+The same function works in Node and in the browser; in the browser it
+needs a CSP allowing eval, so run it in the isolated webview.
+`youtubei-harness.mjs` passes it explicitly. A library without
+`Platform.shim` rejects `evalShim` as invalid.
 
 PO tokens: `poTokenHook` is `async (videoId, { context }) => token`.
 Without it, a `poTokenHook`, `getPoToken` or `mintPoToken` function on
@@ -175,9 +182,10 @@ arguments (`extractor/invalid-argument`) and wrap failures as
 
 `player-bridge.test.mjs` covers this surface against mock youtubei.js
 and shaka-player libraries plus a fake media element
-(`node --test rust/bridge/player-bridge.test.mjs`, 15 tests). It does
-not exercise the real libraries or YouTube; that still needs a live
-check with the shipped builds before the bridge is relied on in the app.
+(`node --test rust/bridge/player-bridge.test.mjs`, 18 tests). The real
+youtubei.js/bgutils-js builds were exercised anonymously in Node on
+2026-12-23; see "Node harness live result" below. Browser playback
+with the shipped builds is still unproven.
 
 Not in the bridge: parsing/normalizing any Innertube payload, feed and
 comment shaping, watch-page scraping policy, client fallback policy
@@ -265,7 +273,63 @@ CDN outages. `createExtractor` may still succeed in those cases because
 the session is generated locally (`generate_session_locally`), with the
 failure surfacing only at the search. Judge the run by the error text
 the page prints, and record the outcome here or in the migration notes
-once it has actually been run; until then the real library is unproven.
+once it has actually been run. The Node run below proves the extractor
+against the real library; it says nothing about this browser page,
+CORS from the app origin, or Shaka playback.
+
+## Node harness live result (`youtubei-harness.mjs`, 2026-12-23)
+
+Run anonymously on the VM with Zan's approval that day: no account, no
+cookies, public video `jNQXAC9IVRw` ("Me at the zoo"), the pinned
+youtubei.js 18.3.0 / bgutils-js 4.0.3 builds loaded from a scratch
+install. What actually happened:
+
+- Extractor without player: basic info returned, title "Me at the zoo".
+- Extractor with player (`evalShim` native evaluator): playability
+  `OK`, 14 adaptive formats, **0 formats with a URL**, and a
+  `serverAbrStreamingUrl` present. Search also returned a page.
+- PO-token mint (`--po`, no jsdom): the public watch page yielded the
+  attestation and `ytcfg` (the attestation needs bgutils-js
+  `parseLooseJSON`; it is a loose JS object literal, not JSON), then
+  minting failed with "Could not get integrity token" against the
+  harness's minimal window stub (`windowStub: true` in the summary).
+
+Read that result narrowly. The extractor, player retrieval, decipher
+evaluator, and search work against the real library. Direct format
+URLs do not come back for this video without a PO token: 0 URLs after
+the decipher pass plus a server-ABR streaming URL is consistent with
+YouTube answering SABR-only, where adaptive formats carry neither
+`url` nor `signature_cipher`. The harness now also counts
+`signature_cipher` in the raw streaming data
+(`formatsWithSignatureCipher`) so the next run can confirm that
+directly instead of inferring it. The mint failure proves only that a
+stub window fingerprint is refused an integrity token; it does not
+prove the bridge mint path is broken, and it does not prove it works.
+jsdom was not installed for this run because it has not been
+security-scanned yet; do not install it unscanned to chase this.
+
+Next steps, in order:
+
+1. Mint where a real window exists: the isolated Tauri webview with no
+   user data, mirroring `src/main/poTokenGenerator.js` and
+   `src/botGuardScript.js`. A Node `--jsdom` run is the cheaper check,
+   but only after jsdom passes the repo security scan.
+2. Feed the minted token back through `poToken` / `poTokenHook`
+   (youtubei.js 18.3.0 takes it as `SessionOptions.po_token` and per
+   call as `getBasicInfo` `po_token`; `streaming_data` exposes it as
+   `server_abr_streaming_url` — checked in `LuanRT/YouTube.js` source
+   via Context7) and rerun the harness. Success is
+   `formatsWithUrl > 0`, or an attested SABR session; either is a
+   result, neither is assumed.
+3. For playback, wire `serverAbrStreamingUrl` plus the PO token into
+   the SABR path the app already has (`SabrManifestParser` /
+   `SabrSchemePlugin` feeding Shaka; Rust-side SABR HTTP and format-id
+   logic already exists) instead of expecting direct format URLs.
+   Auto quality stays unavailable on SABR streams, as in the current
+   app.
+4. Keep the browser gate above for the web build: Node success does
+   not cover CORS, the eval CSP the decipher evaluator needs, or
+   Shaka playback.
 
 ## What must not enter the bridge
 

@@ -34,12 +34,22 @@
 //! settings, about, and downloads screens itself, so `RedirectRoot`
 //! shows Settings and `#/about` / `#/downloads` are kept as their
 //! own destinations before parsing. Downloads reads the shell's
-//! `ytDlpDownloads` map from the settings carrier; its bulk and row
-//! actions stay disabled until the shell supplies the native
-//! download engine. The watch screen shows the cast menu when the
-//! `castProtocols` setting enables a protocol; receiver discovery
-//! and sessions are likewise shell work, so its choices stay
-//! disabled until the shell supplies them.
+//! `ytDlpDownloads` map from the settings carrier; cancel/stop,
+//! pause, resume, and file removal go to the shell's
+//! `download_cancel`/`download_pause`/`download_resume`/
+//! `download_remove` commands when running in Tauri, clearing a
+//! row edits the carrier list, and retry/queue actions have no
+//! shell command yet and say so instead of pretending. Watch
+//! fetches DeArrow branding and SponsorBlock segments from the
+//! app (see `sponsor_fetch`) and merges them into the watch info
+//! the player starts with. The watch screen shows the cast menu
+//! when the `castProtocols` setting enables a protocol; DLNA
+//! discovery and sessions use the shell's `cast_discover`,
+//! `cast_start`, and `cast_stop` commands, and Google Cast/FCast
+//! say they are unavailable in this shell. Watch also mounts the
+//! JS player bridge into `#player-bridge` (see
+//! `mount_player_bridge`); commands sent before the player attaches
+//! queue and flush in order.
 
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -50,16 +60,21 @@ use crate::data::comments_first_page_url;
 use crate::data::merge_route_documents;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::data::route_api_urls;
+#[cfg(target_arch = "wasm32")]
+use crate::data::{
+    branding_response, dearrow_branding_request, segments_response, sponsor_segments_request,
+};
 use crate::data::{
     channel_search_url, comments_next_page_url, continuation_from_document, invidious_instance,
     merge_page_items, next_page_url, page_items, paged_route_url, parse_route, AppData, Route,
 };
 use crate::screens::extra::{
     cast_protocols, channel_search_results_from_value, community_page_from_value, date_key,
-    downloads_from_value, normalize_hashtag, normalize_timestamp_notes, stats_from_value,
-    videos_from_value, About, AboutInfo, CastMenu, CastProtocolState, ChannelCommunity,
-    ChannelSearchPanel, ChannelSearchResult, Download, Downloads, Hashtag, HashtagInfo, Popular,
-    Post, PostInfo, PostStatus, RemovedVideos, Stats, TimestampNotes, Trending,
+    downloads_from_value, normalize_hashtag, normalize_timestamp_notes, select_dlna_source,
+    stats_from_value, videos_from_value, About, AboutInfo, CastFormat, CastMenu, CastOption,
+    CastProtocolState, ChannelCommunity, ChannelSearchPanel, ChannelSearchResult, Download,
+    Downloads, Hashtag, HashtagInfo, Popular, Post, PostInfo, PostStatus, RemovedVideos, Stats,
+    TimestampNotes, Trending,
 };
 use crate::screens::home::{FeedStatus, Home, Subscriptions};
 use crate::screens::library::{History, SubscribedChannels, UserPlaylists};
@@ -262,6 +277,625 @@ fn cast_states_from_data(data: &AppData) -> Vec<CastProtocolState> {
         options: Vec::new(),
     })
     .collect()
+}
+
+/// The shell command a download row action maps to, when the Tauri
+/// shell has one (`download_cancel`/`download_pause`/
+/// `download_resume`/`download_remove`); retry and queue moves
+/// have no shell command yet, so they return `None` and the
+/// caller says so.
+fn download_shell_command(action: &str, id: i64) -> Option<(&'static str, Value)> {
+    match action {
+        "cancel" | "stop" if id > 0 => Some(("download_cancel", json!({ "id": id }))),
+        "pause" if id > 0 => Some(("download_pause", json!({ "id": id }))),
+        "resume" if id > 0 => Some(("download_resume", json!({ "id": id }))),
+        "remove-file" if id > 0 => {
+            Some(("download_remove", json!({ "id": id, "deleteFile": true })))
+        }
+        _ => None,
+    }
+}
+
+/// List-only download actions applied to the `ytDlpDownloads`
+/// carrier (map keyed by id, or array of rows): `clear` removes the
+/// row, `cancelled` marks it after the shell confirms the cancel,
+/// and `clear-failed` drops failed/canceled/skipped/missing rows.
+/// Returns whether anything changed. File deletion is not here:
+/// that is the shell's `download_remove`.
+fn apply_download_list_action(data: &mut AppData, id: i64, action: &str) -> bool {
+    let Some(carrier) = data.settings.get_mut("ytDlpDownloads") else {
+        return false;
+    };
+    let row_id = |key: &str, row: &Value| {
+        row.get("id")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| key.parse().unwrap_or(0))
+    };
+    let clearable = |row: &Value| {
+        matches!(
+            row.get("status").and_then(Value::as_str),
+            Some("failed" | "cancelled" | "skipped")
+        ) || (row.get("status").and_then(Value::as_str) == Some("completed")
+            && row.get("availability").and_then(Value::as_str) == Some("missing"))
+    };
+    match carrier {
+        Value::Object(map) => match action {
+            "clear" => {
+                let before = map.len();
+                map.retain(|key, row| row_id(key, row) != id);
+                map.len() != before
+            }
+            status @ ("cancelled" | "paused" | "downloading") => match map
+                .iter_mut()
+                .find(|(key, row)| row_id(key, row) == id)
+                .map(|(_, row)| row)
+            {
+                Some(Value::Object(row)) => {
+                    row.insert("status".to_owned(), json!(status));
+                    true
+                }
+                _ => false,
+            },
+            "clear-failed" => {
+                let before = map.len();
+                map.retain(|_, row| !clearable(row));
+                map.len() != before
+            }
+            _ => false,
+        },
+        Value::Array(rows) => match action {
+            "clear" => {
+                let before = rows.len();
+                rows.retain(|row| row_id("", row) != id);
+                rows.len() != before
+            }
+            status @ ("cancelled" | "paused" | "downloading") => {
+                match rows.iter_mut().find(|row| row_id("", row) == id) {
+                    Some(Value::Object(row)) => {
+                        row.insert("status".to_owned(), json!(status));
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            "clear-failed" => {
+                let before = rows.len();
+                rows.retain(|row| !clearable(row));
+                rows.len() != before
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Cast menu options from the shell's `cast_discover` reply
+/// (`[{id, name, address}]`); rows without an id cannot be chosen
+/// and are dropped, a missing name falls back to the id.
+fn cast_options_from_discover(reply: &Value) -> Vec<CastOption> {
+    reply
+        .as_array()
+        .map(|devices| {
+            devices
+                .iter()
+                .filter_map(|device| {
+                    let id = device.get("id").and_then(Value::as_str)?;
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let name = device
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(id);
+                    Some(CastOption {
+                        label: name.to_owned(),
+                        value: id.to_owned(),
+                        disabled: false,
+                        active: false,
+                        divider: false,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The DLNA media URL for a watch document: the tallest complete
+/// MP4 from `formatStreams` (adaptive formats need separate audio,
+/// which the shell cannot mux yet). `None` means nothing castable,
+/// and the caller says so instead of starting a doomed session.
+fn cast_media_url(doc: &Value) -> Option<String> {
+    let formats: Vec<CastFormat> = doc
+        .get("formatStreams")
+        .and_then(Value::as_array)
+        .map(|streams| {
+            streams
+                .iter()
+                .filter_map(|stream| {
+                    let url = stream.get("url").and_then(Value::as_str)?;
+                    let mime_type = stream
+                        .get("type")
+                        .or_else(|| stream.get("mimeType"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let height = stream
+                        .get("height")
+                        .and_then(Value::as_i64)
+                        .or_else(|| {
+                            stream
+                                .get("qualityLabel")
+                                .or_else(|| stream.get("quality"))
+                                .and_then(Value::as_str)
+                                .and_then(|label| label.split('p').next())
+                                .and_then(|height| height.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    Some(CastFormat {
+                        mime_type,
+                        url: url.to_owned(),
+                        height,
+                        requires_separate_audio: false,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    select_dlna_source(&formats).map(|source| source.url)
+}
+
+/// DeArrow correction and SponsorBlock segments fetched for one
+/// watch page, merged into its `WatchInfo` (document-supplied
+/// values win; these only fill gaps).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SponsorData {
+    correction: Option<crate::player::Correction>,
+    segments: Vec<crate::player::SponsorSegment>,
+}
+
+type SponsorCache = RwSignal<Option<(String, SponsorData)>>;
+
+/// SponsorBlock categories to ask for: the player's
+/// `SPONSORBLOCK_CATEGORIES`, minus any whose
+/// `sponsorBlock<Category>.skip` setting is `doNothing` (the JS
+/// `sponsorSkips` seek-bar rule). A missing setting means the
+/// shell did not merge defaults, so the category stays in.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn sponsor_categories(data: &AppData) -> Vec<&'static str> {
+    [
+        ("sponsor", "sponsorBlockSponsor"),
+        ("selfpromo", "sponsorBlockSelfPromo"),
+        ("interaction", "sponsorBlockInteraction"),
+        ("intro", "sponsorBlockIntro"),
+        ("outro", "sponsorBlockOutro"),
+        ("preview", "sponsorBlockRecap"),
+        ("hook", "sponsorBlockHook"),
+        ("music_offtopic", "sponsorBlockMusicOffTopic"),
+        ("filler", "sponsorBlockFiller"),
+        ("poi_highlight", "sponsorBlockHighlight"),
+    ]
+    .into_iter()
+    .filter(|(_, key)| {
+        data.setting(key)
+            .and_then(|value| value.get("skip"))
+            .and_then(Value::as_str)
+            != Some("doNothing")
+    })
+    .map(|(category, _)| category)
+    .collect()
+}
+
+/// The DeArrow/SponsorBlock data for a watch page, starting the
+/// fetch on first sight of the video (in parallel with the route
+/// fetch, so it usually lands before the document renders).
+/// Reading the cache subscribes the caller, so a late answer
+/// re-renders the watch page with the merged data, like the
+/// comments fetch. Settings gate every request through
+/// `crate::data`; with all toggles off nothing is fetched. A
+/// failed request leaves that half empty for this video (the JS
+/// logs and moves on) instead of erroring the watch page.
+fn sponsor_fetch(cache: SponsorCache, video_id: &str, snapshot: &AppData) -> SponsorData {
+    let key = format!(
+        "{video_id}|{}|{}|{}",
+        snapshot.setting_bool("useSponsorBlock", false),
+        snapshot.setting_bool("useDeArrowTitles", false),
+        snapshot.setting_bool("useDeArrowThumbnails", false),
+    );
+    if let Some((cached_key, data)) = cache.get() {
+        if cached_key == key {
+            return data;
+        }
+    }
+    cache.set(Some((key.clone(), SponsorData::default())));
+    #[cfg(target_arch = "wasm32")]
+    start_sponsor_fetch(cache, key, video_id.to_owned(), snapshot.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (cache, key);
+    SponsorData::default()
+}
+
+/// WASM side of [`sponsor_fetch`]: digest the video id with
+/// WebCrypto (`getVideoHash`), build the requests `crate::data`
+/// allows, fetch both as text, and merge each parsed answer into
+/// the cache entry while it is still this video's.
+#[cfg(target_arch = "wasm32")]
+fn start_sponsor_fetch(cache: SponsorCache, key: String, video_id: String, snapshot: AppData) {
+    use leptos::web_sys::js_sys::Uint8Array;
+    use wasm_bindgen::JsValue;
+
+    let Some(window) = leptos::web_sys::window().map(JsValue::from) else {
+        return;
+    };
+    let digest = promise::get(&window, "crypto")
+        .and_then(|crypto| promise::get(&crypto, "subtle"))
+        .and_then(|subtle| {
+            let bytes = Uint8Array::from(video_id.as_bytes());
+            promise::call(
+                &subtle,
+                "digest",
+                &[JsValue::from_str("SHA-256"), JsValue::from(bytes)],
+            )
+            .ok()
+        });
+    let Some(digest) = digest else {
+        return;
+    };
+    promise::then(
+        &digest,
+        Box::new(move |buffer| {
+            let prefix = crate::player::hash_prefix(&Uint8Array::new(&buffer).to_vec());
+            if let Some(request) = dearrow_branding_request(&snapshot, &prefix) {
+                let (cache, key, video_id) = (cache, key.clone(), video_id.clone());
+                fetch_body(
+                    request.url,
+                    "text",
+                    None,
+                    Box::new(move |result| {
+                        let Ok((status, body)) = result else { return };
+                        let Some(body) = body.as_string() else { return };
+                        if let Ok(correction) = branding_response(status as u16, &body, &video_id) {
+                            cache.update(|cached| {
+                                if let Some((cached_key, data)) = cached {
+                                    if *cached_key == key {
+                                        data.correction = Some(correction);
+                                    }
+                                }
+                            });
+                        }
+                    }),
+                );
+            }
+            let categories = sponsor_categories(&snapshot);
+            if let Some(request) = sponsor_segments_request(&snapshot, &prefix, &categories, &[]) {
+                fetch_body(
+                    request.url,
+                    "text",
+                    None,
+                    Box::new(move |result| {
+                        let Ok((status, body)) = result else { return };
+                        let Some(body) = body.as_string() else { return };
+                        // fetch_body does not carry statusText; the
+                        // plain-text reason in the body is the
+                        // message that matters.
+                        if let Ok(segments) = segments_response(status as u16, "", &body, &video_id)
+                        {
+                            cache.update(|cached| {
+                                if let Some((cached_key, data)) = cached {
+                                    if *cached_key == key {
+                                        data.segments = segments;
+                                    }
+                                }
+                            });
+                        }
+                    }),
+                );
+            }
+            JsValue::UNDEFINED
+        }),
+        Box::new(|_| {}),
+    );
+}
+
+/// One Tauri shell command (`window.__TAURI__.core.invoke`, camelCase
+/// argument keys per Tauri's command macro). On the plain web there
+/// is no shell, so the reply is an honest error, never a fake ok.
+#[cfg(target_arch = "wasm32")]
+fn invoke_shell(command: &'static str, args: Value, done: Box<dyn FnOnce(Result<Value, String>)>) {
+    use wasm_bindgen::JsValue;
+    let Some(core) = tauri_core() else {
+        done(Err(
+            "This needs the Tauri shell; the web build has no native \
+             download or cast engine."
+                .to_owned(),
+        ));
+        return;
+    };
+    let promise = leptos::web_sys::js_sys::JSON::parse(&args.to_string())
+        .map_err(|error| promise::error_text(&error))
+        .and_then(|args| promise::call(&core, "invoke", &[JsValue::from_str(command), args]));
+    match promise {
+        Ok(promise) => {
+            let done = promise::share(done);
+            let done_ok = done.clone();
+            promise::then(
+                &promise,
+                Box::new(move |value| {
+                    promise::finish(&done_ok, promise::to_json(&value));
+                    JsValue::UNDEFINED
+                }),
+                Box::new(move |error| {
+                    promise::finish(&done, Err(promise::error_text(&error)));
+                }),
+            );
+        }
+        Err(message) => done(Err(message)),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn invoke_shell(
+    _command: &'static str,
+    _args: Value,
+    done: Box<dyn FnOnce(Result<Value, String>)>,
+) {
+    done(Err(
+        "This needs the Tauri shell; the web build has no native \
+         download or cast engine."
+            .to_owned(),
+    ));
+}
+
+/// Mounts the JS player bridge for one watch page: loads
+/// `player-bridge.js` beside the page when `window.OpenTubeXBridge`
+/// is absent, puts a `<video>` in `#player-bridge`, creates the
+/// Shaka player through the bridge, and attaches it so
+/// `window.OpenTubeXBridge.send` routes to it. Commands and the
+/// event handler registered before the player attaches queue in
+/// `bridge_mount` and flush in order, so the load WatchShell
+/// dispatches right after this callback is not lost. The Shaka
+/// library URL is `window.OpenTubeXShakaUrl` when the shell/dist
+/// supplies one, else `./shaka-player.js`; when that file is not
+/// bundled yet the container says the player is unavailable with
+/// the bridge's error instead of showing a dead black box.
+fn mount_player_bridge(video_id: String) {
+    #[cfg(target_arch = "wasm32")]
+    bridge_mount::mount(video_id);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = video_id;
+}
+
+fn player_bridge_callback() -> Callback<String> {
+    Callback::new(mount_player_bridge)
+}
+
+/// WASM side of [`mount_player_bridge`]; see its doc. All DOM and
+/// bridge access goes through `Reflect`, like the rest of this file,
+/// because the `web-sys` features for `Document` are not enabled.
+#[cfg(target_arch = "wasm32")]
+mod bridge_mount {
+    use super::promise;
+    use leptos::web_sys::js_sys::{Function, Object, Reflect};
+    use std::cell::{Cell, RefCell};
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::{JsCast, JsValue};
+
+    thread_local! {
+        /// Bridge commands sent before the player attached.
+        static QUEUE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        /// Event handler registered against the stub bridge.
+        static HANDLER: RefCell<Option<JsValue>> = const { RefCell::new(None) };
+        /// The attached player handle, destroyed on the next mount.
+        static PLAYER: RefCell<Option<JsValue>> = const { RefCell::new(None) };
+        static MOUNTING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn window() -> Option<JsValue> {
+        leptos::web_sys::window().map(JsValue::from)
+    }
+
+    fn container(window: &JsValue) -> Option<JsValue> {
+        let document = promise::get(window, "document")?;
+        promise::call(
+            &document,
+            "getElementById",
+            &[JsValue::from_str("player-bridge")],
+        )
+        .ok()
+    }
+
+    fn set_status(window: &JsValue, message: &str) {
+        if let Some(container) = container(window) {
+            let _ = Reflect::set(
+                &container,
+                &JsValue::from_str("textContent"),
+                &JsValue::from_str(message),
+            );
+        }
+    }
+
+    fn queue_send() -> JsValue {
+        Closure::wrap(Box::new(|json: String| {
+            QUEUE.with(|queue| queue.borrow_mut().push(json));
+        }) as Box<dyn FnMut(String)>)
+        .into_js_value()
+    }
+
+    pub fn mount(video_id: String) {
+        let Some(window) = window() else { return };
+        if let Some(bridge) = promise::get(&window, "OpenTubeXBridge")
+            .filter(|bridge| promise::get(bridge, "createPlayer").is_some())
+        {
+            start_player(window, bridge, video_id);
+            return;
+        }
+        if MOUNTING.with(Cell::get) {
+            return;
+        }
+        MOUNTING.with(|mounting| mounting.set(true));
+        // Stub so WatchShell's send/onEvent registrations land
+        // somewhere until the real module replaces it.
+        let stub = Object::new();
+        let _ = Reflect::set(&stub, &JsValue::from_str("send"), &queue_send());
+        let on_event = Closure::wrap(Box::new(|handler: JsValue| {
+            HANDLER.with(|slot| *slot.borrow_mut() = Some(handler));
+        }) as Box<dyn FnMut(JsValue)>)
+        .into_js_value();
+        let _ = Reflect::set(&stub, &JsValue::from_str("onEvent"), &on_event);
+        let _ = Reflect::set(
+            &window,
+            &JsValue::from_str("OpenTubeXBridge"),
+            &JsValue::from(stub),
+        );
+        // Dynamic import of the bridge module beside the page; the
+        // module installs `window.OpenTubeXBridge` itself.
+        let importer = promise::get(&window, "Function")
+            .and_then(|ctor| ctor.dyn_into::<Function>().ok())
+            .and_then(|ctor| {
+                ctor.call2(
+                    &window,
+                    &JsValue::from_str("url"),
+                    &JsValue::from_str("return import(url)"),
+                )
+                .ok()
+            })
+            .and_then(|importer| importer.dyn_into::<Function>().ok())
+            .and_then(|importer| {
+                importer
+                    .call1(&window, &JsValue::from_str("./player-bridge.js"))
+                    .ok()
+            });
+        let Some(imported) = importer else {
+            MOUNTING.with(|mounting| mounting.set(false));
+            set_status(&window, "Player bridge could not be loaded.");
+            return;
+        };
+        let window_ok = window.clone();
+        promise::then(
+            &imported,
+            Box::new(move |_module| {
+                MOUNTING.with(|mounting| mounting.set(false));
+                match promise::get(&window_ok, "OpenTubeXBridge")
+                    .filter(|bridge| promise::get(bridge, "createPlayer").is_some())
+                {
+                    Some(bridge) => {
+                        if let Some(handler) = HANDLER.with(|slot| slot.borrow_mut().take()) {
+                            let _ = promise::call(&bridge, "onEvent", &[handler]);
+                        }
+                        start_player(window_ok, bridge, video_id);
+                    }
+                    None => set_status(&window_ok, "Player bridge could not be loaded."),
+                }
+                JsValue::UNDEFINED
+            }),
+            Box::new(move |error| {
+                MOUNTING.with(|mounting| mounting.set(false));
+                QUEUE.with(|queue| queue.borrow_mut().clear());
+                set_status(
+                    &window,
+                    &format!(
+                        "Player bridge could not be loaded: {}",
+                        promise::error_text(&error)
+                    ),
+                );
+            }),
+        );
+    }
+
+    fn start_player(window: JsValue, bridge: JsValue, video_id: String) {
+        let Some(container) = container(&window) else {
+            return;
+        };
+        if let Some(previous) = PLAYER.with(|slot| slot.borrow_mut().take()) {
+            let _ = promise::call(&previous, "destroy", &[]);
+        }
+        let Some(document) = promise::get(&window, "document") else {
+            return;
+        };
+        let Ok(video) = promise::call(&document, "createElement", &[JsValue::from_str("video")])
+        else {
+            return;
+        };
+        let _ = Reflect::set(&video, &JsValue::from_str("controls"), &JsValue::TRUE);
+        let _ = Reflect::set(
+            &video,
+            &JsValue::from_str("className"),
+            &JsValue::from_str("player-video"),
+        );
+        let _ = promise::call(&container, "replaceChildren", &[video.clone()]);
+        let _ = Reflect::set(
+            &container,
+            &JsValue::from_str("data-video-id"),
+            &JsValue::from_str(&video_id),
+        );
+        // Queue sends until the player attaches, then restore the
+        // bridge's own send and flush in order.
+        let original_send = promise::get(&bridge, "send");
+        let _ = Reflect::set(&bridge, &JsValue::from_str("send"), &queue_send());
+        let shaka_url = promise::get(&window, "OpenTubeXShakaUrl")
+            .and_then(|url| url.as_string())
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| "./shaka-player.js".to_owned());
+        let bridge_events = bridge.clone();
+        let on_event = Closure::wrap(Box::new(move |kind: JsValue, detail: JsValue| {
+            let _ = promise::call(&bridge_events, "emitEvent", &[kind, detail]);
+        }) as Box<dyn FnMut(JsValue, JsValue)>)
+        .into_js_value();
+        let options = Object::new();
+        let _ = Reflect::set(
+            &options,
+            &JsValue::from_str("shakaUrl"),
+            &JsValue::from_str(&shaka_url),
+        );
+        let _ = Reflect::set(&options, &JsValue::from_str("video"), &video);
+        let _ = Reflect::set(&options, &JsValue::from_str("onEvent"), &on_event);
+        let created = promise::call(&bridge, "createPlayer", &[JsValue::from(options)]);
+        let restore: std::rc::Rc<dyn Fn() -> Option<JsValue>> = {
+            let bridge = bridge.clone();
+            std::rc::Rc::new(move || {
+                if let Some(send) = &original_send {
+                    let _ = Reflect::set(&bridge, &JsValue::from_str("send"), send);
+                }
+                original_send.clone()
+            })
+        };
+        match created {
+            Ok(created) => {
+                let restore_ok = restore.clone();
+                let bridge_ok = bridge.clone();
+                promise::then(
+                    &created,
+                    Box::new(move |player| {
+                        let _ = promise::call(&bridge_ok, "attachPlayer", &[player.clone()]);
+                        PLAYER.with(|slot| *slot.borrow_mut() = Some(player));
+                        if let Some(send) = restore_ok() {
+                            if let Ok(send) = send.dyn_into::<Function>() {
+                                for json in
+                                    QUEUE.with(|queue| std::mem::take(&mut *queue.borrow_mut()))
+                                {
+                                    let _ = send.call1(&bridge_ok, &JsValue::from_str(&json));
+                                }
+                            }
+                        }
+                        JsValue::UNDEFINED
+                    }),
+                    Box::new(move |error| {
+                        restore();
+                        QUEUE.with(|queue| queue.borrow_mut().clear());
+                        set_status(
+                            &window,
+                            &format!("Player unavailable: {}", promise::error_text(&error)),
+                        );
+                    }),
+                );
+            }
+            Err(message) => {
+                restore();
+                QUEUE.with(|queue| queue.borrow_mut().clear());
+                set_status(&window, &format!("Player unavailable: {message}"));
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1665,12 +2299,14 @@ fn channel_tab_content(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_destination(
     destination: Destination,
     data: RwSignal<AppData>,
     navigate: Callback<Destination>,
     fetch_cache: RouteFetchCache,
     comments_cache: RouteFetchCache,
+    sponsor_cache: SponsorCache,
     channel_search_cache: ChannelSearchCache,
     invidious_instances: RwSignal<InvidiousInstancesState>,
 ) -> AnyView {
@@ -1684,10 +2320,106 @@ fn render_destination(
             }/>
         }
         .into_any(),
-        Destination::Downloads => view! {
-            <Downloads downloads=downloads_from_data(&snapshot) now_ms=now_ms()/>
+        Destination::Downloads => {
+            let downloads = downloads_from_data(&snapshot);
+            let notice = RwSignal::new(String::new());
+            let rows = downloads.clone();
+            let on_action = Callback::new(move |(id, action): (i64, String)| {
+                match action.as_str() {
+                    // Playing a finished download is just its watch
+                    // page; the file itself stays the shell's.
+                    "play" => match rows
+                        .iter()
+                        .find(|download| download.id == id)
+                        .map(|download| download.video_id.clone())
+                        .filter(|video_id| !video_id.is_empty())
+                    {
+                        Some(video_id) => go.run(Route::Watch { id: video_id }),
+                        None => notice.set("This download has no video to open.".to_owned()),
+                    },
+                    "clear" => {
+                        let mut changed = false;
+                        data.update(|data| {
+                            changed = apply_download_list_action(data, id, "clear");
+                        });
+                        notice.set(if changed {
+                            "Removed from the list.".to_owned()
+                        } else {
+                            "That download is no longer in the list.".to_owned()
+                        });
+                    }
+                    _ => match download_shell_command(&action, id) {
+                        Some((command, args)) => {
+                            notice.set("Asking the shell…".to_owned());
+                            invoke_shell(
+                                command,
+                                args,
+                                Box::new(move |reply| match reply {
+                                    // download_cancel replies bool; pause/
+                                    // resume/remove reply a snapshot object.
+                                    Ok(Value::Bool(false)) => notice.set(
+                                        "The shell has no running download with \
+                                         that id."
+                                            .to_owned(),
+                                    ),
+                                    Ok(_) => {
+                                        let status = match action.as_str() {
+                                            "pause" => "paused",
+                                            "resume" => "downloading",
+                                            "remove-file" => "clear",
+                                            _ => "cancelled",
+                                        };
+                                        data.update(|data| {
+                                            apply_download_list_action(data, id, status);
+                                        });
+                                        notice.set("Done.".to_owned());
+                                    }
+                                    Err(message) => notice.set(message),
+                                }),
+                            );
+                        }
+                        // Retry/move/log/queue/open: no shell
+                        // command yet.
+                        None => {
+                            notice.set(format!("\"{action}\" is not available in this shell yet."))
+                        }
+                    },
+                }
+            });
+            let on_bulk = Callback::new(move |action: String| {
+                if action == "clear-failed" {
+                    let mut changed = false;
+                    data.update(|data| {
+                        changed = apply_download_list_action(data, 0, "clear-failed");
+                    });
+                    notice.set(if changed {
+                        "Cleared failed, canceled, skipped, and missing \
+                         downloads."
+                            .to_owned()
+                    } else {
+                        "Nothing to clear.".to_owned()
+                    });
+                } else {
+                    notice.set(format!("\"{action}\" is not available in this shell yet."));
+                }
+            });
+            view! {
+                <div>
+                    {move || {
+                        let notice = notice.get();
+                        (!notice.is_empty())
+                            .then(|| view! { <p role="status">{notice}</p> })
+                    }}
+                    <Downloads
+                        downloads=downloads
+                        now_ms=now_ms()
+                        on_bulk=on_bulk
+                        on_action=on_action
+                    />
+                </div>
+            }
+            .into_any()
         }
-        .into_any(),
         Destination::Unknown(hash) => view! {
             <section class="unsupported">
                 <h2>"Unsupported page"</h2>
@@ -2120,13 +2852,20 @@ fn render_destination(
             }
             Route::Watch { id } => {
                 let route = Route::Watch { id: id.clone() };
+                let sponsor = sponsor_fetch(sponsor_cache, &id, &snapshot);
                 match route_fetch(fetch_cache, &route, &snapshot) {
                     FetchState::Loading => view! {
                         <div>
                             {loading_note("video")}
                             <WatchShell
-                                info=WatchInfo { video_id: id, ..Default::default() }
+                                info=WatchInfo {
+                                    video_id: id,
+                                    segments: sponsor.segments.clone(),
+                                    correction: sponsor.correction.clone(),
+                                    ..Default::default()
+                                }
                                 queue=Vec::new()
+                                on_player_bridge=player_bridge_callback()
                             />
                         </div>
                     }
@@ -2136,8 +2875,14 @@ fn render_destination(
                             {error_note(&message)}
                             {retry_view(fetch_cache)}
                             <WatchShell
-                                info=WatchInfo { video_id: id, ..Default::default() }
+                                info=WatchInfo {
+                                    video_id: id,
+                                    segments: sponsor.segments.clone(),
+                                    correction: sponsor.correction.clone(),
+                                    ..Default::default()
+                                }
                                 queue=Vec::new()
+                                on_player_bridge=player_bridge_callback()
                             />
                         </div>
                     }
@@ -2146,6 +2891,12 @@ fn render_destination(
                         let mut info = WatchInfo::from_value(&page.doc);
                         if info.video_id.is_empty() {
                             info.video_id = id.clone();
+                        }
+                        if info.correction.is_none() {
+                            info.correction = sponsor.correction.clone();
+                        }
+                        if info.segments.is_empty() {
+                            info.segments = sponsor.segments.clone();
                         }
                         let queue: Vec<VideoRow> = page
                             .doc
@@ -2204,19 +2955,162 @@ fn render_destination(
                                 .into_any()
                             }
                         };
-                        let cast_states = cast_states_from_data(&snapshot);
+                        let cast_states = RwSignal::new(cast_states_from_data(&snapshot));
+                        let cast_error = RwSignal::new(String::new());
+                        let cast_doc = page.doc.clone();
+                        let cast_title = info.title.clone();
+                        // DLNA is the only protocol the Tauri shell
+                        // implements (`cast_discover`/`cast_start`/
+                        // `cast_stop`); Google Cast and FCast say so.
+                        // Choosing the active device again stops it.
+                        let on_cast_choose =
+                            Callback::new(move |(protocol, value): (String, String)| {
+                                let set_dlna = |update: &dyn Fn(&mut CastProtocolState)| {
+                                    cast_states.update(|states| {
+                                        if let Some(state) = states
+                                            .iter_mut()
+                                            .find(|state| state.protocol.id() == "dlna")
+                                        {
+                                            update(state);
+                                        }
+                                    });
+                                };
+                                if protocol != "dlna" {
+                                    cast_error.set(format!(
+                                        "{protocol} casting is not available in \
+                                         this shell yet."
+                                    ));
+                                    return;
+                                }
+                                if value == "refresh" {
+                                    set_dlna(&|state| state.loading = true);
+                                    cast_error.set(String::new());
+                                    invoke_shell(
+                                        "cast_discover",
+                                        json!({}),
+                                        Box::new(move |reply| {
+                                            let options = match &reply {
+                                                Ok(reply) => cast_options_from_discover(reply),
+                                                Err(_) => Vec::new(),
+                                            };
+                                            let empty = options.is_empty();
+                                            cast_states.update(|states| {
+                                                if let Some(state) = states
+                                                    .iter_mut()
+                                                    .find(|state| state.protocol.id() == "dlna")
+                                                {
+                                                    state.loading = false;
+                                                    if reply.is_ok() {
+                                                        state.options = options;
+                                                    }
+                                                }
+                                            });
+                                            cast_error.set(match reply {
+                                                Ok(_) if empty => {
+                                                    "No DLNA devices found.".to_owned()
+                                                }
+                                                Ok(_) => String::new(),
+                                                Err(message) => message,
+                                            });
+                                        }),
+                                    );
+                                    return;
+                                }
+                                let active = cast_states.with_untracked(|states| {
+                                    states.iter().any(|state| {
+                                        state.protocol.id() == "dlna"
+                                            && state.casting
+                                            && state.options.iter().any(|option| {
+                                                option.active && option.value == value
+                                            })
+                                    })
+                                });
+                                if active {
+                                    invoke_shell(
+                                        "cast_stop",
+                                        json!({}),
+                                        Box::new(move |reply| match reply {
+                                            Ok(_) => {
+                                                cast_states.update(|states| {
+                                                    if let Some(state) = states
+                                                        .iter_mut()
+                                                        .find(|state| state.protocol.id() == "dlna")
+                                                    {
+                                                        state.casting = false;
+                                                        state.busy = false;
+                                                        for option in &mut state.options {
+                                                            option.active = false;
+                                                        }
+                                                    }
+                                                });
+                                                cast_error.set(String::new());
+                                            }
+                                            Err(message) => cast_error.set(message),
+                                        }),
+                                    );
+                                    return;
+                                }
+                                let Some(media_url) = cast_media_url(&cast_doc) else {
+                                    cast_error.set(
+                                        "No complete MP4 stream to cast for \
+                                         this video."
+                                            .to_owned(),
+                                    );
+                                    return;
+                                };
+                                set_dlna(&|state| state.busy = true);
+                                cast_error.set(String::new());
+                                invoke_shell(
+                                    "cast_start",
+                                    json!({
+                                        "deviceId": value.clone(),
+                                        "mediaUrl": media_url,
+                                        "title": cast_title.clone(),
+                                    }),
+                                    Box::new(move |reply| {
+                                        cast_states.update(|states| {
+                                            if let Some(state) = states
+                                                .iter_mut()
+                                                .find(|state| state.protocol.id() == "dlna")
+                                            {
+                                                state.busy = false;
+                                                if reply.is_ok() {
+                                                    state.casting = true;
+                                                    for option in &mut state.options {
+                                                        option.active = option.value == value;
+                                                    }
+                                                }
+                                            }
+                                        });
+                                        cast_error.set(match reply {
+                                            Ok(_) => String::new(),
+                                            Err(message) => message,
+                                        });
+                                    }),
+                                );
+                            });
                         view! {
                             <div>
                                 <WatchShell
                                     info=info
                                     queue=queue
+                                    on_player_bridge=player_bridge_callback()
                                     on_queue_open=Callback::new(move |item: VideoRow| {
                                         go.run(Route::Watch { id: item.video_id });
                                     })
                                 />
-                                {(!cast_states.is_empty()).then(|| {
-                                    view! { <CastMenu states=cast_states/> }
-                                })}
+                                {move || {
+                                    let states = cast_states.get();
+                                    (!states.is_empty()).then(|| {
+                                        view! {
+                                            <CastMenu
+                                                states=states
+                                                error=cast_error.get()
+                                                on_choose=on_cast_choose
+                                            />
+                                        }
+                                    })
+                                }}
                                 <section class="comments">
                                     <h3>
                                         {crate::i18n::tr("Comments.Comments", "Comments")}
@@ -2364,6 +3258,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     let destination = RwSignal::new(initial);
     let fetch_cache: RouteFetchCache = RwSignal::new(None);
     let comments_cache: RouteFetchCache = RwSignal::new(None);
+    let sponsor_cache: SponsorCache = RwSignal::new(None);
     let channel_search_cache: ChannelSearchCache = RwSignal::new(None);
     let invidious_instances = RwSignal::new(InvidiousInstancesState::Idle);
 
@@ -2426,6 +3321,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         navigate,
                         fetch_cache,
                         comments_cache,
+                        sponsor_cache,
                         channel_search_cache,
                         invidious_instances,
                     )
@@ -2562,6 +3458,122 @@ mod tests {
         assert!(states
             .iter()
             .all(|state| !state.is_active() && !state.loading && state.options.is_empty()));
+    }
+
+    #[test]
+    fn download_actions_map_to_shell_or_list_only() {
+        assert_eq!(
+            download_shell_command("cancel", 7),
+            Some(("download_cancel", json!({ "id": 7 })))
+        );
+        assert_eq!(
+            download_shell_command("stop", 7).map(|(command, _)| command),
+            Some("download_cancel")
+        );
+        assert_eq!(
+            download_shell_command("pause", 7).map(|(command, _)| command),
+            Some("download_pause")
+        );
+        assert_eq!(
+            download_shell_command("resume", 7).map(|(command, _)| command),
+            Some("download_resume")
+        );
+        assert_eq!(
+            download_shell_command("remove-file", 7),
+            Some(("download_remove", json!({ "id": 7, "deleteFile": true })))
+        );
+        for action in ["retry", "clear", "log"] {
+            assert_eq!(download_shell_command(action, 7), None, "{action}");
+        }
+        assert_eq!(download_shell_command("cancel", 0), None);
+
+        let mut data = AppData::default();
+        data.settings.insert(
+            "ytDlpDownloads".to_owned(),
+            json!({
+                "1": { "title": "Live", "status": "downloading" },
+                "2": { "title": "Done", "status": "completed" },
+                "3": { "title": "Bad", "status": "failed" }
+            }),
+        );
+        assert!(apply_download_list_action(&mut data, 1, "cancelled"));
+        assert_eq!(
+            downloads_from_data(&data)
+                .iter()
+                .find(|download| download.id == 1)
+                .map(|download| download.status.as_str()),
+            Some("cancelled")
+        );
+        assert!(apply_download_list_action(&mut data, 0, "clear-failed"));
+        assert_eq!(
+            downloads_from_data(&data)
+                .iter()
+                .map(|download| download.id)
+                .collect::<Vec<_>>(),
+            [2]
+        );
+        assert!(apply_download_list_action(&mut data, 2, "clear"));
+        assert!(downloads_from_data(&data).is_empty());
+        assert!(!apply_download_list_action(&mut data, 2, "clear"));
+        assert!(!apply_download_list_action(&mut data, 2, "pause"));
+    }
+
+    #[test]
+    fn cast_discover_and_media_url_parse() {
+        let options = cast_options_from_discover(&json!([
+            { "id": "tv-1", "name": "Living Room", "address": "192.0.2.1" },
+            { "id": "tv-2" },
+            { "name": "No id" },
+            { "id": "", "name": "Empty" }
+        ]));
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| (option.label.as_str(), option.value.as_str()))
+                .collect::<Vec<_>>(),
+            [("Living Room", "tv-1"), ("tv-2", "tv-2")]
+        );
+        assert!(cast_options_from_discover(&json!({})).is_empty());
+
+        let doc = json!({
+            "formatStreams": [
+                { "url": "https://example.com/360.mp4", "type": "video/mp4",
+                  "qualityLabel": "360p" },
+                { "url": "https://example.com/720.webm", "type": "video/webm",
+                  "qualityLabel": "720p" },
+                { "url": "https://example.com/720.mp4", "type": "video/mp4; codecs=\"avc1\"",
+                  "qualityLabel": "720p" }
+            ],
+            "adaptiveFormats": [
+                { "url": "https://example.com/1080.mp4", "type": "video/mp4",
+                  "qualityLabel": "1080p" }
+            ]
+        });
+        assert_eq!(
+            cast_media_url(&doc).as_deref(),
+            Some("https://example.com/720.mp4"),
+            "tallest complete MP4, adaptive excluded"
+        );
+        assert_eq!(cast_media_url(&json!({})), None);
+    }
+
+    #[test]
+    fn sponsor_categories_skip_do_nothing() {
+        let mut data = AppData::default();
+        assert_eq!(sponsor_categories(&data).len(), 10);
+        data.settings.insert(
+            "sponsorBlockIntro".to_owned(),
+            json!({ "color": "Cyan", "skip": "doNothing" }),
+        );
+        data.settings.insert(
+            "sponsorBlockSponsor".to_owned(),
+            json!({ "color": "Green", "skip": "autoSkip" }),
+        );
+        let categories = sponsor_categories(&data);
+        assert_eq!(categories.len(), 9);
+        assert!(categories.contains(&"sponsor"));
+        assert!(!categories.contains(&"intro"));
+        assert!(categories.contains(&"poi_highlight"));
     }
 
     #[test]

@@ -32,6 +32,7 @@ struct AppState {
     downloads: Arc<Mutex<Vec<Arc<DownloadJob>>>>,
     next_download_id: AtomicU64,
     cast_devices: Arc<Mutex<HashMap<String, DlnaDevice>>>,
+    selected_cast_device: Arc<Mutex<Option<String>>>,
     active_cast: Arc<Mutex<Option<CastSlot>>>,
 }
 
@@ -51,7 +52,8 @@ enum CastSlot {
 
 /// One native download. The worker thread updates the atomics and
 /// the locked fields; `download_list` snapshots them for the
-/// renderer. Status is `active`, `done`, `error`, or `cancelled`.
+/// renderer. Status is `active`, `paused`, `done`, `error`, or
+/// `cancelled`.
 struct DownloadJob {
     id: u64,
     url: String,
@@ -62,6 +64,7 @@ struct DownloadJob {
     bytes: AtomicU64,
     total: Mutex<Option<u64>>,
     cancel: AtomicBool,
+    pause: AtomicBool,
 }
 
 impl DownloadJob {
@@ -78,8 +81,16 @@ impl DownloadJob {
         })
     }
 
+    /// Paused counts as active: the worker thread, socket, and
+    /// partial file are all still held.
     fn is_active(&self) -> bool {
-        self.status.lock().is_ok_and(|status| *status == "active")
+        self.status
+            .lock()
+            .is_ok_and(|status| *status == "active" || *status == "paused")
+    }
+
+    fn status(&self) -> String {
+        self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
 }
 
@@ -342,6 +353,7 @@ fn download_start(
         bytes: AtomicU64::new(0),
         total: Mutex::new(None),
         cancel: AtomicBool::new(false),
+        pause: AtomicBool::new(false),
     });
     {
         let mut downloads = state.downloads.lock().map_err(|e| e.to_string())?;
@@ -365,6 +377,15 @@ fn download_start(
     std::thread::spawn(move || {
         let progress_job = Arc::clone(&worker);
         let mut progress = move |bytes: u64, total: Option<u64>| {
+            // Pausing blocks here, between chunks: the socket is
+            // not read, so TCP backpressure holds the sender and
+            // the partial file stays as-is until resume. Cancel
+            // breaks the wait; the stream loop then reports it.
+            while progress_job.pause.load(Ordering::Relaxed)
+                && !progress_job.cancel.load(Ordering::Relaxed)
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
             progress_job.bytes.store(bytes, Ordering::Relaxed);
             if let Ok(mut slot) = progress_job.total.lock() {
                 *slot = total;
@@ -388,6 +409,7 @@ fn download_start(
             Err(error) if error == "cancelled" => ("cancelled", None),
             Err(error) => ("error", Some(error)),
         };
+        worker.pause.store(false, Ordering::Relaxed);
         if let Ok(mut slot) = worker.error.lock() {
             *slot = error;
         }
@@ -413,10 +435,99 @@ fn download_cancel(state: tauri::State<'_, AppState>, id: u64) -> Result<bool, S
     match downloads.iter().find(|job| job.id == id && job.is_active()) {
         Some(job) => {
             job.cancel.store(true, Ordering::Relaxed);
+            // Wake a paused worker blocked in the progress hook so
+            // the cancel lands now, not on the next chunk.
+            job.pause.store(false, Ordering::Relaxed);
             Ok(true)
         }
         None => Ok(false),
     }
+}
+
+fn find_download(state: &AppState, id: u64) -> Result<Arc<DownloadJob>, String> {
+    if id == 0 {
+        return Err("download id must be a positive integer".to_string());
+    }
+    let downloads = state.downloads.lock().map_err(|e| e.to_string())?;
+    downloads
+        .iter()
+        .find(|job| job.id == id)
+        .cloned()
+        .ok_or_else(|| format!("unknown download id {id}"))
+}
+
+/// Pauses an active download between chunks; the partial file and
+/// connection are held, so `download_resume` continues the same
+/// transfer. Unknown ids and downloads that are not active are
+/// errors, never pretend successes. Returns the job snapshot.
+#[tauri::command]
+fn download_pause(state: tauri::State<'_, AppState>, id: u64) -> Result<Value, String> {
+    let job = find_download(&state, id)?;
+    let mut status = job.status.lock().map_err(|e| e.to_string())?;
+    if *status != "active" {
+        return Err(format!("cannot pause a download with status {status}"));
+    }
+    job.pause.store(true, Ordering::Relaxed);
+    *status = "paused".to_string();
+    drop(status);
+    Ok(job.snapshot())
+}
+
+/// Resumes a paused download. Unknown ids and downloads that are
+/// not paused are errors. Returns the job snapshot.
+#[tauri::command]
+fn download_resume(state: tauri::State<'_, AppState>, id: u64) -> Result<Value, String> {
+    let job = find_download(&state, id)?;
+    let mut status = job.status.lock().map_err(|e| e.to_string())?;
+    if *status != "paused" {
+        return Err(format!("cannot resume a download with status {status}"));
+    }
+    *status = "active".to_string();
+    job.pause.store(false, Ordering::Relaxed);
+    drop(status);
+    Ok(job.snapshot())
+}
+
+/// Removes a finished, failed, or cancelled download from the
+/// remembered list and returns its last snapshot. An active or
+/// paused download must be cancelled first. The downloaded file
+/// is kept unless `delete_file` is true; a cancelled or failed
+/// download has no file, so deleting is already satisfied and
+/// the entry is still removed (the renderer always sends
+/// `deleteFile: true`).
+#[tauri::command]
+fn download_remove(
+    state: tauri::State<'_, AppState>,
+    id: u64,
+    delete_file: Option<bool>,
+) -> Result<Value, String> {
+    if id == 0 {
+        return Err("download id must be a positive integer".to_string());
+    }
+    let mut downloads = state.downloads.lock().map_err(|e| e.to_string())?;
+    let index = downloads
+        .iter()
+        .position(|job| job.id == id)
+        .ok_or_else(|| format!("unknown download id {id}"))?;
+    let job = Arc::clone(&downloads[index]);
+    if job.is_active() {
+        return Err(format!(
+            "cannot remove a download with status {}; cancel it first",
+            job.status()
+        ));
+    }
+    if delete_file.unwrap_or(false) {
+        let path = job.path.lock().map_err(|e| e.to_string())?.clone();
+        if let Some(path) = path {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("cannot delete {path}: {error}")),
+            }
+        }
+    }
+    downloads.remove(index);
+    Ok(job.snapshot())
 }
 
 /// Discovers DLNA MediaRenderer devices on the local network (SSDP,
@@ -426,6 +537,7 @@ fn download_cancel(state: tauri::State<'_, AppState>, id: u64) -> Result<bool, S
 #[tauri::command]
 async fn cast_discover(state: tauri::State<'_, AppState>) -> Result<Vec<Value>, String> {
     let cast_devices = Arc::clone(&state.cast_devices);
+    let selected_cast_device = Arc::clone(&state.selected_cast_device);
     let active_cast = Arc::clone(&state.active_cast);
     let devices = tauri::async_runtime::spawn_blocking(discover_dlna_devices)
         .await
@@ -464,6 +576,13 @@ async fn cast_discover(state: tauri::State<'_, AppState>) -> Result<Vec<Value>, 
         .collect();
     if let Some(device) = active_device {
         known.insert(device.id.clone(), device);
+    }
+    // A selection that vanished this round is cleared, so a later
+    // cast_start cannot aim at a device that is gone.
+    if let Ok(mut selected) = selected_cast_device.lock() {
+        if selected.as_ref().is_some_and(|id| !known.contains_key(id)) {
+            *selected = None;
+        }
     }
     Ok(list)
 }
@@ -525,8 +644,48 @@ fn discover_dlna_devices() -> Result<Vec<DlnaDevice>, String> {
     Ok(devices)
 }
 
-/// Starts casting `media_url` to a device found by `cast_discover`.
-/// An unknown device is an error, never a pretend success. The media
+/// Selects a discovered device as the cast target, or clears the
+/// selection when `device_id` is `null`. An empty id or a device
+/// `cast_discover` has not seen is an error. Returns
+/// `{deviceId, deviceName}`, both `null` after clearing. A later
+/// `cast_start` with an empty `device_id` uses this selection.
+#[tauri::command]
+fn cast_select_device(
+    state: tauri::State<'_, AppState>,
+    device_id: Option<String>,
+) -> Result<Value, String> {
+    let Some(device_id) = device_id else {
+        *state
+            .selected_cast_device
+            .lock()
+            .map_err(|e| e.to_string())? = None;
+        return Ok(serde_json::json!({"deviceId": null, "deviceName": null}));
+    };
+    let device_id = device_id.trim().to_string();
+    if device_id.is_empty() {
+        return Err("device_id must not be empty; pass null to clear the selection".to_string());
+    }
+    let device = {
+        let known = state.cast_devices.lock().map_err(|e| e.to_string())?;
+        known.get(&device_id).cloned().ok_or_else(|| {
+            "casting device is not discovered or no longer connected; \
+             run cast_discover first"
+                .to_string()
+        })?
+    };
+    *state
+        .selected_cast_device
+        .lock()
+        .map_err(|e| e.to_string())? = Some(device.id.clone());
+    Ok(serde_json::json!({
+        "deviceId": device.id,
+        "deviceName": device.name,
+    }))
+}
+
+/// Starts casting `media_url` to a device found by `cast_discover`,
+/// or to the `cast_select_device` selection when `device_id` is
+/// empty. An unknown device is an error, never a pretend success. The media
 /// is served to the device through the local proxy in `native_media`
 /// (token path, device address only, GET/HEAD/Range forwarded to
 /// `media_url`); there is no audio mux in the Tauri shell yet. A
@@ -544,6 +703,21 @@ async fn cast_start(
     if title.chars().count() > 500 {
         return Err("title is too long".to_string());
     }
+    let device_id = device_id.trim().to_string();
+    let device_id = if device_id.is_empty() {
+        state
+            .selected_cast_device
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone()
+            .ok_or_else(|| {
+                "no casting device selected; run cast_discover and \
+                 cast_select_device first, or pass a device_id"
+                    .to_string()
+            })?
+    } else {
+        device_id
+    };
     let device = {
         let known = cast_devices.lock().map_err(|e| e.to_string())?;
         known.get(&device_id).cloned().ok_or_else(|| {
@@ -703,6 +877,7 @@ fn main() {
                 downloads: Arc::new(Mutex::new(Vec::new())),
                 next_download_id: AtomicU64::new(0),
                 cast_devices: Arc::new(Mutex::new(HashMap::new())),
+                selected_cast_device: Arc::new(Mutex::new(None)),
                 active_cast: Arc::new(Mutex::new(None)),
             });
             Ok(())
@@ -715,7 +890,11 @@ fn main() {
             download_start,
             download_list,
             download_cancel,
+            download_pause,
+            download_resume,
+            download_remove,
             cast_discover,
+            cast_select_device,
             cast_start,
             cast_stop
         ])

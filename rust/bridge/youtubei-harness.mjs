@@ -16,12 +16,20 @@
 //
 // Without the env vars it tries the bare specifiers 'youtubei.js' /
 // 'bgutils-js' (works if run from a dir whose node_modules has them).
+// youtubei.js 18 ships no decipher evaluator (its default
+// Platform.shim.eval throws "must provide your own JavaScript
+// evaluator"), so the with-player step passes the native evaluator
+// below explicitly via the bridge's evalShim option; the same function
+// is the browser evaluator (there it needs a CSP allowing eval, e.g.
+// the isolated webview, since it runs the extracted player script).
 // --po additionally fetches the public watch page, extracts the
 // attestation data, and attempts bridge mintPoToken. Minting needs a
-// window (isolated webview in the app); in Node pass --jsdom with jsdom
-// resolvable (JSDOM_PATH or bare 'jsdom') to stand one up, exactly as
-// bgutils-js's own Node example does. Without it the mint step records
-// the bridge's po-token/mint-failed "needs a window" rejection.
+// real window (isolated webview in the app); in Node pass --jsdom with
+// jsdom resolvable (JSDOM_PATH or bare 'jsdom') to stand one up,
+// exactly as bgutils-js's own Node example does. Without it the mint
+// step runs against a minimal window stub (windowStub: true in the
+// summary) and records however far BotGuard gets; a stub fingerprint
+// is expected to be refused an integrity token.
 //
 // Output is one JSON summary. Tokens and streaming URLs are never
 // printed in full, only lengths/counts. Exit 0 means the harness ran
@@ -52,6 +60,7 @@ function errView(error) {
   const text = chain.map(c => c.message).join(' ')
   return {
     ok: false,
+    ...(error.windowStub != null ? { windowStub: error.windowStub } : {}),
     errors: chain,
     botCheckSuspected: /sign in to confirm|not a bot|LOGIN_REQUIRED|bot/i.test(text)
   }
@@ -117,17 +126,44 @@ await step('extractor-no-player', async () => {
   }
 })
 
+// Native decipher evaluator for Platform.shim.eval: youtubei.js hands
+// over the extracted player script (data.output) with a top-level
+// `return process(n, sp, s)` appended, so evaluating it as a function
+// body yields the { sig, n } result Player.decipher expects. Identical
+// in Node and in the browser; no interpreter dependency either way.
+let evalCalls = 0
+const evalShim = data => {
+  evalCalls++
+  // eslint-disable-next-line no-new-func
+  return new Function(data.output)()
+}
+
 await step('extractor-with-player', async () => {
-  const extractor = await createExtractor({ library: youtubei.mod, withPlayer: true })
+  const extractor = await createExtractor({ library: youtubei.mod, withPlayer: true, evalShim })
   const info = await extractor.getBasicInfo(videoId)
   const all = [...info.formats, ...info.adaptiveFormats]
   return {
+    evalShim: 'native-function',
+    evalCalls,
     signatureTimestamp: extractor.getSignatureTimestamp() ?? null,
     playability: info.playabilityStatus?.status ?? null,
+    playabilityReason: info.playabilityStatus?.reason ?? null,
     formats: info.formats.length,
     adaptiveFormats: info.adaptiveFormats.length,
     formatsWithUrl: all.filter(f => f.url).length,
-    dashManifestUrlLength: info.dashManifestUrl?.length ?? 0
+    // Ciphered formats the bridge could not (or did not) decipher
+    // would still carry signature_cipher in the raw streaming data;
+    // 0 urls + 0 ciphers + a server-ABR URL below is SABR-only.
+    formatsWithSignatureCipher: [
+      ...(info.streamingData?.formats ?? []),
+      ...(info.streamingData?.adaptive_formats ?? [])
+    ].filter(f => f.signature_cipher).length,
+    dashManifestUrlLength: info.dashManifestUrl?.length ?? 0,
+    hlsManifestUrlLength: info.hlsManifestUrl?.length ?? 0,
+    // Without a PO token YouTube may answer SABR-only: adaptive
+    // formats with neither url nor signature_cipher, and only this
+    // server-ABR streaming URL (deciphered above via evalShim).
+    serverAbrStreamingUrlLength: info.streamingData?.server_abr_streaming_url?.length ?? 0
   }
 })
 
@@ -145,15 +181,20 @@ if (flags.has('--po')) {
     const subUrl = name => bgDir
       ? pathToFileURL(join(bgDir, 'dist', 'exports', `${name}.js`)).href
       : `bgutils-js/${name}`
+    const { parseLooseJSON } = await import(subUrl('utils'))
 
     // Public watch page, anonymous: attestation + yt config, the same
     // inputs the Electron main process scraped (src/botGuardScript.js).
+    // Extraction mirrors getHTMLPage in src/renderer/helpers/api/local.js:
+    // ytcfg is JSON, but the ytAtN attestation is a loose JS object
+    // literal (single quotes, \x escapes), so it needs bgutils-js's
+    // parseLooseJSON; JSON.parse on it fails at position 1.
     const res = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
       headers: { 'accept-language': 'en-US,en;q=0.9' }
     })
     const html = await res.text()
     const attestation = html.match(/window\.ytAtN\(\s*({[\s\S]*?})\s*\)/)?.[1]
-    const ytConfig = html.match(/ytcfg\.set\(\s*({[\s\S]*?})\s*\)\s*;/)?.[1]
+    const ytConfig = html.match(/ytcfg\.set\(({.+?})\);/s)?.[1]
     if (!res.ok || !attestation || !ytConfig) {
       throw new Error(
         `watch page HTTP ${res.status}, attestation ${attestation ? 'found' : 'missing'}, ` +
@@ -177,14 +218,43 @@ if (flags.has('--po')) {
       }
     }
 
-    const token = await mintPoToken({
-      bgutilsUrls: { botguard: subUrl('botguard'), utils: subUrl('utils'), webpo: subUrl('webpo') },
-      videoId,
-      context,
-      initialAttestationData: JSON.parse(attestation),
-      ytConfig: JSON.parse(ytConfig)
-    })
-    return { tokenLength: token.length, validForSecs: poTokenValidForSecs() }
+    // No jsdom: stand up the smallest window the bridge and the
+    // BotGuard interpreter will run against, so the mint attempt
+    // itself is exercised end to end. This is not a browser
+    // fingerprint and GenerateIT is expected to refuse it; the
+    // summary says windowStub so the failure is read that way.
+    const windowStub = typeof globalThis.window === 'undefined'
+    if (windowStub) {
+      globalThis.window = globalThis
+      globalThis.self ??= globalThis
+      globalThis.location ??= new URL('https://www.youtube.com/')
+      globalThis.document ??= {
+        cookie: '',
+        referrer: '',
+        location: globalThis.location,
+        documentElement: {},
+        body: {},
+        head: {},
+        createElement: () => ({ style: {}, getContext: () => null }),
+        addEventListener() {},
+        querySelector: () => null,
+        getElementsByTagName: () => []
+      }
+    }
+
+    try {
+      const token = await mintPoToken({
+        bgutilsUrls: { botguard: subUrl('botguard'), utils: subUrl('utils'), webpo: subUrl('webpo') },
+        videoId,
+        context,
+        initialAttestationData: parseLooseJSON(attestation),
+        ytConfig: JSON.parse(ytConfig)
+      })
+      return { windowStub, tokenLength: token.length, validForSecs: poTokenValidForSecs() }
+    } catch (error) {
+      error.windowStub = windowStub
+      throw error
+    }
   })
 }
 

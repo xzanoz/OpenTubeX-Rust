@@ -13,7 +13,7 @@
 use leptos::prelude::*;
 use serde_json::Value;
 
-use crate::i18n::{tr, tr_count, tr_format};
+use crate::i18n::{tr, tr_count, tr_format, ACTIVE_LOCALES};
 
 // ---------------------------------------------------------------- helpers
 
@@ -131,27 +131,57 @@ impl SettingDef {
     /// `options` is `[{value, label}]` or plain strings. The value is
     /// coerced to the kind, so a stale stored value cannot break the row.
     pub fn from_value(doc: &Value) -> Self {
-        let options: Vec<(String, String)> = doc
-            .get("options")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|item| match item.as_str() {
-                        Some(value) => (value.to_owned(), value.to_owned()),
-                        None => (text(item, "value"), text(item, "label")),
-                    })
-                    .filter(|(value, _)| !value.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Option values keep their JSON spelling as the DOM string:
+        // Vue selects carry numbers and booleans as well as strings,
+        // and an empty-string option (`thumbnailType`, ...) is a
+        // real choice, not a missing one. Duplicates drop out.
+        let mut options: Vec<(String, String)> = Vec::new();
+        if let Some(items) = doc.get("options").and_then(Value::as_array) {
+            for item in items {
+                let (value, label) = match item {
+                    Value::Object(_) => {
+                        let value = item
+                            .get("value")
+                            .and_then(option_value_string)
+                            .unwrap_or_default();
+                        let label = text(item, "label");
+                        (value.clone(), if label.is_empty() { value } else { label })
+                    }
+                    other => match option_value_string(other) {
+                        Some(value) => (value.clone(), value),
+                        None => continue,
+                    },
+                };
+                if !options.iter().any(|(kept, _)| *kept == value) {
+                    options.push((value, label));
+                }
+            }
+        }
+        let key = text(doc, "key");
+        // A known Vue select whose options the shell did not supply
+        // (the app and panel catalogs send string rows as text)
+        // gets its option list from the catalog below.
+        if options.is_empty() && text(doc, "kind") != "toggle" {
+            if let Some(catalog) = setting_select_options(&key) {
+                options = catalog;
+                // A stored value the catalog does not know (custom
+                // theme/accent) stays selectable instead of being
+                // reset to the first option.
+                if let Some(current) = doc.get("value").and_then(option_value_string) {
+                    if !current.is_empty() && !options.iter().any(|(value, _)| *value == current) {
+                        options.push((current.clone(), current));
+                    }
+                }
+            }
+        }
         let kind = match text(doc, "kind").as_str() {
-            "select" if !options.is_empty() => SettingKind::Select(options),
+            "toggle" => SettingKind::Toggle,
+            _ if !options.is_empty() => SettingKind::Select(options),
             "text" => SettingKind::Text,
             _ => SettingKind::Toggle,
         };
         let mut def = Self {
-            key: text(doc, "key"),
+            key,
             label: text(doc, "label"),
             panel: text(doc, "panel"),
             description: text(doc, "description"),
@@ -177,10 +207,39 @@ impl SettingDef {
     fn coerced(&self, value: Value) -> Option<Value> {
         match &self.kind {
             SettingKind::Toggle => value.as_bool().map(Value::Bool),
-            SettingKind::Select(options) => value
-                .as_str()
-                .filter(|v| options.iter().any(|(option, _)| option == v))
-                .map(|v| Value::String(v.to_owned())),
+            SettingKind::Select(options) => {
+                let spelled = option_value_string(&value)?;
+                if !options.iter().any(|(option, _)| *option == spelled) {
+                    return None;
+                }
+                // A DOM change arrives as a string; restore the
+                // stored JSON type (number/boolean selects in Vue
+                // dispatch numbers, e.g. `gridColumns`), including
+                // when the shell handed the row over as text.
+                if value.is_string() && (self.value.is_number() || is_numeric_select_key(&self.key))
+                {
+                    if let Ok(number) = spelled.parse::<i64>() {
+                        return Some(Value::from(number));
+                    }
+                    if let Some(number) = spelled
+                        .parse::<f64>()
+                        .ok()
+                        .and_then(serde_json::Number::from_f64)
+                    {
+                        return Some(Value::Number(number));
+                    }
+                }
+                if !value.is_string() && self.value.is_string() && !is_numeric_select_key(&self.key)
+                {
+                    return None;
+                }
+                if value.is_string() && self.value.is_boolean() {
+                    if let Ok(flag) = spelled.parse::<bool>() {
+                        return Some(Value::Bool(flag));
+                    }
+                }
+                Some(value)
+            }
             SettingKind::Text => value.as_str().map(|v| Value::String(v.to_owned())),
         }
     }
@@ -197,6 +256,1084 @@ impl SettingDef {
     }
 }
 
+/// DOM spelling of a select option value: strings as-is, numbers
+/// and booleans in JSON spelling; anything else is not an option.
+pub fn option_value_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+/// Selects whose Vue dispatch sends a number, so a DOM string
+/// change is stored back as a number (see `Number($event)` and
+/// numeric `:select-values` in the Settings components).
+fn is_numeric_select_key(key: &str) -> bool {
+    matches!(
+        key,
+        "gridColumns"
+            | "playlistGridColumns"
+            | "titleLineLimit"
+            | "searchMinimumViews"
+            | "dailyWatchTimeLimit"
+            | "dailyShortsLimit"
+            | "breakReminderInterval"
+            | "ytDlpMaxConcurrentDownloads"
+            | "autoUnloadMemoryThreshold"
+            | "autoUnloadTabPercentage"
+            | "appLockTimeoutSeconds"
+            | "holdPlaybackRateMultiplier"
+            | "videoPlaybackRateInterval"
+            | "inactiveChannelNotificationDays"
+            | "removedVideoRetentionDays"
+            | "removedVideoCheckIntervalHours"
+            | "scheduledBackupInterval"
+            | "scheduledBackupKeepCount"
+    )
+}
+
+/// Built-in base themes, `BUILTIN_BASE_THEMES` in `src/constants.js`
+/// (value, English name); custom themes arrive via `customThemes`.
+pub const BASE_THEME_OPTIONS: &[(&str, &str)] = &[
+    ("system", "System Default"),
+    ("light", "Light"),
+    ("dark", "Dark"),
+    ("black", "Black"),
+    ("openTubeXLight", "Tally Light"),
+    ("openTubeXDark", "Tally Dark"),
+    ("dynamic", "Dynamic colors"),
+    ("materialLight", "Material Light"),
+    ("materialDark", "Material Dark"),
+    ("materialBlack", "Material Black"),
+    ("nordic", "Nordic"),
+    ("hotPink", "Hot Pink"),
+    ("pastelPink", "Pastel Pink"),
+    ("catppuccinFrappe", "Catppuccin Frappe"),
+    ("catppuccinLatte", "Catppuccin Latte"),
+    ("catppuccinMacchiato", "Catppuccin Macchiato"),
+    ("catppuccinMocha", "Catppuccin Mocha"),
+    ("dracula", "Dracula"),
+    ("everforestDarkHard", "Everforest Dark Hard"),
+    ("everforestDarkMedium", "Everforest Dark Medium"),
+    ("everforestDarkLow", "Everforest Dark Low"),
+    ("everforestLightHard", "Everforest Light Hard"),
+    ("everforestLightMedium", "Everforest Light Medium"),
+    ("everforestLightLow", "Everforest Light Low"),
+    ("gruvboxDark", "Gruvbox Dark"),
+    ("gruvboxLight", "Gruvbox Light"),
+    ("solarizedDark", "Solarized Dark"),
+    ("solarizedLight", "Solarized Light"),
+    ("tokyoNightNight", "Tokyo Night Night"),
+    ("tokyoNightStorm", "Tokyo Night Storm"),
+    ("tokyoNightMoon", "Tokyo Night Moon"),
+    ("tokyoNightDay", "Tokyo Night Day"),
+    ("rosePine", "Rosé Pine"),
+    ("rosePineMoon", "Rosé Pine Moon"),
+    ("rosePineDawn", "Rosé Pine Dawn"),
+    ("kanagawaWave", "Kanagawa Wave"),
+    ("kanagawaDragon", "Kanagawa Dragon"),
+    ("kanagawaLotus", "Kanagawa Lotus"),
+    ("ayuDark", "Ayu Dark"),
+    ("ayuMirage", "Ayu Mirage"),
+    ("ayuLight", "Ayu Light"),
+    ("oneDark", "One Dark"),
+    ("carbonfox", "Carbonfox"),
+];
+
+/// Accent color names, `colors` in `src/renderer/helpers/colors.js`.
+const COLOR_OPTIONS: &[&str] = &[
+    "Red",
+    "Pink",
+    "Purple",
+    "DeepPurple",
+    "Indigo",
+    "Blue",
+    "LightBlue",
+    "Cyan",
+    "Teal",
+    "Green",
+    "LightGreen",
+    "Lime",
+    "Yellow",
+    "Amber",
+    "Orange",
+    "DeepOrange",
+    "CatppuccinFrappeRosewater",
+    "CatppuccinFrappeFlamingo",
+    "CatppuccinFrappePink",
+    "CatppuccinFrappeMauve",
+    "CatppuccinFrappeRed",
+    "CatppuccinFrappeMaroon",
+    "CatppuccinFrappePeach",
+    "CatppuccinFrappeYellow",
+    "CatppuccinFrappeGreen",
+    "CatppuccinFrappeTeal",
+    "CatppuccinFrappeSky",
+    "CatppuccinFrappeSapphire",
+    "CatppuccinFrappeBlue",
+    "CatppuccinFrappeLavender",
+    "CatppuccinLatteMauve",
+    "CatppuccinLatteRed",
+    "CatppuccinMacchiatoRosewater",
+    "CatppuccinMacchiatoFlamingo",
+    "CatppuccinMacchiatoPink",
+    "CatppuccinMacchiatoMauve",
+    "CatppuccinMacchiatoRed",
+    "CatppuccinMacchiatoMaroon",
+    "CatppuccinMacchiatoPeach",
+    "CatppuccinMacchiatoYellow",
+    "CatppuccinMacchiatoGreen",
+    "CatppuccinMacchiatoTeal",
+    "CatppuccinMacchiatoSky",
+    "CatppuccinMacchiatoSapphire",
+    "CatppuccinMacchiatoBlue",
+    "CatppuccinMacchiatoLavender",
+    "CatppuccinMochaRosewater",
+    "CatppuccinMochaFlamingo",
+    "CatppuccinMochaPink",
+    "CatppuccinMochaMauve",
+    "CatppuccinMochaRed",
+    "CatppuccinMochaMaroon",
+    "CatppuccinMochaPeach",
+    "CatppuccinMochaYellow",
+    "CatppuccinMochaGreen",
+    "CatppuccinMochaTeal",
+    "CatppuccinMochaSky",
+    "CatppuccinMochaSapphire",
+    "CatppuccinMochaBlue",
+    "CatppuccinMochaLavender",
+    "DraculaCyan",
+    "DraculaGreen",
+    "DraculaOrange",
+    "DraculaPink",
+    "DraculaPurple",
+    "DraculaRed",
+    "DraculaYellow",
+    "EverforestDarkRed",
+    "EverforestDarkOrange",
+    "EverforestDarkYellow",
+    "EverforestDarkGreen",
+    "EverforestDarkAqua",
+    "EverforestDarkBlue",
+    "EverforestDarkPurple",
+    "EverforestLightRed",
+    "EverforestLightOrange",
+    "EverforestLightYellow",
+    "EverforestLightGreen",
+    "EverforestLightAqua",
+    "EverforestLightBlue",
+    "EverforestLightPurple",
+    "GruvboxDarkGreen",
+    "GruvboxDarkYellow",
+    "GruvboxDarkBlue",
+    "GruvboxDarkPurple",
+    "GruvboxDarkAqua",
+    "GruvboxDarkOrange",
+    "GruvboxLightRed",
+    "GruvboxLightBlue",
+    "GruvboxLightPurple",
+    "GruvboxLightOrange",
+    "SolarizedYellow",
+    "SolarizedOrange",
+    "SolarizedRed",
+    "SolarizedMagenta",
+    "SolarizedViolet",
+    "SolarizedBlue",
+    "SolarizedCyan",
+    "SolarizedGreen",
+];
+
+/// `(panel, values)` of a known Vue `FtSelect` setting, from the
+/// `*_VALUES` constants of `src/renderer/components/Settings/**`.
+/// Dynamic lists the shell owns (regions, external players, fonts,
+/// landing pages) are absent on purpose: those rows keep whatever
+/// options the shell supplies instead of a stale copy here.
+fn select_catalog(key: &str) -> Option<(&'static str, Vec<String>)> {
+    let values: &[&str] = match key {
+        // General
+        "currentLocale" => {
+            return Some(("general", {
+                let mut all = vec!["system".to_owned()];
+                all.extend(ACTIVE_LOCALES.iter().map(|locale| locale.to_string()));
+                all
+            }))
+        }
+        "startupBehavior" => &[
+            "loadAllTabs",
+            "restoreTabLoadState",
+            "loadLastActiveTab",
+            "loadLandingPage",
+            "emptySession",
+        ],
+        "avoidTranslation" => &["disabled", "watch_only", "entire_app"],
+        "avoidTranslationLanguages" => &["all", "readable"],
+        "dateFormat" => &[
+            "locale",
+            "MM/DD/YYYY",
+            "DD/MM/YYYY",
+            "YYYY-MM-DD",
+            "YYYY/MM/DD",
+            "DD.MM.YYYY",
+            "MM.DD.YYYY",
+        ],
+        "timeFormat" => &["locale", "12-hour", "24-hour"],
+        "notificationMode" => &["both", "inApp", "system", "off"],
+        "toastPosition" => &[
+            "bottom-left",
+            "bottom-center",
+            "bottom-right",
+            "top-left",
+            "top-center",
+            "top-right",
+        ],
+        "newTabPosition" => &["end", "afterCurrent", "afterCurrentInOrder"],
+        "tabCloseFocus" => &["lastActiveTab", "nextTab", "previousTab"],
+        "tabBarPosition" => &["top", "bottom", "left", "right"],
+        "tabLoadingIndicator" => &["bar", "dot"],
+        "autoUnloadMemoryThreshold" => &["10", "20", "30", "40", "50", "60", "70", "80", "90"],
+        "autoUnloadTabPercentage" => &["10", "25", "50", "75", "100"],
+        "translationService" => &["youtube", "device"],
+        "translationModelDownloads" => &["always", "manual", "ask"],
+        "inactiveChannelNotificationDays" => &["0", "30", "90", "180", "365", "730"],
+        // Appearance
+        "baseTheme" => {
+            return Some((
+                "appearance",
+                BASE_THEME_OPTIONS
+                    .iter()
+                    .map(|(value, _)| value.to_string())
+                    .collect(),
+            ))
+        }
+        "systemLightTheme" | "systemDarkTheme" => {
+            return Some((
+                "appearance",
+                BASE_THEME_OPTIONS[1..]
+                    .iter()
+                    .map(|(value, _)| value.to_string())
+                    .collect(),
+            ))
+        }
+        "mainColor" | "secColor" => {
+            return Some((
+                "appearance",
+                COLOR_OPTIONS
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect(),
+            ))
+        }
+        "iconPack" => &["material", "remix"],
+        "capacitorLayoutMode" => &["auto", "phone", "tablet"],
+        "uiDensity" => &["compact", "default", "comfortable"],
+        "modalBackdrop" => &["blur", "dim"],
+        "linkUnderline" => &["hover", "never", "always"],
+        "reducedMotion" => &["system", "on", "off"],
+        "listType" | "playlistViewType" => &["grid", "fullWidth", "list"],
+        "gridColumns" | "playlistGridColumns" => {
+            &["0", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+        }
+        "titleLineLimit" => &["1", "2", "3", "0"],
+        "thumbnailPreference" => &["", "start", "middle", "end", "hidden", "blur"],
+        "thumbnailPreviewMode" => &["off", "animated", "video"],
+        "thumbnailDataSaverMode" => &["off", "metered", "always"],
+        // `download` joins only with downloads enabled and
+        // `openBackgroundTab` is Electron-only, so neither is a
+        // static web option; a stored one stays via enrich.
+        "extraThumbnailAction" => &[
+            "",
+            "history",
+            "markAsFullySeen",
+            "markAsSeen",
+            "playNext",
+            "addToQueue",
+            "copyYoutube",
+            "openYoutube",
+        ],
+        "thumbnailLeftSwipeAction" | "thumbnailRightSwipeAction" => &[
+            "disabled",
+            "addToPlaylist",
+            "history",
+            "markAsFullySeen",
+            "quickBookmark",
+            "addToQueue",
+            "playNext",
+            "copyYoutube",
+        ],
+        // Playback
+        "defaultQuality" => &[
+            "2160", "1440", "1080", "720", "480", "360", "240", "144", "auto",
+        ],
+        "meteredNetworkQualityLimit" => &[
+            "none", "2160", "1440", "1080", "720", "480", "360", "240", "144",
+        ],
+        "defaultVideoFormat" => &["dash", "legacy", "audio"],
+        "videoPlaybackRateInterval" => &["0.1", "0.25", "0.5", "1"],
+        "holdPlaybackRateMultiplier" => &["0", "1.25", "1.5", "1.75", "2", "2.5", "3", "4"],
+        "defaultViewingMode" => &[
+            "default",
+            "theatre",
+            "fullwindow",
+            "fullwindow_always_on",
+            "pip",
+        ],
+        "mobileLeftSwipeAction" | "mobileRightSwipeAction" => {
+            &["disabled", "brightness", "volume", "speed"]
+        }
+        "screenshotMode" => &["prompt_folder", "clipboard"],
+        "screenshotFormat" => &["png", "jpeg", "webp", "jxl"],
+        // Add-ons
+        "voiceOverTranslationLanguage" => &["en", "ru", "kk"],
+        // Subscriptions
+        "subscriptionFeedAutoRefreshInterval"
+        | "subscriptionShortsAutoRefreshInterval"
+        | "subscriptionLiveAutoRefreshInterval"
+        | "subscriptionPostsAutoRefreshInterval"
+        | "platformFeedAutoRefreshInterval"
+        | "rssFeedsAutoRefreshInterval" => &[
+            "0", "1800000", "3600000", "7200000", "14400000", "21600000", "28800000",
+        ],
+        "rssFeedsSortBy" => &[
+            "custom",
+            "name_ascending",
+            "name_descending",
+            "last_upload_descending",
+            "last_upload_ascending",
+        ],
+        "removedVideoRetentionDays" => &["30", "90", "365", "0"],
+        "removedVideoCheckIntervalHours" => &["0", "6", "12", "24", "72", "168"],
+        // Downloads
+        "ytDlpMaxConcurrentDownloads" => &["1", "2", "3", "4", "5", "6", "8", "10"],
+        // Focus
+        "grayscaleMode" => &["off", "always", "bedtime", "limit"],
+        "grayscaleScope" => &["app", "content", "notDownloaded"],
+        "dailyWatchTimeLimit" => &[
+            "0", "15", "30", "45", "60", "90", "120", "180", "240", "300", "360", "480",
+        ],
+        "dailyShortsLimit" => &["0", "5", "10", "15", "20", "30", "45", "60", "90", "120"],
+        "dailyWatchTimeLimitDevices" => &["all", "local"],
+        "dailyLimitAction" => &["remind", "pause", "fit"],
+        "breakReminderInterval" => &["0", "15", "30", "45", "60", "90", "120", "180"],
+        "breakReminderAction" => &["remind", "pause"],
+        "bedtimeStart" | "bedtimeEnd" => {
+            return Some((
+                "focus",
+                (0..48)
+                    .map(|half| {
+                        format!(
+                            "{:02}:{}",
+                            half / 2,
+                            if half % 2 == 0 { "00" } else { "30" }
+                        )
+                    })
+                    .collect(),
+            ))
+        }
+        "searchMinimumViews" => &["0", "100", "1000", "10000", "100000", "1000000"],
+        "aiVideoSummaryMode" | "videoDescriptionMode" => &["hide", "collapsed", "expanded"],
+        "blockedItemsMode" => &["hide", "blur", "show"],
+        // Privacy
+        "watchedProgressSavingMode" => &["auto", "semi-auto", "never"],
+        "statsWeekStartsOn" => &["0", "1", "2", "3", "4", "5", "6"],
+        "externalLinkHandling" => &["", "openLinkAfterPrompt", "doNothing"],
+        "appLockTimeoutSeconds" => &["0", "60", "300", "900", "3600"],
+        // Data
+        "scheduledBackupInterval" => &["1", "7", "30"],
+        "scheduledBackupKeepCount" => &["1", "3", "5", "10", "20"],
+        // Advanced
+        "backendPreference" => &["local", "invidious", "yattee"],
+        "videoPlaybackEngine" => &["built-in", "yt-dlp"],
+        "builtInStreams" => &["auto", "sabr"],
+        "preferredVideoCodec" => &["auto", "av1", "vp9", "h264"],
+        "proxyProtocol" => &["http", "https", "socks4", "socks5"],
+        "ytDlpSource" | "ytDlpFfmpegSource" => &["system", "managed"],
+        "ytDlpChannel" => &["stable", "nightly", "master"],
+        "externalSoftwareUpdateMode" => &["automatic", "ask", "manual"],
+        "ytDlpPlaybackAuthMode" => &["none", "file", "browser"],
+        _ => return None,
+    };
+    let panel = match key {
+        "currentLocale"
+        | "startupBehavior"
+        | "avoidTranslation"
+        | "avoidTranslationLanguages"
+        | "dateFormat"
+        | "timeFormat"
+        | "notificationMode"
+        | "toastPosition"
+        | "newTabPosition"
+        | "tabCloseFocus"
+        | "tabBarPosition"
+        | "tabLoadingIndicator"
+        | "autoUnloadMemoryThreshold"
+        | "autoUnloadTabPercentage"
+        | "translationService"
+        | "translationModelDownloads"
+        | "inactiveChannelNotificationDays" => "general",
+        "iconPack"
+        | "capacitorLayoutMode"
+        | "uiDensity"
+        | "modalBackdrop"
+        | "linkUnderline"
+        | "reducedMotion"
+        | "listType"
+        | "playlistViewType"
+        | "gridColumns"
+        | "playlistGridColumns"
+        | "titleLineLimit"
+        | "thumbnailPreference"
+        | "thumbnailPreviewMode"
+        | "thumbnailDataSaverMode"
+        | "extraThumbnailAction"
+        | "thumbnailLeftSwipeAction"
+        | "thumbnailRightSwipeAction" => "appearance",
+        "defaultQuality"
+        | "meteredNetworkQualityLimit"
+        | "defaultVideoFormat"
+        | "videoPlaybackRateInterval"
+        | "holdPlaybackRateMultiplier"
+        | "defaultViewingMode"
+        | "mobileLeftSwipeAction"
+        | "mobileRightSwipeAction"
+        | "screenshotMode"
+        | "screenshotFormat" => "playback",
+        "voiceOverTranslationLanguage" => "add-ons",
+        "subscriptionFeedAutoRefreshInterval"
+        | "subscriptionShortsAutoRefreshInterval"
+        | "subscriptionLiveAutoRefreshInterval"
+        | "subscriptionPostsAutoRefreshInterval"
+        | "platformFeedAutoRefreshInterval"
+        | "rssFeedsAutoRefreshInterval"
+        | "rssFeedsSortBy"
+        | "removedVideoRetentionDays"
+        | "removedVideoCheckIntervalHours" => "subscriptions",
+        "ytDlpMaxConcurrentDownloads" => "download",
+        "grayscaleMode"
+        | "grayscaleScope"
+        | "dailyWatchTimeLimit"
+        | "dailyShortsLimit"
+        | "dailyWatchTimeLimitDevices"
+        | "dailyLimitAction"
+        | "breakReminderInterval"
+        | "breakReminderAction"
+        | "searchMinimumViews"
+        | "aiVideoSummaryMode"
+        | "videoDescriptionMode"
+        | "blockedItemsMode" => "focus",
+        "watchedProgressSavingMode"
+        | "statsWeekStartsOn"
+        | "externalLinkHandling"
+        | "appLockTimeoutSeconds" => "privacy",
+        "scheduledBackupInterval" | "scheduledBackupKeepCount" => "data",
+        _ => "advanced",
+    };
+    Some((
+        panel,
+        values.iter().map(|value| value.to_string()).collect(),
+    ))
+}
+
+/// English label for a catalog option value.
+fn select_option_label(key: &str, value: &str) -> String {
+    if let Some((_, name)) = BASE_THEME_OPTIONS.iter().find(|(theme, _)| *theme == value) {
+        if matches!(key, "baseTheme" | "systemLightTheme" | "systemDarkTheme") {
+            return name.to_string();
+        }
+    }
+    match (key, value) {
+        (_, "") => "Default".to_owned(),
+        ("currentLocale", "system") => "System Default".to_owned(),
+        ("defaultQuality" | "meteredNetworkQualityLimit", "auto") => "Auto".to_owned(),
+        ("defaultQuality" | "meteredNetworkQualityLimit", quality) if quality != "none" => {
+            format!("{quality}p")
+        }
+        ("gridColumns" | "playlistGridColumns", "0") => "Auto".to_owned(),
+        ("titleLineLimit", "0") => "Unlimited".to_owned(),
+        ("dailyWatchTimeLimit" | "dailyShortsLimit" | "breakReminderInterval", "0") => {
+            "Off".to_owned()
+        }
+        ("scheduledBackupInterval", "1") => "Daily".to_owned(),
+        ("scheduledBackupInterval", "7") => "Weekly".to_owned(),
+        ("scheduledBackupInterval", "30") => "Every 30 days".to_owned(),
+        _ => value.to_owned(),
+    }
+}
+
+/// Options of a known Vue select setting, `(value, label)` pairs.
+pub fn setting_select_options(key: &str) -> Option<Vec<(String, String)>> {
+    select_catalog(key).map(|(_, values)| {
+        values
+            .into_iter()
+            .map(|value| {
+                let label = select_option_label(key, &value);
+                (value, label)
+            })
+            .collect()
+    })
+}
+
+/// Panel a known select belongs to, for shells that hand every
+/// row over in the general panel.
+pub fn setting_panel_for_key(key: &str) -> Option<&'static str> {
+    select_catalog(key).map(|(panel, _)| panel)
+}
+
+/// Custom themes from a `customThemes` value: `[{id, name}]`, or
+/// its JSON spelling. Returns `(custom:<id>, name)` options.
+pub fn custom_theme_options(value: &Value) -> Vec<(String, String)> {
+    let doc = match value {
+        Value::String(raw) => serde_json::from_str(raw).unwrap_or(Value::Null),
+        other => other.clone(),
+    };
+    doc.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let id = text(item, "id");
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let name = text(item, "name");
+                    Some((
+                        format!("custom:{id}"),
+                        if name.is_empty() { id } else { name },
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Turns a text row for a known select into a select in its Vue
+/// panel, keeping a stored value the catalog does not know (a
+/// custom theme, a custom accent) as an extra option instead of
+/// silently resetting it. Idempotent.
+pub fn enrich_setting_def(def: &mut SettingDef) {
+    let Some((panel, _)) = select_catalog(&def.key) else {
+        return;
+    };
+    if def.panel.is_empty() || def.panel == "general" {
+        def.panel = panel.to_owned();
+    }
+    if matches!(def.kind, SettingKind::Text) {
+        if let Some(mut options) = setting_select_options(&def.key) {
+            if let Some(current) = option_value_string(&def.value) {
+                if !current.is_empty() && !options.iter().any(|(value, _)| *value == current) {
+                    options.push((current.clone(), current));
+                }
+            }
+            def.kind = SettingKind::Select(options);
+        }
+    }
+}
+
+/// Enriches every def and adds custom-theme options to the theme
+/// selects, like `useBaseThemeOptions` in the Vue gallery.
+pub fn enrich_setting_defs(defs: &mut [SettingDef]) {
+    let custom = defs
+        .iter()
+        .find(|def| def.key == "customThemes")
+        .map(|def| custom_theme_options(&def.value))
+        .unwrap_or_default();
+    for def in defs.iter_mut() {
+        enrich_setting_def(def);
+        if matches!(
+            def.key.as_str(),
+            "baseTheme" | "systemLightTheme" | "systemDarkTheme"
+        ) {
+            if let SettingKind::Select(options) = &mut def.kind {
+                for option in &custom {
+                    match options.iter_mut().find(|(value, _)| value == &option.0) {
+                        Some(existing) => existing.1 = option.1.clone(),
+                        None => options.push(option.clone()),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Stored value of a setting by key, for conditional display.
+fn setting_value<'a>(defs: &'a [SettingDef], key: &str) -> Option<&'a Value> {
+    defs.iter().find(|def| def.key == key).map(|def| &def.value)
+}
+
+fn setting_flag(defs: &[SettingDef], key: &str, default: bool) -> bool {
+    setting_value(defs, key)
+        .and_then(Value::as_bool)
+        .unwrap_or(default)
+}
+
+fn setting_text<'a>(defs: &'a [SettingDef], key: &str, default: &'a str) -> &'a str {
+    setting_value(defs, key)
+        .and_then(Value::as_str)
+        .unwrap_or(default)
+}
+
+fn setting_number(defs: &[SettingDef], key: &str, default: f64) -> f64 {
+    setting_value(defs, key)
+        .and_then(|value| {
+            value
+                .as_f64()
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+        })
+        .unwrap_or(default)
+}
+
+/// Whether a row renders on the web build, mirroring the `v-if`
+/// conditions of the Vue Settings components: parent toggles and
+/// selects gate their children, and Electron/Capacitor-only rows
+/// (`USING_ELECTRON` / `IS_CAPACITOR`) stay hidden here. A parent
+/// the shell did not supply reads as its `settingsDefaults.js`
+/// default. Unknown keys always show.
+pub fn setting_visible(key: &str, defs: &[SettingDef]) -> bool {
+    match key {
+        // Platform-only in Vue.
+        "capacitorLayoutMode"
+        | "customTitleBar"
+        | "useTrayIcon"
+        | "hideToTrayOnClose"
+        | "hideToTrayOnMinimize"
+        | "trayIconPreset"
+        | "tabBarPosition"
+        | "verticalTabHeight"
+        | "startupBehavior"
+        | "notificationMode"
+        | "castProtocols"
+        | "meteredNetworkQualityLimit"
+        | "visibleSearchSuggestions"
+        | "trackRemovedVideos"
+        | "removedVideoRetentionDays"
+        | "removedVideoCheckIntervalHours" => false,
+        // Add-ons
+        "returnYouTubeDislikesUrl" => setting_flag(defs, "useReturnYoutubeDislikes", false),
+        "sponsorBlockSkippedToastDuration" => {
+            setting_flag(defs, "sponsorBlockShowSkippedToast", true)
+        }
+        "sponsorBlockChannelWhitelist" => setting_flag(defs, "useSponsorBlock", false),
+        "sponsorBlockUserId" => {
+            setting_flag(defs, "useSponsorBlock", false)
+                && setting_flag(defs, "sponsorBlockEnableSubmission", false)
+        }
+        "voiceOverTranslationLanguage"
+        | "voiceOverTranslationVolume"
+        | "voiceOverTranslationOriginalVolume" => {
+            setting_flag(defs, "useVoiceOverTranslation", false)
+        }
+        // Advanced
+        "yatteeServerUrl" | "yatteeUsername" | "yatteePassword" | "yatteeProxyVideos" => {
+            setting_text(defs, "backendPreference", "invidious") == "yattee"
+        }
+        "proxyHostname" | "proxyPort" | "proxyUsername" | "proxyPassword" | "proxyProtocol" => {
+            setting_flag(defs, "useProxy", false)
+        }
+        "externalPlayerExecutable"
+        | "externalPlayerCustomArgs"
+        | "externalPlayerIgnoreWarnings"
+        | "externalPlayerIgnoreDefaultArgs" => !setting_text(defs, "externalPlayer", "").is_empty(),
+        "ytDlpChannel" => setting_text(defs, "ytDlpSource", "system") == "managed",
+        "externalSoftwareUpdateMode" => {
+            setting_text(defs, "ytDlpSource", "system") == "managed"
+                || setting_text(defs, "ytDlpFfmpegSource", "system") == "managed"
+        }
+        "ytDlpPlaybackCookiesPath" => setting_text(defs, "ytDlpPlaybackAuthMode", "none") == "file",
+        "ytDlpPlaybackCookiesBrowser" | "ytDlpPlaybackCookiesBrowserProfile" => {
+            setting_text(defs, "ytDlpPlaybackAuthMode", "none") == "browser"
+        }
+        "ytDlpCookieUses" => setting_text(defs, "ytDlpPlaybackAuthMode", "none") != "none",
+        // Appearance
+        "systemLightTheme" | "systemDarkTheme" => {
+            setting_text(defs, "baseTheme", "system") == "system"
+        }
+        "gridColumns" => setting_text(defs, "listType", "grid") == "grid",
+        "playlistGridColumns" => setting_text(defs, "playlistViewType", "grid") == "grid",
+        // General
+        "contentLanguage" | "avoidTranslation" => {
+            setting_text(defs, "backendPreference", "invidious") == "local"
+                || setting_flag(defs, "backendFallback", false)
+        }
+        "avoidTranslationLanguages" => {
+            (setting_text(defs, "backendPreference", "invidious") == "local"
+                || setting_flag(defs, "backendFallback", false))
+                && setting_text(defs, "avoidTranslation", "disabled") != "disabled"
+        }
+        "translationModelDownloads" => {
+            setting_text(defs, "translationService", "youtube") == "device"
+        }
+        "autoUnloadMemoryThreshold" | "autoUnloadTabPercentage" => {
+            setting_flag(defs, "autoUnloadTabs", true)
+        }
+        "newTabPosition" | "tabCloseFocus" => setting_flag(defs, "tabsEnabled", false),
+        // Playback
+        "defaultVolume" => !setting_flag(defs, "rememberVolume", true),
+        "ambientModeStrength" => setting_flag(defs, "ambientMode", false),
+        "screenshotMode" | "screenshotFormat" | "screenshotFilenamePattern" => {
+            setting_flag(defs, "enableScreenshot", false)
+                && (key == "screenshotMode"
+                    || setting_text(defs, "screenshotMode", "prompt_folder") != "clipboard")
+        }
+        "rewindOnResumeMinimumPause" => setting_number(defs, "rewindOnResume", 0.0) != 0.0,
+        "loopShorts" | "autoplayNextShort" => setting_flag(defs, "useCustomShortsPlayer", true),
+        "showMobileSeekPreview" => setting_flag(defs, "enableMobileFullscreenSeek", false),
+        "quickPlaybackSpeedBarOptions" => setting_flag(defs, "useQuickPlaybackSpeedBar", false),
+        // Privacy
+        "watchedProgressSavingMode" | "historyRetentionDays" => {
+            setting_flag(defs, "rememberHistory", true)
+        }
+        "statsWeekStartsOn" => {
+            setting_flag(defs, "rememberHistory", true)
+                && setting_flag(defs, "enableWatchStats", true)
+        }
+        "searchHistoryRetentionDays" => setting_flag(defs, "rememberSearchHistory", true),
+        "watchedPercentageThreshold" => {
+            setting_flag(defs, "rememberHistory", true)
+                || setting_flag(defs, "playlistRemovesWatchedVideos", false)
+        }
+        // Subscriptions
+        "rssFeedsAutoRefreshInterval" | "rssFeedsSortBy" => {
+            setting_flag(defs, "enableRssFeeds", false)
+        }
+        "onlyShowLatestFromChannelNumber" => setting_flag(defs, "onlyShowLatestFromChannel", false),
+        "newSubscriptionFeedExcludedTypes" => setting_flag(defs, "showNewSubscriptionFeed", true),
+        // Focus
+        "grayscaleScope" => setting_text(defs, "grayscaleMode", "off") != "off",
+        "dailyWatchTimeLimitDevices" => setting_number(defs, "dailyWatchTimeLimit", 0.0) != 0.0,
+        "dailyLimitAction" => {
+            setting_number(defs, "dailyWatchTimeLimit", 0.0) != 0.0
+                || setting_number(defs, "dailyShortsLimit", 0.0) != 0.0
+        }
+        "breakReminderAction" => setting_number(defs, "breakReminderInterval", 0.0) != 0.0,
+        "bedtimeStart" | "bedtimeEnd" => {
+            setting_flag(defs, "bedtimeReminder", false)
+                || setting_text(defs, "grayscaleMode", "off") == "bedtime"
+        }
+        // Downloads
+        "ytDlpAutomaticDownloadConditions" | "ytDlpAutomaticDownloadRules" => {
+            setting_flag(defs, "enableDownloads", true)
+        }
+        _ => true,
+    }
+}
+
+/// Settings that never leave the device, `NON_TRANSFERABLE_SETTINGS`
+/// in `src/settingTraits.js` (secrets included).
+const NON_TRANSFERABLE_SETTINGS: &[&str] = &[
+    "youTubeAccount",
+    "proxyPassword",
+    "syncServerToken",
+    "syncServerPrivacyKey",
+    "yatteePassword",
+    "invidiousInstanceCredentials",
+    "twitchAccount",
+    "profileSettingsState",
+    "historyWatchedStatusMigrated",
+    "channelSettingsSyncMigration",
+    "controlBarButtonsMigration",
+    "navigationTwitchMigration",
+    "navigationNotesMigration",
+    "scheduledBackupEnabled",
+    "scheduledBackupFolderPath",
+    "scheduledBackupInterval",
+    "scheduledBackupKeepCount",
+    "scheduledBackupStatus",
+    "translationModelsKeptLoaded",
+    "appFont",
+    "diagnosticLogging",
+    "alwaysUseBackupMediaServer",
+    "useProxy",
+    "proxyProtocol",
+    "proxyHostname",
+    "proxyPort",
+    "proxyUsername",
+    "videoIpBlockScriptPath",
+    "externalPlayer",
+    "externalPlayerExecutable",
+    "externalPlayerApprovedArgs",
+    "externalPlayerIgnoreWarnings",
+    "externalPlayerIgnoreDefaultArgs",
+    "externalPlayerCustomArgs",
+    "showAddedExternalPlayerCustomArgs",
+    "videoPlaybackEngine",
+    "playbackEngineFallback",
+    "ytDlpSource",
+    "ytDlpChannel",
+    "ytDlpPath",
+    "ytDlpPlaybackAuthMode",
+    "ytDlpPlaybackCookiesPath",
+    "ytDlpPlaybackCookiesBrowser",
+    "ytDlpPlaybackCookiesBrowserProfile",
+    "ytDlpCookieUses",
+    "ytDlpPlaybackCacheMaxEntrySize",
+    "ytDlpFfmpegSource",
+    "ytDlpFfmpegPath",
+    "externalSoftwareUpdateMode",
+    "ytDlpDownloadFolderPath",
+    "ytDlpDownloadCustomArgs",
+    "ytDlpDownloadTemplates",
+    "ytDlpSelectedTemplate",
+    "youTubeAccountSyncSubscriptions",
+    "youTubeAccountSyncPlaylists",
+    "youTubeAccountSyncState",
+    "youTubeAccountWatchHistory",
+    "youTubeAccountLoadRatings",
+    "youTubeAccountReplyNotifications",
+    "youTubeAccountPlayback",
+    "twitchAccountSyncFollows",
+    "twitchAccountEarnChannelPoints",
+    "twitchAccountSyncState",
+    "disableSmoothScrolling",
+    "useTrayIcon",
+    "trayIconPreset",
+    "appIconPreset",
+    "hideToTrayOnClose",
+    "hideToTrayOnMinimize",
+    "settingsPassword",
+    "screenshotAskPath",
+    "screenshotFolderPath",
+    "thumbnailFolderPath",
+    "syncServerEnabled",
+    "syncServerUrl",
+    "syncServerUsername",
+    "syncServerDeviceId",
+    "syncServerDeviceName",
+    "syncServerWatchStatsReset",
+    "syncServerScopedWatchStatsResets",
+    "syncServerPrivacyMode",
+    "syncServerPrivacySalt",
+    "syncServerAutoSync",
+    "syncServerResumeAutoSync",
+    "syncServerSyncSubscriptions",
+    "syncServerSyncPlaylists",
+    "syncServerSyncHistory",
+    "syncServerSyncWatchStats",
+    "syncServerSyncLiveReminders",
+    "syncServerSyncNotifications",
+    "syncServerSyncSearchHistory",
+    "syncServerSyncCommentPins",
+    "syncServerSyncProfiles",
+    "syncServerSyncSessions",
+    "syncServerSharedTabs",
+    "syncServerSyncSettings",
+    "syncServerSettingsExcluded",
+    "syncServerSettingUpdatedAt",
+    "syncServerLastSyncAt",
+    "syncServerSnapshot",
+    "syncServerActivityClearedThrough",
+    "subscriptionSeenVideos",
+    "subscriptionSeenPosts",
+    "rssFeedSeenItems",
+    "backendFallback",
+    "backendPreference",
+    "proxyVideos",
+    "yatteeServerUrl",
+    "yatteeUsername",
+    "yatteeProxyVideos",
+];
+
+/// Whether a setting may be exported/imported, like
+/// `isTransferableSetting` in the Vue traits.
+pub fn is_transferable_setting(key: &str) -> bool {
+    !NON_TRANSFERABLE_SETTINGS.contains(&key)
+        && !key.starts_with("profileSettings-")
+        && !key.starts_with("subscriptionSeenVideos.")
+        && !key.starts_with("subscriptionSeenPosts.")
+}
+
+/// Settings export document: one `{"_id", "value"}` JSON object
+/// per line, the `.db` spelling `exportSettings` writes in
+/// DataSettings.vue. Non-transferable settings stay out.
+pub fn settings_export_ndjson(defs: &[SettingDef]) -> String {
+    let mut out = String::new();
+    for def in defs {
+        if def.key.is_empty() || !is_transferable_setting(&def.key) {
+            continue;
+        }
+        out.push_str(&serde_json::json!({ "_id": def.key, "value": def.value }).to_string());
+        out.push('\n');
+    }
+    out
+}
+
+/// Parses a settings import document in every shape
+/// `importSettings` accepts: a settings object, one `{"_id",
+/// "value"}` row, or line-delimited rows. Rows without a string
+/// `_id`/`value` pair drop out, like the Vue warning path.
+pub fn parse_settings_import(content: &str) -> Result<Vec<(String, Value)>, String> {
+    let content = content.trim();
+    if content.is_empty() {
+        return Err("The settings file was empty.".to_owned());
+    }
+    let rows = |items: &[Value]| -> Vec<(String, Value)> {
+        items
+            .iter()
+            .filter_map(|item| {
+                let id = item.get("_id")?.as_str()?;
+                let value = item.get("value")?.clone();
+                Some((id.to_owned(), value))
+            })
+            .collect()
+    };
+    if let Ok(doc) = serde_json::from_str::<Value>(content) {
+        match &doc {
+            Value::Object(map) if map.contains_key("_id") => {
+                let parsed = rows(std::slice::from_ref(&doc));
+                if parsed.is_empty() {
+                    return Err("The settings row had no value.".to_owned());
+                }
+                return Ok(parsed);
+            }
+            Value::Object(map) if !map.is_empty() => {
+                return Ok(map
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect());
+            }
+            Value::Array(items) => {
+                let parsed = rows(items);
+                if !parsed.is_empty() {
+                    return Ok(parsed);
+                }
+            }
+            _ => {}
+        }
+        return Err("The settings file held no settings.".to_owned());
+    }
+    let items: Vec<Value> = content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str(line.trim()).ok())
+        .collect();
+    let parsed = rows(&items);
+    if parsed.is_empty() {
+        Err("The settings file could not be read.".to_owned())
+    } else {
+        Ok(parsed)
+    }
+}
+
+/// A pairing code the user pasted, `opentubex-pairing:` (QR) or
+/// `opentubex-pairing-invite:` (invite) plus base64url JSON, as
+/// `src/renderer/helpers/sync-server-pairing.js` frames it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairingCode {
+    pub invite: bool,
+    pub origin: String,
+    pub session_id: String,
+    pub payload: Value,
+}
+
+/// Validates a pasted pairing code far enough to hand it to the
+/// shell: prefix, base64url JSON object, protocol version, an
+/// https origin, and the session fields of its kind. The pairing
+/// cryptography itself stays with the shell/sync stack.
+pub fn parse_pairing_code(raw: &str) -> Result<PairingCode, String> {
+    let raw = raw.trim();
+    let (invite, encoded) = if let Some(rest) = raw.strip_prefix("opentubex-pairing-invite:") {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix("opentubex-pairing:") {
+        (false, rest)
+    } else {
+        return Err("This is not a valid OpenTubeX pairing code".to_owned());
+    };
+    if encoded.len() > 2048 {
+        return Err("This is not a valid OpenTubeX pairing code".to_owned());
+    }
+    let bytes = base64_url_decode(encoded)
+        .ok_or_else(|| "This is not a valid OpenTubeX pairing code".to_owned())?;
+    let payload: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "This is not a valid OpenTubeX pairing code".to_owned())?;
+    let fields: &[&str] = if invite {
+        &[
+            "version",
+            "origin",
+            "sessionId",
+            "pairingSecret",
+            "recipientToken",
+            "accountId",
+        ]
+    } else {
+        &[
+            "version",
+            "origin",
+            "sessionId",
+            "recipientPublicKey",
+            "recipientDeviceId",
+            "recipientDeviceName",
+            "pairingSecret",
+        ]
+    };
+    let Some(map) = payload.as_object() else {
+        return Err("This is not a valid OpenTubeX pairing code".to_owned());
+    };
+    if map.len() != fields.len() || !fields.iter().all(|field| map.contains_key(*field)) {
+        return Err("This is not a valid OpenTubeX pairing code".to_owned());
+    }
+    if payload.get("version").and_then(Value::as_i64) != Some(1) {
+        return Err("This is not a valid OpenTubeX pairing code".to_owned());
+    }
+    let origin = text(&payload, "origin");
+    if !origin.starts_with("https://") || origin.ends_with('/') || origin[8..].contains('/') {
+        return Err("This is not a valid OpenTubeX pairing code".to_owned());
+    }
+    let session_id = text(&payload, "sessionId");
+    if session_id.is_empty() || text(&payload, "pairingSecret").is_empty() {
+        return Err("This is not a valid OpenTubeX pairing code".to_owned());
+    }
+    Ok(PairingCode {
+        invite,
+        origin,
+        session_id,
+        payload,
+    })
+}
+
+/// Unpadded base64url decoding, canonical spelling only.
+fn base64_url_decode(value: &str) -> Option<Vec<u8>> {
+    if value.is_empty() || value.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(value.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits = 0;
+    for byte in value.bytes() {
+        let digit = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        } as u32;
+        acc = (acc << 6) | digit;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    if bits > 0 && acc & ((1 << bits) - 1) != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Percent-encodes a text document for a `data:` download link.
+fn data_uri_text(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    for byte in content.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 /// Settings of one panel; a non-empty label/key search looks
 /// across every panel, like the Vue settings search.
 pub fn filter_settings<'a>(
@@ -206,6 +1343,7 @@ pub fn filter_settings<'a>(
 ) -> Vec<&'a SettingDef> {
     let query = query.trim().to_lowercase();
     defs.iter()
+        .filter(|def| setting_visible(&def.key, defs))
         .filter(|def| query.is_empty() && def.panel == panel || !query.is_empty())
         .filter(|def| {
             query.is_empty()
@@ -523,6 +1661,64 @@ pub fn invidious_picker_visible(panel: &str, query: &str) -> bool {
                 || query.contains("instance"))
 }
 
+/// Reads a picked settings file into the import box (web build);
+/// on the host there is no file picker, so it says so.
+#[cfg(target_arch = "wasm32")]
+fn read_settings_file(
+    ev: leptos::ev::Event,
+    set_import_text: WriteSignal<String>,
+    set_data_status: WriteSignal<String>,
+) {
+    use wasm_bindgen::{closure::Closure, JsCast};
+    let Some(input) = ev
+        .target()
+        .and_then(|target| target.dyn_into::<leptos::web_sys::HtmlInputElement>().ok())
+    else {
+        return;
+    };
+    // `HtmlInputElement::files` needs a web-sys feature this crate
+    // does not enable; read the FileList through Reflect instead.
+    let Some(file) = leptos::web_sys::js_sys::Reflect::get(&input, &"files".into())
+        .ok()
+        .and_then(|files| leptos::web_sys::js_sys::Reflect::get(&files, &0.into()).ok())
+        .and_then(|file| file.dyn_into::<leptos::web_sys::Blob>().ok())
+    else {
+        return;
+    };
+    let Ok(reader) = leptos::web_sys::FileReader::new() else {
+        set_data_status.set("The settings file could not be read.".to_owned());
+        return;
+    };
+    let reader_clone = reader.clone();
+    let on_load = Closure::once(move || {
+        match reader_clone
+            .result()
+            .ok()
+            .and_then(|result| result.as_string())
+        {
+            Some(content) => {
+                set_import_text.set(content);
+                set_data_status.set(String::new());
+            }
+            None => set_data_status.set("The settings file could not be read.".to_owned()),
+        }
+    });
+    reader.set_onload(Some(on_load.as_ref().unchecked_ref()));
+    on_load.forget();
+    if reader.read_as_text(&file).is_err() {
+        set_data_status.set("The settings file could not be read.".to_owned());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_settings_file(
+    _ev: leptos::ev::Event,
+    _set_import_text: WriteSignal<String>,
+    set_data_status: WriteSignal<String>,
+) {
+    set_data_status.set("Paste the settings file contents instead.".to_owned());
+}
+
 #[component]
 pub fn Settings(
     defs: Vec<SettingDef>,
@@ -541,6 +1737,14 @@ pub fn Settings(
     /// and again from the retry button after an error.
     #[prop(optional)]
     on_load_invidious_instances: Option<Callback<()>>,
+    /// Custom-control actions the web screen cannot finish alone:
+    /// `createCustomTheme` / `editCustomTheme` (`{id}`),
+    /// `createPairingCode` (`{deviceName}`) and `usePairingCode`
+    /// (`{code, origin, invite, deviceName}`). Without it those
+    /// buttons report that the shell has not wired them, instead
+    /// of pretending the action happened.
+    #[prop(optional)]
+    on_action: Option<Callback<(String, Value)>>,
 ) -> impl IntoView {
     // The picker lives in the Advanced panel, where Vue puts
     // AlternativeProvidersSettings; make sure its def exists there
@@ -570,7 +1774,49 @@ pub fn Settings(
             value: Value::String(String::new()),
         }),
     }
+    // Known Vue selects arrive as text rows from the shell; give
+    // them their options and panels, and make sure the custom
+    // theme/pairing controls have defs to write through even when
+    // the shell only supplied stored values it knew about.
+    enrich_setting_defs(&mut defs);
+    for (key, label, panel, value) in [
+        ("baseTheme", "Base Theme", "appearance", "system"),
+        (
+            "systemLightTheme",
+            "Light Theme",
+            "appearance",
+            "openTubeXLight",
+        ),
+        (
+            "systemDarkTheme",
+            "Dark Theme",
+            "appearance",
+            "openTubeXDark",
+        ),
+        ("mainColor", "Main Color Theme", "appearance", "Red"),
+        ("secColor", "Secondary Color Theme", "appearance", "Blue"),
+        ("syncServerDeviceName", "Device Name", "sync", ""),
+    ] {
+        if !defs.iter().any(|def| def.key == key) {
+            let mut def = SettingDef {
+                key: key.to_owned(),
+                label: label.to_owned(),
+                panel: panel.to_owned(),
+                description: String::new(),
+                kind: SettingKind::Text,
+                value: Value::String(value.to_owned()),
+            };
+            enrich_setting_def(&mut def);
+            defs.push(def);
+        }
+    }
+    enrich_setting_defs(&mut defs);
     let (defs, set_defs) = signal(defs);
+    let (import_text, set_import_text) = signal(String::new());
+    let (data_status, set_data_status) = signal(String::new());
+    let (pairing_code, set_pairing_code) = signal(String::new());
+    let (pairing_status, set_pairing_status) = signal(String::new());
+    let (theme_status, set_theme_status) = signal(String::new());
     let (instance_error, set_instance_error) = signal(false);
     let (panel, set_panel) = signal(SETTINGS_PANELS[0].0.to_owned());
     let (query, set_query) = signal(String::new());
@@ -591,7 +1837,7 @@ pub fn Settings(
         }
     });
 
-    let apply = move |key: String, value: Value| {
+    let apply = move |key: String, value: Value| -> bool {
         let mut accepted = false;
         set_defs.update(|defs| {
             if let Some(def) = defs.iter_mut().find(|def| def.key == key) {
@@ -603,6 +1849,7 @@ pub fn Settings(
                 on_change.run((key, value));
             }
         }
+        accepted
     };
 
     view! {
@@ -888,15 +2135,435 @@ pub fn Settings(
                             </div>
                         }
                     });
+                    // Custom controls, on their Vue panels (or when a
+                    // search names them): theme gallery, data
+                    // import/export, sync pairing. Theme and device
+                    // name write through `apply` like every row;
+                    // actions the web screen cannot finish alone go
+                    // through `on_action`.
+                    let query_lower = query_text.trim().to_lowercase();
+                    let block_visible = |panel_id: &str, words: &str| {
+                        query_lower.is_empty() && panel.get() == panel_id
+                            || !query_lower.is_empty()
+                                && words.split_whitespace().any(|word| {
+                                    let word = word.to_lowercase();
+                                    word.contains(&query_lower) || query_lower.contains(&word)
+                                })
+                    };
+                    let theme_block = block_visible(
+                        "appearance",
+                        "theme color colour baseTheme mainColor secColor custom",
+                    )
+                    .then(|| {
+                        let select_row = |key: &str, label: String| {
+                            let def = all.iter().find(|def| def.key == key);
+                            let options = match def.map(|def| &def.kind) {
+                                Some(SettingKind::Select(options)) => options.clone(),
+                                _ => setting_select_options(key).unwrap_or_default(),
+                            };
+                            let current = def
+                                .and_then(|def| option_value_string(&def.value))
+                                .unwrap_or_default();
+                            let key = key.to_owned();
+                            let aria = label.clone();
+                            view! {
+                                <label class="setting-row">
+                                    <span class="setting-label">{label}</span>
+                                    <select
+                                        aria-label=aria
+                                        prop:value=current.clone()
+                                        on:change=move |ev| {
+                                            apply(
+                                                key.clone(),
+                                                Value::String(event_target_value(&ev)),
+                                            );
+                                        }
+                                    >
+                                        {options
+                                            .into_iter()
+                                            .map(|(value, label)| {
+                                                let selected = value == current;
+                                                view! {
+                                                    <option value=value prop:selected=selected>
+                                                        {label}
+                                                    </option>
+                                                }
+                                            })
+                                            .collect_view()}
+                                    </select>
+                                </label>
+                            }
+                        };
+                        let base_theme =
+                            setting_text(&all, "baseTheme", "system").to_owned();
+                        let custom_id = base_theme
+                            .strip_prefix("custom:")
+                            .map(|id| id.to_owned());
+                        view! {
+                            <div class="settings-custom theme-controls">
+                                <h3>{tr("Settings.Theme Settings.Theme and Colors", "Theme and Colors")}</h3>
+                                {select_row(
+                                    "baseTheme",
+                                    tr("Settings.Theme Settings.Base Theme.Base Theme", "Base Theme"),
+                                )}
+                                {(base_theme == "system").then(|| {
+                                    view! {
+                                        {select_row(
+                                            "systemLightTheme",
+                                            tr("Settings.Theme Settings.Light Theme", "Light Theme"),
+                                        )}
+                                        {select_row(
+                                            "systemDarkTheme",
+                                            tr("Settings.Theme Settings.Dark Theme", "Dark Theme"),
+                                        )}
+                                    }
+                                })}
+                                {select_row(
+                                    "mainColor",
+                                    tr(
+                                        "Settings.Theme Settings.Main Color Theme.Main Color Theme",
+                                        "Main Color Theme",
+                                    ),
+                                )}
+                                {select_row(
+                                    "secColor",
+                                    tr(
+                                        "Settings.Theme Settings.Secondary Color Theme",
+                                        "Secondary Color Theme",
+                                    ),
+                                )}
+                                <button
+                                    type="button"
+                                    on:click=move |_| match on_action {
+                                        Some(action) => {
+                                            action.run(("createCustomTheme".to_owned(), Value::Null));
+                                        }
+                                        None => set_theme_status.set(
+                                            "Custom theme creation is not wired in this build."
+                                                .to_owned(),
+                                        ),
+                                    }
+                                >
+                                    {tr(
+                                        "Settings.Theme Settings.Custom Theme.Create Custom Theme",
+                                        "Create Custom Theme",
+                                    )}
+                                </button>
+                                {custom_id.map(|id| {
+                                    view! {
+                                        <button
+                                            type="button"
+                                            on:click=move |_| match on_action {
+                                                Some(action) => {
+                                                    action.run((
+                                                        "editCustomTheme".to_owned(),
+                                                        serde_json::json!({ "id": id }),
+                                                    ));
+                                                }
+                                                None => set_theme_status.set(
+                                                    "Custom theme editing is not wired in this build."
+                                                        .to_owned(),
+                                                ),
+                                            }
+                                        >
+                                            {tr(
+                                                "Settings.Theme Settings.Custom Theme.Edit Custom Theme",
+                                                "Edit Custom Theme",
+                                            )}
+                                        </button>
+                                    }
+                                })}
+                                {move || {
+                                    (!theme_status.get().is_empty()).then(|| {
+                                        view! {
+                                            <p class="setting-status" role="status">
+                                                {theme_status.get()}
+                                            </p>
+                                        }
+                                    })
+                                }}
+                            </div>
+                        }
+                    });
+                    let data_block = block_visible(
+                        "data",
+                        "data import export backup settings file",
+                    )
+                    .then(|| {
+                        let export_href = format!(
+                            "data:application/x-freetube-db;charset=utf-8,{}",
+                            data_uri_text(&settings_export_ndjson(&all))
+                        );
+                        let known: Vec<String> =
+                            all.iter().map(|def| def.key.clone()).collect();
+                        view! {
+                            <div class="settings-custom data-controls">
+                                <h3>{tr("Settings.Data Settings.Data Settings", "Data")}</h3>
+                                <a
+                                    class="settings-export"
+                                    href=export_href
+                                    download="opentubex-settings.db"
+                                >
+                                    {tr("Settings.Data Settings.Export Settings", "Export Settings")}
+                                </a>
+                                <label class="setting-row">
+                                    <span class="setting-label">
+                                        {tr("Settings.Data Settings.Import Settings", "Import Settings")}
+                                    </span>
+                                    <input
+                                        type="file"
+                                        accept=".db,.json,application/json,application/x-freetube-db"
+                                        aria-label=tr(
+                                            "Settings.Data Settings.Import Settings",
+                                            "Import Settings",
+                                        )
+                                        on:change=move |ev| {
+                                            read_settings_file(ev, set_import_text, set_data_status)
+                                        }
+                                    />
+                                    <textarea
+                                        rows="4"
+                                        placeholder=tr(
+                                            "Settings.Data Settings.Settings File",
+                                            "Settings File",
+                                        )
+                                        aria-label=tr(
+                                            "Settings.Data Settings.Import Settings",
+                                            "Import Settings",
+                                        )
+                                        prop:value=move || import_text.get()
+                                        on:input=move |ev| {
+                                            set_import_text.set(event_target_value(&ev))
+                                        }
+                                    ></textarea>
+                                </label>
+                                <button
+                                    type="button"
+                                    on:click=move |_| {
+                                        match parse_settings_import(&import_text.get_untracked()) {
+                                            Ok(entries) => {
+                                                let (mut total, mut failed, mut skipped) =
+                                                    (0, 0, 0);
+                                                for (key, value) in entries {
+                                                    if !known.contains(&key)
+                                                        || !is_transferable_setting(&key)
+                                                    {
+                                                        skipped += 1;
+                                                        continue;
+                                                    }
+                                                    total += 1;
+                                                    // Text rows hold JSON spelling
+                                                    // for non-strings, like the
+                                                    // shell's own defs.
+                                                    let value = match value {
+                                                        Value::String(_) | Value::Bool(_) => value,
+                                                        other => {
+                                                            let def_is_text = defs
+                                                                .get_untracked()
+                                                                .iter()
+                                                                .find(|def| def.key == key)
+                                                                .is_some_and(|def| {
+                                                                    matches!(
+                                                                        def.kind,
+                                                                        SettingKind::Text
+                                                                    )
+                                                                });
+                                                            if def_is_text {
+                                                                Value::String(other.to_string())
+                                                            } else {
+                                                                other
+                                                            }
+                                                        }
+                                                    };
+                                                    if !apply(key, value) {
+                                                        failed += 1;
+                                                    }
+                                                }
+                                                set_data_status.set(format!(
+                                                    "Imported {} of {total} settings ({skipped} skipped).",
+                                                    total - failed
+                                                ));
+                                            }
+                                            Err(message) => set_data_status.set(message),
+                                        }
+                                    }
+                                >
+                                    {tr("Settings.Data Settings.Import", "Import")}
+                                </button>
+                                {move || {
+                                    (!data_status.get().is_empty()).then(|| {
+                                        view! {
+                                            <p class="setting-status" role="status">
+                                                {data_status.get()}
+                                            </p>
+                                        }
+                                    })
+                                }}
+                            </div>
+                        }
+                    });
+                    let sync_block = block_visible(
+                        "sync",
+                        "sync pairing pair device code invite",
+                    )
+                    .then(|| {
+                        let device_name =
+                            setting_text(&all, "syncServerDeviceName", "").to_owned();
+                        view! {
+                            <div class="settings-custom sync-pairing-controls">
+                                <h3>{tr("Settings.Sync Settings.Pair Another Device", "Pair Another Device")}</h3>
+                                <label class="setting-row">
+                                    <span class="setting-label">
+                                        {tr("Settings.Sync Settings.Device Name", "Device Name")}
+                                    </span>
+                                    <input
+                                        type="text"
+                                        autocomplete="off"
+                                        prop:value=device_name
+                                        on:change=move |ev| {
+                                            apply(
+                                                "syncServerDeviceName".to_owned(),
+                                                Value::String(event_target_value(&ev)),
+                                            );
+                                        }
+                                    />
+                                </label>
+                                <button
+                                    type="button"
+                                    on:click=move |_| match on_action {
+                                        Some(action) => {
+                                            let name = defs
+                                                .get_untracked()
+                                                .iter()
+                                                .find(|def| def.key == "syncServerDeviceName")
+                                                .and_then(|def| def.value.as_str().map(str::to_owned))
+                                                .unwrap_or_default();
+                                            if name.trim().is_empty() {
+                                                set_pairing_status.set(tr(
+                                                    "Settings.Sync Settings.Device Name Required",
+                                                    "Enter a device name first.",
+                                                ));
+                                            } else {
+                                                action.run((
+                                                    "createPairingCode".to_owned(),
+                                                    serde_json::json!({ "deviceName": name }),
+                                                ));
+                                            }
+                                        }
+                                        None => set_pairing_status.set(
+                                            "Pairing is not wired in this build.".to_owned(),
+                                        ),
+                                    }
+                                >
+                                    {tr(
+                                        "Settings.Sync Settings.Create Pairing Code",
+                                        "Create Pairing Code",
+                                    )}
+                                </button>
+                                <label class="setting-row">
+                                    <span class="setting-label">
+                                        {tr(
+                                            "Settings.Sync Settings.Pair With Existing Device",
+                                            "Pair With Existing Device",
+                                        )}
+                                    </span>
+                                    <textarea
+                                        rows="3"
+                                        autocomplete="off"
+                                        spellcheck="false"
+                                        placeholder="opentubex-pairing-invite:..."
+                                        aria-label=tr(
+                                            "Settings.Sync Settings.Enter Pairing Code",
+                                            "Enter Pairing Code",
+                                        )
+                                        prop:value=move || pairing_code.get()
+                                        on:input=move |ev| {
+                                            set_pairing_code.set(event_target_value(&ev))
+                                        }
+                                    ></textarea>
+                                </label>
+                                <button
+                                    type="button"
+                                    on:click=move |_| {
+                                        let code = pairing_code.get_untracked();
+                                        match parse_pairing_code(&code) {
+                                            Ok(parsed) => match on_action {
+                                                Some(action) => {
+                                                    let name = defs
+                                                        .get_untracked()
+                                                        .iter()
+                                                        .find(|def| {
+                                                            def.key == "syncServerDeviceName"
+                                                        })
+                                                        .and_then(|def| {
+                                                            def.value.as_str().map(str::to_owned)
+                                                        })
+                                                        .unwrap_or_default();
+                                                    action.run((
+                                                        "usePairingCode".to_owned(),
+                                                        serde_json::json!({
+                                                            "code": code.trim(),
+                                                            "origin": parsed.origin,
+                                                            "invite": parsed.invite,
+                                                            "deviceName": name,
+                                                        }),
+                                                    ));
+                                                    set_pairing_status.set(format!(
+                                                        "Pairing code for {} accepted.",
+                                                        parsed.origin
+                                                    ));
+                                                }
+                                                None => set_pairing_status.set(format!(
+                                                    "Valid pairing code for {}, but pairing is not wired in this build.",
+                                                    parsed.origin
+                                                )),
+                                            },
+                                            Err(message) => set_pairing_status.set(message),
+                                        }
+                                    }
+                                >
+                                    {tr(
+                                        "Settings.Sync Settings.Check Pairing Code",
+                                        "Check Pairing Code",
+                                    )}
+                                </button>
+                                {move || {
+                                    (!pairing_status.get().is_empty()).then(|| {
+                                        view! {
+                                            <p class="setting-status" role="status">
+                                                {pairing_status.get()}
+                                            </p>
+                                        }
+                                    })
+                                }}
+                            </div>
+                        }
+                    });
                     let rows: Vec<&SettingDef> =
                         filter_settings(&all, &panel.get(), &query_text)
                             .into_iter()
                             .filter(|def| {
                                 def.key != INVIDIOUS_INSTANCE_KEY
                                     && !INVIDIOUS_LIST_KEYS.contains(&def.key.as_str())
+                                    // Rendered by the custom controls above.
+                                    && !matches!(
+                                        def.key.as_str(),
+                                        "baseTheme"
+                                            | "systemLightTheme"
+                                            | "systemDarkTheme"
+                                            | "mainColor"
+                                            | "secColor"
+                                            | "customThemes"
+                                            | "syncServerDeviceName"
+                                    )
                             })
                             .collect();
-                    if rows.is_empty() && picker.is_none() {
+                    if rows.is_empty()
+                        && picker.is_none()
+                        && theme_block.is_none()
+                        && data_block.is_none()
+                        && sync_block.is_none()
+                    {
                         return view! { <p class="empty" role="status">{tr("Settings.No Settings Found", "No Settings")}</p> }.into_any();
                     }
                     let rows_view = rows.into_iter()
@@ -911,7 +2578,10 @@ pub fn Settings(
                                             type="checkbox"
                                             prop:checked=checked
                                             on:change=move |ev| {
-                                                apply(key.clone(), Value::Bool(event_target_checked(&ev)))
+                                                apply(
+                                                    key.clone(),
+                                                    Value::Bool(event_target_checked(&ev)),
+                                                );
                                             }
                                         />
                                     }
@@ -919,14 +2589,19 @@ pub fn Settings(
                                 }
                                 SettingKind::Select(options) => {
                                     let current =
-                                        def.value.as_str().unwrap_or_default().to_owned();
+                                        option_value_string(&def.value).unwrap_or_default();
+                                    let aria = def.label.clone();
                                     view! {
-                                        <select on:change=move |ev| {
-                                            apply(
-                                                key.clone(),
-                                                Value::String(event_target_value(&ev)),
-                                            )
-                                        }>
+                                        <select
+                                            aria-label=aria
+                                            prop:value=current.clone()
+                                            on:change=move |ev| {
+                                                apply(
+                                                    key.clone(),
+                                                    Value::String(event_target_value(&ev)),
+                                                );
+                                            }
+                                        >
                                             {options
                                                 .iter()
                                                 .map(|(value, label)| {
@@ -945,17 +2620,21 @@ pub fn Settings(
                                         .into_any()
                                 }
                                 SettingKind::Text => {
-                                    let current =
-                                        def.value.as_str().unwrap_or_default().to_owned();
+                                    let current = match &def.value {
+                                        Value::String(text) => text.clone(),
+                                        other => other.to_string(),
+                                    };
+                                    let aria = def.label.clone();
                                     view! {
                                         <input
                                             type="text"
+                                            aria-label=aria
                                             prop:value=current
                                             on:change=move |ev| {
                                                 apply(
                                                     key.clone(),
                                                     Value::String(event_target_value(&ev)),
-                                                )
+                                                );
                                             }
                                         />
                                     }
@@ -978,7 +2657,7 @@ pub fn Settings(
                             }
                         })
                         .collect_view();
-                    view! { {picker} {rows_view} }.into_any()
+                    view! { {picker} {theme_block} {data_block} {sync_block} {rows_view} }.into_any()
                 }}
             </div>
         </section>
@@ -2063,6 +3742,260 @@ mod tests {
             "defaultInvidiousInstance"
         ));
         assert!(!invidious_picker_visible("general", "theme"));
+    }
+
+    #[test]
+    fn known_selects_get_vue_options_and_panels() {
+        // The shell sends string rows as text in the general panel;
+        // a known Vue select still renders as a select in its panel.
+        let mut def = SettingDef::from_value(&json!({
+            "key": "defaultQuality", "label": "defaultQuality",
+            "panel": "general", "kind": "text", "value": "720"
+        }));
+        enrich_setting_def(&mut def);
+        assert_eq!(def.panel, "playback");
+        let SettingKind::Select(options) = &def.kind else {
+            panic!("defaultQuality must be a select");
+        };
+        assert!(options.contains(&("720".into(), "720p".into())));
+        assert!(options.iter().any(|(value, _)| value == "auto"));
+        assert!(def.apply_change(json!("1080")));
+        assert_eq!(def.value, json!("1080"));
+        assert!(!def.apply_change(json!("9999")));
+
+        // Numeric Vue selects store numbers, even from a DOM string
+        // or a text row.
+        let mut columns = SettingDef::from_value(&json!({
+            "key": "gridColumns", "label": "Grid columns",
+            "panel": "appearance", "kind": "text", "value": "4"
+        }));
+        assert!(matches!(columns.kind, SettingKind::Select(_)));
+        assert!(columns.apply_change(json!("6")));
+        assert_eq!(columns.value, json!(6));
+
+        // Empty-string options and typed supplied options survive.
+        let thumb = SettingDef::from_value(&json!({
+            "key": "thumbnailPreference", "label": "Thumbnail",
+            "panel": "appearance", "kind": "text", "value": ""
+        }));
+        let SettingKind::Select(options) = &thumb.kind else {
+            panic!("thumbnailPreference must be a select");
+        };
+        assert_eq!(options[0].0, "");
+        assert_eq!(thumb.value, json!(""));
+
+        // A stored value outside the catalog is kept, not reset.
+        let theme = SettingDef::from_value(&json!({
+            "key": "baseTheme", "label": "Base Theme",
+            "panel": "appearance", "kind": "text", "value": "custom:mine"
+        }));
+        let SettingKind::Select(options) = &theme.kind else {
+            panic!("baseTheme must be a select");
+        };
+        assert!(options.iter().any(|(value, _)| value == "custom:mine"));
+        assert_eq!(theme.value, json!("custom:mine"));
+
+        // Static Vue selects added from their components, with
+        // numeric dispatch restored for the day/count rows.
+        for (key, panel, value, change, stored) in [
+            (
+                "extraThumbnailAction",
+                "appearance",
+                json!(""),
+                json!("playNext"),
+                json!("playNext"),
+            ),
+            (
+                "thumbnailLeftSwipeAction",
+                "appearance",
+                json!("disabled"),
+                json!("addToQueue"),
+                json!("addToQueue"),
+            ),
+            (
+                "inactiveChannelNotificationDays",
+                "general",
+                json!("0"),
+                json!("90"),
+                json!(90),
+            ),
+            (
+                "scheduledBackupKeepCount",
+                "data",
+                json!("5"),
+                json!("10"),
+                json!(10),
+            ),
+        ] {
+            let mut def = SettingDef::from_value(&json!({
+                "key": key, "label": key, "panel": "general",
+                "kind": "text", "value": value
+            }));
+            enrich_setting_def(&mut def);
+            assert_eq!(def.panel, panel, "{key}");
+            assert!(matches!(def.kind, SettingKind::Select(_)), "{key}");
+            assert!(def.apply_change(change), "{key}");
+            assert_eq!(def.value, stored, "{key}");
+        }
+    }
+
+    #[test]
+    fn conditional_rows_follow_parent_settings() {
+        let defs: Vec<SettingDef> = [
+            json!({"key": "listType", "label": "Layout", "panel": "appearance",
+                   "kind": "text", "value": "list"}),
+            json!({"key": "gridColumns", "label": "Columns", "panel": "appearance",
+                   "kind": "text", "value": "4"}),
+            json!({"key": "baseTheme", "label": "Theme", "panel": "appearance",
+                   "kind": "text", "value": "dark"}),
+            json!({"key": "systemLightTheme", "label": "Light", "panel": "appearance",
+                   "kind": "text", "value": "light"}),
+            json!({"key": "rememberHistory", "label": "History", "panel": "privacy",
+                   "kind": "toggle", "value": false}),
+            json!({"key": "historyRetentionDays", "label": "Retention", "panel": "privacy",
+                   "kind": "text", "value": "30"}),
+            json!({"key": "useTrayIcon", "label": "Tray", "panel": "general",
+                   "kind": "toggle", "value": true}),
+        ]
+        .iter()
+        .map(SettingDef::from_value)
+        .collect();
+        let appearance: Vec<&str> = filter_settings(&defs, "appearance", "")
+            .iter()
+            .map(|def| def.key.as_str())
+            .collect();
+        // gridColumns needs grid layout; system themes need the
+        // system base theme.
+        assert_eq!(appearance, ["listType", "baseTheme"]);
+        assert!(filter_settings(&defs, "privacy", "")
+            .iter()
+            .all(|def| def.key != "historyRetentionDays"));
+        // Electron-only rows never render on the web, even in search.
+        assert!(filter_settings(&defs, "general", "tray").is_empty());
+        // Absent parents read as their Vue defaults.
+        assert!(setting_visible("gridColumns", &[]));
+        assert!(!setting_visible("grayscaleScope", &[]));
+        assert!(setting_visible("historyRetentionDays", &[]));
+        // Cookie rows follow the auth mode exactly, and Shorts
+        // children follow the custom player toggle (default on).
+        assert!(setting_visible("loopShorts", &[]));
+        assert!(!setting_visible("showMobileSeekPreview", &[]));
+        let auth: Vec<SettingDef> = [json!({
+            "key": "ytDlpPlaybackAuthMode", "label": "Auth",
+            "panel": "advanced", "kind": "text", "value": "file"
+        })]
+        .iter()
+        .map(SettingDef::from_value)
+        .collect();
+        assert!(setting_visible("ytDlpPlaybackCookiesPath", &auth));
+        assert!(!setting_visible("ytDlpPlaybackCookiesBrowser", &auth));
+        assert!(setting_visible("ytDlpCookieUses", &auth));
+    }
+
+    #[test]
+    fn settings_export_import_round_trip_without_secrets() {
+        let defs: Vec<SettingDef> = [
+            json!({"key": "defaultQuality", "label": "Quality", "panel": "playback",
+                   "kind": "text", "value": "720"}),
+            json!({"key": "syncServerToken", "label": "Token", "panel": "sync",
+                   "kind": "text", "value": "secret"}),
+            json!({"key": "autoplay", "label": "Autoplay", "panel": "playback",
+                   "kind": "toggle", "value": true}),
+        ]
+        .iter()
+        .map(SettingDef::from_value)
+        .collect();
+        let exported = settings_export_ndjson(&defs);
+        assert!(!exported.contains("secret"));
+        assert!(!exported.contains("syncServerToken"));
+        let imported = parse_settings_import(&exported).unwrap();
+        assert_eq!(
+            imported,
+            [
+                ("defaultQuality".to_owned(), json!("720")),
+                ("autoplay".to_owned(), json!(true)),
+            ]
+        );
+        // Object and single-row spellings import too.
+        assert_eq!(
+            parse_settings_import(r#"{"autoplay": false}"#).unwrap(),
+            [("autoplay".to_owned(), json!(false))]
+        );
+        assert_eq!(
+            parse_settings_import(r#"{"_id": "autoplay", "value": false}"#).unwrap(),
+            [("autoplay".to_owned(), json!(false))]
+        );
+        assert!(parse_settings_import("").is_err());
+        assert!(parse_settings_import("not json").is_err());
+        assert!(!is_transferable_setting("proxyPassword"));
+        assert!(is_transferable_setting("defaultQuality"));
+    }
+
+    #[test]
+    fn pairing_code_validation_matches_protocol_shape() {
+        // base64url JSON, invite fields, https origin.
+        let payload = json!({
+            "version": 1,
+            "origin": "https://sync.example.com",
+            "sessionId": "abc",
+            "pairingSecret": "secret",
+            "recipientToken": "token",
+            "accountId": "account"
+        });
+        let encoded = {
+            // Test-local base64url encoder.
+            const ALPHABET: &[u8] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let bytes = payload.to_string().into_bytes();
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let first = chunk[0] as u32;
+                let second = *chunk.get(1).unwrap_or(&0) as u32;
+                let third = *chunk.get(2).unwrap_or(&0) as u32;
+                let triple = (first << 16) | (second << 8) | third;
+                out.push(ALPHABET[(triple >> 18) as usize & 63] as char);
+                out.push(ALPHABET[(triple >> 12) as usize & 63] as char);
+                if chunk.len() > 1 {
+                    out.push(ALPHABET[(triple >> 6) as usize & 63] as char);
+                }
+                if chunk.len() > 2 {
+                    out.push(ALPHABET[triple as usize & 63] as char);
+                }
+            }
+            out
+        };
+        let parsed = parse_pairing_code(&format!("opentubex-pairing-invite:{encoded}")).unwrap();
+        assert!(parsed.invite);
+        assert_eq!(parsed.origin, "https://sync.example.com");
+        assert_eq!(parsed.session_id, "abc");
+        for bad in [
+            "",
+            "opentubex-pairing-invite:not!base64",
+            "https://sync.example.com",
+            "opentubex-pairing-invite:e30", // {}
+        ] {
+            assert!(parse_pairing_code(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn custom_themes_join_theme_select_options() {
+        let mut defs: Vec<SettingDef> = [
+            json!({"key": "customThemes", "label": "Custom", "panel": "appearance",
+                   "kind": "text",
+                   "value": "[{\"id\": \"mine\", \"name\": \"My Theme\"}]"}),
+            json!({"key": "baseTheme", "label": "Theme", "panel": "appearance",
+                   "kind": "text", "value": "custom:mine"}),
+        ]
+        .iter()
+        .map(SettingDef::from_value)
+        .collect();
+        enrich_setting_defs(&mut defs);
+        let SettingKind::Select(options) = &defs[1].kind else {
+            panic!("baseTheme must be a select");
+        };
+        assert!(options.contains(&("custom:mine".into(), "My Theme".into())));
+        assert!(options.iter().any(|(value, _)| value == "system"));
     }
 
     #[test]

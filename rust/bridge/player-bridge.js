@@ -44,10 +44,40 @@ const variantView = track => pick(track, [
 const textView = track => pick(track, ['id', 'active', 'language', 'label', 'kind', 'roles'])
 const audioView = track => pick(track, ['id', 'active', 'language', 'label', 'roles', 'channelsCount', 'primary'])
 
+// Uniform shape for Shaka errors, MediaError and anything else, so
+// Rust matches on fixed fields instead of probing what arrived.
 function errorView(error) {
-  if (!error || typeof error !== 'object') return { message: String(error) }
-  return pick(error, ['severity', 'category', 'code', 'data', 'message'])
+  if (!error || typeof error !== 'object') {
+    return { severity: null, category: null, code: null, message: String(error ?? '') }
+  }
+  const view = {
+    severity: error.severity ?? null,
+    category: error.category ?? null,
+    code: error.code ?? null,
+    message: String(error.message ?? '')
+  }
+  if (error.data !== undefined) view.data = error.data
+  return view
 }
+
+function bufferedView(video) {
+  const ranges = video.buffered
+  if (!ranges) return []
+  const buffered = []
+  for (let i = 0; i < ranges.length; i++) {
+    buffered.push({ start: ranges.start(i), end: ranges.end(i) })
+  }
+  return buffered
+}
+
+// Position snapshot carried by every video event, so the host never
+// merges getState() into the detail. Non-finite (live duration,
+// pre-metadata) becomes null: detail stays plain JSON data.
+const positionView = video => ({
+  currentTime: Number.isFinite(video.currentTime) ? video.currentTime : null,
+  duration: Number.isFinite(video.duration) ? video.duration : null,
+  buffered: bufferedView(video)
+})
 
 /**
  * Structured bridge failure. `code` is stable for Rust to match on;
@@ -55,7 +85,7 @@ function errorView(error) {
  * Codes: extractor/* (library-missing, library-invalid, init-failed,
  * invalid-argument, po-token-failed, request-failed, no-player),
  * player/* (library-missing, library-invalid, invalid-argument,
- * init-failed, operation-failed), po-token/* (invalid-argument,
+ * init-failed, operation-failed, destroyed), po-token/* (invalid-argument,
  * library-missing, library-invalid, challenge-failed, mint-failed),
  * bridge/* (invalid-argument, no-player).
  */
@@ -91,8 +121,28 @@ function requireFunction(value, name, code) {
 /**
  * Creates a Shaka player bound to a <video> element.
  * Mirrors the surface FtShakaVideoPlayer.vue uses; policy stays in Rust.
+ *
+ * Idempotent per video element: while a player for `video` is alive (or
+ * still being created), repeat calls return that same player and the
+ * first call's options win; no second Shaka instance, no doubled
+ * listeners. A failed creation is forgotten, so a retry really retries.
+ * After destroy() the next call creates a fresh player. destroy() is
+ * itself idempotent: listeners come off once, Shaka is destroyed once,
+ * concurrent and repeat calls share one outcome, and no event fires
+ * after it. load/unload/play/pause/seek after destroy reject or throw
+ * BridgeError player/destroyed instead of touching a dead player.
+ *
+ * Every `video:*` event detail carries { currentTime, duration,
+ * buffered } (null when not finite yet); ratechange adds playbackRate,
+ * volumechange adds volume/muted, error adds the structured error.
+ * Shaka `loaded`/`buffering` carry the same position fields. The host
+ * forwards detail as-is; it never merges getState() into an event.
+ * `video:timeupdate` is throttled to one event per
+ * timeupdateIntervalMs (first one immediate); seeked and ended always
+ * fire at once with the final position and restart the throttle clock.
  * @param {object} options
- * @param {string} options.shakaUrl URL of the shaka-player ESM build the app ships
+ * @param {string} options.shakaUrl URL of the shaka-player build the app
+ *   ships (ESM default export, or UMD landing on the `shaka` global)
  * @param {HTMLVideoElement} options.video
  * @param {object} [options.config] passed to player.configure() before load
  * @param {(type: string, detail: object) => void} [options.onEvent]
@@ -101,9 +151,33 @@ function requireFunction(value, name, code) {
  *   supplied by Rust: (type, request) => void | Promise<void>
  * @param {Function} [options.responseFilter] shaka networking response filter,
  *   supplied by Rust: (type, response) => void | Promise<void>
+ * @param {number} [options.timeupdateIntervalMs] timeupdate throttle, default 250; 0 disables
  */
-export async function createPlayer(options = {}) {
-  const { shakaUrl, video, config, onEvent, requestFilter, responseFilter } = options ?? {}
+const playersByVideo = new WeakMap()
+
+export function createPlayer(options = {}) {
+  const video = options?.video
+  if (video && (typeof video === 'object' || typeof video === 'function')) {
+    const existing = playersByVideo.get(video)
+    if (existing) return existing
+    const pending = createPlayerOnce(options, () => {
+      if (playersByVideo.get(video) === pending) playersByVideo.delete(video)
+    })
+    playersByVideo.set(video, pending)
+    // A failed creation must not wedge the element forever.
+    pending.catch(() => {
+      if (playersByVideo.get(video) === pending) playersByVideo.delete(video)
+    })
+    return pending
+  }
+  return createPlayerOnce(options, () => {})
+}
+
+async function createPlayerOnce(options, forget) {
+  const {
+    shakaUrl, video, config, onEvent, requestFilter, responseFilter,
+    timeupdateIntervalMs = 250
+  } = options ?? {}
   requireNonEmptyString(shakaUrl, 'shakaUrl', 'player/invalid-argument')
   if (!video || typeof video.addEventListener !== 'function' ||
       typeof video.removeEventListener !== 'function' ||
@@ -113,6 +187,11 @@ export async function createPlayer(options = {}) {
   requireFunction(onEvent, 'onEvent', 'player/invalid-argument')
   requireFunction(requestFilter, 'requestFilter', 'player/invalid-argument')
   requireFunction(responseFilter, 'responseFilter', 'player/invalid-argument')
+  if (typeof timeupdateIntervalMs !== 'number' ||
+      !Number.isFinite(timeupdateIntervalMs) || timeupdateIntervalMs < 0) {
+    throw invalidArgument('timeupdateIntervalMs must be a finite number >= 0',
+      'player/invalid-argument')
+  }
   let shaka
   try {
     shaka = await importDefault(shakaUrl, 'shaka')
@@ -133,59 +212,105 @@ export async function createPlayer(options = {}) {
     throw bridgeFail('player/init-failed', 'Shaka player init failed', error)
   }
 
-  const emit = (type, detail = {}) => { try { onEvent?.(type, detail) } catch { /* Rust side gone */ } }
+  let destroyed = false
+  const emit = (type, detail = {}) => {
+    if (destroyed) return
+    try { onEvent?.(type, detail) } catch { /* Rust side gone */ }
+  }
   const disposers = []
-  for (const type of PLAYER_EVENTS) {
-    const handler = event => emit(type, type === 'error'
-      ? { error: errorView(event.detail) }
-      : pick(event, ['buffering']))
-    player.addEventListener(type, handler)
-    disposers.push(() => player.removeEventListener(type, handler))
-  }
-  for (const type of VIDEO_EVENTS) {
-    const handler = () => emit(`video:${type}`, type === 'error' ? { error: errorView(video.error) } : {})
-    video.addEventListener(type, handler)
-    disposers.push(() => video.removeEventListener(type, handler))
-  }
+  try {
+    for (const type of PLAYER_EVENTS) {
+      const handler = event => emit(type, type === 'error'
+        ? { ...positionView(video), error: errorView(event.detail) }
+        : type === 'loaded' || type === 'buffering'
+          ? { ...pick(event, ['buffering']), ...positionView(video) }
+          : pick(event, ['buffering']))
+      player.addEventListener(type, handler)
+      disposers.push(() => player.removeEventListener(type, handler))
+    }
+    let lastTimeupdateAt = -Infinity
+    for (const type of VIDEO_EVENTS) {
+      const handler = () => {
+        const now = Date.now()
+        if (type === 'timeupdate') {
+          if (now - lastTimeupdateAt < timeupdateIntervalMs) return
+          lastTimeupdateAt = now
+        }
+        // seeked/ended carry the settled position at once and restart
+        // the throttle, so the next timeupdate is not a duplicate.
+        if (type === 'seeked' || type === 'ended') lastTimeupdateAt = now
+        const detail = positionView(video)
+        if (type === 'ratechange') detail.playbackRate = video.playbackRate
+        if (type === 'volumechange') {
+          detail.volume = video.volume
+          detail.muted = video.muted
+        }
+        if (type === 'error') detail.error = errorView(video.error)
+        emit(`video:${type}`, detail)
+      }
+      video.addEventListener(type, handler)
+      disposers.push(() => video.removeEventListener(type, handler))
+    }
 
-  const engine = player.getNetworkingEngine()
-  if (requestFilter) engine.registerRequestFilter(requestFilter)
-  if (responseFilter) engine.registerResponseFilter(responseFilter)
-  const onRetry = ({ error }) => emit('retry', { error: errorView(error) })
-  engine.addEventListener('retry', onRetry)
-  disposers.push(() => engine.removeEventListener('retry', onRetry))
+    const engine = player.getNetworkingEngine()
+    if (requestFilter) engine.registerRequestFilter(requestFilter)
+    if (responseFilter) engine.registerResponseFilter(responseFilter)
+    const onRetry = ({ error }) => emit('retry', { error: errorView(error) })
+    engine.addEventListener('retry', onRetry)
+    disposers.push(() => engine.removeEventListener('retry', onRetry))
+  } catch (error) {
+    destroyed = true
+    disposers.forEach(dispose => { try { dispose() } catch { /* already failing */ } })
+    try { await player.destroy() } catch { /* already failing */ }
+    throw bridgeFail('player/init-failed', 'Shaka player init failed', error)
+  }
 
   const byId = (tracks, id) => tracks.find(track => track.id === id) ?? null
+  const assertAlive = () => {
+    if (destroyed) throw bridgeFail('player/destroyed', 'Player already destroyed')
+  }
+  let destroyPromise = null
 
-  return {
+  const api = {
     /** Load a DASH/HLS manifest (or a progressive file). startTime in seconds. */
     async load(url, startTime = null, mimeType = undefined) {
       requireNonEmptyString(url, 'url', 'player/invalid-argument')
+      assertAlive()
       try {
         return await player.load(url, startTime, mimeType)
       } catch (error) {
+        if (error instanceof BridgeError) throw error
         throw bridgeFail('player/operation-failed', 'Shaka load failed', error)
       }
     },
     async unload() {
+      assertAlive()
       try {
         return await player.unload()
       } catch (error) {
+        if (error instanceof BridgeError) throw error
         throw bridgeFail('player/operation-failed', 'Shaka unload failed', error)
       }
     },
-    async destroy() {
-      disposers.forEach(dispose => dispose())
-      try {
-        await player.destroy()
-      } catch (error) {
-        throw bridgeFail('player/operation-failed', 'Shaka destroy failed', error)
-      }
+    /** Idempotent: one teardown, shared by every caller. */
+    destroy() {
+      destroyPromise ??= (async () => {
+        destroyed = true
+        forget()
+        if (attachedPlayer === api) attachedPlayer = null
+        disposers.forEach(dispose => { try { dispose() } catch { /* keep tearing down */ } })
+        try {
+          await player.destroy()
+        } catch (error) {
+          throw bridgeFail('player/operation-failed', 'Shaka destroy failed', error)
+        }
+      })()
+      return destroyPromise
     },
 
-    play: () => video.play(),
-    pause: () => video.pause(),
-    seek: seconds => { video.currentTime = seconds },
+    play: () => { assertAlive(); return video.play() },
+    pause: () => { assertAlive(); return video.pause() },
+    seek: seconds => { assertAlive(); video.currentTime = seconds },
     setVolume: volume => { video.volume = volume },
     setMuted: muted => { video.muted = muted },
     setPlaybackRate: rate => { video.playbackRate = rate },
@@ -195,10 +320,6 @@ export async function createPlayer(options = {}) {
 
     /** Snapshot of everything the renderer read off player + video element. */
     getState() {
-      const buffered = []
-      for (let i = 0; i < video.buffered.length; i++) {
-        buffered.push({ start: video.buffered.start(i), end: video.buffered.end(i) })
-      }
       return {
         currentTime: video.currentTime,
         duration: video.duration,
@@ -212,7 +333,7 @@ export async function createPlayer(options = {}) {
         loop: video.loop,
         videoWidth: video.videoWidth,
         videoHeight: video.videoHeight,
-        buffered,
+        buffered: bufferedView(video),
         seekRange: player.seekRange(),
         isLive: player.isLive(),
         isDynamic: player.isDynamic(),
@@ -268,6 +389,7 @@ export async function createPlayer(options = {}) {
     getConfiguration: () => player.getConfiguration(),
     getStats: () => player.getStats()
   }
+  return api
 }
 
 // Accepts every shape a host can hand over: a module namespace

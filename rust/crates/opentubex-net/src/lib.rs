@@ -8,6 +8,7 @@
 pub mod http;
 pub mod invidious;
 pub mod rss;
+pub mod sponsorblock;
 
 /// The real transport also serves the Invidious client: a non-2xx JSON
 /// body is handed back as an error carrying that JSON, exactly the

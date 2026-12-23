@@ -219,12 +219,17 @@ test('surface is exported on OpenTubeXBridge', () => {
 // falls back to the global exactly as with the UMD build in a browser.
 const SHAKA_URL = 'data:text/javascript,export default undefined'
 
-function mockShaka({ loadError, attachError } = {}) {
-  const calls = { load: [], selectText: [], selectVariant: [], configure: [], filters: [] }
+function mockShaka({ loadError, attachError, engineError } = {}) {
+  const calls = {
+    load: [], selectText: [], selectVariant: [], configure: [], filters: [],
+    instances: 0, destroyCount: 0, lastPlayer: null
+  }
   class Player extends EventTarget {
+    constructor() { super(); calls.instances++; calls.lastPlayer = this }
     async attach(video) { this.video = video; if (attachError) throw attachError }
     configure(...args) { calls.configure.push(args) }
     getNetworkingEngine() {
+      if (engineError) throw engineError
       const engine = new EventTarget()
       engine.registerRequestFilter = fn => calls.filters.push(['request', fn])
       engine.registerResponseFilter = fn => calls.filters.push(['response', fn])
@@ -235,7 +240,7 @@ function mockShaka({ loadError, attachError } = {}) {
       if (loadError) throw loadError
     }
     async unload() {}
-    async destroy() { calls.destroyed = true }
+    async destroy() { calls.destroyed = true; calls.destroyCount++ }
     seekRange() { return { start: 0, end: 100 } }
     isLive() { return false }
     isDynamic() { return true }
@@ -279,7 +284,7 @@ function fakeVideo() {
   return video
 }
 
-async function withMockPlayer(options, fn) {
+async function withMockPlayer(options, fn, playerOptions = {}) {
   const { shaka, calls } = mockShaka(options)
   const video = fakeVideo()
   const events = []
@@ -288,7 +293,8 @@ async function withMockPlayer(options, fn) {
     const player = await createPlayer({
       shakaUrl: SHAKA_URL, video,
       onEvent: (type, detail) => events.push([type, detail]),
-      requestFilter: () => {}
+      requestFilter: () => {},
+      ...playerOptions
     })
     return await fn({ player, video, calls, events })
   } finally {
@@ -312,7 +318,9 @@ test('player: state, tracks, events, unknown caption id is a no-op', async () =>
     assert.deepEqual(calls.selectText, [12, null])
     assert.equal(calls.filters.length, 1)
     video.dispatchEvent(new Event('play'))
-    assert.deepEqual(events.at(-1), ['video:play', {}])
+    assert.deepEqual(events.at(-1), ['video:play', {
+      currentTime: 5, duration: 100, buffered: [{ start: 0, end: 50 }]
+    }])
     await player.destroy()
     assert.equal(calls.destroyed, true)
   })
@@ -342,6 +350,208 @@ test('player: coded errors for bad args, missing/invalid library, init, load', a
     await rejectsWithCode(player.load('https://example.invalid/m.mpd'),
       'player/operation-failed')
   })
+})
+
+test('player events carry position/duration/buffered; timeupdate throttled', async () => {
+  await withMockPlayer({}, async ({ player, video, calls, events }) => {
+    const position = { currentTime: 5, duration: 100, buffered: [{ start: 0, end: 50 }] }
+    video.dispatchEvent(new Event('loadedmetadata'))
+    assert.deepEqual(events.at(-1), ['video:loadedmetadata', position])
+    // Throttle window is an hour here: only the first timeupdate lands.
+    video.dispatchEvent(new Event('timeupdate'))
+    video.currentTime = 6
+    video.dispatchEvent(new Event('timeupdate'))
+    video.dispatchEvent(new Event('timeupdate'))
+    assert.deepEqual(events.filter(([type]) => type === 'video:timeupdate'),
+      [['video:timeupdate', position]])
+    // seeked/ended bypass the throttle with the settled position, and
+    // restart the clock so a following timeupdate stays suppressed.
+    video.currentTime = 42
+    video.dispatchEvent(new Event('seeked'))
+    assert.deepEqual(events.at(-1), ['video:seeked', { ...position, currentTime: 42 }])
+    video.dispatchEvent(new Event('timeupdate'))
+    assert.equal(events.filter(([type]) => type === 'video:timeupdate').length, 1)
+    video.currentTime = 100
+    video.dispatchEvent(new Event('ended'))
+    assert.deepEqual(events.at(-1), ['video:ended', { ...position, currentTime: 100 }])
+    // Fields the Rust parser reads, without any getState() merge.
+    video.playbackRate = 1.5
+    video.dispatchEvent(new Event('ratechange'))
+    assert.equal(events.at(-1)[1].playbackRate, 1.5)
+    video.volume = 0.3
+    video.muted = true
+    video.dispatchEvent(new Event('volumechange'))
+    assert.deepEqual(
+      { volume: events.at(-1)[1].volume, muted: events.at(-1)[1].muted },
+      { volume: 0.3, muted: true })
+    // Shaka loaded/buffering carry position too; live duration is null.
+    video.duration = Infinity
+    calls.lastPlayer.dispatchEvent(new Event('loaded'))
+    assert.deepEqual(events.at(-1),
+      ['loaded', { currentTime: 100, duration: null, buffered: position.buffered }])
+    const buffering = new Event('buffering')
+    buffering.buffering = true
+    calls.lastPlayer.dispatchEvent(buffering)
+    assert.equal(events.at(-1)[1].buffering, true)
+    assert.equal(events.at(-1)[1].currentTime, 100)
+    // Structured errors: fixed fields for Shaka and MediaError alike.
+    calls.lastPlayer.dispatchEvent(new CustomEvent('error', {
+      detail: { severity: 2, category: 1, code: 1001, message: 'network', data: ['x'] }
+    }))
+    assert.deepEqual(events.at(-1)[1].error,
+      { severity: 2, category: 1, code: 1001, message: 'network', data: ['x'] })
+    video.error = { code: 4, message: 'src not supported' }
+    video.dispatchEvent(new Event('error'))
+    assert.deepEqual(events.at(-1)[1].error,
+      { severity: null, category: null, code: 4, message: 'src not supported' })
+    await player.destroy()
+  }, { timeupdateIntervalMs: 3_600_000 })
+  await rejectsWithCode(
+    createPlayer({ shakaUrl: SHAKA_URL, video: fakeVideo(), timeupdateIntervalMs: -1 }),
+    'player/invalid-argument')
+})
+
+test('createPlayer idempotent per video; destroy clean and idempotent', async () => {
+  const { shaka, calls } = mockShaka()
+  const video = fakeVideo()
+  const events = []
+  globalThis.shaka = shaka
+  try {
+    const options = {
+      shakaUrl: SHAKA_URL, video,
+      onEvent: (type, detail) => events.push([type, detail])
+    }
+    // Concurrent and repeat calls share one player; first options win.
+    const [a, b] = await Promise.all([createPlayer(options), createPlayer(options)])
+    const c = await createPlayer({ ...options, onEvent: () => events.push(['forged', {}]) })
+    assert.equal(a, b)
+    assert.equal(a, c)
+    assert.equal(calls.instances, 1)
+    video.dispatchEvent(new Event('play'))
+    assert.deepEqual(events.map(([type]) => type), ['video:play'])
+    // Destroy: one teardown however often called, detach from send(),
+    // no events afterwards, dead-player calls fail structured.
+    attachPlayer(a)
+    await Promise.all([a.destroy(), a.destroy()])
+    await a.destroy()
+    assert.equal(calls.destroyCount, 1)
+    await rejectsWithCode(send('{"type":"play"}'), 'bridge/no-player')
+    video.dispatchEvent(new Event('play'))
+    assert.equal(events.length, 1)
+    await rejectsWithCode(a.load('https://example.invalid/m.mpd'), 'player/destroyed')
+    assert.throws(() => a.play(), error => error.code === 'player/destroyed')
+    // After destroy the same element gets a fresh player.
+    const fresh = await createPlayer(options)
+    assert.notEqual(fresh, a)
+    assert.equal(calls.instances, 2)
+    await fresh.destroy()
+    assert.equal(calls.destroyCount, 2)
+  } finally {
+    attachPlayer(null)
+    delete globalThis.shaka
+  }
+  // A failed creation is forgotten: the same element can retry.
+  const video2 = fakeVideo()
+  globalThis.shaka = mockShaka({ attachError: new Error('no MSE') }).shaka
+  try {
+    await rejectsWithCode(
+      createPlayer({ shakaUrl: SHAKA_URL, video: video2 }), 'player/init-failed')
+    globalThis.shaka = mockShaka().shaka
+    const retried = await createPlayer({ shakaUrl: SHAKA_URL, video: video2 })
+    await retried.destroy()
+  } finally {
+    delete globalThis.shaka
+  }
+  // Setup failure after attach (networking engine) also cleans up coded.
+  const engineFails = mockShaka({ engineError: new Error('no engine') })
+  globalThis.shaka = engineFails.shaka
+  try {
+    await rejectsWithCode(
+      createPlayer({ shakaUrl: SHAKA_URL, video: fakeVideo() }), 'player/init-failed')
+    assert.equal(engineFails.calls.destroyed, true)
+  } finally {
+    delete globalThis.shaka
+  }
+})
+
+// The host sequence app.rs runs: load the bridge module (it installs
+// window.OpenTubeXBridge), register the Rust event sink, createPlayer
+// with the shipped shakaUrl, attachPlayer, then send() commands while
+// position events leave as JSON strings. Shaka here is an ESM build
+// handed over by URL with no page global, the other shape from the
+// UMD-global mock above.
+test('host flow: window global, ESM shaka by URL, periodic position JSON', async () => {
+  globalThis.window = {}
+  try {
+    const mod = await import('./player-bridge.js?host-flow=1')
+    const bridge = globalThis.window.OpenTubeXBridge
+    assert.equal(bridge, mod.OpenTubeXBridge)
+    delete globalThis.shaka
+    const shakaSource = [
+      'export default {',
+      '  polyfill: { installAll() {} },',
+      '  Player: class extends EventTarget {',
+      '    async attach() { globalThis.__hostShakaCalls.push("attach") }',
+      '    configure() {}',
+      '    getNetworkingEngine() {',
+      '      const engine = new EventTarget()',
+      '      engine.registerRequestFilter = () => {}',
+      '      engine.registerResponseFilter = () => {}',
+      '      return engine',
+      '    }',
+      '    async load(url) { globalThis.__hostShakaCalls.push(`load:${url}`) }',
+      '    async unload() {}',
+      '    async destroy() { globalThis.__hostShakaCalls.push("destroy") }',
+      '  }',
+      '}'
+    ].join('\n')
+    globalThis.__hostShakaCalls = []
+    const video = fakeVideo()
+    const jsonEvents = []
+    bridge.onEvent(json => jsonEvents.push(JSON.parse(json)))
+    let now = 1_000
+    const realNow = Date.now
+    Date.now = () => now
+    try {
+      const player = await bridge.createPlayer({
+        shakaUrl: `data:text/javascript,${encodeURIComponent(shakaSource)}`,
+        video,
+        onEvent: (type, detail) => bridge.emitEvent(type, detail)
+      })
+      bridge.attachPlayer(player)
+      await bridge.send(JSON.stringify({
+        type: 'load', manifestSrc: 'https://example.invalid/m.mpd', autoplay: true
+      }))
+      assert.deepEqual(globalThis.__hostShakaCalls,
+        ['attach', 'load:https://example.invalid/m.mpd'])
+      assert.equal(video.paused, false)
+      // Periodic position: first timeupdate immediate, inside the
+      // 250 ms window suppressed, after it the next one lands with
+      // the fresh position, all as plain JSON for Rust.
+      video.dispatchEvent(new Event('timeupdate'))
+      now = 1_100
+      video.currentTime = 6
+      video.dispatchEvent(new Event('timeupdate'))
+      now = 1_300
+      video.currentTime = 7
+      video.dispatchEvent(new Event('timeupdate'))
+      assert.deepEqual(
+        jsonEvents.filter(event => event.type === 'video:timeupdate'),
+        [
+          { type: 'video:timeupdate', currentTime: 5, duration: 100, buffered: [{ start: 0, end: 50 }] },
+          { type: 'video:timeupdate', currentTime: 7, duration: 100, buffered: [{ start: 0, end: 50 }] }
+        ])
+      await player.destroy()
+      assert.equal(globalThis.__hostShakaCalls.at(-1), 'destroy')
+    } finally {
+      Date.now = realNow
+      bridge.attachPlayer(null)
+      bridge.onEvent(null)
+      delete globalThis.__hostShakaCalls
+    }
+  } finally {
+    delete globalThis.window
+  }
 })
 
 test('extractor page methods: raw page out, coded failures, arg checks', async () => {

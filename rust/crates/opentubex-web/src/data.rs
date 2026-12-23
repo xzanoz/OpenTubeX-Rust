@@ -957,6 +957,428 @@ pub fn merge_page_items(existing: &mut Vec<Value>, next: &[Value]) -> usize {
     added
 }
 
+// ---- SponsorBlock / DeArrow fetch ----
+//
+// The data end of `src/renderer/helpers/sponsorblock.js`: which
+// requests the settings allow, the URLs and prefix cache keys the
+// shell fetches with, and what a response means. The shell digests
+// the video ID (`player::hash_prefix`) and performs the fetch; a
+// failed request is an error here, never an empty result, so the
+// caller does not cache it as "no data" (the JS caches only a 404
+// or a parsed answer).
+
+use crate::player::{
+    correction_from_branding, segments_from_skip_response, Correction, SponsorSegment,
+};
+
+/// `sponsorBlockUrl` default in `src/settingsDefaults.js`; DeArrow
+/// branding is served by the same host.
+pub const DEFAULT_SPONSOR_BLOCK_URL: &str = "https://sponsor.ajay.app";
+/// `deArrowThumbnailGeneratorUrl` default in `settingsDefaults.js`.
+pub const DEFAULT_DE_ARROW_THUMBNAIL_URL: &str = "https://dearrow-thumb.ajay.app";
+
+/// One request for the shell to fetch. `cache_key` is the JS prefix
+/// cache key (`{base}:{hashPrefix}`): every video sharing the hash
+/// prefix shares the response, so the shell caches by it (256
+/// entries in the JS) and drops the entry when the fetch fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchRequest {
+    pub url: String,
+    pub cache_key: String,
+}
+
+/// The configured base URL for a SponsorBlock/DeArrow setting,
+/// cleaned like the settings page's `cleanupUrl` (trailing slashes
+/// and a trailing `/api` removed, so an imported value works too).
+/// An absent setting means the shell did not merge defaults, so the
+/// default applies; a present but empty or non-http(s) value is a
+/// broken configuration and yields `None` instead of a guess.
+fn sponsor_base(data: &AppData, key: &str, default: &str) -> Option<String> {
+    let raw = match data.setting(key) {
+        None => default,
+        Some(Value::String(value)) => value.trim(),
+        Some(_) => return None,
+    };
+    let cleaned = raw
+        .trim_end_matches('/')
+        .strip_suffix("/api")
+        .unwrap_or(raw.trim_end_matches('/'));
+    let host = cleaned
+        .strip_prefix("https://")
+        .or_else(|| cleaned.strip_prefix("http://"))?;
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    Some(cleaned.to_owned())
+}
+
+/// A lookup prefix is the first two SHA-256 bytes as lowercase hex
+/// (`getVideoHash`); anything else is a shell bug, not a request.
+fn valid_hash_prefix(hash_prefix: &str) -> bool {
+    hash_prefix.len() == 4
+        && hash_prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// The DeArrow branding request for a video (`fetchDeArrowData`):
+/// `{sponsorBlockUrl}/api/branding/{hashPrefix}`. `None` when
+/// neither DeArrow titles nor thumbnails are enabled (the list
+/// card's watch condition), the base URL is broken, or the prefix
+/// is not a hash prefix.
+pub fn dearrow_branding_request(data: &AppData, hash_prefix: &str) -> Option<FetchRequest> {
+    if !data.setting_bool("useDeArrowTitles", false)
+        && !data.setting_bool("useDeArrowThumbnails", false)
+    {
+        return None;
+    }
+    if !valid_hash_prefix(hash_prefix) {
+        return None;
+    }
+    let base = sponsor_base(data, "sponsorBlockUrl", DEFAULT_SPONSOR_BLOCK_URL)?;
+    Some(FetchRequest {
+        url: format!("{base}/api/branding/{hash_prefix}"),
+        cache_key: format!("{base}:{hash_prefix}"),
+    })
+}
+
+/// `encodeURIComponent`: everything but alphanumerics and
+/// `-_.!~*'()` is percent-encoded.
+fn encode_uri_component(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// The SponsorBlock segments request (`sponsorBlockSkipSegments`):
+/// `{sponsorBlockUrl}/api/skipSegments/{hashPrefix}` with the
+/// categories and action types as JSON arrays in the query. An
+/// empty `action_types` derives them like `getSponsorBlockSegments`
+/// in `helpers/player/utils.js` (`poi` joins `skip` when the
+/// highlight category is asked for); pass them explicitly for the
+/// chapter and info fetches. `None` when SponsorBlock is off, no
+/// category is asked for, the base URL is broken, or the prefix is
+/// not a hash prefix. Segments are not prefix-cached in the JS, so
+/// the cache key is the URL itself.
+pub fn sponsor_segments_request(
+    data: &AppData,
+    hash_prefix: &str,
+    categories: &[&str],
+    action_types: &[&str],
+) -> Option<FetchRequest> {
+    if !data.setting_bool("useSponsorBlock", false)
+        || categories.is_empty()
+        || !valid_hash_prefix(hash_prefix)
+    {
+        return None;
+    }
+    let base = sponsor_base(data, "sponsorBlockUrl", DEFAULT_SPONSOR_BLOCK_URL)?;
+    let derived;
+    let action_types = if action_types.is_empty() {
+        derived = if categories.contains(&"poi_highlight") {
+            vec!["skip", "poi"]
+        } else {
+            vec!["skip"]
+        };
+        &derived[..]
+    } else {
+        action_types
+    };
+    let json_list = |items: &[&str]| encode_uri_component(&serde_json::json!(items).to_string());
+    let url = format!(
+        "{base}/api/skipSegments/{hash_prefix}?categories={}&actionTypes={}",
+        json_list(categories),
+        json_list(action_types)
+    );
+    Some(FetchRequest {
+        cache_key: url.clone(),
+        url,
+    })
+}
+
+/// The DeArrow thumbnail request (`deArrowThumbnail`):
+/// `{deArrowThumbnailGeneratorUrl}/api/v1/getThumbnail?videoID=...`
+/// with `&time=` when a timestamp is known; the video ID goes in
+/// unencoded, as in the JS. `None` when DeArrow thumbnails are off
+/// or the base URL is broken. Not prefix-cached in the JS, so the
+/// cache key is the URL itself.
+pub fn dearrow_thumbnail_request(
+    data: &AppData,
+    video_id: &str,
+    timestamp: Option<f64>,
+) -> Option<FetchRequest> {
+    if !data.setting_bool("useDeArrowThumbnails", false) || video_id.is_empty() {
+        return None;
+    }
+    let base = sponsor_base(
+        data,
+        "deArrowThumbnailGeneratorUrl",
+        DEFAULT_DE_ARROW_THUMBNAIL_URL,
+    )?;
+    let mut url = format!("{base}/api/v1/getThumbnail?videoID={video_id}");
+    if let Some(timestamp) = timestamp {
+        // JS number-to-string: integers carry no decimal point.
+        if timestamp.fract() == 0.0 && timestamp.abs() < 1e21 {
+            url.push_str(&format!("&time={}", timestamp as i64));
+        } else {
+            url.push_str(&format!("&time={timestamp}"));
+        }
+    }
+    Some(FetchRequest {
+        cache_key: url.clone(),
+        url,
+    })
+}
+
+/// What a branding response means (`fetchDeArrowData` +
+/// `loadDeArrowBranding`): 404 is "no branding for this prefix" and
+/// parses to an empty correction the caller caches like the JS
+/// caches its empty entry; a video missing from a 200 prefix map
+/// is the same empty correction. Any other non-2xx is
+/// `Err("HTTP {status}")`, exactly the JS error, and a 2xx body
+/// that is not JSON is an error too: failures must not be cached
+/// as "no data".
+pub fn branding_response(status: u16, body: &str, video_id: &str) -> Result<Correction, String> {
+    if status == 404 {
+        return Ok(Correction::default());
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
+    }
+    let doc: Value = serde_json::from_str(body)
+        .map_err(|error| format!("DeArrow branding response is not JSON: {error}"))?;
+    Ok(correction_from_branding(&doc, video_id).unwrap_or_default())
+}
+
+/// What a skip-segments response means (`sponsorBlockSkipSegments`):
+/// 404 is "no segments registered", an empty list. A 2xx body is
+/// the prefix list, filtered to this video; a body that is not a
+/// JSON array is an error (the JS `flatMap` throws on it). Any
+/// other status is an error carrying the server's plain-text
+/// reason, or the status line when a proxy answered with an HTML
+/// page or an empty body.
+pub fn segments_response(
+    status: u16,
+    status_text: &str,
+    body: &str,
+    video_id: &str,
+) -> Result<Vec<SponsorSegment>, String> {
+    if status == 404 {
+        return Ok(Vec::new());
+    }
+    if !(200..300).contains(&status) {
+        let message = sponsor_error_message(body, status, status_text);
+        return Err(if message.is_empty() {
+            format!("HTTP {status} {status_text}").trim().to_owned()
+        } else {
+            message
+        });
+    }
+    let doc: Value = serde_json::from_str(body)
+        .map_err(|error| format!("SponsorBlock segments response is not JSON: {error}"))?;
+    if !doc.is_array() {
+        return Err("SponsorBlock segments response is not a JSON array".to_owned());
+    }
+    Ok(segments_from_skip_response(&doc, video_id))
+}
+
+/// The SponsorBlock full-video label request
+/// (`getSponsorBlockVideoLabel`): `{sponsorBlockUrl}/api/videoLabels/
+/// {hashPrefix}`, prefix-cached like branding (256 entries in the
+/// JS), so cards sharing a prefix share one response. `None` when
+/// SponsorBlock is off (the list card's watch condition), the base
+/// URL is broken, or the prefix is not a hash prefix.
+pub fn sponsor_video_label_request(data: &AppData, hash_prefix: &str) -> Option<FetchRequest> {
+    if !data.setting_bool("useSponsorBlock", false) || !valid_hash_prefix(hash_prefix) {
+        return None;
+    }
+    let base = sponsor_base(data, "sponsorBlockUrl", DEFAULT_SPONSOR_BLOCK_URL)?;
+    Some(FetchRequest {
+        url: format!("{base}/api/videoLabels/{hash_prefix}"),
+        cache_key: format!("{base}:{hash_prefix}"),
+    })
+}
+
+/// What a video-labels response means (`getSponsorBlockVideoLabel` +
+/// `selectSponsorBlockFullVideoLabel`): 404 is "no labels for this
+/// prefix" and a video missing from a 200 prefix list has no label;
+/// both are `Ok(None)`, which the caller caches like the JS caches
+/// its empty entry. The label is the first full-video segment by
+/// category priority (sponsor, exclusive_access, selfpromo), where
+/// a missing or null `actionType` counts as full, as in the JS. Any
+/// other non-2xx is an error carrying the server's reason, and a
+/// 2xx body that is not a JSON array is an error too: failures must
+/// not be cached as "no label", so the next card retries.
+pub fn video_label_response(
+    status: u16,
+    status_text: &str,
+    body: &str,
+    video_id: &str,
+) -> Result<Option<SponsorSegment>, String> {
+    if status == 404 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&status) {
+        let message = sponsor_error_message(body, status, status_text);
+        return Err(if message.is_empty() {
+            format!("HTTP {status} {status_text}").trim().to_owned()
+        } else {
+            message
+        });
+    }
+    let doc: Value = serde_json::from_str(body)
+        .map_err(|error| format!("SponsorBlock video labels response is not JSON: {error}"))?;
+    let Some(rows) = doc.as_array() else {
+        return Err("SponsorBlock video labels response is not a JSON array".to_owned());
+    };
+    let segments = rows
+        .iter()
+        .find(|row| row.get("videoID").and_then(Value::as_str) == Some(video_id))
+        .and_then(|row| row.get("segments"))
+        .and_then(Value::as_array);
+    let Some(segments) = segments else {
+        return Ok(None);
+    };
+    // Selection reads the raw rows: `SponsorSegment::from_value`
+    // defaults a missing action type to `skip`, but the JS counts a
+    // missing or null one as a full-video label.
+    for category in ["sponsor", "exclusive_access", "selfpromo"] {
+        let label = segments.iter().find(|segment| {
+            segment.get("category").and_then(Value::as_str) == Some(category)
+                && match segment.get("actionType") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(action)) => action == "full",
+                    Some(_) => false,
+                }
+        });
+        if let Some(label) = label {
+            return Ok(Some(SponsorSegment::from_value(label)));
+        }
+    }
+    Ok(None)
+}
+
+/// What a thumbnail response means (`deArrowThumbnail`): 204 is
+/// "no thumbnail generated", and any other failure status is
+/// logged and ignored in the JS, so both are `Ok(None)`; a 2xx
+/// answer is the final URL after redirects, which only the shell
+/// knows, so it passes `final_url` in.
+pub fn thumbnail_response(status: u16, final_url: &str) -> Option<String> {
+    if (200..300).contains(&status) && status != 204 && !final_url.is_empty() {
+        Some(final_url.to_owned())
+    } else {
+        None
+    }
+}
+
+/// `readSponsorBlockErrorMessage` without a DOM parser: SponsorBlock
+/// labels its plain-text reasons `text/html`, so the body decides.
+/// An HTML page (doctype, comment, or any element markup) reduces
+/// to its `<title>` with character references decoded, or to the
+/// status line when it has none; plain text, including a stray
+/// `<`, stays as it is. An empty body yields no message.
+fn sponsor_error_message(body: &str, status: u16, status_text: &str) -> String {
+    let body = body.trim();
+    if body.is_empty() {
+        return String::new();
+    }
+    if let Some(title) = html_title(body) {
+        if !title.is_empty() {
+            return title;
+        }
+    }
+    let is_page = body.starts_with("<!") || body.contains("<!--") || {
+        let bytes = body.as_bytes();
+        bytes.iter().enumerate().any(|(index, byte)| {
+            *byte == b'<'
+                && match bytes.get(index + 1) {
+                    Some(next) if next.is_ascii_alphabetic() => true,
+                    Some(b'/') => bytes
+                        .get(index + 2)
+                        .is_some_and(|next| next.is_ascii_alphabetic()),
+                    _ => false,
+                }
+        })
+    };
+    if is_page {
+        format!("HTTP {status} {status_text}").trim().to_owned()
+    } else {
+        body.to_owned()
+    }
+}
+
+/// The decoded text of the first `<title>` element, if any.
+fn html_title(body: &str) -> Option<String> {
+    let lower = body.to_ascii_lowercase();
+    let start = lower.find("<title")?;
+    let open_end = lower[start..].find('>')? + start + 1;
+    let close = lower[open_end..].find("</title")? + open_end;
+    Some(decode_entities(body[open_end..close].trim()))
+}
+
+/// Decodes the character references a title can carry: the named
+/// five and decimal/hex numeric references. Unknown or malformed
+/// references stay literal, as they render in the JS parser.
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let Some(end) = rest.find(';').filter(|end| *end <= 10) else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| {
+                    entity
+                        .strip_prefix('#')
+                        .and_then(|decimal| decimal.parse::<u32>().ok())
+                })
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(ch) => {
+                out.push(ch);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// What the shell (Tauri commands or web fetch) supplies. Methods
 /// are synchronous at this layer: an async shell resolves its
 /// futures before handing state over, keeping screens testable on
@@ -1733,6 +2155,237 @@ mod tests {
             1
         );
         assert!(page_items(&json!({"videos": []})).is_empty());
+    }
+
+    fn sponsor_data(settings: Value) -> AppData {
+        AppData::from_values(&[], MAIN_PROFILE_ID, settings, &[], &[])
+    }
+
+    #[test]
+    fn dearrow_branding_request_gates_on_settings() {
+        // Both toggles off (the defaults): no request.
+        let data = sponsor_data(json!({}));
+        assert_eq!(dearrow_branding_request(&data, "ab12"), None);
+
+        let data = sponsor_data(json!({"useDeArrowTitles": true}));
+        let request = dearrow_branding_request(&data, "ab12").unwrap();
+        assert_eq!(request.url, "https://sponsor.ajay.app/api/branding/ab12");
+        assert_eq!(request.cache_key, "https://sponsor.ajay.app:ab12");
+
+        // A custom base is cleaned like the settings page does.
+        let data = sponsor_data(json!({
+            "useDeArrowThumbnails": true,
+            "sponsorBlockUrl": "https://sb.example/api/"
+        }));
+        assert_eq!(
+            dearrow_branding_request(&data, "00ff").unwrap().url,
+            "https://sb.example/api/branding/00ff"
+        );
+
+        // Broken base or prefix: no guess, no request.
+        for settings in [
+            json!({"useDeArrowTitles": true, "sponsorBlockUrl": ""}),
+            json!({"useDeArrowTitles": true, "sponsorBlockUrl": "sb.example"}),
+            json!({"useDeArrowTitles": true, "sponsorBlockUrl": 42}),
+        ] {
+            assert_eq!(
+                dearrow_branding_request(&sponsor_data(settings), "ab12"),
+                None
+            );
+        }
+        let data = sponsor_data(json!({"useDeArrowTitles": true}));
+        for prefix in ["", "ab1", "ab123", "AB12", "zz12"] {
+            assert_eq!(dearrow_branding_request(&data, prefix), None, "{prefix}");
+        }
+    }
+
+    #[test]
+    fn sponsor_segments_request_builds_query() {
+        let data = sponsor_data(json!({}));
+        assert_eq!(
+            sponsor_segments_request(&data, "ab12", &["sponsor"], &[]),
+            None
+        );
+
+        let data = sponsor_data(json!({"useSponsorBlock": true}));
+        let request = sponsor_segments_request(&data, "ab12", &["sponsor", "intro"], &[]).unwrap();
+        assert_eq!(
+            request.url,
+            "https://sponsor.ajay.app/api/skipSegments/ab12\
+             ?categories=%5B%22sponsor%22%2C%22intro%22%5D&actionTypes=%5B%22skip%22%5D"
+        );
+        assert_eq!(request.cache_key, request.url);
+
+        // The highlight category adds the poi action type; explicit
+        // action types (chapter fetch) pass through.
+        let request = sponsor_segments_request(&data, "ab12", &["poi_highlight"], &[]).unwrap();
+        assert!(request
+            .url
+            .contains("actionTypes=%5B%22skip%22%2C%22poi%22%5D"));
+        let request = sponsor_segments_request(&data, "ab12", &["chapter"], &["chapter"]).unwrap();
+        assert!(request.url.contains("categories=%5B%22chapter%22%5D"));
+        assert!(request.url.contains("actionTypes=%5B%22chapter%22%5D"));
+
+        assert_eq!(sponsor_segments_request(&data, "ab12", &[], &[]), None);
+    }
+
+    #[test]
+    fn dearrow_thumbnail_request_and_response() {
+        let data = sponsor_data(json!({"useDeArrowTitles": true}));
+        assert_eq!(dearrow_thumbnail_request(&data, "v1", None), None);
+
+        let data = sponsor_data(json!({"useDeArrowThumbnails": true}));
+        assert_eq!(
+            dearrow_thumbnail_request(&data, "v1", Some(12.0))
+                .unwrap()
+                .url,
+            "https://dearrow-thumb.ajay.app/api/v1/getThumbnail?videoID=v1&time=12"
+        );
+        assert_eq!(
+            dearrow_thumbnail_request(&data, "v1", Some(12.5))
+                .unwrap()
+                .url,
+            "https://dearrow-thumb.ajay.app/api/v1/getThumbnail?videoID=v1&time=12.5"
+        );
+        assert_eq!(
+            dearrow_thumbnail_request(&data, "v1", None).unwrap().url,
+            "https://dearrow-thumb.ajay.app/api/v1/getThumbnail?videoID=v1"
+        );
+
+        assert_eq!(thumbnail_response(204, "https://x/t.jpg"), None);
+        assert_eq!(thumbnail_response(404, ""), None);
+        assert_eq!(
+            thumbnail_response(200, "https://x/t.jpg").as_deref(),
+            Some("https://x/t.jpg")
+        );
+    }
+
+    #[test]
+    fn branding_response_404_is_empty_failure_is_error() {
+        assert_eq!(
+            branding_response(404, "", "v1").unwrap(),
+            Correction::default()
+        );
+        assert_eq!(branding_response(500, "down", "v1"), Err("HTTP 500".into()));
+        assert!(branding_response(200, "not json", "v1").is_err());
+
+        // Prefix map: only this video's entry counts, a missing
+        // entry is the empty correction the JS caches.
+        let body = r#"{"other": {"titles": [{"title": "Nope", "locked": true}]},
+                       "v1": {"titles": [{"title": ">Hello  >World", "votes": 2}],
+                              "videoDuration": 61.9, "randomTime": 0.5}}"#;
+        let correction = branding_response(200, body, "v1").unwrap();
+        assert_eq!(correction.title.as_deref(), Some("Hello  World"));
+        assert_eq!(correction.video_duration, Some(61));
+        assert_eq!(
+            branding_response(200, body, "missing").unwrap(),
+            Correction::default()
+        );
+    }
+
+    #[test]
+    fn segments_response_filters_and_reports_errors() {
+        assert_eq!(
+            segments_response(404, "Not Found", "", "v1").unwrap(),
+            vec![]
+        );
+
+        let body = r#"[
+            {"videoID": "other", "segments": [{"UUID": "a", "category": "sponsor",
+             "actionType": "skip", "segment": [0, 5]}]},
+            {"videoID": "v1", "segments": [{"UUID": "b", "category": "intro",
+             "actionType": "skip", "segment": [5, 9]}]}
+        ]"#;
+        let segments = segments_response(200, "OK", body, "v1").unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].uuid, "b");
+        assert_eq!((segments[0].start, segments[0].end), (5.0, 9.0));
+
+        assert!(segments_response(200, "OK", "{}", "v1").is_err());
+        assert!(segments_response(200, "OK", "nope", "v1").is_err());
+
+        // Plain-text reason stays; an HTML page reduces to its
+        // title or the status line; empty body falls back to it.
+        assert_eq!(
+            segments_response(400, "Bad Request", "  Invalid category  ", "v1"),
+            Err("Invalid category".into())
+        );
+        assert_eq!(
+            segments_response(
+                502,
+                "Bad Gateway",
+                "<html><head><title>Down &amp; out</title></head><body>x</body></html>",
+                "v1"
+            ),
+            Err("Down & out".into())
+        );
+        assert_eq!(
+            segments_response(502, "Bad Gateway", "<html><body>proxy</body></html>", "v1"),
+            Err("HTTP 502 Bad Gateway".into())
+        );
+        assert_eq!(
+            segments_response(503, "Service Unavailable", "", "v1"),
+            Err("HTTP 503 Service Unavailable".into())
+        );
+        // A stray `<` alone is still plain text.
+        assert_eq!(
+            segments_response(400, "Bad Request", "start < end required", "v1"),
+            Err("start < end required".into())
+        );
+    }
+
+    #[test]
+    fn video_label_request_and_response() {
+        let data = sponsor_data(json!({}));
+        assert_eq!(sponsor_video_label_request(&data, "6161"), None);
+
+        let data = sponsor_data(json!({"useSponsorBlock": true}));
+        let request = sponsor_video_label_request(&data, "6161").unwrap();
+        assert_eq!(request.url, "https://sponsor.ajay.app/api/videoLabels/6161");
+        assert_eq!(request.cache_key, "https://sponsor.ajay.app:6161");
+        assert_eq!(sponsor_video_label_request(&data, "nope"), None);
+
+        // The JS test's prefix list: only this video's row counts,
+        // and a row with no segments has no label.
+        let body = r#"[
+            {"videoID": "aa-1", "segments": [{"UUID": "sponsor-1",
+             "category": "sponsor", "actionType": "full", "segment": [0, 0]}]},
+            {"videoID": "aa-2", "segments": []}
+        ]"#;
+        let label = video_label_response(200, "OK", body, "aa-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(label.uuid, "sponsor-1");
+        assert_eq!(label.category, "sponsor");
+        assert_eq!(video_label_response(200, "OK", body, "aa-2").unwrap(), None);
+        assert_eq!(video_label_response(200, "OK", body, "bb-1").unwrap(), None);
+        assert_eq!(
+            video_label_response(404, "Not Found", "", "aa-1").unwrap(),
+            None
+        );
+
+        // Priority beats list order; a missing or null action type
+        // counts as full, a skip segment never labels the video.
+        let body = r#"[{"videoID": "v1", "segments": [
+            {"UUID": "a", "category": "selfpromo", "segment": [0, 0]},
+            {"UUID": "b", "category": "sponsor", "actionType": "skip", "segment": [0, 5]},
+            {"UUID": "c", "category": "exclusive_access", "actionType": null, "segment": [0, 0]}
+        ]}]"#;
+        assert_eq!(
+            video_label_response(200, "OK", body, "v1")
+                .unwrap()
+                .unwrap()
+                .uuid,
+            "c"
+        );
+
+        // Failures are errors, never a cached "no label".
+        assert_eq!(
+            video_label_response(500, "Internal Server Error", "unavailable", "v1"),
+            Err("unavailable".into())
+        );
+        assert!(video_label_response(200, "OK", "{}", "v1").is_err());
+        assert!(video_label_response(200, "OK", "nope", "v1").is_err());
     }
 
     struct FakeShell;

@@ -12,6 +12,22 @@
 //! `seeked`, `skip-to-next`, `skip-to-prev`, the rate/volume/quality/
 //! subtitles updates) become [`BridgeEvent`].
 //!
+//! The host side of loading that bridge is [`BridgeHost`]: it starts
+//! `Loading` while the shell loads Shaka (`createPlayer` in
+//! `player-bridge.js`), queues commands issued before the bridge is
+//! ready instead of dropping them, and flushes them in order on
+//! `bridgeReady`; a load failure (`bridgeFailed`, or the bridge's
+//! `BridgeError` JSON) keeps the queue for a retry. Reported
+//! positions enter state through `timeupdate`, corrected for drift:
+//! stale pre-seek updates and small backward jitter never move the
+//! playhead backwards, a lost position reporting `0` is dropped
+//! (the `hasLostMediaPosition` guard in `FtShakaVideoPlayer.vue`),
+//! and a position that stays far from a seek target is eventually
+//! accepted as the truth. A `getState()` snapshot from the bridge
+//! merges through [`Player::merge_get_state`] under the same drift
+//! rules, so the host can resync after `createPlayer` resolves or
+//! whenever it polls, without the bridge merging state into events.
+//!
 //! Commands and events serialize to plain JSON objects
 //! (`{"type":"seek","seconds":12.5}`) with `serde_json`, the same
 //! document style the screens parse, so no extra dependency is needed.
@@ -329,10 +345,242 @@ impl BridgeCommand {
     }
 }
 
+/// Whether the JS bridge (Shaka) has finished loading in the host.
+/// `Loading` is the start state: the shell is still mounting the
+/// bridge, so commands queue instead of reaching a `send` that
+/// would reject them with `bridge/no-player`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum BridgeState {
+    #[default]
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+/// Host-side bridge loading state plus the pre-ready command queue.
+///
+/// Every command the player decides goes through [`BridgeHost::submit`]:
+/// ready, it passes straight through for the caller to dispatch;
+/// loading or failed, it is queued (coalesced, see below) and
+/// [`BridgeHost::mark_ready`] returns the queue to dispatch in order.
+/// A failure keeps the queue, so [`BridgeHost::retry`] followed by a
+/// successful load replays the pending `Load` and settings instead
+/// of losing them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BridgeHost {
+    pub state: BridgeState,
+    queue: Vec<BridgeCommand>,
+}
+
+impl BridgeHost {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.state == BridgeState::Ready
+    }
+
+    /// Commands waiting for the bridge, in dispatch order.
+    pub fn queued(&self) -> &[BridgeCommand] {
+        &self.queue
+    }
+
+    /// Routes commands: through when ready, into the queue otherwise.
+    /// Returns what the caller should dispatch now.
+    pub fn submit(
+        &mut self,
+        commands: impl IntoIterator<Item = BridgeCommand>,
+    ) -> Vec<BridgeCommand> {
+        if self.is_ready() {
+            return commands.into_iter().collect();
+        }
+        for command in commands {
+            self.enqueue(command);
+        }
+        Vec::new()
+    }
+
+    /// Coalescing enqueue: only the latest intent of each kind can
+    /// matter before the bridge exists. A `Load` (or `Stop`)
+    /// supersedes everything queued before it; `Play`/`Pause` are
+    /// one toggle; seek, rate, volume, quality and caption picks
+    /// replace their queued predecessor in place, keeping their
+    /// order relative to the `Load` they follow. The queue therefore
+    /// stays bounded by the command kinds, however long loading takes.
+    fn enqueue(&mut self, command: BridgeCommand) {
+        use BridgeCommand::*;
+        match &command {
+            Load { .. } | Stop => self.queue.clear(),
+            Play | Pause => self.queue.retain(|queued| !matches!(queued, Play | Pause)),
+            Seek { .. }
+            | SetRate { .. }
+            | SetVolume { .. }
+            | SetQuality { .. }
+            | SetCaption { .. } => {
+                if let Some(slot) = self.queue.iter_mut().find(|queued| {
+                    std::mem::discriminant(*queued) == std::mem::discriminant(&command)
+                }) {
+                    *slot = command;
+                    return;
+                }
+            }
+        }
+        self.queue.push(command);
+    }
+
+    /// The bridge finished loading; returns the queued commands to
+    /// dispatch in order. Idempotent: a second ready flushes nothing.
+    pub fn mark_ready(&mut self) -> Vec<BridgeCommand> {
+        self.state = BridgeState::Ready;
+        std::mem::take(&mut self.queue)
+    }
+
+    /// Loading failed (Shaka library missing/invalid, init error).
+    /// The queue is kept for the retry; commands submitted while
+    /// failed queue behind it the same way.
+    pub fn mark_failed(&mut self, message: &str) {
+        let message = message.trim();
+        self.state = BridgeState::Failed(if message.is_empty() {
+            "player bridge failed to load".to_owned()
+        } else {
+            message.to_owned()
+        });
+    }
+
+    /// A failed load is being attempted again. No-op unless failed:
+    /// a ready bridge that dies goes through `mark_failed` first.
+    pub fn retry(&mut self) {
+        if matches!(self.state, BridgeState::Failed(_)) {
+            self.state = BridgeState::Loading;
+        }
+    }
+}
+
+/// One `getState()` snapshot from the bridge player, or the position
+/// fields a bridge event detail carries (`currentTime`, `duration`,
+/// `buffered`). Every field is optional: the bridge reports
+/// non-finite positions (live duration, pre-metadata) as `null`,
+/// and a partial detail merges only what it actually carries.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlayerSnapshot {
+    pub current_time: Option<f64>,
+    pub duration: Option<f64>,
+    /// Buffered ranges in seconds; `None` when the detail carried
+    /// none, `Some(vec![])` when it reported nothing buffered.
+    pub buffered: Option<Vec<(f64, f64)>>,
+    /// Shaka `seekRange()` window, for live streams.
+    pub seek_range: Option<(f64, f64)>,
+    pub paused: Option<bool>,
+    pub ended: Option<bool>,
+    pub seeking: Option<bool>,
+    pub volume: Option<f64>,
+    pub muted: Option<bool>,
+    pub playback_rate: Option<f64>,
+    pub is_live: Option<bool>,
+    pub is_buffering: Option<bool>,
+}
+
+impl PlayerSnapshot {
+    /// Parses a `getState()` object, a position detail, or either
+    /// nested under `state`/`value`. Invalid ranges and non-finite
+    /// numbers are dropped, never guessed.
+    pub fn from_value(doc: &Value) -> Self {
+        let doc = ["state", "value"]
+            .iter()
+            .find_map(|key| doc.get(key).filter(|value| value.is_object()))
+            .filter(|_| number(doc, "currentTime").is_none())
+            .unwrap_or(doc);
+        let finite_number = |key: &str| number(doc, key).filter(|value| value.is_finite());
+        let range = |value: &Value| {
+            let (start, end) = match value {
+                Value::Array(pair) => (
+                    pair.first().and_then(Value::as_f64),
+                    pair.get(1).and_then(Value::as_f64),
+                ),
+                _ => (number(value, "start"), number(value, "end")),
+            };
+            match (start, end) {
+                (Some(start), Some(end)) if start.is_finite() && end.is_finite() => {
+                    let start = start.max(0.0);
+                    (end >= start).then_some((start, end))
+                }
+                _ => None,
+            }
+        };
+        let flag = |key: &str| doc.get(key).and_then(Value::as_bool);
+        Self {
+            current_time: finite_number("currentTime").map(|value| value.max(0.0)),
+            duration: finite_number("duration").filter(|value| *value > 0.0),
+            buffered: doc
+                .get("buffered")
+                .and_then(Value::as_array)
+                .map(|ranges| ranges.iter().filter_map(range).collect()),
+            seek_range: doc.get("seekRange").and_then(range),
+            paused: flag("paused"),
+            ended: flag("ended"),
+            seeking: flag("seeking"),
+            volume: finite_number("volume"),
+            muted: flag("muted"),
+            playback_rate: finite_number("playbackRate").or_else(|| finite_number("rate")),
+            is_live: flag("isLive"),
+            is_buffering: flag("isBuffering").or_else(|| flag("buffering")),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn to_json(&self) -> Value {
+        let mut doc = json!({ "type": "getState" });
+        let object = doc.as_object_mut().expect("json object");
+        let mut put = |key: &str, value: Value| {
+            if !value.is_null() {
+                object.insert(key.to_owned(), value);
+            }
+        };
+        put("currentTime", json!(self.current_time));
+        put("duration", json!(self.duration));
+        put(
+            "buffered",
+            self.buffered.as_ref().map_or(Value::Null, |ranges| {
+                json!(ranges
+                    .iter()
+                    .map(|(start, end)| json!({ "start": start, "end": end }))
+                    .collect::<Vec<_>>())
+            }),
+        );
+        put(
+            "seekRange",
+            self.seek_range.map_or(
+                Value::Null,
+                |(start, end)| json!({ "start": start, "end": end }),
+            ),
+        );
+        put("paused", json!(self.paused));
+        put("ended", json!(self.ended));
+        put("seeking", json!(self.seeking));
+        put("volume", json!(self.volume));
+        put("muted", json!(self.muted));
+        put("playbackRate", json!(self.playback_rate));
+        put("isLive", json!(self.is_live));
+        put("isBuffering", json!(self.is_buffering));
+        doc
+    }
+}
+
 /// An event from the JS bridge, named after the `FtShakaVideoPlayer`
 /// emits; parsing accepts both those kebab-case names and camelCase.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeEvent {
+    /// The shell finished loading the bridge/Shaka; queued commands
+    /// flush (see [`BridgeHost`]).
+    BridgeReady,
+    /// Loading the bridge/Shaka failed; the queue is kept for retry.
+    BridgeFailed {
+        message: String,
+    },
     Loaded {
         duration: f64,
     },
@@ -370,11 +618,18 @@ pub enum BridgeEvent {
     },
     SkipToNext,
     SkipToPrev,
+    /// A `getState()` snapshot (or bare position detail) to merge;
+    /// see [`Player::merge_get_state`].
+    Snapshot(PlayerSnapshot),
 }
 
 impl BridgeEvent {
     pub fn to_json(&self) -> Value {
         match self {
+            Self::BridgeReady => json!({ "type": "bridgeReady" }),
+            Self::BridgeFailed { message } => {
+                json!({ "type": "bridgeFailed", "message": message })
+            }
             Self::Loaded { duration } => json!({ "type": "loaded", "duration": duration }),
             Self::Play => json!({ "type": "play" }),
             Self::Playing => json!({ "type": "playing" }),
@@ -404,6 +659,7 @@ impl BridgeEvent {
             }
             Self::SkipToNext => json!({ "type": "skipToNext" }),
             Self::SkipToPrev => json!({ "type": "skipToPrev" }),
+            Self::Snapshot(snapshot) => snapshot.to_json(),
         }
     }
 
@@ -412,12 +668,33 @@ impl BridgeEvent {
         // normalized ones: Shaka events keep their names (`loaded`,
         // `buffering`, `error` with an `error` detail object) and
         // video-element events arrive prefixed (`video:play`, ...).
-        // The host forwards them through `emitEvent(type, detail)`,
-        // merging the player's `getState()` fields (`currentTime`,
-        // `duration`, `volume`, `muted`, `playbackRate`) into the
-        // detail; without them a `video:timeupdate` carries no
-        // position and is dropped rather than guessed.
+        // The host forwards them through `emitEvent(type, detail)`
+        // as-is: every video detail already carries the position
+        // snapshot (`currentTime`, `duration`, `buffered`, `null`
+        // when not finite yet), and the host never merges
+        // `getState()` into an event. A `getState` document merges
+        // separately as [`BridgeEvent::Snapshot`]. A
+        // `video:timeupdate` without a position is dropped rather
+        // than guessed.
+        // A rejected `createPlayer` crosses as the bridge's
+        // `BridgeError` JSON (`{name, code, message}`, no `type`):
+        // that is a bridge load failure, not a playback error.
+        if text(doc, &["name"]) == "BridgeError" {
+            let code = text(doc, &["code"]);
+            let message = text(doc, &["message"]);
+            return Some(Self::BridgeFailed {
+                message: match (code.is_empty(), message.is_empty()) {
+                    (false, false) => format!("{code}: {message}"),
+                    (false, true) => code,
+                    _ => message,
+                },
+            });
+        }
         Some(match text(doc, &["type"]).as_str() {
+            "bridgeReady" | "bridge:ready" => Self::BridgeReady,
+            "bridgeFailed" | "bridge:failed" => Self::BridgeFailed {
+                message: text_or_value(doc, &["message", "error"]),
+            },
             "loaded" | "video:loadedmetadata" => Self::Loaded {
                 duration: number(doc, "duration")
                     .or_else(|| doc.get("value").and_then(|v| number(v, "duration")))
@@ -426,10 +703,16 @@ impl BridgeEvent {
             "play" | "video:play" => Self::Play,
             "playing" | "video:playing" => Self::Playing,
             "pause" | "video:pause" => Self::Pause,
-            "waiting" | "video:waiting" => Self::Waiting,
-            // Shaka `buffering` detail is `{ buffering: bool }`; the
-            // resume side is covered by `video:playing`.
+            "waiting" | "video:waiting" | "loading" => Self::Waiting,
+            // Shaka `buffering` detail is `{ buffering: bool }` plus
+            // the position fields. The resume side is not itself a
+            // play (that is `video:playing`), but its position and
+            // buffered ranges still merge as a snapshot.
             "buffering" if flag(doc, "buffering") => Self::Waiting,
+            "buffering" => Self::Snapshot(PlayerSnapshot::from_value(doc)),
+            "getState" | "state" | "position" | "snapshot" => {
+                Self::Snapshot(PlayerSnapshot::from_value(doc))
+            }
             "timeupdate" | "timeUpdate" | "video:timeupdate" => Self::TimeUpdate {
                 current_time: number_or_value(doc, "currentTime")?,
                 duration: number(doc, "duration").unwrap_or(0.0),
@@ -454,8 +737,11 @@ impl BridgeEvent {
                 },
             },
             "seeking" | "video:seeking" => Self::Seeking,
+            // A `null` position (not finite yet) stays unknown:
+            // NaN, which applying keeps as the current playhead
+            // instead of rewinding to zero.
             "seeked" | "video:seeked" => Self::Seeked {
-                current_time: number_or_value(doc, "currentTime").unwrap_or(0.0),
+                current_time: number_or_value(doc, "currentTime").unwrap_or(f64::NAN),
             },
             "playback-rate-updated" | "rateChanged" | "video:ratechange" => Self::RateChanged {
                 rate: number_or_value(doc, "rate").or_else(|| number(doc, "playbackRate"))?,
@@ -489,10 +775,25 @@ impl BridgeEvent {
 #[derive(Clone, Debug)]
 pub struct Player {
     pub state: PlayerState,
+    /// Bridge loading state and pre-ready command queue; route every
+    /// command this player returns through [`Player::submit`].
+    pub bridge: BridgeHost,
+    /// `(from, target)` of the last seek/load, until a `timeupdate`
+    /// lands near the target or `seeked`/`loaded` confirms; stale
+    /// updates still on the `from` side are drift, not the position.
+    seek_pending: Option<(f64, f64)>,
+    /// Consecutive stale updates ignored against `seek_pending`; past
+    /// the cap the reported position wins (the seek did not land).
+    stale_ticks: u8,
     pub queue: Vec<QueueItem>,
     pub index: Option<usize>,
     pub current_time: f64,
     pub duration: f64,
+    /// Buffered ranges from the last position detail or snapshot.
+    pub buffered: Vec<(f64, f64)>,
+    /// Shaka seek window for live streams, when reported.
+    pub seek_range: Option<(f64, f64)>,
+    pub is_live: bool,
     pub seeking: bool,
     pub rate: f64,
     pub volume: f64,
@@ -513,10 +814,16 @@ impl Default for Player {
     fn default() -> Self {
         Self {
             state: PlayerState::Idle,
+            bridge: BridgeHost::new(),
+            seek_pending: None,
+            stale_ticks: 0,
             queue: Vec::new(),
             index: None,
             current_time: 0.0,
             duration: 0.0,
+            buffered: Vec::new(),
+            seek_range: None,
+            is_live: false,
             seeking: false,
             rate: 1.0,
             volume: 1.0,
@@ -539,6 +846,40 @@ impl Player {
 
     pub fn current(&self) -> Option<&QueueItem> {
         self.index.and_then(|index| self.queue.get(index))
+    }
+
+    /// Routes commands this player decided through the bridge host:
+    /// dispatched now when the bridge is ready, queued (coalesced)
+    /// while it loads or after it failed. Returns what to dispatch.
+    pub fn submit(&mut self, commands: Vec<BridgeCommand>) -> Vec<BridgeCommand> {
+        self.bridge.submit(commands)
+    }
+
+    /// The shell loaded the bridge/Shaka; returns the queued
+    /// commands to dispatch in order.
+    pub fn bridge_ready(&mut self) -> Vec<BridgeCommand> {
+        self.bridge.mark_ready()
+    }
+
+    /// Loading the bridge/Shaka failed; queued commands are kept
+    /// for [`Player::bridge_retry`], and the failure is the visible
+    /// player error unless playback already ended.
+    pub fn bridge_failed(&mut self, message: &str) {
+        self.bridge.mark_failed(message);
+        if self.state != PlayerState::Ended {
+            if let BridgeState::Failed(message) = &self.bridge.state {
+                self.state = PlayerState::Error(message.clone());
+            }
+        }
+    }
+
+    /// A failed bridge load is being attempted again; the queued
+    /// commands flush when it reports ready.
+    pub fn bridge_retry(&mut self) {
+        self.bridge.retry();
+        if matches!(self.state, PlayerState::Error(_)) {
+            self.state = PlayerState::Loading;
+        }
     }
 
     /// Replaces the queue, keeping `current_id` current when present.
@@ -578,8 +919,16 @@ impl Player {
         // `None` for a load outside the queue, never a stale index.
         self.index = index;
         self.state = PlayerState::Loading;
+        // Updates still reporting the previous video are stale
+        // against this start until `loaded` confirms the new media.
+        let from = self.current_time;
         self.current_time = finite(start_time, 0.0).max(0.0);
+        self.seek_pending = Some((from, self.current_time));
+        self.stale_ticks = 0;
         self.duration = 0.0;
+        self.buffered.clear();
+        self.seek_range = None;
+        self.is_live = false;
         self.seeking = false;
         self.formats.clear();
         self.selected_format = None;
@@ -630,6 +979,11 @@ impl Player {
     pub fn stop(&mut self) -> Vec<BridgeCommand> {
         self.state = PlayerState::Idle;
         self.current_time = 0.0;
+        self.buffered.clear();
+        self.seek_range = None;
+        self.is_live = false;
+        self.seek_pending = None;
+        self.stale_ticks = 0;
         self.seeking = false;
         vec![BridgeCommand::Stop]
     }
@@ -644,7 +998,9 @@ impl Player {
         if self.duration > 0.0 {
             target = target.min(self.duration);
         }
+        self.seek_pending = Some((self.current_time, target));
         self.current_time = target;
+        self.stale_ticks = 0;
         if self.state == PlayerState::Ended && target < self.duration {
             self.state = PlayerState::Paused;
         }
@@ -903,14 +1259,171 @@ impl Player {
         }
     }
 
+    /// The position a `timeupdate` may move the playhead to, or
+    /// `None` when the report is drift to drop. `timeupdate` fires
+    /// about every 250 ms, so while playing a step backwards smaller
+    /// than a tick is jitter; a larger one is a loop wrap or a seek
+    /// made in the bridge's own controls and is accepted. Against a
+    /// pending seek/load target, reports far from it are the stale
+    /// pre-seek position, dropped until one lands near the target,
+    /// `seeked`/`loaded` confirms, or enough of them pile up that
+    /// the seek plainly did not land and the report is the truth.
+    fn corrected_position(&mut self, reported: f64) -> Option<f64> {
+        /// Landing within this of the seek target counts as arrived.
+        const SEEK_TOLERANCE: f64 = 0.5;
+        /// Stale ticks tolerated before the report wins (~2 s).
+        const MAX_STALE_TICKS: u8 = 8;
+        /// Backward jitter absorbed while playing (~one tick).
+        const JITTER: f64 = 0.35;
+        let reported = finite(reported, self.current_time).max(0.0);
+        if let Some((from, target)) = self.seek_pending {
+            if (reported - target).abs() <= SEEK_TOLERANCE {
+                self.seek_pending = None;
+                self.stale_ticks = 0;
+                return Some(reported);
+            }
+            // Still on the pre-seek side of the target: stale. Past
+            // the target the other way is progress or another seek
+            // (a SponsorBlock skip landing, then playback moving on),
+            // never the old position, so it is accepted at once.
+            let stale = from == target || (reported - target).signum() == (from - target).signum();
+            if !stale {
+                self.seek_pending = None;
+                self.stale_ticks = 0;
+                return Some(reported);
+            }
+            self.stale_ticks += 1;
+            if self.stale_ticks <= MAX_STALE_TICKS {
+                return None;
+            }
+            self.seek_pending = None;
+            self.stale_ticks = 0;
+            return Some(reported);
+        }
+        if matches!(self.state, PlayerState::Playing | PlayerState::Buffering) {
+            // Media replaced under Shaka recovery reports 0 until
+            // the position is restored (`hasLostMediaPosition`); a
+            // real wrap reports a small nonzero next tick and lands.
+            if reported == 0.0 && self.current_time > JITTER {
+                return None;
+            }
+            if reported < self.current_time && self.current_time - reported <= JITTER {
+                return Some(self.current_time);
+            }
+        }
+        Some(reported)
+    }
+
+    /// Seconds buffered ahead of the playhead, for a progress bar.
+    pub fn buffered_ahead(&self) -> f64 {
+        self.buffered
+            .iter()
+            .filter(|(start, end)| *start <= self.current_time && self.current_time < *end)
+            .map(|(_, end)| end - self.current_time)
+            .fold(0.0, f64::max)
+    }
+
+    /// Merges one `getState()` document from the bridge player.
+    /// Returns any commands the merged position triggers
+    /// (SponsorBlock skip, autoplay next on an ended snapshot).
+    pub fn merge_get_state(&mut self, doc: &Value) -> Vec<BridgeCommand> {
+        self.merge_snapshot(PlayerSnapshot::from_value(doc))
+    }
+
+    /// Merges a snapshot under the same rules as events: position
+    /// goes through drift correction (a stale snapshot never
+    /// rewinds a seek), settings clamp, and state only syncs
+    /// between playing/paused/buffering, so the fresh-player
+    /// snapshot right after `createPlayer` (`paused`, position 0)
+    /// cannot cancel a load that is still in flight. Idle and
+    /// error keep their state and position; settings still merge.
+    pub fn merge_snapshot(&mut self, snapshot: PlayerSnapshot) -> Vec<BridgeCommand> {
+        if let Some(volume) = snapshot.volume {
+            self.volume = finite(volume, self.volume).clamp(0.0, 1.0);
+        }
+        if let Some(muted) = snapshot.muted {
+            self.muted = muted;
+        }
+        if let Some(rate) = snapshot.playback_rate {
+            self.rate = finite(rate, self.rate).clamp(0.1, 4.0);
+        }
+        if matches!(self.state, PlayerState::Idle | PlayerState::Error(_)) {
+            return Vec::new();
+        }
+        if let Some(duration) = snapshot.duration {
+            self.duration = duration;
+        }
+        if let Some(buffered) = snapshot.buffered {
+            self.buffered = buffered;
+        }
+        if snapshot.seek_range.is_some() {
+            self.seek_range = snapshot.seek_range;
+        }
+        if let Some(is_live) = snapshot.is_live {
+            self.is_live = is_live;
+        }
+        if let Some(seeking) = snapshot.seeking {
+            self.seeking = seeking;
+        }
+        let mut position_accepted = false;
+        if let Some(reported) = snapshot.current_time {
+            match self.corrected_position(reported) {
+                Some(position) => {
+                    self.current_time = position;
+                    position_accepted = true;
+                }
+                None => return Vec::new(),
+            }
+        }
+        if snapshot.ended == Some(true)
+            && !matches!(self.state, PlayerState::Loading | PlayerState::Ended)
+        {
+            return self.apply_event(BridgeEvent::Ended);
+        }
+        match (snapshot.is_buffering, snapshot.paused) {
+            (Some(true), _) if matches!(self.state, PlayerState::Playing) => {
+                self.state = PlayerState::Buffering;
+            }
+            (_, Some(true))
+                if matches!(self.state, PlayerState::Playing | PlayerState::Buffering) =>
+            {
+                self.state = PlayerState::Paused;
+            }
+            (_, Some(false))
+                if matches!(self.state, PlayerState::Paused | PlayerState::Buffering) =>
+            {
+                self.state = PlayerState::Playing;
+            }
+            _ => {}
+        }
+        if position_accepted {
+            self.sponsor_skip()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Applies one bridge event, returning any commands it triggers
-    /// (SponsorBlock skip, autoplay next, skip-to-next/prev).
+    /// (bridge-ready queue flush, SponsorBlock skip, autoplay next,
+    /// skip-to-next/prev).
     pub fn apply_event(&mut self, event: BridgeEvent) -> Vec<BridgeCommand> {
         match event {
+            BridgeEvent::BridgeReady => self.bridge_ready(),
+            BridgeEvent::BridgeFailed { message } => {
+                self.bridge_failed(&message);
+                Vec::new()
+            }
             BridgeEvent::Loaded { duration } => {
                 // `waiting` can precede `loaded`; keep buffering then.
                 if matches!(self.state, PlayerState::Loading | PlayerState::Buffering) {
-                    self.duration = finite(duration, 0.0).max(0.0);
+                    // New media confirmed; its reports are the position.
+                    self.seek_pending = None;
+                    self.stale_ticks = 0;
+                    // A null/live duration parses as 0 and must not
+                    // wipe a duration the shell already knew.
+                    if duration.is_finite() && duration > 0.0 {
+                        self.duration = duration;
+                    }
                     if self.state == PlayerState::Loading {
                         self.state = PlayerState::Paused;
                     }
@@ -948,9 +1461,14 @@ impl Player {
                 if self.state == PlayerState::Idle {
                     return Vec::new();
                 }
-                self.current_time = finite(current_time, self.current_time).max(0.0);
                 if duration > 0.0 {
                     self.duration = duration;
+                }
+                // Dropped drift leaves the playhead (and SponsorBlock
+                // decisions) where the seek/load put it.
+                match self.corrected_position(current_time) {
+                    Some(position) => self.current_time = position,
+                    None => return Vec::new(),
                 }
                 self.sponsor_skip()
             }
@@ -959,6 +1477,8 @@ impl Player {
                     return Vec::new();
                 }
                 self.state = PlayerState::Ended;
+                self.seek_pending = None;
+                self.stale_ticks = 0;
                 if self.duration > 0.0 {
                     self.current_time = self.duration;
                 }
@@ -981,6 +1501,10 @@ impl Player {
             }
             BridgeEvent::Seeked { current_time } => {
                 self.seeking = false;
+                // The bridge confirms where the seek landed, even
+                // when that is not the requested target.
+                self.seek_pending = None;
+                self.stale_ticks = 0;
                 self.current_time = finite(current_time, self.current_time).max(0.0);
                 Vec::new()
             }
@@ -1026,6 +1550,7 @@ impl Player {
             }
             BridgeEvent::SkipToNext => self.next(),
             BridgeEvent::SkipToPrev => self.previous(),
+            BridgeEvent::Snapshot(snapshot) => self.merge_snapshot(snapshot),
         }
     }
 }
@@ -1197,10 +1722,13 @@ pub fn skip_segments_url(base: &str, hash_prefix: &str, categories: &[&str]) -> 
 /// Thin binding to `window.OpenTubeXBridge`, which the JS side installs
 /// when it mounts the player into `#player-bridge`. It must expose
 /// `send(jsonString)` and `onEvent(callback)` where the callback
-/// receives one event JSON string per bridge event.
+/// receives one event JSON string per bridge event, plus
+/// `createPlayer(options)`, `attachPlayer(player)` and
+/// `emitEvent(type, detail)` for the host call below.
 #[cfg(target_arch = "wasm32")]
 pub mod bridge {
     use super::{BridgeCommand, BridgeEvent};
+    use leptos::web_sys::js_sys::{Function, Object, Reflect, JSON};
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen]
@@ -1213,6 +1741,136 @@ pub mod bridge {
 
         #[wasm_bindgen(catch, js_namespace = ["window", "OpenTubeXBridge"], js_name = onEvent)]
         fn on_event(callback: &Closure<dyn FnMut(String)>) -> Result<(), JsValue>;
+
+        #[wasm_bindgen(catch, js_namespace = ["window", "OpenTubeXBridge"], js_name = createPlayer)]
+        fn create_player_js(options: &JsValue) -> Result<JsValue, JsValue>;
+
+        #[wasm_bindgen(catch, js_namespace = ["window", "OpenTubeXBridge"], js_name = attachPlayer)]
+        fn attach_player_js(player: &JsValue) -> Result<(), JsValue>;
+
+        #[wasm_bindgen(catch, js_namespace = ["window", "OpenTubeXBridge"], js_name = emitEvent)]
+        fn emit_event_js(kind: &str, detail: &JsValue) -> Result<(), JsValue>;
+    }
+
+    fn detail(pairs: &[(&str, JsValue)]) -> JsValue {
+        let object = Object::new();
+        for (key, value) in pairs {
+            let _ = Reflect::set(&object, &JsValue::from_str(key), value);
+        }
+        JsValue::from(object)
+    }
+
+    fn emit(kind: &str, detail: &JsValue) -> bool {
+        emit_event_js(kind, detail).is_ok()
+    }
+
+    /// Tells the registered event handler the bridge is ready, so
+    /// queued commands flush. For hosts that created the player
+    /// themselves; [`create_player`] and [`attach_player`] emit it.
+    pub fn notify_bridge_ready() -> bool {
+        emit("bridgeReady", &detail(&[]))
+    }
+
+    /// Tells the registered event handler loading the bridge failed;
+    /// the queued commands are kept for a retry.
+    pub fn notify_bridge_failed(message: &str) -> bool {
+        emit(
+            "bridgeFailed",
+            &detail(&[("message", JsValue::from_str(message))]),
+        )
+    }
+
+    /// The message a rejected `createPlayer` carries: the bridge's
+    /// `BridgeError` JSON (`{name, code, message}`) keeps its code,
+    /// anything else falls back to its `message` or string form.
+    fn failure_message(error: &JsValue) -> String {
+        if let Some(text) = error.as_string() {
+            if !text.is_empty() {
+                return text;
+            }
+        }
+        if let Ok(text) = JSON::stringify(error) {
+            if let Some(text) = JsValue::from(text).as_string() {
+                if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(BridgeEvent::BridgeFailed { message }) =
+                        BridgeEvent::from_json(&doc)
+                    {
+                        if !message.is_empty() {
+                            return message;
+                        }
+                    }
+                }
+            }
+        }
+        Reflect::get(error, &JsValue::from_str("message"))
+            .ok()
+            .and_then(|message| message.as_string())
+            .filter(|message| !message.is_empty())
+            .unwrap_or_else(|| "player bridge failed to load".to_owned())
+    }
+
+    /// Attaches a player `createPlayer` resolved with: routes
+    /// `send` to it, merges its `getState()` snapshot, then reports
+    /// `bridgeReady` so queued commands flush in order. False when
+    /// the bridge is absent or refuses the player.
+    pub fn attach_player(player: &JsValue) -> bool {
+        if attach_player_js(player).is_err() {
+            return false;
+        }
+        if let Ok(get_state) = Reflect::get(player, &JsValue::from_str("getState")) {
+            if let Ok(get_state) = get_state.dyn_into::<Function>() {
+                if let Ok(state) = get_state.call0(player) {
+                    emit("getState", &state);
+                }
+            }
+        }
+        notify_bridge_ready()
+    }
+
+    /// Host call for `createPlayer({shakaUrl, video, onEvent})`:
+    /// bridge events forward through `emitEvent` to the registered
+    /// handler as-is (their detail already carries the position),
+    /// resolution attaches the player and reports ready, rejection
+    /// reports `bridgeFailed` with the `BridgeError` code and
+    /// message. False only when the call itself cannot start
+    /// (bridge absent); loading failure arrives as the event.
+    pub fn create_player(shaka_url: &str, video: &JsValue) -> bool {
+        let on_event = Closure::wrap(Box::new(|kind: JsValue, detail: JsValue| {
+            if let Some(kind) = kind.as_string() {
+                emit(&kind, &detail);
+            }
+        }) as Box<dyn FnMut(JsValue, JsValue)>)
+        .into_js_value();
+        let options = detail(&[
+            ("shakaUrl", JsValue::from_str(shaka_url)),
+            ("video", video.clone()),
+            ("onEvent", on_event),
+        ]);
+        let created = match create_player_js(&options) {
+            Ok(created) => created,
+            Err(error) => {
+                notify_bridge_failed(&failure_message(&error));
+                return false;
+            }
+        };
+        let then = Reflect::get(&created, &JsValue::from_str("then"))
+            .ok()
+            .and_then(|then| then.dyn_into::<Function>().ok());
+        let Some(then) = then else {
+            notify_bridge_failed("createPlayer did not return a promise");
+            return false;
+        };
+        let on_ok = Closure::once_into_js(move |player: JsValue| {
+            if !attach_player(&player) {
+                notify_bridge_failed("player bridge refused the created player");
+            }
+            JsValue::UNDEFINED
+        });
+        let on_err = Closure::once_into_js(move |error: JsValue| {
+            notify_bridge_failed(&failure_message(&error));
+            JsValue::UNDEFINED
+        });
+        then.call2(&created, &on_ok, &on_err).is_ok()
     }
 
     /// False when the bridge is absent or refuses the command; the
@@ -1707,7 +2365,7 @@ mod tests {
     #[test]
     fn raw_bridge_event_shapes_parse() {
         // player-bridge.js createPlayer onEvent types, forwarded via
-        // emitEvent with getState() fields merged into the detail.
+        // emitEvent; detail already carries position/duration/buffered.
         let parse = |doc: Value| BridgeEvent::from_json(&doc);
         assert_eq!(
             parse(json!({"type": "video:play"})),
@@ -1721,11 +2379,35 @@ mod tests {
             parse(json!({"type": "buffering", "buffering": true})),
             Some(BridgeEvent::Waiting)
         );
-        // Buffering over is not itself a resume; video:playing is.
+        // Buffering over is not itself a resume (video:playing is),
+        // but its position detail still merges as a snapshot.
         assert_eq!(
-            parse(json!({"type": "buffering", "buffering": false})),
-            None
+            parse(json!({
+                "type": "buffering", "buffering": false,
+                "currentTime": 12.0, "duration": 60.0,
+                "buffered": [{"start": 0.0, "end": 20.0}]
+            })),
+            Some(BridgeEvent::Snapshot(PlayerSnapshot {
+                current_time: Some(12.0),
+                duration: Some(60.0),
+                buffered: Some(vec![(0.0, 20.0)]),
+                is_buffering: Some(false),
+                ..Default::default()
+            }))
         );
+        assert_eq!(
+            parse(json!({"type": "loading"})),
+            Some(BridgeEvent::Waiting)
+        );
+        // A null seeked position is unknown, never a rewind to zero.
+        let seeked = parse(json!({"type": "video:seeked", "currentTime": null})).unwrap();
+        let mut player = playing_player();
+        player.apply_event(BridgeEvent::TimeUpdate {
+            current_time: 30.0,
+            duration: 100.0,
+        });
+        player.apply_event(seeked);
+        assert_eq!(player.current_time, 30.0);
         assert_eq!(
             parse(json!({"type": "video:timeupdate", "currentTime": 12.0, "duration": 60.0})),
             Some(BridgeEvent::TimeUpdate {
@@ -1871,5 +2553,242 @@ mod tests {
              ?categories=%5B%22sponsor%22%2C%22selfpromo%22%5D\
              &actionTypes=%5B%22skip%22%5D"
         );
+    }
+
+    #[test]
+    fn commands_queue_until_bridge_ready_then_flush_in_order() {
+        let mut player = Player::new();
+        assert_eq!(player.bridge.state, BridgeState::Loading);
+        // The initial load and settings issued while Shaka loads are
+        // queued, not dispatched into a bridge that does not exist.
+        let load = player.load("a", Some("manifest".into()), 5.0, true);
+        assert!(player.submit(load).is_empty());
+        let rate = player.set_rate(1.5);
+        assert!(player.submit(rate).is_empty());
+        let volume = player.set_volume(0.5, false);
+        assert!(player.submit(volume).is_empty());
+        // Latest intent wins per kind, in its original slot.
+        let rate = player.set_rate(2.0);
+        assert!(player.submit(rate).is_empty());
+        assert!(player.submit(vec![BridgeCommand::Pause]).is_empty());
+        assert!(player.submit(vec![BridgeCommand::Play]).is_empty());
+        assert_eq!(
+            player.bridge.queued(),
+            [
+                BridgeCommand::Load {
+                    video_id: "a".into(),
+                    manifest_src: Some("manifest".into()),
+                    start_time: 5.0,
+                    autoplay: true,
+                },
+                BridgeCommand::SetRate { rate: 2.0 },
+                BridgeCommand::SetVolume {
+                    volume: 0.5,
+                    muted: false
+                },
+                BridgeCommand::Play,
+            ]
+        );
+        // Ready flushes once; after that commands pass through.
+        let flushed = player.apply_event(BridgeEvent::BridgeReady);
+        assert_eq!(flushed.len(), 4);
+        assert!(player.bridge.is_ready() && player.bridge.queued().is_empty());
+        assert!(player.bridge_ready().is_empty());
+        assert_eq!(
+            player.submit(vec![BridgeCommand::Pause]),
+            [BridgeCommand::Pause]
+        );
+    }
+
+    #[test]
+    fn queued_load_supersedes_earlier_intent() {
+        let mut host = BridgeHost::new();
+        host.submit([BridgeCommand::Play, BridgeCommand::Seek { seconds: 9.0 }]);
+        host.submit([BridgeCommand::Load {
+            video_id: "b".into(),
+            manifest_src: None,
+            start_time: 0.0,
+            autoplay: false,
+        }]);
+        assert_eq!(host.queued().len(), 1);
+        host.submit([BridgeCommand::Stop]);
+        assert_eq!(host.queued(), [BridgeCommand::Stop]);
+    }
+
+    #[test]
+    fn bridge_failure_keeps_queue_for_retry() {
+        let mut player = Player::new();
+        let load = player.load("a", None, 0.0, true);
+        player.submit(load);
+        // The bridge's BridgeError JSON is a load failure.
+        let failed = BridgeEvent::from_json(&json!({
+            "name": "BridgeError",
+            "code": "player/library-missing",
+            "message": "Could not load shaka-player"
+        }))
+        .unwrap();
+        assert_eq!(
+            failed,
+            BridgeEvent::BridgeFailed {
+                message: "player/library-missing: Could not load shaka-player".into()
+            }
+        );
+        player.apply_event(failed);
+        assert!(matches!(player.bridge.state, BridgeState::Failed(_)));
+        assert!(matches!(player.state, PlayerState::Error(_)));
+        assert_eq!(player.bridge.queued().len(), 1); // load kept
+                                                     // Commands while failed queue behind it; retry replays all.
+        let rate = player.set_rate(1.25);
+        player.submit(rate);
+        player.bridge_retry();
+        assert_eq!(player.bridge.state, BridgeState::Loading);
+        assert_eq!(player.state, PlayerState::Loading);
+        let flushed = player.bridge_ready();
+        assert_eq!(flushed.len(), 2);
+        assert!(matches!(flushed[0], BridgeCommand::Load { .. }));
+        // Retry is a no-op once ready; an empty failure still names one.
+        player.bridge_retry();
+        assert!(player.bridge.is_ready());
+        let mut host = BridgeHost::new();
+        host.mark_failed("  ");
+        assert!(matches!(host.state, BridgeState::Failed(message) if !message.is_empty()));
+    }
+
+    #[test]
+    fn timeupdate_position_and_drift_correction() {
+        let mut player = playing_player();
+        let tick = |player: &mut Player, at: f64| {
+            player.apply_event(BridgeEvent::TimeUpdate {
+                current_time: at,
+                duration: 100.0,
+            });
+        };
+        tick(&mut player, 10.0);
+        assert_eq!(player.current_time, 10.0);
+        // Backward jitter within a tick never rewinds the playhead.
+        tick(&mut player, 9.8);
+        assert_eq!(player.current_time, 10.0);
+        // A lost position reporting 0 is dropped, not a restart.
+        tick(&mut player, 0.0);
+        assert_eq!(player.current_time, 10.0);
+        // A real wrap/seek elsewhere reports small-but-nonzero and lands.
+        tick(&mut player, 0.25);
+        assert_eq!(player.current_time, 0.25);
+
+        // Stale pre-seek updates are dropped until the seek lands.
+        tick(&mut player, 20.0);
+        player.seek(60.0);
+        tick(&mut player, 20.25);
+        assert_eq!(player.current_time, 60.0);
+        tick(&mut player, 60.2);
+        assert_eq!(player.current_time, 60.2);
+        // Progress past the target is accepted without `seeked`.
+        player.seek(70.0);
+        tick(&mut player, 75.0);
+        assert_eq!(player.current_time, 75.0);
+        // A seek that never lands: the report wins after the cap.
+        player.seek(90.0);
+        for _ in 0..8 {
+            tick(&mut player, 75.25);
+            assert_eq!(player.current_time, 90.0);
+        }
+        tick(&mut player, 75.5);
+        assert_eq!(player.current_time, 75.5);
+        // `seeked` confirms wherever the bridge actually landed.
+        player.seek(30.0);
+        player.apply_event(BridgeEvent::Seeked { current_time: 28.0 });
+        assert_eq!(player.current_time, 28.0);
+        tick(&mut player, 28.25);
+        assert_eq!(player.current_time, 28.25);
+    }
+
+    #[test]
+    fn stale_previous_video_updates_dropped_until_loaded() {
+        let mut player = playing_player();
+        player.apply_event(BridgeEvent::TimeUpdate {
+            current_time: 80.0,
+            duration: 100.0,
+        });
+        player.load("b", None, 5.0, true);
+        // Still reporting the old video: dropped, playhead at start.
+        player.apply_event(BridgeEvent::TimeUpdate {
+            current_time: 80.25,
+            duration: 100.0,
+        });
+        assert_eq!(player.current_time, 5.0);
+        player.apply_event(BridgeEvent::Loaded { duration: 50.0 });
+        player.apply_event(BridgeEvent::TimeUpdate {
+            current_time: 5.25,
+            duration: 50.0,
+        });
+        assert_eq!(player.current_time, 5.25);
+        // A loaded event with a null (live) duration keeps the known one.
+        let mut player = Player::new();
+        player.load("live", None, 0.0, true);
+        player.duration = 50.0;
+        let loaded = BridgeEvent::from_json(&json!({"type": "loaded", "duration": null})).unwrap();
+        player.apply_event(loaded);
+        assert_eq!(player.duration, 50.0);
+    }
+
+    #[test]
+    fn merge_get_state_syncs_position_settings_and_live_window() {
+        let mut player = playing_player();
+        // The fresh-player snapshot after createPlayer must not
+        // cancel a load still in flight.
+        let mut loading = Player::new();
+        loading.load("a", None, 5.0, true);
+        loading.merge_get_state(&json!({
+            "currentTime": 0.0, "duration": null, "paused": true,
+            "ended": false, "volume": 0.5, "muted": true,
+            "playbackRate": 1.5, "buffered": []
+        }));
+        assert_eq!(loading.state, PlayerState::Loading);
+        assert_eq!(loading.current_time, 5.0); // stale 0 dropped
+        assert_eq!(
+            (loading.volume, loading.muted, loading.rate),
+            (0.5, true, 1.5)
+        );
+
+        let commands = player.merge_get_state(&json!({
+            "currentTime": 42.0, "duration": 100.0, "paused": true,
+            "ended": false, "seeking": false, "volume": 2.0,
+            "muted": false, "playbackRate": 0.5,
+            "buffered": [{"start": 40.0, "end": 55.0}, {"start": 90.0, "end": 80.0}],
+            "seekRange": {"start": 0.0, "end": 100.0},
+            "isLive": true, "isBuffering": false
+        }));
+        assert!(commands.is_empty());
+        assert_eq!(player.state, PlayerState::Paused);
+        assert_eq!(player.current_time, 42.0);
+        assert_eq!(player.buffered, [(40.0, 55.0)]); // invalid range dropped
+        assert_eq!(player.buffered_ahead(), 13.0);
+        assert_eq!(player.seek_range, Some((0.0, 100.0)));
+        assert!(player.is_live);
+        assert_eq!((player.volume, player.rate), (1.0, 0.5)); // clamped
+
+        // A snapshot event round-trips through the bridge JSON, and
+        // a stale snapshot never rewinds a pending seek.
+        let event = BridgeEvent::from_json(&json!({
+            "type": "getState", "currentTime": 42.25, "paused": false
+        }))
+        .unwrap();
+        assert_eq!(
+            BridgeEvent::from_json(&event.to_json()),
+            Some(event.clone())
+        );
+        player.apply_event(event);
+        assert_eq!(player.state, PlayerState::Playing);
+        player.seek(80.0);
+        player.merge_get_state(&json!({"currentTime": 42.5, "paused": false}));
+        assert_eq!(player.current_time, 80.0);
+        // An ended snapshot autoplays the next playable row.
+        player.apply_event(BridgeEvent::Seeked { current_time: 80.0 });
+        let commands = player.merge_get_state(&json!({
+            "currentTime": 100.0, "duration": 100.0,
+            "paused": true, "ended": true
+        }));
+        assert!(matches!(commands[0], BridgeCommand::Load { .. }));
+        assert_eq!(player.current().unwrap().video_id, "b");
     }
 }
