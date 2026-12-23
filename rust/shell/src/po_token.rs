@@ -222,6 +222,9 @@ fn bridge_ready(raw: &str) -> bool {
 /// One queued unit of work, with its reply channel. The worker
 /// runs these strictly in order, as `enqueueAsyncFunction` did.
 enum Job {
+    // Mobile refuses generate before enqueueing (no isolated
+    // mint session), so the variant is desktop-constructed only.
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     Generate {
         args: Box<GenerateArgs>,
         reply: Sender<Result<String, String>>,
@@ -1484,7 +1487,7 @@ pub async fn po_token_generate(
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         let _ = (&app, &state, &args);
-        return Err(mobile_mint_refusal().to_string());
+        Err(mobile_mint_refusal().to_string())
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
