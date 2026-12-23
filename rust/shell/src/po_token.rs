@@ -1962,7 +1962,7 @@ mod tests {
         );
         assert_eq!(
             defaulted.bgutils_urls["webpo"],
-            "tauri://localhost/bgutils/webpo.js"
+            default_bgutils_url("webpo")
         );
     }
 
@@ -2025,7 +2025,7 @@ mod tests {
         // empty object and per-key `null` default the same way,
         // for every module, not just the first.
         let defaulted = validate_bgutils_urls(&Value::Null).expect("null defaults");
-        assert_eq!(defaulted["utils"], "tauri://localhost/bgutils/utils.js");
+        assert_eq!(defaulted["utils"], default_bgutils_url("utils"));
         for omitted in [
             serde_json::json!({}),
             serde_json::json!({"botguard": null, "utils": null, "webpo": null}),
