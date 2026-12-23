@@ -196,10 +196,7 @@ pub fn parse_route(path: Option<&str>, query: Option<&str>) -> Result<Route, Str
             Route::Comments {
                 id: check_id(id, 64)?,
                 continuation: params.continuation()?,
-                sort_newest: match params.choice("sort_by", &["new", "top"])? {
-                    Some("top") => false,
-                    _ => true,
-                },
+                sort_newest: !matches!(params.choice("sort_by", &["new", "top"])?, Some("top")),
             }
         }
         ["hashtag", tag] => {
