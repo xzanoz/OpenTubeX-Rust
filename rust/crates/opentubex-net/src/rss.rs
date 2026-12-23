@@ -138,6 +138,123 @@ pub fn parse_background_rss_feed(
     Ok(videos)
 }
 
+/// Validators a caller kept from a feed response, for a conditional
+/// refresh. The JS source sends none (it refetches in full and pauses
+/// on 429/outage instead), and `crate::http::Response` carries no
+/// headers yet, so these only travel where the caller has headers:
+/// a bridge/fetch response in, `crate::http::Request` headers out.
+/// Blank values are dropped rather than sent; nothing is invented.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FeedValidators {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+impl FeedValidators {
+    /// Pick `ETag`/`Last-Modified` out of response headers, name
+    /// case-insensitively; the first non-blank value of each wins.
+    pub fn from_response_headers(headers: &[(String, String)]) -> Self {
+        let pick = |name: &str| {
+            headers
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.trim())
+                .find(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        Self {
+            etag: pick("etag"),
+            last_modified: pick("last-modified"),
+        }
+    }
+
+    /// `If-None-Match`/`If-Modified-Since` request headers for the
+    /// validators present, in `crate::http::Request` header shape.
+    pub fn conditional_headers(&self) -> Vec<(String, String)> {
+        let mut headers = Vec::new();
+        if let Some(etag) = self
+            .etag
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            headers.push(("If-None-Match".to_string(), etag.to_string()));
+        }
+        if let Some(modified) = self
+            .last_modified
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            headers.push(("If-Modified-Since".to_string(), modified.to_string()));
+        }
+        headers
+    }
+}
+
+/// Outcome of one feed refresh response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RssRefresh {
+    /// 304: the caller's cached entries stand; there is no body to
+    /// parse, and parsing one would report a bogus invalid feed.
+    NotModified,
+    Updated(Vec<RssVideo>),
+}
+
+/// Why a refresh produced nothing. An HTTP failure stays an HTTP
+/// failure (the caller decides 404-playlist vs 404-channel vs 429
+/// pause, as `fetchYouTubeFeed` does); it is never an empty feed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RssRefreshError {
+    Http(u16),
+    Parse(RssError),
+}
+
+impl fmt::Display for RssRefreshError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RssRefreshError::Http(status) => write!(f, "RSS feed answered HTTP {status}"),
+            RssRefreshError::Parse(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for RssRefreshError {}
+
+/// Classify one refresh response: 304 is [`RssRefresh::NotModified`],
+/// a 2xx body is parsed (a malformed 2xx body is a parse error, not
+/// an empty channel), anything else is its status.
+pub fn classify_rss_refresh(
+    status: u16,
+    body: &str,
+    channel_id: &str,
+    feed_type: &str,
+) -> Result<RssRefresh, RssRefreshError> {
+    match status {
+        304 => Ok(RssRefresh::NotModified),
+        200..=299 => parse_background_rss_feed(body, channel_id, feed_type)
+            .map(RssRefresh::Updated)
+            .map_err(RssRefreshError::Parse),
+        status => Err(RssRefreshError::Http(status)),
+    }
+}
+
+/// Merge a refreshed feed into the entries already held: one entry
+/// per `video_id`, the fresh copy winning (new title, view count,
+/// Shorts marking), held entries the feed no longer lists kept, and
+/// the result newest first. Duplicates inside either side collapse
+/// to their first copy. Ties keep fresh-before-held order.
+pub fn merge_rss_videos(existing: Vec<RssVideo>, fresh: Vec<RssVideo>) -> Vec<RssVideo> {
+    let mut seen = std::collections::HashSet::new();
+    let mut merged: Vec<RssVideo> = fresh
+        .into_iter()
+        .chain(existing)
+        .filter(|video| seen.insert(video.video_id.clone()))
+        .collect();
+    merged.sort_by_key(|video| std::cmp::Reverse(video.published));
+    merged
+}
+
 /// Whether an RSS feed entry can be an upcoming premiere, which RSS
 /// shows with at most one view. The source re-exports this from
 /// `premiere.js`; the general text/number form lives in the
@@ -1249,5 +1366,88 @@ mod tests {
             "\"isUpcoming\":true var ytInitialPlayerResponse = {\"playabilityStatus\":{}};",
         );
         assert_eq!(info.is_premiere, Some(false));
+    }
+
+    #[test]
+    fn validators_round_trip_and_drop_blanks() {
+        let validators = FeedValidators::from_response_headers(&[
+            ("ETag".into(), " \"abc\" ".into()),
+            (
+                "last-modified".into(),
+                "Wed, 23 Dec 2026 00:00:00 GMT".into(),
+            ),
+            ("etag".into(), "\"later\"".into()),
+        ]);
+        assert_eq!(
+            validators.conditional_headers(),
+            [
+                ("If-None-Match".to_string(), "\"abc\"".to_string()),
+                (
+                    "If-Modified-Since".to_string(),
+                    "Wed, 23 Dec 2026 00:00:00 GMT".to_string()
+                ),
+            ]
+        );
+        // Nothing kept, nothing sent: no invented validators.
+        assert!(FeedValidators::default().conditional_headers().is_empty());
+        let blank = FeedValidators {
+            etag: Some("  ".into()),
+            last_modified: None,
+        };
+        assert!(blank.conditional_headers().is_empty());
+    }
+
+    #[test]
+    fn refresh_classification_is_honest_about_status() {
+        // 304 has no body; it is not an invalid or empty feed.
+        assert_eq!(
+            classify_rss_refresh(304, "", "UCtest", "videos"),
+            Ok(RssRefresh::NotModified)
+        );
+        // HTTP failures keep their status for the caller's
+        // 404/429/outage decision; the body is never parsed.
+        for status in [404, 429, 500] {
+            assert_eq!(
+                classify_rss_refresh(status, FEED, "UCtest", "videos"),
+                Err(RssRefreshError::Http(status))
+            );
+        }
+        // A malformed 2xx body is a parse error, not zero videos.
+        assert!(matches!(
+            classify_rss_refresh(200, "<html>verify</html>", "UCtest", "videos"),
+            Err(RssRefreshError::Parse(_))
+        ));
+        let Ok(RssRefresh::Updated(videos)) = classify_rss_refresh(200, FEED, "UCtest", "shorts")
+        else {
+            panic!("expected updated videos");
+        };
+        assert!(videos[0].is_short);
+    }
+
+    #[test]
+    fn merge_dedupes_fresh_wins_and_sorts_newest_first() {
+        let video = |id: &str, published: i64, views: i64| RssVideo {
+            video_id: id.into(),
+            title: id.into(),
+            published,
+            view_count: Some(views),
+            is_short: false,
+            author_id: "UC".into(),
+            author: "C".into(),
+        };
+        let merged = merge_rss_videos(
+            vec![video("old", 100, 1), video("kept", 300, 1)],
+            vec![
+                video("new", 200, 5),
+                video("old", 100, 9),
+                video("new", 200, 6),
+            ],
+        );
+        let ids: Vec<_> = merged.iter().map(|v| v.video_id.as_str()).collect();
+        assert_eq!(ids, ["kept", "new", "old"]);
+        // Fresh copies win, including the first of an in-feed dupe.
+        assert_eq!(merged[1].view_count, Some(5));
+        assert_eq!(merged[2].view_count, Some(9));
+        assert!(merge_rss_videos(Vec::new(), Vec::new()).is_empty());
     }
 }

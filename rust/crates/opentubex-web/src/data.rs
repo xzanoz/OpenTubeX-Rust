@@ -3052,13 +3052,188 @@ pub fn feed_document_outcome(doc: Value) -> Result<Value, String> {
     Ok(doc)
 }
 
+/// The next backend to retry on after `attempted` failed, or
+/// `None` to stop: `plan` order is [`route_backend_plan`]'s
+/// (preferred first, the other second only when fallback is
+/// allowed), each backend is tried at most once, a cancelled
+/// refresh never falls back, and `can_fall_back` is false for
+/// failures the other backend would repeat — exactly
+/// `requestWithFallback` in `helpers/api/fallback.js`. An
+/// `attempted` backend outside the plan also stops, so a stale
+/// attempt cannot restart the order from the top.
+pub fn backend_retry(
+    plan: &[Backend],
+    attempted: Backend,
+    cancelled: bool,
+    can_fall_back: bool,
+) -> Option<Backend> {
+    if cancelled || !can_fall_back {
+        return None;
+    }
+    let position = plan.iter().position(|backend| *backend == attempted)?;
+    plan[position + 1..]
+        .iter()
+        .copied()
+        .find(|backend| *backend != attempted)
+}
+
+/// One Home/Subscriptions retry: the backend to try next and
+/// only the channels that failed on the attempted one, in
+/// error order, deduplicated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeedRetry {
+    pub backend: Backend,
+    pub channel_ids: Vec<String>,
+}
+
+/// Whether a Home/Subscriptions (or RSS) feed document should
+/// retry, and where: any failed channel retries on the next
+/// backend in `plan` — even when other channels answered, so
+/// their rows stand while the failures get a second source —
+/// and the refresh stops when no channel failed, the plan is
+/// exhausted, or the caller cancelled. This is the decision
+/// the shell applies after `subscription_feed_document`
+/// instead of accepting an all-failed document as an empty
+/// feed; merge the retry's answer with
+/// [`merge_feed_documents`].
+pub fn feed_retry_plan(
+    plan: &[Backend],
+    attempted: Backend,
+    doc: &Value,
+    cancelled: bool,
+) -> Option<FeedRetry> {
+    let backend = backend_retry(plan, attempted, cancelled, true)?;
+    let mut channel_ids: Vec<String> = Vec::new();
+    for error in doc
+        .get("errors")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+    {
+        if let Some(id) = error
+            .get("channelId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            if !channel_ids.iter().any(|seen| seen == id) {
+                channel_ids.push(id.to_owned());
+            }
+        }
+    }
+    (!channel_ids.is_empty()).then_some(FeedRetry {
+        backend,
+        channel_ids,
+    })
+}
+
+/// Recommendation/RSS rows deduplicated by video ID
+/// (`mergeRecommendationCandidates`): the first row's non-null
+/// fields win, later rows fill the fields it left null or
+/// absent (an RSS row's `isRSS`, a richer backend's title),
+/// and `recommendationSources` union across rows,
+/// deduplicated by `type:id`. Rows without a video ID drop
+/// out; first-appearance order is kept.
+pub fn merge_recommendation_candidates(rows: &[Value]) -> Vec<Value> {
+    let mut merged: Vec<Value> = Vec::new();
+    for row in rows {
+        let Some(id) = row
+            .get("videoId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let Some(existing) = merged
+            .iter_mut()
+            .find(|seen| seen.get("videoId").and_then(Value::as_str) == Some(id))
+        else {
+            let mut row = row.clone();
+            if let Some(object) = row.as_object_mut() {
+                let sources = dedupe_recommendation_sources(object.get("recommendationSources"));
+                object.insert("recommendationSources".into(), Value::Array(sources));
+            }
+            merged.push(row);
+            continue;
+        };
+        let (Some(target), Some(source)) = (existing.as_object_mut(), row.as_object()) else {
+            continue;
+        };
+        for (key, value) in source {
+            if key != "recommendationSources"
+                && target.get(key).is_none_or(Value::is_null)
+                && !value.is_null()
+            {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        let mut sources = dedupe_recommendation_sources(target.get("recommendationSources"));
+        sources.extend(dedupe_recommendation_sources(
+            source.get("recommendationSources"),
+        ));
+        let sources = dedupe_recommendation_sources(Some(&Value::Array(sources)));
+        target.insert("recommendationSources".into(), Value::Array(sources));
+    }
+    merged
+}
+
+fn dedupe_recommendation_sources(value: Option<&Value>) -> Vec<Value> {
+    let mut sources: Vec<Value> = Vec::new();
+    for source in value
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+    {
+        let key = (
+            source
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            source.get("id").and_then(Value::as_str).unwrap_or_default(),
+        );
+        let seen = sources.iter().any(|seen: &Value| {
+            (
+                seen.get("type").and_then(Value::as_str).unwrap_or_default(),
+                seen.get("id").and_then(Value::as_str).unwrap_or_default(),
+            ) == key
+        });
+        if !seen {
+            sources.push(source.clone());
+        }
+    }
+    sources
+}
+
+/// What a finished Home recommendation refresh means for the
+/// banner and the candidate cache (`useHomeRecommendations`):
+/// any failed source shows the error, and the feed is cached
+/// only when nothing failed or ranked rows survive — an
+/// all-failed refresh retries on the next visit instead of
+/// caching the empty result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecommendationRefresh {
+    pub has_error: bool,
+    pub cacheable: bool,
+}
+
+pub fn recommendation_refresh_outcome(
+    failed_sources: usize,
+    ranked_len: usize,
+) -> RecommendationRefresh {
+    let has_error = failed_sources > 0;
+    RecommendationRefresh {
+        has_error,
+        cacheable: !has_error || ranked_len > 0,
+    }
+}
+
 /// Two feed documents from two backends merged into one: the
 /// fallback attempt's rows join the primary's, deduplicated by
 /// video ID (primary row wins), newest first like
-/// `subscription_feed_document`, with the error lists and
-/// counts summed. The caller retries only the failed channels
-/// on the second backend and merges that answer here, so a
-/// channel that answered on either backend keeps its rows.
+/// `subscription_feed_document`. The caller retries only the
+/// failed channels on the second backend and merges that
+/// answer here, so the banner follows the retry: a channel
+/// the fallback answered (no error for it) drops its primary
+/// error, a channel that failed again keeps one entry with
+/// the latest error, and `failedCount` counts the merged
+/// banner, not both attempts.
 pub fn merge_feed_documents(primary: &Value, fallback: &Value) -> Value {
     let rows = |doc: &Value| {
         doc.get("videos")
@@ -3082,13 +3257,35 @@ pub fn merge_feed_documents(primary: &Value, fallback: &Value) -> Value {
             (None, None) => std::cmp::Ordering::Equal,
         }
     });
-    let mut errors = primary
+    // The fallback retried the primary's failed channels, so
+    // its error list is the banner for those channels: keep
+    // one entry per channel, latest error wins, and drop the
+    // primary error of every channel the fallback answered.
+    let fallback_errors = fallback
         .get("errors")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(more) = fallback.get("errors").and_then(Value::as_array) {
-        errors.extend(more.iter().cloned());
+        .map_or(&[][..], Vec::as_slice);
+    let mut errors: Vec<Value> = Vec::new();
+    for error in fallback_errors {
+        let id = error.get("channelId").and_then(Value::as_str);
+        match errors
+            .iter_mut()
+            .find(|seen| seen.get("channelId").and_then(Value::as_str) == id && id.is_some())
+        {
+            Some(seen) => *seen = error.clone(),
+            None => errors.push(error.clone()),
+        }
+    }
+    // A primary error with no channel ID names no channel
+    // the retry could have cleared; keep it.
+    for error in primary
+        .get("errors")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+    {
+        if error.get("channelId").and_then(Value::as_str).is_none() && !errors.contains(error) {
+            errors.push(error.clone());
+        }
     }
     let count = |doc: &Value, key: &str| doc.get(key).and_then(Value::as_u64).unwrap_or(0);
     serde_json::json!({
@@ -5582,7 +5779,173 @@ mod tests {
             .collect();
         assert_eq!(ids, ["b", "a"]);
         assert_eq!(merged["channelCount"], json!(2));
-        assert_eq!(merged["failedCount"], json!(1));
+        // UC2 answered on the fallback, so its primary error
+        // leaves the banner instead of counting twice.
+        assert_eq!(merged["failedCount"], json!(0));
+        assert_eq!(merged["errors"], json!([]));
+    }
+
+    #[test]
+    fn feed_retry_plan_orders_backends_and_stops() {
+        let doc = json!({
+            "videos": [{"videoId": "a"}],
+            "errors": [
+                {"channelId": "UC2", "error": "boom"},
+                {"channelId": "UC2", "error": "boom again"},
+                {"channelId": "UC3", "error": "down"},
+                {"error": "no channel"}
+            ]
+        });
+        // Partial failure still retries, only the failed
+        // channels, on the plan's second backend.
+        assert_eq!(
+            feed_retry_plan(
+                &[Backend::Local, Backend::Invidious],
+                Backend::Local,
+                &doc,
+                false
+            ),
+            Some(FeedRetry {
+                backend: Backend::Invidious,
+                channel_ids: vec!["UC2".into(), "UC3".into()],
+            })
+        );
+        assert_eq!(
+            feed_retry_plan(
+                &[Backend::Invidious, Backend::Local],
+                Backend::Invidious,
+                &doc,
+                false
+            )
+            .map(|retry| retry.backend),
+            Some(Backend::Local)
+        );
+        // Stop: plan exhausted, cancelled, nothing failed, or
+        // the attempted backend is not in the plan.
+        assert_eq!(
+            feed_retry_plan(&[Backend::Local], Backend::Local, &doc, false),
+            None
+        );
+        assert_eq!(
+            feed_retry_plan(
+                &[Backend::Local, Backend::Invidious],
+                Backend::Invidious,
+                &doc,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            feed_retry_plan(
+                &[Backend::Local, Backend::Invidious],
+                Backend::Local,
+                &doc,
+                true
+            ),
+            None
+        );
+        let clean = json!({"videos": [], "errors": []});
+        assert_eq!(
+            feed_retry_plan(
+                &[Backend::Local, Backend::Invidious],
+                Backend::Local,
+                &clean,
+                false
+            ),
+            None
+        );
+        // `canFallBack` false stops a single-request retry too.
+        assert_eq!(
+            backend_retry(
+                &[Backend::Local, Backend::Invidious],
+                Backend::Local,
+                false,
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn merged_banner_keeps_latest_error_per_channel() {
+        let primary = json!({
+            "videos": [], "channelCount": 3,
+            "errors": [
+                {"channelId": "UC1", "error": "old"},
+                {"channelId": "UC2", "error": "recovered"},
+                {"error": "unnamed"}
+            ]
+        });
+        let fallback = json!({
+            "videos": [{"videoId": "b", "published": 2000.0}],
+            "channelCount": 2,
+            "errors": [
+                {"channelId": "UC1", "error": "still down"},
+                {"channelId": "UC1", "error": "latest"}
+            ]
+        });
+        let merged = merge_feed_documents(&primary, &fallback);
+        assert_eq!(
+            merged["errors"],
+            json!([
+                {"channelId": "UC1", "error": "latest"},
+                {"error": "unnamed"}
+            ])
+        );
+        assert_eq!(merged["failedCount"], json!(2));
+    }
+
+    #[test]
+    fn recommendation_and_rss_rows_dedupe_like_the_js() {
+        let rows = vec![
+            json!({"videoId": "a", "title": null, "isRSS": true,
+                   "recommendationSources": [{"type": "channel", "id": "UC1"}]}),
+            json!({"videoId": "b", "title": "B"}),
+            json!({"videoId": "a", "title": "A", "viewCount": 7,
+            "recommendationSources": [
+                {"type": "channel", "id": "UC1"},
+                {"type": "search", "id": "q"}
+            ]}),
+            json!({"title": "no id"}),
+        ];
+        let merged = merge_recommendation_candidates(&rows);
+        assert_eq!(merged.len(), 2);
+        // First non-null fields win, later rows fill the gaps,
+        // sources union without repeats.
+        assert_eq!(merged[0]["title"], "A");
+        assert_eq!(merged[0]["isRSS"], json!(true));
+        assert_eq!(merged[0]["viewCount"], json!(7));
+        assert_eq!(
+            merged[0]["recommendationSources"],
+            json!([
+                {"type": "channel", "id": "UC1"},
+                {"type": "search", "id": "q"}
+            ])
+        );
+        assert_eq!(merged[1]["recommendationSources"], json!([]));
+        // Banner/cache outcome: partial failure caches with
+        // rows, all-failed does not cache the empty feed.
+        assert_eq!(
+            recommendation_refresh_outcome(1, 3),
+            RecommendationRefresh {
+                has_error: true,
+                cacheable: true
+            }
+        );
+        assert_eq!(
+            recommendation_refresh_outcome(2, 0),
+            RecommendationRefresh {
+                has_error: true,
+                cacheable: false
+            }
+        );
+        assert_eq!(
+            recommendation_refresh_outcome(0, 0),
+            RecommendationRefresh {
+                has_error: false,
+                cacheable: true
+            }
+        );
     }
 
     #[test]

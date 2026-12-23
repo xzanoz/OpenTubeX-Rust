@@ -196,21 +196,43 @@ export function setSabrUmpRequest(request) {
   hostSabrUmpRequest = request ?? null
 }
 
+// The host shell injects on window; in a webview/renderer window is
+// the global, but in a harness (jsdom) it is a separate object, so
+// read both. A throwing getter on either counts as not injected.
+function openTubeXHost() {
+  for (const holder of [globalThis.window, globalThis]) {
+    try {
+      const host = holder?.OpenTubeXHost
+      if (host && (typeof host === 'object' || typeof host === 'function')) {
+        return host
+      }
+    } catch { /* hostile getter: treat as no injection */ }
+  }
+  return null
+}
+
 // Late-bound stand-in for the injected hook, handed to the scheme
-// plugin when no explicit umpRequest was supplied.
+// plugin when no explicit umpRequest was supplied. The host hook is
+// called with the host object as `this`, as a shell method expects.
 const hostSabrUmpHook = () => {
-  const hook = hostSabrUmpRequest ?? globalThis.OpenTubeXHost?.sabrUmpRequest
-  return typeof hook === 'function' ? hook : null
+  if (hostSabrUmpRequest) return hostSabrUmpRequest
+  const host = openTubeXHost()
+  const hook = host?.sabrUmpRequest
+  return typeof hook === 'function'
+    ? (request, context) => hook.call(host, request, context)
+    : null
 }
 
 function injectedSabrUmpRequest(request, context) {
   const hook = hostSabrUmpHook()
   if (!hook) {
-    throw sabrUnsupported(
-      'SABR segment request has no host/Rust callback: inject one with ' +
-      'OpenTubeXBridge.setSabrUmpRequest(fn) or ' +
-      'window.OpenTubeXHost.sabrUmpRequest, or pass ' +
-      'options.sabrUmpRequest / options.sabrSegmentRequest / options.sabrSetup')
+    const injected = openTubeXHost()?.sabrUmpRequest
+    throw sabrUnsupported(injected != null
+      ? 'window.OpenTubeXHost.sabrUmpRequest is injected but is not a function'
+      : 'SABR segment request has no host/Rust callback: inject one with ' +
+        'OpenTubeXBridge.setSabrUmpRequest(fn) or ' +
+        'window.OpenTubeXHost.sabrUmpRequest, or pass ' +
+        'options.sabrUmpRequest / options.sabrSegmentRequest / options.sabrSetup')
   }
   return hook(request, context)
 }
@@ -2375,8 +2397,11 @@ async function poRequest(deadline, url, init, read) {
 /**
  * Runs BotGuard and mints a content-bound PO token for videoId.
  * @param {object} options
- * @param {{botguard: string, utils: string, webpo: string}} options.bgutilsUrls
- *   URLs of the bgutils-js subpath builds the app ships
+ * @param {{botguard: string, utils: string, webpo: string}} [options.bgutilsUrls]
+ *   URLs of the bgutils-js subpath builds the app ships; a key the
+ *   caller omits falls back to the host shell's injected
+ *   window.OpenTubeXHost.bgutilsUrls (the webview/renderer injection
+ *   point, like sabrUmpRequest), an explicit key always wins
  * @param {string} options.videoId
  * @param {object} options.context Innertube session context (extractor.getContext())
  * @param {object} options.initialAttestationData attestation data from the watch page
@@ -2384,11 +2409,15 @@ async function poRequest(deadline, url, init, read) {
  * @returns {Promise<string>} the PO token; later tokens via mintFromAttestation()
  */
 async function mintPoTokenInner(options = {}) {
-  const { bgutilsUrls, videoId, context, initialAttestationData, ytConfig } = options ?? {}
+  const { videoId, context, initialAttestationData, ytConfig } = options ?? {}
   const poInvalid = message => invalidArgument(message, 'po-token/invalid-argument')
   requireNonEmptyString(videoId, 'videoId', 'po-token/invalid-argument')
+  const hostBgutilsUrls = openTubeXHost()?.bgutilsUrls
+  const bgutilsUrls = {}
   for (const key of ['botguard', 'utils', 'webpo']) {
-    requireNonEmptyString(bgutilsUrls?.[key], `bgutilsUrls.${key}`, 'po-token/invalid-argument')
+    const url = options?.bgutilsUrls?.[key] ?? hostBgutilsUrls?.[key]
+    requireNonEmptyString(url, `bgutilsUrls.${key}`, 'po-token/invalid-argument')
+    bgutilsUrls[key] = url.trim()
   }
   if (!context || typeof context !== 'object') throw poInvalid('context must be an object')
   if (!initialAttestationData?.R || typeof initialAttestationData.R !== 'object') {
@@ -2425,30 +2454,47 @@ async function mintPoTokenInner(options = {}) {
   let interpreterUrl = challengeData.bgChallenge.interpreterUrl?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue
 
   if (!interpreterUrl) {
-    challengeData = await poRequest(deadline,
-      'https://www.youtube.com/youtubei/v1/att/get?prettyPrint=false&alt=json',
-      {
-        method: 'POST',
-        credentials: 'omit',
-        headers: {
-          Accept: '*/*',
-          'Content-Type': 'application/json',
-          'X-Goog-Visitor-Id': context.client.visitorData,
-          'X-Youtube-Client-Version': context.client.clientVersion,
-          'X-Youtube-Client-Name': '1'
+    if (!context.client || typeof context.client !== 'object') {
+      throw poInvalid('context.client must be an object to fetch a BotGuard challenge')
+    }
+    try {
+      challengeData = await poRequest(deadline,
+        'https://www.youtube.com/youtubei/v1/att/get?prettyPrint=false&alt=json',
+        {
+          method: 'POST',
+          credentials: 'omit',
+          headers: {
+            Accept: '*/*',
+            'Content-Type': 'application/json',
+            'X-Goog-Visitor-Id': context.client.visitorData,
+            'X-Youtube-Client-Version': context.client.clientVersion,
+            'X-Youtube-Client-Name': '1'
+          },
+          body: JSON.stringify({ engagementType: 'ENGAGEMENT_TYPE_UNBOUND', eacrToken: initialAttestationData.T, context })
         },
-        body: JSON.stringify({ engagementType: 'ENGAGEMENT_TYPE_UNBOUND', eacrToken: initialAttestationData.T, context })
-      },
-      async response => {
-        if (!response.ok) throw new Error(`Request to ${response.url} failed with status ${response.status}\n${await response.text()}`)
-        return response.json()
-      })
-    if (!challengeData.bgChallenge) throw bridgeFail('po-token/challenge-failed', 'Failed to get BotGuard challenge')
-    interpreterUrl = challengeData.bgChallenge.interpreterUrl.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue
+        async response => {
+          // Status only: the URL and body can echo session tokens and
+          // must never ride an error back to the host or a log.
+          if (!response.ok) throw new Error(`att/get failed with status ${response.status}`)
+          return response.json()
+        })
+    } catch (error) {
+      throw bridgeFail('po-token/challenge-failed', 'Failed to get BotGuard challenge', error)
+    }
+    interpreterUrl = challengeData?.bgChallenge?.interpreterUrl?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue
+    if (!interpreterUrl) throw bridgeFail('po-token/challenge-failed', 'Failed to get BotGuard challenge')
+  }
+  if (typeof interpreterUrl !== 'string') {
+    throw bridgeFail('po-token/challenge-failed', 'BotGuard interpreter URL is not a string')
   }
   if (interpreterUrl.startsWith('//')) interpreterUrl = `https:${interpreterUrl}`
 
-  const interpreterJavascript = await poRequest(deadline, interpreterUrl, {}, response => response.text())
+  let interpreterJavascript
+  try {
+    interpreterJavascript = await poRequest(deadline, interpreterUrl, {}, response => response.text())
+  } catch (error) {
+    throw bridgeFail('po-token/challenge-failed', 'Could not load BotGuard interpreter', error)
+  }
   if (!interpreterJavascript) throw bridgeFail('po-token/challenge-failed', 'Could not load BotGuard interpreter')
   window.yt = { config_: ytConfig }
   // eslint-disable-next-line no-new-func
@@ -2475,11 +2521,21 @@ async function mintPoTokenInner(options = {}) {
     },
     body: JSON.stringify([requestKey, botGuardResponse])
   }, r => r.json())
-  if (typeof response[0] !== 'string') throw bridgeFail('po-token/mint-failed', 'Could not get integrity token')
+  if (typeof response?.[0] !== 'string' || !response[0]) {
+    throw bridgeFail('po-token/mint-failed', 'Could not get integrity token')
+  }
 
   poMinter = await WebPoMinter.create({ integrityToken: response[0] }, webPoSignalOutput)
   poValidForSecs = Math.max(0, Number(response[1]) - (Number(response[2]) || 0)) || 0
-  return poMinter.mintAsWebsafeString(videoId)
+  const token = await poMinter.mintAsWebsafeString(videoId)
+  if (typeof token !== 'string' || !token) {
+    // A minter that yields nothing is not a live attestation; drop it
+    // so mintFromAttestation does not reuse it. The token itself is
+    // never named in the error.
+    discardAttestation()
+    throw bridgeFail('po-token/mint-failed', 'PO-token minting returned no token')
+  }
+  return token
 }
 
 /**
@@ -2501,8 +2557,13 @@ export async function mintFromAttestation(videoId) {
   requireNonEmptyString(videoId, 'videoId', 'po-token/invalid-argument')
   if (!poMinter) return null
   try {
-    return await poMinter.mintAsWebsafeString(videoId)
+    const token = await poMinter.mintAsWebsafeString(videoId)
+    if (typeof token !== 'string' || !token) {
+      throw bridgeFail('po-token/mint-failed', 'Minting from attestation returned no token')
+    }
+    return token
   } catch (error) {
+    if (error instanceof BridgeError) throw error
     throw bridgeFail('po-token/mint-failed', 'Minting from attestation failed', error)
   }
 }

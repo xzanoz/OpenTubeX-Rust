@@ -97,10 +97,23 @@
 //! carrier (`homeVideos`, `subscriptionVideos`,
 //! `trendingVideos`, `popularVideos`, each a video array or
 //! a `{videos: [...]}` document), like `ytDlpDownloads`;
-//! Home recommendations likewise read `homeRecommendationVideos`.
-//! The trending carrier is the default (gaming) category; picking
-//! another tab fetches that category through the local API.
-//! absent carriers keep the screens' empty states.
+//! Home recommendations likewise read `homeRecommendationVideos`,
+//! falling back to the fetched Home feed rows as candidates; the
+//! Refresh button drops both carriers and refetches, so its
+//! loading and error states are the fetch's own. With
+//! `useRssFeeds`, each Home/Subscriptions channel reads its RSS
+//! feed instead of the backend scraper (YouTube's feed on the
+//! local backend, the instance's uploads-playlist feed on
+//! Invidious, never Yattee), and channels that fail on one
+//! backend retry once on the next backend in the plan, their
+//! rows merged over the first attempt's. The trending carrier is
+//! the default (gaming) category; picking another tab fetches
+//! that category through the local API. Absent carriers keep the
+//! screens' empty states. Tray settings (`useTrayIcon`,
+//! `hideToTrayOnClose`, `hideToTrayOnMinimize`) also write
+//! through the shell's `datastore_upsert`, which applies them to
+//! the tray at once; on the plain web that write is a no-op and
+//! only the local setting changes.
 
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -117,10 +130,10 @@ use crate::data::merge_route_documents;
 use crate::data::route_api_urls;
 #[cfg(target_arch = "wasm32")]
 use crate::data::{
-    branding_response, dearrow_branding_request, innertube_subscription_requests,
-    innertube_trending_document, innertube_trending_request, segments_response,
-    sponsor_segments_request, subscription_channels, subscription_feed_document,
-    subscription_feed_urls, trending_region, FeedChannel,
+    branding_response, dearrow_branding_request, feed_document_outcome, feed_retry_plan,
+    innertube_subscription_requests, innertube_trending_document, innertube_trending_request,
+    merge_feed_documents, segments_response, sponsor_segments_request, subscription_channels,
+    subscription_feed_document, subscription_feed_urls, trending_region, FeedChannel,
 };
 use crate::data::{
     channel_search_url, comments_next_page_url, continuation_from_document,
@@ -1118,17 +1131,108 @@ fn home_section_layout_with_visibility(data: &AppData, id: &str, visible: bool) 
 }
 
 /// The Home recommendations prop: hidden only when the section
-/// layout hides it; otherwise the carrier cards (absent carrier
-/// is the settled empty state, since no candidate fetching runs
-/// in this shell yet), the enable setting, and whether watch
-/// history exists to learn from.
-fn home_recommendations(data: &AppData) -> Option<HomeRecommendations> {
-    home_section_visible(data, "recommendations").then(|| HomeRecommendations {
-        videos: feed_videos(data, "homeRecommendationVideos"),
-        status: FeedStatus::Ready,
-        enabled: data.setting_bool("enableHomeRecommendations", false),
-        have_history: !data.history.is_empty(),
+/// layout hides it; otherwise the carrier cards when the shell
+/// supplied them, else the Home feed rows as candidates with
+/// the feed fetch's own status, so Refresh (which drops the
+/// carriers and refetches) shows real loading and error states
+/// instead of a settled empty section. Plus the enable setting
+/// and whether watch history exists to learn from.
+fn home_recommendations(
+    data: &AppData,
+    feed: &[crate::model::VideoItem],
+    feed_status: &FeedStatus,
+) -> Option<HomeRecommendations> {
+    home_section_visible(data, "recommendations").then(|| {
+        let carrier = feed_videos(data, "homeRecommendationVideos");
+        let (videos, status) = if carrier.is_empty() {
+            (feed.to_vec(), feed_status.clone())
+        } else {
+            (carrier, FeedStatus::Ready)
+        };
+        HomeRecommendations {
+            videos,
+            status,
+            enabled: data.setting_bool("enableHomeRecommendations", false),
+            have_history: !data.history.is_empty(),
+        }
     })
+}
+
+/// The shell command one Settings change forwards to, when the
+/// shell owns the effect: the tray preferences write through
+/// `datastore_upsert`, whose settings write applies them to the
+/// tray at once (Electron's `tray.configure` on change). Any
+/// other key, or a non-boolean tray value, forwards nothing;
+/// on the plain web the caller skips the invoke entirely, so
+/// the toggle is an honest local-only no-op there.
+fn tray_shell_command(key: &str, value: &Value) -> Option<(&'static str, Value)> {
+    match key {
+        "useTrayIcon" | "hideToTrayOnClose" | "hideToTrayOnMinimize" => {
+            value.as_bool().map(|enabled| {
+                (
+                    "datastore_upsert",
+                    json!({
+                        "name": "settings",
+                        "doc": { "_id": key, "value": enabled },
+                    }),
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+/// One channel's RSS feed URL for a backend (`useRssFeeds`):
+/// YouTube's channel feed on the local backend
+/// (`getChannelVideosLocalRSS`), the instance's
+/// uploads-playlist feed on Invidious
+/// (`getChannelVideosInvidiousRSS`, `UULF…` like
+/// `getChannelPlaylistId`); Invidious without an instance has
+/// no feed to read.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn rss_feed_url(backend: Backend, instance: Option<&str>, channel_id: &str) -> Option<String> {
+    match backend {
+        Backend::Local => Some(format!(
+            "https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
+        )),
+        Backend::Invidious => {
+            let playlist = match channel_id.strip_prefix("UC") {
+                Some(rest) => format!("UULF{rest}"),
+                None => channel_id.to_owned(),
+            };
+            instance.map(|instance| format!("{instance}/feed/playlist/{playlist}"))
+        }
+    }
+}
+
+/// One channel's RSS XML as the `{videos: [...]}` document
+/// `subscription_feed_document` folds in, rows in the
+/// Invidious shape the feed reader normalizes. A body that is
+/// not a subscription feed is the channel's error, so the
+/// backend retry sees it like any other channel failure.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn rss_feed_document(xml: &str, channel_id: &str) -> Result<Value, String> {
+    let feed = opentubex_core::feed_rss::parse_subscription_rss(xml, channel_id)
+        .map_err(|error| error.message().to_owned())?;
+    let videos: Vec<Value> = feed
+        .videos
+        .into_iter()
+        .map(|video| {
+            json!({
+                "videoId": video.video_id,
+                "title": video.title,
+                "author": video.author,
+                "authorId": video.author_id,
+                "published": video.published_ms,
+                "viewCount": video.view_count,
+                "lengthSeconds": 0,
+                "isShort": video.is_short,
+                "isRSS": true,
+                "type": video.type_,
+            })
+        })
+        .collect();
+    Ok(json!({ "videos": videos }))
 }
 
 /// Idle cast protocol states from the `castProtocols` setting
@@ -2668,6 +2772,7 @@ fn start_route_fetch(
         snapshot,
         trending_tab,
         promise::share(done),
+        None,
     );
 }
 
@@ -2697,8 +2802,13 @@ fn innertube_shell_args(route: &Route, context: &InnertubeContext) -> Option<Val
 /// (`requestWithFallback`; the plan already encodes whether
 /// fallback is allowed). The last failure is the error shown,
 /// with the first backend's failure kept in front of it when
-/// both were tried.
+/// both were tried. Home/Subscriptions retry only the channels
+/// that failed (`feed_retry` carries those channel IDs plus
+/// the first attempt's document to merge over); that second
+/// attempt's plan holds the one remaining backend, so the
+/// retry cannot loop.
 #[cfg(target_arch = "wasm32")]
+#[allow(clippy::too_many_arguments)]
 fn attempt_route_fetch(
     route: Route,
     instance: Option<String>,
@@ -2707,12 +2817,18 @@ fn attempt_route_fetch(
     snapshot: AppData,
     trending_tab: String,
     done: promise::SharedDone<Result<Value, String>>,
+    feed_retry: Option<(Vec<String>, Value)>,
 ) {
     if plan.is_empty() {
         promise::finish(&done, Err("no data backend is available".to_owned()));
         return;
     }
     let backend = plan.remove(0);
+    // Channels this attempt reads: all of them, or only the
+    // first attempt's failures on the retry.
+    let only_channels: Option<Vec<String>> = feed_retry
+        .as_ref()
+        .map(|(channel_ids, _)| channel_ids.clone());
     let retry: std::rc::Rc<dyn Fn(String)> = {
         let route = route.clone();
         let instance = instance.clone();
@@ -2721,9 +2837,18 @@ fn attempt_route_fetch(
         let snapshot = snapshot.clone();
         let trending_tab = trending_tab.clone();
         let done = done.clone();
+        let feed_retry = feed_retry.clone();
         std::rc::Rc::new(move |message: String| {
             if plan.is_empty() {
-                promise::finish(&done, Err(message));
+                // A feed retry that cannot even start keeps the
+                // first attempt's rows when it has any; an
+                // all-failed first attempt names both failures.
+                let result = match &feed_retry {
+                    Some((_, primary)) => feed_document_outcome(primary.clone())
+                        .map_err(|first| format!("{first} Fallback also failed: {message}")),
+                    None => Err(message),
+                };
+                promise::finish(&done, result);
             } else {
                 let done = done.clone();
                 attempt_route_fetch(
@@ -2740,12 +2865,89 @@ fn attempt_route_fetch(
                                 .map_err(|next| format!("{message} Fallback also failed: {next}")),
                         );
                     })),
+                    feed_retry.clone(),
                 );
             }
         })
     };
+    // A finished Home/Subscriptions document from this backend:
+    // merge over the first attempt on the retry, retry the
+    // failed channels on the next backend when the plan has
+    // one, else settle through the all-failed check so a feed
+    // every channel failed on is an error, not an empty feed.
+    let finish_feed: std::rc::Rc<dyn Fn(Value)> = {
+        let route = route.clone();
+        let instance = instance.clone();
+        let plan = plan.clone();
+        let context = context.clone();
+        let snapshot = snapshot.clone();
+        let trending_tab = trending_tab.clone();
+        let done = done.clone();
+        let feed_retry = feed_retry.clone();
+        std::rc::Rc::new(move |doc: Value| {
+            if let Some((_, primary)) = &feed_retry {
+                promise::finish(
+                    &done,
+                    feed_document_outcome(merge_feed_documents(primary, &doc)),
+                );
+                return;
+            }
+            let full_plan: Vec<Backend> = std::iter::once(backend)
+                .chain(plan.iter().copied())
+                .collect();
+            match feed_retry_plan(&full_plan, backend, &doc, false) {
+                Some(next) => attempt_route_fetch(
+                    route.clone(),
+                    instance.clone(),
+                    vec![next.backend],
+                    context.clone(),
+                    snapshot.clone(),
+                    trending_tab.clone(),
+                    done.clone(),
+                    Some((next.channel_ids, doc)),
+                ),
+                None => promise::finish(&done, feed_document_outcome(doc)),
+            }
+        })
+    };
+    let use_rss = snapshot.setting_bool("useRssFeeds", false);
     match backend {
         Backend::Local => {
+            // RSS needs no Innertube session: each channel's
+            // YouTube feed is a plain text GET (CORS-bound on
+            // the plain web, where the failure retries on the
+            // next backend like any channel failure).
+            if use_rss && matches!(route, Route::Home | Route::Subscriptions) {
+                let items: Vec<(FeedChannel, (String, String))> =
+                    subscription_channels(&snapshot, "videos")
+                        .into_iter()
+                        .filter(|channel| {
+                            only_channels
+                                .as_ref()
+                                .is_none_or(|ids| ids.contains(&channel.id))
+                        })
+                        .filter_map(|channel| {
+                            rss_feed_url(Backend::Local, None, &channel.id)
+                                .map(|url| (channel.clone(), (channel.id.clone(), url)))
+                        })
+                        .collect();
+                let finish_feed = finish_feed.clone();
+                fetch_feed_answers(
+                    items,
+                    std::rc::Rc::new(move |(channel_id, url), done| {
+                        fetch_text(
+                            url,
+                            Box::new(move |result| {
+                                done(result.and_then(|xml| rss_feed_document(&xml, &channel_id)));
+                            }),
+                        );
+                    }),
+                    Box::new(move |answers| {
+                        finish_feed(subscription_feed_document(answers, "videos", now_ms()));
+                    }),
+                );
+                return;
+            }
             let Some(context) = context.as_ref() else {
                 retry("the local API has no session for this route".to_owned());
                 return;
@@ -2786,6 +2988,11 @@ fn attempt_route_fetch(
                         .collect();
                 let items: Vec<(FeedChannel, crate::data::InnertubeRequest)> = channels
                     .into_iter()
+                    .filter(|channel| {
+                        only_channels
+                            .as_ref()
+                            .is_none_or(|ids| ids.contains(&channel.id))
+                    })
                     .filter_map(|channel| {
                         requests
                             .get(&channel.id)
@@ -2794,17 +3001,14 @@ fn attempt_route_fetch(
                     })
                     .collect();
                 let context = context.clone();
-                let done2 = done.clone();
+                let finish_feed = finish_feed.clone();
                 fetch_feed_answers(
                     items,
                     std::rc::Rc::new(move |request, done| {
                         fetch_innertube_browse(&context, request, done);
                     }),
                     Box::new(move |answers| {
-                        promise::finish(
-                            &done2,
-                            Ok(subscription_feed_document(answers, "videos", now_ms())),
-                        );
+                        finish_feed(subscription_feed_document(answers, "videos", now_ms()));
                     }),
                 );
                 return;
@@ -2862,25 +3066,56 @@ fn attempt_route_fetch(
                 let channels: std::collections::HashMap<String, FeedChannel> =
                     subscription_channels(&snapshot, "videos")
                         .into_iter()
+                        .filter(|channel| {
+                            only_channels
+                                .as_ref()
+                                .is_none_or(|ids| ids.contains(&channel.id))
+                        })
                         .map(|channel| (channel.id.clone(), channel))
                         .collect();
+                // Yattee has no RSS feeds (`hasInvidiousRssFeeds`);
+                // it keeps the API tab documents.
+                if use_rss && snapshot.setting_str("backendPreference", "local") != "yattee" {
+                    let items: Vec<(FeedChannel, (String, String))> = channels
+                        .into_values()
+                        .filter_map(|channel| {
+                            rss_feed_url(Backend::Invidious, Some(&instance), &channel.id)
+                                .map(|url| (channel.clone(), (channel.id.clone(), url)))
+                        })
+                        .collect();
+                    let finish_feed = finish_feed.clone();
+                    fetch_feed_answers(
+                        items,
+                        std::rc::Rc::new(move |(channel_id, url), done| {
+                            fetch_text(
+                                url,
+                                Box::new(move |result| {
+                                    done(
+                                        result.and_then(|xml| rss_feed_document(&xml, &channel_id)),
+                                    );
+                                }),
+                            );
+                        }),
+                        Box::new(move |answers| {
+                            finish_feed(subscription_feed_document(answers, "videos", now_ms()));
+                        }),
+                    );
+                    return;
+                }
                 let items: Vec<(FeedChannel, String)> =
                     subscription_feed_urls(&instance, &snapshot, "videos")
                         .into_iter()
                         .filter_map(|(id, url)| channels.get(&id).cloned().map(|c| (c, url)))
                         .collect();
                 let instance2 = instance.clone();
-                let done2 = done.clone();
+                let finish_feed = finish_feed.clone();
                 fetch_feed_answers(
                     items,
                     std::rc::Rc::new(move |url, done| {
                         fetch_api_url(instance2.clone(), url, done);
                     }),
                     Box::new(move |answers| {
-                        promise::finish(
-                            &done2,
-                            Ok(subscription_feed_document(answers, "videos", now_ms())),
-                        );
+                        finish_feed(subscription_feed_document(answers, "videos", now_ms()));
                     }),
                 );
                 return;
@@ -3933,13 +4168,24 @@ fn render_destination(
                     (carrier, FeedStatus::Ready)
                 };
                 // Enable/hide write the same settings Home.vue
-                // writes; refresh stays unwired (no candidate
-                // fetching in this shell yet), so no dead button.
+                // writes. Refresh drops the supplied carriers
+                // and clears the fetch cache, so the feed (and
+                // the recommendations ranked from it) reloads
+                // from the backend plan with its loading and
+                // error states showing.
+                let recommendations = home_recommendations(&snapshot, &videos, &status);
                 view! {
                     <Home
                         videos=videos
                         status=status
-                        recommendations=home_recommendations(&snapshot)
+                        recommendations=recommendations
+                        on_refresh_recommendations=Callback::new(move |()| {
+                            fetch_cache.set(None);
+                            data.update(|data| {
+                                data.settings.remove("homeRecommendationVideos");
+                                data.settings.remove("homeVideos");
+                            });
+                        })
                         on_enable_recommendations=Callback::new(move |()| {
                             data.update(|data| {
                                 data.settings
@@ -4084,6 +4330,15 @@ fn render_destination(
                         load_invidious_instances(invidious_instances);
                     })
                     on_change=Callback::new(move |(key, value): (String, Value)| {
+                        // Tray preferences also write through the
+                        // shell, which applies them at once; on
+                        // the plain web there is no tray, so the
+                        // forward is skipped, not faked.
+                        if in_tauri_shell() {
+                            if let Some((command, args)) = tray_shell_command(&key, &value) {
+                                invoke_shell(command, args, Box::new(|_| {}));
+                            }
+                        }
                         data.update(|data| {
                             data.settings.insert(key, value);
                         });
@@ -5556,7 +5811,7 @@ mod tests {
     fn home_recommendations_prop_follows_layout_setting_and_history() {
         // No layout saved: section shown, disabled, no history.
         let mut data = AppData::default();
-        let prop = home_recommendations(&data).expect("shown by default");
+        let prop = home_recommendations(&data, &[], &FeedStatus::Ready).expect("shown by default");
         assert!(!prop.enabled);
         assert!(!prop.have_history);
         assert!(prop.videos.is_empty());
@@ -5572,7 +5827,7 @@ mod tests {
             video_id: "h1".into(),
             ..Default::default()
         });
-        let prop = home_recommendations(&data).expect("still shown");
+        let prop = home_recommendations(&data, &[], &FeedStatus::Ready).expect("still shown");
         assert!(prop.enabled);
         assert!(prop.have_history);
         assert_eq!(prop.videos[0].video_id, "r1");
@@ -5581,7 +5836,7 @@ mod tests {
         // and the prop disappears; other sections stay visible.
         let layout = home_section_layout_with_visibility(&data, "recommendations", false);
         data.settings.insert("homeSectionLayout".into(), layout);
-        assert!(home_recommendations(&data).is_none());
+        assert!(home_recommendations(&data, &[], &FeedStatus::Ready).is_none());
         assert!(home_section_visible(&data, "playlists"));
 
         // An array-shaped layout keeps its shape when rewritten.
@@ -5591,6 +5846,79 @@ mod tests {
         );
         let layout = home_section_layout_with_visibility(&data, "recommendations", false);
         assert_eq!(layout[0]["visible"], json!(false));
+    }
+
+    #[test]
+    fn home_recommendations_follow_the_feed_without_a_carrier() {
+        // Refresh dropped the carriers: candidates and status
+        // are the feed fetch's, so loading and error show.
+        let data = AppData::default();
+        let feed = feed_videos(
+            &{
+                let mut data = AppData::default();
+                data.settings.insert(
+                    "homeVideos".into(),
+                    json!([{ "videoId": "f1", "title": "Feed" }]),
+                );
+                data
+            },
+            "homeVideos",
+        );
+        let prop =
+            home_recommendations(&data, &feed, &FeedStatus::Loading).expect("shown by default");
+        assert_eq!(prop.videos[0].video_id, "f1");
+        assert_eq!(prop.status, FeedStatus::Loading);
+        let prop = home_recommendations(&data, &[], &FeedStatus::Error("feed failed".to_owned()))
+            .expect("shown by default");
+        assert!(prop.videos.is_empty());
+        assert_eq!(prop.status, FeedStatus::Error("feed failed".to_owned()));
+    }
+
+    #[test]
+    fn tray_settings_forward_to_the_shell_datastore() {
+        for key in ["useTrayIcon", "hideToTrayOnClose", "hideToTrayOnMinimize"] {
+            assert_eq!(
+                tray_shell_command(key, &json!(false)),
+                Some((
+                    "datastore_upsert",
+                    json!({
+                        "name": "settings",
+                        "doc": { "_id": key, "value": false },
+                    }),
+                )),
+                "{key}"
+            );
+        }
+        // Other settings and non-boolean tray values forward
+        // nothing; the plain web skips the invoke in the caller.
+        assert_eq!(tray_shell_command("useRssFeeds", &json!(true)), None);
+        assert_eq!(tray_shell_command("useTrayIcon", &json!("yes")), None);
+    }
+
+    #[test]
+    fn rss_feed_urls_and_documents_match_the_js_sources() {
+        assert_eq!(
+            rss_feed_url(Backend::Local, None, "UCabc").as_deref(),
+            Some("https://www.youtube.com/feeds/videos.xml?channel_id=UCabc")
+        );
+        assert_eq!(
+            rss_feed_url(Backend::Invidious, Some("https://inv.example"), "UCabc").as_deref(),
+            Some("https://inv.example/feed/playlist/UULFabc")
+        );
+        assert_eq!(rss_feed_url(Backend::Invidious, None, "UCabc"), None);
+
+        let xml = "<feed xmlns=\"http://www.w3.org/2005/Atom\" \
+                   xmlns:yt=\"http://www.youtube.com/xml/schemas/2015\">\
+                   <author><name>Channel</name></author>\
+                   <entry><yt:videoId>v1</yt:videoId><title>Upload</title>\
+                   <link rel=\"alternate\" href=\"https://www.youtube.com/watch?v=v1\"/>\
+                   <published>2026-01-09T23:30:00Z</published></entry></feed>";
+        let doc = rss_feed_document(xml, "UCabc").expect("feed parses");
+        assert_eq!(doc["videos"][0]["videoId"], json!("v1"));
+        assert_eq!(doc["videos"][0]["authorId"], json!("UCabc"));
+        assert_eq!(doc["videos"][0]["isRSS"], json!(true));
+        // A non-feed body is the channel's error, for the retry.
+        assert!(rss_feed_document("<html>nope</html>", "UCabc").is_err());
     }
 
     #[test]

@@ -20,6 +20,8 @@ use opentubex_net::innertube::{
     HttpTransport as InnertubeHttpTransport, Transport as InnertubeTransport,
 };
 use opentubex_net::invidious::{InvidiousClient, SearchSettings};
+use opentubex_net::sabr::{BytesResponse, BytesTransport, Error as SabrError};
+use opentubex_net::ump::{UmpHost, UmpHostRequest};
 use opentubex_storage::datastores::{open_datastore, OpenedDatastore};
 use opentubex_storage::{Doc, DocId};
 use serde_json::Value;
@@ -57,6 +59,24 @@ struct AppState {
     /// running renderer; `deep_link_take` covers one that had
     /// not registered its listener yet (first launch, new window).
     pending_deep_links: Mutex<HashMap<String, String>>,
+    /// The one SABR UMP session (`sabr_ump_request`): host state
+    /// plus the stream URL it belongs to, so a new video never
+    /// pairs formats or session state from the previous one.
+    ump: Arc<Mutex<UmpState>>,
+}
+
+/// SABR UMP host plus its stream URL; see `AppState::ump`.
+struct UmpState {
+    host: UmpHost,
+    url: Option<String>,
+}
+
+impl UmpState {
+    fn new() -> Self {
+        let mut host = UmpHost::new(None, None);
+        host.timeout = Some(Duration::from_secs(30));
+        Self { host, url: None }
+    }
 }
 
 /// The one cast slot. `Starting` reserves it while the proxy starts
@@ -422,12 +442,39 @@ fn innertube_injection_script(version: Option<&str>) -> String {
     )
 }
 
+/// Script that exposes `window.OpenTubeXHost.sabrUmpRequest`, the
+/// hook the player bridge resolves at segment-request time. It only
+/// forwards the plain-data request to the shell's `sabr_ump_request`
+/// command and returns the raw UMP bytes as a `Uint8Array`; the
+/// shell owns the POST, the host allowlist, and the size caps. An
+/// already-injected hook wins, and `window.__TAURI__` is resolved
+/// at call time because it may not exist when this script runs.
+fn ump_host_injection_script() -> &'static str {
+    "window.OpenTubeXHost=window.OpenTubeXHost||{};\
+     if(!window.OpenTubeXHost.sabrUmpRequest){\
+     window.OpenTubeXHost.sabrUmpRequest=async(request)=>{\
+     const invoke=window.__TAURI__?.core?.invoke;\
+     if(!invoke)throw new Error('SABR UMP host needs the Tauri shell');\
+     const data=await invoke('sabr_ump_request',{request});\
+     return data instanceof ArrayBuffer?new Uint8Array(data):Array.isArray(data)?Uint8Array.from(data):data;};}"
+}
+
+/// Everything injected into a renderer: the Innertube client
+/// version plus the SABR UMP host hook.
+fn renderer_injection_script(version: Option<&str>) -> String {
+    format!(
+        "{}{}",
+        innertube_injection_script(version),
+        ump_host_injection_script()
+    )
+}
+
 /// Pushes the version into every open window by `eval` (no
 /// capability entry needed, so nothing is widened to accept-all)
 /// and as a targeted `innertube-client-version` event per label.
 fn inject_innertube_client_version(app: &tauri::AppHandle, version: Option<&str>) {
     use tauri::{Emitter, Manager};
-    let script = innertube_injection_script(version);
+    let script = renderer_injection_script(version);
     for (label, window) in app.webview_windows() {
         let _ = window.eval(script.clone());
         let _ = app.emit_to(label, "innertube-client-version", version);
@@ -607,6 +654,145 @@ async fn innertube_fetch(
         transport
             .post_json(endpoint, &body)
             .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Caps for one SABR UMP exchange. The request JSON carries the
+/// session inputs (PO token, ustreamer config) and nothing large;
+/// one UMP answer carries one wanted segment (plus any the server
+/// sends ahead), so it is capped well under the net crate's
+/// 128 MiB protocol budget before it crosses IPC as an ArrayBuffer.
+const MAX_SABR_REQUEST_JSON_BYTES: usize = 1024 * 1024;
+const MAX_SABR_REQUEST_BYTES: usize = 256 * 1024;
+const MAX_SABR_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The only hosts a SABR POST may reach: the Innertube host under
+/// `/youtubei/`, or a `googlevideo.com` host (the
+/// `serverAbrStreamingUrl` and SABR redirect targets) at
+/// `/videoplayback`. Https only, no userinfo or port, no suffix
+/// lookalike. Errors never echo the URL: its query carries session
+/// material.
+fn validate_sabr_url(url: &str) -> Result<(), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "SABR URL must be https".to_string())?;
+    let (authority, path) = rest
+        .split_once('/')
+        .ok_or_else(|| "SABR URL has no path".to_string())?;
+    if authority.contains(['@', ':']) {
+        return Err("SABR URL authority is not allowed".to_string());
+    }
+    let host = authority.to_ascii_lowercase();
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let allowed = (host == INNERTUBE_HOST && path.starts_with("youtubei/"))
+        || ((host == "googlevideo.com" || host.ends_with(".googlevideo.com"))
+            && path == "videoplayback");
+    if allowed {
+        Ok(())
+    } else {
+        Err("SABR URL host or path is not allowed".to_string())
+    }
+}
+
+/// Allowlisted, size-capped SABR transport. Every POST the UMP host
+/// makes passes here, the first `serverAbrStreamingUrl` and each
+/// SABR redirect target alike, so a redirect answer cannot aim the
+/// shell at another host. `UreqTransport` keeps no cookies and the
+/// UMP host sends only its fixed protobuf headers, so the POST is
+/// anonymous: no account, no cookie, no renderer-supplied header.
+struct SabrTransport(UreqTransport);
+
+impl BytesTransport for SabrTransport {
+    fn post_bytes(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        timeout: Option<Duration>,
+    ) -> Result<BytesResponse, SabrError> {
+        validate_sabr_url(url).map_err(SabrError::Protocol)?;
+        if body.len() > MAX_SABR_REQUEST_BYTES {
+            return Err(SabrError::Protocol(format!(
+                "SABR request over {MAX_SABR_REQUEST_BYTES} bytes"
+            )));
+        }
+        self.0
+            .post_bytes_capped(url, headers, body, timeout, MAX_SABR_RESPONSE_BYTES)
+    }
+}
+
+/// Error text safe to hand the renderer: no session URL, no token,
+/// and no transport detail that could echo either.
+fn sabr_error_text(error: &SabrError) -> String {
+    match error {
+        SabrError::Network(_) => "SABR network error".to_string(),
+        SabrError::Sabr { code, .. } => format!("SABR error code {code}"),
+        other => other.to_string(),
+    }
+}
+
+/// Learns the selected audio/video pair from the segment requests
+/// themselves (a bridge request names only the wanted format, plus
+/// the fake video an audio-only stream names) and resets the host
+/// when the stream URL changes, so formats and session state never
+/// leak across videos. A video request that arrives before any
+/// audio request still errors in the UMP host naming the missing
+/// pair, rather than inventing a format.
+fn prepare_ump_host(state: &mut UmpState, request: &UmpHostRequest) {
+    if state.url.as_deref() != Some(request.url.as_str()) {
+        *state = UmpState::new();
+        state.url = Some(request.url.clone());
+    }
+    match request.stream_kind.as_deref() {
+        Some("audio") => {
+            state.host.audio_format = Some(request.format.clone());
+            if let Some(video) = &request.video_format {
+                state.host.video_format = Some(video.clone());
+            }
+        }
+        Some(kind) if kind.contains("caption") => {
+            state.host.caption_format = Some(request.format.clone());
+        }
+        _ => {
+            state.host.video_format = Some(request.format.clone());
+        }
+    }
+}
+
+/// One bridge `sabrUmpRequest` call: POST the UMP request the net
+/// crate builds from the plain-data bridge request and return the
+/// raw UMP answer as an ArrayBuffer for the bridge to extract the
+/// wanted segment from. The host lock serializes segment requests,
+/// which keeps the session request number ordered; the blocking
+/// POST (handshake retries and backoff included) runs off the main
+/// thread.
+#[tauri::command]
+async fn sabr_ump_request(
+    state: tauri::State<'_, AppState>,
+    request: Value,
+) -> Result<tauri::ipc::Response, String> {
+    if !request.is_object() {
+        return Err("SABR UMP request must be a JSON object".to_string());
+    }
+    if request.to_string().len() > MAX_SABR_REQUEST_JSON_BYTES {
+        return Err(format!(
+            "SABR UMP request over {MAX_SABR_REQUEST_JSON_BYTES} bytes"
+        ));
+    }
+    let parsed = UmpHostRequest::from_bridge_json(&request).map_err(|e| sabr_error_text(&e))?;
+    validate_sabr_url(&parsed.url)?;
+    let ump = Arc::clone(&state.ump);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut state = ump.lock().map_err(|e| e.to_string())?;
+        prepare_ump_host(&mut state, &parsed);
+        let transport = SabrTransport(UreqTransport::new());
+        state
+            .host
+            .handle(&transport, &request)
+            .map(|response| tauri::ipc::Response::new(response.ump))
+            .map_err(|e| sabr_error_text(&e))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1747,7 +1933,7 @@ fn open_app_window(app: &tauri::AppHandle, route: &str) -> Result<String, String
             .title("OpenTubeX")
             .inner_size(1280.0, 800.0)
             .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
-            .initialization_script(innertube_injection_script(version.as_deref()))
+            .initialization_script(renderer_injection_script(version.as_deref()))
             .build()
             .map_err(|e| e.to_string())?;
     // Hide-to-tray preferences follow every shell window, not
@@ -2200,7 +2386,7 @@ pub fn run() {
                     .lock()
                     .map(|slot| slot.clone())
                     .unwrap_or_default();
-                let _ = webview.eval(innertube_injection_script(version.as_deref()));
+                let _ = webview.eval(renderer_injection_script(version.as_deref()));
             }
         });
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2263,6 +2449,7 @@ pub fn run() {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 next_window_id: AtomicU64::new(0),
                 pending_deep_links: Mutex::new(HashMap::new()),
+                ump: Arc::new(Mutex::new(UmpState::new())),
             });
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Some(url) = first_launch_link(&launch_args) {
@@ -2286,6 +2473,7 @@ pub fn run() {
             innertube_client_version,
             innertube_set_client_version,
             innertube_fetch,
+            sabr_ump_request,
             download_start,
             download_list,
             download_cancel,
@@ -2311,7 +2499,10 @@ pub fn run() {
             ytdlp::ytdlp_download_resume,
             po_token::po_token_generate,
             po_token::po_token_mint_from_attestation,
-            po_token::po_token_discard_attestation
+            po_token::po_token_discard_attestation,
+            tray::tray_state,
+            tray::tray_set_visible,
+            tray::tray_toggle,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenTubeX shell");
@@ -2673,5 +2864,84 @@ mod tests {
         let mut malformed = serde_json::json!({"context": {"client": {"clientVersion": "mock"}}});
         assert!(stamp_client_version(&mut malformed, None).is_err());
         assert!(stamp_client_version(&mut serde_json::json!({}), Some("2.0")).is_err());
+    }
+
+    #[test]
+    fn sabr_url_allowlist_is_youtubei_and_googlevideo_only() {
+        for good in [
+            "https://rr1---sn-example.googlevideo.com/videoplayback?sabr=1&rn=0",
+            "https://googlevideo.com/videoplayback",
+            "https://youtubei.googleapis.com/youtubei/v1/player",
+        ] {
+            assert!(validate_sabr_url(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "http://rr1.googlevideo.com/videoplayback",
+            "https://googlevideo.com.evil.example/videoplayback",
+            "https://evilgooglevideo.com/videoplayback",
+            "https://rr1.googlevideo.com@evil.example/videoplayback",
+            "https://rr1.googlevideo.com:8443/videoplayback",
+            "https://rr1.googlevideo.com/other",
+            "https://www.youtube.com/videoplayback",
+            "https://youtubei.googleapis.com/other",
+            "https://example.invalid/videoplayback",
+        ] {
+            let error = validate_sabr_url(bad).unwrap_err();
+            assert!(!error.contains("evil"), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn ump_host_learns_pair_and_resets_per_stream() {
+        let request = |kind: &str, itag: i64, url: &str| {
+            UmpHostRequest::from_bridge_json(&serde_json::json!({
+                "url": url,
+                "format": {"itag": itag, "lastModified": "1700000000000"},
+                "streamKind": kind,
+                "videoFormatId": "137-1700000000000-",
+            }))
+            .unwrap()
+        };
+        let mut state = UmpState::new();
+        prepare_ump_host(
+            &mut state,
+            &request(
+                "audio",
+                140,
+                "https://rr1.googlevideo.com/videoplayback?a=1",
+            ),
+        );
+        assert_eq!(state.host.audio_format.as_ref().unwrap().itag, 140);
+        assert_eq!(state.host.video_format.as_ref().unwrap().itag, 137);
+        prepare_ump_host(
+            &mut state,
+            &request(
+                "video",
+                248,
+                "https://rr1.googlevideo.com/videoplayback?a=1",
+            ),
+        );
+        assert_eq!(state.host.video_format.as_ref().unwrap().itag, 248);
+        // A new stream URL drops the learned pair with the session.
+        prepare_ump_host(
+            &mut state,
+            &request(
+                "video",
+                136,
+                "https://rr2.googlevideo.com/videoplayback?b=2",
+            ),
+        );
+        assert!(state.host.audio_format.is_none());
+        assert_eq!(state.host.video_format.as_ref().unwrap().itag, 136);
+        assert!(state.host.session().is_none());
+    }
+
+    #[test]
+    fn ump_host_injection_names_the_command_and_keeps_existing_hook() {
+        let script = renderer_injection_script(None);
+        assert!(script.contains("window.OpenTubeXHost.sabrUmpRequest"));
+        assert!(script.contains("invoke('sabr_ump_request',{request})"));
+        assert!(script.contains("if(!window.OpenTubeXHost.sabrUmpRequest)"));
+        assert!(script.contains("value:null"));
     }
 }

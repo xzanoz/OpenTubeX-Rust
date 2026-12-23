@@ -30,7 +30,9 @@
 //! closes (`closingWindowIds` in Electron), and a window hidden
 //! while maximized is maximized again when shown. What `lib.rs`
 //! still owes this module: `set_background_refresh` while
-//! subscriptions refresh without windows, and commands that
+//! subscriptions refresh without windows, registering the
+//! renderer tray commands (`tray_state`, `tray_set_visible`,
+//! `tray_toggle`) in `generate_handler!`, and commands that
 //! forward the renderer's power-save requests to
 //! `power_save_start` / `power_save_stop` (sync commands, so
 //! they run on the main thread the Windows inhibitor needs).
@@ -292,6 +294,46 @@ fn cap_text(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
+/// Shell windows a renderer command may come from: `main` plus
+/// `window-<n>` tab hosts, mirroring `valid_window_label` in
+/// `lib.rs`. The isolated `po-token` window (and anything else)
+/// must not drive the tray.
+fn renderer_window(label: &str) -> bool {
+    label == "main"
+        || label
+            .strip_prefix("window-")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The tray state the renderer reads back: the preferences in
+/// force plus whether the icon should be showing. `enabled`
+/// can stay true with `useTrayIcon` false while subscriptions
+/// refresh in the background, like Electron's `isEnabled`.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn tray_state_value(
+    preferences: ResolvedPreferences,
+    refreshing_in_background: bool,
+    icon_present: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "supported": true,
+        "useTrayIcon": preferences.use_tray_icon,
+        "hideToTrayOnClose": preferences.hide_on_close,
+        "hideToTrayOnMinimize": preferences.hide_on_minimize,
+        "refreshingInBackground": refreshing_in_background,
+        "enabled": preferences.tray_enabled(refreshing_in_background),
+        "iconPresent": icon_present,
+    })
+}
+
+/// What `tray_set_visible` / `tray_toggle` set `useTrayIcon`
+/// to: the requested value, or the opposite of the current
+/// preference when toggling.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn next_use_tray_icon(current: bool, requested: Option<bool>) -> bool {
+    requested.unwrap_or(!current)
+}
+
 /// Menu handles kept so labels and enabled state can follow the
 /// window without rebuilding the menu.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -406,6 +448,96 @@ pub fn cancel_closing(app: &tauri::AppHandle, label: &str) {
     });
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let _ = (app, label);
+}
+
+/// The current tray state for the renderer. Sync command, so
+/// it runs on the main thread with the tray handles.
+#[tauri::command]
+pub fn tray_state(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<serde_json::Value, String> {
+    if !renderer_window(window.label()) {
+        return Err(format!("unknown window label {:?}", window.label()));
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        ensure_state(&app);
+        let (preferences, refreshing) =
+            with_inner(&app, (ResolvedPreferences::default(), false), |inner| {
+                (inner.preferences, inner.refreshing_in_background)
+            });
+        Ok(tray_state_value(
+            preferences,
+            refreshing,
+            app.tray_by_id(TRAY_ID).is_some(),
+        ))
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = &app;
+        Ok(serde_json::json!({
+            "supported": false,
+            "useTrayIcon": false,
+            "hideToTrayOnClose": false,
+            "hideToTrayOnMinimize": false,
+            "refreshingInBackground": false,
+            "enabled": false,
+            "iconPresent": false,
+        }))
+    }
+}
+
+/// Shows or hides the tray icon at the renderer's request and
+/// returns the state in force. This is the same preference the
+/// settings datastore persists as `useTrayIcon` (applied in
+/// `lib.rs` on every write and read back at startup), so a
+/// renderer that wants the choice to survive a restart writes
+/// that setting too; the command alone only changes the live
+/// tray. Hiding restores hidden windows first, through
+/// `configure` / `update_enabled`, so no window is stranded.
+#[tauri::command]
+pub fn tray_set_visible(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    visible: bool,
+) -> Result<serde_json::Value, String> {
+    set_visible(&app, &window, Some(visible))
+}
+
+/// Flips the tray icon at the renderer's request; same
+/// persistence note as `tray_set_visible`.
+#[tauri::command]
+pub fn tray_toggle(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<serde_json::Value, String> {
+    set_visible(&app, &window, None)
+}
+
+fn set_visible(
+    app: &tauri::AppHandle,
+    window: &tauri::WebviewWindow,
+    requested: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    if !renderer_window(window.label()) {
+        return Err(format!("unknown window label {:?}", window.label()));
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        ensure_state(app);
+        let current = with_inner(app, true, |inner| inner.preferences.use_tray_icon);
+        configure(
+            app,
+            TrayPreferences {
+                use_tray_icon: Some(next_use_tray_icon(current, requested)),
+                ..Default::default()
+            },
+        );
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = requested;
+    tray_state(app.clone(), window.clone())
 }
 
 /// Electron's `updateEnabled`: show the tray when enabled;
@@ -1103,6 +1235,49 @@ mod tests {
         assert!(holders.release("window-1"));
         // The next holder starts a fresh inhibitor.
         assert!(holders.needs_inhibitor("main"));
+    }
+
+    #[test]
+    fn renderer_commands_only_come_from_shell_windows() {
+        assert!(renderer_window("main"));
+        assert!(renderer_window("window-1"));
+        assert!(renderer_window("window-12"));
+        // The isolated PO-token window must not drive the tray.
+        assert!(!renderer_window("po-token"));
+        assert!(!renderer_window("window-"));
+        assert!(!renderer_window("window-x"));
+        assert!(!renderer_window(""));
+    }
+
+    #[test]
+    fn tray_state_reports_preferences_and_effective_visibility() {
+        let mut preferences = ResolvedPreferences::default();
+        let state = tray_state_value(preferences, false, true);
+        assert_eq!(state["supported"], true);
+        assert_eq!(state["useTrayIcon"], true);
+        assert_eq!(state["enabled"], true);
+        assert_eq!(state["iconPresent"], true);
+        // Tray preference off but background refresh keeps the
+        // icon enabled; the renderer sees both facts.
+        preferences.configure(TrayPreferences {
+            use_tray_icon: Some(false),
+            hide_to_tray_on_close: Some(true),
+            ..Default::default()
+        });
+        let state = tray_state_value(preferences, true, true);
+        assert_eq!(state["useTrayIcon"], false);
+        assert_eq!(state["hideToTrayOnClose"], true);
+        assert_eq!(state["refreshingInBackground"], true);
+        assert_eq!(state["enabled"], true);
+        assert_eq!(
+            tray_state_value(preferences, false, false)["enabled"],
+            false
+        );
+        // Set is explicit, toggle flips.
+        assert!(next_use_tray_icon(false, Some(true)));
+        assert!(!next_use_tray_icon(true, Some(false)));
+        assert!(!next_use_tray_icon(true, None));
+        assert!(next_use_tray_icon(false, None));
     }
 
     #[test]

@@ -292,7 +292,13 @@ impl UreqTransport {
         for (name, value) in headers {
             builder = builder.header(*name, *value);
         }
-        let builder = builder.config().timeout_global(timeout).build();
+        // SABR bodies carry the PO token: never follow an HTTP
+        // redirect past the caller's URL allowlist.
+        let builder = builder
+            .config()
+            .timeout_global(timeout)
+            .max_redirects(0)
+            .build();
         let mut response = builder
             .send(body)
             .map_err(|error| match map_ureq_error(error) {

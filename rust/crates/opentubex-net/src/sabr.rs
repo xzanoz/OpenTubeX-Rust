@@ -11,6 +11,11 @@
 //!   `NEXT_REQUEST_POLICY`, `SABR_CONTEXT_UPDATE`s, a `SABR_REDIRECT`
 //!   URL). Headers are `content-type: application/x-protobuf`,
 //!   `accept-encoding: identity`, `accept: application/vnd.yt-ump`.
+//!   Those three are the whole header allowlist ([`SABR_HEADERS`]),
+//!   the POST target must pass [`validate_sabr_url`] (https
+//!   `*.googlevideo.com`), and an unanswered/502 node switches once
+//!   to the backup node (`googleVideoFallback.js`
+//!   `fetchGoogleVideo`/`getGoogleVideoFallbackUrl`).
 //! - `src/renderer/helpers/player/sabrProtocol.js`: the 128 MiB
 //!   response budget, the UMP varint that prefixes `MEDIA`/`MEDIA_END`
 //!   payloads, and the `itag-lastModified-xtags` format-id string
@@ -69,6 +74,15 @@ use crate::innertube::{Format, SabrFormatRanges};
 /// Application safety budget from `sabrProtocol.js`, not a protocol
 /// maximum: one response supplies one requested segment.
 pub const MAX_SABR_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
+
+/// The only headers a SABR POST carries (`SabrSchemePlugin.js`
+/// request init). Anonymous by construction: no `Authorization`, no
+/// `Cookie`, nothing the bridge forwards in its own header map.
+pub const SABR_HEADERS: [(&str, &str); 3] = [
+    ("content-type", "application/x-protobuf"),
+    ("accept-encoding", "identity"),
+    ("accept", "application/vnd.yt-ump"),
+];
 
 /// `UMPPartId` values this module acts on (`googlevideo/protos`).
 pub mod part_id {
@@ -407,6 +421,8 @@ impl SegmentRequest {
 }
 
 fn with_request_number(url: &str, request_number: u64) -> String {
+    // A fragment is never sent; `rn` belongs in the query before it.
+    let url = url.split('#').next().unwrap_or_default();
     let (base, query) = match url.split_once('?') {
         Some((base, query)) => (base, Some(query)),
         None => (url, None),
@@ -510,8 +526,14 @@ impl SabrSession {
     }
 
     pub fn apply(&mut self, response: &ParsedResponse) {
+        // A redirect is server-supplied input naming the next POST
+        // target for the PO token: only an allowlisted googlevideo
+        // URL replaces the session URL, anything else is ignored
+        // (the source likewise ignores an empty redirect).
         if let Some(url) = &response.redirect_url {
-            self.url = url.clone();
+            if validate_sabr_url(url).is_ok() {
+                self.url = url.clone();
+            }
         }
         if let Some(cookie) = response
             .next_request_policy
@@ -553,8 +575,147 @@ impl SabrSession {
     }
 }
 
+/// The SABR endpoint allowlist: `https` on a `*.googlevideo.com`
+/// host, no userinfo, no non-443 port. The request body carries the
+/// PO token and ustreamer config, and both the session URL and any
+/// `SABR_REDIRECT` target come from server/bridge data, so neither
+/// is POSTed to until it passes here. The error never echoes the
+/// URL (its query is session material).
+pub fn validate_sabr_url(url: &str) -> Result<(), Error> {
+    let reject = || Error::Protocol("SABR URL is not an https googlevideo URL".into());
+    if url
+        .bytes()
+        .any(|byte| byte <= b' ' || byte == b'\\' || byte == 0x7f)
+    {
+        return Err(reject());
+    }
+    let rest = url
+        .get(..8)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+        .ok_or_else(reject)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') || authority.contains('[') {
+        return Err(reject());
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if port.is_some_and(|port| port != "443") {
+        return Err(reject());
+    }
+    let host = host.to_ascii_lowercase();
+    let node = host.strip_suffix(".googlevideo.com").ok_or_else(reject)?;
+    if node.is_empty()
+        || !node.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err(reject());
+    }
+    Ok(())
+}
+
+/// `getGoogleVideoFallbackUrl` (`googleVideoFallback.js`): the same
+/// URL on the backup node named by the `mn` (second entry) and
+/// `fvip` stream parameters, which ride either the query or, for
+/// HLS-shaped URLs, path segments. `None` when the URL names no
+/// backup or already sits on it.
+pub fn googlevideo_fallback_url(url: &str) -> Option<String> {
+    validate_sabr_url(url).ok()?;
+    let server = stream_parameter(url, "mn")?
+        .split(',')
+        .nth(1)
+        .filter(|server| {
+            server.strip_prefix("sn-").is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'-')
+            })
+        })?
+        .to_owned();
+    let fvip = stream_parameter(url, "fvip")
+        .filter(|fvip| !fvip.is_empty() && fvip.bytes().all(|b| b.is_ascii_digit()))?;
+    let hostname = format!("rr{fvip}---{server}.googlevideo.com");
+    let rest = &url[8..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.eq_ignore_ascii_case(&hostname) {
+        return None;
+    }
+    Some(match port {
+        Some(port) => format!("https://{hostname}:{port}{tail}"),
+        None => format!("https://{hostname}{tail}"),
+    })
+}
+
+/// One stream parameter from the query, else from `/name/value`
+/// path segments (`getStreamParameter` in the source).
+fn stream_parameter(url: &str, name: &str) -> Option<String> {
+    let without_fragment = url.split('#').next().unwrap_or_default();
+    if let Some((_, query)) = without_fragment.split_once('?') {
+        for pair in query.split('&') {
+            if let Some((key, value)) = pair.split_once('=') {
+                if key == name {
+                    return Some(percent_decode(value));
+                }
+            }
+        }
+    }
+    let path = without_fragment
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(without_fragment);
+    let segments: Vec<&str> = path.split('/').collect();
+    segments
+        .iter()
+        .position(|segment| *segment == name)
+        .filter(|index| *index > 0 && *index + 1 < segments.len())
+        .map(|index| percent_decode(segments[index + 1]))
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let hex = |byte: u8| (byte as char).to_digit(16);
+        let decoded = if bytes[index] == b'%' && index + 2 < bytes.len() {
+            match (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                (Some(high), Some(low)) => Some((high * 16 + low) as u8),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(byte) = decoded {
+            out.push(byte);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Binary POST transport, the `http::Transport` pattern for bodies
 /// that are not text. Any HTTP status is a response, not an error.
+/// Implementations must not follow HTTP redirects: the allowlist in
+/// [`post_segment`] only covers the URL handed over, and a redirect
+/// would move the PO-token body to an unchecked host (ureq follows
+/// 10 by default, so its agent needs `max_redirects(0)`).
 pub trait BytesTransport {
     fn post_bytes(
         &self,
@@ -577,6 +738,41 @@ impl BytesResponse {
     }
 }
 
+/// POST one encoded segment request: allowlist the target, send
+/// exactly [`SABR_HEADERS`], cap the answer at
+/// [`MAX_SABR_RESPONSE_BYTES`] even if the transport did not, and
+/// switch once to the backup googlevideo node when the assigned
+/// node fails to answer or answers 502 (`fetchGoogleVideo` in the
+/// source; its 5 s connection budget is the transport's phase
+/// timeouts here). Any other status is returned as the response.
+pub fn post_segment(
+    transport: &dyn BytesTransport,
+    request: &SegmentRequest,
+) -> Result<BytesResponse, Error> {
+    let url = request.url();
+    validate_sabr_url(&url)?;
+    let body = request.encode();
+    let attempt = |target: &str| -> Result<BytesResponse, Error> {
+        let response = transport.post_bytes(target, &SABR_HEADERS, &body, request.timeout)?;
+        if response.body.len() > MAX_SABR_RESPONSE_BYTES {
+            return Err(Error::TooLarge);
+        }
+        Ok(response)
+    };
+    match attempt(&url) {
+        Ok(response) if response.status != 502 => Ok(response),
+        Ok(response) => match googlevideo_fallback_url(&url) {
+            Some(fallback) => attempt(&fallback),
+            None => Ok(response),
+        },
+        Err(error @ (Error::Network(_) | Error::Timeout)) => match googlevideo_fallback_url(&url) {
+            Some(fallback) => attempt(&fallback),
+            None => Err(error),
+        },
+        Err(error) => Err(error),
+    }
+}
+
 /// One segment request attempt: POST the encoded request and parse
 /// the UMP answer. Retrying after a redirect/policy/context
 /// handshake, waiting out a backoff, and minting a fresh token on
@@ -586,16 +782,7 @@ pub fn fetch_segment(
     request: &SegmentRequest,
     wanted: &WantedSegment,
 ) -> Result<ParsedResponse, Error> {
-    let response = transport.post_bytes(
-        &request.url(),
-        &[
-            ("content-type", "application/x-protobuf"),
-            ("accept-encoding", "identity"),
-            ("accept", "application/vnd.yt-ump"),
-        ],
-        &request.encode(),
-        request.timeout,
-    )?;
+    let response = post_segment(transport, request)?;
     if !response.ok() {
         return Err(Error::Http {
             status: response.status,
@@ -1724,7 +1911,11 @@ mod tests {
         body.extend(media_part(part_id::MEDIA_END, 2, b""));
         // Parts after MEDIA_END are ignored, even a redirect.
         let mut redirect = Vec::new();
-        put_bytes_field(&mut redirect, 1, b"https://rr.example/late");
+        put_bytes_field(
+            &mut redirect,
+            1,
+            b"https://rr1---sn-abc.googlevideo.com/late",
+        );
         body.extend(part(part_id::SABR_REDIRECT, &redirect));
 
         let parsed = parse_ump_response(&body, &wanted()).unwrap();
@@ -1746,7 +1937,11 @@ mod tests {
         put_bytes_field(&mut update, 3, b"context-value");
         put_varint_field(&mut update, 4, 1);
         let mut redirect = Vec::new();
-        put_bytes_field(&mut redirect, 1, b"https://rr.example/videoplayback?sabr=2");
+        put_bytes_field(
+            &mut redirect,
+            1,
+            b"https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=2",
+        );
         let mut protection = Vec::new();
         put_varint_field(&mut protection, 1, 2);
 
@@ -1766,9 +1961,13 @@ mod tests {
         );
         assert_eq!(parsed.other_part_types, vec![999]);
 
-        let mut session = SabrSession::new("https://rr.example/videoplayback?sabr=1");
+        let mut session =
+            SabrSession::new("https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=1");
         session.apply(&parsed);
-        assert_eq!(session.url, "https://rr.example/videoplayback?sabr=2");
+        assert_eq!(
+            session.url,
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=2"
+        );
         assert_eq!(
             session.playback_cookie.as_deref(),
             Some(&b"cookie-bytes"[..])
@@ -1848,7 +2047,8 @@ mod tests {
 
     fn request() -> SegmentRequest {
         SegmentRequest {
-            server_abr_url: "https://rr.example/videoplayback?sabr=1&rn=9".to_owned(),
+            server_abr_url: "https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=1&rn=9"
+                .to_owned(),
             request_number: 3,
             audio_format: wanted().format_id,
             video_format: Some(FormatId::new(137)),
@@ -1892,7 +2092,10 @@ mod tests {
 
         let seen = fake.seen.borrow();
         // Existing rn replaced, other query pairs kept.
-        assert_eq!(seen[0].0, "https://rr.example/videoplayback?sabr=1&rn=3");
+        assert_eq!(
+            seen[0].0,
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=1&rn=3"
+        );
         assert!(seen[0]
             .1
             .contains(&("accept".to_owned(), "application/vnd.yt-ump".to_owned())));
@@ -1909,6 +2112,194 @@ mod tests {
         assert_eq!(proto_bytes_field(streamer_context, 2), Some(&b"token"[..]));
         assert_eq!(proto_bytes_field(streamer_context, 3), Some(&b"cookie"[..]));
         assert_eq!(proto_varint_field(streamer_context, 6), Some(5));
+    }
+
+    struct QueueTransport {
+        responses: RefCell<std::collections::VecDeque<Result<BytesResponse, Error>>>,
+        seen: RefCell<Vec<SeenRequest>>,
+    }
+
+    impl BytesTransport for QueueTransport {
+        fn post_bytes(
+            &self,
+            url: &str,
+            headers: &[(&str, &str)],
+            body: &[u8],
+            _timeout: Option<Duration>,
+        ) -> Result<BytesResponse, Error> {
+            self.seen.borrow_mut().push((
+                url.to_owned(),
+                headers
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+                body.to_vec(),
+            ));
+            self.responses
+                .borrow_mut()
+                .pop_front()
+                .expect("queue ran out")
+        }
+    }
+
+    #[test]
+    fn sabr_url_allowlist_and_backup_node_parity() {
+        for ok in [
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?x=1",
+            "https://RR1---SN-ABC.GOOGLEVIDEO.COM:443/videoplayback",
+        ] {
+            assert!(validate_sabr_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://rr1---sn-abc.googlevideo.com/videoplayback",
+            "https://googlevideo.com/videoplayback",
+            "https://evilgooglevideo.com/videoplayback",
+            "https://rr1.googlevideo.com.evil.example/videoplayback",
+            "https://user@rr1---sn-abc.googlevideo.com/videoplayback",
+            "https://rr1---sn-abc.googlevideo.com:8443/videoplayback",
+            "https://127.0.0.1/videoplayback",
+            "https://rr1---sn-abc.googlevideo.com\\@evil.example/",
+        ] {
+            let error = validate_sabr_url(bad).unwrap_err();
+            assert!(matches!(error, Error::Protocol(_)), "{bad}");
+            assert!(!error.to_string().contains("evil"), "{bad}");
+        }
+
+        // `getGoogleVideoFallbackUrl`: query and path-segment forms.
+        assert_eq!(
+            googlevideo_fallback_url(
+                "https://rr1---sn-abc.googlevideo.com/videoplayback?mn=sn-abc,sn-def&fvip=2&x=1"
+            )
+            .as_deref(),
+            Some("https://rr2---sn-def.googlevideo.com/videoplayback?mn=sn-abc,sn-def&fvip=2&x=1")
+        );
+        assert_eq!(
+            googlevideo_fallback_url(
+                "https://rr1---sn-abc.googlevideo.com/videoplayback/mn/sn-abc%2Csn-def/fvip/2"
+            )
+            .as_deref(),
+            Some("https://rr2---sn-def.googlevideo.com/videoplayback/mn/sn-abc%2Csn-def/fvip/2")
+        );
+        // Already on the backup, or no usable backup named.
+        assert_eq!(
+            googlevideo_fallback_url(
+                "https://rr2---sn-def.googlevideo.com/videoplayback?mn=sn-abc,sn-def&fvip=2"
+            ),
+            None
+        );
+        assert_eq!(
+            googlevideo_fallback_url(
+                "https://rr1---sn-abc.googlevideo.com/videoplayback?mn=sn-abc&fvip=2"
+            ),
+            None
+        );
+        assert_eq!(
+            googlevideo_fallback_url(
+                "https://rr1---sn-abc.googlevideo.com/videoplayback?mn=sn-abc,evil&fvip=2"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn post_segment_switches_to_backup_node_and_caps_body() {
+        let mut req = request();
+        req.server_abr_url =
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?mn=sn-abc,sn-def&fvip=2#frag"
+                .to_owned();
+        // 502 from the assigned node retries the backup, same rn.
+        let queue = QueueTransport {
+            responses: RefCell::new(
+                vec![
+                    Ok(BytesResponse {
+                        status: 502,
+                        body: Vec::new(),
+                    }),
+                    Ok(BytesResponse {
+                        status: 200,
+                        body: b"ump".to_vec(),
+                    }),
+                ]
+                .into(),
+            ),
+            seen: RefCell::new(Vec::new()),
+        };
+        let response = post_segment(&queue, &req).unwrap();
+        assert_eq!(response.status, 200);
+        let seen = queue.seen.borrow();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0.ends_with("&rn=3"), "{}", seen[0].0);
+        assert!(!seen[0].0.contains('#'), "{}", seen[0].0);
+        assert!(seen[1]
+            .0
+            .starts_with("https://rr2---sn-def.googlevideo.com/"));
+        // Exactly the header allowlist, nothing credential-shaped.
+        assert_eq!(
+            seen[0].1,
+            SABR_HEADERS
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect::<Vec<_>>()
+        );
+        drop(seen);
+
+        // A network failure switches too; a 403 does not.
+        let queue = QueueTransport {
+            responses: RefCell::new(
+                vec![
+                    Err(Error::Network("connection refused".into())),
+                    Ok(BytesResponse {
+                        status: 403,
+                        body: Vec::new(),
+                    }),
+                ]
+                .into(),
+            ),
+            seen: RefCell::new(Vec::new()),
+        };
+        assert_eq!(post_segment(&queue, &req).unwrap().status, 403);
+        assert_eq!(queue.seen.borrow().len(), 2);
+
+        // Off-allowlist targets are refused before any POST, and an
+        // over-cap body is refused even from a lax transport.
+        req.server_abr_url = "https://evil.example/videoplayback".to_owned();
+        let queue = QueueTransport {
+            responses: RefCell::new(Vec::new().into()),
+            seen: RefCell::new(Vec::new()),
+        };
+        assert!(matches!(
+            post_segment(&queue, &req),
+            Err(Error::Protocol(_))
+        ));
+        assert!(queue.seen.borrow().is_empty());
+
+        req.server_abr_url = "https://rr1---sn-abc.googlevideo.com/videoplayback".to_owned();
+        let queue = QueueTransport {
+            responses: RefCell::new(
+                vec![Ok(BytesResponse {
+                    status: 200,
+                    body: vec![0; MAX_SABR_RESPONSE_BYTES + 1],
+                })]
+                .into(),
+            ),
+            seen: RefCell::new(Vec::new()),
+        };
+        assert_eq!(post_segment(&queue, &req), Err(Error::TooLarge));
+    }
+
+    #[test]
+    fn session_ignores_off_allowlist_redirect() {
+        let mut session =
+            SabrSession::new("https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=1");
+        let parsed = ParsedResponse {
+            redirect_url: Some("https://evil.example/videoplayback".to_owned()),
+            ..ParsedResponse::default()
+        };
+        session.apply(&parsed);
+        assert_eq!(
+            session.url,
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=1"
+        );
     }
 
     #[test]
@@ -1987,7 +2378,7 @@ mod tests {
         ];
         let manifest = dash_manifest(
             &formats,
-            "https://rr.example/videoplayback?sabr=secret",
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=secret",
             &ManifestOptions {
                 duration_ms: 61_500,
                 ..ManifestOptions::default()
@@ -2013,10 +2404,10 @@ mod tests {
         assert_eq!(manifest.mpd.matches("<SegmentTemplate").count(), 2);
         assert_eq!(manifest.mpd.matches("<Representation").count(), 2);
         // The session URL travels beside the manifest, never inside it.
-        assert!(!manifest.mpd.contains("rr.example"));
+        assert!(!manifest.mpd.contains("rr1---sn-abc.googlevideo.com"));
         assert_eq!(
             manifest.server_abr_streaming_url,
-            "https://rr.example/videoplayback?sabr=secret"
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=secret"
         );
 
         assert_eq!(
@@ -2024,7 +2415,11 @@ mod tests {
             None
         );
         assert_eq!(
-            dash_manifest(&[], "https://rr.example/x", &ManifestOptions::default()),
+            dash_manifest(
+                &[],
+                "https://rr1---sn-abc.googlevideo.com/x",
+                &ManifestOptions::default()
+            ),
             None
         );
     }
@@ -2159,7 +2554,12 @@ mod tests {
             duration_ms: 10_500,
             ..ManifestOptions::default()
         };
-        let manifest = dash_manifest(&[base.clone()], "https://rr.example/x", &options).unwrap();
+        let manifest = dash_manifest(
+            &[base.clone()],
+            "https://rr1---sn-abc.googlevideo.com/x",
+            &options,
+        )
+        .unwrap();
         assert!(manifest.mpd.contains("startNumber=\"3\""));
         assert!(manifest.mpd.contains("<S t=\"0\" d=\"4000\" r=\"1\"/>"));
         assert!(manifest.mpd.contains("<S t=\"8000\" d=\"2500\"/>"));
@@ -2171,7 +2571,12 @@ mod tests {
             segments: Vec::new(),
             ..base
         };
-        let manifest = dash_manifest(&[unmeasured], "https://rr.example/x", &options).unwrap();
+        let manifest = dash_manifest(
+            &[unmeasured],
+            "https://rr1---sn-abc.googlevideo.com/x",
+            &options,
+        )
+        .unwrap();
         assert!(manifest.mpd.contains("duration=\"4000\""));
         assert!(!manifest.mpd.contains("SegmentTimeline"));
     }
@@ -2183,7 +2588,7 @@ mod tests {
         let raw = serde_json::json!({
             "playabilityStatus": { "status": "OK" },
             "streamingData": {
-                "serverAbrStreamingUrl": "https://rr.example/videoplayback?sabr=1",
+                "serverAbrStreamingUrl": "https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=1",
                 "adaptiveFormats": [
                     { "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
                       "bitrate": 128000,

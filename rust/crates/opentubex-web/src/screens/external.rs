@@ -15,11 +15,21 @@
 //! fetch. The shell supplies documents and callbacks; playback of an
 //! item URL (yt-dlp in the Vue app) stays with the shell, so the play
 //! link is the `#/external-media?url=...` hash route `ExternalMedia.vue`
-//! reads, and the original page stays one anchor away. Twitch chat,
-//! rewards, account, filters and following lists are not here yet;
-//! the Twitch screen is the browse surface (live streams and top
-//! categories) plus search hand-off. Wiring (module registration,
-//! route parameters, fetching) is the coordinator's, not this file's.
+//! reads, and the original page stays one anchor away.
+//!
+//! Below the screens' models sit the pure parsers the shell routes
+//! with: channel URLs for every platform in `src/platforms/index.js`
+//! order (Twitch, SoundCloud, Odysee, Rumble, Dailymotion, Bilibili,
+//! media.ccc.de, PeerTube last because it matches channel paths on
+//! any host), Twitch embed/clip/video addresses, one Twitch chat
+//! message assembled from its IRC line, and the channel-points
+//! rewards document of `src/twitchAccount.js`. Per-platform rules
+//! already ported in `opentubex-core` are called, not copied; this
+//! file adds the dispatch, the Odysee/PeerTube page shapes core
+//! leaves to its caller, and the reward document. Account, filters,
+//! following lists and every fetch stay with the shell. Wiring
+//! (module registration, route parameters, fetching) is the
+//! coordinator's, not this file's.
 
 use leptos::prelude::*;
 use serde_json::Value;
@@ -534,6 +544,760 @@ fn mediaccc_event(event: &Value, channel: &ExternalChannel) -> Option<ExternalIt
     })
 }
 
+// ---------------------------------------------------------------- routes and keys
+
+use opentubex_core::find_platform_by_host as core_routes;
+
+/// The domains a platform's site lives on (`domains` in routes.js);
+/// PeerTube has none, any instance host can serve it.
+pub fn platform_domains(id: &str) -> &'static [&'static str] {
+    core_routes::find_platform_metadata(id).map_or(&[], |meta| meta.domains)
+}
+
+/// The Font Awesome icon of a platform (`PLATFORM_ICONS` in routes.js).
+pub fn platform_icon(id: &str) -> Option<[&'static str; 2]> {
+    core_routes::PLATFORM_ICONS
+        .iter()
+        .find(|(platform, _)| *platform == id)
+        .map(|(_, icon)| *icon)
+}
+
+/// Whether an id names a known platform (`isKnownPlatform`).
+pub fn is_known_platform(id: &str) -> bool {
+    core_routes::is_known_platform(Some(id))
+}
+
+/// The platform whose domains a host belongs to, such as
+/// `www.twitch.tv` (`findPlatformByHost`); the host is lowercased
+/// here, where the JavaScript caller does it.
+pub fn platform_by_host(hostname: &str) -> Option<&'static PlatformMeta> {
+    core_routes::find_platform_by_host(&hostname.to_ascii_lowercase())
+        .and_then(|meta| platform_meta(meta.id))
+}
+
+/// Identifies a followed channel across platforms
+/// (`getPlatformChannelKey`).
+pub fn platform_channel_key(platform: &str, id: &str) -> String {
+    core_routes::platform_channel_key(platform, id)
+}
+
+/// Identifies an item for its seen mark (`getPlatformItemKey`).
+pub fn platform_item_key(platform: &str, channel_id: &str, id: &str) -> String {
+    core_routes::platform_item_key(platform, channel_id, id)
+}
+
+// ---------------------------------------------------------------- channel URLs
+
+/// One page address split the way `siteUrl` in
+/// `src/platforms/normalize.js` reads it: http(s), no port, no
+/// credentials, a host the caller accepts. The path stays
+/// percent-encoded, as a URL parser leaves it.
+struct SitePage {
+    host: String,
+    pathname: String,
+    query: String,
+    hash: String,
+}
+
+fn site_page(input: &str, bare_host: bool, accept_host: impl Fn(&str) -> bool) -> Option<SitePage> {
+    let value = input.trim();
+    let has_scheme = value.split_once("://").is_some_and(|(scheme, _)| {
+        scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+    });
+    let url = if bare_host && !has_scheme {
+        format!("https://{value}")
+    } else {
+        value.to_owned()
+    };
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return None;
+    }
+    let host = authority.to_ascii_lowercase();
+    if !accept_host(&host) {
+        return None;
+    }
+    let (before_hash, hash) = match tail.split_once('#') {
+        Some((before, hash)) => (before, format!("#{hash}")),
+        None => (tail, String::new()),
+    };
+    let (pathname, query) = match before_hash.split_once('?') {
+        Some((path, query)) => (path, query.to_owned()),
+        None => (before_hash, String::new()),
+    };
+    Some(SitePage {
+        host,
+        pathname: if pathname.is_empty() {
+            "/".to_owned()
+        } else {
+            pathname.to_owned()
+        },
+        query,
+        hash,
+    })
+}
+
+/// `decodeURIComponent`: a stray `%` or invalid UTF-8 fails the
+/// whole segment, where [`percent_decode`] above is lenient.
+fn percent_decode_strict(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = |at: usize| (bytes.get(at).copied()? as char).to_digit(16);
+            decoded.push((hex(index + 1)? * 16 + hex(index + 2)?) as u8);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// Odysee's `parseChannelUrl`: a bare `@Name[:prefix]` reference, a
+/// `lbry://` one, or the one-segment channel page. Video pages have
+/// a second segment and are not channels.
+fn odysee_channel_id(input: &str) -> Option<String> {
+    use opentubex_core::odysee;
+    let value = input.trim();
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with('@') || lower.starts_with("lbry://@") {
+        return odysee::parse_reference_input(value);
+    }
+    let page = site_page(value, false, |host| odysee::WEB_HOSTS.contains(&host))?;
+    // pathname.replace(/\/$/, '').split('/').slice(1)
+    let path = page.pathname.strip_suffix('/').unwrap_or(&page.pathname);
+    let segments: Vec<&str> = path.split('/').skip(1).collect();
+    if segments.len() != 1 {
+        return None;
+    }
+    let segment = percent_decode_strict(segments[0])?;
+    // `@Name#prefix` arrives with the prefix as the fragment.
+    odysee::parse_channel_reference(&odysee::segment_with_fragment(&segment, &page.hash))
+}
+
+/// Hosts that are not PeerTube instances: YouTube's and every other
+/// platform's domains (`OTHER_PLATFORM_HOSTS` in peertube.js).
+fn other_platform_hosts() -> Vec<&'static str> {
+    let mut hosts = vec!["youtube.com", "youtu.be"];
+    for meta in core_routes::PLATFORM_METADATA {
+        hosts.extend_from_slice(meta.domains);
+    }
+    hosts
+}
+
+/// A page on a PeerTube instance: host and decoded path segments,
+/// as `parsePage` in peertube.js reads them.
+fn peertube_page(input: &str) -> Option<(String, Vec<String>)> {
+    let others = other_platform_hosts();
+    let page = site_page(input, false, |host| {
+        opentubex_core::peertube::peer_tube_host(host, &others).is_some()
+    })?;
+    let segments = page
+        .pathname
+        .split('/')
+        .skip(1)
+        .map(percent_decode_strict)
+        .collect::<Option<Vec<_>>>()?;
+    Some((page.host, segments))
+}
+
+/// PeerTube's `parseChannelUrl`: `c/<handle>` or
+/// `video-channels/<handle>` on any instance host; a remote handle
+/// already carries its own host.
+fn peertube_channel_id(input: &str) -> Option<String> {
+    let (host, segments) = peertube_page(input)?;
+    let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    opentubex_core::peertube::channel_id_from_segments(&host, &refs, &other_platform_hosts())
+}
+
+/// The `peertube:<host>:<id>` form yt-dlp loads a video page of any
+/// instance through (`peerTubeYtDlpUrl` in peertube.js).
+pub fn peertube_yt_dlp_url(url: &str) -> Option<String> {
+    let (host, segments) = peertube_page(url)?;
+    opentubex_core::peertube::yt_dlp_url(&host, &segments.join("/"))
+}
+
+/// The host of the PeerTube search server the user entered, as a
+/// host or the address of one of its pages (`peerTubeSearchServer`).
+pub fn peertube_search_server(value: &str) -> Option<String> {
+    let input = value.trim();
+    let candidate = if opentubex_core::peertube::has_scheme(input) {
+        input.to_owned()
+    } else {
+        format!("https://{input}")
+    };
+    peertube_page(&candidate).map(|(host, _)| host)
+}
+
+/// The ID of the channel a page belongs to, for one platform: each
+/// platform module's `parseChannelUrl`. Only addresses identify the
+/// platform, except Odysee's bare `@Name` references; SoundCloud,
+/// Dailymotion and Bilibili also take their bare hosts. Unknown
+/// platforms and pages that are not a channel's answer `None`.
+pub fn parse_external_channel_url(platform: &str, url: &str) -> Option<String> {
+    use opentubex_core as core;
+    match platform {
+        "twitch" => {
+            let login = core::twitch_urls::parse_twitch_channel_login(url);
+            let login_is_id = login
+                .as_deref()
+                .is_some_and(core::twitch_urls::is_twitch_id);
+            core::twitch_platform::parse_channel_url(url, login.as_deref(), login_is_id)
+        }
+        "soundcloud" => core::soundcloud_path::parse_channel_url(url),
+        "odysee" => odysee_channel_id(url),
+        "rumble" => core::rumble_parse_helpers::parse_channel_url(url),
+        "dailymotion" => core::dailymotion::parse_channel_url(url),
+        "bilibili" => core::bilibili::parse_channel_url(url),
+        "mediaccc" => core::mediaccc::parse_channel_url(url),
+        "peertube" => peertube_channel_id(url),
+        _ => None,
+    }
+}
+
+/// The platform and ID of the channel a web page belongs to
+/// (`findPlatformChannel` in `src/platforms/index.js`), in the
+/// usual order with PeerTube last. `any_host: false` skips
+/// PeerTube, whose channel paths also appear on other sites, such
+/// as Lemmy communities.
+pub fn find_external_channel(url: &str, any_host: bool) -> Option<(&'static str, String)> {
+    for platform in PLATFORMS {
+        if !any_host && platform.id == "peertube" {
+            continue;
+        }
+        if let Some(id) = parse_external_channel_url(platform.id, url) {
+            return Some((platform.id, id));
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------- Twitch addresses
+
+/// The login of a Twitch channel from its name or the address of
+/// one of its pages (`parseTwitchChannelLogin`).
+pub fn twitch_channel_login(input: &str) -> Option<String> {
+    opentubex_core::twitch_urls::parse_twitch_channel_login(input)
+}
+
+/// The ID of the video a Twitch video page shows
+/// (`parseTwitchVodId`).
+pub fn twitch_vod_id(url: &str) -> Option<String> {
+    opentubex_core::twitch_urls::parse_twitch_vod_id(url)
+}
+
+/// Which chat a Twitch page has: a video's replay, or a live
+/// channel's (`getTwitchChatTarget`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TwitchChatTarget {
+    Replay(String),
+    Live(String),
+}
+
+pub fn twitch_chat_target(url: &str, is_live: bool) -> Option<TwitchChatTarget> {
+    use opentubex_core::twitch_urls::TwitchChatTarget as Core;
+    match opentubex_core::twitch_urls::get_twitch_chat_target(url, is_live)? {
+        Core::Replay(id) => Some(TwitchChatTarget::Replay(id)),
+        Core::Live(login) => Some(TwitchChatTarget::Live(login)),
+    }
+}
+
+/// What a Twitch embed or clip address names: the embedded player
+/// (`player.twitch.tv/?channel=`, `?video=`), a clip page
+/// (`clips.twitch.tv/<slug>` or `twitch.tv/<login>/clip/<slug>`).
+/// The shapes are the ones `src/twitchUrls.js` and
+/// `src/main/ytDlpCreatorAvatar.js` read; building an embed address
+/// needs a `parent` the repository never builds, so only parsing
+/// lives here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TwitchEmbed {
+    Channel(String),
+    Video(String),
+    Clip { slug: String, login: Option<String> },
+}
+
+pub fn parse_twitch_embed_url(url: &str) -> Option<TwitchEmbed> {
+    use opentubex_core::twitch_urls as urls;
+    let page = site_page(url, false, |host| {
+        urls::TWITCH_HOSTS.contains(&host) || urls::TWITCH_EMBED_HOSTS.contains(&host)
+    })?;
+    let segments: Vec<&str> = page
+        .pathname
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let is_slug = |value: &str| {
+        (1..=100).contains(&value.len())
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    };
+    match page.host.as_str() {
+        "player.twitch.tv" => {
+            let param = |name: &str| {
+                page.query.split('&').find_map(|pair| {
+                    let (key, value) = pair.split_once('=')?;
+                    (key == name)
+                        .then(|| percent_decode_strict(value))
+                        .flatten()
+                })
+            };
+            if let Some(channel) = param("channel") {
+                return urls::is_twitch_login(&channel)
+                    .then(|| TwitchEmbed::Channel(channel.to_ascii_lowercase()));
+            }
+            param("video")
+                .filter(|video| urls::is_twitch_id(video))
+                .map(TwitchEmbed::Video)
+        }
+        "clips.twitch.tv" => match segments.as_slice() {
+            [slug] if is_slug(slug) => Some(TwitchEmbed::Clip {
+                slug: (*slug).to_owned(),
+                login: None,
+            }),
+            _ => None,
+        },
+        _ => match segments.as_slice() {
+            [login, "clip", slug] if urls::is_twitch_login(login) && is_slug(slug) => {
+                Some(TwitchEmbed::Clip {
+                    slug: (*slug).to_owned(),
+                    login: Some(login.to_ascii_lowercase()),
+                })
+            }
+            _ => None,
+        },
+    }
+}
+
+// ---------------------------------------------------------------- Twitch chat
+
+/// One chat message as `parseTwitchIrcMessage` in
+/// `src/renderer/views/ExternalMedia/twitchChat.js` reads it from
+/// its IRC line. Optional fields stay `None` where the JavaScript
+/// leaves the key out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TwitchChatMessage {
+    pub id: String,
+    pub login: String,
+    pub name: String,
+    pub text: String,
+    pub action: bool,
+    pub reply: Option<opentubex_core::external_media_twitch_chat::ChatReply>,
+    pub color: String,
+    pub timestamp: i64,
+    pub emotes: Vec<opentubex_core::twitch_emotes::TwitchEmoteRange>,
+    pub badges: Vec<String>,
+    pub subscriber_months: Option<u64>,
+    pub source_room_id: Option<String>,
+    pub source_id: Option<String>,
+    pub first: bool,
+    pub highlighted: bool,
+    pub gigantified: bool,
+    pub reward_id: Option<String>,
+    pub bits: u64,
+}
+
+/// Parses one tagged IRC `PRIVMSG` line; anything else, `PING`
+/// included, answers `None`. `now_ms` stands in for `Date.now()`
+/// when the line carries no timestamp.
+pub fn parse_twitch_chat_message(line: &str, now_ms: i64) -> Option<TwitchChatMessage> {
+    use opentubex_core::external_media_twitch_chat as chat;
+    let (tags, login, text, action) = chat::parse_irc_message(line)?;
+    let tag = |key: &str| chat::tag_value(&tags, key);
+    let name = {
+        let display = chat::unescape_tag(tag("display-name"));
+        if display.is_empty() {
+            login.clone()
+        } else {
+            display
+        }
+    };
+    let (source_room_id, foreign) = chat::is_foreign(&tags);
+    let badge_info = if foreign {
+        tag("source-badge-info")
+    } else {
+        tag("badge-info")
+    };
+    let color = tag("color").unwrap_or_default();
+    Some(TwitchChatMessage {
+        id: chat::sender_id(&tags, &name, &text),
+        login,
+        name,
+        text,
+        action,
+        reply: chat::parse_reply(&tags),
+        color: if chat::is_chat_color(color) {
+            color.to_owned()
+        } else {
+            String::new()
+        },
+        timestamp: chat::sender_timestamp(&tags, now_ms),
+        emotes: opentubex_core::twitch_emotes::parse_twitch_emotes_tag(tag("emotes")),
+        badges: opentubex_core::twitch_badges::parse_twitch_badges_tag(if foreign {
+            tag("source-badges")
+        } else {
+            tag("badges")
+        }),
+        subscriber_months: badge_info.and_then(chat::subscriber_months),
+        source_id: foreign
+            .then(|| tag("source-id").filter(|id| !id.is_empty()))
+            .flatten()
+            .map(str::to_owned),
+        source_room_id,
+        first: tag("first-msg") == Some("1"),
+        highlighted: tag("msg-id") == Some("highlighted-message"),
+        gigantified: tag("msg-id") == Some("gigantified-emote-message"),
+        reward_id: chat::parse_reward_id(&tags),
+        bits: chat::parse_bits(&tags),
+    })
+}
+
+// ---------------------------------------------------------------- Twitch rewards
+
+/// One reward channel points can buy (`TwitchReward` in
+/// `src/twitchAccount.js`): a channel's own (`custom`) or one of
+/// Twitch's automatic ones, whose id is its type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TwitchReward {
+    pub kind: String,
+    pub id: String,
+    pub title: String,
+    pub prompt: String,
+    pub cost: i64,
+    pub needs_text: bool,
+    pub needs_emote: bool,
+    pub image: Option<String>,
+    pub color: Option<String>,
+    pub paused: bool,
+    pub sold_out: bool,
+    pub cooldown_until: Option<i64>,
+    pub sub_only: bool,
+}
+
+/// An emote a reward can unlock, with its modifications.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwitchUnlockableEmote {
+    pub id: String,
+    pub name: String,
+    pub modifications: Vec<(String, String, String)>,
+}
+
+/// The account's channel points on a channel and what they buy
+/// (`TwitchChannelRewards`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TwitchChannelRewards {
+    pub channel_id: String,
+    pub balance: i64,
+    pub points_name: String,
+    pub points_image: Option<String>,
+    pub rewards: Vec<TwitchReward>,
+    pub emotes: Vec<TwitchUnlockableEmote>,
+}
+
+fn reward_image(image: Option<&Value>) -> Option<String> {
+    let url = image
+        .and_then(|image| image.get("url2x").or_else(|| image.get("url")))
+        .and_then(Value::as_str)?;
+    url.starts_with("https://").then(|| url.to_owned())
+}
+
+fn positive_integer(value: Option<&Value>) -> Option<i64> {
+    value.and_then(Value::as_i64).filter(|value| *value > 0)
+}
+
+fn reward_color(value: Option<&Value>) -> Option<String> {
+    let color = value.and_then(Value::as_str)?;
+    (color.len() == 7
+        && color.starts_with('#')
+        && color[1..].bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then(|| color.to_owned())
+}
+
+fn emote_choice(emote: Option<&Value>) -> Option<(String, String)> {
+    let id = emote
+        .and_then(|emote| emote.get("id"))
+        .and_then(Value::as_str)?;
+    let name = emote
+        .and_then(|emote| emote.get("token"))
+        .and_then(Value::as_str)?;
+    let id_ok = (1..=80).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    let name_ok = (1..=100).contains(&name.chars().count())
+        && !name.chars().any(|c| c.is_whitespace() || c == '\\');
+    (id_ok && name_ok).then(|| (id.to_owned(), name.to_owned()))
+}
+
+/// `parseUnlockableEmotes`: unlockable variants, first of each id,
+/// with the modifications that name a modifier.
+fn unlockable_emotes(variants: Option<&Value>) -> Vec<TwitchUnlockableEmote> {
+    let mut emotes: Vec<TwitchUnlockableEmote> = Vec::new();
+    for variant in variants.and_then(Value::as_array).into_iter().flatten() {
+        if variant.get("isUnlockable").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some((id, name)) = emote_choice(variant.get("emote")) else {
+            continue;
+        };
+        if emotes.iter().any(|emote| emote.id == id) {
+            continue;
+        }
+        let modifications = variant
+            .get("modifications")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|modification| {
+                let (id, name) = emote_choice(modification.get("emote"))?;
+                let modifier = modification
+                    .get("modifier")
+                    .and_then(|modifier| modifier.get("id"))
+                    .and_then(Value::as_str)?;
+                let modifier_ok = (1..=40).contains(&modifier.len())
+                    && modifier
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+                modifier_ok.then(|| (id, name, modifier.to_owned()))
+            })
+            .collect();
+        emotes.push(TwitchUnlockableEmote {
+            id,
+            name,
+            modifications,
+        });
+    }
+    emotes
+}
+
+/// Twitch's automatic rewards and the mutation that redeems each
+/// (`AUTOMATIC_REWARD_MUTATIONS`); others, such as gigantified
+/// emotes, cost Bits and are not channel-points rewards.
+const AUTOMATIC_REWARD_MUTATIONS: &[(&str, &str)] = &[
+    ("SEND_HIGHLIGHTED_MESSAGE", "sendHighlightedChatMessage"),
+    (
+        "SINGLE_MESSAGE_BYPASS_SUB_MODE",
+        "sendChatMessageThroughSubscriberMode",
+    ),
+    ("RANDOM_SUB_EMOTE_UNLOCK", "unlockRandomSubscriberEmote"),
+    ("CHOSEN_SUB_EMOTE_UNLOCK", "unlockChosenSubscriberEmote"),
+    (
+        "CHOSEN_MODIFIED_SUB_EMOTE_UNLOCK",
+        "unlockChosenModifiedSubscriberEmote",
+    ),
+];
+
+/// The rewards half of `fetchTwitchChannelRewards` over an
+/// already-fetched document: `None` when the channel has no
+/// channel points. Rewards sort by cost, cheapest first.
+pub fn twitch_channel_rewards_from_value(doc: &Value) -> Option<TwitchChannelRewards> {
+    let user = doc.get("data")?.get("user")?;
+    let settings = user.get("channel")?.get("communityPointsSettings")?;
+    let channel_id = user.get("id").and_then(Value::as_str)?;
+    if !opentubex_core::twitch_urls::is_twitch_id(channel_id)
+        || settings.get("isEnabled").and_then(Value::as_bool) != Some(true)
+    {
+        return None;
+    }
+    let subscribed = user
+        .get("self")
+        .and_then(|self_| self_.get("subscriptionBenefit"))
+        .is_some_and(|benefit| !benefit.is_null());
+    let emotes = unlockable_emotes(settings.get("emoteVariants"));
+    let flag = |reward: &Value, key: &str| reward.get(key).and_then(Value::as_bool) == Some(true);
+    let mut rewards = Vec::new();
+    for reward in settings
+        .get("customRewards")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(cost) = positive_integer(reward.get("cost")) else {
+            continue;
+        };
+        let (Some(id), Some(title)) = (
+            reward.get("id").and_then(Value::as_str),
+            reward.get("title").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if !flag(reward, "isEnabled")
+            || reward.get("pricingType").and_then(Value::as_str) != Some("POINTS")
+        {
+            continue;
+        }
+        rewards.push(TwitchReward {
+            kind: "custom".to_owned(),
+            id: id.to_owned(),
+            title: title.to_owned(),
+            prompt: reward
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            cost,
+            needs_text: flag(reward, "isUserInputRequired"),
+            needs_emote: false,
+            image: reward_image(reward.get("image"))
+                .or_else(|| reward_image(reward.get("defaultImage"))),
+            color: reward_color(reward.get("backgroundColor")),
+            paused: flag(reward, "isPaused"),
+            sold_out: reward.get("isInStock").and_then(Value::as_bool) == Some(false),
+            cooldown_until: reward
+                .get("cooldownExpiresAt")
+                .and_then(Value::as_str)
+                .and_then(iso_timestamp_ms),
+            sub_only: flag(reward, "isSubOnly") && !subscribed,
+        });
+    }
+    for reward in settings
+        .get("automaticRewards")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(cost) = positive_integer(reward.get("cost")) else {
+            continue;
+        };
+        let Some(kind) = reward.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        if !flag(reward, "isEnabled")
+            || !AUTOMATIC_REWARD_MUTATIONS
+                .iter()
+                .any(|(automatic, _)| *automatic == kind)
+            || (subscribed && flag(reward, "isHiddenForSubs"))
+        {
+            continue;
+        }
+        // Without emotes to choose from, there is nothing to redeem.
+        if kind == "CHOSEN_SUB_EMOTE_UNLOCK" && emotes.is_empty() {
+            continue;
+        }
+        if kind == "CHOSEN_MODIFIED_SUB_EMOTE_UNLOCK"
+            && !emotes.iter().any(|emote| !emote.modifications.is_empty())
+        {
+            continue;
+        }
+        rewards.push(TwitchReward {
+            kind: kind.to_owned(),
+            id: kind.to_owned(),
+            title: String::new(),
+            prompt: String::new(),
+            cost,
+            needs_text: matches!(
+                kind,
+                "SEND_HIGHLIGHTED_MESSAGE" | "SINGLE_MESSAGE_BYPASS_SUB_MODE"
+            ),
+            needs_emote: matches!(
+                kind,
+                "CHOSEN_SUB_EMOTE_UNLOCK" | "CHOSEN_MODIFIED_SUB_EMOTE_UNLOCK"
+            ),
+            image: reward_image(reward.get("image"))
+                .or_else(|| reward_image(reward.get("defaultImage"))),
+            color: reward_color(reward.get("backgroundColor")),
+            paused: false,
+            sold_out: false,
+            cooldown_until: None,
+            sub_only: false,
+        });
+    }
+    rewards.sort_by_key(|reward| reward.cost);
+    let balance = user
+        .get("channel")
+        .and_then(|channel| channel.get("self"))
+        .and_then(|self_| self_.get("communityPoints"))
+        .and_then(|points| points.get("balance"))
+        .and_then(Value::as_i64)
+        .filter(|balance| *balance > 0)
+        .unwrap_or(0);
+    Some(TwitchChannelRewards {
+        channel_id: channel_id.to_owned(),
+        balance,
+        points_name: settings
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned(),
+        points_image: reward_image(settings.get("image")),
+        rewards,
+        emotes,
+    })
+}
+
+/// What redeeming a reward sends, short of the request itself: the
+/// GraphQL field and its input, as `redeemTwitchReward` builds
+/// them. The caller supplies the transaction ID (Twitch's website
+/// sends a UUID without hyphens; it keeps a retry from spending
+/// twice) and sends the mutation with the account's token.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TwitchRedeemPlan {
+    pub field: &'static str,
+    pub input: Value,
+}
+
+pub fn twitch_redeem_plan(
+    channel_id: &str,
+    reward: &TwitchReward,
+    text: &str,
+    emote_id: &str,
+    transaction_id: &str,
+) -> Result<TwitchRedeemPlan, &'static str> {
+    let text_input = if reward.needs_text { text.trim() } else { "" };
+    if reward.needs_text && text_input.is_empty() {
+        return Err("The reward needs a message");
+    }
+    if reward.needs_emote && emote_id.is_empty() {
+        return Err("The reward needs an emote");
+    }
+    if reward.kind == "custom" {
+        return Ok(TwitchRedeemPlan {
+            field: "redeemCommunityPointsCustomReward",
+            input: serde_json::json!({
+                "channelID": channel_id,
+                "rewardID": reward.id,
+                "cost": reward.cost,
+                "title": reward.title,
+                "prompt": if reward.prompt.is_empty() { Value::Null } else { Value::String(reward.prompt.clone()) },
+                "textInput": if text_input.is_empty() { Value::Null } else { Value::String(text_input.to_owned()) },
+                "transactionID": transaction_id,
+            }),
+        });
+    }
+    let field = AUTOMATIC_REWARD_MUTATIONS
+        .iter()
+        .find(|(kind, _)| *kind == reward.kind)
+        .map(|(_, field)| *field)
+        .ok_or("Unknown reward")?;
+    let mut input = serde_json::json!({
+        "channelID": channel_id,
+        "cost": reward.cost,
+        "transactionID": transaction_id,
+    });
+    if reward.needs_text {
+        input["message"] = Value::String(text_input.to_owned());
+    }
+    if reward.needs_emote {
+        input["emoteID"] = Value::String(emote_id.to_owned());
+    }
+    Ok(TwitchRedeemPlan { field, input })
+}
+
 // ---------------------------------------------------------------- components
 
 fn status_view(
@@ -1041,5 +1805,483 @@ mod tests {
         assert_eq!(iso_timestamp_ms("1970-01-02T00:00:00Z"), Some(86_400_000));
         assert_eq!(iso_timestamp_ms("not a date"), None);
         assert_eq!(iso_timestamp_ms("2024-13-01"), None);
+    }
+    #[test]
+    fn channel_urls_match_each_platforms_js_cases() {
+        let parse = parse_external_channel_url;
+        // Twitch: only addresses, clip/video pages are not channels,
+        // an all-digit login keeps apart from user IDs with an @.
+        assert_eq!(
+            parse("twitch", "https://www.twitch.tv/Streamer_1").as_deref(),
+            Some("streamer_1")
+        );
+        assert_eq!(
+            parse("twitch", "https://www.twitch.tv/streamer/videos").as_deref(),
+            Some("streamer")
+        );
+        assert_eq!(
+            parse("twitch", "https://www.twitch.tv/12345").as_deref(),
+            Some("@12345")
+        );
+        assert_eq!(parse("twitch", "streamer"), None);
+        assert_eq!(
+            parse("twitch", "https://www.twitch.tv/streamer/clip/SomeClip"),
+            None
+        );
+        assert_eq!(parse("twitch", "https://www.twitch.tv/videos/12345"), None);
+        assert_eq!(parse("twitch", "https://www.twitch.tv/directory"), None);
+        // SoundCloud: bare host, user subpages, all-digit permalinks.
+        assert_eq!(
+            parse("soundcloud", "https://soundcloud.com/Artist").as_deref(),
+            Some("artist")
+        );
+        assert_eq!(
+            parse("soundcloud", "soundcloud.com/artist/sets/").as_deref(),
+            Some("artist")
+        );
+        assert_eq!(
+            parse("soundcloud", "https://soundcloud.com/123").as_deref(),
+            Some("@123")
+        );
+        assert_eq!(
+            parse("soundcloud", "https://soundcloud.com/artist/track-1"),
+            None
+        );
+        assert_eq!(parse("soundcloud", "https://soundcloud.com/discover"), None);
+        assert_eq!(parse("soundcloud", "artist"), None);
+        // Odysee: references, lbry://, fragment prefix, decoded names.
+        assert_eq!(
+            parse("odysee", "https://odysee.com/@Creator:a1?view=content").as_deref(),
+            Some("@Creator:a1")
+        );
+        assert_eq!(
+            parse("odysee", "https://odysee.com/@Creator#A1").as_deref(),
+            Some("@Creator:a1")
+        );
+        assert_eq!(
+            parse("odysee", "https://www.odysee.com/@Creator/").as_deref(),
+            Some("@Creator")
+        );
+        assert_eq!(
+            parse("odysee", "lbry://@Creator#a1").as_deref(),
+            Some("@Creator:a1")
+        );
+        assert_eq!(
+            parse("odysee", "@Creator:a1").as_deref(),
+            Some("@Creator:a1")
+        );
+        assert_eq!(
+            parse("odysee", "https://odysee.com/@Creator:a1/video:b2"),
+            None
+        );
+        assert_eq!(parse("odysee", "https://odysee.com/video:b2"), None);
+        assert_eq!(parse("odysee", "https://odysee.com/@Creator:xyz"), None);
+        assert_eq!(parse("odysee", "https://odysee.com:8443/@Creator"), None);
+        assert_eq!(
+            parse("odysee", "https://user:pass@odysee.com/@Creator"),
+            None
+        );
+        // Rumble: c/ and user/ channels, video pages are not.
+        assert_eq!(
+            parse("rumble", "https://rumble.com/c/ExampleChannel/videos?e9s=x").as_deref(),
+            Some("c/ExampleChannel")
+        );
+        assert_eq!(
+            parse("rumble", " https://rumble.com/user/Example_User.2 ").as_deref(),
+            Some("user/Example_User.2")
+        );
+        assert_eq!(
+            parse("rumble", "https://rumble.com/v1abc11-example-video.html"),
+            None
+        );
+        assert_eq!(
+            parse("rumble", "https://rumble.com/c/Example%20Channel"),
+            None
+        );
+        assert_eq!(parse("rumble", "ftp://rumble.com/c/ExampleChannel"), None);
+        // Dailymotion: user pages, older /user/ ones, bare host.
+        assert_eq!(
+            parse("dailymotion", "https://www.dailymotion.com/example-user").as_deref(),
+            Some("example-user")
+        );
+        assert_eq!(
+            parse("dailymotion", "dailymotion.com/example-user/videos").as_deref(),
+            Some("example-user")
+        );
+        assert_eq!(
+            parse(
+                "dailymotion",
+                "https://www.dailymotion.com/user/example-user"
+            )
+            .as_deref(),
+            Some("example-user")
+        );
+        assert_eq!(
+            parse("dailymotion", "https://www.dailymotion.com/video/xvideo1"),
+            None
+        );
+        assert_eq!(parse("dailymotion", "https://www.dailymotion.com/.."), None);
+        assert_eq!(
+            parse(
+                "dailymotion",
+                "https://user@www.dailymotion.com/example-user"
+            ),
+            None
+        );
+        // Bilibili: space pages and the mobile site's, not collections.
+        assert_eq!(
+            parse("bilibili", "https://space.bilibili.com/123456").as_deref(),
+            Some("123456")
+        );
+        assert_eq!(
+            parse("bilibili", "space.bilibili.com/123456/video?spm_id_from=1").as_deref(),
+            Some("123456")
+        );
+        assert_eq!(
+            parse("bilibili", "https://space.bilibili.com/123456/upload/video").as_deref(),
+            Some("123456")
+        );
+        assert_eq!(
+            parse("bilibili", "https://m.bilibili.com/space/123456").as_deref(),
+            Some("123456")
+        );
+        assert_eq!(
+            parse(
+                "bilibili",
+                "https://space.bilibili.com/123456/lists/789?type=season"
+            ),
+            None
+        );
+        assert_eq!(parse("bilibili", "https://space.bilibili.com/0123"), None);
+        assert_eq!(
+            parse("bilibili", "https://www.bilibili.com/video/BV1xx411c7mD"),
+            None
+        );
+        // media.ccc.de: conference pages, tracks below them included.
+        assert_eq!(
+            parse("mediaccc", "https://media.ccc.de/c/ExC24/Some%20Track").as_deref(),
+            Some("ExC24")
+        );
+        assert_eq!(
+            parse("mediaccc", "https://media.ccc.de/v/exc24-1-talk"),
+            None
+        );
+        // PeerTube: any instance host, remote handles keep their host.
+        assert_eq!(
+            parse("peertube", "https://video.example.org/c/my_channel").as_deref(),
+            Some("my_channel@video.example.org")
+        );
+        assert_eq!(
+            parse(
+                "peertube",
+                "https://Video.Example.org/video-channels/my_channel/videos?sort=-views"
+            )
+            .as_deref(),
+            Some("my_channel@video.example.org")
+        );
+        assert_eq!(
+            parse(
+                "peertube",
+                "https://tube.example.net/c/my_channel@Video.Example.org/videos"
+            )
+            .as_deref(),
+            Some("my_channel@video.example.org")
+        );
+        assert_eq!(
+            parse(
+                "peertube",
+                "https://tube.example.net/video-channels/my_channel%40video.example.org"
+            )
+            .as_deref(),
+            Some("my_channel@video.example.org")
+        );
+        for url in [
+            "https://www.youtube.com/c/my_channel",
+            "https://twitch.tv/c/my_channel",
+            "https://192.0.2.1/c/my_channel",
+            "https://localhost/c/my_channel",
+            "https://tube.local/c/my_channel",
+            "https://video.example.org:8443/c/my_channel",
+            "https://user:pass@video.example.org/c/my_channel",
+            "https://video.example.org/c/my_channel@youtube.com",
+            "https://video.example.org/c/..",
+            "https://video.example.org/a/my_account",
+            "ftp://video.example.org/c/my_channel",
+            "not a url",
+        ] {
+            assert_eq!(parse("peertube", url), None, "{url}");
+        }
+        assert_eq!(parse("unknown", "https://twitch.tv/streamer"), None);
+    }
+
+    #[test]
+    fn find_external_channel_walks_the_usual_order() {
+        assert_eq!(
+            find_external_channel("https://space.bilibili.com/123456", true),
+            Some(("bilibili", "123456".to_owned()))
+        );
+        assert_eq!(
+            find_external_channel("https://www.dailymotion.com/example-user", true),
+            Some(("dailymotion", "example-user".to_owned()))
+        );
+        // PeerTube matches channel paths on any host, so it comes
+        // last and any_host: false skips it entirely.
+        assert_eq!(
+            find_external_channel("https://video.example.org/c/my_channel", true),
+            Some(("peertube", "my_channel@video.example.org".to_owned()))
+        );
+        assert_eq!(
+            find_external_channel("https://video.example.org/c/my_channel", false),
+            None
+        );
+        assert_eq!(
+            find_external_channel("https://example.org/about", true),
+            None
+        );
+        assert_eq!(
+            platform_by_host("www.twitch.tv").map(|meta| meta.id),
+            Some("twitch")
+        );
+        assert_eq!(platform_by_host("twitch.tv.example.test"), None);
+        assert_eq!(platform_domains("bilibili"), ["bilibili.com", "b23.tv"]);
+        assert_eq!(platform_icon("mediaccc"), Some(["fab", "ccc"]));
+        assert!(is_known_platform("peertube") && !is_known_platform("vimeo"));
+        assert_eq!(platform_channel_key("twitch", "123"), "twitch:123");
+        assert_eq!(platform_item_key("twitch", "123", "v1"), "twitch:123\nv1");
+    }
+
+    #[test]
+    fn peertube_video_pages_and_search_servers() {
+        let uuid = "123e4567-e89b-12d3-a456-426614174000";
+        assert_eq!(
+            peertube_yt_dlp_url(&format!("https://Video.Example.org/videos/watch/{uuid}"))
+                .as_deref(),
+            Some(format!("peertube:video.example.org:{uuid}").as_str())
+        );
+        assert_eq!(
+            peertube_yt_dlp_url(&format!(
+                "https://video.example.org/videos/embed/{uuid}?start=30s"
+            ))
+            .as_deref(),
+            Some(format!("peertube:video.example.org:{uuid}").as_str())
+        );
+        assert_eq!(peertube_yt_dlp_url("https://vimeo.com/123456789"), None);
+        assert_eq!(
+            peertube_yt_dlp_url(&format!("https://www.youtube.com/w/{uuid}")),
+            None
+        );
+        assert_eq!(
+            peertube_search_server("sepiasearch.org").as_deref(),
+            Some("sepiasearch.org")
+        );
+        assert_eq!(
+            peertube_search_server("https://video.example.org/search").as_deref(),
+            Some("video.example.org")
+        );
+        assert_eq!(peertube_search_server("localhost"), None);
+        assert_eq!(peertube_search_server(""), None);
+    }
+
+    #[test]
+    fn twitch_addresses_chat_targets_and_embeds() {
+        assert_eq!(
+            twitch_channel_login(" @Streamer_1 ").as_deref(),
+            Some("streamer_1")
+        );
+        assert_eq!(
+            twitch_vod_id("https://www.twitch.tv/videos/12345?t=1h").as_deref(),
+            Some("12345")
+        );
+        assert_eq!(
+            twitch_chat_target("https://www.twitch.tv/Example_1", true),
+            Some(TwitchChatTarget::Live("example_1".to_owned()))
+        );
+        assert_eq!(
+            twitch_chat_target("https://www.twitch.tv/videos/12345", false),
+            Some(TwitchChatTarget::Replay("12345".to_owned()))
+        );
+        assert_eq!(
+            twitch_chat_target("https://www.twitch.tv/directory", true),
+            None
+        );
+        assert_eq!(
+            parse_twitch_embed_url(
+                "https://player.twitch.tv/?channel=Example_Streamer&parent=example.org"
+            ),
+            Some(TwitchEmbed::Channel("example_streamer".to_owned()))
+        );
+        assert_eq!(
+            parse_twitch_embed_url("https://player.twitch.tv/?video=12345"),
+            Some(TwitchEmbed::Video("12345".to_owned()))
+        );
+        assert_eq!(
+            parse_twitch_embed_url("https://clips.twitch.tv/SomeClip-123"),
+            Some(TwitchEmbed::Clip {
+                slug: "SomeClip-123".to_owned(),
+                login: None
+            })
+        );
+        assert_eq!(
+            parse_twitch_embed_url("https://www.twitch.tv/Streamer/clip/SomeClip"),
+            Some(TwitchEmbed::Clip {
+                slug: "SomeClip".to_owned(),
+                login: Some("streamer".to_owned())
+            })
+        );
+        assert_eq!(
+            parse_twitch_embed_url("https://player.twitch.tv/?channel=bad name"),
+            None
+        );
+        assert_eq!(
+            parse_twitch_embed_url("https://clips.twitch.tv.example.test/SomeClip"),
+            None
+        );
+        assert_eq!(
+            parse_twitch_embed_url("https://www.twitch.tv/streamer"),
+            None
+        );
+    }
+
+    #[test]
+    fn twitch_chat_message_reads_its_irc_line() {
+        let message = parse_twitch_chat_message(
+            "@badge-info=subscriber/14;badges=moderator/1,subscriber/12;display-name=Viewer;color=#123ABC;emotes=25:0-4;id=abc;tmi-sent-ts=1234 :viewer!viewer@viewer.tmi.twitch.tv PRIVMSG #example :Kappa <b>hello</b>",
+            99,
+        )
+        .unwrap();
+        assert_eq!(message.id, "abc");
+        assert_eq!(message.login, "viewer");
+        assert_eq!(message.name, "Viewer");
+        assert_eq!(message.text, "Kappa <b>hello</b>");
+        assert_eq!(message.color, "#123ABC");
+        assert_eq!(message.timestamp, 1234);
+        assert_eq!(message.badges, ["moderator/1", "subscriber/12"]);
+        assert_eq!(message.subscriber_months, Some(14));
+        assert_eq!(message.emotes.len(), 1);
+        assert_eq!(message.emotes[0].id, "25");
+        assert!(!message.action && !message.first && message.reward_id.is_none());
+        assert_eq!(parse_twitch_chat_message("PING :tmi.twitch.tv", 99), None);
+
+        let special = parse_twitch_chat_message(
+            "@bits=100;custom-reward-id=0f3a-reward;first-msg=1;id=a3;msg-id=highlighted-message :viewer!viewer@viewer.tmi.twitch.tv PRIVMSG #example :hi",
+            99,
+        )
+        .unwrap();
+        assert!(special.first && special.highlighted);
+        assert_eq!(special.reward_id.as_deref(), Some("0f3a-reward"));
+        assert_eq!(special.bits, 100);
+        assert_eq!(special.timestamp, 99);
+
+        // Shared-chat copies carry the source channel's badges and ID.
+        let foreign = parse_twitch_chat_message(
+            "@badges=bits/100;display-name=Viewer;id=copy-1;room-id=111;source-badges=moderator/1;source-id=original-1;source-room-id=222;tmi-sent-ts=5 :viewer!viewer@viewer.tmi.twitch.tv PRIVMSG #example :hi",
+            99,
+        )
+        .unwrap();
+        assert_eq!(foreign.source_room_id.as_deref(), Some("222"));
+        assert_eq!(foreign.source_id.as_deref(), Some("original-1"));
+        assert_eq!(foreign.badges, ["moderator/1"]);
+    }
+
+    #[test]
+    fn twitch_rewards_document_and_redeem_plan() {
+        let doc = json!({
+            "data": { "user": {
+                "id": "7",
+                "self": { "subscriptionBenefit": null },
+                "channel": {
+                    "self": { "communityPoints": { "balance": 1200 } },
+                    "communityPointsSettings": {
+                        "isEnabled": true,
+                        "name": " Coins ",
+                        "image": { "url": "https://static-cdn.jtvnw.net/coins.png" },
+                        "emoteVariants": [{
+                            "isUnlockable": true,
+                            "emote": { "id": "25", "token": "Kappa" },
+                            "modifications": [{
+                                "emote": { "id": "25_h", "token": "KappaH" },
+                                "modifier": { "id": "H" }
+                            }]
+                        }],
+                        "customRewards": [
+                            { "id": "reward-1", "title": "Hydrate", "prompt": "", "cost": 500,
+                              "isEnabled": true, "isPaused": false, "isInStock": true,
+                              "isSubOnly": true, "isUserInputRequired": false,
+                              "pricingType": "POINTS", "cooldownExpiresAt": null,
+                              "backgroundColor": "#123ABC",
+                              "image": null,
+                              "defaultImage": { "url2x": "https://static-cdn.jtvnw.net/reward-1.png" } },
+                            { "id": "reward-2", "title": "Song request", "prompt": "Which song?",
+                              "cost": 100, "isEnabled": true, "isInStock": false,
+                              "isUserInputRequired": true, "pricingType": "POINTS" },
+                            { "id": "off", "title": "Off", "cost": 1, "isEnabled": false,
+                              "pricingType": "POINTS" },
+                            { "id": "bits", "title": "Bits", "cost": 1, "isEnabled": true,
+                              "pricingType": "BITS" }
+                        ],
+                        "automaticRewards": [
+                            { "type": "SEND_HIGHLIGHTED_MESSAGE", "cost": 300, "isEnabled": true },
+                            { "type": "CHOSEN_SUB_EMOTE_UNLOCK", "cost": 200, "isEnabled": true },
+                            { "type": "GIGANTIFY_AN_EMOTE", "cost": 1, "isEnabled": true }
+                        ]
+                    }
+                }
+            } }
+        });
+        let rewards = twitch_channel_rewards_from_value(&doc).unwrap();
+        assert_eq!(rewards.channel_id, "7");
+        assert_eq!(rewards.balance, 1200);
+        assert_eq!(rewards.points_name, "Coins");
+        assert_eq!(rewards.emotes.len(), 1);
+        assert_eq!(rewards.emotes[0].modifications.len(), 1);
+        let listed: Vec<_> = rewards
+            .rewards
+            .iter()
+            .map(|reward| (reward.kind.as_str(), reward.id.as_str(), reward.cost))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("custom", "reward-2", 100),
+                ("CHOSEN_SUB_EMOTE_UNLOCK", "CHOSEN_SUB_EMOTE_UNLOCK", 200),
+                ("SEND_HIGHLIGHTED_MESSAGE", "SEND_HIGHLIGHTED_MESSAGE", 300),
+                ("custom", "reward-1", 500),
+            ]
+        );
+        let hydrate = &rewards.rewards[3];
+        assert!(hydrate.sub_only);
+        assert_eq!(hydrate.color.as_deref(), Some("#123ABC"));
+        assert_eq!(
+            hydrate.image.as_deref(),
+            Some("https://static-cdn.jtvnw.net/reward-1.png")
+        );
+        assert!(rewards.rewards[0].sold_out && rewards.rewards[0].needs_text);
+        assert!(rewards.rewards[1].needs_emote);
+
+        // No channel points, no rewards.
+        assert_eq!(
+            twitch_channel_rewards_from_value(&json!({ "data": { "user": null } })),
+            None
+        );
+
+        let song = &rewards.rewards[0];
+        assert_eq!(
+            twitch_redeem_plan("7", song, "  ", "", "tx1"),
+            Err("The reward needs a message")
+        );
+        let plan = twitch_redeem_plan("7", song, "  a song  ", "", "tx1").unwrap();
+        assert_eq!(plan.field, "redeemCommunityPointsCustomReward");
+        assert_eq!(plan.input["textInput"], "a song");
+        assert_eq!(plan.input["prompt"], "Which song?");
+        assert_eq!(plan.input["transactionID"], "tx1");
+        let highlight = &rewards.rewards[2];
+        let plan = twitch_redeem_plan("7", highlight, "look", "", "tx2").unwrap();
+        assert_eq!(plan.field, "sendHighlightedChatMessage");
+        assert_eq!(plan.input["message"], "look");
+        let unlock = &rewards.rewards[1];
+        assert_eq!(
+            twitch_redeem_plan("7", unlock, "", "", "tx3"),
+            Err("The reward needs an emote")
+        );
     }
 }

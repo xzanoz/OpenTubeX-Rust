@@ -304,9 +304,129 @@ pub enum AbRepeatValidation {
 
 // ------------------------------------------------------- bridge vocabulary
 
+/// URLs of the bgutils-js subpath builds the app ships, forwarded
+/// verbatim to the bridge's `mintPoToken` hook (`bgutilsUrls` in
+/// `player-bridge.js`; the shell validates the same three keys
+/// before its isolated webview mints). All three must be non-empty,
+/// exactly as the bridge requires, so a bad request never crosses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BgutilsUrls {
+    pub botguard: String,
+    pub utils: String,
+    pub webpo: String,
+}
+
+impl BgutilsUrls {
+    pub fn new(botguard: &str, utils: &str, webpo: &str) -> Option<Self> {
+        [botguard, utils, webpo]
+            .iter()
+            .all(|url| !url.trim().is_empty())
+            .then(|| Self {
+                botguard: botguard.to_owned(),
+                utils: utils.to_owned(),
+                webpo: webpo.to_owned(),
+            })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "botguard": self.botguard, "utils": self.utils, "webpo": self.webpo,
+        })
+    }
+
+    fn from_json(doc: &Value) -> Option<Self> {
+        Self::new(
+            doc.get("botguard")?.as_str()?,
+            doc.get("utils")?.as_str()?,
+            doc.get("webpo")?.as_str()?,
+        )
+    }
+}
+
+/// One PO-token mint request for the bridge hook: the options
+/// `mintPoToken` in `player-bridge.js` takes (`videoId`,
+/// `bgutilsUrls`, `context`, `initialAttestationData`, `ytConfig`)
+/// plus why Rust asked. It carries no token, and the player does
+/// not keep it: the caller builds one per mint from the watch
+/// document and hands the minted token straight back through
+/// [`SabrSession::on_token_minted`], which keeps only its length
+/// class. Validation mirrors the bridge/shell checks, so an
+/// unusable request is refused here instead of starting BotGuard.
+#[derive(Clone, PartialEq)]
+pub struct PoTokenMintRequest {
+    pub video_id: String,
+    pub bgutils_urls: BgutilsUrls,
+    pub context: Value,
+    pub initial_attestation_data: Value,
+    pub yt_config: Value,
+    pub reason: SabrMintReason,
+}
+
+impl PoTokenMintRequest {
+    pub fn new(
+        video_id: &str,
+        bgutils_urls: BgutilsUrls,
+        context: Value,
+        initial_attestation_data: Value,
+        yt_config: Value,
+        reason: SabrMintReason,
+    ) -> Option<Self> {
+        let usable = !video_id.trim().is_empty()
+            && context.is_object()
+            && yt_config.is_object()
+            && initial_attestation_data
+                .get("R")
+                .is_some_and(Value::is_object);
+        usable.then(|| Self {
+            video_id: video_id.to_owned(),
+            bgutils_urls,
+            context,
+            initial_attestation_data,
+            yt_config,
+            reason,
+        })
+    }
+
+    /// The same request under another mint reason: the session
+    /// decides why, the caller only supplies the watch data.
+    pub fn with_reason(&self, reason: SabrMintReason) -> Self {
+        Self {
+            reason,
+            ..self.clone()
+        }
+    }
+}
+
+impl std::fmt::Debug for PoTokenMintRequest {
+    /// Context, attestation data and yt config can carry session
+    /// identifiers; only the routing fields are printable.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoTokenMintRequest")
+            .field("video_id", &self.video_id)
+            .field("bgutils_urls", &self.bgutils_urls)
+            .field("context", &"<redacted>")
+            .field("initial_attestation_data", &"<redacted>")
+            .field("yt_config", &"<redacted>")
+            .field("reason", &self.reason)
+            .finish()
+    }
+}
+
+/// `sabrData` with its PO token blanked, for `Debug` output: the
+/// token crosses to the bridge in JSON, never into a log line.
+fn redacted_sabr_data(sabr_data: &Value) -> Value {
+    let mut redacted = sabr_data.clone();
+    if let Some(data) = redacted.as_object_mut() {
+        if data.contains_key("poToken") {
+            data.insert("poToken".to_owned(), json!("<redacted>"));
+        }
+    }
+    redacted
+}
+
 /// A command for the JS bridge. Every `Player` method returns the
 /// commands it decided on; the caller forwards them in order.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
     Load {
         video_id: String,
@@ -347,7 +467,76 @@ pub enum BridgeCommand {
         label: Option<String>,
         language: Option<String>,
     },
+    /// Mint a PO token through the bridge hook (the renderer's
+    /// `mintPoToken`, or the shell webview behind it). The minted
+    /// token returns to the caller, never inside a command.
+    MintPoToken {
+        request: Box<PoTokenMintRequest>,
+    },
     Stop,
+}
+
+impl std::fmt::Debug for BridgeCommand {
+    /// Derived `Debug` would print the `poToken` inside a SABR
+    /// load's `sabr_data`; that one field is blanked, the rest of
+    /// the command stays printable.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LoadSabr {
+                video_id,
+                manifest,
+                sabr_data,
+                start_time,
+                autoplay,
+            } => f
+                .debug_struct("LoadSabr")
+                .field("video_id", video_id)
+                .field("manifest", manifest)
+                .field("sabr_data", &redacted_sabr_data(sabr_data))
+                .field("start_time", start_time)
+                .field("autoplay", autoplay)
+                .finish(),
+            Self::MintPoToken { request } => f
+                .debug_struct("MintPoToken")
+                .field("request", request)
+                .finish(),
+            Self::Load {
+                video_id,
+                manifest_src,
+                start_time,
+                autoplay,
+            } => f
+                .debug_struct("Load")
+                .field("video_id", video_id)
+                .field("manifest_src", manifest_src)
+                .field("start_time", start_time)
+                .field("autoplay", autoplay)
+                .finish(),
+            Self::Play => write!(f, "Play"),
+            Self::Pause => write!(f, "Pause"),
+            Self::Seek { seconds } => f.debug_struct("Seek").field("seconds", seconds).finish(),
+            Self::SetRate { rate } => f.debug_struct("SetRate").field("rate", rate).finish(),
+            Self::SetVolume { volume, muted } => f
+                .debug_struct("SetVolume")
+                .field("volume", volume)
+                .field("muted", muted)
+                .finish(),
+            Self::SetQuality {
+                itag,
+                quality_label,
+            } => f
+                .debug_struct("SetQuality")
+                .field("itag", itag)
+                .field("quality_label", quality_label)
+                .finish(),
+            Self::SetCaption { label, language } => f
+                .debug_struct("SetCaption")
+                .field("label", label)
+                .field("language", language)
+                .finish(),
+            Self::Stop => write!(f, "Stop"),
+        }
+    }
 }
 
 impl BridgeCommand {
@@ -390,6 +579,14 @@ impl BridgeCommand {
             Self::SetCaption { label, language } => {
                 json!({ "type": "setCaption", "label": label, "language": language })
             }
+            Self::MintPoToken { request } => json!({
+                "type": "mintPoToken", "videoId": request.video_id,
+                "bgutilsUrls": request.bgutils_urls.to_json(),
+                "context": request.context,
+                "initialAttestationData": request.initial_attestation_data,
+                "ytConfig": request.yt_config,
+                "reason": request.reason.as_str(),
+            }),
             Self::Stop => json!({ "type": "stop" }),
         }
     }
@@ -437,6 +634,19 @@ impl BridgeCommand {
                     .get("language")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+            },
+            "mintPoToken" => Self::MintPoToken {
+                request: Box::new(PoTokenMintRequest::new(
+                    doc.get("videoId")?.as_str()?,
+                    BgutilsUrls::from_json(doc.get("bgutilsUrls")?)?,
+                    doc.get("context")?.clone(),
+                    doc.get("initialAttestationData")?.clone(),
+                    doc.get("ytConfig")?.clone(),
+                    match doc.get("reason") {
+                        None => SabrMintReason::AttestationPending,
+                        Some(reason) => SabrMintReason::from_wire(reason.as_str()?)?,
+                    },
+                )?),
             },
             "stop" => Self::Stop,
             _ => return None,
@@ -516,7 +726,10 @@ impl BridgeHost {
             | SetRate { .. }
             | SetVolume { .. }
             | SetQuality { .. }
-            | SetCaption { .. } => {
+            | SetCaption { .. }
+            // Only the latest mint request can matter; a queued
+            // one for a superseded video must not mint twice.
+            | MintPoToken { .. } => {
                 if let Some(slot) = self.queue.iter_mut().find(|queued| {
                     std::mem::discriminant(*queued) == std::mem::discriminant(&command)
                 }) {
@@ -885,7 +1098,7 @@ const SABR_LIVE_CAPTION_ITAG: i64 = 387;
 /// clientInfo?}`) the host's `sabrSetup` registers the scheme
 /// plugin with. Both carry the same unique `scheme`
 /// (`sabr{n}`, renderer-global in Shaka, so never reused).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SabrSource {
     pub scheme: String,
     /// `serverAbrStreamingUrl`, with `cpn` appended when the
@@ -893,6 +1106,19 @@ pub struct SabrSource {
     pub url: String,
     pub manifest: Value,
     pub sabr_data: Value,
+}
+
+impl std::fmt::Debug for SabrSource {
+    /// `sabr_data` carries the PO token; blank it (see
+    /// [`redacted_sabr_data`]) so a source is safe to log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SabrSource")
+            .field("scheme", &self.scheme)
+            .field("url", &self.url)
+            .field("manifest", &self.manifest)
+            .field("sabr_data", &redacted_sabr_data(&self.sabr_data))
+            .finish()
+    }
 }
 
 impl SabrSource {
@@ -979,6 +1205,18 @@ const SABR_WITHHELD_MEDIA_RELOAD_BUFFER_SECONDS: f64 = 10.0;
 /// long session re-mints while the old token still works instead of
 /// after media is already withheld.
 pub const SABR_TOKEN_REFRESH_LEAD_MS: u64 = 60_000;
+/// Consecutive mint failures (a failed or empty mint, or a token
+/// the server then calls invalid) tolerated before the re-mint
+/// loop gives up; a successful mint resets the count. Pending and
+/// invalid mints also spend [`SABR_MAX_PENDING_ATTESTATION_MINTS`],
+/// so either cap bounds the loop.
+pub const SABR_MAX_MINT_RETRIES: u32 = 5;
+/// First re-mint delay after a failure; each further consecutive
+/// failure doubles it up to [`SABR_MINT_RETRY_MAX_MS`], so a
+/// distrusted session cannot burn its mint cap in one burst of
+/// segment answers.
+pub const SABR_MINT_RETRY_BASE_MS: u64 = 1_000;
+pub const SABR_MINT_RETRY_MAX_MS: u64 = 30_000;
 
 /// Why the host is being asked to mint another PO token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -989,6 +1227,28 @@ pub enum SabrMintReason {
     /// The attestation behind the current token is about to expire
     /// (long session); mint before it does.
     Expiring,
+    /// `STREAM_PROTECTION_STATUS` 3: the current token is invalid;
+    /// a fresh mint is the only way back to attested media.
+    InvalidPoToken,
+}
+
+impl SabrMintReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AttestationPending => "attestationPending",
+            Self::Expiring => "expiring",
+            Self::InvalidPoToken => "invalidPoToken",
+        }
+    }
+
+    pub fn from_wire(text: &str) -> Option<Self> {
+        match text {
+            "attestationPending" => Some(Self::AttestationPending),
+            "expiring" => Some(Self::Expiring),
+            "invalidPoToken" => Some(Self::InvalidPoToken),
+            _ => None,
+        }
+    }
 }
 
 /// What the host must do after a SABR session signal. Minting itself
@@ -997,8 +1257,16 @@ pub enum SabrMintReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SabrSessionAction {
     None,
+    /// Mint now, through [`BridgeCommand::MintPoToken`].
     MintPoToken {
         reason: SabrMintReason,
+    },
+    /// A re-mint is scheduled after backoff: set a timer for
+    /// `delay_ms`, then call [`SabrSession::mint_retry_due`],
+    /// which answers [`SabrSessionAction::MintPoToken`] when due.
+    ScheduleMintPoToken {
+        reason: SabrMintReason,
+        delay_ms: u64,
     },
     /// The mint cap is spent and the session is still pending:
     /// YouTube will withhold media after about a minute
@@ -1006,8 +1274,13 @@ pub enum SabrSessionAction {
     AttestationFailed,
     /// `STREAM_PROTECTION_STATUS` 3: the token is invalid. JS throws
     /// a critical network error when the response carried no media;
-    /// the caller, who knows that, decides.
-    InvalidPoToken,
+    /// the caller, who knows that, decides. A bounded re-mint is
+    /// already scheduled when `retry_delay_ms` is `Some`: timer,
+    /// then [`SabrSession::mint_retry_due`] as above. `None` means
+    /// a mint is already in flight and may replace the bad token.
+    InvalidPoToken {
+        retry_delay_ms: Option<u64>,
+    },
     /// Media is withheld and the buffer is nearly out: reload the
     /// player (JS `reload` with `{ mediaWithheld: true }`).
     Reload {
@@ -1044,6 +1317,19 @@ pub struct SabrSession {
     pub minting: bool,
     pub attestation_failed: bool,
     pub invalid_po_token: bool,
+    /// Consecutive mint failures since the last accepted token;
+    /// drives the re-mint backoff and its cap, reset on success.
+    pub mint_failures: u32,
+    /// When the scheduled re-mint may start, if one is scheduled.
+    pub next_mint_at_ms: Option<u64>,
+    /// Why that re-mint was scheduled.
+    pub scheduled_mint_reason: Option<SabrMintReason>,
+    /// The expiry-refresh retry budget is spent; only a fresh
+    /// status signal or an accepted token reopens minting.
+    pub mint_retries_exhausted: bool,
+    /// Reason of the mint in flight, so its failure reschedules
+    /// the same kind of mint.
+    mint_reason: Option<SabrMintReason>,
     cleaned_up: bool,
 }
 
@@ -1069,68 +1355,202 @@ impl SabrSession {
             minting: false,
             attestation_failed: false,
             invalid_po_token: false,
+            mint_failures: 0,
+            next_mint_at_ms: None,
+            scheduled_mint_reason: None,
+            mint_retries_exhausted: false,
+            mint_reason: None,
             cleaned_up: false,
         }
     }
 
-    fn start_mint(&mut self, reason: SabrMintReason) -> SabrSessionAction {
+    fn start_mint(&mut self, reason: SabrMintReason, now_ms: u64) -> SabrSessionAction {
         if self.cleaned_up || self.minting || self.attestation_failed {
             return SabrSessionAction::None;
         }
-        if reason == SabrMintReason::AttestationPending
+        if reason == SabrMintReason::Expiring && self.mint_retries_exhausted {
+            return SabrSessionAction::None;
+        }
+        // A scheduled re-mint holds off every other mint until its
+        // backoff elapses; the latest reason wins the slot.
+        if let Some(next) = self.next_mint_at_ms {
+            if now_ms < next {
+                self.scheduled_mint_reason = Some(reason);
+                return SabrSessionAction::ScheduleMintPoToken {
+                    reason,
+                    delay_ms: next - now_ms,
+                };
+            }
+        }
+        if reason != SabrMintReason::Expiring
             && self.pending_attestation_mints >= SABR_MAX_PENDING_ATTESTATION_MINTS
         {
             self.attestation_failed = true;
+            self.next_mint_at_ms = None;
+            self.scheduled_mint_reason = None;
             return SabrSessionAction::AttestationFailed;
         }
+        self.next_mint_at_ms = None;
+        self.scheduled_mint_reason = None;
         self.minting = true;
-        if reason == SabrMintReason::AttestationPending {
+        self.mint_reason = Some(reason);
+        if reason != SabrMintReason::Expiring {
             self.pending_attestation_mints += 1;
         }
         SabrSessionAction::MintPoToken { reason }
     }
 
-    /// One `STREAM_PROTECTION_STATUS` answer, for a request sent
-    /// with token `request_generation`. Status 2 mints a new token
-    /// only when the answer is about the current token (a request
-    /// sent before the last mint says nothing about its token);
-    /// status 3 marks the token invalid; any other status clears
-    /// pending, exactly as the JS part handler does.
+    /// Schedules the bounded re-mint after a failure: exponential
+    /// backoff from [`SABR_MINT_RETRY_BASE_MS`], capped by
+    /// [`SABR_MINT_RETRY_MAX_MS`] and [`SABR_MAX_MINT_RETRIES`]
+    /// consecutive failures (plus the pending cap for distrust
+    /// reasons). Terminal answers clear the schedule.
+    fn schedule_mint_retry(&mut self, reason: SabrMintReason, now_ms: u64) -> SabrSessionAction {
+        if self.cleaned_up || self.attestation_failed {
+            return SabrSessionAction::None;
+        }
+        if reason != SabrMintReason::Expiring
+            && self.pending_attestation_mints >= SABR_MAX_PENDING_ATTESTATION_MINTS
+        {
+            self.attestation_failed = true;
+            self.next_mint_at_ms = None;
+            self.scheduled_mint_reason = None;
+            return SabrSessionAction::AttestationFailed;
+        }
+        if self.mint_failures >= SABR_MAX_MINT_RETRIES {
+            self.next_mint_at_ms = None;
+            self.scheduled_mint_reason = None;
+            if reason == SabrMintReason::Expiring {
+                // The old token may still work; stop refreshing it
+                // instead of declaring the session unattested.
+                self.mint_retries_exhausted = true;
+                return SabrSessionAction::None;
+            }
+            self.attestation_failed = true;
+            return SabrSessionAction::AttestationFailed;
+        }
+        let shift = self.mint_failures.saturating_sub(1).min(5);
+        let delay_ms = (SABR_MINT_RETRY_BASE_MS << shift).min(SABR_MINT_RETRY_MAX_MS);
+        self.next_mint_at_ms = Some(now_ms.saturating_add(delay_ms));
+        self.scheduled_mint_reason = Some(reason);
+        SabrSessionAction::ScheduleMintPoToken { reason, delay_ms }
+    }
+
+    /// The host's re-mint timer fired (or it polls): mint when the
+    /// scheduled backoff has elapsed, report the remaining delay
+    /// before that, and stay silent with nothing scheduled.
+    pub fn mint_retry_due(&mut self, now_ms: u64) -> SabrSessionAction {
+        match (self.next_mint_at_ms, self.scheduled_mint_reason) {
+            (Some(next), Some(reason)) if now_ms >= next => self.start_mint(reason, now_ms),
+            (Some(next), Some(reason)) => SabrSessionAction::ScheduleMintPoToken {
+                reason,
+                delay_ms: next - now_ms,
+            },
+            _ => SabrSessionAction::None,
+        }
+    }
+
+    /// A mint the session asked for failed or came back empty:
+    /// count it and schedule the bounded retry for the same reason.
+    fn mint_attempt_failed(&mut self, now_ms: u64) -> SabrSessionAction {
+        let Some(reason) = self.mint_reason.take() else {
+            return SabrSessionAction::None;
+        };
+        self.mint_failures = self.mint_failures.saturating_add(1);
+        self.schedule_mint_retry(reason, now_ms)
+    }
+
+    /// One `STREAM_PROTECTION_STATUS` answer at `now_ms`, for a
+    /// request sent with token `request_generation`. An answer
+    /// about a superseded token says nothing about the current
+    /// one, so it changes nothing: a stale status 3 must not mark
+    /// the fresh token invalid, nor a stale status 2 spend a mint.
+    /// Status 2 mints (or reports the scheduled backoff), status 3
+    /// marks the token invalid and schedules the bounded re-mint,
+    /// status 1 is the server trusting the token again, so it
+    /// cancels any scheduled re-mint and resets the failure count.
     pub fn on_stream_protection_status(
         &mut self,
         status: i64,
         request_generation: u64,
+        now_ms: u64,
     ) -> SabrSessionAction {
+        if request_generation != self.token_generation || self.cleaned_up {
+            return SabrSessionAction::None;
+        }
         self.stream_protection_status = Some(status);
         self.attestation_pending = status == 2;
         match status {
-            2 if request_generation == self.token_generation => {
-                self.start_mint(SabrMintReason::AttestationPending)
+            1 => {
+                self.invalid_po_token = false;
+                self.mint_failures = 0;
+                self.mint_retries_exhausted = false;
+                self.next_mint_at_ms = None;
+                self.scheduled_mint_reason = None;
+                SabrSessionAction::None
             }
+            2 => self.start_mint(SabrMintReason::AttestationPending, now_ms),
             3 => {
                 self.invalid_po_token = true;
-                SabrSessionAction::InvalidPoToken
+                if self.minting {
+                    // The mint in flight may already replace it.
+                    return SabrSessionAction::InvalidPoToken {
+                        retry_delay_ms: None,
+                    };
+                }
+                if let (Some(next), Some(SabrMintReason::InvalidPoToken)) =
+                    (self.next_mint_at_ms, self.scheduled_mint_reason)
+                {
+                    // Already scheduled; repeated answers about the
+                    // same bad token neither delay nor recount it.
+                    return SabrSessionAction::InvalidPoToken {
+                        retry_delay_ms: Some(next.saturating_sub(now_ms)),
+                    };
+                }
+                self.mint_failures = self.mint_failures.saturating_add(1);
+                match self.schedule_mint_retry(SabrMintReason::InvalidPoToken, now_ms) {
+                    SabrSessionAction::ScheduleMintPoToken { delay_ms, .. } => {
+                        SabrSessionAction::InvalidPoToken {
+                            retry_delay_ms: Some(delay_ms),
+                        }
+                    }
+                    terminal => terminal,
+                }
             }
             _ => SabrSessionAction::None,
         }
     }
 
-    /// A mint finished. An empty/absent token is ignored (JS keeps
-    /// the old token) but the mint slot frees either way. An
-    /// attested token releases withheld media without a reload.
+    /// A mint finished; only the token's length class is kept, the
+    /// token itself is never stored here. An accepted token resets
+    /// the failure count and cancels any scheduled re-mint, and an
+    /// attested one also releases withheld media and refills the
+    /// pending-mint budget. An empty/absent token keeps the old
+    /// token (as in JS) but counts as a failed attempt, so the
+    /// bounded retry is scheduled instead of looping at once.
     pub fn on_token_minted(
         &mut self,
         token: Option<&str>,
         now_ms: u64,
         valid_for_secs: Option<f64>,
-    ) {
+    ) -> SabrSessionAction {
+        let was_minting = self.minting;
         self.minting = false;
         let Some(token) = token.filter(|token| !token.is_empty()) else {
-            return;
+            return if was_minting && !self.cleaned_up {
+                self.mint_attempt_failed(now_ms)
+            } else {
+                SabrSessionAction::None
+            };
         };
         if self.cleaned_up {
-            return;
+            return SabrSessionAction::None;
         }
+        self.mint_reason = None;
+        self.mint_failures = 0;
+        self.mint_retries_exhausted = false;
+        self.next_mint_at_ms = None;
+        self.scheduled_mint_reason = None;
         self.token_generation += 1;
         self.token_attested = token.len() <= SABR_MAX_ATTESTED_PO_TOKEN_LENGTH;
         self.invalid_po_token = false;
@@ -1139,13 +1559,22 @@ impl SabrSession {
         }
         if self.token_attested {
             self.media_withheld = false;
+            self.pending_attestation_mints = 0;
         }
+        SabrSessionAction::None
     }
 
     /// A mint failed; the attempt still counts against the cap
-    /// (JS increments before minting and only logs the failure).
-    pub fn on_mint_failed(&mut self) {
+    /// (JS increments before minting and only logs the failure),
+    /// and the bounded re-mint is scheduled with backoff.
+    pub fn on_mint_failed(&mut self, now_ms: u64) -> SabrSessionAction {
+        let was_minting = self.minting;
         self.minting = false;
+        if was_minting && !self.cleaned_up {
+            self.mint_attempt_failed(now_ms)
+        } else {
+            SabrSessionAction::None
+        }
     }
 
     /// Long-session refresh: mint ahead of attestation expiry.
@@ -1154,8 +1583,8 @@ impl SabrSession {
     /// pending-attestation cap, which counts distrust, not age.
     pub fn refresh_due(&mut self, now_ms: u64) -> SabrSessionAction {
         match self.attestation_expires_at_ms {
-            Some(expiry) if now_ms + SABR_TOKEN_REFRESH_LEAD_MS >= expiry => {
-                self.start_mint(SabrMintReason::Expiring)
+            Some(expiry) if now_ms.saturating_add(SABR_TOKEN_REFRESH_LEAD_MS) >= expiry => {
+                self.start_mint(SabrMintReason::Expiring, now_ms)
             }
             _ => SabrSessionAction::None,
         }
@@ -1203,10 +1632,14 @@ impl SabrSession {
         }
     }
 
-    /// The stream is gone; no mint may start for it again.
+    /// The stream is gone; no mint may start for it again, and a
+    /// scheduled re-mint is dropped with it.
     pub fn cleanup(&mut self) {
         self.cleaned_up = true;
         self.minting = false;
+        self.mint_reason = None;
+        self.next_mint_at_ms = None;
+        self.scheduled_mint_reason = None;
     }
 }
 
@@ -1813,6 +2246,28 @@ impl Player {
     /// while it loads or after it failed. Returns what to dispatch.
     pub fn submit(&mut self, commands: Vec<BridgeCommand>) -> Vec<BridgeCommand> {
         self.bridge.submit(commands)
+    }
+
+    /// Turns a session mint decision into the bridge command that
+    /// asks the hook to mint, stamping the session's reason onto
+    /// the caller's request (watch data plus `bgutilsUrls`). Only
+    /// [`SabrSessionAction::MintPoToken`] mints now:
+    /// `InvalidPoToken` and `ScheduleMintPoToken` first wait out
+    /// their backoff in the session, which then answers
+    /// `MintPoToken` from [`SabrSession::mint_retry_due`], so this
+    /// mapping cannot bypass the bounded re-mint loop. Route the
+    /// command through [`Player::submit`] like any other.
+    pub fn po_token_mint_command(
+        &self,
+        action: SabrSessionAction,
+        request: &PoTokenMintRequest,
+    ) -> Option<BridgeCommand> {
+        match action {
+            SabrSessionAction::MintPoToken { reason } => Some(BridgeCommand::MintPoToken {
+                request: Box::new(request.with_reason(reason)),
+            }),
+            _ => None,
+        }
     }
 
     /// The shell loaded the bridge/Shaka; returns the queued
@@ -4465,8 +4920,10 @@ mod tests {
     #[test]
     fn sabr_session_pending_mints_until_cap_then_fails() {
         // Fixture parity with SabrSchemePlugin.js: status 2 mints,
-        // a stale-generation answer does not, status 3 is invalid,
-        // status 1 clears pending, cap 10 then attestation-failed.
+        // a stale-generation answer does not, status 3 is invalid
+        // and schedules the bounded re-mint, status 1 trusts the
+        // token again and cancels that schedule, cap 10 distrusted
+        // mints then attestation-failed.
         let mut player = Player::new();
         player
             .load_from_innertube("v1", &sabr_document(), true, 0.0, true)
@@ -4474,7 +4931,7 @@ mod tests {
         let session = player.sabr_session.as_mut().unwrap();
         assert!(session.token_attested); // "token-1" is short
         assert_eq!(
-            session.on_stream_protection_status(2, 0),
+            session.on_stream_protection_status(2, 0, 0),
             SabrSessionAction::MintPoToken {
                 reason: SabrMintReason::AttestationPending
             }
@@ -4482,37 +4939,67 @@ mod tests {
         assert!(session.attestation_pending && session.minting);
         // One mint at a time, however many segment answers arrive.
         assert_eq!(
-            session.on_stream_protection_status(2, 0),
+            session.on_stream_protection_status(2, 0, 0),
             SabrSessionAction::None
         );
         // A long token is still distrusted; generation moves on.
-        session.on_token_minted(Some(&"x".repeat(121)), 1_000, Some(43_100.0));
+        assert_eq!(
+            session.on_token_minted(Some(&"x".repeat(121)), 1_000, Some(43_100.0)),
+            SabrSessionAction::None
+        );
         assert!(!session.token_attested && !session.minting);
         assert_eq!(session.token_generation, 1);
         assert_eq!(session.attestation_expires_at_ms, Some(43_101_000));
-        // Answer about the previous token says nothing about this one.
+        // Answers about the previous token say nothing about this
+        // one, not even a status 3 marking it invalid.
         assert_eq!(
-            session.on_stream_protection_status(2, 0),
+            session.on_stream_protection_status(2, 0, 2_000),
             SabrSessionAction::None
         );
         assert_eq!(
-            session.on_stream_protection_status(3, 1),
-            SabrSessionAction::InvalidPoToken
+            session.on_stream_protection_status(3, 0, 2_000),
+            SabrSessionAction::None
+        );
+        assert!(!session.invalid_po_token);
+        // Status 3 on the current token schedules one re-mint
+        // after backoff; repeating it neither delays nor recounts.
+        assert_eq!(
+            session.on_stream_protection_status(3, 1, 2_000),
+            SabrSessionAction::InvalidPoToken {
+                retry_delay_ms: Some(SABR_MINT_RETRY_BASE_MS)
+            }
         );
         assert!(session.invalid_po_token && !session.attestation_pending);
         assert_eq!(
-            session.on_stream_protection_status(1, 1),
+            session.on_stream_protection_status(3, 1, 2_500),
+            SabrSessionAction::InvalidPoToken {
+                retry_delay_ms: Some(SABR_MINT_RETRY_BASE_MS - 500)
+            }
+        );
+        assert_eq!(session.mint_failures, 1);
+        assert_eq!(session.next_mint_at_ms, Some(3_000));
+        // Status 1 trusts the token again: schedule cancelled,
+        // failure count reset, invalid flag cleared.
+        assert_eq!(
+            session.on_stream_protection_status(1, 1, 2_600),
             SabrSessionAction::None
         );
+        assert!(!session.invalid_po_token);
+        assert_eq!(session.mint_failures, 0);
+        assert_eq!(session.next_mint_at_ms, None);
 
-        // Spend the rest of the cap: 9 more mints, then failure once.
+        // Spend the rest of the cap with distrusted (long) tokens:
+        // each accepted mint resets the failure count, so only the
+        // pending cap bounds this loop. 9 more mints, then failure.
+        let mut now = 3_000;
         for _ in 1..SABR_MAX_PENDING_ATTESTATION_MINTS {
             let generation = session.token_generation;
             assert!(matches!(
-                session.on_stream_protection_status(2, generation),
+                session.on_stream_protection_status(2, generation, now),
                 SabrSessionAction::MintPoToken { .. }
             ));
-            session.on_mint_failed();
+            session.on_token_minted(Some(&"x".repeat(121)), now, None);
+            now += 1_000;
         }
         assert_eq!(
             session.pending_attestation_mints,
@@ -4520,11 +5007,11 @@ mod tests {
         );
         let generation = session.token_generation;
         assert_eq!(
-            session.on_stream_protection_status(2, generation),
+            session.on_stream_protection_status(2, generation, now),
             SabrSessionAction::AttestationFailed
         );
         assert_eq!(
-            session.on_stream_protection_status(2, generation),
+            session.on_stream_protection_status(2, generation, now),
             SabrSessionAction::None
         );
     }
@@ -4546,15 +5033,48 @@ mod tests {
             }
         );
         assert_eq!(session.pending_attestation_mints, 0);
-        // Empty mint keeps the old token and frees the slot.
-        session.on_token_minted(Some(""), 43_040_000, None);
+        // Empty mint keeps the old token, frees the slot, and
+        // schedules the bounded retry instead of looping at once.
+        assert_eq!(
+            session.on_token_minted(Some(""), 43_040_000, None),
+            SabrSessionAction::ScheduleMintPoToken {
+                reason: SabrMintReason::Expiring,
+                delay_ms: SABR_MINT_RETRY_BASE_MS
+            }
+        );
         assert_eq!(session.token_generation, 0);
         assert!(!session.minting);
+        // A status 2 inside the backoff waits for the same slot.
+        assert_eq!(
+            session.on_stream_protection_status(2, 0, 43_040_000),
+            SabrSessionAction::ScheduleMintPoToken {
+                reason: SabrMintReason::AttestationPending,
+                delay_ms: SABR_MINT_RETRY_BASE_MS
+            }
+        );
+        assert_eq!(
+            session.mint_retry_due(43_040_999),
+            SabrSessionAction::ScheduleMintPoToken {
+                reason: SabrMintReason::AttestationPending,
+                delay_ms: 1
+            }
+        );
+        assert_eq!(
+            session.mint_retry_due(43_041_000),
+            SabrSessionAction::MintPoToken {
+                reason: SabrMintReason::AttestationPending
+            }
+        );
+        assert_eq!(
+            session.on_mint_failed(43_041_000),
+            SabrSessionAction::ScheduleMintPoToken {
+                reason: SabrMintReason::AttestationPending,
+                delay_ms: 2 * SABR_MINT_RETRY_BASE_MS
+            }
+        );
 
         // Withheld only for a pending session that delivered media
         // and looped on backoffs (JS rounds/budget thresholds).
-        session.on_stream_protection_status(2, 0);
-        session.on_mint_failed();
         assert!(!session.note_backoff(6, 0, false));
         assert!(!session.note_backoff(1, 60_000, true));
         assert!(session.note_backoff(2, 20_000, true));
@@ -4566,15 +5086,239 @@ mod tests {
                 media_withheld: true
             }
         );
-        // An attested token releases withheld media, no reload.
-        session.on_token_minted(Some("short"), 50_000, Some(43_100.0));
+        // An attested token releases withheld media, no reload,
+        // and resets the retry loop and pending budget.
+        assert_eq!(
+            session.on_token_minted(Some("short"), 50_000, Some(43_100.0)),
+            SabrSessionAction::None
+        );
         assert!(!session.media_withheld);
+        assert_eq!(session.mint_failures, 0);
+        assert_eq!(session.pending_attestation_mints, 0);
+        assert_eq!(session.next_mint_at_ms, None);
         assert_eq!(session.reload_action(0.0), SabrSessionAction::None);
-        // Cleanup blocks any further mint.
+        // Cleanup blocks any further mint and drops the schedule.
         session.cleanup();
         assert_eq!(
-            session.on_stream_protection_status(2, session.token_generation),
+            session.on_stream_protection_status(2, session.token_generation, 60_000),
             SabrSessionAction::None
+        );
+        assert_eq!(session.mint_retry_due(60_000), SabrSessionAction::None);
+    }
+
+    fn mint_request() -> PoTokenMintRequest {
+        PoTokenMintRequest::new(
+            "v1",
+            BgutilsUrls::new(
+                "https://example.invalid/botguard.js",
+                "https://example.invalid/utils.js",
+                "https://example.invalid/webpo.js",
+            )
+            .unwrap(),
+            json!({ "client": { "visitorData": "visitor-secret" } }),
+            json!({ "R": { "bgChallenge": {} }, "T": "attestation-secret" }),
+            json!({ "EVENT_ID": "event-secret" }),
+            SabrMintReason::AttestationPending,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn po_token_mint_command_forwards_bgutils_urls_and_redacts_debug() {
+        let player = Player::new();
+        let request = mint_request();
+        // Only an immediate mint decision becomes a command; an
+        // invalid token first waits out its scheduled backoff.
+        assert_eq!(
+            player.po_token_mint_command(
+                SabrSessionAction::InvalidPoToken {
+                    retry_delay_ms: Some(1_000)
+                },
+                &request
+            ),
+            None
+        );
+        assert_eq!(
+            player.po_token_mint_command(
+                SabrSessionAction::ScheduleMintPoToken {
+                    reason: SabrMintReason::InvalidPoToken,
+                    delay_ms: 1_000
+                },
+                &request
+            ),
+            None
+        );
+        let command = player
+            .po_token_mint_command(
+                SabrSessionAction::MintPoToken {
+                    reason: SabrMintReason::InvalidPoToken,
+                },
+                &request,
+            )
+            .unwrap();
+        let wire = command.to_json();
+        assert_eq!(wire["type"], "mintPoToken");
+        assert_eq!(wire["videoId"], "v1");
+        assert_eq!(
+            wire["bgutilsUrls"],
+            json!({
+                "botguard": "https://example.invalid/botguard.js",
+                "utils": "https://example.invalid/utils.js",
+                "webpo": "https://example.invalid/webpo.js",
+            })
+        );
+        assert_eq!(wire["context"], request.context);
+        assert_eq!(
+            wire["initialAttestationData"],
+            request.initial_attestation_data
+        );
+        assert_eq!(wire["ytConfig"], request.yt_config);
+        assert_eq!(wire["reason"], "invalidPoToken");
+        assert_eq!(BridgeCommand::from_json(&wire), Some(command.clone()));
+        // No token rides in the request, and Debug prints neither
+        // the session data nor a SABR load's poToken.
+        let printed = format!("{command:?}");
+        for secret in ["visitor-secret", "attestation-secret", "event-secret"] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
+        let source = playback_source_from_innertube(&sabr_document(), true).unwrap();
+        let load = source.load_command("v1", 0.0, true);
+        assert_eq!(load.to_json()["sabrData"]["poToken"], "token-1");
+        assert!(!format!("{load:?}").contains("token-1"));
+        assert!(!format!("{source:?}").contains("token-1"));
+
+        // Unusable requests are refused before BotGuard starts:
+        // blank bgutils URL, missing attestation object, no video.
+        assert!(BgutilsUrls::new(" ", "u", "w").is_none());
+        let mut bad = wire.clone();
+        bad["bgutilsUrls"]["webpo"] = json!("");
+        assert_eq!(BridgeCommand::from_json(&bad), None);
+        assert!(PoTokenMintRequest::new(
+            "v1",
+            request.bgutils_urls.clone(),
+            json!({}),
+            json!({ "T": "x" }),
+            json!({}),
+            SabrMintReason::Expiring,
+        )
+        .is_none());
+        assert!(PoTokenMintRequest::new(
+            " ",
+            request.bgutils_urls.clone(),
+            json!({}),
+            json!({ "R": {} }),
+            json!({}),
+            SabrMintReason::Expiring,
+        )
+        .is_none());
+
+        // Queued before the bridge is ready, only the latest mint
+        // request survives; it flushes in place on ready.
+        let mut player = Player::new();
+        player.submit(vec![command]);
+        let newer = player
+            .po_token_mint_command(
+                SabrSessionAction::MintPoToken {
+                    reason: SabrMintReason::Expiring,
+                },
+                &request,
+            )
+            .unwrap();
+        player.submit(vec![newer.clone()]);
+        assert_eq!(player.bridge.queued(), [newer]);
+    }
+
+    #[test]
+    fn sabr_remint_loop_backs_off_caps_and_resets_on_success() {
+        let source = playback_source_from_innertube(&sabr_document(), true).unwrap();
+        let PlaybackSource::Sabr(sabr) = &source else {
+            panic!("expected SABR");
+        };
+        let mut session = SabrSession::from_source(sabr, 0, None);
+        // Invalid token: one scheduled re-mint, due after backoff.
+        assert_eq!(
+            session.on_stream_protection_status(3, 0, 0),
+            SabrSessionAction::InvalidPoToken {
+                retry_delay_ms: Some(1_000)
+            }
+        );
+        assert_eq!(
+            session.mint_retry_due(999),
+            SabrSessionAction::ScheduleMintPoToken {
+                reason: SabrMintReason::InvalidPoToken,
+                delay_ms: 1
+            }
+        );
+        assert_eq!(
+            session.mint_retry_due(1_000),
+            SabrSessionAction::MintPoToken {
+                reason: SabrMintReason::InvalidPoToken
+            }
+        );
+        assert_eq!(session.pending_attestation_mints, 1);
+        // Its failure doubles the delay; success resets everything.
+        assert_eq!(
+            session.on_mint_failed(1_000),
+            SabrSessionAction::ScheduleMintPoToken {
+                reason: SabrMintReason::InvalidPoToken,
+                delay_ms: 2_000
+            }
+        );
+        assert_eq!(
+            session.mint_retry_due(3_000),
+            SabrSessionAction::MintPoToken {
+                reason: SabrMintReason::InvalidPoToken
+            }
+        );
+        assert_eq!(
+            session.on_token_minted(Some("short"), 3_000, Some(10.0)),
+            SabrSessionAction::None
+        );
+        assert_eq!(session.mint_failures, 0);
+        assert_eq!(session.pending_attestation_mints, 0);
+        assert!(!session.invalid_po_token);
+        assert_eq!(session.mint_retry_due(99_000), SabrSessionAction::None);
+
+        // Expiry refresh failures back off 1s, 2s, 4s, 8s and then
+        // stop at the retry cap instead of polling forever.
+        let mut now = 3_000;
+        assert_eq!(
+            session.refresh_due(now),
+            SabrSessionAction::MintPoToken {
+                reason: SabrMintReason::Expiring
+            }
+        );
+        for delay in [1_000, 2_000, 4_000, 8_000] {
+            assert_eq!(
+                session.on_mint_failed(now),
+                SabrSessionAction::ScheduleMintPoToken {
+                    reason: SabrMintReason::Expiring,
+                    delay_ms: delay
+                }
+            );
+            now += delay;
+            assert_eq!(
+                session.mint_retry_due(now),
+                SabrSessionAction::MintPoToken {
+                    reason: SabrMintReason::Expiring
+                }
+            );
+        }
+        assert_eq!(session.on_mint_failed(now), SabrSessionAction::None);
+        assert!(session.mint_retries_exhausted);
+        assert_eq!(session.refresh_due(now + 60_000), SabrSessionAction::None);
+        assert_eq!(
+            session.mint_retry_due(now + 60_000),
+            SabrSessionAction::None
+        );
+        // A fresh distrust signal still mints: exhaustion only
+        // bounds the expiry-refresh loop, not recovery.
+        let generation = session.token_generation;
+        assert_eq!(
+            session.on_stream_protection_status(2, generation, now + 60_000),
+            SabrSessionAction::MintPoToken {
+                reason: SabrMintReason::AttestationPending
+            }
         );
     }
 

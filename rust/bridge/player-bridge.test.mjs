@@ -1403,6 +1403,60 @@ test('loadSabr host injection: late setSabrUmpRequest, OpenTubeXHost, precedence
   }
 })
 
+// The shell injects on window, which is a separate object from
+// globalThis in a harness: the bridge must read window.OpenTubeXHost
+// too, call the hook as a host method, and name a non-function
+// injection honestly instead of pretending nothing was injected.
+test('loadSabr host injection: window.OpenTubeXHost distinct from globalThis', async () => {
+  const format = { itag: 248, lastModified: '1700000000000' }
+  const manifest = {
+    scheme: 'sabr0', duration: 12, segmentDurationSec: 6,
+    formats: [{
+      ...format, mimeType: 'video/webm; codecs="vp9"', bitrate: 2500000,
+      width: 1920, height: 1080, initRange: { start: 0, end: 3 },
+      indexRange: { start: 4, end: 5 }
+    }],
+    captions: []
+  }
+  const sabrData = {
+    scheme: 'sabr0', url: 'https://example.invalid/sabr?cpn=mock-cpn',
+    poToken: 'mock-token', ustreamerConfig: 'mock-ustreamer-config'
+  }
+  const uri = seq => `sabr0://video?formatId=248-1700000000000-&sq=${seq}` +
+    `&startTimeMs=${(seq - 1) * 6000}`
+  setSabrUmpRequest(null)
+  delete globalThis.OpenTubeXHost
+  globalThis.window = {
+    OpenTubeXHost: {
+      byte: 6,
+      async sabrUmpRequest(request) {
+        return new Uint8Array(umpSegment(1, format,
+          { sequence: request.sequenceNumber, data: [this.byte] }))
+      }
+    }
+  }
+  try {
+    await withMockPlayer({}, async ({ player, calls }) => {
+      attachPlayer(player)
+      try {
+        await send(JSON.stringify({ type: 'loadSabr', manifest, sabrData }))
+        const plugin = calls.schemes.get('sabr0')
+        const first = await plugin(uri(1), {}, 1).promise
+        assert.deepEqual([...new Uint8Array(first.data)], [6])
+        globalThis.window.OpenTubeXHost.sabrUmpRequest = 'not-a-function'
+        await assert.rejects(plugin(uri(2), {}, 1).promise,
+          error => error.code === 'player/sabr-unsupported' &&
+            error.message.includes('not a function'))
+        await player.destroy()
+      } finally {
+        attachPlayer(null)
+      }
+    })
+  } finally {
+    delete globalThis.window
+  }
+})
+
 // SABR session/attestation events + cleanup abort, mock UMP only.
 // A status-2 (attestation pending) answer that still carries the
 // segment used to be dropped, so the host never knew to mint a fresh
@@ -1621,6 +1675,107 @@ test('po-token: globalObject is window, or globalThis when the VM landed there',
     delete globalThis.MockBgVm
     delete globalThis.__bgCreateOptions
     delete globalThis.__webPoCreate
+    discardAttestation()
+  }
+})
+
+// bgutilsUrls may arrive by host injection
+// (window.OpenTubeXHost.bgutilsUrls, the webview/renderer path) with
+// an explicit key winning per key; challenge failures are coded
+// po-token/challenge-failed and never carry the response body or a
+// session token; an empty minted token is mint-failed, not a token.
+test('po-token: host bgutilsUrls, coded challenge errors, empty token', async () => {
+  const dataUrl = source => `data:text/javascript,${encodeURIComponent(source)}`
+  const urlsFor = token => ({
+    botguard: dataUrl(`
+      export const BotGuardClient = {
+        async create() {
+          return { async snapshot() { return 'botguard-response' } }
+        }
+      }`),
+    utils: dataUrl(`
+      export const GOOG_API_KEY = 'mock-key'
+      export const buildURL = () => 'https://example.invalid/GenerateIT'`),
+    webpo: dataUrl(`
+      export const WebPoMinter = {
+        async create() {
+          return { mintAsWebsafeString: async () => ${JSON.stringify(token)} }
+        }
+      }`)
+  })
+  const challenge = {
+    R: {
+      bgChallenge: {
+        program: 'mock-program',
+        globalName: 'MockBgVm',
+        interpreterUrl: {
+          privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
+            'https://example.invalid/interpreter.js'
+        }
+      }
+    }
+  }
+  const base = {
+    videoId: 'vid1',
+    context: { client: { visitorData: 'visitor-1', clientVersion: 'mock' } },
+    initialAttestationData: challenge,
+    ytConfig: {}
+  }
+  const realFetch = globalThis.fetch
+  globalThis.window = { OpenTubeXHost: { bgutilsUrls: urlsFor('host-token') } }
+  try {
+    globalThis.fetch = async url => url.includes('interpreter')
+      ? { text: async () => 'window.MockBgVm = {}' }
+      : { json: async () => ['integrity-token', 3700, 100] }
+    // No bgutilsUrls at all: the injected host URLs are used.
+    assert.equal(await mintPoToken(base), 'host-token')
+    discardAttestation()
+    // One explicit key (padded, trimmed before import) wins over the
+    // host's; the other two still come from the host.
+    assert.equal(await mintPoToken({
+      ...base,
+      bgutilsUrls: { webpo: `  ${urlsFor('explicit-token').webpo}  ` }
+    }), 'explicit-token')
+    discardAttestation()
+
+    // att/get failure: coded, status named, body/token never echoed.
+    const noInterpreter = {
+      ...base,
+      initialAttestationData: {
+        R: { bgChallenge: { program: 'p', globalName: 'MockBgVm' } },
+        T: 'eacr-secret'
+      }
+    }
+    globalThis.fetch = async () => ({
+      ok: false, status: 403,
+      url: 'https://example.invalid/att?token=eacr-secret',
+      text: async () => 'denied eacr-secret',
+      json: async () => ({})
+    })
+    await assert.rejects(mintPoToken(noInterpreter), error =>
+      error.code === 'po-token/challenge-failed' &&
+      error.message.includes('403') &&
+      !error.message.includes('eacr-secret'))
+    // A fetched challenge without an interpreter is challenge-failed,
+    // not a raw TypeError dressed as mint-failed.
+    globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) })
+    await rejectsWithCode(mintPoToken(noInterpreter), 'po-token/challenge-failed')
+    // No context.client to fetch a challenge with: invalid-argument.
+    await rejectsWithCode(
+      mintPoToken({ ...noInterpreter, context: {} }),
+      'po-token/invalid-argument')
+
+    // Empty minted token: mint-failed, attestation dropped.
+    globalThis.window.OpenTubeXHost.bgutilsUrls = urlsFor('')
+    globalThis.fetch = async url => url.includes('interpreter')
+      ? { text: async () => 'window.MockBgVm = {}' }
+      : { json: async () => ['integrity-token', 3700, 100] }
+    await rejectsWithCode(mintPoToken(base), 'po-token/mint-failed')
+    assert.equal(await mintFromAttestation('vid1'), null)
+    assert.equal(poTokenValidForSecs(), 0)
+  } finally {
+    globalThis.fetch = realFetch
+    delete globalThis.window
     discardAttestation()
   }
 })

@@ -15,7 +15,16 @@
 //! exactly as the Electron renderer supplied the first three. No
 //! capability entry is wanted for the `po-token` window: it must
 //! keep no core permissions, and results come back by polling
-//! `eval_with_callback`, never by IPC from that window.
+//! `eval_with_callback`, never by IPC from that window. The
+//! commands also reject any caller that is not a shell window
+//! (`main` / `window-<n>`), so the minting window cannot invoke
+//! them itself even if an ACL entry ever lets it reach IPC.
+//!
+//! The re-mint loop is bounded in the core: `generate` runs
+//! `mint_attested_po_token`, at most three attempts while the
+//! token is pending attestation, each retry discarding the
+//! attestation first. A failed first mint propagates, as in
+//! Electron; there is no unbounded shell-side retry.
 //!
 //! Isolation, mirroring the Electron partition: a hidden,
 //! unfocusable window on the core data URL, `incognito(true)`, a
@@ -60,6 +69,12 @@ pub const WINDOW_LABEL: &str = "po-token";
 pub const QUEUE_CAPACITY: usize = 8;
 /// How often the worker polls the webview for a mint result.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How long a fresh minting window gets to load the bridge
+/// initialization script before the mint script is evaluated.
+/// Evaluating first would throw on the missing `__poBridge`
+/// and leave the result pending until the generate timeout.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const BRIDGE_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Managed state: the queue sender (worker spawned on first use,
 /// like the source's first-call `sharedInit`) and whether a live
@@ -109,6 +124,15 @@ fn try_enqueue(queue: &SyncSender<Job>, job: Job) -> Result<(), String> {
         TrySendError::Full(_) => "PO token queue is full".to_string(),
         TrySendError::Disconnected(_) => "PO token worker is gone".to_string(),
     })
+}
+
+/// Whether an `eval_with_callback` reply for
+/// `typeof window.__poBridge?.mintPoToken` says the bridge
+/// initialization script has run. The reply is JSON-serialized,
+/// so a string arrives quoted; accept it bare too.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn bridge_ready(raw: &str) -> bool {
+    raw.trim().trim_matches('"') == "function"
 }
 
 /// One queued unit of work, with its reply channel. The worker
@@ -252,15 +276,7 @@ fn validate_generate(
     {
         return Err("initialAttestationData.R must be an object".to_string());
     }
-    for key in ["botguard", "utils", "webpo"] {
-        let present = bgutils_urls
-            .get(key)
-            .and_then(Value::as_str)
-            .is_some_and(|url| !url.trim().is_empty());
-        if !present {
-            return Err(format!("bgutilsUrls.{key} must be a non-empty string"));
-        }
-    }
+    let bgutils_urls = validate_bgutils_urls(&bgutils_urls)?;
     Ok(GenerateArgs {
         video_id,
         context,
@@ -269,6 +285,60 @@ fn validate_generate(
         bgutils_urls,
         proxy_url: validate_proxy(proxy_url)?,
     })
+}
+
+/// The bgutils-js module URLs, validated before they reach the
+/// bridge's dynamic `import()` in the isolated window. Only
+/// `https://` (the shipped CDN build) and the app's own local
+/// schemes (`tauri://`, `asset://`, `tauri.localhost`) may load
+/// code there; `data:`, `blob:`, `file:`, plain `http://`, and
+/// credential-bearing URLs are refused, so a compromised
+/// renderer cannot run arbitrary code in the minting session.
+/// Returns a fresh object with exactly the three keys, trimmed,
+/// so nothing extra is forwarded.
+fn validate_bgutils_urls(urls: &Value) -> Result<Value, String> {
+    let mut validated = serde_json::Map::new();
+    for key in ["botguard", "utils", "webpo"] {
+        let raw = urls
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| format!("bgutilsUrls.{key} must be a non-empty string"))?;
+        let parsed = tauri::Url::parse(raw)
+            .map_err(|_| format!("bgutilsUrls.{key} must be a valid URL: {raw:?}"))?;
+        let local = matches!(parsed.scheme(), "tauri" | "asset")
+            || parsed.host_str() == Some("tauri.localhost");
+        if !(parsed.scheme() == "https" || local)
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || (parsed.scheme() == "https" && parsed.host_str().is_none())
+        {
+            return Err(format!(
+                "bgutilsUrls.{key} must be an https:// or app-local URL: {raw:?}"
+            ));
+        }
+        validated.insert(key.to_string(), Value::String(raw.to_string()));
+    }
+    Ok(Value::Object(validated))
+}
+
+/// Shell windows a renderer command may come from, mirroring
+/// `valid_window_label` in `lib.rs`; the `po-token` window
+/// itself is not one.
+fn renderer_window(label: &str) -> bool {
+    label == "main"
+        || label
+            .strip_prefix("window-")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn require_renderer_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if renderer_window(window.label()) {
+        Ok(())
+    } else {
+        Err(format!("unknown window label {:?}", window.label()))
+    }
 }
 
 /// Turns the bridge module into a classic script for the isolated
@@ -579,6 +649,10 @@ impl Host {
             builder = builder.proxy_url(proxy);
         }
         let window = builder.build().map_err(|e| e.to_string())?;
+        if let Err(message) = self.wait_for_bridge(&window) {
+            self.discard();
+            return Err(message);
+        }
         // The attestation's lifetime starts during the run, so
         // count it from before the mint script is evaluated.
         let started_at = now_ms();
@@ -628,6 +702,30 @@ impl Host {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn attest(&mut self, _args: &GenerateArgs) -> Result<String, String> {
         Err("PO token minting needs the desktop isolated webview".to_string())
+    }
+
+    /// Polls until the bridge initialization script has run in
+    /// a freshly built window, bounded by `BRIDGE_READY_TIMEOUT`.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn wait_for_bridge(&self, window: &tauri::WebviewWindow) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + BRIDGE_READY_TIMEOUT;
+        loop {
+            let (sender, receiver) = std::sync::mpsc::channel::<String>();
+            window
+                .eval_with_callback("typeof window.__poBridge?.mintPoToken", move |result| {
+                    let _ = sender.send(result);
+                })
+                .map_err(|e| e.to_string())?;
+            if let Ok(raw) = receiver.recv_timeout(POLL_INTERVAL) {
+                if bridge_ready(&raw) {
+                    return Ok(());
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("PO token bridge did not load in the isolated webview".to_string());
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
     }
 
     /// Evaluates a mint script in the live window and polls its
@@ -706,6 +804,7 @@ fn clear_and_close(app: &tauri::AppHandle) {
 #[allow(clippy::too_many_arguments)] // flat Tauri command arguments
 pub async fn po_token_generate(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, PoTokenState>,
     video_id: String,
     context: Value,
@@ -714,6 +813,7 @@ pub async fn po_token_generate(
     bgutils_urls: Value,
     proxy_url: Option<String>,
 ) -> Result<String, String> {
+    require_renderer_window(&window)?;
     let args = validate_generate(
         video_id,
         context,
@@ -745,10 +845,12 @@ pub async fn po_token_generate(
 #[tauri::command]
 pub async fn po_token_mint_from_attestation(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, PoTokenState>,
     video_id: String,
     proxy_url: Option<String>,
 ) -> Result<Option<String>, String> {
+    require_renderer_window(&window)?;
     if video_id.trim().is_empty() {
         return Err("videoId must be a non-empty string".to_string());
     }
@@ -779,8 +881,10 @@ pub async fn po_token_mint_from_attestation(
 #[tauri::command]
 pub async fn po_token_discard_attestation(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, PoTokenState>,
 ) -> Result<(), String> {
+    require_renderer_window(&window)?;
     if !state.has_worker() {
         return Ok(());
     }
@@ -900,7 +1004,11 @@ mod tests {
                 None,
             )
         };
-        let urls = serde_json::json!({"botguard": "a", "utils": "b", "webpo": "c"});
+        let urls = serde_json::json!({
+            "botguard": "https://example.invalid/botguard.js",
+            "utils": "https://example.invalid/utils.js",
+            "webpo": "https://example.invalid/webpo.js",
+        });
         let initial = serde_json::json!({"R": {}});
         assert!(bad("", serde_json::json!({}), initial.clone(), urls.clone()).is_err());
         assert!(bad("v", serde_json::json!([]), initial.clone(), urls.clone()).is_err());
@@ -915,9 +1023,63 @@ mod tests {
             "v",
             serde_json::json!({}),
             initial,
-            serde_json::json!({"botguard": "a", "utils": "b"})
+            serde_json::json!({"botguard": "https://example.invalid/b.js", "utils": "https://example.invalid/u.js"})
         )
         .is_err());
+    }
+
+    #[test]
+    fn bgutils_urls_only_load_https_or_app_local_code() {
+        let urls = |botguard: &str| {
+            serde_json::json!({
+                "botguard": botguard,
+                "utils": "https://esm.sh/bgutils-js@4.0.3/utils",
+                "webpo": "https://esm.sh/bgutils-js@4.0.3/webpo",
+                "extra": "https://example.invalid/extra.js",
+            })
+        };
+        // Shipped CDN and app-local builds pass, trimmed, with
+        // extra keys dropped instead of forwarded.
+        let ok = validate_bgutils_urls(&urls(" https://esm.sh/bgutils-js@4.0.3/botguard "))
+            .expect("https");
+        assert_eq!(ok["botguard"], "https://esm.sh/bgutils-js@4.0.3/botguard");
+        assert!(ok.get("extra").is_none());
+        assert!(validate_bgutils_urls(&urls("tauri://localhost/bgutils/botguard.js")).is_ok());
+        assert!(validate_bgutils_urls(&urls("http://tauri.localhost/bgutils/botguard.js")).is_ok());
+        // Anything that would run other code in the isolated
+        // session is refused before enqueueing.
+        for bad in [
+            "data:text/javascript,evil()",
+            "blob:https://example.invalid/id",
+            "file:///etc/passwd",
+            "javascript:evil()",
+            "http://example.invalid/botguard.js",
+            "https://user:pass@example.invalid/botguard.js",
+            "not a url",
+            "",
+        ] {
+            assert!(validate_bgutils_urls(&urls(bad)).is_err(), "{bad}");
+        }
+        assert!(validate_bgutils_urls(&serde_json::json!([])).is_err());
+    }
+
+    #[test]
+    fn commands_only_come_from_shell_windows() {
+        assert!(renderer_window("main"));
+        assert!(renderer_window("window-2"));
+        assert!(!renderer_window(WINDOW_LABEL));
+        assert!(!renderer_window("window-"));
+        assert!(!renderer_window(""));
+    }
+
+    #[test]
+    #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+    fn bridge_ready_parsing() {
+        assert!(bridge_ready("\"function\""));
+        assert!(bridge_ready("function"));
+        assert!(!bridge_ready("\"undefined\""));
+        assert!(!bridge_ready("null"));
+        assert!(!bridge_ready(""));
     }
 
     #[test]

@@ -55,8 +55,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::sabr::{
-    parse_ump_response, write_ump_varint, BufferedRange, BytesTransport, ClientInfo, Error,
-    FormatId, SabrSession, SegmentRequest, WantedSegment,
+    parse_ump_response, post_segment, validate_sabr_url, write_ump_varint, BufferedRange,
+    BytesTransport, ClientInfo, Error, FormatId, SabrSession, SegmentRequest, WantedSegment,
 };
 
 /// Attempts per segment request, handshake retries included (the
@@ -114,6 +114,11 @@ impl UmpHostRequest {
             .filter(|url| !url.trim().is_empty())
             .ok_or_else(|| Error::Protocol("UMP host request has no url".into()))?
             .to_owned();
+        // The body POSTed there carries the PO token; the bridge
+        // URL must be an https googlevideo endpoint before any
+        // session state is built on it.
+        validate_sabr_url(&url)
+            .map_err(|_| Error::Protocol("UMP host request url is not a SABR endpoint".into()))?;
         let format = parse_format(request.get("format"), request.get("formatId"))
             .ok_or_else(|| Error::Protocol("UMP host request has no format".into()))?;
         let uri = request
@@ -264,8 +269,13 @@ fn decode_base64_field(value: Option<&Value>, name: &str) -> Result<Vec<u8>, Err
 /// optional, anything else rejected instead of silently skipped.
 pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
     let mut values = Vec::with_capacity(text.len());
-    for byte in text.bytes() {
+    for (index, byte) in text.bytes().enumerate() {
         if byte == b'=' {
+            // Padding ends the value; anything after it that is
+            // not more padding is corruption, not a longer token.
+            if text[index..].bytes().any(|rest| rest != b'=') {
+                return None;
+            }
             break;
         }
         values.push(match byte {
@@ -489,16 +499,10 @@ impl UmpHost {
             }
             backoff = Duration::ZERO;
             let segment = self.segment_request(&request)?;
-            let response = transport.post_bytes(
-                &segment.url(),
-                &[
-                    ("content-type", "application/x-protobuf"),
-                    ("accept-encoding", "identity"),
-                    ("accept", "application/vnd.yt-ump"),
-                ],
-                &segment.encode(),
-                segment.timeout,
-            )?;
+            // Allowlist, header allowlist, response cap, and the
+            // backup-node switch live in `post_segment`, shared
+            // with `fetch_segment`.
+            let response = post_segment(transport, &segment)?;
             if !response.ok() {
                 return Err(Error::Http {
                     status: response.status,
@@ -663,7 +667,7 @@ mod tests {
             "startTimeMs": 0,
             "resolution": 1080,
             "videoFormatId": null,
-            "url": "https://example.invalid/sabr?cpn=mock-cpn",
+            "url": "https://rr1---sn-abc.googlevideo.com/videoplayback?cpn=mock-cpn",
             "headers": { "X-Youtube-Client-Version": "2.20261223.00.00" },
             "innertubeClientVersion": "2.20261223.00.00",
             "clientInfo": { "hl": "en", "clientName": "WEB" },
@@ -671,7 +675,7 @@ mod tests {
             "ustreamerConfig": "Y29uZmln",
             "sabrData": {
                 "scheme": "sabr0",
-                "url": "https://example.invalid/sabr?cpn=mock-cpn",
+                "url": "https://rr1---sn-abc.googlevideo.com/videoplayback?cpn=mock-cpn",
                 "poToken": "dG9rZW4=",
                 "ustreamerConfig": "Y29uZmln"
             }
@@ -718,6 +722,14 @@ mod tests {
         assert_eq!(decode_base64("-_8"), Some(vec![0xfb, 0xff]));
         assert_eq!(decode_base64("dG9rZW4"), Some(b"token".to_vec()));
         assert_eq!(decode_base64("not base64!"), None);
+        assert_eq!(decode_base64("dG9rZW4=garbage"), None);
+
+        // Off-allowlist session URLs are refused, value not echoed.
+        let mut bad_url = bridge_request();
+        bad_url["url"] = json!("https://evil.example/sabr?cpn=secret");
+        let error = UmpHostRequest::from_bridge_json(&bad_url).unwrap_err();
+        assert!(error.to_string().contains("url"), "{error}");
+        assert!(!error.to_string().contains("secret"));
         let mut bad = bridge_request();
         bad["poToken"] = json!("!!secret!!");
         let error = UmpHostRequest::from_bridge_json(&bad).unwrap_err();
@@ -728,7 +740,11 @@ mod tests {
     #[test]
     fn handshake_redirect_retries_and_returns_raw_ump() {
         let mut redirect = Vec::new();
-        bytes_field(&mut redirect, 1, b"https://rr.example/videoplayback?sabr=2");
+        bytes_field(
+            &mut redirect,
+            1,
+            b"https://rr2---sn-def.googlevideo.com/videoplayback?sabr=2",
+        );
         let mut handshake = Vec::new();
         encode_ump_part(&mut handshake, part_id::SABR_REDIRECT, &redirect);
         let media = segment_ump(248, 1_700_000_000_000, 1, false, &[21]);
@@ -742,7 +758,10 @@ mod tests {
         let seen = transport.seen.borrow();
         assert_eq!(seen.len(), 2);
         assert!(seen[0].0.ends_with("cpn=mock-cpn&rn=0"), "{}", seen[0].0);
-        assert_eq!(seen[1].0, "https://rr.example/videoplayback?sabr=2&rn=1");
+        assert_eq!(
+            seen[1].0,
+            "https://rr2---sn-def.googlevideo.com/videoplayback?sabr=2&rn=1"
+        );
         // Selected audio (16) and video (17), ustreamer config (5),
         // initialization ids (2) and buffered ranges (3) ride the
         // media request; the decoded token/config bytes are inside.
@@ -810,11 +829,15 @@ mod tests {
         let transport = QueueTransport::new(vec![body]);
         let error = host().handle(&transport, &bridge_request()).unwrap_err();
         assert!(error.to_string().contains("RELOAD_PLAYER_RESPONSE"));
-        assert!(!error.to_string().contains("example.invalid"));
+        assert!(!error.to_string().contains("googlevideo.com"));
 
         // Endless handshake answers stop at the attempt cap.
         let mut redirect = Vec::new();
-        bytes_field(&mut redirect, 1, b"https://rr.example/videoplayback?sabr=2");
+        bytes_field(
+            &mut redirect,
+            1,
+            b"https://rr2---sn-def.googlevideo.com/videoplayback?sabr=2",
+        );
         let mut handshake = Vec::new();
         encode_ump_part(&mut handshake, part_id::SABR_REDIRECT, &redirect);
         let transport = QueueTransport::new(vec![handshake; 3]);

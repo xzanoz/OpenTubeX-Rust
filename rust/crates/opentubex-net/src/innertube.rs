@@ -247,6 +247,28 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// Whether retrying on the other backend could change the
+    /// answer: the `canFallBack` decision of `fallback.js` ("false
+    /// for errors the other API would repeat"), mirroring
+    /// `invidious::is_failed_channel_lookup`. Transport and
+    /// unparseable answers never reached a verdict, and
+    /// auth/quota/rate-limit/server API errors are this backend's
+    /// own, so the other backend may still answer. A 400/404 API
+    /// error indicts the request or the target itself and would
+    /// repeat anywhere, so it is final. Cancellation is the
+    /// caller's signal, not an `Error`, and never falls back.
+    pub fn retryable_on_other_backend(&self) -> bool {
+        match self {
+            Error::Transport(_) | Error::InvalidResponse(_) => true,
+            Error::Api { code, status, .. } => {
+                !matches!(code, Some(400 | 404))
+                    && !matches!(status.as_deref(), Some("INVALID_ARGUMENT" | "NOT_FOUND"))
+            }
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// The local backend: a session context plus a transport. Parsing and
@@ -1656,6 +1678,31 @@ mod tests {
             parse_player_response(&json!({})),
             Err(Error::InvalidResponse(_))
         ));
+    }
+
+    #[test]
+    fn retryable_on_other_backend_splits_final_from_backend_own() {
+        let api = |code: Option<u64>, status: Option<&str>| Error::Api {
+            code,
+            message: "m".into(),
+            status: status.map(str::to_owned),
+        };
+        // Never reached a verdict: the other backend may answer.
+        assert!(Error::Transport("unreachable".into()).retryable_on_other_backend());
+        assert!(Error::InvalidResponse("shape".into()).retryable_on_other_backend());
+        // This backend's own auth/quota/rate-limit/server failures.
+        for code in [401, 403, 429, 500, 503] {
+            assert!(api(Some(code), None).retryable_on_other_backend(), "{code}");
+        }
+        // No code or status to indict the request: fallback.js
+        // defaults canFallBack to true.
+        assert!(api(None, None).retryable_on_other_backend());
+        // The request or target itself is wrong; it would repeat.
+        assert!(!api(Some(400), Some("INVALID_ARGUMENT")).retryable_on_other_backend());
+        assert!(!api(Some(404), Some("NOT_FOUND")).retryable_on_other_backend());
+        // Either signal alone is enough to call it final.
+        assert!(!api(None, Some("NOT_FOUND")).retryable_on_other_backend());
+        assert!(!api(Some(404), None).retryable_on_other_backend());
     }
 
     #[test]
