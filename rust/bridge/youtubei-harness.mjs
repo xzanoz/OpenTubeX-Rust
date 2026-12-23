@@ -23,7 +23,14 @@
 // is the browser evaluator (there it needs a CSP allowing eval, e.g.
 // the isolated webview, since it runs the extracted player script).
 // --po additionally fetches the public watch page, extracts the
-// attestation data, and attempts bridge mintPoToken. Minting needs a
+// attestation data, and attempts bridge mintPoToken. When minting
+// succeeds the token is fed straight back, in-process only, into an
+// anonymous with-player getBasicInfo (session poToken plus per-call
+// poToken) as step `extractor-with-po-token`, measured exactly like
+// the no-token step so the two streaming answers compare directly:
+// does a minted token turn SABR-only into direct format URLs, or
+// does the answer stay SABR? The token itself is never printed,
+// only its length. Minting needs a
 // real window (isolated webview in the app); in Node pass --jsdom with
 // jsdom resolvable (JSDOM_PATH or bare 'jsdom') to stand one up,
 // exactly as bgutils-js's own Node example does. Without it the mint
@@ -47,7 +54,9 @@
 // `ciphered-no-url`, `no-urls`, or `unknown` when that step failed),
 // the counts behind it, `searchOk`, and `poToken`
 // (`attempted`/`ok`/`windowStub`, nulls when not attempted or not
-// reached). Without --json the same object is pretty-printed for a
+// reached, plus `feedback` when a token was minted and fed back:
+// the same streamingMode/counts measured on that answer). Without
+// --json the same object is pretty-printed for a
 // human. Bump schemaVersion on any field removal or meaning change.
 
 import { readFile } from 'node:fs/promises'
@@ -74,38 +83,89 @@ const summary = {
 // negative result. In particular `sabr-only` needs all three measured
 // facts (0 URLs, 0 ciphers, server-ABR URL present): 0 URLs alone
 // could just be undeciphered ciphers.
+function streamingModeOf(measured) {
+  if (!measured?.ok) return 'unknown'
+  if (measured.formatsWithUrl > 0) return 'direct-urls'
+  if (measured.serverAbrStreamingUrlLength > 0 &&
+      measured.formatsWithSignatureCipher === 0) return 'sabr-only'
+  return measured.formatsWithSignatureCipher > 0 ? 'ciphered-no-url' : 'no-urls'
+}
+
 function buildVerdict(steps) {
   const noPlayer = steps['extractor-no-player']
   const withPlayer = steps['extractor-with-player']
   const po = steps['po-token-mint']
+  const feedback = steps['extractor-with-po-token']
   const measured = withPlayer?.ok ? withPlayer : null
-  const formatsWithUrl = measured?.formatsWithUrl ?? null
-  const formatsWithSignatureCipher = measured?.formatsWithSignatureCipher ?? null
-  const serverAbrStreamingUrlPresent = measured
-    ? measured.serverAbrStreamingUrlLength > 0
-    : null
-  const streamingMode = !measured
-    ? 'unknown'
-    : formatsWithUrl > 0
-      ? 'direct-urls'
-      : serverAbrStreamingUrlPresent && formatsWithSignatureCipher === 0
-        ? 'sabr-only'
-        : formatsWithSignatureCipher > 0
-          ? 'ciphered-no-url'
-          : 'no-urls'
   return {
     videoOk: !!(noPlayer?.ok && noPlayer.playability === 'OK'),
     playability: withPlayer?.playability ?? noPlayer?.playability ?? null,
-    streamingMode,
-    formatsWithUrl,
-    formatsWithSignatureCipher,
-    serverAbrStreamingUrlPresent,
+    streamingMode: streamingModeOf(withPlayer),
+    formatsWithUrl: measured?.formatsWithUrl ?? null,
+    formatsWithSignatureCipher: measured?.formatsWithSignatureCipher ?? null,
+    serverAbrStreamingUrlPresent: measured
+      ? measured.serverAbrStreamingUrlLength > 0
+      : null,
     searchOk: !!steps.search?.ok,
     poToken: {
       attempted: !!po,
       ok: po ? !!po.ok : null,
-      windowStub: po?.windowStub ?? null
+      windowStub: po?.windowStub ?? null,
+      // Present only when a token was minted and fed back, so the
+      // no-token verdict shape is unchanged; a failed feedback call
+      // still reports attempted with streamingMode 'unknown'.
+      ...(feedback
+        ? {
+            feedback: {
+              attempted: true,
+              ok: !!feedback.ok,
+              playability: feedback.playability ?? null,
+              streamingMode: streamingModeOf(feedback),
+              formatsWithUrl: feedback.ok ? feedback.formatsWithUrl : null,
+              formatsWithSignatureCipher: feedback.ok
+                ? feedback.formatsWithSignatureCipher
+                : null,
+              serverAbrStreamingUrlPresent: feedback.ok
+                ? feedback.serverAbrStreamingUrlLength > 0
+                : null
+            }
+          }
+        : {})
     }
+  }
+}
+
+// One measurement shape for every getBasicInfo answer, token or not,
+// so steps compare field for field. Counts and lengths only: URLs
+// and tokens never leave the process.
+function measureInfo(info) {
+  const all = [...info.formats, ...info.adaptiveFormats]
+  const abrUrl = info.streamingData?.server_abr_streaming_url ?? ''
+  return {
+    playability: info.playabilityStatus?.status ?? null,
+    playabilityReason: info.playabilityStatus?.reason ?? null,
+    formats: info.formats.length,
+    adaptiveFormats: info.adaptiveFormats.length,
+    formatsWithUrl: all.filter(f => f.url).length,
+    // Ciphered formats the bridge could not (or did not) decipher
+    // would still carry signature_cipher in the raw streaming data;
+    // 0 urls + 0 ciphers + a server-ABR URL below is SABR-only.
+    formatsWithSignatureCipher: [
+      ...(info.streamingData?.formats ?? []),
+      ...(info.streamingData?.adaptive_formats ?? [])
+    ].filter(f => f.signature_cipher).length,
+    dashManifestUrlLength: info.dashManifestUrl?.length ?? 0,
+    hlsManifestUrlLength: info.hlsManifestUrl?.length ?? 0,
+    // Without a PO token YouTube may answer SABR-only: adaptive
+    // formats with neither url nor signature_cipher, and only this
+    // server-ABR streaming URL (deciphered via evalShim). Presence
+    // of a pot= parameter is reported as a boolean: youtubei.js
+    // Player.decipher appends pot only when the URL is not already
+    // a SABR URL (sabr=1), so this says whether the token rode
+    // along in the URL itself.
+    serverAbrStreamingUrlLength: abrUrl.length,
+    serverAbrUrlHasPot: /[?&]pot=/.test(abrUrl),
+    formatUrlsWithPot: all.filter(f => f.url && /[?&]pot=/.test(f.url)).length
   }
 }
 
@@ -217,29 +277,11 @@ const evalShim = data => {
 await step('extractor-with-player', async () => {
   const extractor = await createExtractor({ library: youtubei.mod, withPlayer: true, evalShim })
   const info = await extractor.getBasicInfo(videoId)
-  const all = [...info.formats, ...info.adaptiveFormats]
   return {
     evalShim: 'native-function',
     evalCalls,
     signatureTimestamp: extractor.getSignatureTimestamp() ?? null,
-    playability: info.playabilityStatus?.status ?? null,
-    playabilityReason: info.playabilityStatus?.reason ?? null,
-    formats: info.formats.length,
-    adaptiveFormats: info.adaptiveFormats.length,
-    formatsWithUrl: all.filter(f => f.url).length,
-    // Ciphered formats the bridge could not (or did not) decipher
-    // would still carry signature_cipher in the raw streaming data;
-    // 0 urls + 0 ciphers + a server-ABR URL below is SABR-only.
-    formatsWithSignatureCipher: [
-      ...(info.streamingData?.formats ?? []),
-      ...(info.streamingData?.adaptive_formats ?? [])
-    ].filter(f => f.signature_cipher).length,
-    dashManifestUrlLength: info.dashManifestUrl?.length ?? 0,
-    hlsManifestUrlLength: info.hlsManifestUrl?.length ?? 0,
-    // Without a PO token YouTube may answer SABR-only: adaptive
-    // formats with neither url nor signature_cipher, and only this
-    // server-ABR streaming URL (deciphered above via evalShim).
-    serverAbrStreamingUrlLength: info.streamingData?.server_abr_streaming_url?.length ?? 0
+    ...measureInfo(info)
   }
 })
 
@@ -250,6 +292,9 @@ await step('search', async () => {
 })
 
 if (flags.has('--po')) {
+  // Held only in this process, only to feed the step below; never
+  // printed, logged, or written anywhere.
+  let mintedToken = null
   await step('po-token-mint', async () => {
     const bg = await loadPackage('BGUTILS_PATH', 'bgutils-js', '/botguard')
     summary.library.bgutilsVersion = bg.version
@@ -332,12 +377,36 @@ if (flags.has('--po')) {
         initialAttestationData: parseLooseJSON(attestation),
         ytConfig: JSON.parse(ytConfig)
       })
+      mintedToken = token
       return { windowStub, tokenLength: token.length, validForSecs: poTokenValidForSecs() }
     } catch (error) {
       error.windowStub = windowStub
       throw error
     }
   })
+
+  if (mintedToken) {
+    // Feed the minted token back anonymously: session poToken (so
+    // Player.decipher can append pot= to non-SABR URLs) plus the
+    // per-call poToken (youtubei.js sends it as
+    // serviceIntegrityDimensions.poToken on the player request).
+    // Same measurement as extractor-with-player; whichever way
+    // YouTube answers, direct URLs or still SABR, is the result.
+    await step('extractor-with-po-token', async () => {
+      const extractor = await createExtractor({
+        library: youtubei.mod, withPlayer: true, evalShim, poToken: mintedToken
+      })
+      const info = await extractor.getBasicInfo(videoId, { poToken: mintedToken })
+      return {
+        evalShim: 'native-function',
+        evalCalls,
+        signatureTimestamp: extractor.getSignatureTimestamp() ?? null,
+        tokenLength: mintedToken.length,
+        ...measureInfo(info)
+      }
+    })
+    mintedToken = null
+  }
 }
 
 emit()

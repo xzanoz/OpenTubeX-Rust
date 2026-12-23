@@ -25,10 +25,13 @@
 //! the Electron shell's cast relay sends).
 //! There is no audio mux here, and a device that
 //! was not discovered is an error, never a pretend success.
-//! Chromecast and FCast discovery, the FCast socket, and the CASTv2
-//! codec live at the end of this file; a live Chromecast session
-//! still needs the TLS device-authentication transport documented
-//! there.
+//! Chromecast and FCast discovery, the FCast socket, the CASTv2
+//! codec, and the rustls Chromecast transport live at the end of
+//! this file. The transport runs the device-authentication
+//! challenge exchange, but the certificate-chain and signature
+//! verification behind it is the caller's gate (see
+//! `ChromecastConnection::connect`); it has not been tested
+//! against physical Chromecast hardware.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -1784,15 +1787,19 @@ fn decode_xml_text(text: &str) -> String {
 //
 // CASTv2 framing and the `CastMessage` protobuf are hand-rolled
 // below (field numbers from the cast_channel protocol the helper
-// uses), but there is deliberately no live Chromecast connection:
-// the transport is TLS to a self-signed device certificate plus a
-// device-authentication exchange (challenge signature checked
-// against pinned Google roots, audio-only certificates refused, see
-// `_scripts/go/cast-sender/auth.go`). The shell has no direct rustls
-// dependency, only ureq's, which cannot hand back a raw stream with
-// a custom verifier, and adding a crate is outside this file. Until
-// that lands, claiming a Chromecast session from here would be a
-// pretend success; the codec is ready for whoever wires the TLS.
+// uses). The live Chromecast transport is rustls to the device's
+// self-signed TLS certificate plus the device-authentication
+// challenge exchange, mirroring the helper: TLS itself cannot
+// authenticate the device, so `ChromecastConnection::connect`
+// captures the peer certificate and refuses to hand back a session
+// until the caller's authenticator has verified the challenge
+// response against it (certificate chain to the pinned Cast roots,
+// audio-only certificates refused, RSA signature over nonce plus
+// peer certificate, see `_scripts/go/cast-sender/auth.go`). That
+// verification is not ported yet, so no caller may pass an
+// accept-all authenticator and claim an authenticated session.
+// The transport is proven only against a local rustls server in
+// the unit tests, not against physical Chromecast hardware.
 
 /// Which receiver protocol a discovered device speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2344,9 +2351,667 @@ impl CastMessage {
     }
 }
 
+pub const CAST_NAMESPACE_DEVICEAUTH: &str = "urn:x-cast:com.google.cast.tp.deviceauth";
+
+/// One protobuf field value, enough to walk the device-auth
+/// messages without a protobuf crate.
+enum ProtoField<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+}
+
+fn proto_fields(body: &[u8]) -> Option<Vec<(u64, ProtoField<'_>)>> {
+    let mut fields = Vec::new();
+    let mut at = 0;
+    let read_varint = |at: &mut usize| -> Option<u64> {
+        let mut value: u64 = 0;
+        for shift in (0..64).step_by(7) {
+            let byte = *body.get(*at)?;
+            *at += 1;
+            value |= u64::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    };
+    while at < body.len() {
+        let tag = read_varint(&mut at)?;
+        let (field, wire) = (tag >> 3, tag & 7);
+        match wire {
+            0 => fields.push((field, ProtoField::Varint(read_varint(&mut at)?))),
+            1 => at += 8,
+            5 => at += 4,
+            2 => {
+                let len = read_varint(&mut at)? as usize;
+                let bytes = body.get(at..at.checked_add(len)?)?;
+                at += len;
+                fields.push((field, ProtoField::Bytes(bytes)));
+            }
+            _ => return None,
+        }
+        if at > body.len() {
+            return None;
+        }
+    }
+    Some(fields)
+}
+
+/// The receiver's device-authentication answer (OpenScreen
+/// `cast_channel.proto` `AuthResponse`, as `_scripts/go/cast-sender/
+/// auth.go` reads it). Parsing proves shape only; trust comes from
+/// verifying `signature` and the certificate chain, which is the
+/// authenticator's job in `ChromecastConnection::connect`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CastAuthResponse {
+    pub signature: Vec<u8>,
+    pub client_auth_certificate: Vec<u8>,
+    pub intermediate_certificates: Vec<Vec<u8>>,
+    pub signature_algorithm: Option<u32>,
+    /// Echoed challenge nonce; older receivers omit it and sign
+    /// only the TLS certificate.
+    pub sender_nonce: Vec<u8>,
+    pub hash_algorithm: Option<u32>,
+}
+
+impl CastAuthResponse {
+    /// Parses an `AuthMessage` payload. An `error` field is the
+    /// receiver declining authentication, as in the Go helper.
+    pub fn parse(payload: &[u8]) -> Result<Self, String> {
+        let fields = proto_fields(payload).ok_or("invalid Cast authentication reply")?;
+        let mut response = None;
+        for (field, value) in fields {
+            match (field, value) {
+                (2, ProtoField::Bytes(bytes)) => response = Some(bytes),
+                (3, ProtoField::Bytes(_)) => {
+                    return Err("Cast receiver did not authenticate".to_string())
+                }
+                _ => {}
+            }
+        }
+        let body = response.ok_or("Cast receiver did not authenticate")?;
+        let mut parsed = CastAuthResponse {
+            signature: Vec::new(),
+            client_auth_certificate: Vec::new(),
+            intermediate_certificates: Vec::new(),
+            signature_algorithm: None,
+            sender_nonce: Vec::new(),
+            hash_algorithm: None,
+        };
+        for (field, value) in proto_fields(body).ok_or("invalid Cast authentication reply")? {
+            match (field, value) {
+                (1, ProtoField::Bytes(bytes)) => parsed.signature = bytes.to_vec(),
+                (2, ProtoField::Bytes(bytes)) => parsed.client_auth_certificate = bytes.to_vec(),
+                (3, ProtoField::Bytes(bytes)) => {
+                    parsed.intermediate_certificates.push(bytes.to_vec())
+                }
+                (4, ProtoField::Varint(value)) => parsed.signature_algorithm = Some(value as u32),
+                (5, ProtoField::Bytes(bytes)) => parsed.sender_nonce = bytes.to_vec(),
+                (6, ProtoField::Varint(value)) => parsed.hash_algorithm = Some(value as u32),
+                _ => {}
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+/// The structural checks `verifyReceiver` makes before the
+/// cryptographic ones: a returned nonce must match the fresh
+/// challenge, and only the known signature/hash algorithms pass.
+fn validate_auth_response(response: &CastAuthResponse, nonce: &[u8]) -> Result<(), String> {
+    if response.signature.is_empty() || response.client_auth_certificate.is_empty() {
+        return Err("invalid Cast authentication challenge response".to_string());
+    }
+    if !response.sender_nonce.is_empty() && response.sender_nonce != nonce {
+        return Err("invalid Cast authentication challenge response".to_string());
+    }
+    if response.hash_algorithm.is_some_and(|hash| hash > 1)
+        || response
+            .signature_algorithm
+            .is_some_and(|algorithm| algorithm != 1)
+    {
+        return Err("invalid Cast authentication challenge response".to_string());
+    }
+    Ok(())
+}
+
+/// `AuthMessage{challenge{signature_algorithm: 1 (RSASSA_PKCS1v15),
+/// sender_nonce, hash_algorithm: 1 (SHA256)}}`, as the helper sends.
+fn cast_auth_challenge(nonce: &[u8]) -> Vec<u8> {
+    let mut challenge = Vec::new();
+    push_varint(&mut challenge, 1 << 3);
+    push_varint(&mut challenge, 1);
+    push_len_field(&mut challenge, 2, nonce);
+    push_varint(&mut challenge, 3 << 3);
+    push_varint(&mut challenge, 1);
+    let mut message = Vec::new();
+    push_len_field(&mut message, 1, &challenge);
+    message
+}
+
+/// Captures the device's self-signed TLS certificate instead of
+/// verifying it: Cast devices chain to no public root, so the
+/// certificate is authenticated afterwards by the device-auth
+/// signature over it, exactly like the Go helper's
+/// `InsecureSkipVerify` plus `authenticateReceiver`. Handshake
+/// signatures are still verified against the presented certificate,
+/// so the peer must hold its private key.
+#[derive(Debug)]
+struct CastCertCapture {
+    peer_certificate: Arc<Mutex<Option<Vec<u8>>>>,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for CastCertCapture {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        *self.peer_certificate.lock().unwrap() = Some(end_entity.as_ref().to_vec());
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+/// The device-authentication gate `ChromecastConnection::connect`
+/// requires: the parsed challenge response, the peer TLS
+/// certificate DER, and the fresh challenge nonce.
+pub type CastAuthenticator = dyn Fn(&CastAuthResponse, &[u8], &[u8]) -> Result<(), String>;
+
+/// A live Chromecast session over rustls: CASTv2 frames in both
+/// directions, heartbeat PINGs answered with PONGs as the Go
+/// helper's transport does. Session rules (CONNECT, receiver and
+/// media namespaces, request ids) stay with the caller.
+pub struct ChromecastConnection {
+    stream: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    buffer: Vec<u8>,
+    peer_certificate: Vec<u8>,
+}
+
+impl ChromecastConnection {
+    /// Connects to a discovered Chromecast, runs the TLS handshake
+    /// and the device-authentication challenge exchange, and only
+    /// then returns the session plus the local address that reaches
+    /// the receiver (which the media relay listens on).
+    ///
+    /// `authenticate` is the trust gate and must do what
+    /// `_scripts/go/cast-sender/auth.go` does before returning
+    /// `Ok`: check the peer TLS certificate's validity window,
+    /// verify `response.client_auth_certificate` (with its
+    /// intermediates) chains to the pinned Cast roots, refuse
+    /// audio-only certificates, and verify `response.signature`
+    /// over `nonce` (when echoed) followed by the peer certificate
+    /// DER. That verification is not ported yet; passing an
+    /// accept-all closure would let any LAN peer impersonate the
+    /// receiver, so there is deliberately no default.
+    pub fn connect(
+        device: &CastDevice,
+        authenticate: &CastAuthenticator,
+    ) -> Result<(Self, IpAddr), String> {
+        if device.kind != CastKind::Chromecast || device.port == 0 {
+            return Err("invalid Cast address".to_string());
+        }
+        // The helper's deadlines: 3 s to connect, 5 s per write and
+        // for the whole authentication exchange.
+        let target = SocketAddr::from((device.address, device.port));
+        let tcp = TcpStream::connect_timeout(&target, Duration::from_secs(3))
+            .map_err(|e| format!("Chromecast did not respond: {e}"))?;
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+        let local = tcp
+            .local_addr()
+            .map(|addr| addr.ip())
+            .map_err(|e| format!("Chromecast did not respond: {e}"))?;
+
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let peer_certificate = Arc::new(Mutex::new(None));
+        let verifier = CastCertCapture {
+            peer_certificate: peer_certificate.clone(),
+            algorithms: provider.signature_verification_algorithms,
+        };
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|e| format!("Chromecast TLS setup failed: {e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+        let server_name = rustls::pki_types::ServerName::from(IpAddr::V4(device.address));
+        let connection = rustls::ClientConnection::new(Arc::new(config), server_name)
+            .map_err(|e| format!("Chromecast TLS setup failed: {e}"))?;
+        let mut stream = rustls::StreamOwned::new(connection, tcp);
+        while stream.conn.is_handshaking() {
+            stream
+                .conn
+                .complete_io(&mut stream.sock)
+                .map_err(|e| format!("Chromecast TLS handshake failed: {e}"))?;
+        }
+        let peer_certificate = peer_certificate
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("Chromecast TLS handshake failed: no peer certificate")?;
+
+        let mut session = Self {
+            stream,
+            buffer: Vec::new(),
+            peer_certificate,
+        };
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| "OS random source unavailable".to_string())?;
+        session.send(&CastMessage {
+            source_id: "sender-0".to_string(),
+            destination_id: "receiver-0".to_string(),
+            namespace: CAST_NAMESPACE_DEVICEAUTH.to_string(),
+            payload_utf8: None,
+            payload_binary: Some(cast_auth_challenge(&nonce)),
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let response = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("Cast device authentication failed: timed out".to_string());
+            }
+            let message = session
+                .recv(remaining)?
+                .ok_or("Cast device authentication failed: timed out")?;
+            // Heartbeats are answered inside `recv`; they do not
+            // extend the authentication deadline.
+            if message.namespace == CAST_NAMESPACE_HEARTBEAT {
+                continue;
+            }
+            if message.namespace != CAST_NAMESPACE_DEVICEAUTH
+                || message.source_id != "receiver-0"
+                || message.destination_id != "sender-0"
+                || message.payload_binary.is_none()
+            {
+                return Err("invalid Cast authentication reply".to_string());
+            }
+            break CastAuthResponse::parse(message.payload_binary.as_deref().unwrap())?;
+        };
+        validate_auth_response(&response, &nonce)?;
+        authenticate(&response, &session.peer_certificate, &nonce)?;
+        Ok((session, local))
+    }
+
+    /// The device's TLS certificate DER the authenticator verified
+    /// the challenge signature against.
+    pub fn peer_certificate_der(&self) -> &[u8] {
+        &self.peer_certificate
+    }
+
+    /// Sends one framed message; the frame is written whole, as
+    /// receiver heartbeats arrive independently of sender commands.
+    pub fn send(&mut self, message: &CastMessage) -> Result<(), String> {
+        self.stream
+            .write_all(&message.encode_frame())
+            .and_then(|()| self.stream.flush())
+            .map_err(|_| "Chromecast disconnected".to_string())
+    }
+
+    /// Sends one JSON payload, the shape every session namespace
+    /// after device authentication uses.
+    pub fn send_json(
+        &mut self,
+        source_id: &str,
+        destination_id: &str,
+        namespace: &str,
+        payload: &serde_json::Value,
+    ) -> Result<(), String> {
+        self.send(&CastMessage {
+            source_id: source_id.to_string(),
+            destination_id: destination_id.to_string(),
+            namespace: namespace.to_string(),
+            payload_utf8: Some(payload.to_string()),
+            payload_binary: None,
+        })
+    }
+
+    /// The next message from the receiver, waiting up to `timeout`.
+    /// `Ok(None)` means the deadline passed with nothing complete;
+    /// a closed or malformed stream is an error. Heartbeat PINGs
+    /// are answered with a correctly addressed PONG before the
+    /// PING itself is returned, as the Go transport does.
+    pub fn recv(&mut self, timeout: Duration) -> Result<Option<CastMessage>, String> {
+        let deadline = Instant::now() + timeout;
+        let mut chunk = [0u8; 8192];
+        loop {
+            if let Some((message, used)) = CastMessage::decode_frame(&self.buffer)? {
+                self.buffer.drain(..used);
+                if message.is_heartbeat_ping() {
+                    self.send_json(
+                        &message.destination_id.clone(),
+                        &message.source_id.clone(),
+                        CAST_NAMESPACE_HEARTBEAT,
+                        &serde_json::json!({"type": "PONG"}),
+                    )?;
+                }
+                return Ok(Some(message));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let _ = self.stream.sock.set_read_timeout(Some(remaining));
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return Err("Chromecast disconnected".to_string()),
+                Ok(len) => self.buffer.extend_from_slice(&chunk[..len]),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Ok(None);
+                }
+                Err(_) => return Err("Chromecast disconnected".to_string()),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod cast_tests {
     use super::*;
+
+    // A throwaway self-signed EC certificate (CN=chromecast-test)
+    // and its PKCS#8 key, generated for these tests only, so the
+    // loopback server below presents the same shape a Chromecast
+    // does: a certificate chaining to no public root.
+    const TEST_CERT_HEX: &str = concat!(
+        "3082018b30820131a003020102021417875f45fa9fa999a50d945ad88f759721e8ff98300a06082a8648ce3d04030230",
+        "1a3118301606035504030c0f6368726f6d65636173742d746573743020170d3236313232333035353631315a180f3231",
+        "3236313132393035353631315a301a3118301606035504030c0f6368726f6d65636173742d746573743059301306072a",
+        "8648ce3d020106082a8648ce3d030107034200047be08de95ea2eb4339ca7a32d09213559914939008568ee503839be6",
+        "b4a1732f895d05e86341222854b624c9447e8b63556942468aed775155400fee2a887c4ea3533051301d0603551d0e04",
+        "1604145ebf59e79efd1ca0210a5230b89166c01bf4c90e301f0603551d230418301680145ebf59e79efd1ca0210a5230",
+        "b89166c01bf4c90e300f0603551d130101ff040530030101ff300a06082a8648ce3d040302034800304502203e60d37a",
+        "918973314606de8b854910b24527d6040deabafcb14b4312f57a53cb022100b72bec80d63d81b5444e2d8c6294095624",
+        "4a554f1a52f67758622278eaa6ee51",
+    );
+    const TEST_KEY_HEX: &str = concat!(
+        "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b02010104208c38a4911164682245ce0ff2",
+        "39c0c2cdd7e9155c420e1d36114b70684e5bac9fa144034200047be08de95ea2eb4339ca7a32d0921355991493900856",
+        "8ee503839be6b4a1732f895d05e86341222854b624c9447e8b63556942468aed775155400fee2a887c4ea353",
+    );
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn auth_response_payload(nonce: &[u8]) -> Vec<u8> {
+        let mut response = Vec::new();
+        push_len_field(&mut response, 1, b"test-signature");
+        push_len_field(&mut response, 2, b"device-certificate");
+        push_len_field(&mut response, 3, b"intermediate-certificate");
+        push_varint(&mut response, 4 << 3);
+        push_varint(&mut response, 1);
+        push_len_field(&mut response, 5, nonce);
+        push_varint(&mut response, 6 << 3);
+        push_varint(&mut response, 1);
+        let mut message = Vec::new();
+        push_len_field(&mut message, 2, &response);
+        message
+    }
+
+    #[test]
+    fn cast_auth_challenge_and_response_round_trip() {
+        let nonce = [7u8; 16];
+        let challenge = cast_auth_challenge(&nonce);
+        let fields = proto_fields(&challenge).unwrap();
+        assert_eq!(fields.len(), 1);
+        let ProtoField::Bytes(inner) = fields[0].1 else {
+            panic!("challenge is not length-delimited");
+        };
+        assert_eq!(fields[0].0, 1);
+        let inner = proto_fields(inner).unwrap();
+        assert!(matches!(inner[0], (1, ProtoField::Varint(1))));
+        assert!(matches!(inner[1], (2, ProtoField::Bytes(bytes)) if bytes == nonce));
+        assert!(matches!(inner[2], (3, ProtoField::Varint(1))));
+
+        let response = CastAuthResponse::parse(&auth_response_payload(&nonce)).unwrap();
+        assert_eq!(response.signature, b"test-signature");
+        assert_eq!(response.client_auth_certificate, b"device-certificate");
+        assert_eq!(
+            response.intermediate_certificates,
+            vec![b"intermediate-certificate".to_vec()]
+        );
+        assert_eq!(response.signature_algorithm, Some(1));
+        assert_eq!(response.sender_nonce, nonce);
+        assert_eq!(response.hash_algorithm, Some(1));
+        validate_auth_response(&response, &nonce).unwrap();
+
+        // A nonce that is not the fresh challenge, unknown
+        // algorithms, an error reply, and garbage are all refused.
+        assert!(validate_auth_response(&response, &[9u8; 16]).is_err());
+        let mut bad = response.clone();
+        bad.hash_algorithm = Some(2);
+        assert!(validate_auth_response(&bad, &nonce).is_err());
+        let mut declined = Vec::new();
+        push_len_field(&mut declined, 3, &[0x08, 0x01]);
+        assert!(CastAuthResponse::parse(&declined)
+            .unwrap_err()
+            .contains("did not authenticate"));
+        assert!(CastAuthResponse::parse(&[0x12, 0x05, b'a']).is_err());
+    }
+
+    /// A loopback receiver: rustls server with the self-signed
+    /// test certificate, answering the device-auth challenge and,
+    /// when `full_session`, one CONNECT plus a heartbeat PING whose
+    /// PONG it verifies.
+    fn spawn_cast_receiver(full_session: bool) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(hex_bytes(
+                    TEST_CERT_HEX,
+                ))],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(hex_bytes(TEST_KEY_HEX)),
+                ),
+            )
+            .unwrap();
+            let connection = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut stream = rustls::StreamOwned::new(connection, tcp);
+            let mut buffer: Vec<u8> = Vec::new();
+            let mut read_message = |stream: &mut rustls::StreamOwned<
+                rustls::ServerConnection,
+                TcpStream,
+            >|
+             -> CastMessage {
+                loop {
+                    if let Some((message, used)) = CastMessage::decode_frame(&buffer).unwrap() {
+                        buffer.drain(..used);
+                        return message;
+                    }
+                    let mut chunk = [0u8; 8192];
+                    let len = stream.read(&mut chunk).unwrap();
+                    assert!(len > 0, "sender closed the connection");
+                    buffer.extend_from_slice(&chunk[..len]);
+                }
+            };
+
+            // Device-auth challenge: binary, fresh 16-byte nonce,
+            // RSASSA_PKCS1v15 + SHA256 requested.
+            let challenge = read_message(&mut stream);
+            assert_eq!(challenge.namespace, CAST_NAMESPACE_DEVICEAUTH);
+            assert_eq!(challenge.source_id, "sender-0");
+            assert_eq!(challenge.destination_id, "receiver-0");
+            let payload = challenge.payload_binary.unwrap();
+            let fields = proto_fields(&payload).unwrap();
+            let ProtoField::Bytes(inner) = fields[0].1 else {
+                panic!("challenge is not length-delimited");
+            };
+            let nonce = proto_fields(inner)
+                .unwrap()
+                .into_iter()
+                .find_map(|(field, value)| match (field, value) {
+                    (2, ProtoField::Bytes(bytes)) => Some(bytes.to_vec()),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(nonce.len(), 16);
+            let reply = CastMessage {
+                source_id: "receiver-0".to_string(),
+                destination_id: "sender-0".to_string(),
+                namespace: CAST_NAMESPACE_DEVICEAUTH.to_string(),
+                payload_utf8: None,
+                payload_binary: Some(auth_response_payload(&nonce)),
+            };
+            stream.write_all(&reply.encode_frame()).unwrap();
+            stream.flush().unwrap();
+            if !full_session {
+                return;
+            }
+
+            let connect = read_message(&mut stream);
+            assert_eq!(connect.namespace, CAST_NAMESPACE_CONNECTION);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(connect.payload_utf8.as_deref().unwrap())
+                    .unwrap()["type"],
+                "CONNECT"
+            );
+            for message in [
+                CastMessage {
+                    source_id: "receiver-0".to_string(),
+                    destination_id: "sender-0".to_string(),
+                    namespace: CAST_NAMESPACE_RECEIVER.to_string(),
+                    payload_utf8: Some(r#"{"type":"RECEIVER_STATUS","requestId":1}"#.to_string()),
+                    payload_binary: None,
+                },
+                CastMessage {
+                    source_id: "receiver-0".to_string(),
+                    destination_id: "sender-0".to_string(),
+                    namespace: CAST_NAMESPACE_HEARTBEAT.to_string(),
+                    payload_utf8: Some(r#"{"type":"PING"}"#.to_string()),
+                    payload_binary: None,
+                },
+            ] {
+                stream.write_all(&message.encode_frame()).unwrap();
+            }
+            stream.flush().unwrap();
+
+            let pong = read_message(&mut stream);
+            assert_eq!(pong.namespace, CAST_NAMESPACE_HEARTBEAT);
+            assert_eq!(pong.source_id, "sender-0");
+            assert_eq!(pong.destination_id, "receiver-0");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(pong.payload_utf8.as_deref().unwrap())
+                    .unwrap()["type"],
+                "PONG"
+            );
+        });
+        (port, handle)
+    }
+
+    fn loopback_chromecast(port: u16) -> CastDevice {
+        CastDevice {
+            kind: CastKind::Chromecast,
+            id: "test".to_string(),
+            name: "Test TV".to_string(),
+            address: Ipv4Addr::LOCALHOST,
+            port,
+            model: None,
+        }
+    }
+
+    #[test]
+    fn chromecast_connection_speaks_castv2_over_rustls() {
+        let (port, receiver) = spawn_cast_receiver(true);
+        let (mut connection, local) = ChromecastConnection::connect(
+            &loopback_chromecast(port),
+            &|response, peer_certificate, nonce| {
+                // The gate sees exactly what a real authenticator
+                // needs: the captured peer certificate, the fresh
+                // nonce, and the signed response fields.
+                assert_eq!(peer_certificate, hex_bytes(TEST_CERT_HEX).as_slice());
+                assert_eq!(nonce.len(), 16);
+                assert_eq!(response.sender_nonce, nonce);
+                assert_eq!(response.signature, b"test-signature");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(local, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(
+            connection.peer_certificate_der(),
+            hex_bytes(TEST_CERT_HEX).as_slice()
+        );
+
+        connection
+            .send_json(
+                "sender-0",
+                "receiver-0",
+                CAST_NAMESPACE_CONNECTION,
+                &serde_json::json!({"type": "CONNECT"}),
+            )
+            .unwrap();
+        let status = connection.recv(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(status.namespace, CAST_NAMESPACE_RECEIVER);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(status.payload_utf8.as_deref().unwrap())
+                .unwrap()["type"],
+            "RECEIVER_STATUS"
+        );
+        // The PING is returned and its PONG already sent; the
+        // receiver thread asserts the PONG's addressing.
+        let ping = connection.recv(Duration::from_secs(5)).unwrap().unwrap();
+        assert!(ping.is_heartbeat_ping());
+        receiver.join().unwrap();
+    }
+
+    #[test]
+    fn chromecast_connection_refuses_when_authenticator_rejects() {
+        let (port, receiver) = spawn_cast_receiver(false);
+        let error = ChromecastConnection::connect(&loopback_chromecast(port), &|_, _, _| {
+            Err("untrusted Cast device certificate".to_string())
+        })
+        .err()
+        .unwrap();
+        assert_eq!(error, "untrusted Cast device certificate");
+        receiver.join().unwrap();
+
+        // An FCast device is not a Chromecast session.
+        let mut fcast = loopback_chromecast(port);
+        fcast.kind = CastKind::Fcast;
+        assert!(ChromecastConnection::connect(&fcast, &|_, _, _| Ok(())).is_err());
+    }
 
     fn dns_name(labels: &[&str]) -> Vec<u8> {
         let mut name = Vec::new();

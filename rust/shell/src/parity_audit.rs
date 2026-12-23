@@ -1,19 +1,20 @@
 //! Desktop-shell parity audit: Electron `src/main` versus this Tauri
-//! shell, at HEAD `9bebdd3`.
+//! shell, at HEAD `67ad864`.
 //!
 //! This module is documentation plus the pure decisions a wiring
-//! batch needs. It is deliberately not declared in `lib.rs` yet; the
-//! coordinator wires it together with the behavior it describes.
-//! Nothing here calls Tauri, the OS, or the network.
+//! batch needs. It is declared `pub mod parity_audit` in `lib.rs`
+//! but nothing calls it yet. Nothing here calls Tauri, the OS, or
+//! the network.
 //!
 //! Headline finding: the pure logic for most areas already exists in
 //! `opentubex-core` (deep links, keyboard shortcuts, the power-save
 //! blocker state machine, tab/session/menu helpers), but the shell
-//! uses none of it. `lib.rs` builds one window, registers no menu,
-//! tray, custom protocol, or deep-link handler, and its only
-//! launch-argument handling is the single-instance handoff, which
-//! forwards raw args to the renderer as a `second-instance` event.
-//! Parity work is therefore mostly shell wiring, not new logic.
+//! uses little of it. `lib.rs` builds one window, persists its
+//! geometry, wires the tray and system notifications (`tray.rs`),
+//! and forwards second-instance args raw to the renderer as a
+//! `second-instance` event. It registers no application menu,
+//! custom protocol, or deep-link handler. Parity work is therefore
+//! mostly shell wiring, not new logic.
 //!
 //! Tauri facts checked against Context7 (`/tauri-apps/tauri`,
 //! 2026-12-23): menus are built in `setup` (`MenuBuilder`,
@@ -35,6 +36,8 @@ use opentubex_core::keyboard_shortcuts::get_electron_accelerator;
 pub enum ParityStatus {
     /// Present and wired in the shell.
     Wired,
+    /// A working subset is wired; named Electron behavior is absent.
+    Partial,
     /// Pure logic exists in `opentubex-core`; the shell never calls it.
     CoreOnly,
     /// No equivalent in the shell or core wiring.
@@ -127,11 +130,30 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
         electron: "Tray icon/menu with hide-to-tray, dock and Windows \
                    thumbnail-toolbar media buttons (src/main/tray.js, \
                    dockMedia.js).",
-        shell_rust: "No tray icon, no hide-to-tray, no media buttons.",
-        status: ParityStatus::Missing,
-        next_step: "Tauri core has a tray API; wiring needs the \
-                    media-session state the renderer owns, so it \
-                    follows the tab/player wiring, not before.",
+        shell_rust: "Tray icon with tooltip, left-click toggle, and a \
+                     context menu (window submenu with Show/Hide and \
+                     Close, Show/Hide All Windows, Quit) wired in \
+                     tray.rs; labels are English only. No \
+                     hide-on-close/minimize preferences, selectable \
+                     icons, media items, dock, or thumbnail toolbar.",
+        status: ParityStatus::Partial,
+        next_step: "Read the tray preferences and locale from settings \
+                    and honor hide-on-close/minimize in the window \
+                    event handler; media/dock/thumbnail controls \
+                    need the media-session state the renderer owns, \
+                    so they follow the tab/player wiring.",
+    },
+    ParityItem {
+        area: "System notifications",
+        electron: "notifications.js shows system notifications with \
+                   title/body capped at 200/500 chars.",
+        shell_rust: "tauri-plugin-notification registered in lib.rs; \
+                     tray::notify applies the same caps and is called \
+                     when a download finishes.",
+        status: ParityStatus::Wired,
+        next_step: "Call notify from the other Electron notification \
+                    sites (subscription refresh, etc.) as those flows \
+                    land in the renderer.",
     },
     ParityItem {
         area: "Keyboard shortcuts (in-app)",
@@ -603,11 +625,20 @@ mod tests {
                 "missing audit area {area}"
             );
         }
-        // The honest headline: nothing audited is wired yet, and
-        // global shortcuts are absent in Electron too.
-        assert!(PARITY_AUDIT
-            .iter()
-            .all(|item| item.status != ParityStatus::Wired));
+        // The honest headline: notifications are wired, the tray is
+        // partial, and global shortcuts are absent in Electron too.
+        let status = |area: &str| {
+            PARITY_AUDIT
+                .iter()
+                .find(|item| item.area == area)
+                .unwrap_or_else(|| panic!("{area} audited"))
+                .status
+        };
+        assert_eq!(status("System notifications"), ParityStatus::Wired);
+        assert_eq!(
+            status("Tray, dock, and taskbar media controls"),
+            ParityStatus::Partial
+        );
         let global = PARITY_AUDIT
             .iter()
             .find(|item| item.area == "Global shortcuts")

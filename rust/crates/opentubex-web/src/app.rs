@@ -6,8 +6,18 @@
 //! playlists in `localStorage` (see [`crate::persist`]).
 //! Parameterized routes
 //! (search, channel, playlist, watch) fetch their document from
-//! the configured
-//! Invidious instance (`defaultInvidiousInstance` setting): through
+//! the backend [`crate::data::route_backend_plan`] picks: the
+//! local Innertube API for watch/search when the shell injected
+//! a session into the settings carrier, otherwise the configured
+//! Invidious instance (`defaultInvidiousInstance` setting),
+//! retrying once on the other backend only when
+//! `backendFallback` allows it (`requestWithFallback` in the
+//! JavaScript). Innertube goes out as a web `fetch` POST with
+//! credentials omitted, like `localApiFetch`'s web branch: a
+//! plain browser origin cannot read youtube.com answers without
+//! the browser extension (CORS), and the Tauri shell has no
+//! Innertube command yet, so that failure is named in the error
+//! instead of hidden. Invidious goes through
 //! the Tauri shell's allowlisted `invidious_get` command when
 //! running in Tauri (its allowlist covers search, channels,
 //! playlists, and videos), otherwise with web `fetch` against
@@ -68,9 +78,13 @@ use crate::data::{
     branding_response, dearrow_branding_request, segments_response, sponsor_segments_request,
 };
 use crate::data::{
-    channel_search_url, comments_next_page_url, continuation_from_document, invidious_instance,
-    merge_page_items, next_page_url, page_items, paged_route_url, parse_route, AppData, Route,
+    channel_search_url, comments_next_page_url, continuation_from_document,
+    innertube_context_from_settings, invidious_instance, merge_page_items, next_page_url,
+    page_items, paged_route_url, parse_route, route_backend_plan, AppData, Backend,
+    InnertubeContext, Route,
 };
+#[cfg(target_arch = "wasm32")]
+use crate::data::{innertube_document_for_route, innertube_request_for_route};
 use crate::screens::extra::{
     cast_protocols, channel_search_results_from_value, community_page_from_value, date_key,
     downloads_from_value, normalize_hashtag, normalize_timestamp_notes, select_dlna_source,
@@ -1194,8 +1208,12 @@ fn fetch_key_matches(cached_key: &str, base: &str) -> bool {
     }
 }
 
-fn route_cache_key(instance: &str, route: &Route) -> String {
-    format!("{instance}|{}", route.to_path())
+/// Cache base key for a route fetch: instance, backend plan,
+/// and path, so changing the instance, the backend preference,
+/// or the injected Innertube session refetches instead of
+/// serving the previous backend's document.
+fn route_cache_key(instance: &str, plan: &[Backend], route: &Route) -> String {
+    format!("{instance}|{plan:?}|{}", route.to_path())
 }
 
 fn comments_cache_key(instance: &str, video_id: &str) -> String {
@@ -1206,10 +1224,10 @@ fn comments_cache_key(instance: &str, video_id: &str) -> String {
 /// paginated entry is its comments (the video document itself has
 /// no next page), so it keys like [`comments_fetch`], not like
 /// the watch route fetch.
-fn load_more_cache_key(instance: &str, route: &Route) -> String {
+fn load_more_cache_key(instance: &str, plan: &[Backend], route: &Route) -> String {
     match route {
         Route::Watch { id } => comments_cache_key(instance, id),
-        _ => route_cache_key(instance, route),
+        _ => route_cache_key(instance, plan, route),
     }
 }
 
@@ -1219,23 +1237,31 @@ fn load_more_cache_key(instance: &str, route: &Route) -> String {
 /// (re-render, subscribe toggle, back navigation) never refetches.
 fn route_fetch(cache: RouteFetchCache, route: &Route, snapshot: &AppData) -> FetchState {
     let instance = invidious_instance(snapshot);
-    let base = route_cache_key(instance.as_deref().unwrap_or_default(), route);
+    let plan = route_backend_plan(snapshot, route);
+    let base = route_cache_key(instance.as_deref().unwrap_or_default(), &plan, route);
     if let Some((cached_key, state)) = cache.get() {
         if fetch_key_matches(&cached_key, &base) {
             return state;
         }
     }
     let key = stamped_fetch_key(&base);
-    let Some(instance) = instance else {
+    if instance.is_none() && !plan.contains(&Backend::Local) {
         let state = FetchState::Error(
             "No Invidious instance is configured. Set defaultInvidiousInstance in Settings."
                 .to_owned(),
         );
         cache.set(Some((key, state.clone())));
         return state;
-    };
+    }
     cache.set(Some((key.clone(), FetchState::Loading)));
-    start_route_fetch(key, route.clone(), instance, cache);
+    start_route_fetch(
+        key,
+        route.clone(),
+        instance,
+        plan,
+        innertube_context_from_settings(snapshot),
+        cache,
+    );
     FetchState::Loading
 }
 
@@ -1562,7 +1588,14 @@ fn fetch_api_url(instance: String, url: String, done: Box<dyn FnOnce(Result<Valu
 /// Runs the fetch and stores its outcome under `key`, unless the
 /// user has already moved to another route (its key wins).
 #[cfg(target_arch = "wasm32")]
-fn start_route_fetch(key: String, route: Route, instance: String, cache: RouteFetchCache) {
+fn start_route_fetch(
+    key: String,
+    route: Route,
+    instance: Option<String>,
+    plan: Vec<Backend>,
+    context: Option<InnertubeContext>,
+    cache: RouteFetchCache,
+) {
     let done_route = route.clone();
     let done: Box<dyn FnOnce(Result<Value, String>)> = Box::new(move |result| {
         if cache
@@ -1578,33 +1611,139 @@ fn start_route_fetch(key: String, route: Route, instance: String, cache: RouteFe
             )));
         }
     });
-    // In Tauri allowlisted routes go through the shell command;
-    // every route fetches the instance directly on the plain web.
-    let paths = invidious_shell_paths(&route);
-    if !paths.is_empty() {
-        if let Some(core) = tauri_core() {
-            tauri_invidious_all(
-                core,
-                instance,
-                paths,
+    attempt_route_fetch(route, instance, plan, context, promise::share(done));
+}
+
+/// One backend attempt from the plan, retrying once on the next
+/// backend when this one fails and the plan has one
+/// (`requestWithFallback`; the plan already encodes whether
+/// fallback is allowed). The last failure is the error shown,
+/// with the first backend's failure kept in front of it when
+/// both were tried.
+#[cfg(target_arch = "wasm32")]
+fn attempt_route_fetch(
+    route: Route,
+    instance: Option<String>,
+    mut plan: Vec<Backend>,
+    context: Option<InnertubeContext>,
+    done: promise::SharedDone<Result<Value, String>>,
+) {
+    if plan.is_empty() {
+        promise::finish(&done, Err("no data backend is available".to_owned()));
+        return;
+    }
+    let backend = plan.remove(0);
+    let retry: std::rc::Rc<dyn Fn(String)> = {
+        let route = route.clone();
+        let instance = instance.clone();
+        let plan = plan.clone();
+        let context = context.clone();
+        let done = done.clone();
+        std::rc::Rc::new(move |message: String| {
+            if plan.is_empty() {
+                promise::finish(&done, Err(message));
+            } else {
+                let done = done.clone();
+                attempt_route_fetch(
+                    route.clone(),
+                    instance.clone(),
+                    plan.clone(),
+                    context.clone(),
+                    promise::share(Box::new(move |result| {
+                        promise::finish(
+                            &done,
+                            result
+                                .map_err(|next| format!("{message} Fallback also failed: {next}")),
+                        );
+                    })),
+                );
+            }
+        })
+    };
+    match backend {
+        Backend::Local => {
+            let request = context
+                .as_ref()
+                .and_then(|context| innertube_request_for_route(context, &route));
+            let Some(request) = request else {
+                retry("the local API has no session for this route".to_owned());
+                return;
+            };
+            fetch_post_json(
+                request,
                 Box::new(move |result| {
-                    done(result.and_then(|docs| merge_route_documents(&route, docs)));
+                    match result.and_then(|raw| innertube_document_for_route(&route, &raw)) {
+                        Ok(doc) => promise::finish(&done, Ok(doc)),
+                        // A plain browser origin cannot read
+                        // youtube.com answers (CORS); the
+                        // JavaScript web build relies on the
+                        // browser extension for this, and the
+                        // Tauri shell has no Innertube command
+                        // yet. Name that instead of a bare
+                        // network error.
+                        Err(message) => retry(format!(
+                            "Local API (Innertube) failed: {message}. \
+                             On the web this needs the browser extension \
+                             that lets the page read YouTube responses."
+                        )),
+                    }
                 }),
             );
-            return;
+        }
+        Backend::Invidious => {
+            let Some(instance) = instance.clone() else {
+                retry(
+                    "No Invidious instance is configured. \
+                     Set defaultInvidiousInstance in Settings."
+                        .to_owned(),
+                );
+                return;
+            };
+            let retry = retry.clone();
+            let finish = Box::new(move |result: Result<Value, String>| match result {
+                Ok(doc) => promise::finish(&done, Ok(doc)),
+                Err(message) => retry(message),
+            });
+            // In Tauri allowlisted routes go through the shell
+            // command; every route fetches the instance directly
+            // on the plain web.
+            let paths = invidious_shell_paths(&route);
+            if !paths.is_empty() {
+                if let Some(core) = tauri_core() {
+                    let merge_route = route.clone();
+                    tauri_invidious_all(
+                        core,
+                        instance,
+                        paths,
+                        Box::new(move |result| {
+                            finish(
+                                result.and_then(|docs| merge_route_documents(&merge_route, docs)),
+                            );
+                        }),
+                    );
+                    return;
+                }
+            }
+            let urls = first_page_urls(&instance, &route);
+            fetch_urls(
+                urls,
+                Box::new(move |result| {
+                    finish(result.and_then(|docs| merge_route_documents(&route, docs)));
+                }),
+            );
         }
     }
-    let urls = first_page_urls(&instance, &route);
-    fetch_urls(
-        urls,
-        Box::new(move |result| {
-            done(result.and_then(|docs| merge_route_documents(&route, docs)));
-        }),
-    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn start_route_fetch(key: String, _route: Route, _instance: String, cache: RouteFetchCache) {
+fn start_route_fetch(
+    key: String,
+    _route: Route,
+    _instance: Option<String>,
+    _plan: Vec<Backend>,
+    _context: Option<InnertubeContext>,
+    cache: RouteFetchCache,
+) {
     cache.set(Some((
         key,
         FetchState::Error(
@@ -1620,8 +1759,8 @@ fn start_route_fetch(key: String, _route: Route, _instance: String, cache: Route
 /// The outcome folds back only while the cache still holds
 /// this route's page awaiting that same next page, so a late
 /// answer never lands on another route.
-fn load_more(cache: RouteFetchCache, route: Route, instance: String) {
-    let base = load_more_cache_key(&instance, &route);
+fn load_more(cache: RouteFetchCache, route: Route, instance: String, plan: Vec<Backend>) {
+    let base = load_more_cache_key(&instance, &plan, &route);
     let mut attempt = None;
     cache.update(|cached| {
         if let Some((cached_key, FetchState::Ready(page))) = cached {
@@ -1713,6 +1852,13 @@ fn load_more_view(
     let Some(instance) = invidious_instance(snapshot) else {
         return view! { <span></span> }.into_any();
     };
+    let plan = route_backend_plan(snapshot, &route);
+    // Search pages by Invidious page number here; a local-only
+    // plan has no next page to offer until the Innertube
+    // continuation is wired, so no button instead of a dead one.
+    if matches!(route, Route::Search { .. }) && !plan.contains(&Backend::Invidious) {
+        return view! { <span></span> }.into_any();
+    }
     let error = page.load_error.clone();
     let button = page.next.as_ref().map(|_| {
         let label = if page.loading_more {
@@ -1733,7 +1879,7 @@ fn load_more_view(
                 class="load-more"
                 disabled=loading
                 aria-busy=loading.then_some("true")
-                on:click=move |_| load_more(cache, route.clone(), instance.clone())
+                on:click=move |_| load_more(cache, route.clone(), instance.clone(), plan.clone())
             >
                 <svg
                     aria-hidden="true"
@@ -1967,6 +2113,115 @@ fn fetch_json_timeout(url: String, timeout_ms: u32, done: promise::Done) {
                     }
                 })
             }));
+        }),
+    );
+}
+
+/// POSTs one Innertube request spec as JSON and reads the JSON
+/// answer, credentials omitted like `localApiFetch`'s web branch
+/// (the browser extension only lets credential-free requests
+/// read YouTube's responses, and YouTube cookies stay out). A
+/// non-OK status still parses the body: Innertube reports its
+/// `{error}` there, which the document folder turns into the
+/// message. Without the extension a plain web origin is stopped
+/// by CORS before any of this, which the caller names.
+#[cfg(target_arch = "wasm32")]
+fn fetch_post_json(request: crate::data::InnertubeRequest, done: promise::Done) {
+    use leptos::web_sys::js_sys::{Object, Reflect};
+    use wasm_bindgen::JsValue;
+    let done = promise::share(done);
+    let fail = |done: &promise::SharedDone<Result<Value, String>>, message: String| {
+        promise::finish(done, Err(message));
+    };
+    let Some(window) = leptos::web_sys::window() else {
+        fail(&done, "no browser window".to_owned());
+        return;
+    };
+    let window: JsValue = window.into();
+    let headers = Object::new();
+    for (name, value) in &request.headers {
+        if Reflect::set(
+            &headers,
+            &JsValue::from_str(name),
+            &JsValue::from_str(value),
+        )
+        .is_err()
+        {
+            fail(&done, format!("could not set the {name} header"));
+            return;
+        }
+    }
+    let init = Object::new();
+    for (name, value) in [
+        ("method", JsValue::from_str("POST")),
+        ("headers", JsValue::from(headers)),
+        ("body", JsValue::from_str(&request.body.to_string())),
+        ("credentials", JsValue::from_str("omit")),
+    ] {
+        if Reflect::set(&init, &JsValue::from_str(name), &value).is_err() {
+            fail(&done, "could not build the fetch options".to_owned());
+            return;
+        }
+    }
+    let fetch_promise = match promise::call(
+        &window,
+        "fetch",
+        &[JsValue::from_str(&request.url), JsValue::from(init)],
+    ) {
+        Ok(promise) => promise,
+        Err(message) => {
+            fail(&done, message);
+            return;
+        }
+    };
+    let done_ok = done.clone();
+    promise::then(
+        &fetch_promise,
+        Box::new(move |response| {
+            let status = promise::get(&response, "status")
+                .and_then(|status| status.as_f64())
+                .unwrap_or(0.0) as i64;
+            match promise::call(&response, "json", &[]) {
+                Ok(body_promise) => {
+                    let done_body = done_ok.clone();
+                    promise::then(
+                        &body_promise,
+                        Box::new(move |body| {
+                            promise::finish(
+                                &done_body,
+                                promise::to_json(&body).and_then(|doc| {
+                                    if (200..300).contains(&status) || doc.get("error").is_some() {
+                                        Ok(doc)
+                                    } else {
+                                        Err(format!("Innertube answered HTTP {status}"))
+                                    }
+                                }),
+                            );
+                            JsValue::UNDEFINED
+                        }),
+                        Box::new(move |error| {
+                            promise::finish(
+                                &done_ok,
+                                Err(format!(
+                                    "HTTP {status} without a readable body: {}",
+                                    promise::error_text(&error)
+                                )),
+                            );
+                        }),
+                    );
+                }
+                Err(message) => promise::finish(&done_ok, Err(message)),
+            }
+            JsValue::UNDEFINED
+        }),
+        Box::new(move |error| {
+            promise::finish(
+                &done,
+                Err(format!(
+                    "Could not reach the server: {}",
+                    promise::error_text(&error)
+                )),
+            );
         }),
     );
 }
@@ -2662,6 +2917,8 @@ fn render_destination(
                                 None => FeedStatus::Ready,
                             };
                             let instance = invidious_instance(&snapshot);
+                            let plan = route_backend_plan(&snapshot, &route);
+                            let retry_plan = plan.clone();
                             let fetch_route = route.clone();
                             let retry_route = route.clone();
                             let retry_instance = instance.clone();
@@ -2675,12 +2932,22 @@ fn render_destination(
                                     })
                                     on_fetch_more=Callback::new(move |()| {
                                         if let Some(instance) = instance.clone() {
-                                            load_more(fetch_cache, fetch_route.clone(), instance);
+                                            load_more(
+                                                fetch_cache,
+                                                fetch_route.clone(),
+                                                instance,
+                                                plan.clone(),
+                                            );
                                         }
                                     })
                                     on_retry=Callback::new(move |()| {
                                         if let Some(instance) = retry_instance.clone() {
-                                            load_more(fetch_cache, retry_route.clone(), instance);
+                                            load_more(
+                                                fetch_cache,
+                                                retry_route.clone(),
+                                                instance,
+                                                retry_plan.clone(),
+                                            );
                                         }
                                     })
                                 />
@@ -3209,6 +3476,7 @@ fn render_destination(
                     .into_any(),
                     FetchState::Ready(page) => {
                         let instance = invidious_instance(&snapshot);
+                        let plan = route_backend_plan(&snapshot, &route);
                         let fetch_route = route.clone();
                         view! {
                             <div>
@@ -3228,7 +3496,12 @@ fn render_destination(
                                     }
                                     on_fetch_more=Callback::new(move |_tab: String| {
                                         if let Some(instance) = instance.clone() {
-                                            load_more(fetch_cache, fetch_route.clone(), instance);
+                                            load_more(
+                                                fetch_cache,
+                                                fetch_route.clone(),
+                                                instance,
+                                                plan.clone(),
+                                            );
                                         }
                                     })
                                 />
@@ -4146,6 +4419,7 @@ mod tests {
         // still belong to the same base for the no-refetch check.
         let base = route_cache_key(
             "https://inv.example",
+            &[Backend::Invidious],
             &Route::Search {
                 query: "x#5".into(),
             },
@@ -4156,24 +4430,35 @@ mod tests {
         assert!(fetch_key_matches(&first, &base));
         assert!(fetch_key_matches(&second, &base));
         // A different base never matches, digits in the query or not.
-        let other = route_cache_key("https://inv.example", &Route::Search { query: "x".into() });
+        let other = route_cache_key(
+            "https://inv.example",
+            &[Backend::Invidious],
+            &Route::Search { query: "x".into() },
+        );
         assert!(!fetch_key_matches(&first, &other));
         assert!(!fetch_key_matches(&stamped_fetch_key(&other), &base));
         // Comments Load more must look up the comments entry, not
         // the watch route entry, or the button pages nothing.
         let watch = Route::Watch { id: "v1".into() };
         assert_eq!(
-            load_more_cache_key("https://inv.example", &watch),
+            load_more_cache_key("https://inv.example", &[Backend::Local], &watch),
             comments_cache_key("https://inv.example", "v1")
         );
         assert_ne!(
-            load_more_cache_key("https://inv.example", &watch),
-            route_cache_key("https://inv.example", &watch)
+            load_more_cache_key("https://inv.example", &[Backend::Local], &watch),
+            route_cache_key("https://inv.example", &[Backend::Local], &watch)
         );
         let search = Route::Search { query: "q".into() };
         assert_eq!(
-            load_more_cache_key("https://inv.example", &search),
-            route_cache_key("https://inv.example", &search)
+            load_more_cache_key("https://inv.example", &[Backend::Invidious], &search),
+            route_cache_key("https://inv.example", &[Backend::Invidious], &search)
+        );
+        // A different backend plan is a different entry, so
+        // flipping the preference refetches instead of serving
+        // the other backend's document.
+        assert_ne!(
+            route_cache_key("https://inv.example", &[Backend::Local], &search),
+            route_cache_key("https://inv.example", &[Backend::Invidious], &search)
         );
     }
 }

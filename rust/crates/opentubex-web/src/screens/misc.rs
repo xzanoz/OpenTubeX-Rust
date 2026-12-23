@@ -1388,6 +1388,67 @@ impl PairingAction {
     }
 }
 
+/// Pairing progress the shell owns, like
+/// [`InvidiousInstancesState`]: Settings sets the pending
+/// variant when it fires `on_pairing` / `on_action`, the shell
+/// finishes the exchange and writes `Created`, `Paired`, or
+/// `Error` back into the same signal, and the Sync panel
+/// renders whatever it holds. Without a shell signal Settings
+/// keeps a local one, so pending and validation state still
+/// show; only the shell's result has nowhere to land.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PairingState {
+    #[default]
+    Idle,
+    Creating {
+        device_name: String,
+    },
+    /// Code the shell minted for the other device to enter.
+    Created {
+        code: String,
+    },
+    Using {
+        origin: String,
+    },
+    Paired {
+        origin: String,
+    },
+    Error(String),
+}
+
+impl PairingState {
+    /// Pending state for a request Settings is about to fire.
+    pub fn pending(action: &PairingAction) -> Self {
+        match action {
+            PairingAction::Create { device_name } => Self::Creating {
+                device_name: device_name.clone(),
+            },
+            PairingAction::Use { origin, .. } => Self::Using {
+                origin: origin.clone(),
+            },
+        }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Self::Creating { .. } | Self::Using { .. })
+    }
+
+    /// Status line for the Sync panel; `Created` also renders
+    /// its code separately, so the line only names the step.
+    pub fn status_text(&self) -> Option<String> {
+        match self {
+            Self::Idle => None,
+            Self::Creating { device_name } => {
+                Some(format!("Creating a pairing code for {device_name}…"))
+            }
+            Self::Created { .. } => Some("Enter this pairing code on the other device.".to_owned()),
+            Self::Using { origin } => Some(format!("Pairing with {origin}…")),
+            Self::Paired { origin } => Some(format!("Paired with {origin}.")),
+            Self::Error(message) => Some(message.clone()),
+        }
+    }
+}
+
 /// Unpadded base64url decoding, canonical spelling only.
 fn base64_url_decode(value: &str) -> Option<Vec<u8>> {
     if value.is_empty() || value.len() % 4 == 1 {
@@ -1841,6 +1902,13 @@ pub fn Settings(
     /// shell can re-apply the theme at once.
     #[prop(optional)]
     on_theme_change: Option<Callback<ThemeChange>>,
+    /// Last theme change Settings accepted, owned by the shell
+    /// so it can confirm or roll back what it applied; Settings
+    /// writes it on every accepted theme change (select or
+    /// import), before firing `on_theme_change`, and the
+    /// Appearance panel shows it. Local when not supplied.
+    #[prop(optional)]
+    applied_theme: Option<RwSignal<Option<ThemeChange>>>,
     /// Custom-theme editor requests from the Appearance panel.
     /// Falls back to `on_action` (`createCustomTheme` /
     /// `editCustomTheme`) when only that is wired.
@@ -1853,6 +1921,11 @@ pub fn Settings(
     /// is wired.
     #[prop(optional)]
     on_pairing: Option<Callback<PairingAction>>,
+    /// Pairing progress, owned by the shell: Settings writes
+    /// [`PairingState::pending`] when it fires a request, the
+    /// shell writes the outcome back. Local when not supplied.
+    #[prop(optional)]
+    pairing_state: Option<RwSignal<PairingState>>,
     /// Custom-control actions the web screen cannot finish alone:
     /// `createCustomTheme` / `editCustomTheme` (`{id}`),
     /// `createPairingCode` (`{deviceName}`) and `usePairingCode`
@@ -1870,6 +1943,8 @@ pub fn Settings(
     // picker below.
     let instances_state =
         invidious_instances.unwrap_or_else(|| RwSignal::new(InvidiousInstancesState::Idle));
+    let applied_theme = applied_theme.unwrap_or_else(|| RwSignal::new(None));
+    let pairing_state = pairing_state.unwrap_or_else(|| RwSignal::new(PairingState::Idle));
     let mut defs = defs;
     match defs
         .iter_mut()
@@ -1966,8 +2041,11 @@ pub fn Settings(
             if let Some(on_change) = on_change {
                 on_change.run((key, value));
             }
-            if let (Some(change), Some(on_theme_change)) = (change, on_theme_change) {
-                on_theme_change.run(change);
+            if let Some(change) = change {
+                applied_theme.set(Some(change.clone()));
+                if let Some(on_theme_change) = on_theme_change {
+                    on_theme_change.run(change);
+                }
             }
         }
         accepted
@@ -2411,6 +2489,19 @@ pub fn Settings(
                                         }
                                     })
                                 }}
+                                {move || {
+                                    applied_theme.get().map(|change| {
+                                        view! {
+                                            <p class="setting-status" role="status">
+                                                {format!(
+                                                    "Theme applied: {} = {}",
+                                                    change.key,
+                                                    change.value,
+                                                )}
+                                            </p>
+                                        }
+                                    })
+                                }}
                             </div>
                         }
                     });
@@ -2559,6 +2650,7 @@ pub fn Settings(
                                 </label>
                                 <button
                                     type="button"
+                                    prop:disabled=move || pairing_state.get().is_pending()
                                     on:click=move |_| {
                                         if on_pairing.is_none() && on_action.is_none() {
                                             set_pairing_status.set(
@@ -2582,6 +2674,8 @@ pub fn Settings(
                                         let request = PairingAction::Create {
                                             device_name: name,
                                         };
+                                        pairing_state.set(PairingState::pending(&request));
+                                        set_pairing_status.set(String::new());
                                         if let Some(on_pairing) = on_pairing {
                                             on_pairing.run(request);
                                         } else if let Some(action) = on_action {
@@ -2618,6 +2712,7 @@ pub fn Settings(
                                 </label>
                                 <button
                                     type="button"
+                                    prop:disabled=move || pairing_state.get().is_pending()
                                     on:click=move |_| {
                                         let code = pairing_code.get_untracked();
                                         match parse_pairing_code(&code) {
@@ -2644,15 +2739,14 @@ pub fn Settings(
                                                         invite: parsed.invite,
                                                         device_name: name,
                                                     };
+                                                    pairing_state
+                                                        .set(PairingState::pending(&request));
+                                                    set_pairing_status.set(String::new());
                                                     if let Some(on_pairing) = on_pairing {
                                                         on_pairing.run(request);
                                                     } else if let Some(action) = on_action {
                                                         action.run(request.action_payload());
                                                     }
-                                                    set_pairing_status.set(format!(
-                                                        "Pairing code for {} accepted.",
-                                                        parsed.origin
-                                                    ));
                                                 }
                                             }
                                             Err(message) => set_pairing_status.set(message),
@@ -2670,6 +2764,37 @@ pub fn Settings(
                                             <p class="setting-status" role="status">
                                                 {pairing_status.get()}
                                             </p>
+                                        }
+                                    })
+                                }}
+                                {move || {
+                                    let state = pairing_state.get();
+                                    let created_code = match &state {
+                                        PairingState::Created { code } => Some(code.clone()),
+                                        _ => None,
+                                    };
+                                    state.status_text().map(|text| {
+                                        view! {
+                                            <p
+                                                class="setting-status"
+                                                role="status"
+                                                aria-busy=state.is_pending().then_some("true")
+                                            >
+                                                {text}
+                                            </p>
+                                            {created_code.map(|code| {
+                                                view! {
+                                                    <textarea
+                                                        rows="3"
+                                                        readonly
+                                                        aria-label=tr(
+                                                            "Settings.Sync Settings.Pairing Code",
+                                                            "Pairing Code",
+                                                        )
+                                                        prop:value=code
+                                                    ></textarea>
+                                                }
+                                            })}
                                         }
                                     })
                                 }}
@@ -4174,6 +4299,66 @@ mod tests {
                 })
             )
         );
+    }
+
+    #[test]
+    fn pairing_state_tracks_pending_and_shell_outcome() {
+        assert_eq!(PairingState::default(), PairingState::Idle);
+        assert_eq!(PairingState::Idle.status_text(), None);
+        assert!(!PairingState::Idle.is_pending());
+
+        let creating = PairingState::pending(&PairingAction::Create {
+            device_name: "phone".to_owned(),
+        });
+        assert_eq!(
+            creating,
+            PairingState::Creating {
+                device_name: "phone".to_owned()
+            }
+        );
+        assert!(creating.is_pending());
+        assert_eq!(
+            creating.status_text().as_deref(),
+            Some("Creating a pairing code for phone…")
+        );
+
+        let using = PairingState::pending(&PairingAction::Use {
+            code: "opentubex-pairing-invite:abc".to_owned(),
+            origin: "https://sync.example.com".to_owned(),
+            invite: true,
+            device_name: "phone".to_owned(),
+        });
+        assert_eq!(
+            using,
+            PairingState::Using {
+                origin: "https://sync.example.com".to_owned()
+            }
+        );
+        assert!(using.is_pending());
+
+        // Shell outcomes are final: buttons re-enable and the
+        // panel names the result (Created renders its code too).
+        for (state, text) in [
+            (
+                PairingState::Created {
+                    code: "opentubex-pairing-invite:abc".to_owned(),
+                },
+                "Enter this pairing code on the other device.",
+            ),
+            (
+                PairingState::Paired {
+                    origin: "https://sync.example.com".to_owned(),
+                },
+                "Paired with https://sync.example.com.",
+            ),
+            (
+                PairingState::Error("Pairing failed.".to_owned()),
+                "Pairing failed.",
+            ),
+        ] {
+            assert!(!state.is_pending(), "{state:?}");
+            assert_eq!(state.status_text().as_deref(), Some(text));
+        }
     }
 
     #[test]

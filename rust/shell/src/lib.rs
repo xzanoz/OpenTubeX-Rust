@@ -37,6 +37,12 @@ struct AppState {
     cast_devices: Arc<Mutex<HashMap<String, DlnaDevice>>>,
     selected_cast_device: Arc<Mutex<Option<String>>>,
     active_cast: Arc<Mutex<Option<CastSlot>>>,
+    /// Menu zoom factor for the main window (1.0 = actual size).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    zoom: Mutex<f64>,
+    /// Labels for windows opened from the menu (`window-1`, ...).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    next_window_id: AtomicU64,
 }
 
 /// The one cast slot. `Starting` reserves it while the proxy starts
@@ -878,8 +884,8 @@ fn avtransport(device: &DlnaDevice, action: &str, fields: &[(&str, &str)]) -> Re
 //
 // - Window geometry (bounds + maximized, off-screen fallback when a
 //   monitor was disconnected) is persisted and restored below.
-//   Tab/session content stays renderer-owned; the shell restores
-//   geometry only, like the legacy app-wide `bounds` setting.
+//   The tab list is renderer-owned and persisted through the
+//   `tab_session_*` commands further down.
 // - Single instance with second-launch focus and argument handoff
 //   runs over a loopback socket below, so no plugin dependency is
 //   needed. The official `tauri-plugin-single-instance` (and
@@ -890,10 +896,8 @@ fn avtransport(device: &DlnaDevice, action: &str, fields: &[(&str, &str)]) -> Re
 //   notification needs `tauri-plugin-notification` in
 //   `Cargo.toml`; the Electron shell records finished downloads
 //   in its notification history instead of only toasting.
-// - Tray is not wired yet: it needs the `tray-icon` feature on the
-//   `tauri` dependency in `Cargo.toml` (menu Show/Hide/Quit,
-//   hide-on-close/minimize preferences from `tray.js`). Until
-//   then closing the window quits, matching the Electron default
+// - Tray (Show/Hide/Quit) is wired in `tray.rs`; closing the
+//   window still quits, matching the Electron default
 //   `hideToTrayOnClose = false`.
 
 /// Persisted main-window geometry, in physical pixels. The Electron
@@ -1218,6 +1222,310 @@ fn notify_download_finished(app: &tauri::AppHandle, job: &DownloadJob) {
     }
 }
 
+// Tab session restore and the application menu, audited against
+// `src/main/tabs/TabSessionStore.js` and `setMenu` in
+// `src/main/index.js` (see `parity_audit`):
+//
+// - Tabs live in the renderer (one webview, routes as tabs); the
+//   shell persists the renderer's tab list so a relaunch can
+//   restore it, like TabSessionStore. Incognito tabs are never
+//   written to disk. Startup behavior (load all / last active /
+//   landing page) stays a renderer decision on the loaded list.
+// - The menu is built from `parity_audit::menu_spec()` with the
+//   default shortcut accelerators. Window actions (minimize,
+//   close, fullscreen, zoom, new window, devtools in debug) run
+//   in the shell; tab/navigation actions are emitted as
+//   `app-menu` events with the item id for the renderer, which
+//   owns the tab strip. Labels are the English locale keys'
+//   last segment until the shell reads locale files.
+
+const MAX_SESSION_TABS: usize = 200;
+const MAX_CLOSED_TABS: usize = 50;
+
+/// One persisted tab, normalized, or `None` when the entry is not
+/// a restorable tab. Incognito tabs return `None`: they must not
+/// reach disk, matching the Electron session store.
+fn sanitize_session_tab(value: &Value) -> Option<Value> {
+    let object = value.as_object()?;
+    if object
+        .get("isIncognito")
+        .or_else(|| object.get("incognito"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let id = object.get("id")?.as_str()?;
+    let url = object.get("url")?.as_str()?;
+    if id.is_empty()
+        || id.len() > 128
+        || url.is_empty()
+        || url.len() > 4096
+        || url.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let title: String = object
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .chars()
+        .take(500)
+        .collect();
+    Some(serde_json::json!({
+        "id": id,
+        "url": url,
+        "title": title,
+        "isPinned": object.get("isPinned").and_then(Value::as_bool).unwrap_or(false),
+    }))
+}
+
+fn sanitize_session_tabs(value: Option<&Value>, cap: usize) -> Vec<Value> {
+    let mut tabs = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for entry in value.and_then(Value::as_array).into_iter().flatten() {
+        if tabs.len() >= cap {
+            break;
+        }
+        if let Some(tab) = sanitize_session_tab(entry) {
+            let id = tab["id"].as_str().unwrap_or_default().to_string();
+            if !seen.contains(&id) {
+                seen.push(id);
+                tabs.push(tab);
+            }
+        }
+    }
+    tabs
+}
+
+/// Normalizes a renderer tab session (`{tabs, activeTabId,
+/// closedTabs}`) for persistence or restore. `None` when no
+/// restorable tab remains; a stale `activeTabId` falls back to
+/// the first tab instead of pointing at a dropped incognito tab.
+fn sanitize_tab_session(value: &Value) -> Option<Value> {
+    let object = value.as_object()?;
+    let tabs = sanitize_session_tabs(object.get("tabs"), MAX_SESSION_TABS);
+    if tabs.is_empty() {
+        return None;
+    }
+    let active = object
+        .get("activeTabId")
+        .and_then(Value::as_str)
+        .filter(|id| tabs.iter().any(|tab| tab["id"].as_str() == Some(id)))
+        .unwrap_or_else(|| tabs[0]["id"].as_str().unwrap_or_default())
+        .to_string();
+    let closed = sanitize_session_tabs(object.get("closedTabs"), MAX_CLOSED_TABS);
+    Some(serde_json::json!({
+        "tabs": tabs,
+        "activeTabId": active,
+        "closedTabs": closed,
+    }))
+}
+
+fn tab_session_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("tab-session.json")
+}
+
+/// Saves the renderer's tab session for restore on relaunch.
+/// Returns whether a session was stored; a session with no
+/// restorable tab clears the saved one instead of keeping a
+/// stale list. The renderer calls this as tabs change.
+#[tauri::command]
+fn tab_session_save(state: tauri::State<'_, AppState>, session: Value) -> Result<bool, String> {
+    let path = tab_session_path(&state.data_dir);
+    match sanitize_tab_session(&session) {
+        Some(session) => {
+            // Write-then-rename, like window state: a crash
+            // mid-write keeps the previous session.
+            let tmp = state.data_dir.join("tab-session.json.tmp");
+            std::fs::write(&tmp, session.to_string()).map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+        None => {
+            let _ = std::fs::remove_file(&path);
+            Ok(false)
+        }
+    }
+}
+
+/// The saved tab session for startup restore, or `null` when
+/// none was saved or the file is corrupt. The renderer applies
+/// its startup-behavior setting to the returned list.
+#[tauri::command]
+fn tab_session_load(state: tauri::State<'_, AppState>) -> Option<Value> {
+    let text = std::fs::read_to_string(tab_session_path(&state.data_dir)).ok()?;
+    sanitize_tab_session(&serde_json::from_str(&text).ok()?)
+}
+
+/// Drops the saved tab session. Returns whether one existed.
+#[tauri::command]
+fn tab_session_clear(state: tauri::State<'_, AppState>) -> Result<bool, String> {
+    match std::fs::remove_file(tab_session_path(&state.data_dir)) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Menu label for a locale key: its last segment (`Home
+/// Page.Home` shows as `Home`), until the shell reads locales.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn menu_label(label_key: &str) -> &str {
+    label_key.rsplit('.').next().unwrap_or(label_key)
+}
+
+/// Zoom factor after a zoom menu action, clamped to the range
+/// the Electron menu allows; `None` for other menu ids.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn next_zoom(current: f64, menu_id: &str) -> Option<f64> {
+    let zoom = match menu_id {
+        "zoom-in" => current + 0.1,
+        "zoom-out" => current - 0.1,
+        "zoom-reset" => 1.0,
+        _ => return None,
+    };
+    Some(((zoom * 10.0).round() / 10.0).clamp(0.25, 3.0))
+}
+
+/// Builds the application menu from the audited Electron spec:
+/// File/Edit/View/Navigate/Tabs/Window, default accelerators,
+/// predefined Edit items and Quit so text editing and quitting
+/// keep native behavior on every platform.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn build_app_menu(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+    let handle = app.handle();
+    let defaults = opentubex_core::keyboard_shortcuts::default_keyboard_shortcuts();
+    let mut submenus = Vec::new();
+    for name in ["File", "Edit", "View", "Navigate", "Tabs", "Window"] {
+        let mut items: Vec<MenuItem> = Vec::new();
+        for spec in parity_audit::menu_spec()
+            .iter()
+            .filter(|spec| spec.submenu == name)
+        {
+            let accelerator = spec.shortcut_path.and_then(|path| {
+                let parts: Vec<&str> = path.split('.').collect();
+                defaults
+                    .get(&parts)
+                    .and_then(parity_audit::tauri_accelerator)
+            });
+            items.push(MenuItem::with_id(
+                handle,
+                spec.id,
+                menu_label(spec.label_key),
+                true,
+                accelerator.as_deref(),
+            )?);
+        }
+        let refs: Vec<&dyn tauri::menu::IsMenuItem<_>> =
+            items.iter().map(|item| item as _).collect();
+        let submenu = match name {
+            "File" => {
+                let separator = PredefinedMenuItem::separator(handle)?;
+                let quit = PredefinedMenuItem::quit(handle, None)?;
+                let mut all = refs;
+                all.push(&separator);
+                all.push(&quit);
+                Submenu::with_items(handle, name, true, &all)?
+            }
+            "Edit" => {
+                let undo = PredefinedMenuItem::undo(handle, None)?;
+                let redo = PredefinedMenuItem::redo(handle, None)?;
+                let separator = PredefinedMenuItem::separator(handle)?;
+                let cut = PredefinedMenuItem::cut(handle, None)?;
+                let copy = PredefinedMenuItem::copy(handle, None)?;
+                let paste = PredefinedMenuItem::paste(handle, None)?;
+                let select_all = PredefinedMenuItem::select_all(handle, None)?;
+                Submenu::with_items(
+                    handle,
+                    name,
+                    true,
+                    &[&undo, &redo, &separator, &cut, &copy, &paste, &select_all],
+                )?
+            }
+            _ => Submenu::with_items(handle, name, true, &refs)?,
+        };
+        submenus.push(submenu);
+    }
+    let refs: Vec<&dyn tauri::menu::IsMenuItem<_>> =
+        submenus.iter().map(|submenu| submenu as _).collect();
+    app.set_menu(Menu::with_items(handle, &refs)?)?;
+    Ok(())
+}
+
+/// Routes one application-menu click. Foreign ids (tray items,
+/// predefined items) are ignored; renderer-owned actions are
+/// emitted as `app-menu` with the item id.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn handle_menu_event(app: &tauri::AppHandle, id: &str) {
+    use tauri::{Emitter, Manager};
+    if !parity_audit::menu_spec().iter().any(|spec| spec.id == id) {
+        return;
+    }
+    let window = app.get_webview_window("main");
+    match id {
+        "new-window" => {
+            let state = app.state::<AppState>();
+            let label = format!(
+                "window-{}",
+                state.next_window_id.fetch_add(1, Ordering::Relaxed) + 1
+            );
+            let _ = tauri::WebviewWindowBuilder::new(
+                app,
+                label,
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .title("OpenTubeX")
+            .inner_size(1280.0, 800.0)
+            .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
+            .build();
+        }
+        "minimize" => {
+            if let Some(window) = window {
+                let _ = window.minimize();
+            }
+        }
+        "close-window" => {
+            if let Some(window) = window {
+                let _ = window.close();
+            }
+        }
+        "toggle-fullscreen" => {
+            if let Some(window) = window {
+                let fullscreen = window.is_fullscreen().unwrap_or(false);
+                let _ = window.set_fullscreen(!fullscreen);
+            }
+        }
+        "toggle-devtools" => {
+            #[cfg(debug_assertions)]
+            if let Some(window) = window {
+                if window.is_devtools_open() {
+                    window.close_devtools();
+                } else {
+                    window.open_devtools();
+                }
+            }
+            #[cfg(not(debug_assertions))]
+            let _ = window;
+        }
+        "zoom-in" | "zoom-out" | "zoom-reset" => {
+            let state = app.state::<AppState>();
+            if let Ok(mut zoom) = state.zoom.lock() {
+                if let Some(next) = next_zoom(*zoom, id) {
+                    *zoom = next;
+                    if let Some(window) = window {
+                        let _ = window.set_zoom(next);
+                    }
+                }
+            }
+        }
+        _ => {
+            let _ = app.emit("app-menu", id);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Filled in during setup: the data dir for window-state saves
@@ -1254,6 +1562,12 @@ pub fn run() {
     let last_window_save: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .on_menu_event(|app, event| {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            handle_menu_event(app, event.id().as_ref());
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let _ = (app, event);
+        })
         .on_window_event(move |_window, _event| {
             let _ = (&event_state_dir, &last_window_save);
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1298,7 +1612,13 @@ pub fn run() {
                 cast_devices: Arc::new(Mutex::new(HashMap::new())),
                 selected_cast_device: Arc::new(Mutex::new(None)),
                 active_cast: Arc::new(Mutex::new(None)),
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                zoom: Mutex::new(1.0),
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                next_window_id: AtomicU64::new(0),
             });
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            build_app_menu(app)?;
             tray::setup(app)?;
             Ok(())
         })
@@ -1317,9 +1637,14 @@ pub fn run() {
             cast_select_device,
             cast_start,
             cast_stop,
+            tab_session_save,
+            tab_session_load,
+            tab_session_clear,
             ytdlp::ytdlp_download_start,
             ytdlp::ytdlp_download_list,
-            ytdlp::ytdlp_download_cancel
+            ytdlp::ytdlp_download_cancel,
+            ytdlp::ytdlp_download_pause,
+            ytdlp::ytdlp_download_resume
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenTubeX shell");
@@ -1422,5 +1747,70 @@ mod tests {
         assert!(!should_notify_download("cancelled"));
         assert!(!should_notify_download("active"));
         assert!(!should_notify_download("paused"));
+    }
+
+    #[test]
+    fn tab_session_never_persists_incognito_or_corrupt_tabs() {
+        let session = sanitize_tab_session(&serde_json::json!({
+            "tabs": [
+                {"id": "a", "url": "/watch?v=1", "title": "One", "isPinned": true},
+                {"id": "b", "url": "/watch?v=2", "isIncognito": true},
+                {"id": "a", "url": "/duplicate"},
+                {"id": "", "url": "/no-id"},
+                {"id": "c", "url": ""},
+                {"id": "d", "url": "/ok"},
+                "not-a-tab"
+            ],
+            "activeTabId": "b",
+            "closedTabs": [
+                {"id": "x", "url": "/closed"},
+                {"id": "y", "url": "/secret", "incognito": true}
+            ]
+        }))
+        .expect("restorable session");
+        let ids: Vec<&str> = session["tabs"]
+            .as_array()
+            .expect("tabs")
+            .iter()
+            .filter_map(|tab| tab["id"].as_str())
+            .collect();
+        assert_eq!(ids, ["a", "d"]);
+        // Active pointed at the dropped incognito tab: first tab.
+        assert_eq!(session["activeTabId"], "a");
+        assert_eq!(session["tabs"][0]["isPinned"], true);
+        assert_eq!(session["closedTabs"].as_array().map(Vec::len), Some(1));
+        // Nothing restorable means no session, not an empty one.
+        assert_eq!(
+            sanitize_tab_session(&serde_json::json!({
+                "tabs": [{"id": "b", "url": "/x", "isIncognito": true}]
+            })),
+            None
+        );
+        assert_eq!(sanitize_tab_session(&serde_json::json!({})), None);
+        assert_eq!(sanitize_tab_session(&serde_json::json!([])), None);
+    }
+
+    #[test]
+    fn tab_session_caps_tab_counts() {
+        let tabs: Vec<Value> = (0..MAX_SESSION_TABS + 5)
+            .map(|n| serde_json::json!({"id": n.to_string(), "url": "/x"}))
+            .collect();
+        let session = sanitize_tab_session(&serde_json::json!({"tabs": tabs})).expect("session");
+        assert_eq!(
+            session["tabs"].as_array().map(Vec::len),
+            Some(MAX_SESSION_TABS)
+        );
+    }
+
+    #[test]
+    fn menu_labels_and_zoom_steps() {
+        assert_eq!(menu_label("Home Page.Home"), "Home");
+        assert_eq!(menu_label("New Tab"), "New Tab");
+        assert_eq!(next_zoom(1.0, "zoom-in"), Some(1.1));
+        assert_eq!(next_zoom(1.0, "zoom-out"), Some(0.9));
+        assert_eq!(next_zoom(2.0, "zoom-reset"), Some(1.0));
+        assert_eq!(next_zoom(3.0, "zoom-in"), Some(3.0));
+        assert_eq!(next_zoom(0.25, "zoom-out"), Some(0.25));
+        assert_eq!(next_zoom(1.0, "new-tab"), None);
     }
 }

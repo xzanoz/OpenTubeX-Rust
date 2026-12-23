@@ -2,17 +2,22 @@
 //! `src/main/ytDlpDownloads.js` plus the argument safety rules of
 //! `src/ytDlpArguments.js` that guard it.
 //!
-//! Caller boundary: resolving or installing the yt-dlp/FFmpeg
-//! binaries, settings, cookies, the download queue, and persisted
-//! records stay with the caller, which passes an already-resolved
-//! executable and destination folder in. This module validates the
-//! request, builds the argument vector, spawns the binary directly
-//! (never through a shell, so no argument is ever re-parsed), reads
-//! its progress lines, and can cancel the whole process tree.
+//! Caller boundary: installing the yt-dlp/FFmpeg binaries, settings,
+//! the download queue, and persisted records stay with the caller,
+//! which passes the binary source, cookie source, and destination
+//! folder in. This module resolves the executable (managed folder,
+//! custom path, or `PATH`), validates the request, builds the
+//! argument vector, spawns the binary directly (never through a
+//! shell, so no argument is ever re-parsed), reads its progress
+//! lines, and can pause, resume, and cancel the whole process tree.
 //!
-//! One download is one yt-dlp process for one video or one external
-//! media URL, like a single part of the source. Playlist splitting,
-//! pause/resume, and the temporary-folder dance are not ported here.
+//! A playlist download splits into parallel yt-dlp processes like
+//! the source (`splitDownloadArguments`): remote playlists give each
+//! process every Nth entry, local playlists consecutive videos. A
+//! cookie file is checked out per process and merged back on exit
+//! (`src/main/ytDlpCookieFile.js`), so parallel parts cannot discard
+//! each other's rotated cookies. The temporary-folder dance and the
+//! persisted queue are not ported here.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
@@ -36,12 +41,86 @@ const MAX_ACTIVE: usize = 4;
 /// The source keeps only the last stderr lines for the error text.
 const MAX_ERROR_LINES: usize = 5;
 
+/// Where yt-dlp gets signed-in cookies, as in
+/// `pushYtDlpPlaybackAuthenticationArguments`: a Netscape cookie
+/// file (`--cookies`) or a browser profile
+/// (`--cookies-from-browser BROWSER[:PROFILE]`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CookieSource {
+    File(PathBuf),
+    Browser {
+        browser: String,
+        profile: Option<String>,
+    },
+}
+
+impl CookieSource {
+    fn arguments(&self) -> Result<Vec<String>, String> {
+        match self {
+            CookieSource::File(path) => {
+                let path = path.to_string_lossy();
+                if path.trim().is_empty() || path.chars().any(char::is_control) {
+                    return Err("invalid-cookies".to_string());
+                }
+                Ok(vec!["--cookies".to_string(), path.into_owned()])
+            }
+            CookieSource::Browser { browser, profile } => {
+                // The source only accepts a plain browser name; the
+                // profile is a name or path the user picked.
+                if browser.is_empty()
+                    || !browser
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    return Err("invalid-cookies".to_string());
+                }
+                let profile = profile.as_deref().map(str::trim).unwrap_or("");
+                if profile.chars().any(char::is_control) {
+                    return Err("invalid-cookies".to_string());
+                }
+                Ok(vec![
+                    "--cookies-from-browser".to_string(),
+                    if profile.is_empty() {
+                        browser.clone()
+                    } else {
+                        format!("{browser}:{profile}")
+                    },
+                ])
+            }
+        }
+    }
+}
+
+/// Keeps local-playlist URLs comfortably below Windows' process
+/// command-line limit, as in the source.
+pub const MAX_LOCAL_PLAYLIST_VIDEOS: usize = 500;
+
+/// `PLAYLIST_ID_REGEX` from the source: `^[\w-]{10,128}$`.
+pub fn is_playlist_id(id: &str) -> bool {
+    (10..=128).contains(&id.len())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 /// A validated download request. `mode` is `video`, `audio`,
-/// `subtitles`, or `custom`, as in the source payload.
+/// `subtitles`, or `custom`, as in the source payload. Exactly one
+/// of `video_id`, `external_url`, a remote `playlist_id`, or a local
+/// playlist (`video_ids`) names the media.
 #[derive(Clone, Debug, Default)]
 pub struct DownloadRequest {
     pub video_id: Option<String>,
     pub external_url: Option<String>,
+    /// Remote playlist id; only with no `video_ids`, as in the source.
+    pub playlist_id: Option<String>,
+    /// Local playlist videos, in playlist order.
+    pub video_ids: Vec<String>,
+    /// Position of each `video_ids` entry; defaults to their order.
+    pub playlist_indexes: Vec<u32>,
+    /// Local playlist title, used as the destination folder name.
+    pub playlist_title: Option<String>,
+    /// Entry count of a remote playlist, limits parallel parts.
+    pub video_count: Option<u32>,
     pub mode: String,
     /// Maximum video resolution, e.g. `1080` (video mode).
     pub quality: Option<String>,
@@ -49,6 +128,17 @@ pub struct DownloadRequest {
     pub format: Option<String>,
     /// Already-split custom yt-dlp arguments; denied ones are refused.
     pub custom_args: Vec<String>,
+    pub cookies: Option<CookieSource>,
+}
+
+impl DownloadRequest {
+    fn is_remote_playlist(&self) -> bool {
+        self.playlist_id.as_deref().is_some_and(is_playlist_id) && self.video_ids.is_empty()
+    }
+
+    fn is_playlist(&self) -> bool {
+        self.is_remote_playlist() || !self.video_ids.is_empty()
+    }
 }
 
 // Options that run programs, load configs or inputs, replace yt-dlp,
@@ -137,6 +227,51 @@ pub fn is_denied_custom_argument(argument: &str) -> bool {
             .any(|denied| denied.starts_with(option))
 }
 
+/// Reads a local playlist entry's position from the `index`
+/// parameter of its URL, verbatim from the source.
+pub const LOCAL_PLAYLIST_INDEX_METADATA: &str =
+    "original_url:[?&]index=(?P<opentubex_playlist_index>[0-9]+)(?:&|$)";
+
+/// The destination folder for a local playlist: its title with the
+/// characters yt-dlp or the filesystem would reinterpret replaced,
+/// as in the source.
+fn local_playlist_folder(title: Option<&str>) -> String {
+    let mut folder: String = title
+        .unwrap_or("Playlist")
+        .chars()
+        .map(|c| {
+            if "<>:\"/\\|?*$".contains(c) || (c as u32) < 32 {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if folder.starts_with('~') {
+        folder.replace_range(..1, "_");
+    }
+    let folder = folder.trim_end_matches(['.', ' ']);
+    let folder: String = folder.chars().take(120).collect();
+    let folder = if folder.is_empty() {
+        "Playlist".to_string()
+    } else {
+        folder
+    };
+    // Windows device names cannot be a folder.
+    let stem = folder.split('.').next().unwrap_or_default().to_lowercase();
+    let reserved = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem[3..].chars().all(|c| ('1'..='9').contains(&c)));
+    // yt-dlp expands `%` fields in templates; the title is literal.
+    let folder = folder.replace('%', "%%");
+    if reserved {
+        format!("_{folder}")
+    } else {
+        folder
+    }
+}
+
 const VIDEO_FORMATS: &[&str] = &["mp4", "mkv", "webm"];
 const AUDIO_FORMATS: &[&str] = &["mp3", "m4a", "opus", "flac"];
 
@@ -163,15 +298,55 @@ pub fn build_download_args(
     {
         return Err("unsupported-custom-argument".to_string());
     }
-    let url = match (&request.video_id, &request.external_url) {
-        (Some(video_id), None) if is_video_id(video_id) => {
-            format!("https://www.youtube.com/watch?v={video_id}")
+    if request.video_ids.len() > MAX_LOCAL_PLAYLIST_VIDEOS {
+        return Err("too-many-videos".to_string());
+    }
+    if request.video_ids.iter().any(|id| !is_video_id(id)) {
+        return Err("invalid-video-ids".to_string());
+    }
+    if !request.playlist_indexes.is_empty()
+        && (request.playlist_indexes.len() != request.video_ids.len()
+            || request.playlist_indexes.contains(&0))
+    {
+        return Err("invalid-playlist-indexes".to_string());
+    }
+    let remote_playlist = request.is_remote_playlist();
+    let urls: Vec<String> = if let Some(external_url) = &request.external_url {
+        if request.video_id.is_some() || !request.video_ids.is_empty() || remote_playlist {
+            return Err("invalid-media-url".to_string());
         }
-        (None, Some(external_url)) if is_yt_dlp_media_url(Some(external_url)) => {
-            external_url.clone()
+        if !is_yt_dlp_media_url(Some(external_url)) {
+            return Err("invalid-media-url".to_string());
         }
-        (None, Some(_)) => return Err("invalid-media-url".to_string()),
-        _ => return Err("invalid-video-id".to_string()),
+        vec![external_url.clone()]
+    } else if remote_playlist {
+        vec![format!(
+            "https://www.youtube.com/playlist?list={}",
+            request.playlist_id.as_deref().unwrap_or_default()
+        )]
+    } else if !request.video_ids.is_empty() {
+        // The index in each URL is how the entry's playlist position
+        // reaches the file name (see the parse-metadata below).
+        request
+            .video_ids
+            .iter()
+            .enumerate()
+            .map(|(position, video_id)| {
+                let index = request
+                    .playlist_indexes
+                    .get(position)
+                    .copied()
+                    .unwrap_or(position as u32 + 1);
+                format!("https://www.youtube.com/watch?v={video_id}&index={index}")
+            })
+            .collect()
+    } else {
+        match &request.video_id {
+            Some(video_id) if is_video_id(video_id) => {
+                vec![format!("https://www.youtube.com/watch?v={video_id}")]
+            }
+            _ => return Err("invalid-video-id".to_string()),
+        }
     };
     let external = request.external_url.is_some();
     let subtitles_only = request.mode == "subtitles";
@@ -189,11 +364,13 @@ pub fn build_download_args(
         // `--print` turns on quiet mode, which hides the lines that
         // show what yt-dlp is doing before and after the transfer.
         "--no-quiet",
-        "--no-playlist",
     ]
     .iter()
     .map(|arg| arg.to_string())
     .collect();
+    if !remote_playlist {
+        args.push("--no-playlist".to_string());
+    }
     if !external {
         // Keeps returning formats up to 1080p while YouTube
         // rate-limits the default clients with HTTP 429.
@@ -204,9 +381,26 @@ pub fn build_download_args(
     // its value cannot take `--paths` as its value.
     args.push("--paths".to_string());
     args.push(download_dir.to_string_lossy().into_owned());
-    // Default template of the source, title cut to 200 bytes.
+    // Default template of the source, title cut to 200 bytes. A
+    // playlist lands in its own folder, entries numbered so equal
+    // titles cannot write the same file.
     args.push("--output".to_string());
-    args.push("%(title).200B [%(id)s].%(ext)s".to_string());
+    args.push(if remote_playlist {
+        "%(playlist_title)s/%(playlist_index)03d - %(title).200B [%(id)s].%(ext)s".to_string()
+    } else if !request.video_ids.is_empty() {
+        format!(
+            "{}/%(opentubex_playlist_index)03d - %(title).200B [%(id)s].%(ext)s",
+            local_playlist_folder(request.playlist_title.as_deref())
+        )
+    } else {
+        "%(title).200B [%(id)s].%(ext)s".to_string()
+    });
+    if !remote_playlist && !request.video_ids.is_empty() {
+        // yt-dlp's autonumber counts only videos that reach
+        // processing, so a failed entry would shift the numbers.
+        args.push("--parse-metadata".to_string());
+        args.push(LOCAL_PLAYLIST_INDEX_METADATA.to_string());
+    }
 
     match request.mode.as_str() {
         "video" => {
@@ -255,6 +449,12 @@ pub fn build_download_args(
         _ => {}
     }
     args.extend(request.custom_args.iter().cloned());
+    // After the custom arguments, like the source: the configured
+    // cookie source wins over one a custom argument picked. Custom
+    // `--cookies` itself is denied above.
+    if let Some(cookies) = &request.cookies {
+        args.extend(cookies.arguments()?);
+    }
     args.push("--no-simulate".to_string());
     // The finished file, as JSON so the path cannot add lines of its
     // own. Subtitles-only downloads never move a media file, so the
@@ -276,8 +476,429 @@ pub fn build_download_args(
          %(progress._speed_str)s\t%(progress._eta_str)s\t%(info.vcodec|)s\t%(info.acodec|)s"
             .to_string(),
     );
-    args.push(url);
+    args.extend(urls);
     Ok(args)
+}
+
+// Options that select, order, number, stop, or combine playlist
+// entries across the whole playlist, which separate processes each
+// handling some entries cannot share. Verbatim from the source.
+const PLAYLIST_ORDER_ARGS: &[&str] = &[
+    "--abort-on-error",
+    "--autonumber-start",
+    "--break-match-filters",
+    "--break-on-existing",
+    "--break-on-reject",
+    "--break-per-input",
+    "--lazy-playlist",
+    "--max-downloads",
+    "--no-ignore-errors",
+    "--playlist-end",
+    "--playlist-items",
+    "--playlist-random",
+    "--playlist-reverse",
+    "--playlist-start",
+    "--skip-playlist-after-errors",
+];
+
+fn matches_option(argument: &str, long_options: &[&str], short_options: &str) -> bool {
+    if let Some(short) = argument
+        .strip_prefix('-')
+        .filter(|rest| !rest.starts_with('-') && !rest.is_empty())
+    {
+        for option in short.chars() {
+            if short_options.contains(option) {
+                return true;
+            }
+            if SHORT_ARGS_WITH_VALUES.contains(option) {
+                return false;
+            }
+        }
+        return false;
+    }
+    let option = argument.split('=').next().unwrap_or(argument);
+    option.starts_with("--")
+        && option.len() > 2
+        && long_options.iter().any(|long| long.starts_with(option))
+}
+
+/// How many yt-dlp processes can download parts of a playlist at
+/// the same time, ported from `playlistDownloadPartLimit`.
+pub fn playlist_part_limit(request: &DownloadRequest, args: &[String]) -> usize {
+    if !request.is_playlist()
+        || args
+            .iter()
+            .any(|arg| matches_option(arg, PLAYLIST_ORDER_ARGS, "I"))
+    {
+        return 1;
+    }
+    // Concatenation needs every entry in one process.
+    if args.iter().enumerate().any(|(index, arg)| {
+        matches_option(arg, &["--concat-playlist"], "")
+            && arg
+                .split_once('=')
+                .map(|(_, value)| value)
+                .or_else(|| args.get(index + 1).map(String::as_str))
+                != Some("never")
+    }) {
+        return 1;
+    }
+    // Without an index in the file name, entries with the same title
+    // would write the same file. `%%` is a literal percent sign.
+    let template = args
+        .iter()
+        .rposition(|arg| arg == "--output")
+        .and_then(|index| args.get(index + 1))
+        .map(String::as_str)
+        .unwrap_or_default();
+    let unescaped = template.replace("%%", "\0");
+    if ![
+        "%(playlist_index)",
+        "%(autonumber)",
+        "%(opentubex_playlist_index)",
+    ]
+    .iter()
+    .any(|field| unescaped.contains(field))
+    {
+        return 1;
+    }
+    if !request.video_ids.is_empty() {
+        return request.video_ids.len();
+    }
+    // Without the count, extra processes could find no entry and
+    // still hold a slot.
+    request
+        .video_count
+        .filter(|count| *count > 0)
+        .map(|count| count as usize)
+        .unwrap_or(1)
+}
+
+/// Splits built arguments into up to `count` processes' argument
+/// vectors, ported from `splitDownloadArguments`: remote playlists
+/// give every process every Nth entry so entries keep their
+/// playlist index; local playlists give consecutive videos so their
+/// numbers keep playlist order.
+pub fn split_download_args(
+    request: &DownloadRequest,
+    args: &[String],
+    count: usize,
+) -> Vec<Vec<String>> {
+    let url_count = request.video_ids.len().max(1);
+    let (shared, urls) = args.split_at(args.len().saturating_sub(url_count));
+    let parts = count.min(playlist_part_limit(request, args));
+    if parts <= 1 {
+        return vec![args.to_vec()];
+    }
+    (0..parts)
+        .map(|index| {
+            let mut part = shared.to_vec();
+            if request.video_ids.is_empty() {
+                part.push("--playlist-items".to_string());
+                part.push(format!("{}::{}", index + 1, parts));
+                part.extend(urls.iter().cloned());
+            } else {
+                let start = index * urls.len() / parts;
+                let end = (index + 1) * urls.len() / parts;
+                part.push("--autonumber-start".to_string());
+                part.push((start + 1).to_string());
+                part.extend(urls[start..end].iter().cloned());
+            }
+            part
+        })
+        .collect()
+}
+
+/// Which yt-dlp/FFmpeg installation a download uses, as in
+/// `resolveExecutable`: the app-managed copy or the system one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BinarySource {
+    System,
+    Managed,
+}
+
+/// The managed copy of a binary inside the app's `yt-dlp` folder.
+pub fn managed_binary_path(managed_dir: &Path, binary_name: &str) -> PathBuf {
+    if cfg!(windows) {
+        managed_dir.join(format!("{binary_name}.exe"))
+    } else {
+        managed_dir.join(binary_name)
+    }
+}
+
+/// Resolves a binary like `resolveExecutable`: managed always wins;
+/// system uses the custom path when set, else the bare name for
+/// `PATH` lookup at spawn.
+pub fn resolve_binary(
+    source: BinarySource,
+    custom_path: Option<&str>,
+    binary_name: &str,
+    managed_dir: &Path,
+) -> PathBuf {
+    match source {
+        BinarySource::Managed => managed_binary_path(managed_dir, binary_name),
+        BinarySource::System => match custom_path.map(str::trim).filter(|path| !path.is_empty()) {
+            Some(path) => PathBuf::from(path),
+            None => PathBuf::from(binary_name),
+        },
+    }
+}
+
+/// FFprobe beside the resolved FFmpeg, as in
+/// `resolveFfprobeExecutable`: they share one source setting
+/// because yt-dlp accepts a single `--ffmpeg-location`.
+pub fn resolve_ffprobe(
+    source: BinarySource,
+    custom_ffmpeg_path: Option<&str>,
+    managed_dir: &Path,
+) -> PathBuf {
+    if source == BinarySource::Managed {
+        return managed_binary_path(managed_dir, "ffprobe");
+    }
+    let ffmpeg = resolve_binary(source, custom_ffmpeg_path, "ffmpeg", managed_dir);
+    match ffmpeg.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        Some(dir) => dir.join(if cfg!(windows) {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        }),
+        None => PathBuf::from("ffprobe"),
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Finds a bare binary name on `PATH`, like `execFile` does: the
+/// exact name and, on Windows, `.com`/`.exe` (no `PATHEXT`).
+pub fn find_on_path(binary_name: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if binary_name.contains('/') || binary_name.contains('\\') {
+        let path = PathBuf::from(binary_name);
+        return is_executable_file(&path).then_some(path);
+    }
+    let extensions: &[&str] = if cfg!(windows) {
+        &["", ".com", ".exe"]
+    } else {
+        &[""]
+    };
+    std::env::split_paths(path_var?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .flat_map(|dir| {
+            extensions
+                .iter()
+                .map(move |extension| dir.join(format!("{binary_name}{extension}")))
+        })
+        .find(|candidate| is_executable_file(candidate))
+}
+
+/// The `--version` a binary reports, or `None` when it does not
+/// run. PyInstaller builds extract on first launch, so the source
+/// allows a minute.
+pub fn binary_version(executable: &Path) -> Option<String> {
+    let mut child = spawn(executable, &["--version".to_string()]).ok()?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+    let mut output = String::new();
+    use std::io::Read;
+    child.stdout.take()?.read_to_string(&mut output).ok()?;
+    let version = output.trim().to_string();
+    (!version.is_empty()).then_some(version)
+}
+
+const COOKIE_HEADER: &str = "# Netscape HTTP Cookie File";
+
+/// Cookies of a Netscape file keyed like yt-dlp's jar, with the
+/// state yt-dlp keeps when it saves, from `parseCookies`.
+fn parse_cookies(text: &str) -> Vec<(String, String, String)> {
+    let mut cookies: Vec<(String, String, String)> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with('#') && !line.starts_with("#HttpOnly_") {
+            continue;
+        }
+        let fields: Vec<&str> = line
+            .strip_prefix("#HttpOnly_")
+            .unwrap_or(line)
+            .split('\t')
+            .collect();
+        if fields.len() != 7 {
+            continue;
+        }
+        let key = format!("{}\t{}\t{}", fields[0], fields[2], fields[5]);
+        let expires = fields[4].parse::<f64>().map(|v| v as i64).unwrap_or(0);
+        let state = format!("{}\t{expires}\t{}", fields[3], fields[6]);
+        match cookies.iter_mut().find(|(existing, _, _)| *existing == key) {
+            Some(slot) => {
+                slot.1 = line.to_string();
+                slot.2 = state;
+            }
+            None => cookies.push((key, line.to_string(), state)),
+        }
+    }
+    cookies
+}
+
+/// Applies the cookies one yt-dlp process added or changed to the
+/// current file, keeping those other processes changed meanwhile.
+/// `None` when nothing changed or the save looks truncated; no
+/// merge removes cookies. Ported from `mergeYtDlpCookies`.
+pub fn merge_cookies(base: &str, result: &str, current: &str) -> Option<String> {
+    if !result.starts_with(COOKIE_HEADER) || !result.ends_with('\n') {
+        return None;
+    }
+    let before = parse_cookies(base);
+    let mut merged = parse_cookies(current);
+    let mut changed = false;
+    for (key, line, state) in parse_cookies(result) {
+        let unchanged = |cookies: &[(String, String, String)]| {
+            cookies
+                .iter()
+                .find(|(existing, _, _)| *existing == key)
+                .is_some_and(|(_, _, existing)| *existing == state)
+        };
+        if unchanged(&before) || unchanged(&merged) {
+            continue;
+        }
+        match merged.iter_mut().find(|(existing, _, _)| *existing == key) {
+            Some(slot) => {
+                slot.1 = line;
+                slot.2 = state;
+            }
+            None => merged.push((key, line, state)),
+        }
+        changed = true;
+    }
+    changed.then(|| {
+        let mut text = format!("{COOKIE_HEADER}\n");
+        for (_, line, _) in &merged {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text
+    })
+}
+
+/// A private copy of the shared cookie file for one process;
+/// `release` merges its changes back. yt-dlp rewrites `--cookies`
+/// on exit, so processes sharing one could read a partial write and
+/// the last to exit would discard rotated cookies.
+pub struct CookieCheckout {
+    shared: PathBuf,
+    base: String,
+    directory: PathBuf,
+    copy: PathBuf,
+    released: bool,
+}
+
+impl CookieCheckout {
+    /// Rewrites the last `--cookies` value in `args` to a private
+    /// copy. `None` (args untouched) when there is no cookie file,
+    /// it cannot be read (yt-dlp reports that), or the copy cannot
+    /// be made (the shared file is used as before).
+    pub fn checkout(args: &mut [String]) -> Option<Self> {
+        let index = args.iter().rposition(|arg| arg == "--cookies")?;
+        let shared = PathBuf::from(args.get(index + 1)?);
+        let base = std::fs::read_to_string(&shared).ok()?;
+        let directory = std::env::temp_dir().join(format!(
+            "opentubex-cookies-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        let copy = directory.join("cookies.txt");
+        let made = std::fs::create_dir(&directory).and_then(|_| {
+            std::fs::write(&copy, &base)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        });
+        if made.is_err() {
+            let _ = std::fs::remove_dir_all(&directory);
+            return None;
+        }
+        args[index + 1] = copy.to_string_lossy().into_owned();
+        Some(Self {
+            shared,
+            base,
+            directory,
+            copy,
+            released: false,
+        })
+    }
+
+    pub fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let merged = std::fs::read_to_string(&self.copy)
+            .ok()
+            .zip(std::fs::read_to_string(&self.shared).ok())
+            .and_then(|(result, current)| merge_cookies(&self.base, &result, &current));
+        if let Some(merged) = merged {
+            let _ = replace_file(&self.shared, &merged);
+        }
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+impl Drop for CookieCheckout {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Replaces a file with a complete temporary one beside it, so a
+/// failed write keeps the previous cookies.
+fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+    let target = std::fs::canonicalize(path)?;
+    let temporary = target.with_file_name(format!(
+        ".{}.{}.tmp",
+        target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        random_token()
+    ));
+    let written = (|| {
+        std::fs::write(&temporary, text)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&temporary, &target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
 }
 
 /// One parsed progress report, from either the progress template or
@@ -331,9 +952,17 @@ pub fn parse_finished_file(line: &str, line_token: &str) -> Option<String> {
 /// the signal. Windows has no process groups, so `taskkill /T`
 /// walks the tree, as in `src/main/processTree.js`.
 pub fn cancel_command(pid: u32, force: bool) -> (String, Vec<String>) {
+    signal_command(pid, if force { "KILL" } else { "TERM" })
+}
+
+/// The command that sends one signal to a download's process
+/// group: `TERM`/`KILL` to cancel, `STOP`/`CONT` to pause and
+/// resume, as `signalProcessTree` does in the source. Windows has
+/// no `STOP`, so pause there only marks the download `pausing`.
+pub fn signal_command(pid: u32, signal: &str) -> (String, Vec<String>) {
     #[cfg(windows)]
     {
-        let _ = force;
+        let _ = signal;
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
         (
             format!("{root}\\System32\\taskkill.exe"),
@@ -349,23 +978,28 @@ pub fn cancel_command(pid: u32, force: bool) -> (String, Vec<String>) {
     {
         (
             "kill".to_string(),
-            vec![
-                if force { "-KILL" } else { "-TERM" }.to_string(),
-                "--".to_string(),
-                format!("-{pid}"),
-            ],
+            vec![format!("-{signal}"), "--".to_string(), format!("-{pid}")],
         )
     }
 }
 
-fn signal_tree(pid: u32, force: bool) {
-    let (command, args) = cancel_command(pid, force);
-    let _ = Command::new(command)
+fn signal_tree(pid: u32, force: bool) -> bool {
+    signal_tree_named(pid, if force { "KILL" } else { "TERM" })
+}
+
+fn signal_tree_named(pid: u32, signal: &str) -> bool {
+    #[cfg(windows)]
+    if signal == "STOP" || signal == "CONT" {
+        return false;
+    }
+    let (command, args) = signal_command(pid, signal);
+    Command::new(command)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// One running or finished yt-dlp download. The worker thread
@@ -373,13 +1007,17 @@ fn signal_tree(pid: u32, force: bool) {
 pub struct Job {
     id: u64,
     status: Mutex<String>,
+    /// Status to return to on resume, as `entry.resumeStatus`.
+    resume_status: Mutex<String>,
     percent: Mutex<f64>,
     speed: Mutex<Option<String>>,
     eta: Mutex<Option<String>>,
-    destination: Mutex<Option<String>>,
+    destinations: Mutex<Vec<String>>,
     error: Mutex<Option<String>>,
-    pid: Mutex<Option<u32>>,
+    /// One pid per running part; a playlist runs several processes.
+    pids: Mutex<Vec<u32>>,
     cancel: AtomicBool,
+    paused: AtomicBool,
 }
 
 impl Job {
@@ -387,30 +1025,42 @@ impl Job {
         Self {
             id,
             status: Mutex::new("downloading".to_string()),
+            resume_status: Mutex::new("downloading".to_string()),
             percent: Mutex::new(0.0),
             speed: Mutex::new(None),
             eta: Mutex::new(None),
-            destination: Mutex::new(None),
+            destinations: Mutex::new(Vec::new()),
             error: Mutex::new(None),
-            pid: Mutex::new(None),
+            pids: Mutex::new(Vec::new()),
             cancel: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
         }
     }
 
     fn is_active(&self) -> bool {
-        self.status
-            .lock()
-            .is_ok_and(|status| *status == "downloading" || *status == "processing")
+        self.status.lock().is_ok_and(|status| {
+            matches!(
+                status.as_str(),
+                "downloading" | "processing" | "pausing" | "paused"
+            )
+        })
     }
 
     pub fn snapshot(&self) -> Value {
+        let destinations = self
+            .destinations
+            .lock()
+            .map(|d| d.clone())
+            .unwrap_or_default();
         serde_json::json!({
             "id": self.id,
             "status": self.status.lock().map(|s| s.clone()).unwrap_or_default(),
+            "paused": self.paused.load(Ordering::Relaxed),
             "percent": self.percent.lock().map(|p| *p).unwrap_or_default(),
             "speed": self.speed.lock().ok().and_then(|s| s.clone()),
             "eta": self.eta.lock().ok().and_then(|e| e.clone()),
-            "destination": self.destination.lock().ok().and_then(|d| d.clone()),
+            "destination": destinations.last(),
+            "destinations": destinations,
             "error": self.error.lock().ok().and_then(|e| e.clone()),
         })
     }
@@ -419,6 +1069,34 @@ impl Job {
         if let Ok(mut slot) = self.status.lock() {
             *slot = status.to_string();
         }
+    }
+
+    fn status(&self) -> String {
+        self.status
+            .lock()
+            .map(|status| status.clone())
+            .unwrap_or_default()
+    }
+
+    fn signal_parts(&self, signal: &str) -> bool {
+        let pids = self.pids.lock().map(|p| p.clone()).unwrap_or_default();
+        let mut signalled = Vec::new();
+        let mut failed = pids.is_empty();
+        for pid in pids {
+            if signal_tree_named(pid, signal) {
+                signalled.push(pid);
+            } else {
+                failed = true;
+            }
+        }
+        // A pause stops every part or none, so continue the parts
+        // it stopped, as in `signalDownload`.
+        if failed && signal == "STOP" {
+            for pid in signalled {
+                signal_tree_named(pid, "CONT");
+            }
+        }
+        !failed
     }
 }
 
@@ -506,23 +1184,107 @@ fn read_lines(
     });
 }
 
-/// Runs one download to completion on the calling thread, updating
-/// the job and notifying on visible changes. Split from the Tauri
-/// commands so tests can drive it with a stand-in executable.
-fn run(job: &Job, executable: &Path, args: &[String], line_token: &str, notify: &Notify) {
-    let mut child = match spawn(executable, args) {
-        Ok(child) => child,
-        Err(error) => {
+/// Runs one download (one or more playlist parts) to completion
+/// on the calling thread, updating the job and notifying on
+/// visible changes. Split from the Tauri commands so tests can
+/// drive it with a stand-in executable.
+fn run(
+    job: &Arc<Job>,
+    executable: &Path,
+    parts: &[Vec<String>],
+    line_token: &str,
+    notify: &Notify,
+) {
+    let percents = Arc::new(Mutex::new(vec![0.0_f64; parts.len()]));
+    let results: Vec<(bool, Vec<String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = parts
+            .iter()
+            .enumerate()
+            .map(|(index, args)| {
+                let percents = Arc::clone(&percents);
+                scope.spawn(move || {
+                    run_part(job, executable, args, line_token, notify, index, &percents)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or((false, Vec::new())))
+            .collect()
+    });
+    job.paused.store(false, Ordering::Relaxed);
+    if job.cancel.load(Ordering::Relaxed) {
+        job.set_status("cancelled");
+    } else if results.iter().all(|(success, _)| *success) {
+        if let Ok(mut slot) = job.percent.lock() {
+            *slot = 100.0;
+        }
+        job.set_status("completed");
+    } else {
+        let error_lines: Vec<String> = results
+            .iter()
+            .flat_map(|(_, lines)| lines.iter().cloned())
+            .collect();
+        let downloaded = job
+            .destinations
+            .lock()
+            .map(|destinations| !destinations.is_empty())
+            .unwrap_or(false);
+        // yt-dlp skips playlist entries it cannot download, such as
+        // members-only ones; the source still completes the download
+        // and keeps the errors as its message.
+        if parts.len() > 1 && downloaded {
             if let Ok(mut slot) = job.error.lock() {
-                *slot = Some(format!("could not start yt-dlp: {error}"));
+                *slot = (!error_lines.is_empty()).then(|| error_lines.join("\n"));
+            }
+            job.set_status("completed");
+        } else {
+            if let Ok(mut slot) = job.error.lock() {
+                *slot = Some(if error_lines.is_empty() {
+                    "yt-dlp stopped unexpectedly".to_string()
+                } else {
+                    error_lines.join("\n")
+                });
             }
             job.set_status("failed");
-            notify(job.snapshot());
-            return;
+        }
+    }
+    notify(job.snapshot());
+}
+
+/// One yt-dlp process of a download. Returns whether it succeeded
+/// and its last stderr lines.
+fn run_part(
+    job: &Job,
+    executable: &Path,
+    args: &[String],
+    line_token: &str,
+    notify: &Notify,
+    part: usize,
+    percents: &Mutex<Vec<f64>>,
+) -> (bool, Vec<String>) {
+    // Each part gets a private cookie-file copy, merged back below.
+    let mut args = args.to_vec();
+    let mut cookies = CookieCheckout::checkout(&mut args);
+    let mut child = match spawn(executable, &args) {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(cookies) = &mut cookies {
+                cookies.release();
+            }
+            return (false, vec![format!("could not start yt-dlp: {error}")]);
         }
     };
-    if let Ok(mut slot) = job.pid.lock() {
-        *slot = Some(child.id());
+    if let Ok(mut slot) = job.pids.lock() {
+        slot.push(child.id());
+    }
+    // A pause or cancel that landed before the pid was known.
+    if job.paused.load(Ordering::Relaxed) {
+        signal_tree_named(child.id(), "STOP");
+    }
+    if job.cancel.load(Ordering::Relaxed) {
+        signal_tree_named(child.id(), "CONT");
+        signal_tree(child.id(), false);
     }
     let (sender, receiver) = std::sync::mpsc::channel::<Line>();
     if let Some(stdout) = child.stdout.take() {
@@ -543,16 +1305,29 @@ fn run(job: &Job, executable: &Path, args: &[String], line_token: &str, notify: 
         // server text can reach stderr, as the source notes.
         if stdout {
             if let Some(path) = parse_finished_file(&text, line_token) {
-                if let Ok(mut slot) = job.destination.lock() {
-                    *slot = Some(path);
+                if let Ok(mut slot) = job.destinations.lock() {
+                    if !slot.contains(&path) {
+                        slot.push(path);
+                    }
                 }
                 notify(job.snapshot());
                 return;
             }
         }
         if let Some(progress) = parse_progress_line(&text) {
+            // The job percent is the mean of its parts, so a split
+            // playlist does not jump between entries.
+            let percent = percents
+                .lock()
+                .map(|mut parts| {
+                    if let Some(slot) = parts.get_mut(part) {
+                        *slot = progress.percent;
+                    }
+                    parts.iter().sum::<f64>() / parts.len().max(1) as f64
+                })
+                .unwrap_or(progress.percent);
             if let Ok(mut slot) = job.percent.lock() {
-                *slot = progress.percent;
+                *slot = percent;
             }
             if let Ok(mut slot) = job.speed.lock() {
                 *slot = progress.speed;
@@ -562,15 +1337,16 @@ fn run(job: &Job, executable: &Path, args: &[String], line_token: &str, notify: 
             }
             // Progress lines arrive many times a second; the
             // renderer only needs whole-percent steps.
-            if (progress.percent - last_notified_percent).abs() >= 1.0 || progress.percent >= 100.0
-            {
-                last_notified_percent = progress.percent;
+            if (percent - last_notified_percent).abs() >= 1.0 || percent >= 100.0 {
+                last_notified_percent = percent;
                 notify(job.snapshot());
             }
             return;
         }
         if is_postprocessing_start(&text) {
-            job.set_status("processing");
+            if !job.paused.load(Ordering::Relaxed) && job.status() != "pausing" {
+                job.set_status("processing");
+            }
             notify(job.snapshot());
             return;
         }
@@ -596,8 +1372,8 @@ fn run(job: &Job, executable: &Path, args: &[String], line_token: &str, notify: 
         if job.cancel.load(Ordering::Relaxed) {
             match cancel_deadline {
                 None => {
-                    // The cancel command signals first; this covers a
-                    // cancel that landed before the pid was known.
+                    // A stopped process cannot act on TERM.
+                    signal_tree_named(child.id(), "CONT");
                     signal_tree(child.id(), false);
                     cancel_deadline = Some(Instant::now() + CANCEL_GRACE);
                 }
@@ -615,28 +1391,20 @@ fn run(job: &Job, executable: &Path, args: &[String], line_token: &str, notify: 
     while let Ok(line) = receiver.recv_timeout(Duration::from_millis(100)) {
         handle(line, job);
     }
-
-    if job.cancel.load(Ordering::Relaxed) {
-        job.set_status("cancelled");
-    } else if exit.is_some_and(|status| status.success()) {
-        if let Ok(mut slot) = job.percent.lock() {
-            *slot = 100.0;
-        }
-        job.set_status("completed");
-    } else {
-        if let Ok(mut slot) = job.error.lock() {
-            *slot = Some(if error_lines.is_empty() {
-                match exit.and_then(|status| status.code()) {
-                    Some(code) => format!("yt-dlp exited with code {code}"),
-                    None => "yt-dlp stopped unexpectedly".to_string(),
-                }
-            } else {
-                error_lines.join("\n")
-            });
-        }
-        job.set_status("failed");
+    if let Ok(mut slot) = job.pids.lock() {
+        slot.retain(|pid| *pid != child.id());
     }
-    notify(job.snapshot());
+    if let Some(cookies) = &mut cookies {
+        cookies.release();
+    }
+    let success = exit.is_some_and(|status| status.success());
+    if !success && error_lines.is_empty() && !job.cancel.load(Ordering::Relaxed) {
+        error_lines.push(match exit.and_then(|status| status.code()) {
+            Some(code) => format!("yt-dlp exited with code {code}"),
+            None => "yt-dlp stopped unexpectedly".to_string(),
+        });
+    }
+    (success, error_lines)
 }
 
 /// Validates and starts one download on a worker thread. Returns
@@ -655,6 +1423,9 @@ pub fn start_download(
     }
     let line_token = random_token();
     let args = build_download_args(request, download_dir, &line_token)?;
+    // A playlist takes the free slots for parallel parts, like the
+    // source; one download still counts as one active job.
+    let parts = split_download_args(request, &args, MAX_ACTIVE);
     let registry = registry();
     let job = Arc::new(Job::new(
         registry.next_id.fetch_add(1, Ordering::Relaxed) + 1,
@@ -682,7 +1453,7 @@ pub fn start_download(
     }
     let snapshot = job.snapshot();
     let executable: PathBuf = executable.to_path_buf();
-    std::thread::spawn(move || run(&job, &executable, &args, &line_token, &notify));
+    std::thread::spawn(move || run(&job, &executable, &parts, &line_token, &notify));
     Ok(snapshot)
 }
 
@@ -702,30 +1473,82 @@ pub fn list_downloads() -> Vec<Value> {
 /// Asks an active download to stop: flags it and signals its whole
 /// process tree now; the worker force-kills after the grace period.
 /// Returns whether a running download was found.
-pub fn cancel_download(id: u64) -> bool {
-    let registry = registry();
-    let job = registry
+fn find_job(id: u64) -> Option<Arc<Job>> {
+    registry()
         .jobs
         .lock()
         .ok()
-        .and_then(|jobs| jobs.get(&id).cloned());
-    match job {
+        .and_then(|jobs| jobs.get(&id).cloned())
+}
+
+pub fn cancel_download(id: u64) -> bool {
+    match find_job(id) {
         Some(job) if job.is_active() => {
             job.cancel.store(true, Ordering::Relaxed);
-            if let Ok(pid) = job.pid.lock() {
-                if let Some(pid) = *pid {
-                    signal_tree(pid, false);
-                }
-            }
+            // A stopped process cannot act on TERM.
+            job.signal_parts("CONT");
+            job.paused.store(false, Ordering::Relaxed);
+            job.signal_parts("TERM");
             true
         }
         _ => false,
     }
 }
 
+/// Pauses an active download: `SIGSTOP` to every part's process
+/// tree, all or none, as in the source. Windows has no `SIGSTOP`,
+/// so there the download is marked `pausing` and runs to its end
+/// while the queue stays paused. Returns whether it paused.
+pub fn pause_download(id: u64) -> bool {
+    let Some(job) = find_job(id) else {
+        return false;
+    };
+    let status = job.status();
+    if !matches!(status.as_str(), "downloading" | "processing")
+        || job.cancel.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+    if let Ok(mut slot) = job.resume_status.lock() {
+        *slot = status;
+    }
+    if !cfg!(windows) && job.signal_parts("STOP") {
+        job.paused.store(true, Ordering::Relaxed);
+        job.set_status("paused");
+    } else {
+        job.set_status("pausing");
+    }
+    true
+}
+
+/// Resumes a paused download with `SIGCONT`, or clears a Windows
+/// `pausing` mark. Returns whether it resumed.
+pub fn resume_download(id: u64) -> bool {
+    let Some(job) = find_job(id) else {
+        return false;
+    };
+    match job.status().as_str() {
+        "paused" => {
+            job.signal_parts("CONT");
+            job.paused.store(false, Ordering::Relaxed);
+        }
+        "pausing" => {}
+        _ => return false,
+    }
+    let resume = job
+        .resume_status
+        .lock()
+        .map(|status| status.clone())
+        .unwrap_or_else(|_| "downloading".to_string());
+    job.set_status(&resume);
+    true
+}
+
 /// Starts a yt-dlp download into the user's Downloads folder.
-/// `executable` is the caller-resolved yt-dlp path (managed or
-/// custom); without it, `yt-dlp` from `PATH` is used. Progress is
+/// `binary_source` is `managed` (the app-data `yt-dlp` folder) or
+/// `system` (the custom `executable` path, else `yt-dlp` on
+/// `PATH`). Cookies come from `cookies_file` or
+/// `cookies_browser`/`cookies_browser_profile`. Progress is
 /// emitted as `yt-dlp-download` events and listed by
 /// `ytdlp_download_list`.
 #[tauri::command]
@@ -733,36 +1556,79 @@ pub fn cancel_download(id: u64) -> bool {
 pub fn ytdlp_download_start(
     app: tauri::AppHandle,
     executable: Option<String>,
+    binary_source: Option<String>,
     video_id: Option<String>,
     external_url: Option<String>,
+    playlist_id: Option<String>,
+    video_ids: Option<Vec<String>>,
+    playlist_indexes: Option<Vec<u32>>,
+    playlist_title: Option<String>,
+    video_count: Option<u32>,
     mode: String,
     quality: Option<String>,
     format: Option<String>,
     custom_args: Option<Vec<String>>,
+    cookies_file: Option<String>,
+    cookies_browser: Option<String>,
+    cookies_browser_profile: Option<String>,
 ) -> Result<Value, String> {
     use tauri::{Emitter, Manager};
     let dir = app
         .path()
         .download_dir()
         .map_err(|e| format!("cannot find the Downloads folder: {e}"))?;
+    let managed_dir = app
+        .path()
+        .app_data_dir()
+        .map(|dir| dir.join("yt-dlp"))
+        .unwrap_or_default();
+    let source = if binary_source.as_deref() == Some("managed") {
+        BinarySource::Managed
+    } else {
+        BinarySource::System
+    };
+    let resolved = resolve_binary(source, executable.as_deref(), "yt-dlp", &managed_dir);
+    // A bare name is looked up on PATH now, so a missing binary
+    // fails with its name instead of a spawn error later.
+    let resolved = if resolved
+        .parent()
+        .is_none_or(|dir| dir.as_os_str().is_empty())
+    {
+        find_on_path(
+            &resolved.to_string_lossy(),
+            std::env::var_os("PATH").as_deref(),
+        )
+        .unwrap_or(resolved)
+    } else {
+        resolved
+    };
+    let cookies = match (cookies_file, cookies_browser) {
+        (Some(file), _) if !file.trim().is_empty() => Some(CookieSource::File(PathBuf::from(file))),
+        (_, Some(browser)) if !browser.trim().is_empty() => Some(CookieSource::Browser {
+            browser,
+            profile: cookies_browser_profile,
+        }),
+        _ => None,
+    };
     let request = DownloadRequest {
         video_id,
         external_url,
+        playlist_id,
+        video_ids: video_ids.unwrap_or_default(),
+        playlist_indexes: playlist_indexes.unwrap_or_default(),
+        playlist_title,
+        video_count,
         mode,
         quality,
         format,
         custom_args: custom_args.unwrap_or_default(),
+        cookies,
     };
     let notify_app = app.clone();
     let notify: Notify = Arc::new(move |snapshot| {
         let _ = notify_app.emit("yt-dlp-download", snapshot);
     });
-    start_download(
-        Path::new(executable.as_deref().unwrap_or("yt-dlp")),
-        &dir,
-        &request,
-        notify,
-    )
+    start_download(&resolved, &dir, &request, notify)
 }
 
 /// Snapshots of remembered yt-dlp downloads, oldest first.
@@ -776,6 +1642,18 @@ pub fn ytdlp_download_list() -> Vec<Value> {
 #[tauri::command]
 pub fn ytdlp_download_cancel(id: u64) -> bool {
     cancel_download(id)
+}
+
+/// Pauses a running yt-dlp download. Returns whether it paused.
+#[tauri::command]
+pub fn ytdlp_download_pause(id: u64) -> bool {
+    pause_download(id)
+}
+
+/// Resumes a paused yt-dlp download. Returns whether it resumed.
+#[tauri::command]
+pub fn ytdlp_download_resume(id: u64) -> bool {
+    resume_download(id)
 }
 
 #[cfg(test)]
@@ -982,9 +1860,15 @@ mod tests {
 
     #[test]
     fn missing_binary_fails_the_job() {
-        let job = Job::new(1);
+        let job = Arc::new(Job::new(1));
         let notify: Notify = Arc::new(|_| {});
-        run(&job, Path::new("/nonexistent/yt-dlp"), &[], "tok", &notify);
+        run(
+            &job,
+            Path::new("/nonexistent/yt-dlp"),
+            &[Vec::new()],
+            "tok",
+            &notify,
+        );
         let snapshot = job.snapshot();
         assert_eq!(snapshot["status"], "failed");
         assert!(snapshot["error"]
@@ -1016,7 +1900,7 @@ mod tests {
         let notify: Notify = Arc::new(|_| {});
         let script_path = script.clone();
         let thread = std::thread::spawn(move || {
-            run(&worker, &script_path, &[], "tok", &notify);
+            run(&worker, &script_path, &[Vec::new()], "tok", &notify);
         });
         // Wait for the progress line and the pid, then cancel like
         // the command does: flag plus tree signal.
@@ -1030,10 +1914,418 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         job.cancel.store(true, Ordering::Relaxed);
-        let pid = job.pid.lock().unwrap().expect("pid");
-        signal_tree(pid, false);
+        assert!(job.signal_parts("TERM"));
         thread.join().unwrap();
         assert_eq!(job.snapshot()["status"], "cancelled");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    fn playlist_request() -> DownloadRequest {
+        DownloadRequest {
+            video_id: None,
+            playlist_id: Some("PLabcdefghij1234567890".to_string()),
+            video_count: Some(12),
+            ..video_request()
+        }
+    }
+
+    #[test]
+    fn remote_playlist_args_and_split() {
+        let request = playlist_request();
+        let args = build_download_args(&request, Path::new("/dl"), "t").unwrap();
+        assert!(!args.iter().any(|arg| arg == "--no-playlist"));
+        assert!(args
+            .iter()
+            .any(|arg| arg.starts_with("%(playlist_title)s/%(playlist_index)03d")));
+        assert_eq!(
+            args.last().unwrap(),
+            "https://www.youtube.com/playlist?list=PLabcdefghij1234567890"
+        );
+        assert_eq!(playlist_part_limit(&request, &args), 12);
+        let parts = split_download_args(&request, &args, 4);
+        assert_eq!(parts.len(), 4);
+        for (index, part) in parts.iter().enumerate() {
+            let items = part
+                .iter()
+                .position(|arg| arg == "--playlist-items")
+                .unwrap();
+            assert_eq!(part[items + 1], format!("{}::4", index + 1));
+            assert_eq!(part.last().unwrap(), args.last().unwrap());
+        }
+        // Order options and concatenation keep one process.
+        for custom in [
+            vec!["--playlist-reverse".to_string()],
+            vec!["--concat-playlist".to_string(), "multi_video".to_string()],
+            vec!["-I".to_string(), "1:3".to_string()],
+        ] {
+            let request = DownloadRequest {
+                custom_args: custom,
+                ..playlist_request()
+            };
+            let args = build_download_args(&request, Path::new("/dl"), "t").unwrap();
+            assert_eq!(playlist_part_limit(&request, &args), 1);
+            assert_eq!(split_download_args(&request, &args, 4).len(), 1);
+        }
+        // Without a count, one process.
+        let request = DownloadRequest {
+            video_count: None,
+            ..playlist_request()
+        };
+        let args = build_download_args(&request, Path::new("/dl"), "t").unwrap();
+        assert_eq!(playlist_part_limit(&request, &args), 1);
+    }
+
+    #[test]
+    fn local_playlist_args_and_split() {
+        let request = DownloadRequest {
+            video_id: None,
+            video_ids: vec![
+                "dQw4w9WgXcQ".to_string(),
+                "aqz-KE-bpKQ".to_string(),
+                "e-ORhEE9VVg".to_string(),
+            ],
+            playlist_indexes: vec![5, 9, 10],
+            playlist_title: Some("My/List: 100%".to_string()),
+            ..video_request()
+        };
+        let args = build_download_args(&request, Path::new("/dl"), "t").unwrap();
+        assert!(args.iter().any(|arg| arg == "--no-playlist"));
+        assert!(args.iter().any(|arg| {
+            arg == "My_List_ 100%%/%(opentubex_playlist_index)03d - %(title).200B [%(id)s].%(ext)s"
+        }));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--parse-metadata", LOCAL_PLAYLIST_INDEX_METADATA]));
+        assert_eq!(
+            &args[args.len() - 3..],
+            [
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ&index=5",
+                "https://www.youtube.com/watch?v=aqz-KE-bpKQ&index=9",
+                "https://www.youtube.com/watch?v=e-ORhEE9VVg&index=10",
+            ]
+        );
+        let parts = split_download_args(&request, &args, 2);
+        assert_eq!(parts.len(), 2);
+        // Consecutive videos, autonumber keeps playlist order.
+        assert!(parts[0].last().unwrap().ends_with("index=5"));
+        assert!(parts[1].last().unwrap().ends_with("index=10"));
+        let start = parts[1]
+            .iter()
+            .position(|arg| arg == "--autonumber-start")
+            .unwrap();
+        assert_eq!(parts[1][start + 1], "2");
+
+        for (request, error) in [
+            (
+                DownloadRequest {
+                    video_ids: vec!["bad".to_string()],
+                    ..request.clone()
+                },
+                "invalid-video-ids",
+            ),
+            (
+                DownloadRequest {
+                    playlist_indexes: vec![1],
+                    ..request.clone()
+                },
+                "invalid-playlist-indexes",
+            ),
+            (
+                DownloadRequest {
+                    video_ids: vec!["dQw4w9WgXcQ".to_string(); MAX_LOCAL_PLAYLIST_VIDEOS + 1],
+                    playlist_indexes: Vec::new(),
+                    ..request.clone()
+                },
+                "too-many-videos",
+            ),
+        ] {
+            assert_eq!(
+                build_download_args(&request, Path::new("/dl"), "t").unwrap_err(),
+                error
+            );
+        }
+        assert_eq!(local_playlist_folder(Some("CON")), "_CON");
+        assert_eq!(local_playlist_folder(Some("~/x")), "__x");
+        assert_eq!(local_playlist_folder(None), "Playlist");
+    }
+
+    #[test]
+    fn cookie_sources_build_arguments() {
+        let file = DownloadRequest {
+            cookies: Some(CookieSource::File(PathBuf::from("/home/user/cookies.txt"))),
+            ..video_request()
+        };
+        let args = build_download_args(&file, Path::new("/dl"), "t").unwrap();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--cookies", "/home/user/cookies.txt"]));
+
+        let browser = DownloadRequest {
+            cookies: Some(CookieSource::Browser {
+                browser: "firefox".to_string(),
+                profile: Some("default-release".to_string()),
+            }),
+            ..video_request()
+        };
+        let args = build_download_args(&browser, Path::new("/dl"), "t").unwrap();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--cookies-from-browser", "firefox:default-release"]));
+
+        for cookies in [
+            CookieSource::File(PathBuf::from("  ")),
+            CookieSource::Browser {
+                browser: "chrome;rm".to_string(),
+                profile: None,
+            },
+            CookieSource::Browser {
+                browser: "chrome".to_string(),
+                profile: Some("a\nb".to_string()),
+            },
+        ] {
+            let request = DownloadRequest {
+                cookies: Some(cookies),
+                ..video_request()
+            };
+            assert_eq!(
+                build_download_args(&request, Path::new("/dl"), "t").unwrap_err(),
+                "invalid-cookies"
+            );
+        }
+        // Custom arguments still cannot name a cookie file.
+        assert!(is_denied_custom_argument("--cookies"));
+    }
+
+    #[test]
+    fn cookie_merge_keeps_other_processes_changes() {
+        let base = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t100\tA\told\n.youtube.com\tTRUE\t/\tTRUE\t100\tB\told\n";
+        let result = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t200\tA\trotated\n";
+        let current = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t100\tA\told\n.youtube.com\tTRUE\t/\tTRUE\t300\tB\tother\n";
+        let merged = merge_cookies(base, result, current).unwrap();
+        assert!(merged.contains("\tA\trotated\n"));
+        assert!(merged.contains("\tB\tother\n"));
+        // No change, and a truncated save, merge nothing.
+        assert_eq!(merge_cookies(base, base, current), None);
+        assert_eq!(merge_cookies(base, result.trim_end(), current), None);
+        assert_eq!(merge_cookies(base, "garbage\n", current), None);
+    }
+
+    #[test]
+    fn cookie_checkout_merges_back_on_release() {
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-cookie-test-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = dir.join("cookies.txt");
+        let base = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t100\tA\told\n";
+        std::fs::write(&shared, base).unwrap();
+        let mut args = vec![
+            "--cookies".to_string(),
+            shared.to_string_lossy().into_owned(),
+        ];
+        let mut checkout = CookieCheckout::checkout(&mut args).expect("checkout");
+        assert_ne!(args[1], shared.to_string_lossy());
+        // yt-dlp rewrites its private copy; the shared file is
+        // untouched until release.
+        std::fs::write(
+            &args[1],
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t200\tA\trotated\n",
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), base);
+        checkout.release();
+        assert!(std::fs::read_to_string(&shared)
+            .unwrap()
+            .contains("\tA\trotated\n"));
+        // A missing file is left for yt-dlp to report.
+        let mut missing = vec![
+            "--cookies".to_string(),
+            "/nonexistent/cookies.txt".to_string(),
+        ];
+        assert!(CookieCheckout::checkout(&mut missing).is_none());
+        assert_eq!(missing[1], "/nonexistent/cookies.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_resolution_matches_the_source() {
+        let managed = Path::new("/data/yt-dlp");
+        assert_eq!(
+            resolve_binary(
+                BinarySource::Managed,
+                Some("/custom/yt-dlp"),
+                "yt-dlp",
+                managed
+            ),
+            managed_binary_path(managed, "yt-dlp")
+        );
+        assert_eq!(
+            resolve_binary(
+                BinarySource::System,
+                Some("/custom/yt-dlp"),
+                "yt-dlp",
+                managed
+            ),
+            PathBuf::from("/custom/yt-dlp")
+        );
+        assert_eq!(
+            resolve_binary(BinarySource::System, Some(""), "yt-dlp", managed),
+            PathBuf::from("yt-dlp")
+        );
+        assert_eq!(
+            resolve_ffprobe(BinarySource::System, Some("/opt/tools/ffmpeg"), managed),
+            PathBuf::from(if cfg!(windows) {
+                "/opt/tools/ffprobe.exe"
+            } else {
+                "/opt/tools/ffprobe"
+            })
+        );
+        assert_eq!(
+            resolve_ffprobe(BinarySource::System, None, managed),
+            PathBuf::from("ffprobe")
+        );
+        // PATH lookup finds an executable and skips plain files.
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-path-test-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("yt-dlp");
+        std::fs::write(&binary, "#!/bin/sh\necho 2026.01.01\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                find_on_path("yt-dlp", Some(dir.as_os_str())),
+                None,
+                "not executable yet"
+            );
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            find_on_path("yt-dlp", Some(dir.as_os_str())),
+            Some(binary.clone())
+        );
+        #[cfg(unix)]
+        assert_eq!(binary_version(&binary).as_deref(), Some("2026.01.01"));
+        assert_eq!(binary_version(Path::new("/nonexistent/yt-dlp")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pause_and_resume_stop_and_continue_the_process() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-pause-test-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("yt-dlp");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Register like start_download does, so the public pause
+        // and resume commands find the job.
+        let registry = registry();
+        let job = Arc::new(Job::new(
+            registry.next_id.fetch_add(1, Ordering::Relaxed) + 1,
+        ));
+        registry
+            .jobs
+            .lock()
+            .unwrap()
+            .insert(job.id, Arc::clone(&job));
+        let worker = Arc::clone(&job);
+        let notify: Notify = Arc::new(|_| {});
+        let script_path = script.clone();
+        let thread = std::thread::spawn(move || {
+            run(&worker, &script_path, &[Vec::new()], "tok", &notify);
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while job.pids.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "no pid");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = job.pids.lock().unwrap()[0];
+        let state = |pid: u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| stat.rsplit(") ").next().map(|rest| rest[..1].to_string()))
+        };
+        assert!(pause_download(job.id));
+        assert_eq!(job.snapshot()["status"], "paused");
+        assert_eq!(job.snapshot()["paused"], true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state(pid).as_deref() != Some("T") {
+            assert!(Instant::now() < deadline, "not stopped: {:?}", state(pid));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(resume_download(job.id));
+        assert_eq!(job.snapshot()["status"], "downloading");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state(pid).as_deref() == Some("T") {
+            assert!(Instant::now() < deadline, "still stopped");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(cancel_download(job.id));
+        thread.join().unwrap();
+        assert_eq!(job.snapshot()["status"], "cancelled");
+        registry.jobs.lock().unwrap().remove(&job.id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A split local playlist runs its parts in parallel and
+    /// collects every finished file.
+    #[cfg(unix)]
+    #[test]
+    fn playlist_parts_collect_destinations() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-playlist-test-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("yt-dlp");
+        // Echo the finished-file sentinel for the last argument
+        // (the URL), extracting the token from --print like yt-dlp
+        // would substitute it.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do last=$arg; done\n\
+             token=$(printf '%s' \"$*\" | sed -n 's/.*__OPENTUBEX_FILE_\\([0-9a-f]*\\)__.*/\\1/p')\n\
+             index=$(printf '%s' \"$last\" | sed -n 's/.*index=\\([0-9]*\\).*/\\1/p')\n\
+             echo \"__OPENTUBEX_FILE_${token}__:\\\"/dl/$index.mp4\\\"\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let request = DownloadRequest {
+            video_id: None,
+            video_ids: vec!["dQw4w9WgXcQ".to_string(), "aqz-KE-bpKQ".to_string()],
+            ..video_request()
+        };
+        let args = build_download_args(&request, Path::new("/dl"), "abc123").unwrap();
+        let parts = split_download_args(&request, &args, 4);
+        assert_eq!(parts.len(), 2);
+        let job = Arc::new(Job::new(99));
+        let notify: Notify = Arc::new(|_| {});
+        run(&job, &script, &parts, "abc123", &notify);
+        let snapshot = job.snapshot();
+        assert_eq!(snapshot["status"], "completed", "{snapshot}");
+        let mut destinations: Vec<String> = snapshot["destinations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect();
+        destinations.sort();
+        assert_eq!(destinations, ["/dl/1.mp4", "/dl/2.mp4"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

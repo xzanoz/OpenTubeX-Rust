@@ -22,6 +22,13 @@ const VIDEO_EVENTS = [
   'timeupdate', 'ratechange', 'volumechange', 'loadedmetadata', 'error'
 ]
 
+// YouTube SABR (server ABR) has no DASH/HLS manifest and Shaka has no
+// built-in SABR parser: the app feeds Shaka a JSON manifest under this
+// MIME type (SabrManifestParser) and serves segments through a custom
+// scheme plugin (SabrSchemePlugin). Neither plugin is bundled here;
+// the host supplies them through options.sabrSetup (see loadSabr).
+export const SABR_MANIFEST_MIME_TYPE = 'application/sabr+json'
+
 async function importDefault(url, globalName) {
   const mod = await import(/* @vite-ignore */ url)
   // shaka-player's compiled build is UMD: dynamic import() yields an
@@ -152,6 +159,14 @@ function requireFunction(value, name, code) {
  * @param {Function} [options.responseFilter] shaka networking response filter,
  *   supplied by Rust: (type, response) => void | Promise<void>
  * @param {number} [options.timeupdateIntervalMs] timeupdate throttle, default 250; 0 disables
+ * @param {Function} [options.sabrSetup] host SABR plugin setup, called by
+ *   loadSabr as (sabrData, { shaka, player, getManifest, video }) before
+ *   the manifest loads; it registers the SABR manifest parser
+ *   (shaka.media.ManifestParser.registerParserByMime) and the segment
+ *   scheme (shaka.net.NetworkingEngine.registerScheme) on the shaka
+ *   instance handed to it, and may return a cleanup function or an
+ *   object with cleanup(). The bridge runs that cleanup on the next
+ *   load/loadSabr, on unload, on destroy, and when the SABR load fails.
  */
 const playersByVideo = new WeakMap()
 
@@ -176,7 +191,7 @@ export function createPlayer(options = {}) {
 async function createPlayerOnce(options, forget) {
   const {
     shakaUrl, video, config, onEvent, requestFilter, responseFilter,
-    timeupdateIntervalMs = 250
+    sabrSetup, timeupdateIntervalMs = 250
   } = options ?? {}
   requireNonEmptyString(shakaUrl, 'shakaUrl', 'player/invalid-argument')
   if (!video || typeof video.addEventListener !== 'function' ||
@@ -187,6 +202,7 @@ async function createPlayerOnce(options, forget) {
   requireFunction(onEvent, 'onEvent', 'player/invalid-argument')
   requireFunction(requestFilter, 'requestFilter', 'player/invalid-argument')
   requireFunction(responseFilter, 'responseFilter', 'player/invalid-argument')
+  requireFunction(sabrSetup, 'sabrSetup', 'player/invalid-argument')
   if (typeof timeupdateIntervalMs !== 'number' ||
       !Number.isFinite(timeupdateIntervalMs) || timeupdateIntervalMs < 0) {
     throw invalidArgument('timeupdateIntervalMs must be a finite number >= 0',
@@ -270,12 +286,23 @@ async function createPlayerOnce(options, forget) {
     if (destroyed) throw bridgeFail('player/destroyed', 'Player already destroyed')
   }
   let destroyPromise = null
+  // Cleanup returned by the host sabrSetup for the current SABR stream.
+  let sabrCleanup = null
+  const teardownSabr = () => {
+    const cleanup = sabrCleanup
+    sabrCleanup = null
+    try {
+      if (typeof cleanup === 'function') cleanup()
+      else cleanup?.cleanup?.()
+    } catch { /* scheme already gone; the next load surfaces real errors */ }
+  }
 
   const api = {
     /** Load a DASH/HLS manifest (or a progressive file). startTime in seconds. */
     async load(url, startTime = null, mimeType = undefined) {
       requireNonEmptyString(url, 'url', 'player/invalid-argument')
       assertAlive()
+      teardownSabr()
       try {
         return await player.load(url, startTime, mimeType)
       } catch (error) {
@@ -283,8 +310,67 @@ async function createPlayerOnce(options, forget) {
         throw bridgeFail('player/operation-failed', 'Shaka load failed', error)
       }
     },
+    /**
+     * Load a YouTube SABR stream. `manifest` is the plain JSON manifest
+     * Rust built from getBasicInfo data ({ scheme, duration, formats,
+     * captions, ... }, the shape SabrManifestParser parses); it crosses
+     * to Shaka as a data: URI under SABR_MANIFEST_MIME_TYPE, exactly as
+     * the app's createLocalSabrManifest does. `sabrData` is the plain
+     * stream data for the scheme plugin ({ scheme, url, poToken,
+     * ustreamerConfig, clientInfo }); functions such as mintPoToken
+     * cannot cross from Rust, so the host sabrSetup injects its own.
+     * Without sabrData the host must already have registered the parser
+     * and scheme itself. This only wires the plugins up: whether the
+     * SABR session then plays is Shaka's and YouTube's answer, and no
+     * test here proves real YouTube playback.
+     */
+    async loadSabr(manifest, { startTime = null, sabrData = null } = {}) {
+      const bad = message => invalidArgument(message, 'player/invalid-argument')
+      if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+        throw bad('manifest must be an object')
+      }
+      requireNonEmptyString(manifest.scheme, 'manifest.scheme', 'player/invalid-argument')
+      if (!Array.isArray(manifest.formats) || manifest.formats.length === 0) {
+        throw bad('manifest.formats must be a non-empty array')
+      }
+      if (sabrData != null) {
+        if (typeof sabrData !== 'object' || Array.isArray(sabrData)) {
+          throw bad('sabrData must be an object')
+        }
+        requireNonEmptyString(sabrData.scheme, 'sabrData.scheme', 'player/invalid-argument')
+        requireNonEmptyString(sabrData.url, 'sabrData.url', 'player/invalid-argument')
+        if (sabrData.scheme !== manifest.scheme) {
+          throw bad('sabrData.scheme must match manifest.scheme')
+        }
+        if (!sabrSetup) {
+          throw bad('sabrData needs options.sabrSetup to register the SABR scheme plugin')
+        }
+      }
+      assertAlive()
+      teardownSabr()
+      if (sabrData != null) {
+        try {
+          sabrCleanup = await sabrSetup(sabrData, {
+            shaka, player, video,
+            getManifest: () => player.getManifest?.() ?? null
+          }) ?? null
+        } catch (error) {
+          if (error instanceof BridgeError) throw error
+          throw bridgeFail('player/operation-failed', 'SABR setup failed', error)
+        }
+      }
+      const uri = `data:${SABR_MANIFEST_MIME_TYPE},${encodeURIComponent(JSON.stringify(manifest))}`
+      try {
+        return await player.load(uri, startTime, SABR_MANIFEST_MIME_TYPE)
+      } catch (error) {
+        teardownSabr()
+        if (error instanceof BridgeError) throw error
+        throw bridgeFail('player/operation-failed', 'Shaka SABR load failed', error)
+      }
+    },
     async unload() {
       assertAlive()
+      teardownSabr()
       try {
         return await player.unload()
       } catch (error) {
@@ -297,6 +383,7 @@ async function createPlayerOnce(options, forget) {
       destroyPromise ??= (async () => {
         destroyed = true
         forget()
+        teardownSabr()
         if (attachedPlayer === api) attachedPlayer = null
         disposers.forEach(dispose => { try { dispose() } catch { /* keep tearing down */ } })
         try {
@@ -471,13 +558,38 @@ const FORMAT_FIELDS = [
   ['audio_channels', 'audioChannels'],
   ['content_length', 'contentLength'],
   ['approx_duration_ms', 'approxDurationMs'],
-  ['loudness_db', 'loudnessDb'], ['language', 'language']
+  ['loudness_db', 'loudnessDb'], ['language', 'language'],
+  // SABR manifest inputs (createLocalSabrManifest in the app): a SABR
+  // format has no URL, so Rust needs these to build the manifest JSON.
+  ['last_modified_ms', 'lastModifiedMs'], ['xtags', 'xtags'],
+  ['is_drc', 'isDrc'], ['is_vb', 'isVoiceBoost'],
+  ['is_original', 'isOriginal'], ['is_dubbed', 'isDubbed'],
+  ['is_auto_dubbed', 'isAutoDubbed'], ['is_descriptive', 'isDescriptive'],
+  ['is_secondary', 'isSecondary'],
+  ['spatial_audio_type', 'spatialAudioType'],
+  ['has_video', 'hasVideo'], ['has_audio', 'hasAudio'],
+  ['has_text', 'hasText']
 ]
 
 function formatView(format) {
   const view = {}
   for (const [from, to] of FORMAT_FIELDS) {
     if (format?.[from] !== undefined) view[to] = format[from]
+  }
+  for (const [from, to] of [['init_range', 'initRange'], ['index_range', 'indexRange']]) {
+    const range = format?.[from]
+    if (range && typeof range === 'object') {
+      view[to] = { start: range.start, end: range.end }
+    }
+  }
+  if (format?.audio_track?.display_name !== undefined) {
+    view.label = format.audio_track.display_name
+  }
+  if (format?.color_info?.transfer_characteristics !== undefined) {
+    view.colorTransferCharacteristics = format.color_info.transfer_characteristics
+  }
+  if (format?.color_info?.primaries !== undefined) {
+    view.colorPrimaries = format.color_info.primaries
   }
   view.url = format?.url ?? null
   return view
@@ -677,6 +789,15 @@ export async function createExtractor(options = {}) {
         captions: info?.captions ?? null,
         dashManifestUrl: streaming?.dash_manifest_url ?? null,
         hlsManifestUrl: streaming?.hls_manifest_url ?? null,
+        // SABR session inputs for loadSabr: the deciphered server-ABR
+        // URL (Rust appends cpn as a query parameter, as the app does),
+        // the cpn itself, and the ustreamer config the SABR request
+        // carries. All null when YouTube did not offer a SABR session.
+        serverAbrStreamingUrl: streaming?.server_abr_streaming_url ?? null,
+        cpn: info?.cpn ?? null,
+        ustreamerConfig: info?.player_config?.media_common_config
+          ?.media_ustreamer_request_config
+          ?.video_playback_ustreamer_config ?? null,
         formats: (streaming?.formats ?? []).map(formatView),
         adaptiveFormats: (streaming?.adaptive_formats ?? []).map(formatView),
         streamingData: streaming
@@ -939,7 +1060,19 @@ export async function send(json) {
   switch (command.type) {
     case 'load': {
       requireNonEmptyString(command.manifestSrc, 'manifestSrc', 'bridge/invalid-argument')
-      const loaded = await player.load(command.manifestSrc, command.startTime ?? 0)
+      if (command.mimeType != null) {
+        requireNonEmptyString(command.mimeType, 'mimeType', 'bridge/invalid-argument')
+      }
+      const loaded = await player.load(
+        command.manifestSrc, command.startTime ?? 0, command.mimeType ?? undefined)
+      if (command.autoplay) await player.play()
+      return loaded
+    }
+    case 'loadSabr': {
+      const loaded = await player.loadSabr(command.manifest, {
+        startTime: command.startTime ?? 0,
+        sabrData: command.sabrData ?? null
+      })
       if (command.autoplay) await player.play()
       return loaded
     }
@@ -977,8 +1110,9 @@ export async function send(json) {
 }
 
 export const OpenTubeXBridge = {
-  BridgeError, createPlayer, createExtractor, mintPoToken, mintFromAttestation,
-  poTokenValidForSecs, discardAttestation, attachPlayer, onEvent, emitEvent, send
+  BridgeError, SABR_MANIFEST_MIME_TYPE, createPlayer, createExtractor,
+  mintPoToken, mintFromAttestation, poTokenValidForSecs, discardAttestation,
+  attachPlayer, onEvent, emitEvent, send
 }
 
 if (typeof window !== 'undefined') window.OpenTubeXBridge = OpenTubeXBridge

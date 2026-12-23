@@ -315,19 +315,40 @@ packages. What actually happened:
   there, not on the separate jsdom `window`. Result: an anonymous PO
   token of 128 characters, attestation valid for 43100 seconds
   (`windowStub: false`). The token itself was not printed or kept.
+- PO-token feedback (same day, `--po --jsdom`): the minted token
+  (132 characters this run, attestation again 43100 seconds) was fed
+  straight back in-process into an anonymous with-player
+  `getBasicInfo`, as session `poToken` and per-call `poToken`
+  (youtubei.js sends the latter as
+  `serviceIntegrityDimensions.poToken`; `Player.decipher` appends
+  `pot=` only to non-SABR URLs). YouTube accepted it: playability
+  `OK`, no rejection. **No direct format URLs appeared.** The answer
+  stayed SABR-only, identical in shape to the no-token step in the
+  same run: 14 adaptive formats, 0 formats with a URL, 0 signature
+  ciphers, no DASH/HLS manifest URL, and a `serverAbrStreamingUrl`
+  (1000 characters without token, 1025 with; neither carried a
+  `pot=` parameter). So on this VM, anonymous and attested, YouTube
+  answers SABR either way; the token's job is attesting the SABR
+  session, not unlocking direct URLs. One run, one public video,
+  one network: read it as that, not as a universal rule. (The
+  no-player step in this run answered `UNPLAYABLE`, "The page needs
+  to be reloaded", while both with-player steps answered `OK`;
+  `videoOk` in the verdict reflects the no-player step and read
+  `false`.)
 
 Read that result narrowly. The extractor, player retrieval, decipher
-evaluator, search, and anonymous PO-token minting work against the
-real libraries in Node under jsdom. That is not browser proof, and
-the minted token has not been fed back into a `getBasicInfo` call
-yet: the 14 adaptive formats with 0 direct URLs were measured in the
-extractor step, without a token, and 0 URLs after the decipher pass
-plus a server-ABR streaming URL is consistent with YouTube answering
-SABR-only, where adaptive formats carry neither `url` nor
-`signature_cipher`. The harness counts `signature_cipher` in the raw
-streaming data (`formatsWithSignatureCipher`) so that reading is
-measured, not inferred. The earlier stub failure proves only that a
-stub window fingerprint is refused an integrity token.
+evaluator, search, anonymous PO-token minting, and feeding the token
+back into `getBasicInfo` work against the real libraries in Node
+under jsdom. That is not browser proof, and it is not playback: no
+SABR segment was fetched, no manifest was built from the
+`serverAbrStreamingUrl`, and Shaka never saw a stream. 0 URLs after
+the decipher pass plus a server-ABR streaming URL, with and without
+the token, is YouTube answering SABR-only, where adaptive formats
+carry neither `url` nor `signature_cipher`. The harness counts
+`signature_cipher` in the raw streaming data
+(`formatsWithSignatureCipher`) so that reading is measured, not
+inferred. The earlier stub failure proves only that a stub window
+fingerprint is refused an integrity token.
 
 For a Rust consumer, `node rust/bridge/youtubei-harness.mjs --json`
 (add `--po` for the mint attempt) prints the same summary as one line
@@ -336,39 +357,57 @@ and nothing else: `schemaVersion: 1`, `kind:
 and a derived `verdict` (`videoOk`, `playability`, `streamingMode`,
 `formatsWithUrl`, `formatsWithSignatureCipher`,
 `serverAbrStreamingUrlPresent`, `searchOk`, and `poToken`
-`attempted`/`ok`/`windowStub`). `streamingMode` is `direct-urls`,
-`sabr-only` (only when 0 format URLs, 0 signature ciphers, and a
-server-ABR URL were all measured), `ciphered-no-url`, `no-urls`, or
-`unknown` when the with-player step failed; unattempted PO minting
-reports nulls, not a failure. Exit 0 means the harness ran (steps may
-have failed and say so); exit 2 means the library could not load, and
-the JSON still says so. Tokens and streaming URLs are never printed,
-only counts, lengths, and presence flags. Without `--json` the same
+`attempted`/`ok`/`windowStub`). When a token was minted and fed
+back, `poToken.feedback` carries the same `streamingMode`/counts
+measured on that answer (step `extractor-with-po-token`), so a
+consumer reads the with-token result without re-deriving it; the
+field is absent when no token was minted. `streamingMode` is
+`direct-urls`, `sabr-only` (only when 0 format URLs, 0 signature
+ciphers, and a server-ABR URL were all measured), `ciphered-no-url`,
+`no-urls`, or `unknown` when the with-player step failed; unattempted
+PO minting reports nulls, not a failure. Exit 0 means the harness ran
+(steps may have failed and say so); exit 2 means the library could
+not load, and the JSON still says so. Tokens and streaming URLs are
+never printed, only counts, lengths, and presence flags (including
+whether a URL carries a `pot=` parameter). Without `--json` the same
 object is pretty-printed for a human. This is a diagnostic data path
 for the local Innertube backend, not a playback path: it proves what
-an anonymous session gets and that a token can be minted under jsdom,
-but it never prints the token, does not feed it back, and returns no
-playable URLs by itself.
+an anonymous session gets, that a token can be minted under jsdom,
+and what feeding it back changes (on 2026-12-23: nothing about the
+streaming shape, still SABR-only), but it never prints the token and
+returns no playable URLs by itself.
+
+SABR playback, as far as this VM has actually proven it:
+
+- Proven: an anonymous session gets a deciphered
+  `serverAbrStreamingUrl` plus 14 adaptive format descriptors (ids,
+  codecs, bitrates) with no URLs; a PO token minted under jsdom is
+  accepted when fed back, and the SABR answer is unchanged in shape.
+  That is exactly the input the app's existing SABR path consumes:
+  `Watch.js` `createLocalSabrManifest` builds a local manifest from
+  `streaming_data.server_abr_streaming_url` plus `{ poToken,
+  mintPoToken }`, `SabrManifestParser` / `SabrSchemePlugin` serve
+  segments to Shaka, and the Rust port already carries
+  `sabr_manifest_parser.rs` / `sabr_scheme_plugin.rs` in
+  `opentubex-core`.
+- Not proven: fetching an actual SABR segment from that URL (the
+  UMP/protobuf POST with format ids and the token in the request,
+  which the scheme plugin performs), Shaka playing the result, any
+  of it in a browser or Tauri webview, and token refresh over a long
+  session. Auto quality stays unavailable on SABR streams, as in the
+  current app. Direct format URLs should not be expected from an
+  anonymous WEB session, token or not, based on the run above.
 
 Next steps, in order:
 
-1. Feed a minted token back through `poToken` / `poTokenHook`
-   (youtubei.js 18.3.0 takes it as `SessionOptions.po_token` and per
-   call as `getBasicInfo` `po_token`; `streaming_data` exposes it as
-   `server_abr_streaming_url`, checked in `LuanRT/YouTube.js` source
-   via Context7) and rerun the harness. Success is
-   `formatsWithUrl > 0`, or an attested SABR session; either is a
-   result, neither is assumed. In the app, minting still belongs in
-   the isolated Tauri webview with no user data, mirroring
-   `src/main/poTokenGenerator.js` and `src/botGuardScript.js`; the
-   jsdom run is a harness check, not the app's minting home.
-2. For playback, wire `serverAbrStreamingUrl` plus the PO token into
-   the SABR path the app already has (`SabrManifestParser` /
-   `SabrSchemePlugin` feeding Shaka; Rust-side SABR HTTP and format-id
-   logic already exists) instead of expecting direct format URLs.
-   Auto quality stays unavailable on SABR streams, as in the current
-   app.
-3. Keep the browser gate above for the web build: Node success does
+1. Wire `serverAbrStreamingUrl` plus the minted PO token into the
+   SABR path above and fetch one real segment in the harness or the
+   app shell; that is the first actual playback evidence. In the
+   app, minting still belongs in the isolated Tauri webview with no
+   user data, mirroring `src/main/poTokenGenerator.js` and
+   `src/botGuardScript.js`; the jsdom run is a harness check, not
+   the app's minting home.
+2. Keep the browser gate above for the web build: Node success does
    not cover CORS, the eval CSP the decipher evaluator needs, or
    Shaka playback.
 

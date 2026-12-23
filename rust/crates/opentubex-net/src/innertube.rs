@@ -24,8 +24,13 @@
 //! The harness result this encodes: a public video answered playability
 //! `OK` with 14 adaptive formats, 0 direct URLs, and a
 //! `serverAbrStreamingUrl` — SABR-only without a PO token. Search
-//! returned a page. The PO-token mint failed against a stub window,
-//! which proves nothing about the bridge mint path either way.
+//! returned a page. The PO-token mint failed against a stub window
+//! and then succeeded under jsdom (128-char token, attestation valid
+//! 43100s; the token itself was not kept). Feeding a minted token
+//! back is this module's side: [`PlayerRequest::with_po_token`] for
+//! the next `/player` call, `pot` on direct format, manifest and
+//! caption URLs, and [`VideoInfo::retry_with_po_token`] for whether
+//! a re-request could change the answer at all.
 //!
 //! Transport is a local trait, like `invidious::Transport`: the bridge
 //! `execute` can perform the POST, and [`HttpTransport`] performs it
@@ -81,7 +86,7 @@ impl ClientContext {
         client.insert("clientVersion".into(), json!(self.client_version));
         client.insert("hl".into(), json!(self.hl));
         client.insert("gl".into(), json!(self.gl));
-        if let Some(visitor_data) = &self.visitor_data {
+        if let Some(visitor_data) = clean_token(self.visitor_data.as_deref()) {
             client.insert("visitorData".into(), json!(visitor_data));
         }
         json!({ "client": client })
@@ -108,6 +113,24 @@ impl PlayerRequest {
         }
     }
 
+    /// Feed a bridge-minted PO token back into the request (the step
+    /// after a successful mint). An empty or whitespace-only token is
+    /// no token: sending `poToken: ""` would claim attestation the
+    /// request does not have.
+    pub fn with_po_token(mut self, po_token: Option<String>) -> Self {
+        self.po_token = clean_token(po_token.as_deref()).map(str::to_owned);
+        self
+    }
+
+    pub fn with_signature_timestamp(mut self, signature_timestamp: Option<u64>) -> Self {
+        self.signature_timestamp = signature_timestamp.filter(|stamp| *stamp > 0);
+        self
+    }
+
+    pub fn has_po_token(&self) -> bool {
+        clean_token(self.po_token.as_deref()).is_some()
+    }
+
     pub fn endpoint(&self) -> &'static str {
         "/player"
     }
@@ -119,7 +142,10 @@ impl PlayerRequest {
         // Same checks local.js passes on every /player execute.
         body.insert("racyCheckOk".into(), json!(true));
         body.insert("contentCheckOk".into(), json!(true));
-        if let Some(signature_timestamp) = self.signature_timestamp {
+        // Fields are public, so normalize here too, not only in the
+        // builders: a direct struct literal must not send an empty
+        // token or a zero timestamp either.
+        if let Some(signature_timestamp) = self.signature_timestamp.filter(|stamp| *stamp > 0) {
             body.insert(
                 "playbackContext".into(),
                 json!({ "contentPlaybackContext": {
@@ -127,7 +153,7 @@ impl PlayerRequest {
                 } }),
             );
         }
-        if let Some(po_token) = &self.po_token {
+        if let Some(po_token) = clean_token(self.po_token.as_deref()) {
             body.insert(
                 "serviceIntegrityDimensions".into(),
                 json!({ "poToken": po_token }),
@@ -309,8 +335,10 @@ impl<T: crate::http::Transport> HttpTransport<T> {
         // Endpoints are this module's own ("/player", "/search");
         // anything else is a caller bug, not a URL to guess at.
         if !endpoint.starts_with('/')
-            || endpoint.contains(['?', '#', ' '])
+            || endpoint.starts_with("//")
+            || endpoint.contains(['?', '#', ' ', '\\'])
             || endpoint.contains("..")
+            || endpoint.chars().any(char::is_control)
         {
             return Err(Error::Transport(format!(
                 "bad Innertube endpoint {endpoint:?}"
@@ -374,6 +402,67 @@ pub fn ureq_client(
         HttpTransport::new(crate::http::UreqTransport::new()).api_key(api_key),
         context,
     )
+}
+
+/// A bridge value worth sending: present and not blank. Tokens are
+/// opaque, so only surrounding whitespace (a copy/paste artifact) is
+/// trimmed; the inside is never touched.
+fn clean_token(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|text| !text.is_empty())
+}
+
+/// Set or remove query parameters on a stream/caption/manifest URL,
+/// mirroring `URLSearchParams.set/delete` in `local.js`: existing
+/// parameters keep their order and encoding, a replaced key keeps its
+/// first position, new keys append, and the fragment stays last.
+/// `None` removes the key. Values are percent-encoded on the way in.
+fn with_query_params(url: &str, params: &[(&str, Option<&str>)]) -> String {
+    let (base, fragment) = match url.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (url, None),
+    };
+    let (path, query) = match base.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (base, ""),
+    };
+    let mut pairs: Vec<(String, Option<String>)> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((key, value)) => (key.to_owned(), Some(value.to_owned())),
+            None => (pair.to_owned(), None),
+        })
+        .collect();
+    for (key, value) in params {
+        let first = pairs.iter().position(|(existing, _)| existing == key);
+        pairs.retain(|(existing, _)| existing != key);
+        if let Some(value) = value {
+            let pair = ((*key).to_owned(), Some(percent_encode(value)));
+            match first {
+                Some(index) => pairs.insert(index.min(pairs.len()), pair),
+                None => pairs.push(pair),
+            }
+        }
+    }
+    let mut out = path.to_owned();
+    if !pairs.is_empty() {
+        out.push('?');
+        out.push_str(
+            &pairs
+                .iter()
+                .map(|(key, value)| match value {
+                    Some(value) => format!("{key}={value}"),
+                    None => key.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join("&"),
+        );
+    }
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
 }
 
 fn percent_encode(value: &str) -> String {
@@ -465,6 +554,18 @@ impl Format {
         }
     }
 
+    /// Direct URL with the PO token attached as `pot`, as `local.js`
+    /// does for deciphered legacy formats. `None` when this format has
+    /// no direct URL to attach it to; a blank token leaves the URL
+    /// unchanged rather than claiming attestation.
+    pub fn url_with_po_token(&self, po_token: Option<&str>) -> Option<String> {
+        let url = self.url.as_ref()?;
+        Some(match clean_token(po_token) {
+            Some(token) => with_query_params(url, &[("pot", Some(token))]),
+            None => url.clone(),
+        })
+    }
+
     pub fn is_audio_only(&self) -> bool {
         self.mime_type.starts_with("audio/")
     }
@@ -485,6 +586,33 @@ pub struct StreamingData {
     pub server_abr_streaming_url: Option<String>,
 }
 
+impl StreamingData {
+    pub fn has_sabr(&self) -> bool {
+        clean_token(self.server_abr_streaming_url.as_deref()).is_some()
+    }
+
+    /// DASH manifest URL with `pot` (and `mpd_version=7`) attached,
+    /// the query-string branch of `decipherManifestUrl` in `local.js`.
+    /// Deciphering itself stays bridge work; this only carries the
+    /// token into the URL the bridge or player will fetch.
+    pub fn dash_manifest_url_with_po_token(&self, po_token: Option<&str>) -> Option<String> {
+        let url = self.dash_manifest_url.as_ref()?;
+        let mut params = vec![("mpd_version", Some("7"))];
+        if let Some(token) = clean_token(po_token) {
+            params.insert(0, ("pot", Some(token)));
+        }
+        Some(with_query_params(url, &params))
+    }
+
+    pub fn hls_manifest_url_with_po_token(&self, po_token: Option<&str>) -> Option<String> {
+        let url = self.hls_manifest_url.as_ref()?;
+        Some(match clean_token(po_token) {
+            Some(token) => with_query_params(url, &[("pot", Some(token))]),
+            None => url.clone(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CaptionTrack {
     pub base_url: String,
@@ -493,6 +621,25 @@ pub struct CaptionTrack {
     /// `asr` for auto-generated captions, absent for manual ones.
     pub kind: Option<String>,
     pub is_translatable: bool,
+}
+
+impl CaptionTrack {
+    /// Caption URL as `prepareCaptionUrls` in `local.js` leaves it:
+    /// `potc=1` + `pot` when a token exists, `c` naming the caption
+    /// client, and `xosf` removed (it adds subtitle positioning the
+    /// app does not want).
+    pub fn url_with_po_token(&self, po_token: Option<&str>, client_name: &str) -> String {
+        let mut params: Vec<(&str, Option<&str>)> = Vec::new();
+        if let Some(token) = clean_token(po_token) {
+            params.push(("potc", Some("1")));
+            params.push(("pot", Some(token)));
+        }
+        if !client_name.is_empty() {
+            params.push(("c", Some(client_name)));
+        }
+        params.push(("xosf", None));
+        with_query_params(&self.base_url, &params)
+    }
 }
 
 /// What playback can do with a [`VideoInfo`] as parsed, before any
@@ -517,6 +664,10 @@ pub enum PlaybackRoute {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoInfo {
+    /// `responseContext.visitorData`: the session value YouTube
+    /// answered with, for the caller to fold back into its
+    /// [`ClientContext`] before the next request or PO-token mint.
+    pub visitor_data: Option<String>,
     pub playability: Playability,
     pub details: Option<VideoDetails>,
     pub formats: Vec<Format>,
@@ -534,6 +685,39 @@ impl VideoInfo {
         self.all_formats()
             .filter(|format| format.url_state() == FormatUrl::Direct)
             .count()
+    }
+
+    pub fn ciphered_count(&self) -> usize {
+        self.all_formats()
+            .filter(|format| format.url_state() == FormatUrl::Ciphered)
+            .count()
+    }
+
+    pub fn absent_url_count(&self) -> usize {
+        self.all_formats()
+            .filter(|format| format.url_state() == FormatUrl::Absent)
+            .count()
+    }
+
+    /// A SABR entry point exists even when another route wins, so a
+    /// failed decipher can fall back to it instead of re-requesting.
+    pub fn has_sabr_fallback(&self) -> bool {
+        self.streaming.has_sabr()
+    }
+
+    /// Whether minting a PO token and re-requesting could change this
+    /// answer: the bot check, a SABR-only answer (attested SABR or
+    /// direct URLs may follow), or playable with no streams at all.
+    /// Direct/ciphered/manifest answers gain nothing from a retry;
+    /// the token still rides those URLs via `pot`. The caller knows
+    /// whether the request already carried a token — if it did, this
+    /// answer is what attestation gets and retrying loops.
+    pub fn retry_with_po_token(&self) -> bool {
+        self.playability.is_login_required()
+            || matches!(
+                self.playback_route(),
+                PlaybackRoute::Sabr { .. } | PlaybackRoute::NoStreams
+            )
     }
 
     pub fn playback_route(&self) -> PlaybackRoute {
@@ -569,9 +753,10 @@ pub fn parse_player_response(raw: &Value) -> Result<VideoInfo> {
         .ok_or_else(|| Error::InvalidResponse("missing playabilityStatus".into()))?;
     let streaming = raw.get("streamingData");
     Ok(VideoInfo {
+        visitor_data: response_visitor_data(raw),
         playability: Playability {
             status: str_field(playability, "status").unwrap_or_default(),
-            reason: str_field(playability, "reason"),
+            reason: playability_reason(playability),
         },
         details: raw.get("videoDetails").map(parse_video_details),
         formats: parse_formats(streaming.and_then(|data| data.get("formats"))),
@@ -627,7 +812,9 @@ fn parse_formats(formats: Option<&Value>) -> Vec<Format> {
                 approx_duration_ms: u64_field(format, "approxDurationMs"),
                 content_length: u64_field(format, "contentLength"),
                 url: str_field(format, "url"),
-                signature_cipher: str_field(format, "signatureCipher"),
+                // Older clients name the same field `cipher`.
+                signature_cipher: str_field(format, "signatureCipher")
+                    .or_else(|| str_field(format, "cipher")),
             })
         })
         .collect()
@@ -688,6 +875,8 @@ pub enum SearchItem {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchPage {
+    /// `responseContext.visitorData`, as on [`VideoInfo`].
+    pub visitor_data: Option<String>,
     pub items: Vec<SearchItem>,
     /// Token for the next page, fed back as
     /// [`SearchRequest::continuation`].
@@ -703,6 +892,7 @@ pub struct SearchPage {
 pub fn parse_search_response(raw: &Value) -> Result<SearchPage> {
     check_api_error(raw)?;
     let mut page = SearchPage {
+        visitor_data: response_visitor_data(raw),
         items: Vec::new(),
         continuation: None,
         estimated_results: u64_field(raw, "estimatedResults"),
@@ -823,12 +1013,40 @@ fn parse_search_playlist(renderer: &Value) -> Option<SearchItem> {
     })
 }
 
+/// The harness `verdict.streamingMode`, derived there from measured
+/// counts so the consumer does not re-derive policy from step
+/// internals. `Unknown` when the with-player step failed or an older
+/// summary carried no verdict.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StreamingMode {
+    DirectUrls,
+    SabrOnly,
+    CipheredNoUrl,
+    NoUrls,
+    #[default]
+    Unknown,
+}
+
+impl StreamingMode {
+    fn from_verdict(value: Option<&str>) -> Self {
+        match value {
+            Some("direct-urls") => StreamingMode::DirectUrls,
+            Some("sabr-only") => StreamingMode::SabrOnly,
+            Some("ciphered-no-url") => StreamingMode::CipheredNoUrl,
+            Some("no-urls") => StreamingMode::NoUrls,
+            _ => StreamingMode::Unknown,
+        }
+    }
+}
+
 /// The JSON summary `rust/bridge/youtubei-harness.mjs` prints, reduced
 /// to the fields a routing decision reads. Lengths and counts only,
 /// matching the harness: tokens and streaming URLs never appear in it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HarnessSummary {
+    pub schema_version: Option<u64>,
     pub video_id: String,
+    pub streaming_mode: StreamingMode,
     pub playability: Option<String>,
     pub title: Option<String>,
     pub formats: usize,
@@ -843,6 +1061,12 @@ pub struct HarnessSummary {
     /// The mint ran against a stub window, so its failure says nothing
     /// about the bridge mint path.
     pub po_token_window_stub: bool,
+    /// Length only, never the token: a minted token is a credential
+    /// for its attestation window and stays out of summaries/logs.
+    pub po_token_length: Option<usize>,
+    /// Attestation lifetime the mint reported (`validForSecs`).
+    pub po_token_valid_for_secs: Option<u64>,
+    pub po_token_bot_check_suspected: bool,
 }
 
 impl HarnessSummary {
@@ -850,6 +1074,11 @@ impl HarnessSummary {
     /// URL present: YouTube answered SABR-only, so playback needs the
     /// SABR route plus a PO token from a real window.
     pub fn sabr_only(&self) -> bool {
+        // A measured verdict decides; without one, fall back to the
+        // same three measured facts the harness derives it from.
+        if self.streaming_mode != StreamingMode::Unknown {
+            return self.streaming_mode == StreamingMode::SabrOnly;
+        }
         self.playability.as_deref() == Some("OK")
             && self.formats_with_url == 0
             && self.formats_with_signature_cipher == 0
@@ -867,10 +1096,18 @@ pub fn parse_harness_summary(raw: &Value) -> HarnessSummary {
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize
     };
+    let verdict = raw.get("verdict");
     HarnessSummary {
+        schema_version: u64_field(raw, "schemaVersion"),
         video_id: str_field(raw, "videoId").unwrap_or_default(),
-        playability: with_player
-            .and_then(|step| str_field(step, "playability"))
+        streaming_mode: StreamingMode::from_verdict(
+            verdict
+                .and_then(|verdict| verdict.get("streamingMode"))
+                .and_then(Value::as_str),
+        ),
+        playability: verdict
+            .and_then(|verdict| str_field(verdict, "playability"))
+            .or_else(|| with_player.and_then(|step| str_field(step, "playability")))
             .or_else(|| no_player.and_then(|step| str_field(step, "playability"))),
         title: no_player.and_then(|step| str_field(step, "title")),
         formats: count(with_player, "formats"),
@@ -885,19 +1122,80 @@ pub fn parse_harness_summary(raw: &Value) -> HarnessSummary {
             .unwrap_or(false),
         po_token_minted: mint
             .and_then(|step| step.get("ok"))
-            .and_then(Value::as_bool),
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                verdict
+                    .and_then(|verdict| verdict.get("poToken"))
+                    .and_then(|po| po.get("ok"))
+                    .and_then(Value::as_bool)
+            }),
         po_token_window_stub: mint
             .and_then(|step| step.get("windowStub"))
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                verdict
+                    .and_then(|verdict| verdict.get("poToken"))
+                    .and_then(|po| po.get("windowStub"))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false),
+        po_token_length: mint
+            .and_then(|step| step.get("tokenLength"))
+            .and_then(Value::as_u64)
+            .map(|length| length as usize),
+        po_token_valid_for_secs: mint.and_then(|step| u64_field(step, "validForSecs")),
+        po_token_bot_check_suspected: mint
+            .and_then(|step| step.get("botCheckSuspected"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
     }
 }
 
+fn response_visitor_data(raw: &Value) -> Option<String> {
+    raw.get("responseContext")
+        .and_then(|context| str_field(context, "visitorData"))
+}
+
+/// `reason` is absent on some refusals; the human text then lives in
+/// the error screen's reason/subreason runs.
+fn playability_reason(playability: &Value) -> Option<String> {
+    if let Some(reason) = str_field(playability, "reason") {
+        return Some(reason);
+    }
+    let screen = playability
+        .get("errorScreen")
+        .and_then(|screen| screen.get("playerErrorMessageRenderer"))?;
+    for field in ["reason", "subreason"] {
+        if let Some(text) = screen
+            .get(field)
+            .map(text_of)
+            .filter(|text| !text.is_empty())
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
 fn check_api_error(raw: &Value) -> Result<()> {
     if let Some(error) = raw.get("error") {
+        // Usually `{ code, message, status }`; a bare string and the
+        // `errors: [{ message }]` list shape also occur.
+        let message = error
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| str_field(error, "message"))
+            .or_else(|| {
+                error
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .and_then(|errors| errors.first())
+                    .and_then(|first| str_field(first, "message"))
+            })
+            .unwrap_or_default();
         return Err(Error::Api {
             code: u64_field(error, "code"),
-            message: str_field(error, "message").unwrap_or_default(),
+            message,
             status: str_field(error, "status"),
         });
     }
@@ -916,8 +1214,14 @@ fn str_field(value: &Value, field: &str) -> Option<String> {
 /// accept both shapes.
 fn u64_field(value: &Value, field: &str) -> Option<u64> {
     match value.get(field)? {
-        Value::Number(number) => number.as_u64(),
-        Value::String(text) => text.parse().ok(),
+        Value::Number(number) => number.as_u64().or_else(|| {
+            // A float that is exactly an integer (`140.0`) still counts.
+            number
+                .as_f64()
+                .filter(|float| float.fract() == 0.0 && *float >= 0.0)
+                .map(|float| float as u64)
+        }),
+        Value::String(text) => text.trim().parse().ok(),
         _ => None,
     }
 }
@@ -1453,6 +1757,199 @@ mod tests {
             "{raw}"
         );
         assert!(raw.contains(r#""query":"big buck bunny""#), "{raw}");
+    }
+
+    #[test]
+    fn blank_po_token_and_zero_timestamp_never_reach_the_body() {
+        for request in [
+            PlayerRequest::new("jNQXAC9IVRw").with_po_token(Some("  ".into())),
+            PlayerRequest {
+                video_id: "jNQXAC9IVRw".into(),
+                po_token: Some(String::new()),
+                signature_timestamp: Some(0),
+            },
+        ] {
+            assert!(!request.has_po_token());
+            let body = request.body(&context());
+            assert!(body.get("serviceIntegrityDimensions").is_none());
+            assert!(body.get("playbackContext").is_none());
+        }
+        // Surrounding whitespace is trimmed, the token itself is not.
+        let request = PlayerRequest::new("jNQXAC9IVRw")
+            .with_po_token(Some(" token-1 ".into()))
+            .with_signature_timestamp(Some(20000));
+        assert!(request.has_po_token());
+        assert_eq!(
+            request.body(&context())["serviceIntegrityDimensions"]["poToken"],
+            "token-1"
+        );
+    }
+
+    #[test]
+    fn po_token_rides_format_manifest_and_caption_urls() {
+        let mut raw = sabr_player_fixture(0);
+        raw["streamingData"]["formats"] = json!([
+            { "itag": 18, "mimeType": "video/mp4",
+              "url": "https://rr.example/v18?pot=old&x=1#frag" },
+            { "itag": 140, "mimeType": "audio/mp4", "cipher": "s=abc&url=https://rr.example/a" }
+        ]);
+        raw["streamingData"]["dashManifestUrl"] =
+            json!("https://rr.example/api/manifest/dash/id/1");
+        raw["streamingData"]["hlsManifestUrl"] =
+            json!("https://rr.example/api/manifest/hls_variant/id/1/playlist/index.m3u8");
+        raw["captions"]["playerCaptionsTracklistRenderer"]["captionTracks"][0]["baseUrl"] =
+            json!("https://www.youtube.com/api/timedtext?v=jNQXAC9IVRw&xosf=1&lang=en");
+        let info = parse_player_response(&raw).unwrap();
+
+        // Legacy `cipher` classifies as ciphered, direct URL wins the
+        // route, and the SABR entry point remains as fallback.
+        assert_eq!(info.ciphered_count(), 1);
+        assert_eq!(info.absent_url_count(), 0);
+        assert_eq!(info.playback_route(), PlaybackRoute::Direct);
+        assert!(info.has_sabr_fallback());
+        assert!(!info.retry_with_po_token());
+        assert_eq!(
+            info.formats[0].url_with_po_token(Some("tok/en")).as_deref(),
+            Some("https://rr.example/v18?pot=tok%2Fen&x=1#frag")
+        );
+        assert_eq!(
+            info.formats[0].url_with_po_token(Some(" ")).as_deref(),
+            Some("https://rr.example/v18?pot=old&x=1#frag")
+        );
+        assert_eq!(info.formats[1].url_with_po_token(Some("token-1")), None);
+        assert_eq!(
+            info.streaming
+                .dash_manifest_url_with_po_token(Some("token-1"))
+                .as_deref(),
+            Some("https://rr.example/api/manifest/dash/id/1?pot=token-1&mpd_version=7")
+        );
+        assert_eq!(
+            info.streaming
+                .hls_manifest_url_with_po_token(Some("token-1"))
+                .as_deref(),
+            Some(
+                "https://rr.example/api/manifest/hls_variant/id/1/playlist/index.m3u8?pot=token-1"
+            )
+        );
+        assert_eq!(
+            info.captions[0].url_with_po_token(Some("token-1"), "WEB"),
+            "https://www.youtube.com/api/timedtext?v=jNQXAC9IVRw&lang=en&potc=1&pot=token-1&c=WEB"
+        );
+        assert_eq!(
+            info.captions[0].url_with_po_token(None, "WEB"),
+            "https://www.youtube.com/api/timedtext?v=jNQXAC9IVRw&lang=en&c=WEB"
+        );
+    }
+
+    #[test]
+    fn mixed_answers_classify_by_strongest_route() {
+        // Ciphered formats plus a SABR URL: decipher first, SABR is
+        // the fallback, and a token retry is not the next step.
+        let mut raw = sabr_player_fixture(0);
+        raw["streamingData"]["adaptiveFormats"] = json!([
+            { "itag": 140, "mimeType": "audio/mp4", "signatureCipher": "s=abc" }
+        ]);
+        let info = parse_player_response(&raw).unwrap();
+        assert_eq!(info.playback_route(), PlaybackRoute::NeedsDecipher);
+        assert!(info.has_sabr_fallback());
+        assert!(!info.retry_with_po_token());
+
+        // Manifest plus SABR: SABR wins, token retry may attest it.
+        let mut raw = sabr_player_fixture(2);
+        raw["streamingData"]["hlsManifestUrl"] = json!("https://rr.example/live.m3u8");
+        let info = parse_player_response(&raw).unwrap();
+        assert!(matches!(info.playback_route(), PlaybackRoute::Sabr { .. }));
+        assert!(info.retry_with_po_token());
+
+        // Empty strings are absent values, not URLs: no streams.
+        let raw = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "formats": [{ "itag": 18.0, "mimeType": "video/mp4",
+                              "url": "", "signatureCipher": "" }],
+                "serverAbrStreamingUrl": ""
+            }
+        });
+        let info = parse_player_response(&raw).unwrap();
+        assert_eq!(info.formats[0].itag, 18);
+        assert_eq!(info.playback_route(), PlaybackRoute::NoStreams);
+        assert!(info.retry_with_po_token());
+
+        // Bot check: reason from the error screen, token retry helps.
+        let raw = json!({
+            "responseContext": { "visitorData": "visitor-2" },
+            "playabilityStatus": {
+                "status": "LOGIN_REQUIRED",
+                "errorScreen": { "playerErrorMessageRenderer": {
+                    "subreason": { "runs": [{ "text": "Sign in to confirm " },
+                                            { "text": "you're not a bot" }] }
+                } }
+            }
+        });
+        let info = parse_player_response(&raw).unwrap();
+        assert_eq!(info.visitor_data.as_deref(), Some("visitor-2"));
+        assert_eq!(
+            info.playability.reason.as_deref(),
+            Some("Sign in to confirm you're not a bot")
+        );
+        assert!(info.retry_with_po_token());
+
+        // API error shapes beyond the usual object.
+        for raw in [
+            json!({ "error": "quota exceeded" }),
+            json!({ "error": { "errors": [{ "message": "bad key" }] } }),
+        ] {
+            assert!(matches!(
+                parse_player_response(&raw),
+                Err(Error::Api { message, .. }) if !message.is_empty()
+            ));
+        }
+    }
+
+    #[test]
+    fn harness_summary_reads_verdict_and_successful_mint() {
+        // The jsdom run: verdict present, mint ok, lengths only.
+        let raw = json!({
+            "schemaVersion": 1,
+            "kind": "opentubex-youtubei-harness",
+            "anonymous": true,
+            "videoId": "jNQXAC9IVRw",
+            "steps": {
+                "extractor-with-player": {
+                    "ok": true, "playability": "OK", "formats": 0,
+                    "adaptiveFormats": 14, "formatsWithUrl": 0,
+                    "formatsWithSignatureCipher": 0,
+                    "serverAbrStreamingUrlLength": 512
+                },
+                "search": { "ok": true },
+                "po-token-mint": {
+                    "ok": true, "windowStub": false,
+                    "tokenLength": 128, "validForSecs": 43100
+                }
+            },
+            "verdict": {
+                "videoOk": true, "playability": "OK",
+                "streamingMode": "sabr-only",
+                "formatsWithUrl": 0, "formatsWithSignatureCipher": 0,
+                "serverAbrStreamingUrlPresent": true, "searchOk": true,
+                "poToken": { "attempted": true, "ok": true, "windowStub": false }
+            }
+        });
+        let summary = parse_harness_summary(&raw);
+        assert_eq!(summary.schema_version, Some(1));
+        assert_eq!(summary.streaming_mode, StreamingMode::SabrOnly);
+        assert!(summary.sabr_only());
+        assert_eq!(summary.po_token_minted, Some(true));
+        assert!(!summary.po_token_window_stub);
+        assert_eq!(summary.po_token_length, Some(128));
+        assert_eq!(summary.po_token_valid_for_secs, Some(43100));
+
+        // A verdict that measured direct URLs outranks stale counts.
+        let mut raw = raw;
+        raw["verdict"]["streamingMode"] = json!("direct-urls");
+        let summary = parse_harness_summary(&raw);
+        assert_eq!(summary.streaming_mode, StreamingMode::DirectUrls);
+        assert!(!summary.sabr_only());
     }
 
     #[test]

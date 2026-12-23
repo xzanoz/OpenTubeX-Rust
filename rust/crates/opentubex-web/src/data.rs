@@ -1540,6 +1540,60 @@ pub fn innertube_request_for_route(
     }
 }
 
+/// The Innertube session the shell/bridge injected into the
+/// settings carrier (`innertubeClientVersion` and friends), or
+/// `None` when it injected none. The client version is the gate:
+/// it is a session value (`getContext()` in `local.js`), never
+/// invented here, so without it the local backend does not exist
+/// for this build and [`route_backend_plan`] falls back to
+/// Invidious exactly like a build without the local API. Client
+/// name, `hl`, and `gl` default to the youtubei.js session
+/// defaults (`WEB`, `en`, `US`); visitor data and the API key
+/// stay absent unless the session supplied them.
+pub fn innertube_context_from_settings(data: &AppData) -> Option<InnertubeContext> {
+    let client_version = data.setting_str("innertubeClientVersion", "").trim();
+    if client_version.is_empty() {
+        return None;
+    }
+    let optional = |key: &str| {
+        let value = data.setting_str(key, "").trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    };
+    Some(InnertubeContext {
+        client_name: optional("innertubeClientName").unwrap_or_else(|| "WEB".to_owned()),
+        client_version: client_version.to_owned(),
+        hl: optional("innertubeHl").unwrap_or_else(|| "en".to_owned()),
+        gl: optional("innertubeGl").unwrap_or_else(|| "US".to_owned()),
+        visitor_data: optional("innertubeVisitorData"),
+        api_key: optional("innertubeApiKey"),
+        client_name_id: optional("innertubeClientNameId"),
+    })
+}
+
+/// Backends to try for one route, in order: [`api_order`] with
+/// the local API supported only where it can actually answer —
+/// a session was injected ([`innertube_context_from_settings`])
+/// and the route is one [`innertube_request_for_route`] builds a
+/// request for (watch, search). Every other route keeps the
+/// Invidious path, whatever the preference says.
+pub fn route_backend_plan(data: &AppData, route: &Route) -> Vec<Backend> {
+    let supports_local = innertube_context_from_settings(data).is_some()
+        && matches!(route, Route::Watch { .. } | Route::Search { .. });
+    api_order(data, supports_local)
+}
+
+/// A raw Innertube answer for `route` as the document its screen
+/// reads, dispatching to the per-endpoint folder. `Err` for
+/// routes the local API does not answer here, so a caller mixing
+/// the plan up fails loudly instead of rendering a raw answer.
+pub fn innertube_document_for_route(route: &Route, raw: &Value) -> Result<Value, String> {
+    match route {
+        Route::Watch { .. } => innertube_player_document(raw),
+        Route::Search { .. } => innertube_search_document(raw),
+        _ => Err("the local API does not answer this route yet".to_owned()),
+    }
+}
+
 fn innertube_error(raw: &Value) -> Option<String> {
     let error = raw.get("error")?;
     Some(
@@ -2899,6 +2953,54 @@ mod tests {
         data.settings.insert("backendFallback".into(), json!(false));
         assert_eq!(api_order(&data, true), [Backend::Invidious]);
         assert_eq!(api_order(&data, false), [Backend::Invidious]);
+    }
+
+    #[test]
+    fn innertube_context_and_plan_need_an_injected_session() {
+        let watch = Route::Watch { id: "v1".into() };
+        let search = Route::Search {
+            query: "lofi".into(),
+        };
+        let mut data = AppData::default();
+        // No session injected: no context, and watch/search keep
+        // the Invidious path even though the JS default preference
+        // is local.
+        assert_eq!(innertube_context_from_settings(&data), None);
+        assert_eq!(route_backend_plan(&data, &watch), [Backend::Invidious]);
+        assert_eq!(route_backend_plan(&data, &search), [Backend::Invidious]);
+
+        data.settings
+            .insert("innertubeClientVersion".into(), json!("2.20261223.01.00"));
+        data.settings
+            .insert("innertubeVisitorData".into(), json!("visitor-1"));
+        let context = innertube_context_from_settings(&data).unwrap();
+        assert_eq!(context.client_name, "WEB");
+        assert_eq!(context.hl, "en");
+        assert_eq!(context.visitor_data.as_deref(), Some("visitor-1"));
+        assert_eq!(context.api_key, None);
+        // Local first by default, Invidious joins only with
+        // fallback permission; routes the local API cannot answer
+        // never plan it.
+        assert_eq!(route_backend_plan(&data, &watch), [Backend::Local]);
+        data.settings.insert("backendFallback".into(), json!(true));
+        assert_eq!(
+            route_backend_plan(&data, &search),
+            [Backend::Local, Backend::Invidious]
+        );
+        assert_eq!(
+            route_backend_plan(&data, &Route::History),
+            [Backend::Invidious]
+        );
+        data.settings
+            .insert("backendPreference".into(), json!("invidious"));
+        assert_eq!(
+            route_backend_plan(&data, &watch),
+            [Backend::Invidious, Backend::Local]
+        );
+
+        // The document dispatch refuses routes without a folder.
+        assert!(innertube_document_for_route(&Route::History, &json!({})).is_err());
+        assert!(innertube_document_for_route(&search, &json!({})).is_ok());
     }
 
     #[test]

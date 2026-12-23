@@ -14,9 +14,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  BridgeError, OpenTubeXBridge, attachPlayer, createExtractor, createPlayer,
-  discardAttestation, emitEvent, mintFromAttestation, mintPoToken, onEvent,
-  poTokenValidForSecs, send
+  BridgeError, OpenTubeXBridge, SABR_MANIFEST_MIME_TYPE, attachPlayer,
+  createExtractor, createPlayer, discardAttestation, emitEvent,
+  mintFromAttestation, mintPoToken, onEvent, poTokenValidForSecs, send
 } from './player-bridge.js'
 
 function mockLibrary({ poHook, createError, basicInfoError } = {}) {
@@ -52,9 +52,18 @@ function mockLibrary({ poHook, createError, basicInfoError } = {}) {
             playability_status: { status: 'OK' },
             basic_info: { id: videoId, title: 'Mock video' },
             captions: { caption_tracks: [] },
+            cpn: 'mock-cpn',
+            player_config: {
+              media_common_config: {
+                media_ustreamer_request_config: {
+                  video_playback_ustreamer_config: 'mock-ustreamer-config'
+                }
+              }
+            },
             streaming_data: {
               dash_manifest_url: 'https://example.invalid/dash?sig=abc',
               hls_manifest_url: 'https://example.invalid/hls?sig=abc',
+              server_abr_streaming_url: 'https://example.invalid/sabr?sig=abc',
               formats: [{
                 itag: 18, mime_type: 'video/mp4', bitrate: 500000,
                 width: 640, height: 360, quality_label: '360p', fps: 30,
@@ -68,6 +77,21 @@ function mockLibrary({ poHook, createError, basicInfoError } = {}) {
                 itag: 140, mime_type: 'audio/mp4', bitrate: 128000,
                 audio_quality: 'AUDIO_QUALITY_MEDIUM',
                 url: 'https://example.invalid/format140'
+              }, {
+                // SABR-only shape: no url, no signature_cipher, but the
+                // manifest inputs Rust needs are all present.
+                itag: 248, mime_type: 'video/webm; codecs="vp9"',
+                bitrate: 2500000, width: 1920, height: 1080, fps: 30,
+                quality: 'hd1080', approx_duration_ms: '60000',
+                last_modified_ms: '1700000000000', xtags: 'mock-xtags',
+                init_range: { start: '0', end: '740' },
+                index_range: { start: '741', end: '2000' },
+                is_original: true, has_video: true, has_audio: false,
+                has_text: false,
+                color_info: {
+                  transfer_characteristics: 'mock-transfer',
+                  primaries: 'mock-primaries'
+                }
               }]
             }
           }
@@ -131,6 +155,23 @@ test('getBasicInfo: deciphered DASH/HLS URLs, format views, host PO hook', async
     url: 'https://example.invalid/format18'
   }])
   assert.equal(info.adaptiveFormats[0].url, 'https://example.invalid/format140')
+  // SABR session inputs, deciphered like the manifest URLs.
+  assert.equal(info.serverAbrStreamingUrl,
+    'https://example.invalid/sabr?sig=abc&deciphered=1')
+  assert.equal(info.cpn, 'mock-cpn')
+  assert.equal(info.ustreamerConfig, 'mock-ustreamer-config')
+  assert.deepEqual(info.adaptiveFormats[1], {
+    itag: 248, mimeType: 'video/webm; codecs="vp9"', bitrate: 2500000,
+    width: 1920, height: 1080, quality: 'hd1080', fps: 30,
+    approxDurationMs: '60000', lastModifiedMs: '1700000000000',
+    xtags: 'mock-xtags',
+    initRange: { start: '0', end: '740' },
+    indexRange: { start: '741', end: '2000' },
+    isOriginal: true, hasVideo: true, hasAudio: false, hasText: false,
+    colorTransferCharacteristics: 'mock-transfer',
+    colorPrimaries: 'mock-primaries',
+    url: null
+  })
   assert.equal(info.streamingData.dash_manifest_url, info.dashManifestUrl)
   // Plain data only: the whole result survives a JSON round trip.
   assert.deepEqual(JSON.parse(JSON.stringify(info.formats))[0].itag, 18)
@@ -251,6 +292,7 @@ function mockShaka({ loadError, attachError, engineError } = {}) {
     isDynamic() { return true }
     isBuffering() { return false }
     getManifestType() { return 'dash' }
+    getManifest() { return { mockManifest: true } }
     getVariantTracks() {
       return [
         { id: 1, active: true, height: 720, bandwidth: 1000 },
@@ -590,6 +632,15 @@ test('send: routes Rust commands, applies muted, coded failures', async () => {
       }))
       assert.deepEqual(calls.load, [['https://example.invalid/m.mpd', 3, undefined]])
       assert.equal(video.paused, false)
+      await send(JSON.stringify({
+        type: 'load', manifestSrc: 'data:application/sabr+json,%7B%7D',
+        mimeType: 'application/sabr+json'
+      }))
+      assert.deepEqual(calls.load.at(-1),
+        ['data:application/sabr+json,%7B%7D', 0, 'application/sabr+json'])
+      await rejectsWithCode(
+        send('{"type":"load","manifestSrc":"x","mimeType":3}'),
+        'bridge/invalid-argument')
       await send('{"type":"setVolume","volume":2,"muted":true}')
       assert.equal(video.volume, 1)
       assert.equal(video.muted, true)
@@ -603,6 +654,90 @@ test('send: routes Rust commands, applies muted, coded failures', async () => {
     } finally {
       attachPlayer(null)
     }
+  })
+})
+
+// SABR wiring against mocks only: the host sabrSetup stands in for the
+// app's SabrManifestParser/SabrSchemePlugin registration, and the mock
+// Shaka records the load. This proves the bridge hands Shaka the same
+// data: URI + MIME type the app does and runs plugin cleanup; it does
+// not prove a real SABR session or YouTube playback.
+test('loadSabr: data URI manifest, host setup, cleanup lifecycle', async () => {
+  const manifest = {
+    scheme: 'sabr0', duration: 60,
+    formats: [{ itag: 248, mimeType: 'video/webm', bitrate: 2500000 }],
+    captions: []
+  }
+  const sabrData = {
+    scheme: 'sabr0', url: 'https://example.invalid/sabr?cpn=mock-cpn',
+    poToken: 'mock-token', ustreamerConfig: 'mock-ustreamer-config'
+  }
+  const setups = []
+  const cleanups = []
+  await withMockPlayer({}, async ({ player, video, calls }) => {
+    attachPlayer(player)
+    try {
+      await send(JSON.stringify({
+        type: 'loadSabr', manifest, sabrData, startTime: 2, autoplay: true
+      }))
+      assert.equal(setups.length, 1)
+      assert.deepEqual(setups[0].sabrData, sabrData)
+      assert.equal(typeof setups[0].ctx.shaka.Player, 'function')
+      assert.equal(setups[0].ctx.video, video)
+      assert.deepEqual(setups[0].ctx.getManifest(), { mockManifest: true })
+      const [uri, startTime, mimeType] = calls.load.at(-1)
+      assert.equal(mimeType, SABR_MANIFEST_MIME_TYPE)
+      assert.equal(startTime, 2)
+      assert.ok(uri.startsWith(`data:${SABR_MANIFEST_MIME_TYPE},`))
+      assert.deepEqual(
+        JSON.parse(decodeURIComponent(uri.slice(uri.indexOf(',') + 1))), manifest)
+      assert.equal(video.paused, false)
+      // A plain load tears the SABR scheme down first.
+      await player.load('https://example.invalid/m.mpd')
+      assert.deepEqual(cleanups, ['sabr0'])
+      // Reloading SABR, then unload, then destroy: one cleanup each.
+      await player.loadSabr(manifest, { sabrData })
+      await player.loadSabr(manifest, { sabrData })
+      assert.deepEqual(cleanups, ['sabr0', 'sabr0'])
+      await player.unload()
+      assert.deepEqual(cleanups, ['sabr0', 'sabr0', 'sabr0'])
+      await player.loadSabr(manifest, { sabrData })
+      await player.destroy()
+      assert.equal(cleanups.length, 4)
+    } finally {
+      attachPlayer(null)
+    }
+  }, {
+    sabrSetup: (data, ctx) => {
+      setups.push({ sabrData: data, ctx })
+      return { cleanup: () => cleanups.push(data.scheme) }
+    }
+  })
+
+  // Validation and failure paths, still mock-only.
+  await withMockPlayer({ loadError: new Error('HTTP 403') }, async ({ player }) => {
+    await rejectsWithCode(player.loadSabr(null), 'player/invalid-argument')
+    await rejectsWithCode(
+      player.loadSabr({ scheme: 'sabr0', formats: [] }), 'player/invalid-argument')
+    await rejectsWithCode(
+      player.loadSabr(manifest, { sabrData: { ...sabrData, scheme: 'other' } }),
+      'player/invalid-argument')
+    // Failed Shaka load still cleans the scheme registration up.
+    const before = cleanups.length
+    await rejectsWithCode(
+      player.loadSabr(manifest, { sabrData }), 'player/operation-failed')
+    assert.equal(cleanups.length, before + 1)
+    await player.destroy()
+  }, {
+    sabrSetup: data => ({ cleanup: () => cleanups.push(data.scheme) })
+  })
+  // sabrData without a host setup is refused, not silently unregistered.
+  await withMockPlayer({}, async ({ player }) => {
+    await rejectsWithCode(
+      player.loadSabr(manifest, { sabrData }), 'player/invalid-argument')
+    // No sabrData: host registered parser+scheme itself, bridge just loads.
+    await player.loadSabr(manifest)
+    await player.destroy()
   })
 })
 
