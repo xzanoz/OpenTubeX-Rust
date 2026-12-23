@@ -309,8 +309,14 @@ if index.is_file():
             r"srcset\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s>]+))", html, re.I):
         refs += [entry.strip().split()[0]
                  for entry in (a or b or c).split(",") if entry.strip()]
+    # from/import take a bare quoted specifier; init/fetch/
+    # importScripts must be calls. Without the parenthesis a
+    # preload link's as="fetch" type="application/wasm" scans
+    # as fetch(' type=') in Trunk's index.
     refs += re.findall(
-        r"\b(?:from|import|init|fetch|importScripts)\s*\(?\s*"
+        r"\b(?:from|import)\s+['\"`]([^'\"`]+)['\"`]", html)
+    refs += re.findall(
+        r"\b(?:import|init|fetch|importScripts)\s*\(\s*"
         r"['\"`]([^'\"`]+)['\"`]", html)
     refs += re.findall(
         r"\bnew\s+(?:URL|Worker)\s*\(\s*['\"`]([^'\"`]+)['\"`]", html)
