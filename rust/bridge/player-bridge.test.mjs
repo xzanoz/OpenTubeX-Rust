@@ -2140,3 +2140,168 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   assert.equal(errored.verdict, 'blocked')
   assert.equal(errored.passed, false)
 })
+
+// External media against the mock Shaka only: loadExternal classifies
+// direct media and DASH/HLS manifests onto the same player.load the
+// YouTube path uses, rejects embed/page/unsupported input with
+// player/external-unsupported before any teardown, and cleans the
+// SABR registration and its own state up on the next load, unload
+// and destroy. No real external stream is fetched or decoded here.
+test('loadExternal: direct media, HLS/DASH, mimeType and kind hints', async () => {
+  await withMockPlayer({}, async ({ player, video, calls }) => {
+    attachPlayer(player)
+    try {
+      // Extension inference, query string and all.
+      assert.deepEqual(
+        await player.loadExternal('https://cdn.example.invalid/movie.mp4?sig=x'),
+        { kind: 'direct', mimeType: 'video/mp4' })
+      assert.deepEqual(calls.load.at(-1),
+        ['https://cdn.example.invalid/movie.mp4?sig=x', null, 'video/mp4'])
+      assert.deepEqual(player.getState().external,
+        { kind: 'direct', mimeType: 'video/mp4' })
+      assert.deepEqual(
+        await player.loadExternal('https://cdn.example.invalid/live.m3u8', 'hls'),
+        { kind: 'direct', mimeType: 'application/x-mpegurl' })
+      assert.deepEqual(
+        await player.loadExternal('https://cdn.example.invalid/manifest.mpd',
+          { startTime: 12 }),
+        { kind: 'direct', mimeType: 'application/dash+xml' })
+      assert.deepEqual(calls.load.at(-1),
+        ['https://cdn.example.invalid/manifest.mpd', 12, 'application/dash+xml'])
+      // No extension: the source's mimeType (legacyFormats shape)
+      // and a kind hint each carry the classification, codecs kept.
+      assert.deepEqual(
+        await player.loadExternal('https://cdn.example.invalid/videoplayback?id=1',
+          { kind: 'direct', mimeType: 'video/webm; codecs="vp9"' }),
+        { kind: 'direct', mimeType: 'video/webm; codecs="vp9"' })
+      assert.deepEqual(
+        await player.loadExternal('https://cdn.example.invalid/hls/playlist',
+          { kind: 'hls' }),
+        { kind: 'direct', mimeType: 'application/x-mpegurl' })
+      // Manifest mimeType parameters are dropped to the base type
+      // Shaka registers its parsers under; data:/blob: need theirs.
+      assert.deepEqual(
+        await player.loadExternal('data:application/dash+xml,%3CMPD%2F%3E'),
+        { kind: 'direct', mimeType: 'application/dash+xml' })
+      assert.deepEqual(
+        await player.loadExternal('blob:https://example.invalid/1234',
+          { mimeType: 'audio/mpeg' }),
+        { kind: 'direct', mimeType: 'audio/mpeg' })
+      // The Rust command shape, autoplay included.
+      assert.deepEqual(
+        await send(JSON.stringify({
+          type: 'loadExternal', videoId: 'ext1',
+          url: 'https://cdn.example.invalid/track.mp3', embed: false,
+          mimeType: null, startTime: 3, autoplay: true
+        })),
+        { kind: 'direct', mimeType: 'audio/mpeg' })
+      assert.deepEqual(calls.load.at(-1),
+        ['https://cdn.example.invalid/track.mp3', 3, 'audio/mpeg'])
+      assert.equal(video.paused, false)
+      await rejectsWithCode(send('{"type":"loadExternal"}'),
+        'bridge/invalid-argument')
+      await rejectsWithCode(
+        send('{"type":"loadExternal","url":"https://x.invalid/a.mp4","embed":"yes"}'),
+        'bridge/invalid-argument')
+      await player.destroy()
+    } finally {
+      attachPlayer(null)
+    }
+  })
+})
+
+test('loadExternal: embed and unsupported input reject coded, stream untouched', async () => {
+  const cleanups = []
+  await withMockPlayer({}, async ({ player, calls }) => {
+    const manifest = {
+      scheme: 'sabr0', duration: 60,
+      formats: [{ itag: 248, mimeType: 'video/webm', bitrate: 2500000 }],
+      captions: []
+    }
+    await player.loadSabr(manifest, {
+      sabrData: { scheme: 'sabr0', url: 'https://example.invalid/sabr' }
+    })
+    const loadsBefore = calls.load.length
+    // Embed, by kind and by the embed flag Rust sends.
+    await rejectsWithCode(
+      player.loadExternal('https://player.example.invalid/embed/1', 'embed'),
+      'player/external-unsupported')
+    await rejectsWithCode(
+      player.loadExternal('https://player.example.invalid/embed/1', { embed: true }),
+      'player/external-unsupported')
+    // A page URL with nothing to classify it by, a non-media MIME
+    // type, and a scheme the host must resolve first.
+    await rejectsWithCode(
+      player.loadExternal('https://www.twitch.tv/somechannel'),
+      'player/external-unsupported')
+    await rejectsWithCode(
+      player.loadExternal('https://example.invalid/watch',
+        { mimeType: 'text/html' }),
+      'player/external-unsupported')
+    await rejectsWithCode(
+      player.loadExternal('rtmp://example.invalid/live/stream'),
+      'player/external-unsupported')
+    await rejectsWithCode(
+      player.loadExternal('blob:https://example.invalid/1234'),
+      'player/external-unsupported')
+    // Malformed input is invalid-argument, not unsupported.
+    await rejectsWithCode(player.loadExternal(''), 'player/invalid-argument')
+    await rejectsWithCode(
+      player.loadExternal('https://cdn.example.invalid/a.mp4', 'weird'),
+      'player/invalid-argument')
+    await rejectsWithCode(
+      player.loadExternal('https://cdn.example.invalid/a.mp4', { startTime: -1 }),
+      'player/invalid-argument')
+    // Nothing was torn down or loaded over the SABR stream.
+    assert.deepEqual(cleanups, [])
+    assert.equal(calls.load.length, loadsBefore)
+    assert.equal(player.getState().external, null)
+    await player.destroy()
+    assert.deepEqual(cleanups, ['sabr0'])
+  }, {
+    sabrSetup: data => ({ cleanup: () => cleanups.push(data.scheme) })
+  })
+})
+
+test('loadExternal: cleanup on next load, unload, destroy; failed load clears', async () => {
+  const cleanups = []
+  await withMockPlayer({}, async ({ player }) => {
+    const manifest = {
+      scheme: 'sabr0', duration: 60,
+      formats: [{ itag: 248, mimeType: 'video/webm', bitrate: 2500000 }],
+      captions: []
+    }
+    const sabrData = { scheme: 'sabr0', url: 'https://example.invalid/sabr' }
+    // A supported external load tears the SABR scheme down first.
+    await player.loadSabr(manifest, { sabrData })
+    await player.loadExternal('https://cdn.example.invalid/a.webm')
+    assert.deepEqual(cleanups, ['sabr0'])
+    assert.deepEqual(player.getState().external,
+      { kind: 'direct', mimeType: 'video/webm' })
+    // A plain load and an unload each clear the external record.
+    await player.load('https://example.invalid/m.mpd')
+    assert.equal(player.getState().external, null)
+    await player.loadExternal('https://cdn.example.invalid/a.webm')
+    await player.unload()
+    assert.equal(player.getState().external, null)
+    // Destroy clears it too, and loadExternal after destroy is coded.
+    await player.loadExternal('https://cdn.example.invalid/a.webm')
+    await player.destroy()
+    assert.equal(player.getState().external, null)
+    await rejectsWithCode(
+      player.loadExternal('https://cdn.example.invalid/a.webm'),
+      'player/destroyed')
+  }, {
+    sabrSetup: data => ({ cleanup: () => cleanups.push(data.scheme) })
+  })
+
+  // A Shaka load failure is operation-failed and leaves no
+  // external source recorded.
+  await withMockPlayer({ loadError: new Error('HTTP 403') }, async ({ player }) => {
+    await rejectsWithCode(
+      player.loadExternal('https://cdn.example.invalid/a.mp4'),
+      'player/operation-failed')
+    assert.equal(player.getState().external, null)
+    await player.destroy()
+  })
+})

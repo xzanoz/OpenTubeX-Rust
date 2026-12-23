@@ -38,8 +38,9 @@
 <ul id="checklist">
   <li>Phone viewport, no horizontal overflow:
     <span id="check-viewport" class="todo">not run</span></li>
-  <li>Dist assets reachable from this origin (index, CSS, bridge,
-    Shaka, WASM, bundled instance list):
+  <li>Dist assets reachable from this origin (index, its single
+    CSP/viewport meta with no wildcard script source, every local
+    reference it names, bridge, Shaka, bundled instance list):
     <span id="check-dist" class="todo">not run</span></li>
   <li>Locale files fetch and parse as text (en-US, id):
     <span id="check-locale" class="todo">not run</span></li>
@@ -58,6 +59,10 @@
   <li>SABR wiring against a mock (registration, segment forwarding,
     init/index hook, cleanup; no YouTube, no real segment):
     <span id="check-sabr" class="todo">not run</span></li>
+  <li>Bridge <code>loadExternal</code> command (external/embed URL
+    sent from Rust through <code>send</code>): this page does not
+    exercise it, and the Shaka/SABR checks above do not cover it:
+    <span id="check-load-external" class="todo">not run</span></li>
   <li>Real youtubei.js extractor + one Innertube search:
     <span id="check-extractor" class="todo">not run</span></li>
   <li>Player error surface (missing Shaka URL, no playback):
@@ -79,7 +84,8 @@
   same-origin 404s observed along the way). Every check reports
   <code>not-run</code>, <code>pass</code>, or <code>fail</code> in the
   gate JSON; nothing is a pass until it ran. The extractor and
-  bgutils checks stay manual below
+  bgutils checks stay manual below, and <code>loadExternal</code>
+  stays <code>not-run</code> (nothing here sends that command),
   (CDN + real Innertube), and the manual dist-app screenshot item
   above can never be run by this page. Every result lands in the
   checklist, the log, and the machine-readable summary under it
@@ -88,7 +94,7 @@
 </p>
 <button id="run-all" type="button">Run automated gate checks</button>
 <p id="run-all-verdict" aria-live="polite">Not run yet.</p>
-<pre id="gate-json">{"schemaVersion":1,"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"}},"player":null,"sabr":null}</pre>
+<pre id="gate-json">{"schemaVersion":1,"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"not-run"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"}},"player":null,"sabr":null}</pre>
 
 <h2>Environment</h2>
 <pre id="env">reading...</pre>
@@ -253,8 +259,13 @@ log(`bridge module loaded: createExtractor is ${typeof createExtractor}, ` +
 // whoever (or whatever) records the run. Every check starts as
 // status "not-run" and only a check that actually ran may change it
 // to "pass" or "fail"; there is no other way to earn a pass here.
+// 'load-external' is listed so the JSON says not-run out loud: no
+// button on this page sends that bridge command, so nothing may
+// ever setCheck it here. It only earns a verdict in a run that
+// actually drives loadExternal through the bridge.
 const CHECK_IDS = ['viewport', 'dist', 'locale', 'instance', 'clean',
-  'fetch', 'shaka', 'sabr', 'extractor', 'player-error', 'bgutils']
+  'fetch', 'shaka', 'sabr', 'load-external', 'extractor',
+  'player-error', 'bgutils']
 const gate = {
   schemaVersion: 1,
   checks: Object.fromEntries(CHECK_IDS.map(id => [id, { status: 'not-run' }])),
@@ -357,14 +368,29 @@ addEventListener('resize', showEnv)
 document.getElementById('env-check').addEventListener('click', () => {
   showEnv().forEach(line => log(`env ${line}`))
   const phoneWidth = innerWidth <= 480
-  const noOverflow = document.documentElement.scrollWidth <= innerWidth
-  const ok = phoneWidth && noOverflow
-  log(`viewport check: phoneWidth(<=480)=${phoneWidth} noOverflow=${noOverflow}`)
+  const scrollWidth = Math.max(document.documentElement.scrollWidth,
+    document.body?.scrollWidth ?? 0)
+  const noOverflow = scrollWidth <= innerWidth
+  // A narrow desktop window is not a phone viewport: require the
+  // single viewport meta this page ships and touch points, so the
+  // pass cannot be earned by resizing alone.
+  const metas = document.querySelectorAll('meta[name="viewport"]')
+  const tokens = Object.fromEntries((metas[0]?.content ?? '')
+    .split(',').map(part => part.trim().split('='))
+    .filter(part => part.length === 2))
+  const metaOk = metas.length === 1 && tokens.width === 'device-width' &&
+    ['1', '1.0'].includes(tokens['initial-scale']) &&
+    tokens['viewport-fit'] === 'cover'
+  const touch = navigator.maxTouchPoints > 0
+  const ok = phoneWidth && noOverflow && metaOk && touch
+  log(`viewport check: phoneWidth(<=480)=${phoneWidth} noOverflow=${noOverflow} ` +
+    `viewportMetaOk=${metaOk} (${metas.length} meta) touch=${touch}`)
   setCheck('viewport', ok,
     ok ? `pass at ${innerWidth}x${innerHeight}, no horizontal overflow, ` +
          `maxTouchPoints=${navigator.maxTouchPoints}`
-       : `FAIL: width=${innerWidth} scrollWidth=${document.documentElement.scrollWidth}` +
-         ' (run at a phone viewport, e.g. 360x740)')
+       : `FAIL: width=${innerWidth} scrollWidth=${scrollWidth} ` +
+         `viewportMetaOk=${metaOk} maxTouchPoints=${navigator.maxTouchPoints}` +
+         ' (run at a touch phone viewport, e.g. 360x740)')
 })
 
 async function fetchWithTimeout (url, options = {}, ms = 15000) {
@@ -383,11 +409,75 @@ document.getElementById('dist').addEventListener('click', async (event) => {
   button.disabled = true
   verdict.textContent = 'Checking...'
   verdict.className = ''
-  const assets = [
-    'index.html', 'styles.css', 'player-bridge.js', 'shaka-player.js',
-    'opentubex-web_bg.wasm', 'static/invidious-instances.json'
-  ]
+  // Derive CSS/JS/WASM names from dist/index.html itself (fixed
+  // names on the no-Trunk path, hashed names under Trunk) instead
+  // of hardcoding one build path, and judge its CSP/viewport meta
+  // here: HEAD 200s alone would pass an index that references
+  // nothing or ships a wildcard script-src.
   let assetsOk = true
+  const assets = ['player-bridge.js', 'shaka-player.js',
+    'static/invidious-instances.json']
+  try {
+    const indexRes = await fetchWithTimeout(DIST + 'index.html')
+    const html = await indexRes.text()
+    log(`dist GET index.html: HTTP ${indexRes.status}, ${html.length} chars`)
+    if (!indexRes.ok) assetsOk = false
+    const metas = name => (html.match(/<meta\b[^>]*>/gi) ?? [])
+      .filter(tag => new RegExp(
+        `(?:name|http-equiv)\\s*=\\s*["']${name}["']`, 'i').test(tag))
+      .map(tag => tag.match(/content\s*=\s*"([^"]*)"/i)?.[1] ??
+        tag.match(/content\s*=\s*'([^']*)'/i)?.[1] ?? null)
+    const viewports = metas('viewport')
+    const csps = metas('Content-Security-Policy')
+    const vp = Object.fromEntries((viewports[0] ?? '')
+      .split(',').map(part => part.trim().split('='))
+      .filter(part => part.length === 2))
+    const viewportOk = viewports.length === 1 &&
+      vp.width === 'device-width' &&
+      ['1', '1.0'].includes(vp['initial-scale']) &&
+      vp['viewport-fit'] === 'cover'
+    const directives = Object.fromEntries((csps[0] ?? '').split(';')
+      .map(part => part.trim().split(/\s+/)).filter(t => t[0])
+      .map(t => [t[0], t.slice(1)]))
+    const script = directives['script-src'] ?? []
+    const cspOk = csps.length === 1 &&
+      directives['default-src']?.join(' ') === "'self'" &&
+      directives['object-src']?.join(' ') === "'none'" &&
+      directives['base-uri']?.join(' ') === "'self'" &&
+      script.includes("'self'") && script.includes("'wasm-unsafe-eval'") &&
+      !script.some(s => ['*', 'http:', 'https:'].includes(s))
+    log(`dist index meta: viewportOk=${viewportOk} (${viewports.length} meta), ` +
+      `cspOk=${cspOk} (${csps.length} meta)`)
+    if (!viewportOk || !cspOk) assetsOk = false
+    const refs = [
+      ...[...html.matchAll(/(?:src|href)\s*=\s*"([^"]+)"|(?:src|href)\s*=\s*'([^']+)'/gi)]
+        .map(m => m[1] ?? m[2]),
+      ...[...html.matchAll(/\b(?:from|import|init)\s*\(?\s*['"]([^'"]+)['"]/g)]
+        .map(m => m[1])
+    ]
+    const local = [...new Set(refs.map(r => r.split(/[?#]/)[0])
+      .filter(r => r && !/^([a-z][a-z0-9+.-]*:|\/\/|#)/i.test(r)))]
+    for (const ref of local) {
+      const rel = ref.replace(/^\.\//, '').replace(/^\//, '')
+      if (rel === '..' || rel.startsWith('../') || rel.includes('/../') ||
+          rel.includes('\\')) {
+        assetsOk = false
+        log(`dist index references outside dist/: ${ref}`)
+      } else if (!assets.includes(rel)) {
+        assets.push(rel)
+      }
+    }
+    for (const ext of ['.css', '.js', '.wasm']) {
+      if (!local.some(r => r.endsWith(ext))) {
+        assetsOk = false
+        log(`dist index references no ${ext} file`)
+      }
+    }
+    log(`dist index local references: ${local.join(', ') || '(none)'}`)
+  } catch (error) {
+    assetsOk = false
+    logError('dist index.html', error)
+  }
   for (const asset of assets) {
     try {
       const res = await fetchWithTimeout(DIST + asset, { method: 'HEAD' })
@@ -831,7 +921,8 @@ document.getElementById('bgutils').addEventListener('click', async (event) => {
 // Run-all: clicks each automated check in order and waits for its
 // checklist entry to be (re)written. It adds no verdict of its own
 // beyond counting what the checks reported; a timeout is a FAIL
-// entry, never a pass. Extractor, bgutils and the manual dist-app
+// entry, never a pass. Extractor, bgutils, load-external (never
+// sent by this page, stays not-run) and the manual dist-app
 // screenshot stay outside it, as the page text says.
 document.getElementById('run-all').addEventListener('click', async (event) => {
   const button = event.currentTarget
@@ -874,7 +965,8 @@ document.getElementById('run-all').addEventListener('click', async (event) => {
   const passed = ids.filter(id => gate.checks[id]?.ok).length
   const ok = passed === ids.length
   verdict.textContent = `automated gate: ${passed}/${ids.length} checks passed. ` +
-    'Extractor, bgutils and the manual dist-app screenshot are not ' +
+    'Extractor, bgutils, loadExternal (not-run) and the manual ' +
+    'dist-app screenshot are not ' +
     'included; copy the gate JSON above as the evidence.'
   verdict.className = ok ? 'pass' : 'fail'
   log(`run-all: done, ${passed}/${ids.length} passed`)

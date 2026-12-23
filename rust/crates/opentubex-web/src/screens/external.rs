@@ -12,10 +12,14 @@
 //! `ExternalCategory`, `TwitchPage` under `src/renderer/views`.
 //!
 //! Caller boundary, same as the other screens: these components never
-//! fetch. The shell supplies documents and callbacks; playback of an
-//! item URL (yt-dlp in the Vue app) stays with the shell, so the play
-//! link is the `#/external-media?url=...` hash route `ExternalMedia.vue`
-//! reads, and the original page stays one anchor away.
+//! fetch. The shell supplies documents and callbacks; the play link is
+//! the `#/external-media?url=...` hash route `ExternalMedia.vue` reads,
+//! and the original page stays one anchor away. On that route the play
+//! button builds the Rust player's `loadExternal` command (see
+//! [`external_load_command`]) and hands it to the shell's `on_play`
+//! callback, which owns mounting the bridge host; without that
+//! callback the button reports playback as not wired instead of
+//! dispatching into a bridge that cannot accept the command.
 //!
 //! Below the screens' models sit the pure parsers the shell routes
 //! with: channel URLs for every platform in `src/platforms/index.js`
@@ -32,9 +36,11 @@
 //! coordinator's, not this file's.
 
 use leptos::prelude::*;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::i18n::{tr, tr_format};
+use crate::player::{BridgeCommand, Player};
+use crate::screens::extra::{external_playback, ExternalPlayback};
 use crate::screens::home::FeedStatus;
 use crate::screens::misc::{format_count, format_duration};
 
@@ -1608,16 +1614,100 @@ pub fn ExternalCategoryScreen(
     }
 }
 
+/// Play-button state on the external media page. `Requested` means
+/// the shell's `on_play` took the command; nothing here claims the
+/// bridge accepted it or that anything is playing, because no host
+/// acknowledgement reaches this screen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ExternalPlayState {
+    #[default]
+    Idle,
+    Requested,
+    Error(String),
+}
+
+/// The `loadExternal` command for one item, built through the Rust
+/// player so its URL checks and state stay the single source: the
+/// page address first resolves the way the external player screen
+/// resolves it (platform embed, direct media file, or honestly
+/// unsupported), then [`Player::load_from_external`] turns that
+/// source into the command. `parent_host` is this build's hostname,
+/// which Twitch embeds require; `start_seconds` is the route
+/// timestamp. An item page that names no playable source is an
+/// error, never a guessed load of the page itself as a stream.
+pub fn external_load_command(
+    item: &ExternalItem,
+    parent_host: &str,
+    start_seconds: f64,
+) -> Result<BridgeCommand, String> {
+    if item.url.trim().is_empty() {
+        return Err("external media has no URL to play".to_owned());
+    }
+    let doc = match external_playback(
+        &item.platform,
+        &item.url,
+        "",
+        parent_host,
+        false,
+        start_seconds,
+    ) {
+        ExternalPlayback::Embed { src } => json!({ "embedUrl": src }),
+        ExternalPlayback::Native { src, .. } => {
+            // The native source carries the start as a `#t=` media
+            // fragment for a plain element; the command carries it
+            // as `startTime`, so the fragment comes back off.
+            let fragment = format!("#t={}", start_seconds.max(0.0) as u64);
+            json!({ "directUrl": src.strip_suffix(&fragment).unwrap_or(&src) })
+        }
+        ExternalPlayback::Unsupported => {
+            return Err("this media cannot be played in this build yet".to_owned());
+        }
+    };
+    let video_id = if item.id.trim().is_empty() {
+        item.url.as_str()
+    } else {
+        item.id.as_str()
+    };
+    Player::new()
+        .load_from_external(video_id, &doc, start_seconds, true)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "external media produced no load command".to_owned())
+}
+
 /// External media page shell: what is about to play, the play route
-/// itself, and the original page. The player (yt-dlp stream in the
-/// Vue app) mounts here once the shell supplies it; until then the
-/// page says so instead of pretending to play.
+/// itself, and the original page. The play button hands the
+/// `loadExternal` command to `on_play`; the shell owns mounting the
+/// bridge host that can accept it, so without `on_play` the button
+/// says playback is not wired instead of pretending to play.
 #[component]
 pub fn ExternalMediaScreen(
     item: ExternalItem,
     #[prop(default = FeedStatus::Ready)] status: FeedStatus,
     #[prop(optional)] on_retry: Option<Callback<()>>,
+    // Route timestamp the load starts at, as the shell parsed it.
+    #[prop(default = 0.0)] start_seconds: f64,
+    // This build's hostname, which Twitch embeds require.
+    #[prop(default = String::new())] parent_host: String,
+    // Shell dispatch for the `loadExternal` command; absent means
+    // no bridge host is wired for this route yet.
+    #[prop(optional)] on_play: Option<Callback<BridgeCommand>>,
 ) -> impl IntoView {
+    let (play_state, set_play_state) = signal(ExternalPlayState::Idle);
+    let play_item = item.clone();
+    let play = move |_| match external_load_command(&play_item, &parent_host, start_seconds) {
+        Ok(command) => match on_play {
+            Some(on_play) => {
+                on_play.run(command);
+                set_play_state.set(ExternalPlayState::Requested);
+            }
+            None => set_play_state.set(ExternalPlayState::Error(tr(
+                "External.Playback not wired",
+                "Playback is not wired up in this build yet.",
+            ))),
+        },
+        Err(message) => set_play_state.set(ExternalPlayState::Error(message)),
+    };
     let heading = if item.title.is_empty() {
         platform_name(&item.platform).to_owned()
     } else {
@@ -1670,6 +1760,26 @@ pub fn ExternalMediaScreen(
             {status_view(&status, &item.platform, on_retry)}
             {(status == FeedStatus::Ready && item.url.is_empty()).then(|| view! {
                 <p class="externalEmpty" role="status">{empty_text()}</p>
+            })}
+            {(status == FeedStatus::Ready && !item.url.is_empty()).then(|| view! {
+                <div class="externalPlay">
+                    <button type="button" class="externalPlayButton" on:click=play>
+                        {tr("Player.Play", "Play")}
+                    </button>
+                    {move || match play_state.get() {
+                        ExternalPlayState::Idle => ().into_any(),
+                        ExternalPlayState::Requested => view! {
+                            <p class="externalPlayStatus" role="status">
+                                {tr("External.Playback requested", "Playback requested.")}
+                            </p>
+                        }
+                        .into_any(),
+                        ExternalPlayState::Error(message) => view! {
+                            <p class="externalPlayError" role="alert">{message}</p>
+                        }
+                        .into_any(),
+                    }}
+                </div>
             })}
             {original_link(&item.url, &item.platform)}
         </section>
@@ -1843,6 +1953,66 @@ mod tests {
         );
         assert_eq!(external_category_href("twitch", ""), None);
         assert_eq!(external_media_href("  "), None);
+    }
+
+    #[test]
+    fn load_command_resolves_embed_direct_and_unsupported_pages() {
+        let item = |platform: &str, id: &str, url: &str| ExternalItem {
+            platform: platform.to_owned(),
+            id: id.to_owned(),
+            url: url.to_owned(),
+            ..Default::default()
+        };
+        // A platform page becomes its embed, start carried both in
+        // the embed address and as the command's start time.
+        let command = external_load_command(
+            &item(
+                "dailymotion",
+                "x123abc",
+                "https://www.dailymotion.com/video/x123abc",
+            ),
+            "example.org",
+            30.0,
+        )
+        .unwrap();
+        assert_eq!(
+            command,
+            BridgeCommand::LoadExternal {
+                video_id: "x123abc".to_owned(),
+                url: "https://www.dailymotion.com/embed/video/x123abc?start=30".to_owned(),
+                embed: true,
+                mime_type: None,
+                start_time: 30.0,
+                autoplay: true,
+            }
+        );
+        assert_eq!(command.to_json()["type"], "loadExternal");
+        // A direct media file loads as a stream; the `#t=` fragment
+        // the native element would take is not duplicated in the URL.
+        let command =
+            external_load_command(&item("", "", "https://example.com/movie.mp4"), "", 12.0)
+                .unwrap();
+        assert_eq!(
+            command,
+            BridgeCommand::LoadExternal {
+                video_id: "https://example.com/movie.mp4".to_owned(),
+                url: "https://example.com/movie.mp4".to_owned(),
+                embed: false,
+                mime_type: None,
+                start_time: 12.0,
+                autoplay: true,
+            }
+        );
+        // A page naming no embed or stream, and an item with no
+        // URL at all, error instead of loading the page as media.
+        assert!(external_load_command(
+            &item("rumble", "v1", "https://rumble.com/v1-some-slug.html"),
+            "example.org",
+            0.0,
+        )
+        .is_err());
+        assert!(external_load_command(&item("twitch", "1", ""), "example.org", 0.0).is_err());
+        assert_eq!(ExternalPlayState::default(), ExternalPlayState::Idle);
     }
 
     #[test]

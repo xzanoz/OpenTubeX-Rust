@@ -37,6 +37,14 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # from Rust needs no capability entry, the JS guest bindings do
 # (`notification:default`).
 tauri-plugin-notification = "2"
+# OS deep links (opentubex://): tauri.conf.json already claims the
+# scheme under plugins.deep-link (desktop schemes + mobile custom
+# scheme). The coordinator registers
+# `tauri_plugin_deep_link::init()` on the builder and feeds
+# `on_open_url`/`get_current` into the existing deliver path;
+# Rust-side use needs no capability entry, the JS guest bindings
+# would (`deep-link:default`).
+tauri-plugin-deep-link = "2"
 
 # Tray is desktop-only: the feature stays out of mobile builds,
 # where src/tray.rs compiles to the notification helper alone.

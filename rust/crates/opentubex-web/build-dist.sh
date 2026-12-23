@@ -76,8 +76,10 @@ copy_shaka() {
 # There is no static #player-bridge to check: WatchShell creates it
 # at runtime, so the player gate is bridge + Shaka being present and
 # really being the bridge/Shaka builds. CSP and viewport in
-# dist/index.html must match index.html beside this script, so the
-# heredoc below cannot drift from the Trunk source.
+# dist/index.html must match index.html beside this script (exactly
+# one meta each, parsed directives, no wildcard script/style/etc.
+# source), so the heredoc below cannot drift from the Trunk source
+# and a jointly weakened CSP cannot pass on substrings alone.
 verify_dist() {
   DIST_DIR=${1:-dist} SHAKA_VERSION=$SHAKA_VERSION python3 - <<'PY'
 import json, os, re, sys
@@ -143,6 +145,11 @@ def check_ref(ref, where):
     ref = ref.split("?")[0].split("#")[0]
     if not ref or re.match(r"([a-z][a-z0-9+.-]*:|//|#)", ref):
         return
+    # Browsers treat "\" as "/" in URLs; a backslash ref can point
+    # somewhere the filesystem check below would not look.
+    if "\\" in ref:
+        problems.append(f"{where} references with backslash: {ref}")
+        return
     # Trunk emits root-absolute refs (/styles-<hash>.css); they are
     # dist-relative once the leading slash is dropped.
     rel = ref.removeprefix("./").lstrip("/")
@@ -154,18 +161,35 @@ def check_ref(ref, where):
     # explicitly, so the unhashed name need not exist beside it.
     if rel == "opentubex-web_bg.wasm" and list(dist.glob("*_bg.wasm")):
         return
-    if not (dist / rel).is_file():
+    target = dist / rel
+    if not target.is_file():
         problems.append(f"{where} references missing dist/{rel}")
+    elif dist.resolve() not in target.resolve().parents:
+        # A symlink out of dist/ serves fine from the repo root but
+        # the dist is not self-contained; the gate must not pass it.
+        problems.append(f"{where} references dist/{rel} symlinked outside dist/")
 
-def meta(html, name):
-    m = re.search(rf'<meta[^>]+(?:name|http-equiv)="{name}"[^>]+content="([^"]*)"', html)
-    return m.group(1) if m else None
+def metas(html, name):
+    # Every matching meta, any attribute order or quote style: a
+    # duplicate viewport/CSP meta is drift, not a detail, because
+    # the browser applies the later viewport and intersects CSPs.
+    out = []
+    for tag in re.findall(r"<meta\b[^>]*>", html, re.I):
+        attrs = {m.group(1).lower(): m.group(2) if m.group(2) is not None else m.group(3)
+                 for m in re.finditer(r"([\w-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", tag)}
+        if (attrs.get("name") or attrs.get("http-equiv") or "").lower() == name.lower():
+            out.append(attrs.get("content"))
+    return out
 
 index = dist / "index.html"
 if index.is_file():
     html = index.read_text()
-    refs = re.findall(r'(?:src|href)="([^"]+)"', html)
-    refs += re.findall(r"(?:from|import|init\()\s*['\"]([^'\"]+)['\"]", html)
+    refs = [a or b for a, b in re.findall(
+        r"(?:src|href)\s*=\s*(?:\"([^\"]+)\"|'([^']+)')", html)]
+    for a, b in re.findall(r"srcset\s*=\s*(?:\"([^\"]+)\"|'([^']+)')", html):
+        refs += [entry.strip().split()[0]
+                 for entry in (a or b).split(",") if entry.strip()]
+    refs += re.findall(r"\b(?:from|import|init)\s*\(?\s*['\"]([^'\"]+)['\"]", html)
     for ref in refs:
         check_ref(ref, "dist/index.html")
     # Presence in dist/ is not enough: an index that stopped
@@ -180,27 +204,65 @@ if index.is_file():
         problems.append("dist/index.html references no stylesheet")
     if not any(r.endswith(".js") for r in clean):
         problems.append("dist/index.html references no JS loader")
-    viewport, csp = meta(html, "viewport"), meta(html, "Content-Security-Policy")
-    if not viewport or "width=device-width" not in viewport:
-        problems.append("dist/index.html viewport lacks width=device-width")
-    if not csp or "default-src 'self'" not in csp or "'wasm-unsafe-eval'" not in csp:
-        problems.append("dist/index.html CSP missing or lacks default-src 'self' / 'wasm-unsafe-eval'")
+    viewports, csps = metas(html, "viewport"), metas(html, "Content-Security-Policy")
+    if len(viewports) != 1:
+        problems.append(f"dist/index.html has {len(viewports)} viewport metas, want 1")
+    if len(csps) != 1:
+        problems.append(f"dist/index.html has {len(csps)} CSP metas, want 1")
+    viewport = viewports[0] if viewports else None
+    csp = csps[0] if csps else None
+    vp = dict(part.strip().split("=", 1)
+              for part in (viewport or "").split(",") if "=" in part)
+    if (vp.get("width") != "device-width"
+            or vp.get("initial-scale") not in ("1", "1.0")
+            or vp.get("viewport-fit") != "cover"):
+        problems.append("dist/index.html viewport lacks width=device-width, "
+                        "initial-scale=1, or viewport-fit=cover")
+    # Parse directives, not substrings: "default-src 'self'" inside
+    # another directive, or both files drifting to a wildcard
+    # script-src together, must not pass.
+    directives = {}
+    for part in (csp or "").split(";"):
+        tokens = part.split()
+        if tokens:
+            directives[tokens[0]] = tokens[1:]
+    for directive, want in (("default-src", ["'self'"]),
+                            ("object-src", ["'none'"]),
+                            ("base-uri", ["'self'"])):
+        if directives.get(directive) != want:
+            problems.append(f"dist/index.html CSP {directive} is not {' '.join(want)}")
+    script = directives.get("script-src", [])
+    if ("'self'" not in script or "'wasm-unsafe-eval'" not in script
+            or any(s in script for s in ("*", "http:", "https:"))):
+        problems.append("dist/index.html CSP script-src lacks 'self' / "
+                        "'wasm-unsafe-eval' or allows a wildcard/scheme source")
+    for directive in ("style-src", "font-src", "worker-src",
+                      "frame-src", "manifest-src", "form-action"):
+        if "*" in directives.get(directive, []):
+            problems.append(f"dist/index.html CSP {directive} allows *")
     source = Path("index.html")
-    if source.is_file():
+    if not source.is_file():
+        problems.append("index.html beside build-dist.sh missing; "
+                        "CSP/viewport drift cannot be checked")
+    else:
         src = source.read_text()
-        if viewport != meta(src, "viewport"):
+        if viewports != metas(src, "viewport"):
             problems.append("dist/index.html viewport drifts from index.html")
-        if csp != meta(src, "Content-Security-Policy"):
+        if csps != metas(src, "Content-Security-Policy"):
             problems.append("dist/index.html CSP drifts from index.html")
 
 for css in sorted(dist.glob("*.css")):
-    for ref in re.findall(r"url\(\s*['\"]?([^'\")]+)", css.read_text()):
+    text = css.read_text()
+    refs = re.findall(r"url\(\s*['\"]?([^'\")]+)", text)
+    refs += re.findall(r"@import\s+['\"]([^'\"]+)['\"]", text)
+    for ref in refs:
         check_ref(ref, f"dist/{css.name}")
 for glue in sorted(dist.glob("opentubex*.js")):
     text = glue.read_text()
     for ref in re.findall(r"new URL\(\s*['\"]([^'\"]+)['\"]", text):
         check_ref(ref, f"dist/{glue.name}")
-    for ref in re.findall(r"from\s*['\"](\.[^'\"]+)['\"]", text):
+    # Static, side-effect, and dynamic imports of local files.
+    for ref in re.findall(r"\b(?:from|import)\s*\(?\s*['\"](\.[^'\"]+)['\"]", text):
         check_ref(ref, f"dist/{glue.name}")
 
 if problems:

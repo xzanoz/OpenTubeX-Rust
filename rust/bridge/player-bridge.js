@@ -105,7 +105,8 @@ const positionView = video => ({
  * Codes: extractor/* (library-missing, library-invalid, init-failed,
  * invalid-argument, po-token-failed, request-failed, no-player),
  * player/* (library-missing, library-invalid, invalid-argument,
- * init-failed, operation-failed, destroyed, sabr-unsupported),
+ * init-failed, operation-failed, destroyed, sabr-unsupported,
+ * external-unsupported),
  * po-token/* (invalid-argument,
  * library-missing, library-invalid, challenge-failed, mint-failed),
  * bridge/* (invalid-argument, no-player).
@@ -1539,6 +1540,111 @@ export function setupSabr(shaka, sabrData, options = {}) {
   }
 }
 
+// --- External media (loadExternal) ---
+//
+// Rust resolves an external document to one URL plus a kind
+// (player.rs playback_source_from_external): embed (another player's
+// page, the host iframes it; this player cannot drive it) or direct
+// (a manifestSrc, the best legacyFormats stream, or a plain stream
+// URL, with a mimeType when the source knew one). Only the direct
+// kind reaches Shaka, through the same player.load(url, startTime,
+// mimeType) the DASH/HLS path uses: Shaka picks its DASH/HLS parser
+// by MIME type and plays a progressive file through native src=
+// when the browser can play the type but no parser handles it.
+// Classification is honest, never guessed past the evidence: the
+// caller's mimeType wins, then a kind hint (hls/dash), then the URL
+// path extension (or a data: URI's own MIME type). A page URL with
+// no mimeType and no media extension, an embed, a non-http(s)/
+// blob/data scheme, or a non-media MIME type rejects
+// player/external-unsupported before anything is torn down, so the
+// stream already playing survives a bad external request. Whether
+// the browser can actually decode the media is Shaka's answer and
+// surfaces as player/operation-failed, not a silent fallback.
+const externalUnsupported = message =>
+  bridgeFail('player/external-unsupported', message)
+
+const EXTERNAL_MANIFEST_MIME_TYPES = new Set([
+  'application/dash+xml', 'application/x-mpegurl',
+  'application/vnd.apple.mpegurl', 'application/mpegurl'
+])
+const EXTERNAL_EXTENSION_MIME_TYPES = {
+  mpd: 'application/dash+xml', m3u8: 'application/x-mpegurl',
+  mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm',
+  mov: 'video/quicktime', mkv: 'video/x-matroska', ogv: 'video/ogg',
+  mp3: 'audio/mpeg', m4a: 'audio/mp4', oga: 'audio/ogg',
+  ogg: 'audio/ogg', wav: 'audio/wav', flac: 'audio/flac', aac: 'audio/aac'
+}
+
+// Resolves { kind: 'direct', mimeType } for a playable external URL,
+// or throws player/invalid-argument (malformed input) /
+// player/external-unsupported (well-formed, not playable here).
+function resolveExternalSource(url, { kind, embed, mimeType }) {
+  const bad = message => invalidArgument(message, 'player/invalid-argument')
+  requireNonEmptyString(url, 'url', 'player/invalid-argument')
+  if (kind != null && typeof kind !== 'string') throw bad('kind must be a string')
+  if (embed != null && typeof embed !== 'boolean') throw bad('embed must be a boolean')
+  if (mimeType != null) requireNonEmptyString(mimeType, 'mimeType', 'player/invalid-argument')
+  const normalizedKind = kind?.trim().toLowerCase() || null
+  if (normalizedKind != null &&
+      !['direct', 'embed', 'manifest', 'media', 'hls', 'dash'].includes(normalizedKind)) {
+    throw bad(`unknown external kind: ${kind}`)
+  }
+  if (embed === true || normalizedKind === 'embed') {
+    throw externalUnsupported(
+      'external embed is another player\'s page: the host renders it ' +
+      'in an iframe, the bridge player cannot load or control it')
+  }
+  let pathname = url
+  let dataMimeType = null
+  let parsed = null
+  try { parsed = new URL(url) } catch { /* relative path, judged below */ }
+  if (parsed) {
+    if (!['http:', 'https:', 'blob:', 'data:'].includes(parsed.protocol)) {
+      throw externalUnsupported(
+        `external URL scheme ${parsed.protocol} is not playable here; ` +
+        'the host must resolve it to an http(s) media or manifest URL')
+    }
+    // A data:/blob: pathname is payload/identity, not a file name:
+    // never read a media extension out of it.
+    pathname = parsed.protocol === 'http:' || parsed.protocol === 'https:'
+      ? parsed.pathname : ''
+    if (parsed.protocol === 'data:') {
+      dataMimeType = url.slice(5).split(/[;,]/, 1)[0].trim().toLowerCase() || null
+    }
+  } else if (!/^(?:\/|\.\/|\.\.\/)/.test(url)) {
+    throw bad('url must be an absolute URL or a root/relative media path')
+  }
+
+  const declared = (mimeType ?? dataMimeType)?.trim()
+  const baseMimeType = declared?.split(';', 1)[0].trim().toLowerCase() || null
+  const extension = pathname.split(/[?#]/, 1)[0]
+    .match(/\.([a-z0-9]+)$/i)?.[1].toLowerCase()
+  const byExtension = extension ? EXTERNAL_EXTENSION_MIME_TYPES[extension] : undefined
+  const byKind = normalizedKind === 'hls' ? 'application/x-mpegurl'
+    : normalizedKind === 'dash' ? 'application/dash+xml' : null
+
+  if (baseMimeType && baseMimeType !== 'application/octet-stream') {
+    if (!EXTERNAL_MANIFEST_MIME_TYPES.has(baseMimeType) &&
+        !baseMimeType.startsWith('video/') && !baseMimeType.startsWith('audio/')) {
+      throw externalUnsupported(
+        `external MIME type ${baseMimeType} is not media or a DASH/HLS manifest`)
+    }
+    // Keep the caller's full type (codecs included) for media, so
+    // Shaka's native canPlayType check sees it; manifests go by base.
+    return {
+      kind: 'direct',
+      mimeType: EXTERNAL_MANIFEST_MIME_TYPES.has(baseMimeType) ? baseMimeType : declared
+    }
+  }
+  const resolved = byKind ?? byExtension
+  if (!resolved) {
+    throw externalUnsupported(
+      'external URL carries no mimeType and no media/manifest extension, ' +
+      'so it cannot be told from a page URL; supply mimeType from the source')
+  }
+  return { kind: 'direct', mimeType: resolved }
+}
+
 /**
  * Creates a Shaka player bound to a <video> element.
  * Mirrors the surface FtShakaVideoPlayer.vue uses; policy stays in Rust.
@@ -1550,7 +1656,8 @@ export function setupSabr(shaka, sabrData, options = {}) {
  * After destroy() the next call creates a fresh player. destroy() is
  * itself idempotent: listeners come off once, Shaka is destroyed once,
  * concurrent and repeat calls share one outcome, and no event fires
- * after it. load/unload/play/pause/seek after destroy reject or throw
+ * after it. load/loadSabr/loadExternal/unload/play/pause/seek after
+ * destroy reject or throw
  * BridgeError player/destroyed instead of touching a dead player.
  *
  * Every `video:*` event detail carries { currentTime, duration,
@@ -1618,8 +1725,8 @@ export function setupSabr(shaka, sabrData, options = {}) {
  *   options.config.innertubeClientVersion (stripped before Shaka
  *   configure). Injected into sabrData.clientInfo.clientVersion and
  *   into forwarded segment requests. The bridge runs the
- *   SABR cleanup on the next load/loadSabr, on unload, on destroy, and
- *   when the SABR load fails.
+ *   SABR cleanup on the next load/loadSabr/loadExternal, on unload, on
+ *   destroy, and when the SABR load fails.
  */
 const playersByVideo = new WeakMap()
 
@@ -1761,9 +1868,20 @@ async function createPlayerOnce(options, forget) {
   let destroyPromise = null
   // Cleanup returned by the host sabrSetup for the current SABR stream.
   let sabrCleanup = null
-  const teardownSabr = () => {
+  // The external source now loaded, as plain { kind, mimeType } for
+  // getState(); the URL itself (often signed) is never kept or
+  // reported. Cleared whenever another load, unload or destroy
+  // supersedes it.
+  let externalSource = null
+  // One cleanup for whichever stream is current: the SABR scheme
+  // registration and the external-source record go together, on the
+  // next load/loadSabr/loadExternal, on unload, on destroy, and
+  // when a SABR load fails. Shaka's own unload/destroy (and the
+  // next player.load) drops the media itself.
+  const teardownCurrentStream = () => {
     const cleanup = sabrCleanup
     sabrCleanup = null
+    externalSource = null
     try {
       if (typeof cleanup === 'function') cleanup()
       else cleanup?.cleanup?.()
@@ -1775,13 +1893,52 @@ async function createPlayerOnce(options, forget) {
     async load(url, startTime = null, mimeType = undefined) {
       requireNonEmptyString(url, 'url', 'player/invalid-argument')
       assertAlive()
-      teardownSabr()
+      teardownCurrentStream()
       try {
         return await player.load(url, startTime, mimeType)
       } catch (error) {
         if (error instanceof BridgeError) throw error
         throw bridgeFail('player/operation-failed', 'Shaka load failed', error)
       }
+    },
+    /**
+     * Load external-platform media Rust resolved to one URL
+     * (player.rs BridgeCommand::LoadExternal). `options` is
+     * { kind, embed, mimeType, startTime }: kind 'embed' (or
+     * embed: true, the shape Rust sends) is another player's page
+     * and rejects player/external-unsupported for the host to
+     * iframe; kind 'direct'/'manifest'/'media'/'hls'/'dash' loads
+     * through Shaka with the resolved MIME type (caller's mimeType,
+     * else the kind hint, else the URL extension), so DASH/HLS
+     * manifests and progressive media files both play through the
+     * one player. A bare kind string is accepted as shorthand.
+     * Unsupported input rejects before teardown, leaving the
+     * current stream playing; a supported load tears the SABR
+     * registration down first, like load(), and a failed Shaka
+     * load leaves no external source behind. Resolves to the plain
+     * { kind: 'direct', mimeType } that was loaded; getState()
+     * reports the same under `external` until the next
+     * load/loadSabr/loadExternal, unload or destroy clears it.
+     */
+    async loadExternal(url, options = {}) {
+      const { kind, embed, mimeType, startTime = null } =
+        typeof options === 'string' ? { kind: options } : options ?? {}
+      if (startTime != null &&
+          (typeof startTime !== 'number' || !Number.isFinite(startTime) || startTime < 0)) {
+        throw invalidArgument('startTime must be a finite number >= 0',
+          'player/invalid-argument')
+      }
+      const source = resolveExternalSource(url, { kind, embed, mimeType })
+      assertAlive()
+      teardownCurrentStream()
+      try {
+        await player.load(url, startTime, source.mimeType)
+      } catch (error) {
+        if (error instanceof BridgeError) throw error
+        throw bridgeFail('player/operation-failed', 'Shaka external load failed', error)
+      }
+      externalSource = source
+      return { ...source }
     },
     /**
      * Load a YouTube SABR stream. `manifest` is the plain JSON manifest
@@ -1842,7 +1999,7 @@ async function createPlayerOnce(options, forget) {
         'player/invalid-argument')
       requireFunction(loadOnSabrEvent, 'onSabrEvent', 'player/invalid-argument')
       assertAlive()
-      teardownSabr()
+      teardownCurrentStream()
       if (sabrData != null) {
         const clientVersion = loadClientVersion ?? bridgeClientVersion
         try {
@@ -1889,14 +2046,14 @@ async function createPlayerOnce(options, forget) {
       try {
         return await player.load(uri, startTime, SABR_MANIFEST_MIME_TYPE)
       } catch (error) {
-        teardownSabr()
+        teardownCurrentStream()
         if (error instanceof BridgeError) throw error
         throw bridgeFail('player/operation-failed', 'Shaka SABR load failed', error)
       }
     },
     async unload() {
       assertAlive()
-      teardownSabr()
+      teardownCurrentStream()
       try {
         return await player.unload()
       } catch (error) {
@@ -1909,7 +2066,7 @@ async function createPlayerOnce(options, forget) {
       destroyPromise ??= (async () => {
         destroyed = true
         forget()
-        teardownSabr()
+        teardownCurrentStream()
         if (attachedPlayer === api) attachedPlayer = null
         disposers.forEach(dispose => { try { dispose() } catch { /* keep tearing down */ } })
         try {
@@ -1960,6 +2117,10 @@ async function createPlayerOnce(options, forget) {
         isDynamic: player.isDynamic(),
         isBuffering: player.isBuffering(),
         manifestType: player.getManifestType(),
+        // { kind, mimeType } of the external source loadExternal
+        // loaded, null for YouTube/SABR/plain loads and after
+        // unload/destroy. No URL: external URLs are often signed.
+        external: externalSource ? { ...externalSource } : null,
         error: video.error ? errorView(video.error) : null
       }
     },
@@ -3201,6 +3362,32 @@ export async function send(json) {
         sabrData: command.sabrData ?? null,
         sabrInitIndexDocuments: command.initIndexDocuments ?? undefined,
         innertubeClientVersion: command.innertubeClientVersion ?? undefined
+      })
+      if (command.autoplay) await player.play()
+      return loaded
+    }
+    case 'loadExternal': {
+      // Rust BridgeCommand::LoadExternal: { url, embed, mimeType,
+      // startTime, autoplay }; kind is accepted too for hosts that
+      // name it directly. Embed and unsupported media reject
+      // player/external-unsupported from loadExternal, before
+      // autoplay or any teardown.
+      requireNonEmptyString(command.url, 'url', 'bridge/invalid-argument')
+      if (command.embed != null && typeof command.embed !== 'boolean') {
+        throw bridgeInvalid('embed must be a boolean')
+      }
+      if (command.kind != null) {
+        requireNonEmptyString(command.kind, 'kind', 'bridge/invalid-argument')
+      }
+      if (command.mimeType != null) {
+        requireNonEmptyString(command.mimeType, 'mimeType', 'bridge/invalid-argument')
+      }
+      if (command.startTime != null) requireFinite(command.startTime, 'startTime')
+      const loaded = await player.loadExternal(command.url, {
+        kind: command.kind ?? undefined,
+        embed: command.embed ?? undefined,
+        mimeType: command.mimeType ?? undefined,
+        startTime: command.startTime ?? 0
       })
       if (command.autoplay) await player.play()
       return loaded

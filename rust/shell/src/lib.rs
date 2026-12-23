@@ -65,6 +65,12 @@ struct AppState {
     /// item ids. Desktop only, where menus exist.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pending_context_menu: Mutex<Option<ContextMenuPending>>,
+    /// Native window state `presentation_apply` applied per window
+    /// label, with the geometry to restore when a shrunk or
+    /// maximized presentation leaves. Desktop only; mobile has
+    /// the one window and no always-on-top or resize to apply.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    presentation: Mutex<HashMap<String, PresentationWindowState>>,
     /// The one SABR UMP session (`sabr_ump_request`): host state
     /// plus the stream URL it belongs to, so a new video never
     /// pairs formats or session state from the previous one.
@@ -1972,14 +1978,16 @@ fn open_app_window(app: &tauri::AppHandle, route: &str) -> Result<String, String
         .lock()
         .map(|slot| slot.clone())
         .unwrap_or_default();
-    let window =
+    let mut builder =
         tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App(route.into()))
             .title("OpenTubeX")
             .inner_size(1280.0, 800.0)
             .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
-            .initialization_script(renderer_injection_script(version.as_deref()))
-            .build()
-            .map_err(|e| e.to_string())?;
+            .initialization_script(renderer_injection_script(version.as_deref()));
+    if let Some(proxy) = tray::session_proxy_url(app) {
+        builder = builder.proxy_url(proxy);
+    }
+    let window = builder.build().map_err(|e| e.to_string())?;
     // Hide-to-tray preferences follow every shell window, not
     // just `main` (Electron's `attachWindow` per window).
     tray::attach_window(app, &window);
@@ -2069,6 +2077,365 @@ fn window_close(app: tauri::AppHandle, label: String) -> Result<bool, String> {
     {
         let _ = window;
         Err("multiple windows are desktop-only".to_string())
+    }
+}
+
+/// How the player is presented, the mutually exclusive layouts
+/// `PresentationMode` in the web player (`player.rs`) switches
+/// between. The renderer owns the layout inside the window
+/// (theatre width, full-window chrome, the miniplayer dock);
+/// `presentation_apply` owns only the native window state each
+/// mode needs, so entering one mode always undoes the native
+/// state of the previous instead of stacking flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentationMode {
+    Default,
+    Theatre,
+    FullWindow,
+    Fullscreen,
+    PictureInPicture,
+    MiniPlayer,
+}
+
+impl PresentationMode {
+    /// The `defaultViewingMode` setting vocabulary from the web
+    /// player (`theatre`, `fullwindow`, `pip`, ...), plus
+    /// `default` and `miniplayer`. Unknown modes are an error,
+    /// never a silent default the renderer would misread as the
+    /// mode it asked for.
+    fn parse(mode: &str) -> Result<Self, String> {
+        match mode.trim() {
+            "default" => Ok(Self::Default),
+            "theatre" => Ok(Self::Theatre),
+            "fullwindow" => Ok(Self::FullWindow),
+            "fullscreen" => Ok(Self::Fullscreen),
+            "pip" => Ok(Self::PictureInPicture),
+            "miniplayer" => Ok(Self::MiniPlayer),
+            other => Err(format!(
+                "unknown presentation mode {other:?}; expected default, theatre, \
+                 fullwindow, fullscreen, pip, or miniplayer"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Theatre => "theatre",
+            Self::FullWindow => "fullwindow",
+            Self::Fullscreen => "fullscreen",
+            Self::PictureInPicture => "pip",
+            Self::MiniPlayer => "miniplayer",
+        }
+    }
+}
+
+/// Window geometry from before `presentation_apply` shrank or
+/// maximized the window, restored when the presentation leaves.
+/// Captured only from a normal (non-fullscreen) window: while
+/// fullscreen the bounds are the display's, and the window
+/// manager restores its own normal bounds on exit.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Clone, Copy)]
+struct SavedGeometry {
+    position: tauri::PhysicalPosition<i32>,
+    size: tauri::PhysicalSize<u32>,
+    maximized: bool,
+    always_on_top: bool,
+}
+
+/// The presentation last applied to one window and the geometry
+/// to return to. `saved` survives fullscreen and full-window
+/// entered from PiP/miniplayer, so leaving those back to an
+/// inline layout still restores the pre-shrink window.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Clone, Copy)]
+struct PresentationWindowState {
+    mode: PresentationMode,
+    saved: Option<SavedGeometry>,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl Default for PresentationWindowState {
+    fn default() -> Self {
+        Self {
+            mode: PresentationMode::Default,
+            saved: None,
+        }
+    }
+}
+
+/// Logical size of the always-on-top PiP window (16:9). Tauri 2
+/// has no native picture-in-picture for a webview window, so PiP
+/// is this small always-on-top window and nothing more; the
+/// readback says so through `alwaysOnTop` instead of claiming a
+/// native PiP surface.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const PIP_SIZE: (f64, f64) = (480.0, 270.0);
+/// Logical size of the miniplayer window (16:9), smaller than PiP
+/// and not always on top: it docks like the scroll miniplayer,
+/// it does not float over other applications.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MINI_PLAYER_SIZE: (f64, f64) = (400.0, 225.0);
+/// Smallest size while shrunk to PiP/miniplayer, below the normal
+/// `MIN_WINDOW_WIDTH`/`MIN_WINDOW_HEIGHT` floor the restored
+/// window gets back.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const PRESENTATION_MIN_SIZE: (f64, f64) = (320.0, 180.0);
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn presentation_error(action: &str, error: tauri::Error) -> String {
+    format!("presentation {action} failed: {error}")
+}
+
+/// The window's current geometry, or `None` while fullscreen
+/// (see `SavedGeometry`).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn capture_geometry(window: &tauri::WebviewWindow) -> Result<Option<SavedGeometry>, String> {
+    if window
+        .is_fullscreen()
+        .map_err(|e| presentation_error("fullscreen check", e))?
+    {
+        return Ok(None);
+    }
+    Ok(Some(SavedGeometry {
+        position: window
+            .inner_position()
+            .map_err(|e| presentation_error("position read", e))?,
+        size: window
+            .inner_size()
+            .map_err(|e| presentation_error("size read", e))?,
+        maximized: window
+            .is_maximized()
+            .map_err(|e| presentation_error("maximized check", e))?,
+        always_on_top: window
+            .is_always_on_top()
+            .map_err(|e| presentation_error("always-on-top check", e))?,
+    }))
+}
+
+/// Puts back geometry `capture_geometry` saved, including the
+/// maximized and always-on-top flags it found.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn restore_geometry(window: &tauri::WebviewWindow, saved: SavedGeometry) -> Result<(), String> {
+    if window
+        .is_maximized()
+        .map_err(|e| presentation_error("maximized check", e))?
+    {
+        window
+            .unmaximize()
+            .map_err(|e| presentation_error("unmaximize", e))?;
+    }
+    window
+        .set_size(saved.size)
+        .map_err(|e| presentation_error("size restore", e))?;
+    window
+        .set_position(saved.position)
+        .map_err(|e| presentation_error("position restore", e))?;
+    if saved.maximized {
+        window
+            .maximize()
+            .map_err(|e| presentation_error("maximize restore", e))?;
+    }
+    window
+        .set_always_on_top(saved.always_on_top)
+        .map_err(|e| presentation_error("always-on-top restore", e))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn set_presentation_min_size(window: &tauri::WebviewWindow, shrunk: bool) -> Result<(), String> {
+    let size = if shrunk {
+        tauri::LogicalSize::new(PRESENTATION_MIN_SIZE.0, PRESENTATION_MIN_SIZE.1)
+    } else {
+        tauri::LogicalSize::new(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
+    };
+    window
+        .set_min_size(Some(size))
+        .map_err(|e| presentation_error("minimum size", e))
+}
+
+/// Applies one presentation mode's native window state to the
+/// calling window and returns the state read back from the
+/// window (`{mode, label, fullscreen, alwaysOnTop, maximized,
+/// innerWidth, innerHeight}`, physical pixels), so the renderer
+/// sees what the window manager actually did, not what was
+/// asked. Theatre and default are renderer layouts: natively
+/// they only undo fullscreen, always-on-top, and any shrink or
+/// maximize an earlier presentation applied. Full-window
+/// maximizes without fullscreen; fullscreen is the native
+/// `set_fullscreen`; PiP is a small always-on-top window and
+/// miniplayer a small docked one (Tauri 2 has no native PiP
+/// surface to offer instead). Every window call's error is
+/// returned with the step that failed; a mode is only recorded
+/// once all its steps succeeded, and geometry captured before a
+/// failed shrink stays saved for the next leave. Mobile applies
+/// fullscreen and its exit only; the other modes are an error
+/// there rather than a pretend success, and their readback
+/// fields are `null`.
+#[tauri::command]
+fn presentation_apply(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    mode: String,
+) -> Result<Value, String> {
+    let mode = PresentationMode::parse(&mode)?;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let label = window.label().to_string();
+        let mut presentations = state
+            .presentation
+            .lock()
+            .map_err(|e| format!("presentation state lock failed: {e}"))?;
+        let entry = presentations.entry(label.clone()).or_default();
+        // Capture before the first shrink/maximize this
+        // presentation run applies; switching between PiP,
+        // miniplayer, full-window, and fullscreen keeps the
+        // original geometry instead of capturing a shrunk one.
+        if matches!(
+            mode,
+            PresentationMode::FullWindow
+                | PresentationMode::PictureInPicture
+                | PresentationMode::MiniPlayer
+        ) && entry.saved.is_none()
+            && !matches!(
+                entry.mode,
+                PresentationMode::FullWindow
+                    | PresentationMode::PictureInPicture
+                    | PresentationMode::MiniPlayer
+            )
+        {
+            entry.saved = capture_geometry(&window)?;
+        }
+        match mode {
+            PresentationMode::Default | PresentationMode::Theatre => {
+                window
+                    .set_fullscreen(false)
+                    .map_err(|e| presentation_error("fullscreen exit", e))?;
+                // Restore before raising the minimum size back,
+                // so the shrunk window is not resized to the
+                // normal floor first; the saved geometry is only
+                // dropped once the restore succeeded.
+                match entry.saved {
+                    Some(saved) => {
+                        restore_geometry(&window, saved)?;
+                        entry.saved = None;
+                    }
+                    None => window
+                        .set_always_on_top(false)
+                        .map_err(|e| presentation_error("always-on-top clear", e))?,
+                }
+                set_presentation_min_size(&window, false)?;
+            }
+            PresentationMode::Fullscreen => {
+                window
+                    .set_always_on_top(false)
+                    .map_err(|e| presentation_error("always-on-top clear", e))?;
+                // The shrunk minimum size stays until an inline
+                // or full-window leave restores it; raising it
+                // here would resize a PiP-sized window taller
+                // than the size fullscreen should return to.
+                window
+                    .set_fullscreen(true)
+                    .map_err(|e| presentation_error("fullscreen enter", e))?;
+            }
+            PresentationMode::FullWindow => {
+                window
+                    .set_fullscreen(false)
+                    .map_err(|e| presentation_error("fullscreen exit", e))?;
+                // Unshrink first so unmaximizing later lands on
+                // the saved window, not the PiP/miniplayer size,
+                // and before the minimum size rises again.
+                if matches!(
+                    entry.mode,
+                    PresentationMode::PictureInPicture | PresentationMode::MiniPlayer
+                ) {
+                    if let Some(saved) = entry.saved {
+                        restore_geometry(&window, saved)?;
+                    }
+                }
+                set_presentation_min_size(&window, false)?;
+                window
+                    .set_always_on_top(false)
+                    .map_err(|e| presentation_error("always-on-top clear", e))?;
+                window
+                    .maximize()
+                    .map_err(|e| presentation_error("maximize", e))?;
+            }
+            PresentationMode::PictureInPicture | PresentationMode::MiniPlayer => {
+                window
+                    .set_fullscreen(false)
+                    .map_err(|e| presentation_error("fullscreen exit", e))?;
+                if window
+                    .is_maximized()
+                    .map_err(|e| presentation_error("maximized check", e))?
+                {
+                    window
+                        .unmaximize()
+                        .map_err(|e| presentation_error("unmaximize", e))?;
+                }
+                set_presentation_min_size(&window, true)?;
+                let (width, height) = if mode == PresentationMode::PictureInPicture {
+                    PIP_SIZE
+                } else {
+                    MINI_PLAYER_SIZE
+                };
+                window
+                    .set_size(tauri::LogicalSize::new(width, height))
+                    .map_err(|e| presentation_error("shrink", e))?;
+                let always_on_top = mode == PresentationMode::PictureInPicture
+                    || entry.saved.is_some_and(|saved| saved.always_on_top);
+                window
+                    .set_always_on_top(always_on_top)
+                    .map_err(|e| presentation_error("always-on-top", e))?;
+            }
+        }
+        entry.mode = mode;
+        let size = window
+            .inner_size()
+            .map_err(|e| presentation_error("size readback", e))?;
+        Ok(serde_json::json!({
+            "mode": mode.as_str(),
+            "label": label,
+            "fullscreen": window.is_fullscreen()
+                .map_err(|e| presentation_error("fullscreen readback", e))?,
+            "alwaysOnTop": window.is_always_on_top()
+                .map_err(|e| presentation_error("always-on-top readback", e))?,
+            "maximized": window.is_maximized()
+                .map_err(|e| presentation_error("maximized readback", e))?,
+            "innerWidth": size.width,
+            "innerHeight": size.height,
+        }))
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = &state;
+        match mode {
+            PresentationMode::Fullscreen => window
+                .set_fullscreen(true)
+                .map_err(|e| format!("presentation fullscreen enter failed: {e}"))?,
+            PresentationMode::Default | PresentationMode::Theatre => {
+                window
+                    .set_fullscreen(false)
+                    .map_err(|e| format!("presentation fullscreen exit failed: {e}"))?
+            }
+            other => {
+                return Err(format!(
+                    "presentation mode {} needs desktop window state; \
+                     mobile applies fullscreen only",
+                    other.as_str()
+                ));
+            }
+        }
+        Ok(serde_json::json!({
+            "mode": mode.as_str(),
+            "label": window.label(),
+            "fullscreen": window.is_fullscreen()
+                .map_err(|e| format!("presentation fullscreen readback failed: {e}"))?,
+            "alwaysOnTop": Value::Null,
+            "maximized": Value::Null,
+            "innerWidth": Value::Null,
+            "innerHeight": Value::Null,
+        }))
     }
 }
 
@@ -2807,7 +3174,6 @@ fn bool_setting_value(doc_data: Option<&str>) -> Option<bool> {
 /// Electron's `readSetting`. Any read failure is `None`, so the
 /// caller falls back to the Electron default; never a launch
 /// failure.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn bool_setting(app: &tauri::AppHandle, key: &str) -> Option<bool> {
     use tauri::Manager;
     let state = app.try_state::<AppState>()?;
@@ -2822,9 +3188,28 @@ fn bool_setting(app: &tauri::AppHandle, key: &str) -> Option<bool> {
     .flatten()
 }
 
+fn string_setting(app: &tauri::AppHandle, key: &str) -> Option<String> {
+    use tauri::Manager;
+    let state = app.try_state::<AppState>()?;
+    with_datastore(&state.data_dir, &state.opened, "settings", |entry| {
+        Ok(entry
+            .store
+            .get(&DocId::Text(key.to_string()))
+            .map_err(|e| e.to_string())?
+            .and_then(|doc| {
+                serde_json::from_str::<Value>(&doc.data)
+                    .ok()?
+                    .get("value")?
+                    .as_str()
+                    .map(str::to_string)
+            }))
+    })
+    .ok()
+    .flatten()
+}
+
 /// Whether deep links open in a new window
 /// (`openDeepLinksInNewWindow`, default false).
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn open_deep_links_in_new_window(app: &tauri::AppHandle) -> bool {
     bool_setting(app, "openDeepLinksInNewWindow").unwrap_or(false)
 }
@@ -2882,7 +3267,6 @@ fn apply_tray_preferences(app: &tauri::AppHandle, update: tray::TrayPreferences)
 /// Queues a normalized deep link for one window and emits it as
 /// `deep-link` for a renderer that is already listening. Raw
 /// launch arguments never reach the renderer.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn deliver_deep_link(app: &tauri::AppHandle, label: &str, url: String) {
     use tauri::{Emitter, Manager};
     if let Some(state) = app.try_state::<AppState>() {
@@ -2976,6 +3360,7 @@ pub fn run() {
     // re-injects live windows when the session value arrives.
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_deep_link::init())
         .on_permission_request(tray::permission_handler)
         .on_page_load(|webview, _payload| {
             use tauri::Manager;
@@ -3055,8 +3440,62 @@ pub fn run() {
                 pending_deep_links: Mutex::new(HashMap::new()),
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 pending_context_menu: Mutex::new(None),
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                presentation: Mutex::new(HashMap::new()),
                 ump: Arc::new(Mutex::new(UmpState::new())),
             });
+            // Session proxy from stored settings before any new
+            // window; the configured main window cannot take a
+            // proxy_url (see parity_audit main_window_proxy_plan),
+            // new windows get it in open_app_window.
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let settings = tray::ProxySettings {
+                    use_proxy: bool_setting(app.handle(), "useProxy").unwrap_or(false),
+                    protocol: string_setting(app.handle(), "proxyProtocol"),
+                    hostname: string_setting(app.handle(), "proxyHostname"),
+                    port: string_setting(app.handle(), "proxyPort"),
+                    username: string_setting(app.handle(), "proxyUsername"),
+                    password: string_setting(app.handle(), "proxyPassword"),
+                };
+                let _ = tray::configure_proxy(app.handle(), settings);
+            }
+            // OS-delivered deep links (macOS/mobile; Windows and
+            // Linux arrive as second-instance arguments instead).
+            #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                let handle = app.handle().clone();
+                app.deep_link().on_open_url(move |event| {
+                    for url in event.urls() {
+                        let args = vec![url.to_string()];
+                        match parity_audit::classify_launch_args(
+                            &args,
+                            open_deep_links_in_new_window(&handle),
+                        ) {
+                            parity_audit::LaunchAction::OpenInExisting(url)
+                            | parity_audit::LaunchAction::OpenInNewWindow(url) => {
+                                deliver_deep_link(&handle, "main", url)
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                if let Ok(Some(urls)) = app.deep_link().get_current() {
+                    for url in urls {
+                        let args = vec![url.to_string()];
+                        if let parity_audit::LaunchAction::OpenInExisting(url)
+                        | parity_audit::LaunchAction::OpenInNewWindow(url) =
+                            parity_audit::classify_launch_args(
+                                &args,
+                                open_deep_links_in_new_window(app.handle()),
+                            )
+                        {
+                            deliver_deep_link(app.handle(), "main", url);
+                        }
+                    }
+                }
+            }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Some(url) = first_launch_link(&launch_args) {
                 deliver_deep_link(app.handle(), "main", url);
@@ -3097,6 +3536,7 @@ pub fn run() {
             window_list,
             window_focus,
             window_close,
+            presentation_apply,
             deep_link_take,
             context_menu_open,
             ytdlp::ytdlp_download_start,
@@ -3112,6 +3552,7 @@ pub fn run() {
             tray::tray_toggle,
             tray::power_save_blocker_start,
             tray::power_save_blocker_stop,
+            tray::power_save_blocker_state,
             tray::tray_set_background_refresh,
             tray::tray_cancel_closing,
             tray::proxy_enable,
@@ -3163,6 +3604,25 @@ mod tests {
                 .map(|parsed| parsed.maximized),
             Some(false)
         );
+    }
+
+    #[test]
+    fn presentation_mode_parses_the_player_vocabulary() {
+        for (text, mode) in [
+            ("default", PresentationMode::Default),
+            ("theatre", PresentationMode::Theatre),
+            ("fullwindow", PresentationMode::FullWindow),
+            ("fullscreen", PresentationMode::Fullscreen),
+            ("pip", PresentationMode::PictureInPicture),
+            ("miniplayer", PresentationMode::MiniPlayer),
+        ] {
+            assert_eq!(PresentationMode::parse(text), Ok(mode));
+            assert_eq!(mode.as_str(), text);
+        }
+        // Unknown modes error instead of silently applying the
+        // inline default the renderer did not ask for.
+        assert!(PresentationMode::parse("picture-in-picture").is_err());
+        assert!(PresentationMode::parse("").is_err());
     }
 
     #[test]

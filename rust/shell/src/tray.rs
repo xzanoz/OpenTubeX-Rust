@@ -34,7 +34,12 @@
 //! `power_save_blocker_stop`, `tray_set_background_refresh`,
 //! `tray_cancel_closing`) are registered in `lib.rs` (sync
 //! commands, so they run on the main thread the Windows
-//! inhibitor needs). Tray preferences persist through the
+//! inhibitor needs). The typed forms behind them are
+//! `tray_presentation` and `power_save_acquire` /
+//! `power_save_release` / `power_save_status` (idempotent
+//! acquire and release, status returned by both); the
+//! `power_save_blocker_state` command still needs its
+//! `generate_handler!` line in `lib.rs`. Tray preferences persist through the
 //! settings datastore in `lib.rs`: startup reads
 //! `useTrayIcon` / `hideToTrayOnClose` /
 //! `hideToTrayOnMinimize` into `configure`, and every settings
@@ -308,6 +313,57 @@ fn window_menu_label(title: &str) -> &str {
     }
 }
 
+/// The power save blocker as `lib.rs` and the renderer read
+/// it. `active` is the OS inhibitor itself, not just a holder
+/// asking: the two can differ for a moment when the inhibitor
+/// died (a Linux `systemd-inhibit` child that exited) and the
+/// next acquire has not retaken it yet. `holders` is sorted so
+/// reports and tests are deterministic. The wire form is
+/// `to_value`; a command cannot return this struct directly
+/// because the shell has no `serde` derive dependency, and
+/// Tauri only sends `Serialize` returns.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PowerSaveStatus {
+    pub supported: bool,
+    pub active: bool,
+    pub held_by_caller: bool,
+    pub holders: Vec<String>,
+}
+
+impl PowerSaveStatus {
+    pub fn holder_count(&self) -> usize {
+        self.holders.len()
+    }
+
+    /// The renderer wire form, camelCase like the tray state.
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "supported": self.supported,
+            "active": self.active,
+            "heldByCaller": self.held_by_caller,
+            "holderCount": self.holder_count(),
+            "holders": self.holders,
+        })
+    }
+
+    #[cfg(any(test, target_os = "android", target_os = "ios"))]
+    fn unsupported() -> Self {
+        Self::default()
+    }
+}
+
+/// A holder label must name something; any non-empty label is
+/// a holder key, not just a window (`lib.rs` may hold for a
+/// cast session). Renderer commands additionally restrict to
+/// shell windows through `renderer_window`.
+fn power_save_label(label: &str) -> Result<&str, String> {
+    if label.trim().is_empty() {
+        Err("power save holder label must not be empty".to_string())
+    } else {
+        Ok(label)
+    }
+}
+
 /// Which windows hold the power save blocker, by label.
 /// Electron keys by window id; shell windows are labeled.
 #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
@@ -316,22 +372,57 @@ struct PowerSaveHolders {
     labels: HashSet<String>,
 }
 
+/// What one acquire changed, so the caller can take the OS
+/// inhibitor exactly when needed and roll the hold back if
+/// taking it fails.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AcquireOutcome {
+    newly_held: bool,
+    needs_inhibitor: bool,
+}
+
 #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 impl PowerSaveHolders {
-    /// Whether this start must take the OS inhibitor: the first
-    /// holder does, later holders and repeats do not.
-    fn needs_inhibitor(&self, label: &str) -> bool {
-        self.labels.is_empty() && !self.labels.contains(label)
+    /// Records a hold, idempotently: a repeat from the same
+    /// holder changes nothing. The inhibitor is needed
+    /// whenever none is active, including a repeat acquire
+    /// after the previous inhibitor died under its holders.
+    fn acquire(&mut self, label: &str, inhibitor_active: bool) -> AcquireOutcome {
+        AcquireOutcome {
+            newly_held: self.labels.insert(label.to_string()),
+            needs_inhibitor: !inhibitor_active,
+        }
     }
 
-    fn hold(&mut self, label: &str) {
-        self.labels.insert(label.to_string());
+    /// Undoes a hold recorded by `acquire` whose inhibitor
+    /// could not be taken, so a failed start leaves no holder
+    /// behind. Only a newly recorded hold is undone; a repeat
+    /// acquire that fails to retake keeps its existing hold.
+    fn rollback(&mut self, label: &str, outcome: AcquireOutcome) {
+        if outcome.newly_held {
+            self.labels.remove(label);
+        }
     }
 
-    /// Releases one hold; true when that was the last holder and
-    /// the OS inhibitor must go.
+    /// Releases one hold, idempotently: releasing a label that
+    /// holds nothing changes nothing. True when no holders
+    /// remain and the OS inhibitor, if one is somehow still
+    /// present, must go.
     fn release(&mut self, label: &str) -> bool {
-        self.labels.remove(label) && self.labels.is_empty()
+        self.labels.remove(label);
+        self.labels.is_empty()
+    }
+
+    fn status(&self, inhibitor_active: bool, caller: Option<&str>) -> PowerSaveStatus {
+        let mut holders: Vec<String> = self.labels.iter().cloned().collect();
+        holders.sort();
+        PowerSaveStatus {
+            supported: true,
+            active: inhibitor_active,
+            held_by_caller: caller.is_some_and(|label| self.labels.contains(label)),
+            holders,
+        }
     }
 }
 
@@ -589,25 +680,62 @@ fn toggle_target<'a>(labels: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     first_host.map(|(_, label)| label)
 }
 
-/// The tray state the renderer reads back: the preferences in
-/// force plus whether the icon should be showing. `enabled`
-/// can stay true with `useTrayIcon` false while subscriptions
-/// refresh in the background, like Electron's `isEnabled`.
-#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
-fn tray_state_value(
-    preferences: ResolvedPreferences,
-    refreshing_in_background: bool,
-    icon_present: bool,
-) -> serde_json::Value {
-    serde_json::json!({
-        "supported": true,
-        "useTrayIcon": preferences.use_tray_icon,
-        "hideToTrayOnClose": preferences.hide_on_close,
-        "hideToTrayOnMinimize": preferences.hide_on_minimize,
-        "refreshingInBackground": refreshing_in_background,
-        "enabled": preferences.tray_enabled(refreshing_in_background),
-        "iconPresent": icon_present,
-    })
+/// How the tray presents itself, for `lib.rs` and the
+/// renderer: the preferences in force plus whether the icon
+/// should be showing. `enabled` can stay true with
+/// `use_tray_icon` false while subscriptions refresh in the
+/// background, like Electron's `isEnabled`; `icon_present` is
+/// whether the built icon exists at all, which differs from
+/// `enabled` before `setup` runs or after a failed build.
+/// The wire form is `to_value` (see `PowerSaveStatus` for why
+/// commands return that instead of this struct).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrayPresentation {
+    pub supported: bool,
+    pub use_tray_icon: bool,
+    pub hide_to_tray_on_close: bool,
+    pub hide_to_tray_on_minimize: bool,
+    pub refreshing_in_background: bool,
+    pub enabled: bool,
+    pub icon_present: bool,
+}
+
+impl TrayPresentation {
+    #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+    fn resolve(
+        preferences: ResolvedPreferences,
+        refreshing_in_background: bool,
+        icon_present: bool,
+    ) -> Self {
+        Self {
+            supported: true,
+            use_tray_icon: preferences.use_tray_icon,
+            hide_to_tray_on_close: preferences.hide_on_close,
+            hide_to_tray_on_minimize: preferences.hide_on_minimize,
+            refreshing_in_background,
+            enabled: preferences.tray_enabled(refreshing_in_background),
+            icon_present,
+        }
+    }
+
+    #[cfg(any(test, target_os = "android", target_os = "ios"))]
+    fn unsupported() -> Self {
+        Self::default()
+    }
+
+    /// The renderer wire form, unchanged from the JSON the
+    /// tray commands have always returned.
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "supported": self.supported,
+            "useTrayIcon": self.use_tray_icon,
+            "hideToTrayOnClose": self.hide_to_tray_on_close,
+            "hideToTrayOnMinimize": self.hide_to_tray_on_minimize,
+            "refreshingInBackground": self.refreshing_in_background,
+            "enabled": self.enabled,
+            "iconPresent": self.icon_present,
+        })
+    }
 }
 
 /// What `tray_set_visible` / `tray_toggle` set `useTrayIcon`
@@ -691,6 +819,24 @@ fn with_inner<T>(app: &tauri::AppHandle, fallback: T, f: impl FnOnce(&mut TrayIn
         Err(_) => fallback,
     };
     result
+}
+
+/// `with_inner` for callers that must not silently do nothing:
+/// the power save blocker reports a missing or poisoned state
+/// as an error instead of claiming a hold it never recorded.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn try_with_inner<T>(
+    app: &tauri::AppHandle,
+    f: impl FnOnce(&mut TrayInner) -> T,
+) -> Result<T, String> {
+    let state = app
+        .try_state::<TrayState>()
+        .ok_or_else(|| "tray state is not managed".to_string())?;
+    let mut inner = state
+        .inner
+        .lock()
+        .map_err(|_| "tray state lock is poisoned".to_string())?;
+    Ok(f(&mut inner))
 }
 
 /// Applies a preference update and the tray visibility that
@@ -805,6 +951,26 @@ pub fn cancel_closing(app: &tauri::AppHandle, label: &str) {
     let _ = (app, label);
 }
 
+/// The tray presentation in force, for `lib.rs` callers that
+/// want the typed form instead of the renderer JSON.
+#[allow(dead_code)]
+pub fn tray_presentation(app: &tauri::AppHandle) -> TrayPresentation {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        ensure_state(app);
+        let (preferences, refreshing) =
+            with_inner(app, (ResolvedPreferences::default(), false), |inner| {
+                (inner.preferences, inner.refreshing_in_background)
+            });
+        TrayPresentation::resolve(preferences, refreshing, app.tray_by_id(TRAY_ID).is_some())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        TrayPresentation::unsupported()
+    }
+}
+
 /// The current tray state for the renderer. Sync command, so
 /// it runs on the main thread with the tray handles.
 #[tauri::command]
@@ -815,32 +981,7 @@ pub fn tray_state(
     if !renderer_window(window.label()) {
         return Err(format!("unknown window label {:?}", window.label()));
     }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        ensure_state(&app);
-        let (preferences, refreshing) =
-            with_inner(&app, (ResolvedPreferences::default(), false), |inner| {
-                (inner.preferences, inner.refreshing_in_background)
-            });
-        Ok(tray_state_value(
-            preferences,
-            refreshing,
-            app.tray_by_id(TRAY_ID).is_some(),
-        ))
-    }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        let _ = &app;
-        Ok(serde_json::json!({
-            "supported": false,
-            "useTrayIcon": false,
-            "hideToTrayOnClose": false,
-            "hideToTrayOnMinimize": false,
-            "refreshingInBackground": false,
-            "enabled": false,
-            "iconPresent": false,
-        }))
-    }
+    Ok(tray_presentation(&app).to_value())
 }
 
 /// Shows or hides the tray icon at the renderer's request and
@@ -873,31 +1014,47 @@ pub fn tray_toggle(
 /// Starts holding the display awake for the calling window,
 /// Electron's `start-power-save-blocker` IPC. The window label
 /// is the holder key, so one window cannot release another's
-/// hold, and repeats do nothing.
+/// hold, and repeats do nothing. Returns the status in force;
+/// a renderer that ignores it sees the old behavior.
 #[tauri::command]
 pub fn power_save_blocker_start(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
-) -> Result<(), String> {
+) -> Result<serde_json::Value, String> {
     if !renderer_window(window.label()) {
         return Err(format!("unknown window label {:?}", window.label()));
     }
-    power_save_start(&app, window.label())
+    Ok(power_save_acquire(&app, window.label())?.to_value())
 }
 
 /// Releases the calling window's power-save hold, Electron's
 /// `stop-power-save-blocker` IPC; the OS inhibitor goes with
-/// the last holder. A destroyed window releases its hold in
+/// the last holder. Releasing a hold that was never taken is
+/// a no-op. A destroyed window releases its hold in
 /// `attach_window` even if the renderer never sends this.
 #[tauri::command]
 pub fn power_save_blocker_stop(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
-) -> Result<(), String> {
+) -> Result<serde_json::Value, String> {
     if !renderer_window(window.label()) {
         return Err(format!("unknown window label {:?}", window.label()));
     }
-    power_save_stop(&app, window.label())
+    Ok(power_save_release(&app, window.label())?.to_value())
+}
+
+/// The power save status for the calling window, without
+/// changing any hold. Needs its `generate_handler!` line in
+/// `lib.rs`, like the other tray commands.
+#[tauri::command]
+pub fn power_save_blocker_state(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<serde_json::Value, String> {
+    if !renderer_window(window.label()) {
+        return Err(format!("unknown window label {:?}", window.label()));
+    }
+    Ok(power_save_status(&app, Some(window.label()))?.to_value())
 }
 
 /// Tells the tray subscriptions keep refreshing without
@@ -1225,7 +1382,7 @@ pub fn attach_window(app: &tauri::AppHandle, window: &WebviewWindow) {
                 inner.maximized.remove(&label);
                 inner.closing.remove(&label);
             });
-            let _ = power_save_stop(&handle, &label);
+            let _ = power_save_release(&handle, &label);
             refresh(&handle);
         }
         _ => {}
@@ -1394,61 +1551,137 @@ fn apply(app: &tauri::AppHandle, action: TrayAction) {
     refresh(app);
 }
 
-/// Starts holding the display awake for one window, Electron's
-/// `start-power-save-blocker`. Repeats from the same window do
-/// nothing. The coordinator forwards the renderer request from
-/// a sync command, so this runs on the main thread.
+/// Whether the held inhibitor is still doing anything. Only
+/// the Linux child can die under its holders; it is reaped
+/// and forgotten here so status stays truthful and the next
+/// acquire retakes it instead of trusting a dead hold.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn inhibitor_is_active(inhibitor: &mut Option<Inhibitor>) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(child) = inhibitor.as_mut() {
+        if !matches!(child.try_wait(), Ok(None)) {
+            *inhibitor = None;
+        }
+    }
+    inhibitor.is_some()
+}
+
+/// Acquires the power save blocker for one holder, Electron's
+/// `start-power-save-blocker`. Idempotent: a repeat from the
+/// same holder records no second hold and takes no second
+/// inhibitor, and a repeat after the inhibitor died retakes
+/// it. The whole transition runs under the tray lock,
+/// inhibitor spawn included (a spawn or an FFI call, never a
+/// wait), so concurrent acquires cannot each take an
+/// inhibitor and leak the overwritten one. The coordinator
+/// forwards the renderer request from a sync command, so
+/// this runs on the main thread the Windows inhibitor needs.
 #[allow(dead_code)]
-pub fn power_save_start(app: &tauri::AppHandle, label: &str) -> Result<(), String> {
+pub fn power_save_acquire(app: &tauri::AppHandle, label: &str) -> Result<PowerSaveStatus, String> {
+    let label = power_save_label(label)?;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         ensure_state(app);
-        let needs = with_inner(app, false, |inner| {
-            inner.power_holders.needs_inhibitor(label)
-        });
-        if needs {
-            // Take the inhibitor before recording the hold, so a
-            // failed start leaves no holder behind.
-            #[allow(clippy::let_unit_value)]
-            let inhibitor = start_inhibitor()?;
-            with_inner(app, (), |inner| {
-                inner.inhibitor = Some(inhibitor);
-            });
-        }
-        with_inner(app, (), |inner| inner.power_holders.hold(label));
-        Ok(())
+        try_with_inner(app, |inner| {
+            let active = inhibitor_is_active(&mut inner.inhibitor);
+            let outcome = inner.power_holders.acquire(label, active);
+            if outcome.needs_inhibitor {
+                match start_inhibitor() {
+                    #[allow(clippy::let_unit_value)]
+                    Ok(inhibitor) => inner.inhibitor = Some(inhibitor),
+                    Err(error) => {
+                        inner.power_holders.rollback(label, outcome);
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(inner
+                .power_holders
+                .status(inner.inhibitor.is_some(), Some(label)))
+        })?
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = (app, label);
+        let _ = app;
         Err("power save blocker is desktop only".to_string())
     }
 }
 
-/// Releases one window's hold, Electron's
-/// `stop-power-save-blocker`; the OS inhibitor goes with the
-/// last holder.
+/// Releases one holder's power save hold, Electron's
+/// `stop-power-save-blocker`. Idempotent: releasing a label
+/// that holds nothing is a no-op, and an inhibitor left with
+/// no holders is stopped rather than leaked. The inhibitor
+/// itself is stopped outside the lock, since killing and
+/// reaping the Linux child can wait.
 #[allow(dead_code)]
-pub fn power_save_stop(app: &tauri::AppHandle, label: &str) -> Result<(), String> {
+pub fn power_save_release(app: &tauri::AppHandle, label: &str) -> Result<PowerSaveStatus, String> {
+    let label = power_save_label(label)?;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let inhibitor = with_inner(app, None, |inner| {
-            if inner.power_holders.release(label) {
+        ensure_state(app);
+        let (status, inhibitor) = try_with_inner(app, |inner| {
+            inhibitor_is_active(&mut inner.inhibitor);
+            let inhibitor = if inner.power_holders.release(label) {
                 inner.inhibitor.take()
             } else {
                 None
-            }
-        });
+            };
+            (
+                inner
+                    .power_holders
+                    .status(inner.inhibitor.is_some(), Some(label)),
+                inhibitor,
+            )
+        })?;
         if let Some(inhibitor) = inhibitor {
             stop_inhibitor(inhibitor);
         }
-        Ok(())
+        Ok(status)
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = (app, label);
-        Err("power save blocker is desktop only".to_string())
+        // Nothing can be held on mobile, so releasing is the
+        // no-op the idempotent contract promises.
+        let _ = app;
+        Ok(PowerSaveStatus::unsupported())
     }
+}
+
+/// The power save status in force, for `lib.rs` and the
+/// `power_save_blocker_state` command. `caller` only fills
+/// `held_by_caller`; it takes no hold.
+#[allow(dead_code)]
+pub fn power_save_status(
+    app: &tauri::AppHandle,
+    caller: Option<&str>,
+) -> Result<PowerSaveStatus, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        ensure_state(app);
+        try_with_inner(app, |inner| {
+            let active = inhibitor_is_active(&mut inner.inhibitor);
+            inner.power_holders.status(active, caller)
+        })
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, caller);
+        Ok(PowerSaveStatus::unsupported())
+    }
+}
+
+/// Electron-named alias of `power_save_acquire` for callers
+/// that do not read the status.
+#[allow(dead_code)]
+pub fn power_save_start(app: &tauri::AppHandle, label: &str) -> Result<(), String> {
+    power_save_acquire(app, label).map(|_| ())
+}
+
+/// Electron-named alias of `power_save_release` for callers
+/// that do not read the status.
+#[allow(dead_code)]
+pub fn power_save_stop(app: &tauri::AppHandle, label: &str) -> Result<(), String> {
+    power_save_release(app, label).map(|_| ())
 }
 
 #[cfg(target_os = "linux")]
@@ -1745,19 +1978,98 @@ mod tests {
     #[test]
     fn power_save_inhibitor_follows_the_last_holder() {
         let mut holders = PowerSaveHolders::default();
-        assert!(holders.needs_inhibitor("main"));
-        holders.hold("main");
-        // A repeat and a second window take no new inhibitor.
-        assert!(!holders.needs_inhibitor("main"));
-        assert!(!holders.needs_inhibitor("window-1"));
-        holders.hold("window-1");
+        // The first holder takes the inhibitor.
+        assert_eq!(
+            holders.acquire("main", false),
+            AcquireOutcome {
+                newly_held: true,
+                needs_inhibitor: true
+            }
+        );
+        // A repeat and a second window take no new inhibitor
+        // while one is active.
+        assert_eq!(
+            holders.acquire("main", true),
+            AcquireOutcome {
+                newly_held: false,
+                needs_inhibitor: false
+            }
+        );
+        assert_eq!(
+            holders.acquire("window-1", true),
+            AcquireOutcome {
+                newly_held: true,
+                needs_inhibitor: false
+            }
+        );
         // Releasing one of two keeps the inhibitor; releasing a
         // window that holds nothing changes nothing.
         assert!(!holders.release("main"));
         assert!(!holders.release("main"));
         assert!(holders.release("window-1"));
+        // No holders left: a repeat release still says the
+        // inhibitor must go, so an orphaned one is stopped
+        // instead of leaked.
+        assert!(holders.release("window-1"));
         // The next holder starts a fresh inhibitor.
-        assert!(holders.needs_inhibitor("main"));
+        assert!(holders.acquire("main", false).needs_inhibitor);
+    }
+
+    #[test]
+    fn power_save_acquire_retakes_a_dead_inhibitor_and_rolls_back() {
+        let mut holders = PowerSaveHolders::default();
+        holders.acquire("main", false);
+        // The inhibitor died under its holder: a repeat acquire
+        // records no second hold but must retake it.
+        let outcome = holders.acquire("main", false);
+        assert_eq!(
+            outcome,
+            AcquireOutcome {
+                newly_held: false,
+                needs_inhibitor: true
+            }
+        );
+        // A failed retake keeps the existing hold.
+        holders.rollback("main", outcome);
+        assert!(holders.status(false, Some("main")).held_by_caller);
+        // A failed first acquire leaves no holder behind.
+        let mut holders = PowerSaveHolders::default();
+        let outcome = holders.acquire("main", false);
+        holders.rollback("main", outcome);
+        assert_eq!(holders.status(false, Some("main")).holder_count(), 0);
+    }
+
+    #[test]
+    fn power_save_status_is_typed_sorted_and_wire_shaped() {
+        let mut holders = PowerSaveHolders::default();
+        holders.acquire("window-1", false);
+        holders.acquire("main", true);
+        let status = holders.status(true, Some("main"));
+        assert!(status.supported);
+        assert!(status.active);
+        assert!(status.held_by_caller);
+        assert_eq!(status.holders, ["main", "window-1"]);
+        assert_eq!(status.holder_count(), 2);
+        // A caller that holds nothing, and no caller at all.
+        assert!(!holders.status(true, Some("window-2")).held_by_caller);
+        assert!(!holders.status(true, None).held_by_caller);
+        // Holders without a live inhibitor are not active.
+        assert!(!holders.status(false, None).active);
+        let value = status.to_value();
+        assert_eq!(value["supported"], true);
+        assert_eq!(value["active"], true);
+        assert_eq!(value["heldByCaller"], true);
+        assert_eq!(value["holderCount"], 2);
+        assert_eq!(value["holders"], serde_json::json!(["main", "window-1"]));
+        // Mobile reports unsupported, never a fake hold.
+        let unsupported = PowerSaveStatus::unsupported();
+        assert!(!unsupported.supported);
+        assert!(!unsupported.active);
+        assert_eq!(unsupported.holder_count(), 0);
+        // Holder labels must name something.
+        assert!(power_save_label("main").is_ok());
+        assert!(power_save_label("").is_err());
+        assert!(power_save_label("  ").is_err());
     }
 
     #[test]
@@ -1791,9 +2103,18 @@ mod tests {
     #[test]
     fn tray_state_reports_preferences_and_effective_visibility() {
         let mut preferences = ResolvedPreferences::default();
-        let state = tray_state_value(preferences, false, true);
+        let presentation = TrayPresentation::resolve(preferences, false, true);
+        assert!(presentation.supported);
+        assert!(presentation.use_tray_icon);
+        assert!(presentation.enabled);
+        assert!(presentation.icon_present);
+        // The wire form keeps the keys the renderer reads.
+        let state = presentation.to_value();
         assert_eq!(state["supported"], true);
         assert_eq!(state["useTrayIcon"], true);
+        assert_eq!(state["hideToTrayOnClose"], false);
+        assert_eq!(state["hideToTrayOnMinimize"], false);
+        assert_eq!(state["refreshingInBackground"], false);
         assert_eq!(state["enabled"], true);
         assert_eq!(state["iconPresent"], true);
         // Tray preference off but background refresh keeps the
@@ -1803,15 +2124,27 @@ mod tests {
             hide_to_tray_on_close: Some(true),
             ..Default::default()
         });
-        let state = tray_state_value(preferences, true, true);
+        let presentation = TrayPresentation::resolve(preferences, true, true);
+        assert!(!presentation.use_tray_icon);
+        assert!(presentation.hide_to_tray_on_close);
+        assert!(presentation.refreshing_in_background);
+        assert!(presentation.enabled);
+        let state = presentation.to_value();
         assert_eq!(state["useTrayIcon"], false);
         assert_eq!(state["hideToTrayOnClose"], true);
         assert_eq!(state["refreshingInBackground"], true);
         assert_eq!(state["enabled"], true);
-        assert_eq!(
-            tray_state_value(preferences, false, false)["enabled"],
-            false
-        );
+        // Enabled and icon presence are separate facts: before
+        // setup the tray can be enabled with no icon built.
+        let presentation = TrayPresentation::resolve(preferences, false, false);
+        assert!(!presentation.enabled);
+        assert!(!presentation.icon_present);
+        assert_eq!(presentation.to_value()["enabled"], false);
+        // Mobile presents as unsupported, all else off.
+        let unsupported = TrayPresentation::unsupported();
+        assert!(!unsupported.supported);
+        assert!(!unsupported.enabled);
+        assert_eq!(unsupported.to_value()["supported"], false);
         // Set is explicit, toggle flips.
         assert!(next_use_tray_icon(false, Some(true)));
         assert!(!next_use_tray_icon(true, Some(false)));

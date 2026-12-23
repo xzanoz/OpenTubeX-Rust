@@ -53,6 +53,10 @@
 //! Commands and events serialize to plain JSON objects
 //! (`{"type":"seek","seconds":12.5}`) with `serde_json`, the same
 //! document style the screens parse, so no extra dependency is needed.
+//! While [`PlayerState::Playing`] the player holds the Tauri
+//! shell's power-save blocker (`power_save_blocker_start`, released
+//! by `power_save_blocker_stop` on pause/stop/any other state),
+//! invoked on transitions only and a no-op on the plain web.
 //! On `wasm32` the thin binding at the bottom forwards command JSON to
 //! `window.OpenTubeXBridge.send` and parses event JSON strings from
 //! `window.OpenTubeXBridge.onEvent`; the bridge object must exist
@@ -2530,6 +2534,10 @@ pub struct Player {
     /// Armed `startNextVideoInFullscreen`/`InFullwindow`/`InPip`:
     /// consumed by the next load, which starts in that layout.
     start_next_in: Option<PresentationMode>,
+    /// The shell power-save hold this player last asked for
+    /// (`power_save_blocker_start`/`stop`); only transitions of
+    /// [`PlayerState::Playing`] invoke, never repeats.
+    power_save_held: bool,
 }
 
 impl Default for Player {
@@ -2572,6 +2580,7 @@ impl Default for Player {
             theatre_toggled_manually: false,
             apply_default_theatre_after_load: false,
             start_next_in: None,
+            power_save_held: false,
         }
     }
 }
@@ -2579,6 +2588,27 @@ impl Default for Player {
 impl Player {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether this player currently holds the shell's power-save
+    /// blocker (display stays awake), as last invoked.
+    pub fn power_save_held(&self) -> bool {
+        self.power_save_held
+    }
+
+    /// Holds the display awake while playing and releases it in
+    /// every other state, Electron's `applyPowerSaveState` (only
+    /// `playing` blocks). Invokes the shell command on the
+    /// transition only; on the plain web there is no shell and
+    /// this is a no-op beyond remembering the wanted state.
+    fn sync_power_save(&mut self) {
+        let wanted = self.state == PlayerState::Playing;
+        if wanted == self.power_save_held {
+            return;
+        }
+        self.power_save_held = wanted;
+        #[cfg(target_arch = "wasm32")]
+        bridge::power_save(wanted);
     }
 
     pub fn current(&self) -> Option<&QueueItem> {
@@ -2630,6 +2660,7 @@ impl Player {
                 self.state = PlayerState::Error(message.clone());
             }
         }
+        self.sync_power_save();
     }
 
     /// A failed bridge load is being attempted again; the queued
@@ -2709,6 +2740,7 @@ impl Player {
         if let Some(mode) = self.start_next_in.take() {
             self.enter_presentation(mode);
         }
+        self.sync_power_save();
         vec![BridgeCommand::Load {
             video_id: video_id.to_owned(),
             manifest_src,
@@ -2736,6 +2768,7 @@ impl Player {
                 self.sabr_session = None;
                 self.state =
                     PlayerState::Error(format!("external source is not a playable URL: {url}"));
+                self.sync_power_save();
                 return Vec::new();
             }
         }
@@ -2768,6 +2801,7 @@ impl Player {
             self.source = None;
             self.sabr_session = None;
             self.state = PlayerState::Error(error.clone());
+            self.sync_power_save();
             return Err(error);
         }
         match playback_source_from_innertube(doc, sabr_host) {
@@ -2788,6 +2822,7 @@ impl Player {
                 self.source = None;
                 self.sabr_session = None;
                 self.state = PlayerState::Error(error.clone());
+                self.sync_power_save();
                 Err(error)
             }
         }
@@ -2812,6 +2847,7 @@ impl Player {
             self.source = None;
             self.sabr_session = None;
             self.state = PlayerState::Error(error.clone());
+            self.sync_power_save();
             return Err(error);
         }
         match playback_source_from_external(doc) {
@@ -2833,6 +2869,7 @@ impl Player {
                 self.source = None;
                 self.sabr_session = None;
                 self.state = PlayerState::Error(error.clone());
+                self.sync_power_save();
                 Err(error)
             }
         }
@@ -2936,6 +2973,7 @@ impl Player {
         self.presentation_return = PresentationMode::Default;
         self.start_next_in = None;
         self.apply_default_theatre_after_load = false;
+        self.sync_power_save();
         vec![BridgeCommand::Stop]
     }
 
@@ -3933,6 +3971,12 @@ impl Player {
     /// cannot cancel a load that is still in flight. Idle and
     /// error keep their state and position; settings still merge.
     pub fn merge_snapshot(&mut self, snapshot: PlayerSnapshot) -> Vec<BridgeCommand> {
+        let commands = self.merge_snapshot_inner(snapshot);
+        self.sync_power_save();
+        commands
+    }
+
+    fn merge_snapshot_inner(&mut self, snapshot: PlayerSnapshot) -> Vec<BridgeCommand> {
         if let Some(volume) = snapshot.volume {
             self.volume = finite(volume, self.volume).clamp(0.0, 1.0);
         }
@@ -4003,6 +4047,12 @@ impl Player {
     /// (bridge-ready queue flush, SponsorBlock skip, autoplay next,
     /// skip-to-next/prev).
     pub fn apply_event(&mut self, event: BridgeEvent) -> Vec<BridgeCommand> {
+        let commands = self.apply_event_inner(event);
+        self.sync_power_save();
+        commands
+    }
+
+    fn apply_event_inner(&mut self, event: BridgeEvent) -> Vec<BridgeCommand> {
         match event {
             BridgeEvent::BridgeReady => self.bridge_ready(),
             BridgeEvent::BridgeFailed { message } => {
@@ -4555,6 +4605,34 @@ pub mod bridge {
         then.call2(&created, &on_ok, &on_err).is_ok()
     }
 
+    /// One fire-and-forget shell command holding or releasing the
+    /// display-awake blocker (`power_save_blocker_start`/`stop` in
+    /// the shell's tray module, Electron's start/stop-power-save-
+    /// blocker IPC). No `window.__TAURI__` on the plain web means
+    /// no invoke at all; a rejected promise is dropped, the next
+    /// transition asks again.
+    pub fn power_save(held: bool) {
+        let command = if held {
+            "power_save_blocker_start"
+        } else {
+            "power_save_blocker_stop"
+        };
+        let Some(window) = leptos::web_sys::window() else {
+            return;
+        };
+        let core = Reflect::get(&JsValue::from(window), &JsValue::from_str("__TAURI__"))
+            .ok()
+            .and_then(|tauri| Reflect::get(&tauri, &JsValue::from_str("core")).ok());
+        let Some(core) = core else {
+            return;
+        };
+        if let Ok(invoke) = Reflect::get(&core, &JsValue::from_str("invoke")) {
+            if let Ok(invoke) = invoke.dyn_into::<Function>() {
+                let _ = invoke.call2(&core, &JsValue::from_str(command), &detail(&[]));
+            }
+        }
+    }
+
     /// False when the bridge is absent or refuses the command; the
     /// caller keeps its state either way and the next command (or a
     /// later mount) retries against the then-current bridge.
@@ -4644,6 +4722,47 @@ mod tests {
         });
         assert_eq!(player.state, PlayerState::Error("network".into()));
         assert!(player.seek(1.0).is_empty());
+    }
+
+    #[test]
+    fn power_save_hold_follows_playing_transitions_only() {
+        let mut player = Player::new();
+        assert!(!player.power_save_held());
+        player.set_queue(queue(&["a", "b"]), "a");
+        player.load("a", None, 0.0, true);
+        player.apply_event(BridgeEvent::Loaded { duration: 100.0 });
+        assert!(!player.power_save_held());
+        player.apply_event(BridgeEvent::Playing);
+        assert!(player.power_save_held());
+        // Repeats and timeupdates keep the one hold, no re-invoke.
+        player.apply_event(BridgeEvent::Playing);
+        player.apply_event(BridgeEvent::TimeUpdate {
+            current_time: 1.0,
+            duration: 100.0,
+        });
+        assert!(player.power_save_held());
+        // Buffering and pause release, like Electron's coordinator.
+        player.apply_event(BridgeEvent::Waiting);
+        assert!(!player.power_save_held());
+        player.apply_event(BridgeEvent::Playing);
+        assert!(player.power_save_held());
+        player.apply_event(BridgeEvent::Pause);
+        assert!(!player.power_save_held());
+        // A snapshot resync to playing holds again; stop releases.
+        player.merge_snapshot(PlayerSnapshot {
+            paused: Some(false),
+            ..PlayerSnapshot::default()
+        });
+        assert!(player.power_save_held());
+        player.stop();
+        assert!(!player.power_save_held());
+        // Loading the next video from playing releases until it plays.
+        player.load("b", None, 0.0, true);
+        player.apply_event(BridgeEvent::Loaded { duration: 100.0 });
+        player.apply_event(BridgeEvent::Playing);
+        assert!(player.power_save_held());
+        player.load("a", None, 0.0, true);
+        assert!(!player.power_save_held());
     }
 
     #[test]

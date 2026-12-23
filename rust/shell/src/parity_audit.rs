@@ -39,7 +39,10 @@
 //!
 //! Tauri facts checked against Context7 (`/tauri-apps/tauri`,
 //! 2026-12-23): menus are built in `setup` (`MenuBuilder`,
-//! `app.set_menu`), custom schemes use
+//! `app.set_menu`), a webview proxy is creation-time only
+//! (`WebviewWindowBuilder::proxy_url` / static `WindowConfig`
+//! `proxy_url`, `http://` or `socks5://` only, no bypass list,
+//! macOS needs the `macos-proxy` feature, macOS 14+), custom schemes use
 //! `Builder::register_uri_scheme_protocol` (handler gets an
 //! `http::Request`, returns an `http::Response`; origin differs per
 //! platform), and global shortcuts live in the separate
@@ -304,24 +307,37 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    webRequest header/CORS/error hooks, spellchecker \
                    disabled, and an isolated potoken partition \
                    (src/main/index.js, poTokenGenerator.js).",
-        shell_rust: "None of it at HEAD 2a1bb36: no permission \
-                     handler, no proxy setting applied to the \
-                     webview or shell requests, no fixed user agent, \
-                     no request hooks, no spellchecker switch; the \
-                     webview runs with platform defaults and the \
-                     CSP from tauri.conf.json. The isolated po-token \
-                     window exists, without Electron's partition \
-                     session.",
+        shell_rust: "Permission handler wired (tray.rs \
+                     permission_handler via Builder::\
+                     on_permission_request) and proxy settings, \
+                     validation, and proxy_enable/disable/state \
+                     exist in tray.rs, registered in lib.rs. But \
+                     nothing reads the stored proxy settings at \
+                     startup (configure_proxy/session_proxy_url \
+                     have no lib.rs caller), open_app_window does \
+                     not pass proxy_url, and `main` is created \
+                     from tauri.conf.json before setup, so no \
+                     window actually gets the proxy. No fixed \
+                     user agent, request hooks, or spellchecker \
+                     switch; the isolated po-token window exists, \
+                     without Electron's partition session. \
+                     main_window_proxy_plan() below is the pure \
+                     startup decision for applying it to `main`.",
         status: ParityStatus::Blocked,
-        next_step: "Tauri exposes only part of this surface; each hook \
-                    needs checking against what the platform webview \
-                    allows, and all of it is lib.rs/webview-builder \
-                    work, not tray.rs. Treat as per-item decisions, \
-                    not one wiring batch, and do not claim Electron's \
-                    permission model carries over. P1: proxy is the \
-                    user-visible one: settings exist in Electron \
-                    (useProxy/proxyHostname/proxyPort) and nothing \
-                    in the shell reads them.",
+        next_step: "P1 proxy: lib.rs must read useProxy/\
+                    proxyProtocol/proxyHostname/proxyPort/\
+                    proxyUsername/proxyPassword at startup, call \
+                    tray::configure_proxy, build `main` itself in \
+                    setup with WebviewWindowBuilder::proxy_url \
+                    per main_window_proxy_plan (removing the \
+                    tauri.conf.json window), and pass \
+                    session_proxy_url to tab-host windows. Tauri \
+                    takes the proxy only at window creation, so \
+                    unlike Electron's session.setProxy a change \
+                    never retargets open windows, there is no \
+                    bypass list, and macOS needs the macos-proxy \
+                    feature. The rest stays per-item; do not \
+                    claim Electron's permission model carries over.",
     },
     ParityItem {
         area: "Datastore and settings data",
@@ -443,7 +459,7 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P0", "Deep links (opentubex://)",
      "Scheme declared in rust/shell/tauri.conf.json plugins.deep-link, but no tauri-plugin-deep-link in rust/shell/Cargo.toml and lib.rs initializes only tauri_plugin_notification; OS delivery unproven."),
     ("P1", "Session, permissions, proxy, and request hooks",
-     "useProxy/proxyHostname exist only as core settings (opentubex-core setting_traits.rs/settings_defaults.rs); nothing in rust/shell/src reads them."),
+     "tray.rs ProxySettings/configure_proxy/session_proxy_url and proxy_enable/disable/state exist, but lib.rs never reads the stored proxy settings at startup, open_app_window passes no proxy_url, and `main` comes from tauri.conf.json, so no window gets the proxy; main_window_proxy_plan in parity_audit.rs is the startup decision lib.rs must wire."),
     ("P1", "Context menu",
      "No desktop context-menu handling in rust/shell/src; Electron src/main/contextMenu.js is 946 lines."),
     ("P1", "RSS conditional refresh",
@@ -803,6 +819,200 @@ pub fn custom_scheme(url: &str) -> Option<CustomScheme> {
     }
 }
 
+/// Where the `main` window comes from, which decides whether a
+/// startup proxy can reach it at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MainWindowOrigin {
+    /// Declared in `tauri.conf.json`: Tauri creates it before
+    /// `setup`, with at most a static `proxyUrl` from the config
+    /// file, never the user's stored setting.
+    Config,
+    /// Built by `lib.rs` in `setup` with `WebviewWindowBuilder`,
+    /// so `proxy_url` can be set from the stored setting.
+    Builder,
+}
+
+/// What applying the stored proxy setting to `main` at startup
+/// should do. `Blocked` is an error to surface, never a silent
+/// direct connection: a user who turned a proxy on must not
+/// leak traffic around it because the shell could not apply it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MainProxyPlan {
+    /// Proxy off: Electron's `disable-proxy` system mode. The
+    /// config-created `main` is fine as it is.
+    System,
+    /// Build `main` in `setup` and pass this normalized URL to
+    /// `WebviewWindowBuilder::proxy_url`.
+    ApplyAtCreation(String),
+    /// The setting cannot be honored for `main`; the reason
+    /// names what lib.rs/Cargo.toml must change, or what is
+    /// invalid in the setting itself.
+    Blocked(String),
+}
+
+/// Validates one proxy URL the way Tauri's `proxy_url` accepts
+/// it (Context7 `/tauri-apps/tauri`, 2026-12-23): `http://` or
+/// `socks5://` only, for all network requests of that webview.
+/// Electron also allows `https`/`socks4`; those are refused
+/// here, matching `ProxySettings::proxy_url` in tray.rs, which
+/// builds this URL from the settings. A host and an explicit
+/// port are required (Electron's `buildProxyUrl` always emits
+/// both), credentials may ride in the userinfo, and a path,
+/// query, or fragment is refused instead of ignored. Returns
+/// the URL with scheme and host lowercased and any trailing
+/// slash dropped; userinfo case is preserved.
+pub fn validate_proxy_url(url: &str) -> Result<String, String> {
+    let url = url.trim();
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| format!("proxy URL needs a scheme: {url:?}"))?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "socks5" {
+        return Err(format!(
+            "proxy scheme {scheme:?} is not supported by the shell webview \
+             (only http and socks5); the proxy was not applied"
+        ));
+    }
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+    {
+        return Err(format!("invalid proxy URL {url:?}"));
+    }
+    let (userinfo, host_port) = match authority.rsplit_once('@') {
+        Some((userinfo, host_port)) if !userinfo.is_empty() => (Some(userinfo), host_port),
+        Some(_) => return Err(format!("invalid proxy URL {url:?}")),
+        None => (None, authority),
+    };
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let (host, port) = rest
+            .split_once("]:")
+            .ok_or_else(|| format!("proxy URL needs a host and port: {url:?}"))?;
+        (format!("[{host}]"), port)
+    } else {
+        let (host, port) = host_port
+            .rsplit_once(':')
+            .ok_or_else(|| format!("proxy URL needs a host and port: {url:?}"))?;
+        (host.to_string(), port)
+    };
+    let host_ok = !host.is_empty()
+        && host
+            .trim_matches(|c| c == '[' || c == ']')
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'));
+    let port_ok = !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|port| port > 0);
+    if !host_ok || !port_ok {
+        return Err(format!("invalid proxy host or port in {url:?}"));
+    }
+    let credentials = userinfo.map_or(String::new(), |userinfo| format!("{userinfo}@"));
+    Ok(format!(
+        "{scheme}://{credentials}{}:{port}",
+        host.to_ascii_lowercase()
+    ))
+}
+
+/// Normalizes a proxy bypass list (Chromium `proxyBypassRules`
+/// shape): trims, lowercases, drops a trailing dot and
+/// duplicates, and refuses entries that are not a host,
+/// `*.host`, `host:port`, or `<local>`. Electron never sets
+/// bypass rules (`session.setProxy({ proxyRules })` only, no
+/// `proxyBypassRules` in src/main) and Tauri's `proxy_url`
+/// takes no bypass list, so today this only proves a list is
+/// well-formed before `main_window_proxy_plan` refuses to
+/// pretend it can honor one.
+pub fn normalize_proxy_bypass(entries: &[&str]) -> Result<Vec<String>, String> {
+    let mut bypass: Vec<String> = Vec::new();
+    for entry in entries {
+        let entry = entry.trim().to_ascii_lowercase();
+        let entry = entry.strip_suffix('.').unwrap_or(&entry).to_string();
+        if entry == "<local>" {
+            if !bypass.contains(&entry) {
+                bypass.push(entry);
+            }
+            continue;
+        }
+        let host = entry.strip_prefix("*.").unwrap_or(&entry);
+        let (host, port_ok) = match host.rsplit_once(':') {
+            Some((host, port)) => (
+                host,
+                !port.is_empty()
+                    && port.bytes().all(|b| b.is_ascii_digit())
+                    && port.parse::<u16>().is_ok_and(|port| port > 0),
+            ),
+            None => (host, true),
+        };
+        let host_ok = !host.is_empty()
+            && host.split('.').all(|label| {
+                !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            });
+        if !host_ok || !port_ok {
+            return Err(format!("invalid proxy bypass entry {entry:?}"));
+        }
+        if !bypass.contains(&entry) {
+            bypass.push(entry);
+        }
+    }
+    Ok(bypass)
+}
+
+/// The startup decision for the stored proxy setting and the
+/// `main` window. `proxy_url` is what tray.rs builds from the
+/// settings (`configure_proxy`/`session_proxy_url`), `None`
+/// when `useProxy` is off. Tauri applies a proxy per webview
+/// at creation time only (builder or static config); there is
+/// no session-wide retarget like Electron's
+/// `session.setProxy` + `closeAllConnections`, and no bypass
+/// list. So a config-created `main`, a non-empty bypass list,
+/// or macOS without the `macos-proxy` feature each block
+/// applying the setting to `main`, honestly, instead of the
+/// window quietly going direct. Later windows (tab hosts) can
+/// still take the same URL at their own creation.
+pub fn main_window_proxy_plan(
+    proxy_url: Option<&str>,
+    bypass: &[&str],
+    main_origin: MainWindowOrigin,
+    macos_without_proxy_feature: bool,
+) -> MainProxyPlan {
+    let Some(proxy_url) = proxy_url.map(str::trim).filter(|url| !url.is_empty()) else {
+        return MainProxyPlan::System;
+    };
+    let proxy_url = match validate_proxy_url(proxy_url) {
+        Ok(url) => url,
+        Err(reason) => return MainProxyPlan::Blocked(reason),
+    };
+    match normalize_proxy_bypass(bypass) {
+        Ok(entries) if entries.is_empty() => {}
+        Ok(entries) => {
+            return MainProxyPlan::Blocked(format!(
+                "proxy bypass list {entries:?} cannot be honored: Tauri's \
+                 proxy_url takes one URL and no bypass rules, and Electron \
+                 sets none either"
+            ));
+        }
+        Err(reason) => return MainProxyPlan::Blocked(reason),
+    }
+    if macos_without_proxy_feature {
+        return MainProxyPlan::Blocked(
+            "proxy on macOS needs Tauri's macos-proxy feature (macOS 14+), \
+             which rust/shell/Cargo.toml does not enable"
+                .to_string(),
+        );
+    }
+    if main_origin == MainWindowOrigin::Config {
+        return MainProxyPlan::Blocked(
+            "main window is created from tauri.conf.json before setup, so the \
+             stored proxy setting cannot reach it; lib.rs must build main \
+             itself with WebviewWindowBuilder::proxy_url"
+                .to_string(),
+        );
+    }
+    MainProxyPlan::ApplyAtCreation(proxy_url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1003,5 +1213,123 @@ mod tests {
         assert_eq!(custom_scheme("https://example.com"), None);
         assert_eq!(custom_scheme("opentubex://https://example.com"), None);
         assert_eq!(custom_scheme("app:bundle"), None);
+    }
+
+    #[test]
+    fn proxy_url_validation_matches_tauri() {
+        assert_eq!(
+            validate_proxy_url("socks5://127.0.0.1:9050").as_deref(),
+            Ok("socks5://127.0.0.1:9050")
+        );
+        // Scheme/host lowercased, trailing slash dropped,
+        // credentials keep their case.
+        assert_eq!(
+            validate_proxy_url(" HTTP://User:Pass@Proxy.Example.COM:8080/ ").as_deref(),
+            Ok("http://User:Pass@proxy.example.com:8080")
+        );
+        assert_eq!(
+            validate_proxy_url("socks5://[::1]:9050").as_deref(),
+            Ok("socks5://[::1]:9050")
+        );
+        // Electron allows these; Tauri's proxy_url does not.
+        for url in [
+            "https://127.0.0.1:8080",
+            "socks4://127.0.0.1:1080",
+            "127.0.0.1:9050",
+            "socks5://127.0.0.1",
+            "socks5://127.0.0.1:0",
+            "socks5://127.0.0.1:99999",
+            "socks5://:9050",
+            "socks5://127.0.0.1:9050/path",
+            "socks5://127.0.0.1:9050?x=1",
+            "socks5://user@:9050",
+        ] {
+            assert!(validate_proxy_url(url).is_err(), "{url} must be refused");
+        }
+    }
+
+    #[test]
+    fn proxy_bypass_normalizes_and_refuses_garbage() {
+        assert_eq!(
+            normalize_proxy_bypass(&[" LocalHost ", "*.Example.com.", "localhost", "<local>"]),
+            Ok(vec![
+                "localhost".to_string(),
+                "*.example.com".to_string(),
+                "<local>".to_string()
+            ])
+        );
+        assert_eq!(normalize_proxy_bypass(&[]), Ok(vec![]));
+        for entry in [
+            "",
+            "*",
+            "*.",
+            "https://example.com",
+            "exa mple.com",
+            "host:0",
+        ] {
+            assert!(
+                normalize_proxy_bypass(&[entry]).is_err(),
+                "{entry:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn main_proxy_plan_is_honest_about_tauri_limits() {
+        use MainProxyPlan::{ApplyAtCreation, Blocked, System};
+        // Off is system mode, whatever the window origin, and a
+        // bypass list means nothing without a proxy.
+        assert_eq!(
+            main_window_proxy_plan(None, &["garbage entry"], MainWindowOrigin::Config, true),
+            System
+        );
+        assert_eq!(
+            main_window_proxy_plan(Some("  "), &[], MainWindowOrigin::Builder, false),
+            System
+        );
+        // The one applicable shape: builder-created main.
+        assert_eq!(
+            main_window_proxy_plan(
+                Some("socks5://127.0.0.1:9050"),
+                &[],
+                MainWindowOrigin::Builder,
+                false
+            ),
+            ApplyAtCreation("socks5://127.0.0.1:9050".to_string())
+        );
+        // Config-created main can never receive the setting.
+        let plan = main_window_proxy_plan(
+            Some("socks5://127.0.0.1:9050"),
+            &[],
+            MainWindowOrigin::Config,
+            false,
+        );
+        assert!(
+            matches!(&plan, Blocked(reason) if reason.contains("tauri.conf.json")),
+            "{plan:?}"
+        );
+        // No bypass support, no macOS feature, invalid URL:
+        // blocked with the reason, never silently direct.
+        for (url, bypass, macos, needle) in [
+            (
+                "socks5://127.0.0.1:9050",
+                &["localhost"][..],
+                false,
+                "bypass",
+            ),
+            ("socks5://127.0.0.1:9050", &[][..], true, "macos-proxy"),
+            (
+                "https://127.0.0.1:8080",
+                &[][..],
+                false,
+                "only http and socks5",
+            ),
+        ] {
+            let plan = main_window_proxy_plan(Some(url), bypass, MainWindowOrigin::Builder, macos);
+            assert!(
+                matches!(&plan, Blocked(reason) if reason.contains(needle)),
+                "{url}: {plan:?}"
+            );
+        }
     }
 }

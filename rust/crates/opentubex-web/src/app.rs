@@ -92,7 +92,13 @@
 //! takes the queued link through `deep_link_take` and then
 //! listens for `deep-link` events, mapping each YouTube URL
 //! onto the hash routes above (`destination_from_deep_link`);
-//! on the plain web neither runs. Home, Subscriptions,
+//! on the plain web neither runs. Native context-menu tab
+//! actions land as `context-menu` events (`open-in-new-tab`
+//! with an in-app hash route and the incognito flag) and open
+//! that route in a new tab; the menu's window, download, and
+//! clipboard items run in the shell and never reach the
+//! renderer, and the plain web has no such menu.
+//! Home, Subscriptions,
 //! Trending, and Popular read their videos from the settings
 //! carrier (`homeVideos`, `subscriptionVideos`,
 //! `trendingVideos`, `popularVideos`, each a video array or
@@ -834,6 +840,43 @@ fn menu_action(id: &str) -> Option<MenuAction> {
         "reopen-closed-window" => Some(MenuAction::RestoreSession),
         _ => None,
     }
+}
+
+/// A renderer action for one `context-menu` event payload from
+/// the shell. Only the tab items are emitted (open link or
+/// search selection in a new tab, plain or incognito); the
+/// menu's window, download, and clipboard items run in the
+/// shell. The payload's link title is not carried: tab labels
+/// come from the destination, like every other tab. A route
+/// that is not an in-app hash route this shell renders maps
+/// to `None` and is ignored, not opened as a blank tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ContextMenuAction {
+    OpenTab {
+        destination: Destination,
+        incognito: bool,
+    },
+}
+
+fn context_menu_action(payload: &Value) -> Option<ContextMenuAction> {
+    if payload.get("action")?.as_str()? != "open-in-new-tab" {
+        return None;
+    }
+    let route = payload.get("route")?.as_str()?;
+    if !route.starts_with("#/") {
+        return None;
+    }
+    let destination = destination_from_hash(route);
+    if matches!(destination, Destination::Unknown(_)) {
+        return None;
+    }
+    Some(ContextMenuAction::OpenTab {
+        destination,
+        incognito: payload
+            .get("incognito")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
 }
 
 /// Whether a built-in base theme is a light theme. `None`
@@ -1751,12 +1794,12 @@ fn in_tauri_shell() -> bool {
     false
 }
 
-/// Listens for the shell's `app-menu` events
-/// (`window.__TAURI__.event.listen`, payload is the menu item id)
-/// for the app's lifetime, like the `hashchange` listener. No
-/// shell, no listener.
+/// Listens for one shell event (`window.__TAURI__.event.listen`)
+/// for the app's lifetime, like the `hashchange` listener,
+/// handing the handler the event payload as JSON. No shell,
+/// no listener: the plain web build stays a no-op.
 #[cfg(target_arch = "wasm32")]
-fn listen_app_menu(handler: impl Fn(String) + 'static) {
+fn listen_shell_event(name: &'static str, handler: impl Fn(Value) + 'static) {
     use wasm_bindgen::JsValue;
     let Some(event) = leptos::web_sys::window()
         .map(JsValue::from)
@@ -1767,63 +1810,55 @@ fn listen_app_menu(handler: impl Fn(String) + 'static) {
         return;
     };
     let callback = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: JsValue| {
-        if let Some(id) = promise::get(&event, "payload").and_then(|payload| payload.as_string()) {
-            handler(id);
+        if let Some(payload) =
+            promise::get(&event, "payload").and_then(|payload| promise::to_json(&payload).ok())
+        {
+            handler(payload);
         }
     }) as Box<dyn FnMut(JsValue)>);
     let _ = promise::call(
         &event,
         "listen",
-        &[JsValue::from_str("app-menu"), callback.as_ref().clone()],
+        &[JsValue::from_str(name), callback.as_ref().clone()],
     );
     // The listener lives as long as the app.
     callback.forget();
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn listen_app_menu(_handler: impl Fn(String) + 'static) {}
+fn listen_shell_event(_name: &'static str, _handler: impl Fn(Value) + 'static) {}
 
-/// Listens for the shell's `deep-link` events
-/// (`window.__TAURI__.event.listen`, payload is the normalized
-/// link string) for the app's lifetime, like `listen_app_menu`.
-/// No shell, no listener: the plain web build stays a no-op.
-#[cfg(target_arch = "wasm32")]
+/// The shell's `app-menu` events; the payload is the menu
+/// item id.
+fn listen_app_menu(handler: impl Fn(String) + 'static) {
+    listen_shell_event("app-menu", move |payload| {
+        if let Some(id) = payload.as_str() {
+            handler(id.to_owned());
+        }
+    });
+}
+
+/// The shell's `deep-link` events; the payload is the
+/// normalized link string (or an object carrying it as `url`).
 fn listen_deep_link(handler: impl Fn(String) + 'static) {
-    use wasm_bindgen::JsValue;
-    let Some(event) = leptos::web_sys::window()
-        .map(JsValue::from)
-        .and_then(|window| promise::get(&window, "__TAURI__"))
-        .and_then(|tauri| promise::get(&tauri, "event"))
-        .filter(|event| promise::get(event, "listen").is_some())
-    else {
-        return;
-    };
-    let callback = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: JsValue| {
-        let payload = promise::get(&event, "payload");
-        let url = payload
-            .as_ref()
-            .and_then(|payload| payload.as_string())
-            .or_else(|| {
-                payload
-                    .as_ref()
-                    .and_then(|payload| promise::get(payload, "url"))
-                    .and_then(|url| url.as_string())
-            });
+    listen_shell_event("deep-link", move |payload| {
+        let url = payload.as_str().map(str::to_owned).or_else(|| {
+            payload
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
         if let Some(url) = url {
             handler(url);
         }
-    }) as Box<dyn FnMut(JsValue)>);
-    let _ = promise::call(
-        &event,
-        "listen",
-        &[JsValue::from_str("deep-link"), callback.as_ref().clone()],
-    );
-    // The listener lives as long as the app.
-    callback.forget();
+    });
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn listen_deep_link(_handler: impl Fn(String) + 'static) {}
+/// The shell's `context-menu` events; the payload is the
+/// tab action object `context_menu_action` maps.
+fn listen_context_menu(handler: impl Fn(Value) + 'static) {
+    listen_shell_event("context-menu", handler);
+}
 
 /// `window.history.back()` / `forward()` / `location.reload()`
 /// for the menu actions the renderer owns; no-ops off wasm.
@@ -2866,7 +2901,17 @@ fn external_view(
             let start_seconds = timestamp_ms.map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
             view! {
                 <div>
-                    <ExternalMediaScreen item=item />
+                    <ExternalMediaScreen
+                        item=item
+                        start_seconds=start_seconds
+                        parent_host=window_hostname()
+                        on_play=Callback::new(|command: crate::player::BridgeCommand| {
+                            #[cfg(target_arch = "wasm32")]
+                            crate::player::bridge::dispatch(&command);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let _ = &command;
+                        })
+                    />
                     <ExternalPlayer
                         platform=platform
                         url=url.clone()
@@ -5690,23 +5735,19 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         destination.set(target);
     });
 
-    let open_new_tab = Callback::new(move |target: Destination| {
+    let open_tab_at = Callback::new(move |(target, incognito): (Destination, bool)| {
         let mut open = tabs.get_untracked();
-        let id = open_tab(&mut open, &closed_tabs.get_untracked(), target, false);
+        let id = open_tab(&mut open, &closed_tabs.get_untracked(), target, incognito);
         tabs.set(open);
         activate_tab.run(id);
     });
 
+    let open_new_tab = Callback::new(move |target: Destination| {
+        open_tab_at.run((target, false));
+    });
+
     let open_incognito_tab = Callback::new(move |()| {
-        let mut open = tabs.get_untracked();
-        let id = open_tab(
-            &mut open,
-            &closed_tabs.get_untracked(),
-            Destination::Route(Route::Home),
-            true,
-        );
-        tabs.set(open);
-        activate_tab.run(id);
+        open_tab_at.run((Destination::Route(Route::Home), true));
     });
 
     let close_one_tab = Callback::new(move |id: String| {
@@ -5967,6 +6008,20 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 }
             }),
         );
+        // Context-menu tab actions open their route in a new
+        // tab (incognito when the menu item said so, which
+        // keeps it out of the session and history like the
+        // menu's incognito tab). Anything unmappable is
+        // ignored and the current screen stays.
+        listen_context_menu(move |payload| {
+            if let Some(ContextMenuAction::OpenTab {
+                destination,
+                incognito,
+            }) = context_menu_action(&payload)
+            {
+                open_tab_at.run((destination, incognito));
+            }
+        });
     }
     Effect::new(move |previous: Option<String>| {
         let session = tabs_session_value(&tabs.get(), &active_tab.get(), &closed_tabs.get());
@@ -6916,6 +6971,84 @@ mod tests {
             "",
         ] {
             assert_eq!(menu_action(id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn context_menu_payloads_open_tabs_or_are_ignored() {
+        let open = |route: &str, incognito: bool| {
+            Some(ContextMenuAction::OpenTab {
+                destination: destination_from_hash(route),
+                incognito,
+            })
+        };
+        // Link items: plain and incognito, title not carried.
+        assert_eq!(
+            context_menu_action(&json!({
+                "action": "open-in-new-tab",
+                "route": "#/watch/abc123",
+                "title": "Some video",
+                "incognito": false,
+            })),
+            open("#/watch/abc123", false)
+        );
+        assert_eq!(
+            context_menu_action(&json!({
+                "action": "open-in-new-tab",
+                "route": "#/channel/UC1/videos",
+                "title": "",
+                "incognito": true,
+            })),
+            open("#/channel/UC1/videos", true)
+        );
+        // Search-selection items carry the percent-encoded
+        // selection as the search route.
+        assert_eq!(
+            context_menu_action(&json!({
+                "action": "open-in-new-tab",
+                "route": "#/search/hello%20world",
+                "incognito": false,
+            })),
+            Some(ContextMenuAction::OpenTab {
+                destination: Destination::Route(Route::Search {
+                    query: "hello world".into(),
+                }),
+                incognito: false,
+            })
+        );
+        // About/downloads keep their own destinations.
+        assert_eq!(
+            context_menu_action(&json!({
+                "action": "open-in-new-tab",
+                "route": "#/downloads",
+            })),
+            Some(ContextMenuAction::OpenTab {
+                destination: Destination::Downloads,
+                incognito: false,
+            })
+        );
+        // A missing or non-boolean incognito flag is a plain tab.
+        assert_eq!(
+            context_menu_action(&json!({
+                "action": "open-in-new-tab",
+                "route": "#/home",
+                "incognito": "yes",
+            })),
+            open("#/home", false)
+        );
+        // Everything else is ignored, not faked: other actions,
+        // external or unknown routes, malformed payloads.
+        for payload in [
+            json!({ "action": "open-in-new-window", "route": "#/watch/abc" }),
+            json!({ "action": "open-in-new-tab", "route": "https://example.com/" }),
+            json!({ "action": "open-in-new-tab", "route": "/watch/abc" }),
+            json!({ "action": "open-in-new-tab", "route": "#/nope" }),
+            json!({ "action": "open-in-new-tab" }),
+            json!({ "route": "#/watch/abc" }),
+            json!("open-in-new-tab"),
+            json!(null),
+        ] {
+            assert_eq!(context_menu_action(&payload), None, "{payload}");
         }
     }
 
