@@ -436,7 +436,7 @@ impl ProxySettings {
         };
         let url = tauri::Url::parse(&format!("{protocol}://{credentials}{host}:{port}"))
             .map_err(|_| "invalid proxy settings".to_string())?;
-        if url.host_str().is_none() || url.port_or_known_port() != Some(port) {
+        if url.host_str().is_none() || url.port_or_known_default() != Some(port) {
             return Err("invalid proxy settings".to_string());
         }
         Ok(Some(url))
@@ -453,7 +453,7 @@ impl ProxySettings {
             use_proxy: true,
             protocol: Some(parsed.scheme().to_string()),
             hostname: parsed.host_str().map(str::to_string),
-            port: parsed.port_or_known_port().map(|port| port.to_string()),
+            port: parsed.port_or_known_default().map(|port| port.to_string()),
             username: (!parsed.username().is_empty()).then(|| percent_decode(parsed.username())),
             password: parsed.password().map(percent_decode),
         };
