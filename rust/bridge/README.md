@@ -1205,19 +1205,30 @@ composer/redeem/follow control states, chat and reward counts,
 which account control was clicked -- and never a token, the
 device code, the account name, chat text, or the points
 balance. `__twitchAccountDesktop.finish()` prints the JSON to
-save as `twitch-account-console.json`. App output is redacted
-for token-shaped text before it reaches `app.log`, and the
-session profile -- the only place a session token could rest
--- is deleted when the app exits, crash included; a profile
-that cannot be deleted fails the session even on a clean app
-exit, and a crashed app keeps its own exit status. The verdict
-stays `manual-pending` until the checklist answers are
-recorded. Offline contract tests (selector drift, fake-DOM
-state walk with secret-leak assertions, the shell redactor,
-dry-run plan and mode exclusions):
+save as `twitch-account-console.json`, then a recorder snapshot
+skeleton to save as `twitch-account-snapshot.json`: section
+statuses derived from the recorded state alone (a success
+status only when the state brackets the human's click), with
+every identity id an empty placeholder and no secret field
+ever written. A human fills an id only from what the screen
+itself shows and leaves it empty otherwise. When the app
+exits, the session runs `twitch-account-recorder.mjs` over the
+skeleton (the console JSON wrapping it is the fallback) into
+`twitch-account-evidence.json`; empty placeholders are not
+evidence, so that verdict stays `manual-pending` until a human
+fills them and reruns the recorder, and the recorder's verdict
+never overrides the app or cleanup exit status. App output is
+redacted for token-shaped text before it reaches `app.log`,
+and the session profile -- the only place a session token
+could rest -- is deleted when the app exits, crash included;
+a profile that cannot be deleted fails the session even on a
+clean app exit, and a crashed app keeps its own exit status.
+Offline contract tests (selector drift, fake-DOM state walk
+with secret-leak assertions, console-to-recorder skeleton
+chain, the shell redactor, dry-run plan and mode exclusions):
 
 ```sh
-node --test rust/bridge/twitch-account-desktop.test.mjs
+node --test rust/bridge/twitch-account-desktop.test.mjs rust/bridge/twitch-account-recorder.test.mjs
 ```
 
 ## Updating a vendored or pinned bundle (rescan required)

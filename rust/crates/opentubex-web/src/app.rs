@@ -4932,6 +4932,97 @@ fn set_twitch_followed(data: &mut AppData, login: &str, follow: bool) {
         .insert("followedChannels".into(), Value::Array(followed));
 }
 
+/// Which list is the truth for Twitch follows. A signed-in
+/// account in the shell is the source: writes go to Twitch and
+/// the local `followedChannels` list only mirrors confirmed
+/// answers. The local list is the source only where no account
+/// can act: the plain web, or the shell signed out. Watching
+/// never needs either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TwitchFollowSource {
+    Local,
+    Account,
+}
+
+fn twitch_follow_source(in_shell: bool, signed_in: bool) -> TwitchFollowSource {
+    if in_shell && signed_in {
+        TwitchFollowSource::Account
+    } else {
+        TwitchFollowSource::Local
+    }
+}
+
+/// The login one local Twitch entry names: its URL's login, or
+/// its id when the id is a login (the plain-web shape), never a
+/// numeric channel id on its own.
+fn twitch_follow_entry_login(channel: &Value) -> Option<String> {
+    if channel.get("platform").and_then(Value::as_str) != Some("twitch") {
+        return None;
+    }
+    if let Some(login) = channel
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(twitch_channel_login)
+    {
+        return Some(login);
+    }
+    channel
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !id.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(str::to_owned)
+}
+
+/// Local Twitch follow logins in saved order, each once
+/// (case-insensitively): the plain-web `id: login` entry and
+/// the shell's numeric-id entry for one channel merge to one.
+fn twitch_local_follow_logins(data: &AppData) -> Vec<String> {
+    let mut logins: Vec<String> = Vec::new();
+    if let Some(followed) = data.setting("followedChannels").and_then(Value::as_array) {
+        for login in followed.iter().filter_map(twitch_follow_entry_login) {
+            if !logins.iter().any(|kept| kept.eq_ignore_ascii_case(&login)) {
+                logins.push(login);
+            }
+        }
+    }
+    logins
+}
+
+/// Setting naming the Twitch accounts the local list has
+/// already merged into, once each. After that merge the
+/// account is the source, so a later sign-in must not push
+/// the local list again: an unfollow made on the account
+/// (here, which also drops the local entry, or on Twitch
+/// itself) would otherwise be resurrected by a stale entry.
+const TWITCH_FOLLOW_MERGED_SETTING: &str = "twitchFollowMergedAccountIds";
+
+/// What one sign-in still has to merge: the local logins to
+/// follow on the account, or `None` when this account already
+/// merged once and the local list has no say anymore.
+fn twitch_follow_merge_plan(data: &AppData, account_id: &str) -> Option<Vec<String>> {
+    let merged = data
+        .setting(TWITCH_FOLLOW_MERGED_SETTING)
+        .and_then(Value::as_array)
+        .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(account_id)));
+    (!merged).then(|| twitch_local_follow_logins(data))
+}
+
+/// Records that `account_id` merged, so the merge runs once
+/// per account; other accounts keep their own first merge.
+fn mark_twitch_follow_merged(data: &mut AppData, account_id: &str) {
+    let mut ids: Vec<Value> = data
+        .setting(TWITCH_FOLLOW_MERGED_SETTING)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !ids.iter().any(|id| id.as_str() == Some(account_id)) {
+        ids.push(json!(account_id));
+    }
+    data.settings
+        .insert(TWITCH_FOLLOW_MERGED_SETTING.into(), Value::Array(ids));
+}
+
 /// The account identity a shell answer carries (`account` in
 /// `twitch_account_status` and the sign-in poll): id, login,
 /// name, avatar, and never a token, which stays in the shell.
@@ -5062,6 +5153,102 @@ fn after_secs(secs: f64, done: Box<dyn FnOnce()>) {
 #[cfg(not(target_arch = "wasm32"))]
 fn after_secs(_secs: f64, _done: Box<dyn FnOnce()>) {}
 
+/// The follow state the local mirror claims for `login`, once
+/// the source rule allows reading it: signed out or plain web
+/// it is the truth, signed in it is the mirror the merge and
+/// confirmed account answers maintain. No list is a known
+/// not-following here, unlike the carrier read.
+fn twitch_following_mirror(data: &AppData, login: &str) -> bool {
+    twitch_following_from_data(data, login).unwrap_or(false)
+}
+
+/// Merges the local Twitch follows into a freshly signed-in
+/// account, once per account (see [`twitch_follow_merge_plan`]):
+/// each local login is followed on the account through the
+/// shell, one at a time, and only a fully confirmed merge is
+/// marked done, so a failure retries at the next sign-in
+/// instead of silently dropping follows. Either way the
+/// panel's follow state then reads the mirror the merge just
+/// established; an account follow the local list never held
+/// stays unknown to this build until the shell can read the
+/// account's follows, so following it again is a confirmed
+/// no-op rather than a claimed state.
+fn merge_twitch_follows_once(
+    data: RwSignal<AppData>,
+    signals: TwitchSignals,
+    account_id: String,
+    login: Option<String>,
+) {
+    let Some(plan) = twitch_follow_merge_plan(&data.get_untracked(), &account_id) else {
+        if let Some(login) = &login {
+            signals
+                .following
+                .set(Some(twitch_following_mirror(&data.get_untracked(), login)));
+        }
+        return;
+    };
+    if plan.is_empty() {
+        data.update(|data| mark_twitch_follow_merged(data, &account_id));
+        if login.is_some() {
+            signals.following.set(Some(false));
+        }
+        return;
+    }
+    signals.follow_action.update(|action| action.start());
+    push_twitch_follow_merge(data, signals, account_id, login, plan, 0, 0);
+}
+
+fn push_twitch_follow_merge(
+    data: RwSignal<AppData>,
+    signals: TwitchSignals,
+    account_id: String,
+    login: Option<String>,
+    plan: Vec<String>,
+    index: usize,
+    failed: usize,
+) {
+    let Some(channel) = plan.get(index).cloned() else {
+        if failed == 0 {
+            data.update(|data| mark_twitch_follow_merged(data, &account_id));
+            signals.follow_action.update(|action| action.succeed());
+        } else {
+            signals.follow_action.update(|action| {
+                action.fail(
+                    "Merging followed channels",
+                    "Some followed channels could not be merged into your Twitch account. They stay in this app's list and merge again at the next sign-in.",
+                )
+            });
+        }
+        if let Some(login) = &login {
+            signals
+                .following
+                .set(Some(twitch_following_mirror(&data.get_untracked(), login)));
+        }
+        return;
+    };
+    invoke_shell(
+        "twitch_set_follow",
+        json!({ "login": channel, "follow": true }),
+        Box::new(move |reply| {
+            let confirmed = matches!(reply, Ok(ref value) if value.as_bool() == Some(true));
+            if confirmed {
+                // Mirror the confirmed answer, deduplicated
+                // against the entry that was just pushed.
+                data.update(|data| set_twitch_followed(data, &channel, true));
+            }
+            push_twitch_follow_merge(
+                data,
+                signals,
+                account_id,
+                login,
+                plan,
+                index + 1,
+                failed + usize::from(!confirmed),
+            );
+        }),
+    );
+}
+
 /// Polls the shell's pending sign-in until it settles, as the
 /// JS settings flow does: `pending`/`slow_down` keep polling at
 /// the interval the answer names, `signed_in` lands the account
@@ -5069,7 +5256,7 @@ fn after_secs(_secs: f64, _done: Box<dyn FnOnce()>) {}
 /// code and say so. A failed poll keeps polling while a sign-in
 /// is still pending in the shell and shows that it is retrying;
 /// "no sign-in in progress" stops.
-fn poll_twitch_sign_in(signals: TwitchSignals, login: Option<String>) {
+fn poll_twitch_sign_in(data: RwSignal<AppData>, signals: TwitchSignals, login: Option<String>) {
     invoke_shell(
         "twitch_account_sign_in_poll",
         json!({}),
@@ -5084,7 +5271,13 @@ fn poll_twitch_sign_in(signals: TwitchSignals, login: Option<String>) {
                         .live_verified
                         .set(signals.account.get_untracked().is_some());
                     signals.account_action.update(|action| action.succeed());
-                    if signals.account.get_untracked().is_some() {
+                    if let Some(account) = signals.account.get_untracked() {
+                        // The account becomes the follow source:
+                        // merge the local list into it once, and
+                        // until that settles the local list must
+                        // not claim the follow state.
+                        signals.following.set(None);
+                        merge_twitch_follows_once(data, signals, account.id, login.clone());
                         if let Some(login) = login {
                             refresh_twitch_rewards(login, signals);
                         }
@@ -5092,6 +5285,13 @@ fn poll_twitch_sign_in(signals: TwitchSignals, login: Option<String>) {
                 }
                 Some(state @ ("denied" | "expired")) => {
                     signals.pending.set(None);
+                    // Still signed out: the local list stays
+                    // the follow source.
+                    if let Some(login) = &login {
+                        signals
+                            .following
+                            .set(Some(twitch_following_mirror(&data.get_untracked(), login)));
+                    }
                     signals.account_retry.set(Some("sign_in"));
                     signals.account_action.update(|action| {
                         action.fail(
@@ -5115,7 +5315,7 @@ fn poll_twitch_sign_in(signals: TwitchSignals, login: Option<String>) {
                         .unwrap_or(5.0);
                     after_secs(
                         interval,
-                        Box::new(move || poll_twitch_sign_in(signals, login)),
+                        Box::new(move || poll_twitch_sign_in(data, signals, login)),
                     );
                 }
             },
@@ -5127,7 +5327,10 @@ fn poll_twitch_sign_in(signals: TwitchSignals, login: Option<String>) {
                         &format!("{message} Still checking automatically."),
                     )
                 });
-                after_secs(5.0, Box::new(move || poll_twitch_sign_in(signals, login)));
+                after_secs(
+                    5.0,
+                    Box::new(move || poll_twitch_sign_in(data, signals, login)),
+                );
             }
             Err(message) => {
                 signals.pending.set(None);
@@ -5207,6 +5410,16 @@ const TWITCH_SIGN_IN_ENDED: &str =
 ///   follow state; the shell persists `followedChannels` and
 ///   syncs the account, so the renderer only mirrors the answer
 ///
+/// Follows have one source at a time ([`twitch_follow_source`]):
+/// signed in, the account, with the local list merging into it
+/// once per account at sign-in and then only mirroring
+/// confirmed answers (an account unfollow drops the local
+/// entry too, so it cannot resurrect at the next sign-in);
+/// signed out or on the plain web, the local list alone, and
+/// the panel says so. Until the shell names the account, the
+/// follow state is unknown rather than read from the wrong
+/// list.
+///
 /// Rewards load only for a signed-in live channel, and reload
 /// after a redeem so the balance the panel shows is the shell's
 /// latest, not a local subtraction. Every command records its
@@ -5226,10 +5439,16 @@ struct TwitchShellState {
 
 fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShellState {
     let snapshot = data.get_untracked();
-    let signals = TwitchSignals::new(
-        twitch_account_from_data(&snapshot),
-        login.and_then(|login| twitch_following_from_data(&snapshot, login)),
-    );
+    let carrier_account = twitch_account_from_data(&snapshot);
+    // A carrier account in the shell means the account may be
+    // the follow source, so the local list must not claim the
+    // state until the shell names the account and the merge
+    // settles; everywhere else the local list is the source.
+    let following = match twitch_follow_source(in_tauri_shell(), carrier_account.is_some()) {
+        TwitchFollowSource::Account => None,
+        TwitchFollowSource::Local => login.map(|login| twitch_following_mirror(&snapshot, login)),
+    };
+    let signals = TwitchSignals::new(carrier_account, following);
     if !in_tauri_shell() {
         // Plain web: send/redeem/sign-in need the shell's account,
         // but following is a local setting, so the toggle works
@@ -5284,6 +5503,22 @@ fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShe
                             .pending
                             .set(reply.get("pending").and_then(twitch_pending_from_value));
                         let had_account = signals.account.get_untracked().is_some();
+                        // The follow source follows the account
+                        // the shell just named: signed in, the
+                        // local list stops claiming the state
+                        // until validate and the merge settle;
+                        // signed out, the local list is it.
+                        match twitch_follow_source(true, had_account) {
+                            TwitchFollowSource::Account => signals.following.set(None),
+                            TwitchFollowSource::Local => {
+                                if let Some(login) = &login {
+                                    signals.following.set(Some(twitch_following_mirror(
+                                        &data.get_untracked(),
+                                        login,
+                                    )));
+                                }
+                            }
+                        }
                         invoke_shell(
                             "twitch_account_validate",
                             json!({}),
@@ -5296,6 +5531,14 @@ fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShe
                                         signals.pending.set(None);
                                         signals.live_verified.set(true);
                                         signals.account_action.update(|action| action.succeed());
+                                        if let Some(account) = signals.account.get_untracked() {
+                                            merge_twitch_follows_once(
+                                                data,
+                                                signals,
+                                                account.id,
+                                                login.clone(),
+                                            );
+                                        }
                                         if let Some(login) = login {
                                             refresh_twitch_rewards(login, signals);
                                         }
@@ -5315,7 +5558,9 @@ fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShe
                                             .unwrap_or(5.0);
                                         after_secs(
                                             interval,
-                                            Box::new(move || poll_twitch_sign_in(signals, login)),
+                                            Box::new(move || {
+                                                poll_twitch_sign_in(data, signals, login)
+                                            }),
                                         );
                                     }
                                     TwitchValidateOutcome::Ended => {
@@ -5339,12 +5584,26 @@ fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShe
                                             data.settings
                                                 .insert("twitchAccount".into(), Value::Null);
                                         });
+                                        // Signed out again: the
+                                        // local list is the source.
+                                        if let Some(login) = &login {
+                                            signals.following.set(Some(twitch_following_mirror(
+                                                &data.get_untracked(),
+                                                login,
+                                            )));
+                                        }
                                     }
                                     TwitchValidateOutcome::SignedOut => {
                                         signals.account.set(None);
                                         signals.pending.set(None);
                                         signals.live_verified.set(false);
                                         signals.account_action.update(|action| action.succeed());
+                                        if let Some(login) = &login {
+                                            signals.following.set(Some(twitch_following_mirror(
+                                                &data.get_untracked(),
+                                                login,
+                                            )));
+                                        }
                                     }
                                 },
                                 Err(message) => {
@@ -5359,7 +5618,9 @@ fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShe
                                     if signals.pending.get_untracked().is_some() {
                                         after_secs(
                                             5.0,
-                                            Box::new(move || poll_twitch_sign_in(signals, login)),
+                                            Box::new(move || {
+                                                poll_twitch_sign_in(data, signals, login)
+                                            }),
                                         );
                                     }
                                 }
@@ -5390,7 +5651,7 @@ fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShe
                             signals.account_action.update(|action| action.succeed());
                             after_secs(
                                 twitch_poll_interval_secs(&reply),
-                                Box::new(move || poll_twitch_sign_in(signals, login)),
+                                Box::new(move || poll_twitch_sign_in(data, signals, login)),
                             );
                         }
                         None => signals.account_action.update(|action| {
@@ -5407,31 +5668,44 @@ fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShe
             );
         })
     };
-    let on_sign_out = Callback::new(move |()| {
-        signals.account_retry.set(Some("sign_out"));
-        signals.account_action.update(|action| action.start());
-        invoke_shell(
-            "twitch_account_sign_out",
-            json!({}),
-            Box::new(move |reply| match reply {
-                Ok(_) => {
-                    signals.account.set(None);
-                    signals.pending.set(None);
-                    signals.rewards.set(None);
-                    signals.live_verified.set(false);
-                    signals.account_action.update(|action| action.succeed());
-                    // Drop any legacy carrier account too, so the
-                    // plain web does not resurrect it.
-                    data.update(|data| {
-                        data.settings.insert("twitchAccount".into(), Value::Null);
-                    });
-                }
-                Err(message) => signals
-                    .account_action
-                    .update(|action| action.fail("Signing out of Twitch", &message)),
-            }),
-        );
-    });
+    let on_sign_out = {
+        let login = login_owned.clone();
+        Callback::new(move |()| {
+            let login = login.clone();
+            signals.account_retry.set(Some("sign_out"));
+            signals.account_action.update(|action| action.start());
+            invoke_shell(
+                "twitch_account_sign_out",
+                json!({}),
+                Box::new(move |reply| match reply {
+                    Ok(_) => {
+                        signals.account.set(None);
+                        signals.pending.set(None);
+                        signals.rewards.set(None);
+                        signals.live_verified.set(false);
+                        signals.account_action.update(|action| action.succeed());
+                        // Drop any legacy carrier account too, so the
+                        // plain web does not resurrect it.
+                        data.update(|data| {
+                            data.settings.insert("twitchAccount".into(), Value::Null);
+                        });
+                        // Signed out, the local list is the
+                        // follow source again; it kept mirroring
+                        // the account, so the state carries over
+                        // without a jump.
+                        if let Some(login) = &login {
+                            signals
+                                .following
+                                .set(Some(twitch_following_mirror(&data.get_untracked(), login)));
+                        }
+                    }
+                    Err(message) => signals
+                        .account_action
+                        .update(|action| action.fail("Signing out of Twitch", &message)),
+                }),
+            );
+        })
+    };
     let on_account_retry = Callback::new(move |()| match signals.account_retry.get_untracked() {
         Some("sign_in") => on_sign_in.run(()),
         Some("sign_out") => on_sign_out.run(()),
@@ -5479,7 +5753,20 @@ fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShe
                 refresh_twitch_rewards(retry_login.clone(), signals);
             });
             let on_follow = Callback::new(move |(login, follow): (String, bool)| {
+                // One source at a time: signed out the local
+                // list alone (watching and following need no
+                // account), signed in the account, with the
+                // local list mirroring its confirmed answer.
+                if twitch_follow_source(true, signals.account.get_untracked().is_some())
+                    == TwitchFollowSource::Local
+                {
+                    data.update(|data| set_twitch_followed(data, &login, follow));
+                    signals.following.set(Some(follow));
+                    signals.follow_action.update(|action| action.succeed());
+                    return;
+                }
                 signals.follow_action.update(|action| action.start());
+                let mirror_login = login.clone();
                 invoke_shell(
                     "twitch_set_follow",
                     json!({ "login": login, "follow": follow }),
@@ -5489,6 +5776,13 @@ fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShe
                         // failure, not a guessed success.
                         Ok(reply) => match reply.as_bool() {
                             Some(state) => {
+                                // Mirror it locally by login too:
+                                // the shell drops the numeric-id
+                                // entry, and a plain-web
+                                // login-id entry left behind
+                                // would resurrect an account
+                                // unfollow at the next merge.
+                                data.update(|data| set_twitch_followed(data, &mirror_login, state));
                                 signals.following.set(Some(state));
                                 signals.follow_action.update(|action| action.succeed());
                             }
@@ -5529,12 +5823,15 @@ fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShe
 /// The channels followed on one platform, from the carrier's
 /// `followedChannels` list: `(id, name)` in saved order, the
 /// name falling back to the id. No list is an empty page, not
-/// an error; watching never needs an account, so this list is
-/// local either way.
+/// an error; watching never needs an account. For Twitch this
+/// list is the signed-out source and the signed-in mirror, so
+/// one channel held in both shapes (plain-web login id and
+/// shell numeric id) shows once, by login.
 fn platform_followed_channels(data: &AppData, platform: &str) -> Vec<(String, String)> {
     let Some(channels) = data.setting("followedChannels").and_then(Value::as_array) else {
         return Vec::new();
     };
+    let mut seen: Vec<String> = Vec::new();
     channels
         .iter()
         .filter(|channel| channel.get("platform").and_then(Value::as_str) == Some(platform))
@@ -5542,6 +5839,14 @@ fn platform_followed_channels(data: &AppData, platform: &str) -> Vec<(String, St
             let id = channel.get("id").and_then(Value::as_str)?.trim();
             if id.is_empty() {
                 return None;
+            }
+            if platform == "twitch" {
+                if let Some(login) = twitch_follow_entry_login(channel) {
+                    if seen.iter().any(|kept| kept.eq_ignore_ascii_case(&login)) {
+                        return None;
+                    }
+                    seen.push(login);
+                }
             }
             let name = channel
                 .get("name")
@@ -5572,12 +5877,30 @@ fn platform_view(
         .map_or_else(|| platform.clone(), |meta| meta.name.to_owned());
     let followed = platform_followed_channels(&snapshot, &platform);
     let is_twitch = platform == "twitch";
+    // Name the follow source honestly: the account when signed
+    // in in the shell, this app's list otherwise.
+    let twitch_follow_note = is_twitch.then(|| {
+        match twitch_follow_source(
+            in_tauri_shell(),
+            twitch_account_from_data(&snapshot).is_some(),
+        ) {
+            TwitchFollowSource::Account => {
+                "You are signed in to Twitch, so your Twitch account is the source for follows; the list below mirrors it in this app."
+            }
+            TwitchFollowSource::Local => {
+                "Follows below are saved in this app's list only. Signing in to Twitch merges them into your account once, and the account is the source from then on."
+            }
+        }
+    });
     view! {
         <section class="platform-page">
             <h1>{name.clone()}</h1>
             <p class="platform-note">
-                "Watching needs no account. An account is optional, for following, chat, rewards, and private playlists."
+                "Watching needs no account. An account is optional, for account follows, chat, rewards, and private playlists."
             </p>
+            {twitch_follow_note.map(|note| view! {
+                <p class="platform-note">{note}</p>
+            })}
             {(!is_twitch).then(|| {
                 let platform = platform.clone();
                 let name = name.clone();
@@ -7708,8 +8031,8 @@ fn render_destination(
                                 }),
                             );
                         }
-                        // Log/queue/open/remove-file: no shell
-                        // command yet.
+                        // Log/open/remove-file are intercepted in
+                        // the downloads row; queue has no command.
                         None => {
                             notice.set(format!("\"{action}\" is not available in this shell yet."))
                         }
@@ -10161,6 +10484,78 @@ mod tests {
                 "url": "https://rumble.com/c/someone",
             }]))
         );
+    }
+
+    #[test]
+    fn twitch_follow_source_and_merge_once_per_account() {
+        // One source at a time: the account only signed in in
+        // the shell; the local list on the plain web (even with
+        // a carrier account) and signed out.
+        assert_eq!(
+            twitch_follow_source(true, true),
+            TwitchFollowSource::Account
+        );
+        assert_eq!(twitch_follow_source(true, false), TwitchFollowSource::Local);
+        assert_eq!(twitch_follow_source(false, true), TwitchFollowSource::Local);
+        assert_eq!(
+            twitch_follow_source(false, false),
+            TwitchFollowSource::Local
+        );
+
+        // Both entry shapes for one channel merge to one login;
+        // other platforms and a bare numeric id name no login.
+        let mut data = AppData::default();
+        data.settings.insert(
+            "followedChannels".into(),
+            json!([
+                { "platform": "twitch", "id": "Someone", "name": "Someone",
+                  "url": "https://www.twitch.tv/Someone" },
+                { "platform": "twitch", "id": "999", "name": "Someone",
+                  "url": "https://www.twitch.tv/someone" },
+                { "platform": "twitch", "id": "888", "name": "No Url", "url": "" },
+                { "platform": "rumble", "id": "other", "name": "Other",
+                  "url": "https://rumble.com/c/other" },
+                { "platform": "twitch", "id": "another", "name": "Another", "url": "" },
+            ]),
+        );
+        assert_eq!(
+            twitch_local_follow_logins(&data),
+            vec!["someone".to_owned(), "another".to_owned()]
+        );
+        // The platform page shows the duplicated channel once.
+        assert_eq!(
+            platform_followed_channels(&data, "twitch"),
+            vec![
+                ("Someone".to_owned(), "Someone".to_owned()),
+                ("888".to_owned(), "No Url".to_owned()),
+                ("another".to_owned(), "Another".to_owned()),
+            ]
+        );
+
+        // First sign-in merges the local logins; after marking,
+        // the same account never merges again, so a stale local
+        // entry cannot resurrect an account unfollow, while a
+        // different account still gets its own first merge.
+        assert_eq!(
+            twitch_follow_merge_plan(&data, "12345"),
+            Some(vec!["someone".to_owned(), "another".to_owned()])
+        );
+        mark_twitch_follow_merged(&mut data, "12345");
+        mark_twitch_follow_merged(&mut data, "12345");
+        assert_eq!(twitch_follow_merge_plan(&data, "12345"), None);
+        assert_eq!(
+            data.setting(TWITCH_FOLLOW_MERGED_SETTING),
+            Some(&json!(["12345"]))
+        );
+        assert!(twitch_follow_merge_plan(&data, "67890").is_some());
+
+        // An account unfollow mirrors by login, dropping both
+        // shapes, and the merge stays done afterwards.
+        set_twitch_followed(&mut data, "someone", false);
+        assert!(!twitch_following_mirror(&data, "someone"));
+        assert_eq!(twitch_follow_merge_plan(&data, "12345"), None);
+        // No local list is a known not-following mirror.
+        assert!(!twitch_following_mirror(&AppData::default(), "someone"));
     }
 
     #[test]

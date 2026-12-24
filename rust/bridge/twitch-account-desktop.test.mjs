@@ -13,6 +13,8 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 
+import { recordTwitchAccountEvidence } from './twitch-account-recorder.mjs'
+
 const dir = dirname(fileURLToPath(import.meta.url))
 const repo = join(dir, '..', '..')
 const snippet = readFileSync(
@@ -50,6 +52,12 @@ test('desktop-session --twitch-account dry-run plan, exclusions', () => {
   assert.match(run.stdout, /profile deleted on exit/)
   assert.match(run.stdout, /manual-pending/)
   assert.ok(!/passed: true/.test(run.stdout))
+  // The session closes the chain: it runs the recorder over the
+  // saved skeleton and records the evidence verdict.
+  assert.match(run.stdout, /twitch-account-snapshot\.json/)
+  assert.match(run.stdout, /twitch-account-evidence\.json/)
+  assert.match(shell, /twitch-account-recorder\.mjs" "\$snapshot"/)
+  assert.match(shell, /empty identity placeholders are not evidence/)
   // Separate sessions, and no VIDEO_ID: both refused, exit 2.
   for (const args of [
     ['--twitch-account', '--external'],
@@ -245,4 +253,83 @@ test('recorder tracks sign-in/chat/redeem/follow state, no secrets', () => {
   assert.equal(done.verdict, 'manual-pending')
   assert.equal(done.tokenRecorded, false)
   assert.equal(done.anonymous, false)
+
+  // The recorder skeleton: state-derived success statuses, every
+  // identity id an empty placeholder, no secret-shaped field.
+  const skeleton = done.recorderSnapshot
+  assert.equal(skeleton.live, true)
+  assert.ok(!Number.isNaN(Date.parse(skeleton.capturedAt)))
+  assert.deepEqual(
+    [skeleton.signIn.method, skeleton.signIn.status,
+      skeleton.chat.status, skeleton.redeem.status,
+      skeleton.follow.status],
+    ['device-code', 'signed-in', 'sent', 'redeemed', 'following'])
+  assert.deepEqual(
+    [skeleton.signIn.user.id, skeleton.chat.messages[0].id,
+      skeleton.redeem.redemptions[0].id, skeleton.follow.follows[0].id],
+    ['', '', '', ''])
+  assert.ok(!/"(accessToken|refreshToken|token|secret|password|authorization|cookie|deviceCode|userCode)":/i
+    .test(JSON.stringify(skeleton)))
+  for (const secret of ['SecretName', 'ABCD-EFGH', 'secret chat text']) {
+    assert.ok(!JSON.stringify(skeleton).includes(secret), secret)
+  }
+
+  // Chain closed honestly: the recorder over the untouched
+  // skeleton (or the console JSON wrapping it) stays
+  // manual-pending on the empty placeholders, and only a human
+  // filling the ids from the screen can pass it.
+  for (const input of [skeleton, done]) {
+    const evidence = recordTwitchAccountEvidence(input)
+    assert.deepEqual(
+      [evidence.passed, evidence.verdict, evidence.secretsDropped],
+      [false, 'manual-pending', 0])
+    for (const section of Object.values(evidence.sections)) {
+      assert.deepEqual([section.ok, section.reason],
+        [false, 'identity placeholder empty'])
+    }
+  }
+  const filled = structuredClone(skeleton)
+  filled.signIn.user.id = '123'
+  filled.chat.messages[0].id = 'msg-1'
+  filled.redeem.redemptions[0].id = 'red-1'
+  filled.follow.follows[0].id = '456'
+  assert.equal(recordTwitchAccountEvidence(filled).passed, true)
+})
+
+test('skeleton claims no success the state did not bracket', () => {
+  // Signed out, nothing clicked: no success status anywhere.
+  const idle = runSnippet()
+  const idleSkeleton = idle.context.__twitchAccountDesktop
+    .finish().recorderSnapshot
+  assert.deepEqual(
+    [idleSkeleton.signIn.status, idleSkeleton.chat.status,
+      idleSkeleton.redeem.status, idleSkeleton.follow.status],
+    ['signed-out', 'not-attempted', 'not-attempted', 'not-attempted'])
+  assert.equal(recordTwitchAccountEvidence(idleSkeleton).verdict,
+    'manual-pending')
+
+  // Clicks without the confirming state change stay unconfirmed,
+  // and filling ids cannot pass a non-success status.
+  const attempt = runSnippet()
+  Object.assign(attempt.scene, {
+    signedIn: true, chat: true, messages: 2, composerDisabled: false,
+    rewards: true, redeemButtons: [false], follow: true
+  })
+  attempt.tick()
+  attempt.clickKind('twitchChatComposer')
+  attempt.clickKind('twitchReward')
+  attempt.clickKind('twitchFollow')
+  attempt.tick()
+  const skeleton = attempt.context.__twitchAccountDesktop
+    .finish().recorderSnapshot
+  assert.deepEqual(
+    [skeleton.chat.status, skeleton.redeem.status, skeleton.follow.status],
+    ['send-not-confirmed', 'redeem-not-confirmed', 'not-following'])
+  skeleton.signIn.user.id = '123'
+  skeleton.chat.messages[0].id = 'msg-1'
+  skeleton.redeem.redemptions[0].id = 'red-1'
+  skeleton.follow.follows[0].id = '456'
+  const evidence = recordTwitchAccountEvidence(skeleton)
+  assert.deepEqual([evidence.passed, evidence.verdict],
+    [false, 'manual-pending'])
 })

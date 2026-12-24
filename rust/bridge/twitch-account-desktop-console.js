@@ -20,6 +20,14 @@
 // closes the session, not this. Call
 // __twitchAccountDesktop.finish() at the end and save the printed
 // JSON as twitch-account-console.json next to the session logs.
+// finish() also prints a recorder snapshot skeleton (also kept
+// as report.recorderSnapshot): the section statuses derived
+// from the recorded state, with every identity id left as an
+// empty placeholder for a human to fill from the screen. No
+// secret field is ever written into it. Save it as
+// twitch-account-snapshot.json; the session then runs
+// twitch-account-recorder.mjs over it, and empty placeholders
+// keep that verdict manual-pending.
 (() => {
   if (window.__twitchAccountDesktop) return 'already recording'
   const started = Date.now()
@@ -89,7 +97,11 @@
   // Which account control the human used, by category only. The
   // click itself proves nothing succeeded; the state snapshots
   // around it (signed in, message count, redeemable count,
-  // pressed state) are the evidence.
+  // pressed state) are the evidence. The baseline state at the
+  // click moment stays internal (parallel to report.clicks):
+  // event times are tenth-second, too coarse to order a click
+  // against the event that confirms it.
+  const clickBaselines = []
   document.addEventListener('click', event => {
     const button = event.target?.closest?.(
       '.twitchAccount button, .twitchChatComposer button, ' +
@@ -100,6 +112,8 @@
         : button.closest('.twitchReward') ? 'redeem' : 'follow'
     if (report.clicks.length < 100) {
       report.clicks.push({ t: at(), kind, disabled: Boolean(button.disabled) })
+      clickBaselines.push(
+        { events: report.events.length, state: snapshot() })
     }
   }, true)
 
@@ -128,12 +142,68 @@
   }
   const timer = setInterval(record, 500)
   record()
+
+  // Recorder snapshot skeleton: statuses from state alone, ids
+  // as empty placeholders. A section only claims its success
+  // status when the recorded state brackets the human's click
+  // (message count up after send, redeemable count down after
+  // redeem, pressed state seen, signed-in state seen); anything
+  // else stays a non-success status the recorder will not pass,
+  // however the placeholders are filled.
+  const clicked = kind =>
+    report.clicks.some(c => c.kind === kind && !c.disabled)
+  const bracketed = (kind, key, confirms) => {
+    const index = report.clicks.findIndex(c => c.kind === kind && !c.disabled)
+    if (index === -1) return false
+    const { events, state } = clickBaselines[index]
+    return report.events.slice(events)
+      .some(event => confirms(state[key], event[key]))
+  }
+  const skeleton = () => ({
+    live: true,
+    capturedAt: new Date().toISOString(),
+    note: 'Fill each empty id from the screen only if it is ' +
+      'shown; leave it empty otherwise. Never add a credential, ' +
+      'sign-in code, account name, or chat text.',
+    signIn: {
+      method: 'device-code',
+      status: report.events.some(e => e.signedIn) ? 'signed-in'
+        : report.events.some(e => e.signInCodePending) ? 'code-pending'
+          : report.events.some(e => e.signInNotWired) ? 'not-wired'
+            : 'signed-out',
+      user: { id: '' }
+    },
+    chat: {
+      status: bracketed('chat-send', 'chatMessages', (a, b) => b > a)
+        ? 'sent'
+        : clicked('chat-send') ? 'send-not-confirmed' : 'not-attempted',
+      messages: [{ id: '' }]
+    },
+    redeem: {
+      status: bracketed('redeem', 'redeemEnabled', (a, b) => b < a)
+        ? 'redeemed'
+        : clicked('redeem') ? 'redeem-not-confirmed' : 'not-attempted',
+      redemptions: [{ id: '' }]
+    },
+    follow: {
+      status: report.events.some(e => e.followPressed === true)
+        ? 'following'
+        : clicked('follow') ? 'not-following' : 'not-attempted',
+      follows: [{ id: '' }]
+    }
+  })
+
   report.finish = () => {
     clearInterval(timer)
     record()
+    report.recorderSnapshot = skeleton()
     console.log('[twitch-account] done; save this JSON as ' +
       'twitch-account-console.json')
     console.log(JSON.stringify(report, null, 2))
+    console.log('[twitch-account] recorder snapshot skeleton; ' +
+      'save this JSON as twitch-account-snapshot.json and fill ' +
+      'the empty ids from the screen (empty stays manual-pending)')
+    console.log(JSON.stringify(report.recorderSnapshot, null, 2))
     return report
   }
   return 'recording Twitch account state only (no token, code, ' +

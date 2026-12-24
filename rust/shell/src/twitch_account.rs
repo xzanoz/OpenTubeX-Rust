@@ -23,9 +23,11 @@
 //! panel, and every one of them refuses while signed out instead
 //! of asking Twitch anonymously.
 //!
-//! Storage: `<data_dir>/twitch-account.json`, the same field shape
-//! as the Electron `twitchAccount` secret setting (`accessToken`,
-//! `id`, `login`, `name`, `avatar`, `signInId`), written to a
+//! Storage: `<data_dir>/twitch-account.json`, the Electron
+//! `twitchAccount` secret setting's field shape (`accessToken`,
+//! `id`, `login`, `name`, `avatar`, `signInId`) plus
+//! `refreshToken` when the device-code answer carried one,
+//! written to a
 //! same-directory temp file and renamed over the old one. On Unix
 //! the file is mode `0600` from creation; other platforms rely on
 //! the per-user app data directory, as the shell has no keyring
@@ -151,11 +153,16 @@ pub trait TwitchTransport {
     fn send(&self, request: &TwitchRequest) -> Result<(u16, String), String>;
 }
 
-/// The stored account. `access_token` is redacted in `Debug` and
+/// The stored account. Both tokens are redacted in `Debug` and
 /// never serialized into a command answer.
 #[derive(Clone)]
 struct StoredAccount {
     access_token: String,
+    /// From the device-code answer, when Twitch sent one; the
+    /// core poll parser drops it, so `sign_in_poll` reads it from
+    /// the raw body. `None` for accounts saved before refresh
+    /// support, which keep the old behavior (a 401 ends them).
+    refresh_token: Option<String>,
     id: String,
     login: String,
     name: String,
@@ -167,6 +174,7 @@ impl std::fmt::Debug for StoredAccount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoredAccount")
             .field("access_token", &"<redacted>")
+            .field("refresh_token", &"<redacted>")
             .field("id", &self.id)
             .field("login", &self.login)
             .finish_non_exhaustive()
@@ -405,6 +413,19 @@ fn checked_avatar(avatar: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A refresh token safe to persist and send back: bounded,
+/// printable ASCII only, so it can never break a form field, a
+/// log line, or the account file. Twitch's are opaque; anything
+/// else reads as no refresh token, never as a broken account.
+fn checked_refresh_token(token: Option<&str>) -> Option<String> {
+    token
+        .map(str::trim)
+        .filter(|token| {
+            (20..=256).contains(&token.len()) && token.bytes().all(|byte| byte.is_ascii_graphic())
+        })
+        .map(str::to_string)
+}
+
 /// Reads and validates the account file. Anything unusable (absent,
 /// oversized, malformed, a token or login of the wrong shape) is
 /// signed out, not an error, mirroring `getTwitchAccount`.
@@ -431,6 +452,7 @@ fn load_account(path: &Path) -> Option<StoredAccount> {
     let login = text("login").filter(|login| is_twitch_login(login))?;
     Some(StoredAccount {
         access_token: access_token.to_string(),
+        refresh_token: checked_refresh_token(text("refreshToken")),
         id: id.to_string(),
         login: login.to_ascii_lowercase(),
         name: bounded_display_name(text("name").unwrap_or(login), login),
@@ -453,6 +475,7 @@ fn save_account(path: &Path, account: &StoredAccount) -> Result<(), String> {
         .map_err(|_| "Could not save the Twitch account on this device".to_string())?;
     let body = json!({
         "accessToken": account.access_token,
+        "refreshToken": account.refresh_token,
         "id": account.id,
         "login": account.login,
         "name": account.name,
@@ -908,9 +931,21 @@ impl TwitchAccountState {
         );
         // A dropped connection while the user approves is pending,
         // not a failed sign-in (the JS catches the fetch the same).
-        let poll = match transport.send(&request) {
-            Ok((status, body)) => parse_sign_in_poll(status, parse_body(&body).as_ref()),
-            Err(_) => TwitchSignInPoll::Pending,
+        // The core parser returns only the access token, so the
+        // refresh token Twitch sends beside it (device-code flow,
+        // dev.twitch.tv/docs/authentication) is read from the raw
+        // body here and never leaves this module.
+        let (poll, refresh_token) = match transport.send(&request) {
+            Ok((status, body)) => {
+                let refresh_token = serde_json::from_str::<Value>(&body).ok().and_then(|value| {
+                    checked_refresh_token(value.get("refresh_token").and_then(Value::as_str))
+                });
+                (
+                    parse_sign_in_poll(status, parse_body(&body).as_ref()),
+                    refresh_token,
+                )
+            }
+            Err(_) => (TwitchSignInPoll::Pending, None),
         };
         match poll {
             TwitchSignInPoll::Pending | TwitchSignInPoll::SlowDown => {
@@ -957,6 +992,7 @@ impl TwitchAccountState {
                     .and_then(|user| {
                         let account = StoredAccount {
                             access_token: access_token.clone(),
+                            refresh_token: refresh_token.clone(),
                             id: user.id,
                             name: bounded_display_name(&user.name, &user.login),
                             login: user.login,
@@ -997,8 +1033,11 @@ impl TwitchAccountState {
 
     /// Checks the stored sign-in with Twitch (the JS does this at
     /// startup and hourly) and takes over a new name or avatar.
-    /// A 401 means Twitch ended the sign-in: the account is
-    /// removed here and the status answers signed out. Any other
+    /// A 401 with a stored refresh token refreshes it once (the
+    /// whole-operation lock makes that single-flight: concurrent
+    /// validates queue and then check the refreshed token) and
+    /// checks again; only a second 401, or Twitch refusing the
+    /// refresh token itself, ends the sign-in here. Any other
     /// failure keeps the account and is returned as an error, so
     /// being offline never signs the user out.
     pub fn validate(&self, transport: &dyn TwitchTransport) -> Result<Value, String> {
@@ -1006,6 +1045,16 @@ impl TwitchAccountState {
         let Some(account) = self.account(&mut inner).cloned() else {
             return Ok(status_value(None, inner.pending.as_ref()));
         };
+        self.check_account(transport, &mut inner, account, true)
+    }
+
+    fn check_account(
+        &self,
+        transport: &dyn TwitchTransport,
+        inner: &mut Inner,
+        account: StoredAccount,
+        may_refresh: bool,
+    ) -> Result<Value, String> {
         let request = TwitchRequest {
             headers: vec![(
                 "Authorization".to_string(),
@@ -1015,7 +1064,7 @@ impl TwitchAccountState {
         };
         let (status, _) = transport.send(&request)?;
         if status == 401 {
-            return self.end_sign_in(&mut inner);
+            return self.refused(transport, inner, account, may_refresh);
         }
         if !(200..300).contains(&status) {
             return Err(format!("Twitch returned HTTP {status}"));
@@ -1037,12 +1086,102 @@ impl TwitchAccountState {
                     save_account(&self.path, &updated)?;
                     inner.account = Some(Some(updated));
                 }
-                let current = self.account(&mut inner).cloned();
+                let current = self.account(inner).cloned();
                 Ok(status_value(current.as_ref(), inner.pending.as_ref()))
             }
-            Err(FetchUserError::Unauthorized) => self.end_sign_in(&mut inner),
+            Err(FetchUserError::Unauthorized) => {
+                self.refused(transport, inner, account, may_refresh)
+            }
             Err(FetchUserError::Other(message)) => Err(message),
         }
+    }
+
+    /// Twitch refused the access token: refresh once when that is
+    /// still allowed and a refresh token is stored, else the
+    /// sign-in is over.
+    fn refused(
+        &self,
+        transport: &dyn TwitchTransport,
+        inner: &mut Inner,
+        account: StoredAccount,
+        may_refresh: bool,
+    ) -> Result<Value, String> {
+        if !may_refresh || account.refresh_token.is_none() {
+            return self.end_sign_in(inner);
+        }
+        match self.refresh(transport, inner, &account)? {
+            Some(refreshed) => self.check_account(transport, inner, refreshed, false),
+            // Twitch refused the refresh token itself.
+            None => self.end_sign_in(inner),
+        }
+    }
+
+    /// Exchanges the refresh token for a new access token
+    /// (`grant_type=refresh_token`, dev.twitch.tv/docs/
+    /// authentication/refresh-tokens). The TV client is a public
+    /// client with no secret to send, as in the device flow; if
+    /// Twitch ever demands one, that refusal is not "Invalid
+    /// refresh token", so it surfaces as an error and the account
+    /// stays, for the user to sign in again by hand. `Ok(None)`
+    /// only when Twitch names the refresh token invalid. Offline
+    /// and every other failure keep the account untouched.
+    fn refresh(
+        &self,
+        transport: &dyn TwitchTransport,
+        inner: &mut Inner,
+        account: &StoredAccount,
+    ) -> Result<Option<StoredAccount>, String> {
+        let Some(refresh_token) = account.refresh_token.as_deref() else {
+            return Ok(None);
+        };
+        let request = post_form(
+            "token",
+            client_form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+            ]),
+        );
+        let (status, body) = transport.send(&request)?;
+        let value = serde_json::from_str::<Value>(&body).ok();
+        if !(200..300).contains(&status) {
+            let message = value
+                .as_ref()
+                .and_then(|value| value.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if message
+                .to_ascii_lowercase()
+                .contains("invalid refresh token")
+            {
+                return Ok(None);
+            }
+            return Err(format!("Twitch returned HTTP {status}"));
+        }
+        let access_token = value
+            .as_ref()
+            .and_then(|value| value.get("access_token"))
+            .and_then(Value::as_str)
+            .filter(|token| is_twitch_access_token(token))
+            .ok_or_else(|| "Twitch returned no sign-in".to_string())?;
+        // Twitch rotates the refresh token; keep the old one only
+        // when the answer carries no usable replacement.
+        let refreshed = StoredAccount {
+            access_token: access_token.to_string(),
+            refresh_token: checked_refresh_token(
+                value
+                    .as_ref()
+                    .and_then(|value| value.get("refresh_token"))
+                    .and_then(Value::as_str),
+            )
+            .or_else(|| account.refresh_token.clone()),
+            ..account.clone()
+        };
+        // The old refresh token may already be spent, so the new
+        // pair is the account in this run even if saving fails;
+        // the save error still surfaces honestly.
+        inner.account = Some(Some(refreshed.clone()));
+        save_account(&self.path, &refreshed)?;
+        Ok(Some(refreshed))
     }
 
     /// Removes the account here after Twitch refused it. A removal
@@ -1069,6 +1208,14 @@ impl TwitchAccountState {
         let revoked = account
             .as_ref()
             .is_some_and(|account| revoke_token(transport, &account.access_token));
+        // Best effort: a refresh token left alive at Twitch could
+        // mint new access tokens for a signed-out account.
+        if let Some(refresh_token) = account
+            .as_ref()
+            .and_then(|account| account.refresh_token.as_deref())
+        {
+            revoke_token(transport, refresh_token);
+        }
         removed?;
         Ok(json!({ "signedOut": true, "revoked": revoked }))
     }
@@ -1590,6 +1737,9 @@ mod tests {
     use std::collections::VecDeque;
 
     const TOKEN: &str = "abcdefghijklmnopqrstuvwxyz0123456789";
+    const REFRESH: &str = "refresh-token-value-0123456789abcdef";
+    const NEW_TOKEN: &str = "0123456789abcdefghijklmnopqrstuvwxyz";
+    const NEW_REFRESH: &str = "rotated-refresh-token-0123456789abcd";
 
     /// Answers queued in order; records request URLs and whether a
     /// form/header carried the token, without keeping the token.
@@ -1622,9 +1772,14 @@ mod tests {
                     .iter()
                     .flatten()
                     .any(|(_, value)| value.contains(TOKEN));
+            let carries_refresh = request
+                .form
+                .iter()
+                .flatten()
+                .any(|(_, value)| value == REFRESH || value == NEW_REFRESH);
             self.seen.lock().unwrap().push(format!(
-                "{} {} token={}",
-                request.method, request.url, carries_token
+                "{} {} token={} refresh={}",
+                request.method, request.url, carries_token, carries_refresh
             ));
             self.answers
                 .lock()
@@ -1672,14 +1827,26 @@ mod tests {
     }
 
     fn signed_in_state(name: &str) -> (PathBuf, TwitchAccountState) {
+        signed_in_state_with_refresh(name, false)
+    }
+
+    fn signed_in_state_with_refresh(
+        name: &str,
+        with_refresh: bool,
+    ) -> (PathBuf, TwitchAccountState) {
         let (dir, state) = temp_state(name);
+        let token_answer = if with_refresh {
+            json!({ "access_token": TOKEN, "refresh_token": REFRESH })
+        } else {
+            json!({ "access_token": TOKEN })
+        };
         let transport = FakeTransport::new(vec![
             device_answer(),
             Ok((
                 400,
                 json!({ "message": "authorization_pending" }).to_string(),
             )),
-            Ok((200, json!({ "access_token": TOKEN }).to_string())),
+            Ok((200, token_answer.to_string())),
             user_answer(),
         ]);
         let started = state.sign_in_start(&transport, 0.0).unwrap();
@@ -1795,6 +1962,183 @@ mod tests {
         let status = state.validate(&ended).unwrap();
         assert_eq!(status["signedIn"], false);
         assert!(!dir.join(ACCOUNT_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_refreshes_once_on_401_and_rotates_the_pair() {
+        let (dir, state) = signed_in_state_with_refresh("refresh-ok", true);
+        // Stored beside the access token, shown nowhere.
+        let saved = fs::read_to_string(dir.join(ACCOUNT_FILE)).unwrap();
+        assert!(saved.contains(REFRESH));
+        let status = state.status().unwrap();
+        assert!(!status.to_string().contains(REFRESH));
+        assert!(
+            !format!("{:?}", state.account(&mut state.lock().unwrap()).unwrap()).contains(REFRESH)
+        );
+
+        let transport = FakeTransport::new(vec![
+            Ok((401, String::new())),
+            Ok((
+                200,
+                json!({ "access_token": NEW_TOKEN, "refresh_token": NEW_REFRESH }).to_string(),
+            )),
+            Ok((200, String::new())),
+            user_answer(),
+        ]);
+        let status = state.validate(&transport).unwrap();
+        assert_eq!(status["signedIn"], true);
+        assert!(!status.to_string().contains(NEW_TOKEN));
+        assert!(!status.to_string().contains(NEW_REFRESH));
+        // Exactly one refresh, carrying the stored refresh token.
+        let refreshes: Vec<_> = transport
+            .seen()
+            .into_iter()
+            .filter(|seen| seen.contains("/token"))
+            .collect();
+        assert_eq!(refreshes.len(), 1);
+        assert!(refreshes[0].contains("refresh=true"));
+        // The rotated pair is what a fresh launch reads.
+        let saved = fs::read_to_string(dir.join(ACCOUNT_FILE)).unwrap();
+        assert!(saved.contains(NEW_TOKEN) && saved.contains(NEW_REFRESH));
+        assert!(!saved.contains(REFRESH));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_refresh_keeps_the_account_unless_twitch_refuses_the_token() {
+        let (dir, state) = signed_in_state_with_refresh("refresh-fails", true);
+        // Offline during refresh: error, account and file stay.
+        let offline = FakeTransport::new(vec![
+            Ok((401, String::new())),
+            Err("Twitch request failed".to_string()),
+        ]);
+        let error = state.validate(&offline).unwrap_err();
+        assert!(!error.contains(REFRESH));
+        assert_eq!(state.status().unwrap()["signedIn"], true);
+        assert!(dir.join(ACCOUNT_FILE).exists());
+        // A refusal that is not about the refresh token (say, a
+        // client Twitch wants a secret from) also keeps it.
+        let refused = FakeTransport::new(vec![
+            Ok((401, String::new())),
+            Ok((
+                400,
+                json!({ "message": "missing client secret" }).to_string(),
+            )),
+        ]);
+        assert!(state.validate(&refused).is_err());
+        assert_eq!(state.status().unwrap()["signedIn"], true);
+        // Twitch naming the refresh token invalid ends it.
+        let invalid = FakeTransport::new(vec![
+            Ok((401, String::new())),
+            Ok((
+                400,
+                json!({ "message": "Invalid refresh token" }).to_string(),
+            )),
+        ]);
+        assert_eq!(state.validate(&invalid).unwrap()["signedIn"], false);
+        assert!(!dir.join(ACCOUNT_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_401_after_refresh_ends_the_sign_in_without_retrying() {
+        let (dir, state) = signed_in_state_with_refresh("refresh-twice", true);
+        let transport = FakeTransport::new(vec![
+            Ok((401, String::new())),
+            Ok((
+                200,
+                json!({ "access_token": NEW_TOKEN, "refresh_token": NEW_REFRESH }).to_string(),
+            )),
+            Ok((401, String::new())),
+        ]);
+        assert_eq!(state.validate(&transport).unwrap()["signedIn"], false);
+        assert_eq!(
+            transport
+                .seen()
+                .iter()
+                .filter(|seen| seen.contains("/token"))
+                .count(),
+            1
+        );
+        assert!(!dir.join(ACCOUNT_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_validates_refresh_only_once() {
+        let (dir, state) = signed_in_state_with_refresh("refresh-single-flight", true);
+        let state = Arc::new(state);
+        // First validate: 401, refresh, 200, user. The queued
+        // second validate then checks the refreshed token: 200,
+        // user, no second refresh.
+        let transport = Arc::new(FakeTransport::new(vec![
+            Ok((401, String::new())),
+            Ok((
+                200,
+                json!({ "access_token": NEW_TOKEN, "refresh_token": NEW_REFRESH }).to_string(),
+            )),
+            Ok((200, String::new())),
+            user_answer(),
+            Ok((200, String::new())),
+            user_answer(),
+        ]));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let state = Arc::clone(&state);
+                let transport = Arc::clone(&transport);
+                std::thread::spawn(move || state.validate(&*transport))
+            })
+            .collect();
+        for thread in threads {
+            assert_eq!(thread.join().unwrap().unwrap()["signedIn"], true);
+        }
+        assert_eq!(
+            transport
+                .seen()
+                .iter()
+                .filter(|seen| seen.contains("/token"))
+                .count(),
+            1
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_malformed_stored_refresh_token_is_ignored_not_fatal() {
+        let (dir, state) = temp_state("refresh-malformed");
+        fs::write(
+            dir.join(ACCOUNT_FILE),
+            json!({
+                "accessToken": TOKEN, "refreshToken": "bad\ntoken",
+                "id": "12345", "login": "someone",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(state.status().unwrap()["signedIn"], true);
+        // No usable refresh token: a 401 ends it, no /token call.
+        let transport = FakeTransport::new(vec![Ok((401, String::new()))]);
+        assert_eq!(state.validate(&transport).unwrap()["signedIn"], false);
+        assert_eq!(transport.seen().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sign_out_revokes_the_refresh_token_too() {
+        let (dir, state) = signed_in_state_with_refresh("sign-out-refresh", true);
+        let transport =
+            FakeTransport::new(vec![Ok((200, String::new())), Ok((200, String::new()))]);
+        let out = state.sign_out(&transport).unwrap();
+        assert_eq!(out, json!({ "signedOut": true, "revoked": true }));
+        let revokes: Vec<_> = transport
+            .seen()
+            .into_iter()
+            .filter(|seen| seen.contains("/revoke"))
+            .collect();
+        assert_eq!(revokes.len(), 2);
+        assert!(revokes[0].contains("token=true"));
+        assert!(revokes[1].contains("refresh=true"));
         let _ = fs::remove_dir_all(&dir);
     }
 

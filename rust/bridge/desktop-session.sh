@@ -22,7 +22,12 @@
 # watching still needs no account, but a human signs in to Twitch
 # by hand to prove chat send, channel-points redeem, and follow.
 # The recorder keeps state only (never a token, the device code,
-# the account name, or chat text), app output is redacted before
+# the account name, or chat text) and prints a snapshot skeleton
+# whose identity ids are empty placeholders a human fills from
+# the screen; when the app exits this script runs
+# twitch-account-recorder.mjs over that skeleton into
+# twitch-account-evidence.json, and empty placeholders keep the
+# verdict manual-pending. App output is redacted before
 # it reaches app.log, and the fresh profile -- the only place a
 # session token could rest -- is deleted when the app exits,
 # crash included. No VIDEO_ID; not combinable with --external.
@@ -55,7 +60,7 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || { echo "--log-dir needs a directory" >&2; exit 2; }
       shift; log_dir=$1 ;;
     --help|-h)
-      sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *)
@@ -124,7 +129,7 @@ plan() {
   echo "binary:     $bin"
   if [ "$twitch_account" = 1 ]; then
     echo "launch:     fresh profile under the log dir (XDG + HOME + APPDATA), deleted when the app exits; sign in to Twitch by hand"
-    echo "record:     build.log, app.log (redacted), signals.txt, summary.txt, twitch-account-console.js (paste-ready)"
+    echo "record:     build.log, app.log (redacted), signals.txt, summary.txt, twitch-account-console.js (paste-ready), twitch-account-snapshot.json (skeleton, empty id placeholders), twitch-account-evidence.json (recorder verdict)"
   elif [ "$external" = 1 ]; then
     echo "launch:     fresh profile under the log dir (XDG + HOME + APPDATA); Platform lain menu, then the routes above"
     echo "record:     build.log, app.log, signals.txt, summary.txt, external-console.js (paste-ready)"
@@ -207,7 +212,8 @@ cat <<EOF
    $log_dir/twitch-account-console.js into devtools before
    signing in; it records account state only (signed out, code
    pending, signed in, control states and counts), never the
-   code, name, chat text, or balance. In a release build there
+   code, name, chat text, or balance, and finish() also prints
+   the recorder snapshot skeleton. In a release build there
    is no devtools, so screenshot each settled state instead,
    cropped so no code or account name shows.
 3. Sign in: press Sign in, enter the device code at the URL the
@@ -240,11 +246,20 @@ cat <<EOF
    channel or leave follow as that record. A disabled toggle
    or its note text is recorded verbatim.
 7. Save the console JSON (debug) as
-   $log_dir/twitch-account-console.json, sign out in the app
-   if Sign out is offered, then close the app. This script
-   then redacts nothing further (app output was redacted on
-   its way into app.log), greps signals.txt, and deletes the
-   profile so no session token rests on disk.
+   $log_dir/twitch-account-console.json and the recorder
+   snapshot skeleton finish() prints after it as
+   $log_dir/twitch-account-snapshot.json. The skeleton carries
+   section statuses from state only and empty id placeholders:
+   fill an id only from what the screen itself shows, leave it
+   empty otherwise, and never add a token, password, device
+   code, account name, or chat text. Sign out in the app if
+   Sign out is offered, then close the app. This script then
+   runs the recorder over the skeleton into
+   twitch-account-evidence.json (empty placeholders keep the
+   verdict manual-pending; filling them later and rerunning
+   the recorder by hand is the only way past that), greps
+   signals.txt, and deletes the profile so no session token
+   rests on disk.
 EOF
 elif [ "$external" = 1 ]; then
 cat <<EOF
@@ -385,11 +400,41 @@ if [ "$twitch_account" = 1 ]; then
       cleanup_status=1 ;;
   esac
 fi
+# Close the console -> recorder chain: run the recorder over
+# the snapshot skeleton the human saved (the console JSON,
+# which wraps the same skeleton, is the fallback). Its exit
+# code is a verdict, not a session failure -- 0 passed, 1
+# recorded but manual-pending (empty identity placeholders
+# included), 2 unreadable -- so it never overrides the app or
+# cleanup status below.
+recorder_note=
+recorder_passed=0
+if [ "$twitch_account" = 1 ]; then
+  snapshot=$log_dir/twitch-account-snapshot.json
+  [ -f "$snapshot" ] || snapshot=$log_dir/twitch-account-console.json
+  if [ ! -f "$snapshot" ]; then
+    recorder_note="recorder: not run (no twitch-account-snapshot.json or twitch-account-console.json saved); verdict stays manual-pending"
+  elif ! command -v node >/dev/null 2>&1; then
+    recorder_note="recorder: not run (node not found); verdict stays manual-pending"
+  elif node "$bridge_dir/twitch-account-recorder.mjs" "$snapshot" \
+      > "$log_dir/twitch-account-evidence.json" 2>/dev/null; then
+    recorder_passed=1
+    recorder_note="recorder: account-half-passed (twitch-account-evidence.json)"
+  elif [ $? -eq 1 ]; then
+    recorder_note="recorder: manual-pending (twitch-account-evidence.json); empty identity placeholders are not evidence -- fill them from the screen and rerun the recorder"
+  else
+    rm -f "$log_dir/twitch-account-evidence.json"
+    recorder_note="recorder: snapshot unreadable, no evidence written; verdict stays manual-pending"
+  fi
+fi
 {
   echo "app exit: $app_status"
   [ -z "$profile_note" ] || echo "$profile_note"
+  [ -z "$recorder_note" ] || echo "$recorder_note"
   echo "signals: $(wc -l < "$log_dir/signals.txt" | tr -d ' ') matching log lines in signals.txt (empty proves nothing either way)"
-  if [ "$twitch_account" = 1 ]; then
+  if [ "$twitch_account" = 1 ] && [ "$recorder_passed" = 1 ]; then
+    echo "verdict: account-half-passed; complete live evidence in twitch-account-evidence.json"
+  elif [ "$twitch_account" = 1 ]; then
     echo "verdict: manual-pending; record sign-in, chat send, redeem and follow results from the checklist before calling account features proven"
   elif [ "$external" = 1 ]; then
     echo "verdict: manual-pending; record per-platform render, search, load-more and played-card results from the checklist before calling P0-5 proven"

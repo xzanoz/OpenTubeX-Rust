@@ -75,9 +75,7 @@
 //! snapshot-to-verdict for sign-in/send/redeem/
 //! follow, `passed` only on complete live evidence,
 //! no live account run recorded and watching still
-//! needing no account; and the downloads move
-//! action in the renderer carrier only, with no
-//! shell `ytdlp_download_move` yet), and `34f7282`
+//! needing no account), and `34f7282`
 //! (documentation alignment only here: the shell
 //! `ytdlp_download_move` exists and the renderer
 //! invokes it and the shell queue now drains in
@@ -92,13 +90,22 @@
 //! mDNS TXT parser exists in core, with no UI
 //! wiring; and build-workflow artifact uploads set
 //! `if-no-files-found: error`; no item was
+//! re-audited and no P0 status rose), and `de5527f`
+//! (documentation alignment only here: the shell
+//! downloads queue is real in code and in-memory
+//! only, not proven on a desktop, and web
+//! `apply_theme` reads `customThemes` and applies
+//! its background and accent in code, other tokens
+//! still built-in and no live proof; the stale
+//! move/theme entries are gone, no item was
 //! re-audited and no P0 status rose). Test counts,
-//! last known: web 461, net 164, bridge 89/89,
+//! last known: web 463, net 164, bridge 89/89,
 //! bridge Twitch account recorder 10/10; in CI run
-//! 51531022372 (at `34f7282`) Conflicts and tvos
-//! succeeded, the web/rust jobs were still running
-//! and the rest were queued; running or queued is
-//! not a pass, and none of that closes a P0 below.
+//! 51531022372 (for `34f7282`) Conflicts, tvos, web,
+//! and rust succeeded and the rest were still
+//! running or queued; running or queued is not a
+//! pass, that run is not a CI result for
+//! `de5527f`, and none of that closes a P0 below.
 //!
 //! This module is documentation plus the pure decisions the wiring
 //! uses (`menu_spec`, `menu_item_visible`, `tauri_accelerator`,
@@ -153,7 +160,7 @@
 //! proof (deep-link delivery, PO mint, SABR/UMP playback
 //! in a packaged shell, presentation transitions) is
 //! missing. The five live-proof P0 gates in
-//! `RUST-MIGRATION.md` all stay open at `34f7282`:
+//! `RUST-MIGRATION.md` all stay open at `de5527f`:
 //! (1) a PO-token mint inside the packaged app, now
 //! blocked only by live proof, not by missing wiring;
 //! (2) YouTube/SABR playback end to end, sustained and
@@ -170,11 +177,11 @@
 //! load-more is wired in code for the non-Twitch and Twitch
 //! home/search routes (`f16d4bc`, Twitch at `9ac8078`), not yet proven
 //! live, so it closes none of the five
-//! P0 gates. Web 461 tests (net 164, bridge 89/89,
+//! P0 gates. Web 463 tests (net 164, bridge 89/89,
 //! bridge Twitch account recorder 10/10, last
-//! known) and CI run 51531022372 (at `34f7282`)
-//! (Conflicts and tvos succeeded; the web/rust jobs
-//! still running and the rest queued) close none
+//! known) and CI run 51531022372 (for `34f7282`;
+//! Conflicts, tvos, web, and rust succeeded, the
+//! rest still running or queued) close none
 //! of them.
 //! A headless-Chromium harness run did decode
 //! real SABR segments (`currentTime` 2.398 s,
@@ -590,11 +597,10 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
         shell_rust: "cast_discover/select_device/start/stop commands \
                      over the Rust cast code; no power-save hold \
                      (see blocker item). The Google Cast mDNS TXT \
-                     parser exists in core (cast_mdns_txt.rs) with \
-                     no UI wiring and no socket wiring.",
+                     parser in core (cast_mdns_txt.rs) is used by \
+                     shell discovery; no picker UI wiring.",
         status: ParityStatus::Partial,
-        next_step: "Wire the cast TXT parser into discovery and \
-                    the device picker UI; needs physical DLNA/ \
+        next_step: "Wire cast discovery into the device picker UI; needs physical DLNA/ \
                     Chromecast/FCast receivers to claim parity; \
                     CI cannot prove discovery or playback on a \
                     LAN.",
@@ -976,7 +982,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     },
 ];
 
-/// The remaining gaps at HEAD `34f7282`, ranked P0 (SABR
+/// The remaining gaps at HEAD `de5527f`, ranked P0 (SABR
 /// playback cannot start in a shipped build) through P3
 /// (polish and dedupe). Each entry is (priority, area in
 /// `PARITY_AUDIT`, file evidence), in priority order. The
@@ -1007,17 +1013,19 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// secret scoping, at `7ab1118` for the Twitch
 /// account evidence recorder (rust/bridge/
 /// twitch-account-recorder.mjs, harness only, no
-/// live account run) and the downloads move action
-/// (renderer carrier only then), and at `34f7282`
-/// for the shell ytdlp_download_move without a real
-/// shell queue, twitch_account_validate wired but
-/// not proven live, the custom theme editor without
-/// apply_theme reading customThemes, the sync
+/// live account run), at `34f7282`
+/// for twitch_account_validate wired but
+/// not proven live, the sync
 /// pairing payload codec without HPKE wiring, the
 /// cast TXT parser without UI wiring, and the
 /// build-workflow artifact `if-no-files-found:
-/// error`; test counts last known
-/// web 461, net 164, bridge 89/89, bridge Twitch
+/// error`, and at `de5527f` for the real
+/// in-memory shell downloads queue (not proven on
+/// a desktop) and apply_theme reading customThemes
+/// (background and accent in code, other tokens
+/// still built-in, no live proof), with the stale
+/// move/theme entries removed; test counts last
+/// known web 463, net 164, bridge 89/89, bridge Twitch
 /// account recorder 10/10; the
 /// SoundCloud/PeerTube/Rumble trending endpoint fixes
 /// from `96dd1a3` replace the endpoints that failed the
@@ -1025,10 +1033,10 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// proof claimed, and continuation load-more is
 /// wired in code for the non-Twitch home/search
 /// route and Twitch live/search, not yet proven live;
-/// in CI run 51531022372 (at `34f7282`) Conflicts and
-/// tvos succeeded, the web/rust jobs were still
-/// running and the rest were queued, which is not a
-/// pass); the rest stand
+/// in CI run 51531022372 (for `34f7282`) Conflicts,
+/// tvos, web, and rust succeeded and the rest were
+/// still running or queued, which is not a pass and
+/// is not a CI result for `de5527f`); the rest stand
 /// as last audited. Closed and therefore absent: the
 /// renderer PO-mint dispatch (opentubex-web
 /// screens/misc.rs, player.rs), the tray_cancel_closing
@@ -1085,7 +1093,7 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P2", "Datastore and settings data",
      "The sync pairing payload codec exists in core (rust/crates/opentubex-core/src/sync_pairing_payload.rs), but HPKE key transfer stays with the caller and is not wired, so pairing cannot complete end to end."),
     ("P2", "Cast and external playback",
-     "The Google Cast mDNS TXT parser exists in core (rust/crates/opentubex-core/src/cast_mdns_txt.rs), but it has no UI wiring and is not wired to a socket, so it discovers nothing by itself."),
+     "The Google Cast mDNS TXT parser in core (rust/crates/opentubex-core/src/cast_mdns_txt.rs) is used by shell discovery, but the device picker UI is not wired, so casting cannot be claimed from the UI."),
     ("P2", "Tray, dock, and taskbar media controls",
      "Media items, new-window item, SET_TRAY_ICON selectable/monochrome icons, dock/thumbnail-toolbar buttons, and quit confirmation absent from rust/shell/src/tray.rs; labels English only."),
     ("P2", "Application menu",

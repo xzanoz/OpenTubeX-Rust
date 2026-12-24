@@ -697,6 +697,33 @@ input[type="checkbox"], input[type="radio"] {
 
 .downloadRow .info, .noteRow .info { flex: 1; min-width: 0; }
 .downloadStatus { overflow-wrap: anywhere; }
+.downloadShellNote { color: var(--text-muted); }
+.downloadActions, .downloadConfirm, .downloadFileError {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.downloadAction {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.downloadAction svg { flex: none; }
+.downloadConfirm, .downloadFileError { margin-top: 8px; }
+.downloadFileError { color: var(--error); }
+.downloadLogPanel { margin-top: 8px; }
+.downloadLog {
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  font-size: 0.82rem;
+}
 
 .removedVideoList { display: flex; flex-direction: column; }
 

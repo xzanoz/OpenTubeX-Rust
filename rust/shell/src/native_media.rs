@@ -1955,7 +1955,8 @@ struct CastInstance {
     kind: Option<CastKind>,
     label: Vec<u8>,
     port: Option<u16>,
-    txt: Vec<Vec<u8>>,
+    /// Raw TXT rdata, parsed by `opentubex_core::cast_mdns_txt`.
+    txt: Vec<u8>,
 }
 
 /// Parses one mDNS response packet into the receivers it fully
@@ -2024,17 +2025,7 @@ pub fn parse_mdns_response(packet: &[u8], sender: Ipv4Addr) -> Vec<CastDevice> {
             }
             DNS_TYPE_TXT => {
                 if instance_kind(&name).is_some() {
-                    let mut strings = Vec::new();
-                    let mut at = 0;
-                    while at < rdata.len() {
-                        let len = rdata[at] as usize;
-                        let Some(text) = rdata.get(at + 1..at + 1 + len) else {
-                            break;
-                        };
-                        strings.push(text.to_vec());
-                        at += 1 + len;
-                    }
-                    instances.entry(name).or_default().txt = strings;
+                    instances.entry(name).or_default().txt = rdata.to_vec();
                 }
             }
             // A records are read for completeness but never trusted
@@ -2050,33 +2041,16 @@ pub fn parse_mdns_response(packet: &[u8], sender: Ipv4Addr) -> Vec<CastDevice> {
 }
 
 /// One assembled instance as a device, with the helper's rules:
-/// Chromecast needs TXT `id` and `fn` and capability bit 0 of `ca`
-/// (video out; audio-only devices are refused), FCast has no TXT
-/// name and uses its instance label.
+/// Chromecast TXT fields and refusals come from
+/// `opentubex_core::cast_mdns_txt::google_cast_txt`, FCast has no
+/// TXT name and uses its instance label.
 fn cast_device(instance: CastInstance, sender: Ipv4Addr) -> Option<CastDevice> {
     let kind = instance.kind?;
     let port = instance.port.filter(|port| *port > 0)?;
     let (id, name, model) = match kind {
         CastKind::Chromecast => {
-            let mut fields: HashMap<String, String> = HashMap::new();
-            for text in &instance.txt {
-                if let Ok(text) = std::str::from_utf8(text) {
-                    if let Some((key, value)) = text.split_once('=') {
-                        fields.insert(key.to_string(), value.to_string());
-                    }
-                }
-            }
-            let capabilities: i32 = fields
-                .get("ca")
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0);
-            let id = fields.get("id")?.clone();
-            let name = fields.get("fn")?.clone();
-            if id.is_empty() || name.is_empty() || capabilities & 1 == 0 {
-                return None;
-            }
-            let model = fields.get("md").filter(|md| !md.is_empty()).cloned();
-            (id, name, model)
+            let txt = opentubex_core::cast_mdns_txt::google_cast_txt(&instance.txt)?;
+            (txt.id, txt.name, txt.model)
         }
         CastKind::Fcast => {
             let name = String::from_utf8(instance.label).ok()?;

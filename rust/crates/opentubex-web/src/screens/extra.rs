@@ -1212,12 +1212,14 @@ pub fn About(info: AboutInfo) -> impl IntoView {
 // -------------------------------------------------------------- downloads
 //
 // Caller boundary: running yt-dlp/FFmpeg, pausing or canceling its
-// process, reading file availability and sizes, opening, sharing or
-// deleting files, and playing a downloaded file are native/shell work
-// the browser build cannot do. This section only parses the records
-// the shell supplies, derives queue order, per-status actions and the
-// row text (status, activity, transfer speed/ETA as supplied strings,
-// errors), and reports choices through callbacks. Speed and ETA are
+// process, reading file availability and sizes, sharing files, and
+// playing a downloaded file are native/shell work the browser build
+// cannot do. This section parses the records the shell supplies,
+// derives queue order, per-status actions and the row text (status,
+// activity, transfer speed/ETA as supplied strings, errors), reports
+// most choices through callbacks, and runs the log/open/remove-file
+// actions itself through the shell's `ytdlp_download_*` commands
+// (disabled, with a note, on the plain web build). Speed and ETA are
 // yt-dlp's own strings, never computed here.
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1939,6 +1941,204 @@ pub fn download_move_icon_path(action_id: &str) -> Option<&'static str> {
     }
 }
 
+/// Decorative icon beside a labeled download button: the move
+/// arrows plus the file actions this screen runs itself (log,
+/// open, remove-file) and their confirm/retry/cancel companions.
+/// `None` keeps the text label alone.
+pub fn download_action_icon_path(action_id: &str) -> Option<&'static str> {
+    match action_id {
+        "log" => Some("M4 2h5l3 3v9H4zM9 2v3h3M6.5 8h3M6.5 11h3"),
+        "open" => {
+            Some("M2 5a1 1 0 0 1 1-1h3l1.5 2H13a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z")
+        }
+        "remove-file" => Some("M3 4h10M6.5 4V2.5h3V4M4.5 4l.7 9h5.6l.7-9M6.8 6.5v4M9.2 6.5v4"),
+        "retry-file" => Some("M13 8a5 5 0 1 1-1.5-3.5M13 2v3h-3"),
+        "confirm" => Some("M3 8.5l3.5 3.5L13 4.5"),
+        "dismiss" => Some("M4 4l8 8M12 4l-8 8"),
+        _ => download_move_icon_path(action_id),
+    }
+}
+
+/// The shell command for a row's file action, with the same
+/// `{"id": …}` argument the pause/resume/cancel commands take.
+/// `None` for every other action, and for a row without a real id:
+/// those never reach the shell.
+pub fn download_file_command(action_id: &str, id: i64) -> Option<(&'static str, Value)> {
+    if id <= 0 {
+        return None;
+    }
+    let command = match action_id {
+        "log" => "ytdlp_download_log",
+        "open" => "ytdlp_download_open",
+        "remove-file" => "ytdlp_download_remove_file",
+        _ => return None,
+    };
+    Some((command, serde_json::json!({ "id": id })))
+}
+
+/// Log text from a `ytdlp_download_log` reply: the string itself,
+/// or a `log`/`text`/`output` field. `None` when the shell reports
+/// no such download (`false`/`null`); an empty string is a real
+/// reply with nothing recorded.
+pub fn download_log_text(reply: &Value) -> Option<String> {
+    match reply {
+        Value::Bool(false) | Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        Value::Object(fields) => Some(
+            fields
+                .get("lines")
+                .and_then(Value::as_array)
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .or_else(|| {
+                    ["log", "text", "output"]
+                        .iter()
+                        .find_map(|key| fields.get(*key).and_then(Value::as_str))
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default(),
+        ),
+        _ => Some(String::new()),
+    }
+}
+
+/// Whether the Tauri shell injected `window.__TAURI__.core.invoke`.
+/// Its absence is the plain web build, where log/open/remove-file
+/// are honestly unavailable instead of failing on click.
+#[cfg(target_arch = "wasm32")]
+fn download_shell_available() -> bool {
+    use leptos::web_sys::js_sys::Reflect;
+    use wasm_bindgen::JsValue;
+
+    fn get(object: &JsValue, name: &str) -> Option<JsValue> {
+        Reflect::get(object, &JsValue::from_str(name))
+            .ok()
+            .filter(|value| !value.is_undefined() && !value.is_null())
+    }
+    leptos::web_sys::window()
+        .map(JsValue::from)
+        .and_then(|window| get(&window, "__TAURI__"))
+        .and_then(|tauri| get(&tauri, "core"))
+        .is_some_and(|core| get(&core, "invoke").is_some())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn download_shell_available() -> bool {
+    false
+}
+
+/// One file-action invoke, replying with the shell's JSON value or
+/// its error text. The plain web build never gets here (the
+/// buttons are disabled), but answers honestly if it does.
+#[cfg(not(target_arch = "wasm32"))]
+fn invoke_download_file_command(
+    _command: &'static str,
+    _args: Value,
+    done: Box<dyn FnOnce(Result<Value, String>)>,
+) {
+    done(Err(
+        "This needs the desktop app; the web build cannot reach downloaded files.".to_owned(),
+    ));
+}
+
+#[cfg(target_arch = "wasm32")]
+fn invoke_download_file_command(
+    command: &'static str,
+    args: Value,
+    done: Box<dyn FnOnce(Result<Value, String>)>,
+) {
+    use leptos::web_sys::js_sys::{Function, Reflect, JSON};
+    use wasm_bindgen::{JsCast, JsValue};
+
+    fn get(object: &JsValue, name: &str) -> Option<JsValue> {
+        Reflect::get(object, &JsValue::from_str(name))
+            .ok()
+            .filter(|value| !value.is_undefined() && !value.is_null())
+    }
+    fn error_text(value: &JsValue) -> String {
+        let text = value
+            .as_string()
+            .or_else(|| get(value, "message").and_then(|message| message.as_string()))
+            .filter(|text| !text.is_empty())
+            .or_else(|| {
+                JSON::stringify(value)
+                    .ok()
+                    .and_then(|text| JsValue::from(text).as_string())
+            })
+            .unwrap_or_else(|| "The shell request failed.".to_owned());
+        // Shell errors can echo a whole yt-dlp tail; the row only
+        // needs the head of it, the log button has the rest.
+        if text.chars().count() > 300 {
+            format!("{}…", text.chars().take(300).collect::<String>())
+        } else {
+            text
+        }
+    }
+
+    let Some(core) = leptos::web_sys::window()
+        .map(JsValue::from)
+        .and_then(|window| get(&window, "__TAURI__"))
+        .and_then(|tauri| get(&tauri, "core"))
+        .filter(|core| get(core, "invoke").is_some())
+    else {
+        done(Err(
+            "This needs the desktop app; the web build cannot reach downloaded files.".to_owned(),
+        ));
+        return;
+    };
+    let promise = JSON::parse(&args.to_string())
+        .map_err(|error| error_text(&error))
+        .and_then(|args| {
+            let function = get(&core, "invoke")
+                .and_then(|invoke| invoke.dyn_into::<Function>().ok())
+                .ok_or_else(|| "The shell request failed.".to_owned())?;
+            function
+                .call2(&core, &JsValue::from_str(command), &args)
+                .map_err(|error| error_text(&error))
+        });
+    let promise = match promise {
+        Ok(promise) => promise,
+        Err(message) => {
+            done(Err(message));
+            return;
+        }
+    };
+    let Some(then) = get(&promise, "then").and_then(|value| value.dyn_into::<Function>().ok())
+    else {
+        done(Err("The shell request failed.".to_owned()));
+        return;
+    };
+    let shared = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));
+    let ok_shared = shared.clone();
+    let ok = wasm_bindgen::closure::Closure::once_into_js(move |value: JsValue| {
+        if let Some(done) = ok_shared.borrow_mut().take() {
+            let reply = if value.is_undefined() || value.is_null() {
+                Ok(Value::Null)
+            } else {
+                JSON::stringify(&value)
+                    .ok()
+                    .and_then(|text| JsValue::from(text).as_string())
+                    .and_then(|text| serde_json::from_str(&text).ok())
+                    .ok_or_else(|| "The shell reply could not be read.".to_owned())
+            };
+            done(reply);
+        }
+        JsValue::UNDEFINED
+    });
+    let err = wasm_bindgen::closure::Closure::once_into_js(move |error: JsValue| {
+        if let Some(done) = shared.borrow_mut().take() {
+            done(Err(error_text(&error)));
+        }
+        JsValue::UNDEFINED
+    });
+    let _ = then.call2(&promise, &ok, &err);
+}
+
 /// What a running download is doing, more precisely than its status
 /// (`downloadActivityText`): yt-dlp retries and sleeps from its last
 /// output line, the transfer step, or the post-processor name.
@@ -2520,6 +2720,84 @@ fn download_row(
             platform,
         },
     );
+    // Log/open/remove-file run here against the shell instead of
+    // the caller's callback, so the row owns their busy, error and
+    // confirm states. On the plain web build there is no shell:
+    // the buttons stay disabled and the page says why.
+    let shell = download_shell_available();
+    let busy = RwSignal::new(None::<&'static str>);
+    let failure = RwSignal::new(None::<(&'static str, String)>);
+    let confirming_remove = RwSignal::new(false);
+    let log_text = RwSignal::new(None::<String>);
+    let removed = RwSignal::new(false);
+    let file_status = RwSignal::new(String::new());
+    let run_file_action = move |action_id: &'static str| {
+        if busy.get_untracked().is_some() {
+            return;
+        }
+        let Some((command, args)) = download_file_command(action_id, id) else {
+            return;
+        };
+        busy.set(Some(action_id));
+        failure.set(None);
+        file_status.set(String::new());
+        invoke_download_file_command(
+            command,
+            args,
+            Box::new(move |reply| {
+                busy.set(None);
+                match reply {
+                    Err(message) => failure.set(Some((action_id, message))),
+                    Ok(Value::Bool(false)) => failure.set(Some((
+                        action_id,
+                        tr(
+                            "Downloads.No Such Download",
+                            "The shell has no download with that id.",
+                        ),
+                    ))),
+                    Ok(reply) => match action_id {
+                        "log" => log_text.set(Some(
+                            download_log_text(&reply)
+                                .filter(|text| !text.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    tr("Downloads.Log.Empty", "No log was recorded.")
+                                }),
+                        )),
+                        "open" => file_status.set(tr(
+                            "Downloads.Opened In Folder",
+                            "Opened in the file manager.",
+                        )),
+                        _ => {
+                            removed.set(true);
+                            file_status.set(tr("Downloads.File Removed", "File removed."));
+                        }
+                    },
+                }
+            }),
+        );
+    };
+    let icon = |action_id: &'static str| {
+        download_action_icon_path(action_id).map(|path| {
+            view! {
+                <svg
+                    aria-hidden="true"
+                    focusable="false"
+                    width="16"
+                    height="16"
+                    viewBox="0 0 16 16"
+                >
+                    <path
+                        d=path
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.6"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                    />
+                </svg>
+            }
+        })
+    };
     view! {
         <li class="downloadRow">
             <span class="downloadTitle">{download.title}</span>
@@ -2603,44 +2881,145 @@ fn download_row(
                     </ul>
                 }
             })}
-            {actions
-                .into_iter()
-                .map(|action| {
+            <div class="downloadActions">
+                {actions
+                    .into_iter()
+                    .map(|action| {
+                        let file_action = matches!(action.id, "log" | "open" | "remove-file");
+                        let unavailable = tr(
+                            "Downloads.File Actions Unavailable",
+                            "Not available in the web build; this needs the desktop app.",
+                        );
+                        view! {
+                            <button
+                                type="button"
+                                class="downloadAction"
+                                title=if file_action && !shell {
+                                    unavailable
+                                } else {
+                                    String::new()
+                                }
+                                aria-busy=move || (busy.get() == Some(action.id)).to_string()
+                                disabled=move || {
+                                    if file_action {
+                                        !action.enabled
+                                            || !shell
+                                            || download_file_command(action.id, id).is_none()
+                                            || busy.get().is_some()
+                                            || (removed.get() && action.id != "log")
+                                    } else {
+                                        !action.enabled || on_action.is_none()
+                                    }
+                                }
+                                on:click=move |_| {
+                                    if action.id == "remove-file" {
+                                        // Deleting the file asks first,
+                                        // inline under the row.
+                                        failure.set(None);
+                                        confirming_remove.set(true);
+                                    } else if file_action {
+                                        run_file_action(action.id);
+                                    } else if let Some(on_action) = on_action {
+                                        on_action.run((id, action.id.to_owned()));
+                                    }
+                                }
+                            >
+                                {icon(action.id)}
+                                {move || {
+                                    if busy.get() == Some(action.id) {
+                                        tr("Downloads.Working", "Working…")
+                                    } else {
+                                        download_action_label(action.id)
+                                    }
+                                }}
+                            </button>
+                        }
+                    })
+                    .collect_view()}
+            </div>
+            {move || {
+                confirming_remove.get().then(|| {
                     view! {
-                        <button
-                            type="button"
-                            disabled=!action.enabled || on_action.is_none()
-                            on:click=move |_| {
-                                if let Some(on_action) = on_action {
-                                    on_action.run((id, action.id.to_owned()));
+                        <div class="downloadConfirm" role="group">
+                            <span>
+                                {tr(
+                                    "Downloads.Remove File Confirm",
+                                    "Remove the downloaded file from disk? This cannot be undone.",
+                                )}
+                            </span>
+                            <button
+                                type="button"
+                                class="downloadAction"
+                                disabled=move || busy.get().is_some()
+                                on:click=move |_| {
+                                    confirming_remove.set(false);
+                                    run_file_action("remove-file");
                                 }
-                            }
-                        >
-                            {download_move_icon_path(action.id).map(|path| {
-                                view! {
-                                    <svg
-                                        aria-hidden="true"
-                                        focusable="false"
-                                        width="16"
-                                        height="16"
-                                        viewBox="0 0 16 16"
-                                    >
-                                        <path
-                                            d=path
-                                            fill="none"
-                                            stroke="currentColor"
-                                            stroke-width="1.6"
-                                            stroke-linecap="round"
-                                            stroke-linejoin="round"
-                                        />
-                                    </svg>
-                                }
-                            })}
-                            {download_action_label(action.id)}
-                        </button>
+                            >
+                                {icon("confirm")}
+                                {tr("Downloads.Remove File", "Remove file")}
+                            </button>
+                            <button
+                                type="button"
+                                class="downloadAction"
+                                on:click=move |_| confirming_remove.set(false)
+                            >
+                                {icon("dismiss")}
+                                {tr("Global.Cancel", "Cancel")}
+                            </button>
+                        </div>
                     }
                 })
-                .collect_view()}
+            }}
+            {move || {
+                failure.get().map(|(action_id, message)| {
+                    view! {
+                        <div class="downloadFileError" role="alert">
+                            <span>{message}</span>
+                            <button
+                                type="button"
+                                class="downloadAction"
+                                disabled=move || busy.get().is_some()
+                                on:click=move |_| {
+                                    if action_id == "remove-file" {
+                                        // A retry deletes too, so it
+                                        // confirms again first.
+                                        failure.set(None);
+                                        confirming_remove.set(true);
+                                    } else {
+                                        run_file_action(action_id);
+                                    }
+                                }
+                            >
+                                {icon("retry-file")}
+                                {tr("Global.Retry", "Retry")}
+                            </button>
+                        </div>
+                    }
+                })
+            }}
+            {move || {
+                let status = file_status.get();
+                (!status.is_empty())
+                    .then(|| view! { <span class="downloadStatus" role="status">{status}</span> })
+            }}
+            {move || {
+                log_text.get().map(|text| {
+                    view! {
+                        <div class="downloadLogPanel">
+                            <pre class="downloadLog">{text}</pre>
+                            <button
+                                type="button"
+                                class="downloadAction"
+                                on:click=move |_| log_text.set(None)
+                            >
+                                {icon("dismiss")}
+                                {tr("Downloads.Log.Hide", "Hide log")}
+                            </button>
+                        </div>
+                    }
+                })
+            }}
         </li>
     }
 }
@@ -2708,6 +3087,21 @@ pub fn Downloads(
         <section class="downloadsPage">
             <h2>{tr("Settings.Download Settings.Download Settings", "Downloads")}</h2>
             <p>{tr_format("Downloads.Total Size", "Total Size: {size}", &[("size", &total)])}</p>
+            {(!download_shell_available()
+                && downloads
+                    .iter()
+                    .any(|download| download.has_log || download.can_access_files(platform)))
+            .then(|| {
+                view! {
+                    <p class="downloadShellNote" role="status">
+                        {tr(
+                            "Downloads.File Actions Unavailable",
+                            "Show log, Show in Folder and Remove file need the desktop app \
+                             and are not available in the web build.",
+                        )}
+                    </p>
+                }
+            })}
             <div class="downloadsBulk">
                 {bulk
                     .into_iter()
@@ -7191,6 +7585,47 @@ mod tests {
         );
         assert_eq!(sections.finished.len(), 1);
         assert_eq!(sections.canceled.len(), 1);
+    }
+
+    #[test]
+    fn download_file_commands_and_log_reply() {
+        // The three file actions invoke their shell commands with
+        // the row id; nothing else, and no id-less row, reaches it.
+        assert_eq!(
+            download_file_command("log", 7),
+            Some(("ytdlp_download_log", json!({ "id": 7 })))
+        );
+        assert_eq!(
+            download_file_command("open", 7),
+            Some(("ytdlp_download_open", json!({ "id": 7 })))
+        );
+        assert_eq!(
+            download_file_command("remove-file", 7),
+            Some(("ytdlp_download_remove_file", json!({ "id": 7 })))
+        );
+        assert_eq!(download_file_command("pause", 7), None);
+        assert_eq!(download_file_command("log", 0), None);
+        // Every file-action button carries an icon beside its label.
+        for action in [
+            "log",
+            "open",
+            "remove-file",
+            "retry-file",
+            "confirm",
+            "dismiss",
+        ] {
+            assert!(download_action_icon_path(action).is_some(), "{action}");
+        }
+        // Log replies: bare string or a log/text/output field; a
+        // false/null reply means the shell knows no such download.
+        assert_eq!(download_log_text(&json!("tail")), Some("tail".to_owned()));
+        assert_eq!(
+            download_log_text(&json!({ "log": "tail" })),
+            Some("tail".to_owned())
+        );
+        assert_eq!(download_log_text(&json!(true)), Some(String::new()));
+        assert_eq!(download_log_text(&json!(false)), None);
+        assert_eq!(download_log_text(&Value::Null), None);
     }
 
     #[test]

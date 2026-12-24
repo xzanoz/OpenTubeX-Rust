@@ -46,6 +46,11 @@ const MAX_ACTIVE: usize = 4;
 const MAX_QUEUED: usize = 50;
 /// The source keeps only the last stderr lines for the error text.
 const MAX_ERROR_LINES: usize = 5;
+/// Sanitized yt-dlp output lines kept per download for the log
+/// command; older lines are dropped, never stored unbounded.
+const MAX_LOG_LINES: usize = 200;
+/// One log line is cut to this many characters.
+const MAX_LOG_LINE_CHARS: usize = 500;
 
 /// Where yt-dlp gets signed-in cookies, as in
 /// `pushYtDlpPlaybackAuthenticationArguments`: a Netscape cookie
@@ -951,6 +956,167 @@ pub fn parse_finished_file(line: &str, line_token: &str) -> Option<String> {
     serde_json::from_str::<String>(field.trim()).ok()
 }
 
+/// One yt-dlp output line made safe for the log command: the
+/// sentinel token and finished-file path, the download folder and
+/// any other absolute path, credential values (`token=...`,
+/// `Bearer ...`), and long hex tokens are redacted, and the line
+/// is cut to `MAX_LOG_LINE_CHARS`. Pure, so tests cover it without
+/// a download.
+pub fn sanitize_log_line(line: &str, secrets: &[&str], download_dir: &Path) -> String {
+    if line.contains("__OPENTUBEX_FILE_") {
+        return "[download] finished file".to_string();
+    }
+    let mut text = line.to_string();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        text = text.replace(secret, "[redacted]");
+    }
+    let dir = download_dir.to_string_lossy();
+    if !dir.is_empty() {
+        // The folder and the file name under it both go: a log
+        // line names neither where downloads live nor their title.
+        while let Some(at) = text.find(dir.as_ref()) {
+            let tail = &text[at + dir.len()..];
+            let tail_len = if tail.starts_with(['/', '\\']) {
+                tail.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+                    .unwrap_or(tail.len())
+            } else {
+                0
+            };
+            text.replace_range(at..at + dir.len() + tail_len, "[downloads]");
+        }
+    }
+    let text = redact_credential_values(&text);
+    let text = redact_absolute_paths(&text);
+    let text = redact_long_hex(&text);
+    text.chars().take(MAX_LOG_LINE_CHARS).collect()
+}
+
+/// `token=...`, `sig: ...`, `Bearer ...` and friends lose their
+/// value; the key stays so the line still reads.
+fn redact_credential_values(text: &str) -> String {
+    const KEYS: &[&str] = &[
+        "access_token",
+        "refresh_token",
+        "token",
+        "signature",
+        "sig",
+        "auth",
+        "password",
+        "passwd",
+        "cookie",
+        "api_key",
+        "apikey",
+        "bearer",
+    ];
+    let lower = text.to_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        let matched = KEYS.iter().find(|key| {
+            lower[index..].starts_with(**key)
+                && (index == 0
+                    || !lower[..index]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'))
+        });
+        let Some(key) = matched else {
+            let ch = text[index..].chars().next().unwrap_or_default();
+            out.push(ch);
+            index += ch.len_utf8();
+            continue;
+        };
+        let after_key = index + key.len();
+        let rest = &text[after_key..];
+        let separator = if *key == "bearer" {
+            rest.len() - rest.trim_start_matches([' ', '\t']).len()
+        } else {
+            let trimmed = rest.trim_start_matches([' ', '\t']);
+            let skipped = rest.len() - trimmed.len();
+            match trimmed.strip_prefix(['=', ':']) {
+                Some(value) => {
+                    skipped + 1 + (value.len() - value.trim_start_matches([' ', '\t']).len())
+                }
+                None => 0,
+            }
+        };
+        if separator == 0 {
+            out.push_str(&text[index..after_key]);
+            index = after_key;
+            continue;
+        }
+        let value_start = after_key + separator;
+        let value_len = text[value_start..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';'))
+            .unwrap_or(text.len() - value_start);
+        out.push_str(&text[index..value_start]);
+        out.push_str("[redacted]");
+        index = value_start + value_len;
+    }
+    out
+}
+
+/// Absolute POSIX and Windows paths become `[path]`. A `/` only
+/// starts a path after a space, quote, `=`, `(` or `:` (never the
+/// `//` of a URL) and the run must hold another `/`, so plain
+/// words and URL paths survive.
+fn redact_absolute_paths(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let windows = chars[index].is_ascii_alphabetic()
+            && chars.get(index + 1) == Some(&':')
+            && matches!(chars.get(index + 2), Some('\\' | '/'));
+        let posix = chars[index] == '/'
+            && (index == 0
+                || matches!(chars[index - 1], ' ' | '\t' | '"' | '\'' | '=' | '(' | ':'))
+            && chars.get(index + 1).is_some_and(|c| *c != '/');
+        if windows || posix {
+            let mut end = index;
+            while end < chars.len()
+                && !chars[end].is_whitespace()
+                && !matches!(chars[end], '"' | '\'' | '<' | '>')
+            {
+                end += 1;
+            }
+            let run: String = chars[index..end].iter().collect();
+            if run.matches(['/', '\\']).count() >= 2 {
+                out.push_str("[path]");
+                index = end;
+                continue;
+            }
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+/// A run of 24+ hex characters is a token, not a video id (11
+/// characters) or a percent; it loses its value.
+fn redact_long_hex(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut run = String::new();
+    for ch in text.chars().chain(std::iter::once(' ')) {
+        if ch.is_ascii_hexdigit() {
+            run.push(ch);
+            continue;
+        }
+        if run.len() >= 24 {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(&run);
+        }
+        run.clear();
+        if ch != ' ' || out.len() < text.len() {
+            out.push(ch);
+        }
+    }
+    // The sentinel space above may add one trailing space.
+    out.trim_end_matches(' ').to_string()
+}
+
 /// The command that signals a download's process tree. POSIX
 /// downloads run in their own process group (see `spawn`), so the
 /// negative pid reaches the FFmpeg processes yt-dlp started; there
@@ -1020,6 +1186,11 @@ pub struct Job {
     speed: Mutex<Option<String>>,
     eta: Mutex<Option<String>>,
     destinations: Mutex<Vec<String>>,
+    /// Folder this job downloads into; open/remove only ever touch
+    /// files validated inside it.
+    download_dir: Mutex<PathBuf>,
+    /// Sanitized yt-dlp output, capped at `MAX_LOG_LINES`.
+    log: Mutex<Vec<String>>,
     error: Mutex<Option<String>>,
     /// One pid per running part; a playlist runs several processes.
     pids: Mutex<Vec<u32>>,
@@ -1047,6 +1218,8 @@ impl Job {
             speed: Mutex::new(None),
             eta: Mutex::new(None),
             destinations: Mutex::new(Vec::new()),
+            download_dir: Mutex::new(PathBuf::new()),
+            log: Mutex::new(Vec::new()),
             error: Mutex::new(None),
             pids: Mutex::new(Vec::new()),
             cancel: AtomicBool::new(false),
@@ -1084,6 +1257,24 @@ impl Job {
 
     fn is_finished(&self) -> bool {
         matches!(self.status().as_str(), "completed" | "failed" | "cancelled")
+    }
+
+    fn download_dir(&self) -> PathBuf {
+        self.download_dir
+            .lock()
+            .map(|dir| dir.clone())
+            .unwrap_or_default()
+    }
+
+    /// Keeps one already-sanitized log line, dropping the oldest
+    /// past the cap.
+    fn push_log(&self, line: String) {
+        if let Ok(mut log) = self.log.lock() {
+            log.push(line);
+            if log.len() > MAX_LOG_LINES {
+                log.drain(..log.len() - MAX_LOG_LINES);
+            }
+        }
     }
 
     pub fn snapshot(&self) -> Value {
@@ -1308,6 +1499,7 @@ fn run(
             job.set_status("failed");
         }
     }
+    job.push_log(format!("download {}", job.status()));
     notify(job.snapshot());
 }
 
@@ -1331,7 +1523,13 @@ fn run_part(
             if let Some(cookies) = &mut cookies {
                 cookies.release();
             }
-            return (false, vec![format!("could not start yt-dlp: {error}")]);
+            let message = format!("could not start yt-dlp: {error}");
+            job.push_log(sanitize_log_line(
+                &message,
+                &[line_token],
+                &job.download_dir(),
+            ));
+            return (false, vec![message]);
         }
     };
     if let Ok(mut slot) = job.pids.lock() {
@@ -1360,6 +1558,12 @@ fn run_part(
             Line::Stdout(text) => (text, true),
             Line::Stderr(text) => (text, false),
         };
+        // The log keeps what yt-dlp said, sanitized at capture so
+        // the sentinel token and file paths never reach storage;
+        // progress lines would only evict useful ones.
+        if !text.trim().is_empty() && parse_progress_line(&text).is_none() {
+            job.push_log(sanitize_log_line(&text, &[line_token], &job.download_dir()));
+        }
         // `--print` sentinels only count on stdout: extractor and
         // server text can reach stderr, as the source notes.
         if stdout {
@@ -1573,6 +1777,9 @@ fn start_in(
     let job = Arc::new(Job::new(
         registry.next_id.fetch_add(1, Ordering::Relaxed) + 1,
     ));
+    if let Ok(mut slot) = job.download_dir.lock() {
+        *slot = download_dir.to_path_buf();
+    }
     if let Ok(mut slot) = job.launch.lock() {
         *slot = Some(Launch {
             executable: executable.to_path_buf(),
@@ -1838,6 +2045,248 @@ fn move_in(registry: &Registry, id: u64, delta: i64) -> bool {
     true
 }
 
+/// The sanitized log of one download, oldest first, capped at
+/// `MAX_LOG_LINES` lines however large `limit` asks for. Lines
+/// were sanitized at capture and are sanitized again here, so no
+/// path or token can leak through this command.
+pub fn download_log(id: u64, limit: Option<usize>) -> Result<Value, String> {
+    download_log_in(registry(), id, limit)
+}
+
+fn download_log_in(registry: &Registry, id: u64, limit: Option<usize>) -> Result<Value, String> {
+    let job = find_job(registry, id).ok_or_else(|| "download-not-found".to_string())?;
+    let limit = limit.unwrap_or(MAX_LOG_LINES).min(MAX_LOG_LINES);
+    let dir = job.download_dir();
+    let lines: Vec<String> = job
+        .log
+        .lock()
+        .map(|log| {
+            log.iter()
+                .skip(log.len().saturating_sub(limit))
+                .map(|line| sanitize_log_line(line, &[], &dir))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(serde_json::json!({ "id": id, "lines": lines }))
+}
+
+/// A destination of a job, resolved and proven inside the job's
+/// download folder: both sides are canonicalized first, so `..`
+/// traversal and a symlink pointing out of the folder resolve
+/// outside and are refused, while a download folder that is
+/// itself a symlink still matches its real path. The file must
+/// exist and be a file.
+pub fn validated_download_file(download_dir: &Path, destination: &str) -> Result<PathBuf, String> {
+    if destination.trim().is_empty() || destination.chars().any(char::is_control) {
+        return Err("download-file-outside-folder".to_string());
+    }
+    let dir =
+        std::fs::canonicalize(download_dir).map_err(|_| "download-folder-missing".to_string())?;
+    let candidate = if Path::new(destination).is_absolute() {
+        PathBuf::from(destination)
+    } else {
+        download_dir.join(destination)
+    };
+    let file =
+        std::fs::canonicalize(&candidate).map_err(|_| "download-file-missing".to_string())?;
+    if file == dir || !file.starts_with(&dir) {
+        return Err("download-file-outside-folder".to_string());
+    }
+    if !file.is_file() {
+        return Err("download-file-not-file".to_string());
+    }
+    Ok(file)
+}
+
+/// Whether a destination that no longer exists still names a
+/// place inside the download folder: its parent resolves inside,
+/// so dropping the stale entry cannot be steered outside by
+/// traversal or a symlinked parent.
+fn missing_destination_inside(download_dir: &Path, destination: &str) -> bool {
+    if destination.trim().is_empty() || destination.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(dir) = std::fs::canonicalize(download_dir) else {
+        return false;
+    };
+    let candidate = if Path::new(destination).is_absolute() {
+        PathBuf::from(destination)
+    } else {
+        download_dir.join(destination)
+    };
+    if candidate.file_name().is_none() {
+        return false;
+    }
+    candidate
+        .parent()
+        .and_then(|parent| std::fs::canonicalize(parent).ok())
+        .is_some_and(|parent| parent.starts_with(&dir))
+}
+
+/// The path `open_download` would open for a finished job: the
+/// `index`-th destination file (the last one by default, as in
+/// the snapshot), or its containing folder with `folder`. A
+/// finished job with no file opens the download folder itself
+/// when `folder` is set. Split from spawning so tests can check
+/// the validation without opening anything.
+fn open_target_in(
+    registry: &Registry,
+    id: u64,
+    index: Option<usize>,
+    folder: bool,
+) -> Result<PathBuf, String> {
+    let job = find_job(registry, id).ok_or_else(|| "download-not-found".to_string())?;
+    if !job.is_finished() {
+        return Err("download-not-finished".to_string());
+    }
+    let destinations = job
+        .destinations
+        .lock()
+        .map(|destinations| destinations.clone())
+        .unwrap_or_default();
+    if destinations.is_empty() {
+        if folder {
+            return std::fs::canonicalize(job.download_dir())
+                .map_err(|_| "download-folder-missing".to_string());
+        }
+        return Err("download-has-no-file".to_string());
+    }
+    let index = index.unwrap_or(destinations.len() - 1);
+    let destination = destinations
+        .get(index)
+        .ok_or_else(|| "download-file-not-found".to_string())?;
+    let file = validated_download_file(&job.download_dir(), destination)?;
+    if folder {
+        file.parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "download-folder-missing".to_string())
+    } else {
+        Ok(file)
+    }
+}
+
+/// The OS opener for a file or folder, spawned directly with the
+/// path as one argument (never through a shell), like
+/// `signal_command`. `None` on mobile, where there is no opener
+/// to spawn.
+pub fn open_command(path: &Path) -> Option<(String, Vec<String>)> {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        return None;
+    }
+    let path = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let command = "explorer.exe";
+    #[cfg(target_os = "macos")]
+    let command = "open";
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let command = "xdg-open";
+    Some((command.to_string(), vec![path]))
+}
+
+/// Opens a finished download's file (default: its last file) or
+/// the folder holding it with the OS opener. Active and queued
+/// jobs, and any destination resolving outside the job's
+/// download folder, are refused.
+pub fn open_download(id: u64, index: Option<usize>, folder: bool) -> Result<bool, String> {
+    open_in(registry(), id, index, folder)
+}
+
+fn open_in(
+    registry: &Registry,
+    id: u64,
+    index: Option<usize>,
+    folder: bool,
+) -> Result<bool, String> {
+    let target = open_target_in(registry, id, index, folder)?;
+    let (command, args) = open_command(&target).ok_or_else(|| "open-not-supported".to_string())?;
+    // Detached: the opener hands the path to the desktop and
+    // exits on its own schedule (Explorer's exit code says
+    // nothing), so only a spawn failure is an error.
+    Command::new(command)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| true)
+        .map_err(|error| format!("could not open download: {}", error.kind()))
+}
+
+/// Removes one file of a finished download: only a destination
+/// of that job, validated inside its download folder, is
+/// deleted, and its entry leaves the destination list. When the
+/// last file goes, the job leaves the download list too. Active
+/// and queued jobs are refused, so a file yt-dlp is writing is
+/// never pulled away. A destination already missing from disk
+/// only drops its stale entry. Returns the removed file's name
+/// (never its path), how many files remain, and whether the job
+/// left the list.
+pub fn remove_download_file(id: u64, index: Option<usize>) -> Result<Value, String> {
+    remove_file_in(registry(), id, index)
+}
+
+fn remove_file_in(registry: &Registry, id: u64, index: Option<usize>) -> Result<Value, String> {
+    let job = find_job(registry, id).ok_or_else(|| "download-not-found".to_string())?;
+    if !job.is_finished() {
+        return Err("download-not-finished".to_string());
+    }
+    let dir = job.download_dir();
+    // The destinations lock is held across validation, deletion,
+    // and dropping the entry, so two removes cannot race one
+    // index into deleting the next file.
+    let (removed, already_missing, remaining) = {
+        let mut destinations = job
+            .destinations
+            .lock()
+            .map_err(|_| "download-not-found".to_string())?;
+        let index = index.unwrap_or(destinations.len().saturating_sub(1));
+        let destination = destinations
+            .get(index)
+            .cloned()
+            .ok_or_else(|| "download-file-not-found".to_string())?;
+        let (removed, already_missing) = match validated_download_file(&dir, &destination) {
+            Ok(file) => {
+                let name = file
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                std::fs::remove_file(&file)
+                    .map_err(|error| format!("could not remove download file: {}", error.kind()))?;
+                (name, false)
+            }
+            Err(error) if error == "download-file-missing" => {
+                if !missing_destination_inside(&dir, &destination) {
+                    return Err("download-file-outside-folder".to_string());
+                }
+                let name = Path::new(&destination)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (name, true)
+            }
+            Err(error) => return Err(error),
+        };
+        destinations.remove(index);
+        (removed, already_missing, destinations.len())
+    };
+    let job_removed = remaining == 0;
+    if job_removed {
+        if let Ok(mut jobs) = registry.jobs.lock() {
+            jobs.remove(&id);
+        }
+        if let Ok(mut order) = registry.order.lock() {
+            order.retain(|job_id| *job_id != id);
+        }
+    }
+    Ok(serde_json::json!({
+        "id": id,
+        "removed": removed,
+        "alreadyMissing": already_missing,
+        "remaining": remaining,
+        "jobRemoved": job_removed,
+    }))
+}
+
 /// Starts a yt-dlp download into the user's Downloads folder.
 /// `binary_source` is `managed` (the app-data `yt-dlp` folder) or
 /// `system` (the custom `executable` path, else `yt-dlp` on
@@ -1957,6 +2406,30 @@ pub fn ytdlp_download_resume(id: u64) -> bool {
 #[tauri::command]
 pub fn ytdlp_download_move(id: u64, delta: i64) -> bool {
     move_download(id, delta)
+}
+
+/// Sanitized yt-dlp log of one download, capped at 200 lines;
+/// no file path or token appears in it.
+#[tauri::command]
+pub fn ytdlp_download_log(id: u64, limit: Option<usize>) -> Result<Value, String> {
+    download_log(id, limit)
+}
+
+/// Opens a finished download's file (`index`, default its last
+/// file) or, with `folder`, the folder holding it. Destinations
+/// resolving outside the job's download folder are refused.
+#[tauri::command]
+pub fn ytdlp_download_open(id: u64, index: Option<usize>, folder: Option<bool>) -> Result<bool, String> {
+    open_download(id, index, folder.unwrap_or(false))
+}
+
+/// Deletes one file of a finished download (`index`, default
+/// its last file) and drops it from the list; the job leaves
+/// the download list when its last file is removed. Active and
+/// queued downloads are refused.
+#[tauri::command]
+pub fn ytdlp_download_remove_file(id: u64, index: Option<usize>) -> Result<Value, String> {
+    remove_download_file(id, index)
 }
 
 #[cfg(test)]
@@ -2966,5 +3439,322 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("queue is full"), "{error}");
         assert!(error.contains(&MAX_QUEUED.to_string()), "{error}");
+    }
+
+    #[test]
+    fn log_lines_never_leak_paths_or_tokens() {
+        let dir = Path::new("/home/user/Downloads");
+        let token = "0123456789abcdef0123456789abcdef";
+        for (line, forbidden) in [
+            (
+                format!("__OPENTUBEX_FILE_{token}__:\"/home/user/Downloads/title.mp4\""),
+                "title.mp4",
+            ),
+            (
+                "[download] Destination: /home/user/Downloads/title.mp4".to_string(),
+                "/home/user",
+            ),
+            (
+                "ERROR: unable to open /etc/shadow for reading".to_string(),
+                "/etc/shadow",
+            ),
+            (
+                "WARNING: cookies at C:\\Users\\user\\cookies.txt expired".to_string(),
+                "cookies.txt",
+            ),
+            (
+                format!("GET https://example.com/v?token={token}&x=1 failed"),
+                token,
+            ),
+            (format!("Authorization: Bearer {token}"), token),
+            (format!("session {token} rotated"), token),
+        ] {
+            let clean = sanitize_log_line(&line, &[token], dir);
+            assert!(!clean.contains(forbidden), "{line} -> {clean}");
+            assert!(!clean.contains(token), "{line} -> {clean}");
+        }
+        // Ordinary lines keep their meaning, video ids included.
+        assert_eq!(
+            sanitize_log_line("[download] 42.5% of dQw4w9WgXcQ", &[token], dir),
+            "[download] 42.5% of dQw4w9WgXcQ"
+        );
+        // One line is capped however long yt-dlp made it.
+        let long = "x".repeat(MAX_LOG_LINE_CHARS * 3);
+        assert_eq!(
+            sanitize_log_line(&long, &[], dir).chars().count(),
+            MAX_LOG_LINE_CHARS
+        );
+    }
+
+    /// A finished job in an isolated registry, downloading into
+    /// `dir` with the given destinations.
+    fn finished_job(
+        registry: &Registry,
+        id: u64,
+        status: &str,
+        dir: &Path,
+        destinations: &[String],
+    ) -> Arc<Job> {
+        let job = Arc::new(Job::new(id));
+        job.set_status(status);
+        *job.download_dir.lock().unwrap() = dir.to_path_buf();
+        *job.destinations.lock().unwrap() = destinations.to_vec();
+        registry.jobs.lock().unwrap().insert(id, Arc::clone(&job));
+        registry.order.lock().unwrap().push(id);
+        job
+    }
+
+    fn temp_downloads(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-{name}-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(dir.join("downloads/sub")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn download_log_is_capped_and_sanitized() {
+        let registry = Registry::new();
+        let job = finished_job(&registry, 1, "completed", Path::new("/dl"), &[]);
+        for index in 0..MAX_LOG_LINES + 50 {
+            job.push_log(format!("line {index}"));
+        }
+        let log = download_log_in(&registry, 1, Some(usize::MAX)).unwrap();
+        let lines = log["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), MAX_LOG_LINES);
+        assert_eq!(lines[0], "line 50");
+        let log = download_log_in(&registry, 1, Some(2)).unwrap();
+        assert_eq!(log["lines"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            download_log_in(&registry, 99, None).unwrap_err(),
+            "download-not-found"
+        );
+    }
+
+    #[test]
+    fn open_target_stays_inside_the_download_folder() {
+        let root = temp_downloads("open");
+        let downloads = root.join("downloads");
+        let file = downloads.join("sub/title.mp4");
+        std::fs::write(&file, "video").unwrap();
+        let outside = root.join("outside.mp4");
+        std::fs::write(&outside, "secret").unwrap();
+
+        let registry = Registry::new();
+        finished_job(
+            &registry,
+            1,
+            "completed",
+            &downloads,
+            &[file.to_string_lossy().into_owned()],
+        );
+        // File and its folder resolve inside the download folder.
+        assert_eq!(
+            open_target_in(&registry, 1, None, false).unwrap(),
+            std::fs::canonicalize(&file).unwrap()
+        );
+        assert_eq!(
+            open_target_in(&registry, 1, Some(0), true).unwrap(),
+            std::fs::canonicalize(downloads.join("sub")).unwrap()
+        );
+        assert_eq!(
+            open_target_in(&registry, 1, Some(9), false).unwrap_err(),
+            "download-file-not-found"
+        );
+
+        // Traversal and an outside absolute path are refused.
+        for destination in [
+            "../outside.mp4".to_string(),
+            outside.to_string_lossy().into_owned(),
+            "sub/../../outside.mp4".to_string(),
+        ] {
+            finished_job(&registry, 2, "completed", &downloads, &[destination]);
+            assert_eq!(
+                open_target_in(&registry, 2, None, false).unwrap_err(),
+                "download-file-outside-folder"
+            );
+        }
+
+        // Active and queued jobs never open, even with a file.
+        for status in ["downloading", "queued", "paused", "processing"] {
+            finished_job(
+                &registry,
+                3,
+                status,
+                &downloads,
+                &[file.to_string_lossy().into_owned()],
+            );
+            assert_eq!(
+                open_target_in(&registry, 3, None, false).unwrap_err(),
+                "download-not-finished",
+                "{status}"
+            );
+        }
+
+        // No file yet: the folder opens, the file does not.
+        finished_job(&registry, 4, "failed", &downloads, &[]);
+        assert_eq!(
+            open_target_in(&registry, 4, None, true).unwrap(),
+            std::fs::canonicalize(&downloads).unwrap()
+        );
+        assert_eq!(
+            open_target_in(&registry, 4, None, false).unwrap_err(),
+            "download-has-no-file"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_and_remove_refuse_symlinks_out_of_the_folder() {
+        let root = temp_downloads("symlink");
+        let downloads = root.join("downloads");
+        let outside = root.join("outside.mp4");
+        std::fs::write(&outside, "secret").unwrap();
+        let link = downloads.join("link.mp4");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let registry = Registry::new();
+        finished_job(
+            &registry,
+            1,
+            "completed",
+            &downloads,
+            &[link.to_string_lossy().into_owned()],
+        );
+        assert_eq!(
+            open_target_in(&registry, 1, None, false).unwrap_err(),
+            "download-file-outside-folder"
+        );
+        assert_eq!(
+            remove_file_in(&registry, 1, None).unwrap_err(),
+            "download-file-outside-folder"
+        );
+        // The outside file and the entry both survive.
+        assert!(outside.exists());
+        assert_eq!(
+            find_job(&registry, 1)
+                .unwrap()
+                .destinations
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_file_deletes_only_that_jobs_file_and_entry() {
+        let root = temp_downloads("remove");
+        let downloads = root.join("downloads");
+        let first = downloads.join("first.mp4");
+        let second = downloads.join("sub/second.mp4");
+        std::fs::write(&first, "one").unwrap();
+        std::fs::write(&second, "two").unwrap();
+        let other = downloads.join("other.mp4");
+        std::fs::write(&other, "keep").unwrap();
+
+        let registry = Registry::new();
+        finished_job(
+            &registry,
+            1,
+            "completed",
+            &downloads,
+            &[
+                first.to_string_lossy().into_owned(),
+                second.to_string_lossy().into_owned(),
+            ],
+        );
+
+        // Removing the first file leaves the second and the job.
+        let removed = remove_file_in(&registry, 1, Some(0)).unwrap();
+        assert_eq!(removed["removed"], "first.mp4");
+        assert_eq!(removed["remaining"], 1);
+        assert_eq!(removed["jobRemoved"], false);
+        assert!(!first.exists());
+        assert!(second.exists());
+        assert!(other.exists());
+
+        // Removing the last file removes the job from the list.
+        let removed = remove_file_in(&registry, 1, None).unwrap();
+        assert_eq!(removed["removed"], "second.mp4");
+        assert_eq!(removed["jobRemoved"], true);
+        assert!(!second.exists());
+        assert!(other.exists());
+        assert!(find_job(&registry, 1).is_none());
+        assert!(registry.order.lock().unwrap().is_empty());
+        assert_eq!(
+            remove_file_in(&registry, 1, None).unwrap_err(),
+            "download-not-found"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_file_refuses_active_and_queued_jobs() {
+        let root = temp_downloads("remove-active");
+        let downloads = root.join("downloads");
+        let file = downloads.join("title.mp4");
+        std::fs::write(&file, "video").unwrap();
+
+        let registry = Registry::new();
+        for (id, status) in [(1, "downloading"), (2, "queued"), (3, "paused")] {
+            finished_job(
+                &registry,
+                id,
+                status,
+                &downloads,
+                &[file.to_string_lossy().into_owned()],
+            );
+            assert_eq!(
+                remove_file_in(&registry, id, None).unwrap_err(),
+                "download-not-finished",
+                "{status}"
+            );
+            assert!(file.exists(), "{status}");
+        }
+
+        // A finished job whose file already vanished only drops
+        // the stale entry; one pointing outside is refused.
+        finished_job(
+            &registry,
+            4,
+            "failed",
+            &downloads,
+            &["gone.mp4".to_string()],
+        );
+        let removed = remove_file_in(&registry, 4, None).unwrap();
+        assert_eq!(removed["alreadyMissing"], true);
+        assert_eq!(removed["jobRemoved"], true);
+        finished_job(
+            &registry,
+            5,
+            "failed",
+            &downloads,
+            &["../gone.mp4".to_string()],
+        );
+        assert_eq!(
+            remove_file_in(&registry, 5, None).unwrap_err(),
+            "download-file-outside-folder"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_command_is_the_os_opener_with_one_path_argument() {
+        let Some((command, args)) = open_command(Path::new("/dl/a b.mp4")) else {
+            // Mobile has no opener to spawn.
+            return;
+        };
+        #[cfg(windows)]
+        assert_eq!(command, "explorer.exe");
+        #[cfg(target_os = "macos")]
+        assert_eq!(command, "open");
+        #[cfg(not(any(windows, target_os = "macos")))]
+        assert_eq!(command, "xdg-open");
+        assert_eq!(args, ["/dl/a b.mp4"]);
     }
 }

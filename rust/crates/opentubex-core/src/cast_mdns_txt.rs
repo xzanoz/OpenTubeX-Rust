@@ -1,15 +1,15 @@
 //! Pure Google Cast mDNS TXT parsing, mirroring `googleCastDevice` in
 //! `_scripts/go/cast-sender/main.go` (the Electron shell's discovery
-//! helper) and the inline copy in the Tauri shell's
-//! `shell/src/native_media.rs` (`cast_device`).
+//! helper). This is the one parser: the Tauri shell's
+//! `shell/src/native_media.rs` (`cast_device`) hands it the raw TXT
+//! rdata instead of keeping an inline copy.
 //!
 //! Caller boundary: browsing `_googlecast._tcp` / `_fcast._tcp`,
 //! assembling PTR/SRV/TXT records, the sender address, port and
 //! 256-character id/name caps, and any cast session stay with the
 //! caller. This module only turns one TXT record's rdata into the
-//! device fields, or refuses it. It does not make casting work: the
-//! web app still reports Google Cast/FCast as unavailable in this
-//! shell, and nothing here is wired to a socket.
+//! device fields, or refuses it; by itself it discovers nothing and
+//! makes no claim that casting works from any UI.
 
 /// The TXT fields a usable Google Cast receiver must send.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,10 +24,10 @@ pub struct GoogleCastTxt {
 
 /// Splits TXT rdata (length-prefixed character-strings, RFC 6763)
 /// into `key=value` fields in wire order. A truncated final string
-/// ends the parse and keeps the fields before it, as the shell does;
-/// strings without `=` or valid UTF-8 are skipped, as the Go helper
-/// and the shell skip them. Duplicate keys are kept; lookups take
-/// the last one, matching their map inserts.
+/// ends the parse and keeps the fields before it; strings without
+/// `=` or valid UTF-8 are skipped, as the Go helper skips them.
+/// Duplicate keys are kept; lookups take the last one, matching its
+/// map inserts.
 pub fn parse_txt_fields(rdata: &[u8]) -> Vec<(String, String)> {
     let mut fields = Vec::new();
     let mut at = 0;

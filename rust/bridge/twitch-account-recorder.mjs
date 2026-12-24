@@ -6,7 +6,14 @@
 // It never touches the network and never talks to Twitch. The
 // desktop session hands it a snapshot (fixture offline, live
 // capture in a real session) and it reduces that snapshot to a
-// verdict report:
+// verdict report. In a real session the snapshot is the
+// skeleton twitch-account-desktop-console.js prints at finish()
+// (state-derived statuses, identity ids as empty placeholders a
+// human fills from the screen; the console JSON wrapping that
+// skeleton as recorderSnapshot is accepted too), and the
+// session runs this recorder over it when the app exits. Empty
+// placeholders are not evidence: the verdict stays
+// manual-pending until a human fills them.
 //
 //   node rust/bridge/twitch-account-recorder.mjs <snapshot.json>
 //   node rust/bridge/twitch-account-recorder.mjs -   (stdin)
@@ -145,7 +152,17 @@ function verdict (section, { listKeys, idKeys, successStatuses }) {
     return { ...base, ok: false, reason: 'status is not a success status' }
   }
   if (ids.length === 0) {
-    return { ...base, ok: false, reason: 'no item with an id' }
+    // An empty-string id is the console skeleton's placeholder:
+    // name it, so manual-pending reads as "a human has not
+    // filled this in yet", not as a failed attempt.
+    const placeholder = itemsOf(section, listKeys).some((item) =>
+      isObject(item) && idKeys.some((key) => item[key] === ''))
+    return {
+      ...base, ok: false,
+      reason: placeholder
+        ? 'identity placeholder empty'
+        : 'no item with an id'
+    }
   }
   return { ...base, ok: true, reason: null }
 }
@@ -173,7 +190,9 @@ function signInVerdict (section) {
       : status === null || !SIGN_IN_SUCCESS.includes(status)
         ? 'status is not a success status'
         : id === null
-          ? 'no signed-in user id'
+          ? (user.id === '' || section.userId === ''
+              ? 'identity placeholder empty'
+              : 'no signed-in user id')
           : null
   return {
     ok: reason === null,
@@ -191,7 +210,12 @@ function signInVerdict (section) {
 }
 
 export function recordTwitchAccountEvidence (snapshot) {
-  const input = isObject(snapshot) ? snapshot : {}
+  // The console JSON wraps the skeleton as recorderSnapshot;
+  // only the skeleton is evidence, the wrapper's state log (and
+  // any field in it) is not read.
+  const input = isObject(snapshot?.recorderSnapshot)
+    ? snapshot.recorderSnapshot
+    : isObject(snapshot) ? snapshot : {}
   const sections = {
     signIn: signInVerdict(
       sectionOf(input, ['signIn', 'sign_in', 'deviceCodeSignIn'])),

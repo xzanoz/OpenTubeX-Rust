@@ -255,3 +255,47 @@ test('CLI records a snapshot file and stdin; bad input exits 2', () => {
   assert.ok(!notJson.stderr.includes('planted-access-token'))
   assert.ok(!notJson.stdout.includes('planted-access-token'))
 })
+
+test('console skeleton placeholders stay manual-pending until filled', () => {
+  // Exactly what the console finish() prints: live, success
+  // statuses from state, identity ids empty, no secret fields.
+  const skeleton = {
+    live: true,
+    capturedAt: '2026-12-24T06:00:00Z',
+    signIn: { method: 'device-code', status: 'signed-in', user: { id: '' } },
+    chat: { status: 'sent', messages: [{ id: '' }] },
+    redeem: { status: 'redeemed', redemptions: [{ id: '' }] },
+    follow: { status: 'following', follows: [{ id: '' }] }
+  }
+  const report = recordTwitchAccountEvidence(skeleton)
+  assert.deepEqual(
+    [report.passed, report.verdict, report.evidenceTier, report.secretsDropped],
+    [false, 'manual-pending', 'live-incomplete', 0])
+  for (const section of Object.values(report.sections)) {
+    assert.deepEqual([section.ok, section.items, section.reason],
+      [false, 0, 'identity placeholder empty'])
+  }
+
+  // The console JSON wrapping the skeleton records the same,
+  // and nothing in the wrapper (state log, planted fields) is
+  // read as evidence or echoed.
+  const wrapped = recordTwitchAccountEvidence({
+    kind: 'opentubex-twitch-account-desktop-session',
+    tokenRecorded: false,
+    accessToken: 'planted-wrapper-token',
+    events: [{ signedIn: true }],
+    recorderSnapshot: skeleton
+  })
+  assert.deepEqual([wrapped.passed, wrapped.verdict, wrapped.secretsDropped],
+    [false, 'manual-pending', 0])
+  assert.ok(!JSON.stringify(wrapped).includes('planted-wrapper-token'))
+
+  // A human filling the placeholders from the screen is the
+  // only step left; then the same skeleton passes.
+  const filled = structuredClone(skeleton)
+  filled.signIn.user.id = '123'
+  filled.chat.messages[0].id = 'msg-1'
+  filled.redeem.redemptions[0].id = 'red-1'
+  filled.follow.follows[0].id = '456'
+  assert.equal(recordTwitchAccountEvidence(filled).passed, true)
+})
