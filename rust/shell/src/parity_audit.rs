@@ -1627,16 +1627,15 @@ mod tests {
             .map(|gap| gap.1)
             .collect();
         assert_eq!(p0, ["Innertube and SABR data path"]);
-        for needle in ["sabrUmpRequest"] {
-            let gap = NEXT_GAPS
-                .iter()
-                .find(|gap| gap.0 == "P0" && gap.2.contains(needle))
-                .unwrap_or_else(|| panic!("{needle} P0 listed"));
-            assert!(
-                gap.2.contains("no"),
-                "{needle} P0 evidence must name what is missing"
-            );
-        }
+        let needle = "sabrUmpRequest";
+        let gap = NEXT_GAPS
+            .iter()
+            .find(|gap| gap.0 == "P0" && gap.2.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} P0 listed"));
+        assert!(
+            gap.2.contains("no"),
+            "{needle} P0 evidence must name what is missing"
+        );
         // External, Innertube, and mobile are partial, never
         // wired, until the P0 inputs and device proof land.
         for area in [
