@@ -552,7 +552,7 @@ test('fullwidth, entity, and hash secrets never reach the report', () => {
   assert.ok(json.includes('hashtag: keepme'), json)
 })
 
-test('homoglyph, separator-split, and glued secrets never reach the report', () => {
+test('homoglyph, presentation, separator-split, and glued secrets never reach the report', () => {
   const run = runSnippet()
   Object.assign(run.scene, {
     chat: true,
@@ -564,7 +564,12 @@ test('homoglyph, separator-split, and glued secrets never reach the report', () 
       'token_planted-c token ( planted-d ) ' +
       'token . planted-3 token&sol;planted-e ' +
       '%25252574oken=planted-f %EF%BD%94oken=planted-g ' +
-      'client+id=planted-h hashtag: keepme saltwater=keepme ' +
+      'client+id=planted-h ' +
+      '\u1d1b\u1d0f\u1d0b\u1d07\u0274=planted-smallcaps ' +
+      '\u{1f143}\u{1f13e}\u{1f13a}\u{1f134}\u{1f13d}=planted-squared ' +
+      '\u{1f163}\u{1f15e}\u{1f15a}\u{1f154}\u{1f15d}=planted-negcircled ' +
+      '\u{1f1f9}\u{1f1f4}\u{1f1f0}\u{1f1ea}\u{1f1f3}=planted-regional ' +
+      'hashtag: keepme saltwater=keepme ' +
       'author=keepme'
   })
   run.tick()

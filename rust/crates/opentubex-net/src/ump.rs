@@ -139,7 +139,8 @@ pub struct UmpHostRequest {
     /// edge, with no media segment needed to answer it. The named
     /// format is the audio format, as the bridge forwards it.
     pub is_live_head: bool,
-    /// `audio`, `video`, or `live` (the segment URI's stream kind).
+    /// `audio`, `video`, `text` (live captions), or `live` (the
+    /// segment URI's stream kind).
     pub stream_kind: Option<String>,
     pub sequence_number: Option<i32>,
     pub start_time_ms: Option<i64>,
@@ -227,12 +228,12 @@ impl UmpHostRequest {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
                 || request.get("streamKind").and_then(Value::as_str) == Some("live"),
-            // Only the three kinds the manifest URIs carry; any
-            // other bridge string is dropped, not stored or echoed.
+            // Only the kinds the manifest URIs carry; any other
+            // bridge string is dropped, not stored or echoed.
             stream_kind: request
                 .get("streamKind")
                 .and_then(Value::as_str)
-                .filter(|kind| matches!(*kind, "audio" | "video" | "live"))
+                .filter(|kind| matches!(*kind, "audio" | "video" | "text" | "live"))
                 .map(str::to_owned),
             // Timeline numbers outside the shapes the manifest
             // carries are dropped like an unknown stream kind: a
@@ -278,6 +279,12 @@ impl UmpHostRequest {
         // A live-head ask names the audio format (the bridge
         // forwards it as an audio request naming the video format).
         self.is_live_head || self.stream_kind.as_deref() == Some("audio")
+    }
+
+    fn is_text(&self) -> bool {
+        // A live-caption ask names the caption format; it is
+        // neither side of the audio/video pair.
+        !self.is_live_head && self.stream_kind.as_deref() == Some("text")
     }
 
     fn wanted(&self) -> WantedSegment {
@@ -639,23 +646,39 @@ impl UmpHost {
         self.reload_ump.clear();
     }
 
-    /// The audio/video pair one request names to the server: the
-    /// wanted format fills its own side, the host's selected pair
-    /// (or the audio-only fake video) fills the other.
-    fn pair(&self, request: &UmpHostRequest) -> Result<(FormatId, Option<FormatId>), Error> {
+    /// The formats one request names to the server: the wanted
+    /// format fills its own side (audio, video, or caption for a
+    /// live-caption `text` ask), the host's selected formats (or
+    /// the audio-only fake video) fill the rest.
+    fn pair(
+        &self,
+        request: &UmpHostRequest,
+    ) -> Result<(FormatId, Option<FormatId>, Option<FormatId>), Error> {
         if request.is_audio() {
             let video = request
                 .video_format
                 .clone()
                 .or_else(|| self.video_format.clone());
-            Ok((request.format.clone(), video))
+            Ok((request.format.clone(), video, self.caption_format.clone()))
         } else {
             let audio = self.audio_format.clone().ok_or_else(|| {
                 Error::Protocol(
                     "UMP host has no selected audio format to pair with the video request".into(),
                 )
             })?;
-            Ok((audio, Some(request.format.clone())))
+            if request.is_text() {
+                let video = request
+                    .video_format
+                    .clone()
+                    .or_else(|| self.video_format.clone());
+                Ok((audio, video, Some(request.format.clone())))
+            } else {
+                Ok((
+                    audio,
+                    Some(request.format.clone()),
+                    self.caption_format.clone(),
+                ))
+            }
         }
     }
 
@@ -729,7 +752,7 @@ impl UmpHost {
                 ));
             }
         }
-        let (audio_format, video_format) = self.pair(request)?;
+        let (audio_format, video_format, caption_format) = self.pair(request)?;
         // Every format this request names must carry a real itag:
         // itag 0 is the unset default, and a negative one names
         // nothing the server can answer (hand-built requests and
@@ -737,8 +760,7 @@ impl UmpHost {
         // Judged before the session starts or `rn` is consumed.
         if audio_format.itag <= 0
             || video_format.as_ref().is_some_and(|format| format.itag <= 0)
-            || self
-                .caption_format
+            || caption_format
                 .as_ref()
                 .is_some_and(|format| format.itag <= 0)
         {
@@ -768,18 +790,25 @@ impl UmpHost {
             if let Some(video) = &video_format {
                 initialization_format_ids.push(video.clone());
             }
-            if let Some(caption) = &self.caption_format {
+            if let Some(caption) = &caption_format {
                 initialization_format_ids.push(caption.clone());
             }
-            // Only the wanted segment is asked for: the other kind
-            // is reported fully buffered (the harness shape; the
-            // player-buffer-accurate ranges are the caller's).
-            let other = if request.is_audio() {
-                video_format.clone()
+            // Only the wanted segment is asked for: the other
+            // kinds are reported fully buffered (the harness
+            // shape; the player-buffer-accurate ranges are the
+            // caller's). A caption ask buffers both media kinds.
+            let others: Vec<FormatId> = if request.is_text() {
+                let mut others = vec![audio_format.clone()];
+                if let Some(video) = &video_format {
+                    others.push(video.clone());
+                }
+                others
+            } else if request.is_audio() {
+                video_format.iter().cloned().collect()
             } else {
-                Some(audio_format.clone())
+                vec![audio_format.clone()]
             };
-            if let Some(other) = other {
+            for other in others {
                 buffered_ranges.push(BufferedRange::full(other));
             }
         }
@@ -789,7 +818,7 @@ impl UmpHost {
             request_number,
             audio_format,
             video_format,
-            caption_format: self.caption_format.clone(),
+            caption_format: caption_format.clone(),
             initialization_format_ids,
             buffered_ranges,
             // Hand-built requests get the same timeline bounds
@@ -811,7 +840,7 @@ impl UmpHost {
             playback_rate: self
                 .playback_rate
                 .filter(|rate| rate.is_finite() && *rate > 0.0),
-            enabled_track_types_bitfield: if self.caption_format.is_some() {
+            enabled_track_types_bitfield: if caption_format.is_some() {
                 7
             } else if request.is_audio() {
                 1
@@ -1813,6 +1842,48 @@ mod tests {
         assert_eq!(segment.enabled_track_types_bitfield, 1);
         assert!(segment.drc_enabled);
         assert_eq!(segment.buffered_ranges[0].format_id.itag, 137);
+    }
+
+    #[test]
+    fn text_request_names_the_caption_format_not_the_video() {
+        // Live captions ride a `text` segment URI (the bridge's
+        // live-caption stream, as the plain-web transport reads
+        // it): the wanted format is the selected caption, the
+        // host's audio/video pair stays selected, and both media
+        // kinds are reported fully buffered so only the caption
+        // segment is sent.
+        let mut json = bridge_request();
+        json["streamKind"] = json!("text");
+        json["format"] = json!({ "itag": 386, "lastModified": "1700000000000", "xtags": "" });
+        json["formatId"] = json!("386-1700000000000-");
+        json["uri"] = json!("sabr0:text?formatId=386-1700000000000-&sq=1&startTimeMs=0");
+        let request = UmpHostRequest::from_bridge_json(&json).unwrap();
+        assert_eq!(request.stream_kind.as_deref(), Some("text"));
+        let segment = host().segment_request(&request).unwrap();
+        assert_eq!(segment.audio_format.itag, 140);
+        assert_eq!(segment.video_format.as_ref().unwrap().itag, 248);
+        assert_eq!(segment.caption_format.as_ref().unwrap().itag, 386);
+        assert_eq!(segment.enabled_track_types_bitfield, 7);
+        let buffered: Vec<i32> = segment
+            .buffered_ranges
+            .iter()
+            .map(|range| range.format_id.itag)
+            .collect();
+        assert_eq!(buffered, vec![140, 248]);
+        let initialized: Vec<i32> = segment
+            .initialization_format_ids
+            .iter()
+            .map(|format| format.itag)
+            .collect();
+        assert_eq!(initialized, vec![140, 248, 386]);
+
+        // An audio-only stream names its fake video in the caption
+        // URI too; it pairs in place of a selected video.
+        json["videoFormatId"] = json!("137-1700000000000-");
+        let request = UmpHostRequest::from_bridge_json(&json).unwrap();
+        let segment = host().segment_request(&request).unwrap();
+        assert_eq!(segment.video_format.unwrap().itag, 137);
+        assert_eq!(segment.caption_format.unwrap().itag, 386);
     }
 
     #[test]

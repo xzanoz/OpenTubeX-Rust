@@ -6,9 +6,9 @@ be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
 first ported module; the application still runs the existing JavaScript/Vue
 code unchanged.
 
-## Status snapshot (2026-12-25, HEAD `8b1a893b`)
+## Status snapshot (2026-12-25, HEAD `0cdba097`)
 
-This is a phase report, not "full Rust done". As of HEAD `8b1a893b`
+This is a phase report, not "full Rust done". As of HEAD `0cdba097`
 (2026-12-25): logic and wiring keep moving, but no P0 below is closed.
 YouTube stays in front, the external platforms sit behind the one
 "Platform lain" menu, and watching needs no account. yt.nazuaf.com
@@ -614,6 +614,26 @@ and all five P0s below stay open; no P0 status rises.
 Local counts for this batch: web 478, net 205, bridge
 265/265.
 
+The batch after `0cdba097` is P0 hardening in code and
+harness only: mint carried inputs (context, attestation
+data, ytConfig) size-capped plain objects in the bridge,
+SABR live-caption `text` requests naming the caption
+format in net, gate iframe-srcdoc documents counted,
+recorder presentation-letter labels (small caps, squared,
+circled, regional) folded before redaction and veto,
+recipient pairing poll cancelling and clearing a changed
+session, downloads pause reporting signal failure
+honestly, cast receiver connects refusing non-LAN
+devices before any socket, and CI running the Android
+APK packaging tests on every PR. No live mint, SABR,
+phone, device, pairing, cast, downloads, or external
+desktop run is recorded for it, watching still needs no
+account, YouTube stays in front with the external
+platforms behind the one "Platform lain" menu,
+yt.nazuaf.com has not been switched, and all five P0s
+below stay open; no P0 status rises. Local counts:
+web 478, net 206, bridge 268/268.
+
 - **Pure logic (phase 2): ported in code, not the shipped
   renderer.** Every `src/` JavaScript, Vue, CSS, and SCSS file has a Rust module in `opentubex-core`: 1,908 modules,
   10,402 tests. Module-for-module presence is not parity proof, and
@@ -740,7 +760,7 @@ Local counts for this batch: web 478, net 205, bridge
 
 ### Remaining gates
 
-Open P0s at HEAD `8b1a893b`, in impact order; all five stay open, none is closed:
+Open P0s at HEAD `0cdba097`, in impact order; all five stay open, none is closed:
 
 External trending live check (once, anonymous, 24 Dec 2026,
 `rust/bridge/external-trending-live.mjs`): Odysee, Dailymotion,
@@ -972,7 +992,7 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    run and no live Twitch account run is recorded, so this
    P0 stays open.
 
-Next code gaps, largest first (label refresh at `8b1a893b`;
+Next code gaps, largest first (label refresh at `0cdba097`;
 code gaps, separate from the live evidence each P0 waits on):
 
 1. Plain web has a UMP fetch transport and, since this

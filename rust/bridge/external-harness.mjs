@@ -239,9 +239,10 @@ const foldLeetReversed = (value) => value
 // (tok&#101;n, tok%65n, token&#32;, access_token%3D): normalize
 // all before any pattern runs, as the recorder's claim
 // scan already does. A Cyrillic or Greek homoglyph, or a
-// small-cap letter, names the same label too (a Greek
-// omicron inside token, a Cyrillic a inside password or
-// status): fold those lookalikes to the Latin letter they
+// small-cap, squared, or regional-indicator letter, names
+// the same label too (a Greek omicron inside token, a
+// Cyrillic a inside password or status): fold those
+// lookalikes to the Latin letter they
 // pose as, by code point so the map itself cannot be
 // mistyped. Format characters (zero-width, bidi
 // marks and isolates), variation selectors, and combining
@@ -267,7 +268,12 @@ const CONFUSABLES = new Map([
     0x29c, 0x26a, 0x1d0a, 0x1d0b, 0x29f, 0x1d0d, 0x274, 0x1d0f,
     0x1d18, 0x280, 0xa731, 0x1d1b, 0x1d1c, 0x1d20, 0x1d21, 0x28f,
     0x1d22].map((point, i) =>
-    [String.fromCodePoint(point), 'abcdefghijklmnoprstuvwyz'[i]])
+    [String.fromCodePoint(point), 'abcdefghijklmnoprstuvwyz'[i]]),
+  // Squared, negative circled/squared, and regional-
+  // indicator capitals, which NFKC leaves as they are.
+  ...[0x1f130, 0x1f150, 0x1f170, 0x1f1e6].flatMap((start) =>
+    [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map((letter, i) =>
+      [String.fromCodePoint(start + i), letter]))
 ])
 const normalizeFreeText = (value) => {
   // Decompose first, or NFKC composes a combining mark
@@ -282,7 +288,7 @@ const normalizeFreeText = (value) => {
         (point >= 32 && point <= 126)
         ? String.fromCharCode(point) : entity
     })
-    .replace(/[^\x00-\x7f]/g, (ch) => CONFUSABLES.get(ch) ?? ch)
+    .replace(/[^\x00-\x7f]/gu, (ch) => CONFUSABLES.get(ch) ?? ch)
   // Twice, so a double-encoded separator (%253D) or letter
   // (tok%2565n) also lands. Any printable ASCII, not only
   // the separator: a percent-encoded letter inside the

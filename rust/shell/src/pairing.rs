@@ -2717,12 +2717,13 @@ fn pairing_action_with<T: PairingTransport>(
 
 /// The `pairing_status` command body, generic over the
 /// transport so tests drive it against a fake. A waiting
-/// poll, or one that fails before the session is consumed,
-/// restores the flow for the next poll; a completed
-/// pairing, an expired invite, a session that no longer
-/// matches the invite, and any failure after a successful
-/// consume clear it, because the spent session must not
-/// be consumed again under a swapped payload.
+/// poll, or one that fails transiently before the session
+/// is consumed, restores the flow for the next poll; a
+/// completed pairing, an expired invite, a session that
+/// no longer matches the invite or the recipient flow,
+/// and any failure after a successful consume clear it,
+/// because the spent or changed session must not be
+/// consumed under a swapped payload or approval.
 fn pairing_status_with<T: PairingTransport>(
     state: &PairingFlowState,
     make_transport: impl FnMut(&str) -> T,
@@ -2752,6 +2753,20 @@ fn pairing_status_at<T: PairingTransport>(
     // again and pair under a payload swapped in after the
     // first one failed to open or verify.
     let mut consumed = false;
+    // Set when the session record itself no longer matches
+    // this flow (claimed by another account, changed, or
+    // approved with no claiming account): that refusal is
+    // terminal too, as the source releases the receiver on
+    // it and the inviter poll cancels and clears on its
+    // changed session. Restoring the flow would keep the
+    // private key and recipient token alive past the
+    // refusal the user was shown, and a record swapped
+    // back to a matching approval could then complete the
+    // pairing on a later poll without a fresh user action.
+    // A transport or status failure sets neither flag: it
+    // may never have reached the server, so the flow waits
+    // for the next poll.
+    let mut changed = false;
     let outcome = (|| {
         let mut client =
             PairingClient::with_transport(&flow.origin, None, make_transport(&flow.origin))
@@ -2768,6 +2783,7 @@ fn pairing_status_at<T: PairingTransport>(
             (session.account_id.as_deref(), flow.account_id.as_deref())
         {
             if claimed != expected {
+                changed = true;
                 return Err("The pairing request changed on the sync server.".to_owned());
             }
         }
@@ -2780,14 +2796,15 @@ fn pairing_status_at<T: PairingTransport>(
                 session.matches_unclaimed_request(&flow.request, session.approved, now)
             }
             Some(account_id) => {
-                let bound =
-                    bind_pairing_request_to_account(flow.request.clone(), account_id.clone())
-                        .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
-                session.matches_bound_request(&bound, session.approved, now)
+                bind_pairing_request_to_account(flow.request.clone(), account_id.clone())
+                    .is_some_and(|bound| {
+                        session.matches_bound_request(&bound, session.approved, now)
+                    })
             }
             None => false,
         };
         if !matches {
+            changed = true;
             return Err("The pairing request changed on the sync server.".to_owned());
         }
         if !session.approved {
@@ -2795,11 +2812,15 @@ fn pairing_status_at<T: PairingTransport>(
         }
         // Approved without a claiming account is not a
         // shape the source produces; never consume it.
-        let bound = bound_account
-            .and_then(|account_id| {
-                bind_pairing_request_to_account(flow.request.clone(), account_id)
-            })
-            .ok_or_else(|| "The pairing request changed on the sync server.".to_owned())?;
+        let bound = match bound_account.and_then(|account_id| {
+            bind_pairing_request_to_account(flow.request.clone(), account_id)
+        }) {
+            Some(bound) => bound,
+            None => {
+                changed = true;
+                return Err("The pairing request changed on the sync server.".to_owned());
+            }
+        };
         let consumed_transfer = match client
             .consume_session(&flow.recipient.session_id, &flow.recipient.recipient_token)
         {
@@ -2916,19 +2937,34 @@ fn pairing_status_at<T: PairingTransport>(
             Ok(value)
         }
         Err(error) => {
-            // Before the consume, a failed poll is
-            // transient and the flow waits for the next
-            // one. After it, the session is spent: keeping
-            // the flow would let a later poll consume it
-            // again, so a server (or approver) that swaps
-            // the payload after a decrypt, comparison-code,
-            // or privacy-key failure could still complete
-            // this pairing without a fresh user action.
-            state.finish(if consumed {
-                None
+            // Before the consume, a transient failed poll
+            // waits for the next one. After it, the session
+            // is spent: keeping the flow would let a later
+            // poll consume it again, so a server (or
+            // approver) that swaps the payload after a
+            // decrypt, comparison-code, or privacy-key
+            // failure could still complete this pairing
+            // without a fresh user action. A changed
+            // session record is terminal the same way, and
+            // is also cancelled with the server
+            // best-effort (the inviter poll's changed
+            // session, the source `closeReceiver`), so the
+            // session the user was just refused cannot
+            // still be approved under the other account.
+            if changed && !consumed {
+                cancel_replaced(
+                    Some(PairingFlow::Recipient(flow)),
+                    None,
+                    &mut make_transport,
+                );
+                state.finish(None);
             } else {
-                Some(PairingFlow::Recipient(flow))
-            });
+                state.finish(if consumed {
+                    None
+                } else {
+                    Some(PairingFlow::Recipient(flow))
+                });
+            }
             Err(error)
         }
     }
@@ -5509,6 +5545,64 @@ mod tests {
         let gone = flow_status(&state, &fake).expect_err("flow cleared after consume");
         assert!(gone.contains("No pairing session"), "{gone}");
         assert_eq!(fake.requests().len(), sent_before + 2);
+    }
+
+    #[test]
+    fn recipient_poll_changed_session_cancels_and_clears() {
+        // A session claimed by another account than the
+        // invite's is not this flow's to consume: the poll
+        // refuses, deletes the session with the server
+        // best-effort so it cannot still be approved under
+        // that account, and clears the flow instead of
+        // restoring it for a later poll to pair under a
+        // record swapped back to a matching approval. The
+        // inviter poll already cancels and clears on its
+        // changed session; a transient failure still
+        // restores, as the deviant-consume test covers.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        let created = register_recipient(&state, &fake);
+        let request =
+            parse_pairing_qr_payload(created["code"].as_str().expect("code")).expect("qr");
+        fake.queue(vec![
+            FlowResponse::Session(
+                Some("0198e2d4-8ad2-7f73-8d6e-4f076707ce26".to_owned()),
+                false,
+            ),
+            FlowResponse::Fixed(200, "{}".to_owned()),
+        ]);
+        let refused = flow_status(&state, &fake).expect_err("other account");
+        assert!(refused.contains("changed on the sync server"), "{refused}");
+        assert!(!refused.contains(&request.pairing_secret));
+        let requests = fake.requests();
+        let (method, url) = requests.last().expect("delete");
+        assert_eq!(method, "DELETE");
+        assert!(url.ends_with(&request.session_id), "{url}");
+        let sent = fake.requests().len();
+        let gone = flow_status(&state, &fake).expect_err("flow cleared");
+        assert!(gone.contains("No pairing session"), "{gone}");
+        assert_eq!(fake.requests().len(), sent);
+
+        // A receiver session approved with no claiming
+        // account is the same changed shape: never
+        // consumed, cancelled, and cleared instead of
+        // restored.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        register_receiver(&state, &fake);
+        fake.queue(vec![
+            FlowResponse::Session(None, true),
+            FlowResponse::Fixed(200, "{}".to_owned()),
+        ]);
+        let refused = flow_status(&state, &fake).expect_err("approved unclaimed");
+        assert!(refused.contains("changed on the sync server"), "{refused}");
+        assert_eq!(
+            fake.requests().last().map(|(method, _)| method.as_str()),
+            Some("DELETE")
+        );
+        assert!(flow_status(&state, &fake)
+            .expect_err("flow cleared")
+            .contains("No pairing session"));
     }
 
     /// Registers this device as a receiver showing its

@@ -3943,7 +3943,8 @@ fn cancel_in(registry: &Arc<Registry>, id: u64) -> bool {
 /// and is skipped by the drain until resumed. A running one gets
 /// `SIGSTOP` to every part's process tree, all or none, as in the
 /// source; Windows has no `SIGSTOP`, so there it is marked
-/// `pausing` and runs to its end. Returns whether it paused.
+/// `pausing` and runs to its end. A signal that cannot reach
+/// every part leaves it running. Returns whether it paused.
 pub fn pause_download(id: u64) -> bool {
     pause_in(registry(), id)
 }
@@ -3960,6 +3961,7 @@ fn pause_in(registry: &Registry, id: u64) -> bool {
     // one while its parts are being signalled: a running job is
     // `pausing` until the signal lands, so a finish or cancel in
     // between is seen instead of overwritten back to `paused`.
+    let resume_status;
     {
         let Ok(mut status) = job.status.lock() else {
             return false;
@@ -3977,8 +3979,9 @@ fn pause_in(registry: &Registry, id: u64) -> bool {
         if !matches!(status.as_str(), "downloading" | "processing") {
             return false;
         }
+        resume_status = status.clone();
         if let Ok(mut slot) = job.resume_status.lock() {
-            *slot = status.clone();
+            *slot = resume_status.clone();
         }
         *status = "pausing".to_string();
     }
@@ -4012,11 +4015,16 @@ fn pause_in(registry: &Registry, id: u64) -> bool {
         if stopped {
             *status = "paused".to_string();
         } else {
+            // The signal never landed, so nothing paused:
+            // return to the status it was pausing from instead
+            // of stranding it in `pausing`, where a later pause
+            // is refused and only a resume clears the mark.
+            *status = resume_status;
             job.paused.store(false, Ordering::Relaxed);
         }
     }
     persist_queue(registry);
-    true
+    stopped
 }
 
 /// Adds `--continue` to a resumed download's arguments so a
@@ -6016,6 +6024,28 @@ mod tests {
         assert!(pause_in(&registry, 1));
         assert_eq!(job.status(), "paused");
         assert!(job.paused.load(Ordering::Relaxed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pause_that_cannot_signal_reports_failure_and_keeps_running() {
+        // The part's process group is gone (its leader left the
+        // group, or `kill` cannot reach it), so the stop signal
+        // fails. The pause must not claim success or strand the
+        // job in `pausing`, where it can neither pause again nor
+        // be told apart from a Windows pause mark: it stays in
+        // the status it was pausing from.
+        let registry = Registry::new();
+        let job = Arc::new(Job::new(1));
+        job.set_status("processing");
+        job.started.store(true, Ordering::Relaxed);
+        // No process group can carry this id, so the signal
+        // fails the way it does for a group that is gone.
+        job.pids.lock().unwrap().push(i32::MAX as u32);
+        registry.jobs.lock().unwrap().insert(1, Arc::clone(&job));
+        assert!(!pause_in(&registry, 1));
+        assert_eq!(job.status(), "processing");
+        assert!(!job.paused.load(Ordering::Relaxed));
     }
 
     /// A split local playlist runs its parts in parallel and

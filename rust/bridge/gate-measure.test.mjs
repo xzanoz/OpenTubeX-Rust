@@ -1509,3 +1509,54 @@ test('declarative shadow DOM loads are counted, not clean', async () => {
   assert.match(report.externalWarning, /cross-origin assets/)
   assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
 })
+
+test('iframe srcdoc document loads are counted, not clean', async () => {
+  // An <iframe srcdoc> value is a document the browser
+  // entity-decodes and parses in place: an <img>, inline
+  // import, or style url() inside loads like one in the page,
+  // but the entity-encoded spelling names no tag the outer
+  // scans see, so that weight vanished from both totals under
+  // the clean verdict, and a computed import inside was no
+  // dynamic load either. The same attribute on a <div> is not
+  // a document and loads nothing, and a srcdoc inside a plain
+  // <template> is never rendered.
+  const page = 'http://127.0.0.1:9/app/'
+  const srcdoc = '<iframe srcdoc="&lt;img ' +
+    'src=&quot;https://cdn.example/hero.png&quot;&gt;' +
+    '&lt;script&gt;import(&#39;https://cdn.example/bundle.js' +
+    '&#39;)&lt;/script&gt;' +
+    '&lt;style&gt;body{background:' +
+    'url(https://cdn.example/bg.png)}&lt;/style&gt;"></iframe>'
+  assert.equal(externalAssetCount(srcdoc, page), 3)
+  assert.deepEqual(assetUrls(
+    '<iframe srcdoc="&lt;img src=&quot;hero.png&quot;&gt;">' +
+    '</iframe>', page),
+    ['http://127.0.0.1:9/app/hero.png'])
+  assert.equal(externalAssetCount(
+    '<div srcdoc="&lt;img ' +
+    'src=&quot;https://cdn.example/hero.png&quot;&gt;"></div>',
+    page), 0)
+  assert.equal(externalAssetCount(
+    `<template>${srcdoc}</template>`, page), 0)
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 5, head: 'abcdef0',
+    fetchImpl: async url => url.endsWith('.wasm')
+      ? new Response('\0asm' + 'x'.repeat(70000),
+          { headers: { 'content-type': 'application/wasm' } })
+      : url.includes('app.js')
+        ? new Response(url.includes('/old/') ? 'y' : 'x')
+        : htmlRes('<script src="app.js"></script>' +
+            "<script>init('./app_bg.wasm')</script>" +
+            (url.includes('/old/') ? '' : srcdoc +
+              '<iframe srcdoc="&lt;script&gt;import(&#39;./&#39;' +
+              ' + name)&lt;/script&gt;"></iframe>')) })
+  assert.equal(report.passed, false)
+  assert.equal(report.new.runs[0].externalAssetCount, 3)
+  assert.equal(report.old.runs[0].externalAssetCount, 0)
+  assert.equal(report.new.runs[0].dynamicLoadCount, 1)
+  assert.equal(report.old.runs[0].dynamicLoadCount, 0)
+  assert.match(report.externalWarning, /cross-origin assets/)
+  assert.match(report.dynamicWarning, /computed address/)
+  assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
+})

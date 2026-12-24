@@ -2943,6 +2943,38 @@ test('po-token: validation rejects before any import or mint; no attestation is 
   }), 'po-token/mint-failed') // no window in Node: refuses, never mints here
 })
 
+// Carried mint inputs keep the net producer's serialized caps on
+// the plain-web path too, and an array is not the object the Rust
+// mint request requires: each is refused invalid-argument before
+// any import, request, or window check (a valid mint in Node stops
+// at mint-failed instead), and the oversized value never rides
+// the error.
+test('po-token: carried mint inputs are size-capped plain objects', async () => {
+  const bgutilsUrls = {
+    botguard: './bgutils/botguard.js', utils: './bgutils/utils.js',
+    webpo: './bgutils/webpo.js'
+  }
+  const base = {
+    bgutilsUrls, videoId: 'vid1', context: {},
+    initialAttestationData: { R: {} }, ytConfig: {}
+  }
+  const circular = {}
+  circular.self = circular
+  for (const bad of [
+    { context: { pad: 'x'.repeat(256 * 1024) } },
+    { initialAttestationData: { R: {}, pad: 'x'.repeat(1024 * 1024) } },
+    { ytConfig: { pad: 'x'.repeat(1024 * 1024) } },
+    { context: [] },
+    { initialAttestationData: { R: [] } },
+    { ytConfig: [] },
+    { context: circular }
+  ]) {
+    await assert.rejects(mintPoToken({ ...base, ...bad }), error =>
+      error.code === 'po-token/invalid-argument' &&
+      !error.message.includes('xxxx'))
+  }
+})
+
 // Minting loads only the vendored app-local bgutils-js assets: the
 // old esm.sh CDN pin and every other remote/inline/swapped URL is
 // refused invalid-argument before any import, while each local

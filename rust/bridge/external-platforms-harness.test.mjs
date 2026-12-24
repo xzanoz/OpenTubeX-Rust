@@ -261,6 +261,9 @@ test('normalized claim spellings veto like their plain forms', async () => {
     { uzrovw: true },
     { hgzgfh: 'uzrovw' },
     { ok: 'uzohv' },
+    { ['\ua731\u1d1b\u1d00\u1d1b\u1d1c\ua731']: 'failed' },
+    { status: '\u{1f155}\u{1f150}\u{1f158}\u{1f15b}\u{1f154}\u{1f153}' },
+    { ['\u{1f1ea}\u{1f1f7}\u{1f1f7}\u{1f1f4}\u{1f1f7}']: 'gone' },
   ]) {
     mockFetch([['api.media.ccc.de', {
       acronym: '38c3', events: [{ guid: 'g1' }], ...extra,

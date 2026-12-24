@@ -4905,6 +4905,16 @@ const PO_MAX_INTERPRETER_CHARS = 4 * 1024 * 1024
 // Anything else is a broken or hostile answer, not a token to
 // hand the host (which would copy it into every segment request).
 const PO_MAX_PROGRAM_CHARS = 1024 * 1024
+// Carried mint inputs, mirroring the net producer's serialized
+// caps (MAX_CONTEXT_BYTES / MAX_YT_CONFIG_BYTES /
+// MAX_ATTESTATION_BYTES in attestation.rs): on the plain web
+// this bridge is the only mint entry, so without them a broken
+// or hostile watch document could make the /att/get POST body
+// (context verbatim), window.yt, or a sibling attestation field
+// arbitrarily large even though program/T are capped above.
+const PO_MAX_CONTEXT_CHARS = 256 * 1024
+const PO_MAX_YT_CONFIG_CHARS = 1024 * 1024
+const PO_MAX_ATTESTATION_CHARS = 1024 * 1024
 const PO_MAX_INTEGRITY_TOKEN_CHARS = 64 * 1024
 const PO_MAX_TOKEN_CHARS = 16 * 1024
 // Response-body budgets, enforced while reading (see poRequest),
@@ -4935,6 +4945,25 @@ function requirePoVideoId(videoId) {
 const isPoToken = token => typeof token === 'string' &&
   token.length <= PO_MAX_TOKEN_CHARS &&
   /^[A-Za-z0-9_-]+={0,2}$/.test(token)
+
+// A plain object, as the Rust mint request's is_object checks
+// judge it: an array is typeof 'object' but carries none of the
+// fields the mint reads.
+const isPoObject = value => value !== null &&
+  typeof value === 'object' && !Array.isArray(value)
+
+// Whether a carried mint input serializes within its cap. A
+// circular or BigInt-bearing value is not JSON the watch page
+// could have issued, so it fails here by field name instead of
+// throwing raw out of the /att/get body stringify later; the
+// value itself never rides the error.
+function poWithinSerializedCap(value, cap) {
+  try {
+    return JSON.stringify(value).length <= cap
+  } catch {
+    return false
+  }
+}
 
 // Parse a mint answer without letting the parser's error ride
 // back: V8's JSON.parse message quotes an excerpt of the body,
@@ -5100,11 +5129,21 @@ async function mintPoTokenInner(options = {}, deadline) {
         `bgutilsUrls.${key} must be the app-local bgutils/${key}.js asset`)
     }
   }
-  if (!context || typeof context !== 'object') throw poInvalid('context must be an object')
-  if (!initialAttestationData?.R || typeof initialAttestationData.R !== 'object') {
+  if (!isPoObject(context)) throw poInvalid('context must be an object')
+  if (!isPoObject(initialAttestationData?.R)) {
     throw poInvalid('initialAttestationData.R must be an object')
   }
-  if (!ytConfig || typeof ytConfig !== 'object') throw poInvalid('ytConfig must be an object')
+  if (!isPoObject(ytConfig)) throw poInvalid('ytConfig must be an object')
+  for (const [name, value, cap] of [
+    ['context', context, PO_MAX_CONTEXT_CHARS],
+    ['initialAttestationData', initialAttestationData,
+      PO_MAX_ATTESTATION_CHARS],
+    ['ytConfig', ytConfig, PO_MAX_YT_CONFIG_CHARS]
+  ]) {
+    if (!poWithinSerializedCap(value, cap)) {
+      throw poInvalid(`${name} exceeds the size limit`)
+    }
+  }
   if (typeof window === 'undefined') {
     throw bridgeFail('po-token/mint-failed',
       'PO-token minting needs a window in an isolated webview/session')
@@ -5144,7 +5183,7 @@ async function mintPoTokenInner(options = {}, deadline) {
   let interpreterUrl = challengeData.bgChallenge.interpreterUrl?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue
 
   if (!interpreterUrl) {
-    if (!context.client || typeof context.client !== 'object') {
+    if (!isPoObject(context.client)) {
       throw poInvalid('context.client must be an object to fetch a BotGuard challenge')
     }
     // Judged here, as the net producer judges them, before any

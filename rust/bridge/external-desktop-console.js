@@ -130,8 +130,32 @@
   // (t\u043eken, f\u0430iled) names the same word as its Latin
   // spelling; NFKD does not fold these, so fold them here.
   const LOOKALIKES = { 'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'у': 'y', 'х': 'x', 'і': 'i', 'ј': 'j', 'ѕ': 's', 'һ': 'h', 'к': 'k', 'м': 'm', 'н': 'h', 'т': 't', 'в': 'b', 'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I', 'Ј': 'J', 'Ѕ': 'S', 'Һ': 'H', 'α': 'a', 'ε': 'e', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'μ': 'u', 'ω': 'w', 'ϲ': 'c', 'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z', 'օ': 'o' }
-  const foldLookalikes = (value) =>
-    value.replace(/[аеорсухіјѕһкмнтвАВЕКМНОРСТХІЈЅҺαεορτυχικνμωϲΑΒΕΗΙΚΜΝΟΡΤΧΖօ]/g, (ch) => LOOKALIKES[ch])
+  // Presentation letters NFKD does not fold: small caps,
+  // squared, negative squared/circled capitals, and
+  // regional indicators read as the Latin letter they
+  // pose as, so a presentation-letter spelling
+  // of token or failed names the same label or failure.
+  const SMALL_CAPS = new Map(
+    [0x1d00, 0x299, 0x1d04, 0x1d05, 0x1d07, 0xa730, 0x262,
+      0x29c, 0x26a, 0x1d0a, 0x1d0b, 0x29f, 0x1d0d, 0x274, 0x1d0f,
+      0x1d18, 0x280, 0xa731, 0x1d1b, 0x1d1c, 0x1d20, 0x1d21, 0x28f,
+      0x1d22].map((point, index) =>
+      [String.fromCodePoint(point),
+        'abcdefghijklmnoprstuvwyz'[index]]))
+  const foldPresentation = (value) => value
+    .replace(
+      /[\u{1f130}-\u{1f149}\u{1f150}-\u{1f169}\u{1f170}-\u{1f189}\u{1f1e6}-\u{1f1ff}]/gu,
+      (ch) => {
+        const point = ch.codePointAt(0)
+        const start = point >= 0x1f1e6 ? 0x1f1e6
+          : point >= 0x1f170 ? 0x1f170
+          : point >= 0x1f150 ? 0x1f150 : 0x1f130
+        return 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'[point - start]
+      })
+    .replace(/[^\x00-\x7f]/gu,
+      (ch) => SMALL_CAPS.get(ch) ?? ch)
+  const foldLookalikes = (value) => foldPresentation(
+    value.replace(/[аеорсухіјѕһкмнтвАВЕКМНОРСТХІЈЅҺαεορτυχικνμωϲΑΒΕΗΙΚΜΝΟΡΤΧΖօ]/g, (ch) => LOOKALIKES[ch]))
   const LABEL_WORDS = new Set(('token secret password passphrase passcode passwd ' +
     'apikey clientid clientsecret streamkey privatekey secretkey accesstoken ' +
     'refreshtoken authtoken idtoken devicecode verificationcode recoveryphrase ' +

@@ -2279,3 +2279,51 @@ test('base64 and hex labels scrub; base64 and hex claims veto', () => {
   })
   assert.equal(recordTwitchAccountEvidence(neighbours).passed, true)
 })
+
+test('presentation-letter labels scrub; presentation claims veto', () => {
+  // Small caps, squared, negative circled/squared, and
+  // regional-indicator letters read as the Latin label they
+  // pose as, as a secret key and in a neutral field.
+  for (const extra of [
+    { ['\u1d1b\u1d0f\u1d0b\u1d07\u0274']: 'planted-secret-9' },
+    { ['\u{1f143}\u{1f13e}\u{1f13a}\u{1f134}\u{1f13d}']: 'planted-secret-9' },
+    { ['\u{1f163}\u{1f15e}\u{1f15a}\u{1f154}\u{1f15d}']: 'planted-secret-9' },
+    { ['\u{1f183}\u{1f17e}\u{1f17a}\u{1f174}\u{1f17d}']: 'planted-secret-9' },
+    { ['\u{1f1f9}\u{1f1f4}\u{1f1f0}\u{1f1ea}\u{1f1f3}']: 'planted-secret-9' },
+    { note: '\u1d1b\u1d0f\u1d0b\u1d07\u0274' + '=planted-secret-9' },
+    { note: '\u{1f1f9}\u{1f1f4}\u{1f1f0}\u{1f1ea}\u{1f1f3}' + ': planted-secret-9' }
+  ]) {
+    const snapshot = complete({ live: true, ...extra })
+    snapshot.chat.messages = [{ id: 'planted-secret-9' }]
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual([report.passed, report.sections.chat.ids],
+      [false, []], JSON.stringify(extra))
+    assert.ok(!JSON.stringify(report).includes('planted-secret-9'),
+      JSON.stringify(extra))
+  }
+  // The same spelling on a failure claim vetoes beside
+  // clean sections, as a field name and as a claim value.
+  for (const extra of [
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ['\u{1f1ea}\u{1f1f7}\u{1f1f7}\u{1f1f4}\u{1f1f7}']: 'boom' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ['\ua731\u1d1b\u1d00\u1d1b\u1d1c\ua731']: 'failed' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: '\ua730\u1d00\u026a\u029f\u1d07\u1d05' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: '\u{1f155}\u{1f150}\u{1f158}\u{1f15b}\u{1f154}\u{1f153}' } }
+  ]) {
+    assert.equal(
+      recordTwitchAccountEvidence(complete({ live: true, ...extra }))
+        .passed,
+      false, JSON.stringify(extra))
+  }
+  // Ordinary words keep their spelling: the clean snapshot
+  // still passes.
+  const neighbours = complete({
+    live: true,
+    note: 'author=keepme keyboard=keepme sign-in channel-points',
+    chat: { status: 'sent', messages: [{ id: 'keepme' }] }
+  })
+  assert.equal(recordTwitchAccountEvidence(neighbours).passed, true)
+})

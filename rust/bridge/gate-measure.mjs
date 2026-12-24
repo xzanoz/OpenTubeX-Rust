@@ -125,7 +125,7 @@ function inertStripped(html) {
   }
   return out
     .replace(/<(noscript|textarea|title|xmp)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
-    .replace(/(<iframe\b[^>]*>)[\s\S]*?<\/iframe\s*>/gi, '$1')
+    .replace(/(<iframe\b(?:[^>"']|"[^"]*"|'[^']*')*>)[\s\S]*?<\/iframe\s*>/gi, '$1')
     .replace(/<plaintext\b[\s\S]*$/i, '')
 }
 
@@ -169,11 +169,48 @@ function handlerScripts(html) {
   return blocks
 }
 
-const inlineCode = html =>
-  [...inlineScripts(html), ...handlerScripts(html)]
+// An <iframe srcdoc> value is a whole document the browser
+// entity-decodes and parses in place: an <img>, stylesheet, or
+// inline import inside it loads exactly like one in the page,
+// but the idiomatic entity-encoded spelling (&lt;img
+// src=&quot;...&quot;&gt;) names no tag any scan above sees,
+// so that weight vanished from both totals under the clean
+// verdict (and a literal src= inside the value was misread as
+// the iframe's own). Only an iframe's srcdoc is a document; the
+// same attribute on any other element loads nothing. Callers
+// pass inert-stripped HTML, so a srcdoc inside a template or
+// noscript (never rendered) counts for nothing.
+function srcdocDocs(html) {
+  const docs = []
+  for (const tag of html.matchAll(
+    /<iframe\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi)) {
+    const attr = /[\s/]srcdoc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
+      .exec(tag[0])
+    if (attr) docs.push(decodeEntities(attr[1] ?? attr[2] ?? attr[3]))
+  }
+  return docs
+}
+
+// The srcdoc value is scanned as its own document, so blank it
+// in the outer page: left in place, its inner src=/onload=
+// spellings are misread as the iframe tag's own attributes.
+function withoutSrcdoc(html) {
+  return html.replace(/<iframe\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi,
+    tag => tag.replace(
+      /([\s/]srcdoc\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '$1""'))
+}
+
+const inlineCode = html => {
+  const docs = srcdocDocs(html)
+  const clean = withoutSrcdoc(html)
+  return [...inlineScripts(clean), ...handlerScripts(clean),
+    ...docs.flatMap(doc => inlineCode(inertStripped(doc)))]
+}
 
 function assetRefs(html) {
   html = inertStripped(html)
+  const srcdocs = srcdocDocs(html)
+  html = withoutSrcdoc(html)
   const scripts = inlineCode(html)
   // src/href on load tags, plus quoted relative .js/.css/.wasm/.json
   // paths: the dist index boots via an inline module
@@ -337,7 +374,11 @@ function assetRefs(html) {
           collect(JSON.parse(match[1]))
           return urls
         } catch { return [] }
-      })
+      }),
+    // The srcdoc documents extracted above load their own
+    // assets against this page's URL; scan each as a page.
+    // Every decode shrinks the text, so nesting terminates.
+    ...srcdocs.flatMap(doc => assetRefs(doc))
   ]
 }
 

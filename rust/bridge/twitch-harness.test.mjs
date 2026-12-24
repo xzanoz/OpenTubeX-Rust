@@ -320,7 +320,10 @@ test('normalized error claims and console-shaped secrets veto', async () => {
     { id: '1', sutats: 'deliaf' },
     { id: '1', ok: 'f41se' },
     { id: '1', f41led: true },
-    { id: '1', deliaf: true }
+    { id: '1', deliaf: true },
+    { id: '1', ['\ua731\u1d1b\u1d00\u1d1b\u1d1c\ua731']: 'failed' },
+    { id: '1', status: '\ua730\u1d00\u026a\u029f\u1d07\u1d05' },
+    { id: '1', ['\u{1f1ea}\u{1f1f7}\u{1f1f7}\u{1f1f4}\u{1f1f7}']: 'gone' }
   ]) {
     const { fetchImpl } = mockFetch({
       pageInfo: { hasNextPage: true },
@@ -337,7 +340,10 @@ test('normalized error claims and console-shaped secrets veto', async () => {
   const { fetchImpl } = mockFetch(page(true, ['x']), undefined, {
     'Ｅｒｒｏｒｓ': [{ message: 'token -> planted-arrow ' +
       'client.id=planted-dot live_123456_planted-live ' +
-      't0k3n=planted-leet nekot=planted-reversed' }]
+      't0k3n=planted-leet nekot=planted-reversed ' +
+      '\u1d1b\u1d0f\u1d0b\u1d07\u0274=planted-smallcaps ' +
+      '\u{1f143}\u{1f13e}\u{1f13a}\u{1f134}\u{1f13d}=planted-squared ' +
+      '\u{1f1f9}\u{1f1f4}\u{1f1f0}\u{1f1ea}\u{1f1f3}=planted-regional' }]
   })
   const vetoed = await checkChannelLoadMore(
     'somechannel', 'prev', fetchImpl)

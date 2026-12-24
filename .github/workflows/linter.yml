@@ -138,6 +138,15 @@ jobs:
         python3 -m venv "$RUNNER_TEMP/android-mp3-tests"
         "$RUNNER_TEMP/android-mp3-tests/bin/python" -m pip install "yt-dlp==$ytdlp" mutagen==1.47.0
         "$RUNNER_TEMP/android-mp3-tests/bin/python" -m unittest discover -s tests -p 'android_*_test.py'
+    # The same step build.yml runs before packaging the APKs. That
+    # workflow is push-only and paths-ignores tests/**, so a pull
+    # request or a tests-only push touching _scripts/android/apks.py
+    # or tests/android would merge with this test never run. It is
+    # standard library only, so it also runs here, on every pull
+    # request and push.
+    - name: Test Android APK packaging
+      timeout-minutes: 10
+      run: python3 -m unittest discover -s tests/android
     - name: Test Cast sender transport
       timeout-minutes: 20
       run: go test -race ./...

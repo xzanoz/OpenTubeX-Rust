@@ -148,8 +148,32 @@ const isNodeId = (value) =>
 // A node carrying its own error claim is not an item, however
 // valid its id: error/errors beside the node, a failure
 // status/state, or an ok/success/successful false.
+// Presentation letters NFKD does not fold: small caps,
+// squared, negative squared/circled capitals, and
+// regional indicators read as the Latin letter they
+// pose as, so a presentation-letter spelling
+// of token or failed names the same label or failure.
+const SMALL_CAPS = new Map(
+  [0x1d00, 0x299, 0x1d04, 0x1d05, 0x1d07, 0xa730, 0x262,
+    0x29c, 0x26a, 0x1d0a, 0x1d0b, 0x29f, 0x1d0d, 0x274, 0x1d0f,
+    0x1d18, 0x280, 0xa731, 0x1d1b, 0x1d1c, 0x1d20, 0x1d21, 0x28f,
+    0x1d22].map((point, index) =>
+    [String.fromCodePoint(point),
+      'abcdefghijklmnoprstuvwyz'[index]]))
+const foldPresentation = (value) => value
+  .replace(
+    /[\u{1f130}-\u{1f149}\u{1f150}-\u{1f169}\u{1f170}-\u{1f189}\u{1f1e6}-\u{1f1ff}]/gu,
+    (ch) => {
+      const point = ch.codePointAt(0)
+      const start = point >= 0x1f1e6 ? 0x1f1e6
+        : point >= 0x1f170 ? 0x1f170
+        : point >= 0x1f150 ? 0x1f150 : 0x1f130
+      return 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'[point - start]
+    })
+  .replace(/[^\x00-\x7f]/gu,
+    (ch) => SMALL_CAPS.get(ch) ?? ch)
 const stripInvisible = (value) => foldLeetReversed(
-  value.normalize('NFKC')
+  foldPresentation(value.normalize('NFKC'))
     .replace(/[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, ''))
 // Claim names compare normalized, as in the recorder: casing,
 // separators, dots, spaces, invisible characters, and
@@ -308,7 +332,8 @@ const foldLeetReversed = (value) => value
       joined.toLowerCase().replace(/[-_.]/g, ''), true) ?? joined)
   .replace(/[!+]?[A-Za-z0-9@$]+(?:[!+][A-Za-z0-9@$]+)*/g,
     (token) => foldWord(token.toLowerCase(), false) ?? token)
-const redact = (value) => foldLeetReversed(String(value)
+const redact = (value) => foldLeetReversed(
+  foldPresentation(String(value)
   // Fullwidth spellings name the same label or scheme as
   // their plain forms (a fullwidth token label, Bearer, or
   // colon), and an HTML-entity separator hides the same
@@ -320,7 +345,7 @@ const redact = (value) => foldLeetReversed(String(value)
   .normalize('NFKC')
   .replace(/&#(?:61|x3d);?|&equals;?/gi, '=')
   .replace(/&#(?:58|x3a);?|&colon;?/gi, ':')
-  .replace(/[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, ''))
+  .replace(/[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '')))
   .replace(/\b(Bearer|Basic)(?:\s*:\s*|\s+)[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
   .replace(/oauth:[A-Za-z0-9._~+/=-]+/gi, 'oauth:[redacted]')
   // The shapes the shell redactor in desktop-session.sh

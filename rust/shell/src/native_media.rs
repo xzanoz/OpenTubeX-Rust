@@ -1921,12 +1921,13 @@ impl CastMediaProxy {
 /// LAN address, or loopback for a receiver on this machine.
 /// Discovery already refuses SSDP/mDNS senders outside the LAN
 /// (`parse_ssdp_location`, `parse_mdns_response`); the media
-/// proxies check again at their own boundary, so a device
-/// address that reached them some other way (a stale or
-/// hand-built device record) cannot aim the token URL's
-/// allowlist, or the bind address chosen toward it, at a public
-/// host. A LAN numbered from public space is refused here just
-/// as discovery refuses its senders.
+/// proxies and the receiver connects check again at their own
+/// boundary, so a device address that reached them some other
+/// way (a stale or hand-built device record) cannot aim the
+/// token URL's allowlist, the bind address chosen toward it, or
+/// a session socket at a public host. A LAN numbered from
+/// public space is refused here just as discovery refuses its
+/// senders.
 fn is_lan_receiver(ip: IpAddr) -> bool {
     match normalize_ip(ip) {
         IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
@@ -4225,8 +4226,19 @@ pub struct FcastConnection {
 impl FcastConnection {
     /// Connects with the JavaScript five-second deadline and returns
     /// the local address that reaches the receiver, which the media
-    /// relay listens on.
+    /// relay listens on. The device is checked at this boundary
+    /// like the media proxy checks its allowlist: discovery only
+    /// remembers private or link-local senders, but a stale or
+    /// hand-built record must not aim this socket (opened before
+    /// the proxy's own LAN check in a session start) at a public
+    /// host, and a Chromecast record is not an FCast session.
     pub fn connect(device: &CastDevice) -> Result<(Self, IpAddr), String> {
+        if device.kind != CastKind::Fcast
+            || device.port == 0
+            || !is_lan_receiver(IpAddr::V4(device.address))
+        {
+            return Err("invalid FCast address".to_string());
+        }
         let target = SocketAddr::from((device.address, device.port));
         let stream = TcpStream::connect_timeout(&target, Duration::from_secs(5))
             .map_err(|_| "FCast receiver did not respond".to_string())?;
@@ -5568,7 +5580,15 @@ impl ChromecastConnection {
         root_ders: &[&[u8]],
         now: i64,
     ) -> Result<(Self, IpAddr), String> {
-        if device.kind != CastKind::Chromecast || device.port == 0 {
+        // LAN-only at this boundary too, as in
+        // `FcastConnection::connect`: this socket opens before
+        // the media proxy's LAN check in a session start, so a
+        // stale or hand-built record must not aim the TLS
+        // handshake and auth challenge at a public host.
+        if device.kind != CastKind::Chromecast
+            || device.port == 0
+            || !is_lan_receiver(IpAddr::V4(device.address))
+        {
             return Err("invalid Cast address".to_string());
         }
         // The helper's deadlines: 3 s to connect, 5 s per write and
@@ -7936,6 +7956,58 @@ mod cast_tests {
         let mut fcast = loopback_chromecast(port);
         fcast.kind = CastKind::Fcast;
         assert!(ChromecastConnection::connect(&fcast).is_err());
+    }
+
+    #[test]
+    fn receiver_connects_refuse_non_lan_devices_before_any_socket() {
+        // Discovery only remembers private or link-local
+        // senders, but the connects check again: a stale or
+        // hand-built record naming a public, CGNAT,
+        // documentation, 0.0.0.0/8, or multicast address must
+        // not aim a session socket (opened before the media
+        // proxy's LAN check) at that host and port. The
+        // refusal is the invalid-address error, not a connect
+        // timeout, so no socket was opened.
+        for address in [
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(100, 64, 1, 1),
+            Ipv4Addr::new(192, 0, 2, 1),
+            Ipv4Addr::new(0, 1, 2, 3),
+            Ipv4Addr::new(224, 0, 0, 251),
+        ] {
+            let mut chrome = loopback_chromecast(8009);
+            chrome.address = address;
+            assert_eq!(
+                ChromecastConnection::connect(&chrome).err().unwrap(),
+                "invalid Cast address",
+                "{address}"
+            );
+            let fcast = CastDevice {
+                kind: CastKind::Fcast,
+                address,
+                ..chrome
+            };
+            assert_eq!(
+                FcastConnection::connect(&fcast).err().unwrap(),
+                "invalid FCast address",
+                "{address}"
+            );
+        }
+        // A Chromecast record is not an FCast session, and a
+        // zero port names no receiver, mirroring the
+        // Chromecast connect's kind and port checks.
+        assert_eq!(
+            FcastConnection::connect(&loopback_chromecast(46899))
+                .err()
+                .unwrap(),
+            "invalid FCast address"
+        );
+        let mut no_port = loopback_chromecast(0);
+        no_port.kind = CastKind::Fcast;
+        assert_eq!(
+            FcastConnection::connect(&no_port).err().unwrap(),
+            "invalid FCast address"
+        );
     }
 
     #[test]
