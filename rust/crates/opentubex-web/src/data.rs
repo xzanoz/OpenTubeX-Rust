@@ -5012,6 +5012,91 @@ const TWITCH_STREAM_FIELDS: &str = "id title createdAt viewersCount previewImage
 const TWITCH_CATEGORY_FIELDS: &str =
     "slug displayName viewersCount boxArtURL(width: 285, height: 380)";
 
+/// `CURSOR_PATTERN` in twitch.js: the only cursor shape a
+/// Twitch list mints, so anything else was not minted by one
+/// and plans no next page.
+fn twitch_cursor_valid(cursor: &str) -> bool {
+    !cursor.is_empty()
+        && cursor.len() <= 300
+        && cursor
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_|:=+/.-".contains(&byte))
+}
+
+/// `nextCursor` in twitch.js: the last edge's cursor, only
+/// while the connection says a next page exists. A page can
+/// hold fewer items than asked for and still continue.
+fn twitch_next_cursor(connection: Option<&Value>) -> Option<String> {
+    let connection = connection?;
+    if connection
+        .get("pageInfo")
+        .and_then(|page| page.get("hasNextPage"))
+        != Some(&Value::Bool(true))
+    {
+        return None;
+    }
+    connection
+        .get("edges")
+        .and_then(Value::as_array)
+        .and_then(|edges| edges.last())
+        .and_then(|edge| edge.get("cursor"))
+        .and_then(Value::as_str)
+        .filter(|cursor| twitch_cursor_valid(cursor))
+        .map(str::to_owned)
+}
+
+/// The Twitch home/search requests for one page, first
+/// (`continuation` is `None`) or next, mirroring
+/// `getLiveStreams`/`getTopCategories`/`search` in twitch.js:
+/// home is the live streams (30, cursor-paged) plus, on the
+/// first page only, the top categories (100, one list with
+/// no next page); search is VODs (20) whose section carries
+/// its own cursor. No account token: the TV client reads
+/// both signed out. A cursor Twitch did not mint is an
+/// error, never a replanned first page.
+fn twitch_page_requests(
+    query: &str,
+    continuation: Option<&str>,
+) -> Result<Vec<ExternalRequest>, String> {
+    if continuation.is_some_and(|cursor| !twitch_cursor_valid(cursor)) {
+        return Err("Twitch continuation was rejected".to_owned());
+    }
+    let query = query.trim();
+    if !query.is_empty() {
+        return Ok(vec![twitch_gql_request(
+            &format!(
+                "query($query: String!, $cursor: String) {{ searchFor(userQuery: $query, \
+                 platform: \"web\", target: {{ index: VOD, cursor: $cursor, limit: 20 }}) \
+                 {{ videos {{ cursor items {{ {TWITCH_VIDEO_FIELDS} \
+                 owner {{ id login displayName profileImageURL(width: 70) }} }} }} }} }}"
+            ),
+            serde_json::json!({ "query": query, "cursor": continuation }),
+            true,
+        )]);
+    }
+    let mut requests = vec![twitch_gql_request(
+        &format!(
+            "query($cursor: Cursor) {{ streams(first: 30, after: $cursor) \
+             {{ pageInfo {{ hasNextPage }} edges {{ cursor node \
+             {{ {TWITCH_STREAM_FIELDS} broadcaster \
+             {{ id login displayName profileImageURL(width: 70) }} }} }} }} }}"
+        ),
+        serde_json::json!({ "cursor": continuation }),
+        true,
+    )];
+    if continuation.is_none() {
+        requests.push(twitch_gql_request(
+            &format!(
+                "query {{ games(first: 100) {{ edges {{ node \
+                 {{ {TWITCH_CATEGORY_FIELDS} }} }} }} }}"
+            ),
+            serde_json::json!({}),
+            false,
+        ));
+    }
+    Ok(requests)
+}
+
 /// PeerTube `name@host` split, other platforms' hosts excluded
 /// like `peerTubeHost` in peertube.js.
 fn peertube_split(id: &str, media: bool) -> Option<(String, String)> {
@@ -5475,11 +5560,13 @@ fn external_home_document(
 /// The load-more requests for an external home/search page:
 /// the next page `continuation` (the token the shown
 /// document carried) plans, through the same per-platform
-/// planners as the first page. Only [`ExternalTarget::Home`]
-/// pages this way; any other target, an empty token, a
-/// platform with no next page, and a token the platform did
-/// not mint are errors, never a replanned first page.
-/// Odysee search keeps its second round: hand the answer to
+/// planners as the first page. [`ExternalTarget::Home`] and
+/// the Twitch home/search page ([`ExternalTarget::Twitch`],
+/// whose cursor pages its streams or its search VODs) page
+/// this way; any other target, an empty token, a platform
+/// with no next page, and a token the platform did not mint
+/// are errors, never a replanned first page. Odysee search
+/// keeps its second round: hand the answer to
 /// [`external_followup_requests`] with this same target, as
 /// on the first page, then fold both answers with
 /// [`external_home_next_document`].
@@ -5487,50 +5574,63 @@ pub fn external_home_next_requests(
     target: &ExternalTarget,
     continuation: &str,
 ) -> Result<Vec<ExternalRequest>, String> {
-    let ExternalTarget::Home { platform, query } = target else {
-        return Err("Only an external home/search page loads more this way".to_owned());
-    };
     let continuation = continuation.trim();
-    if continuation.is_empty() {
-        return Err(format!(
-            "{} has no next page to load",
-            platform_display_name(platform)
-        ));
+    match target {
+        ExternalTarget::Home { platform, query } => {
+            if continuation.is_empty() {
+                return Err(format!(
+                    "{} has no next page to load",
+                    platform_display_name(platform)
+                ));
+            }
+            external_home_requests(platform, query, Some(continuation))
+        }
+        ExternalTarget::Twitch { query, .. } => {
+            if continuation.is_empty() {
+                return Err("Twitch has no next page to load".to_owned());
+            }
+            twitch_page_requests(query, Some(continuation))
+        }
+        _ => Err("Only an external home/search page loads more this way".to_owned()),
     }
-    external_home_requests(platform, query, Some(continuation))
 }
 
 /// Fold a load-more answer (plus its follow-up round, for
-/// Odysee search) into the `{cards, continuation}` document
-/// [`merge_external_home_documents`] appends. `continuation`
-/// is the token the page was planned with; it is validated
-/// against the platform planner first, so a foreign token
-/// is an error instead of a page counted from the wrong
-/// place.
+/// Odysee search) into the document
+/// [`merge_external_home_documents`] appends: `{cards,
+/// continuation}` for a home page, `{items, categories,
+/// continuation}` for Twitch. `continuation` is the token
+/// the page was planned with; it is validated against the
+/// platform planner first, so a foreign token is an error
+/// instead of a page counted from the wrong place.
 pub fn external_home_next_document(
     target: &ExternalTarget,
     docs: &[Value],
     now_ms: i64,
     continuation: &str,
 ) -> Result<Value, String> {
-    let ExternalTarget::Home { platform, query } = target else {
-        return Err("Only an external home/search page loads more this way".to_owned());
-    };
     // Planning validates the token; the request itself was
     // already fetched by the caller.
     external_home_next_requests(target, continuation)?;
-    external_home_document(platform, query, docs, now_ms, Some(continuation.trim()))
+    match target {
+        ExternalTarget::Home { platform, query } => {
+            external_home_document(platform, query, docs, now_ms, Some(continuation.trim()))
+        }
+        ExternalTarget::Twitch { query, .. } => twitch_home_search_document(query, docs, true),
+        _ => Err("Only an external home/search page loads more this way".to_owned()),
+    }
 }
 
-/// Append a load-more document to the one on screen: cards
-/// join in order with repeats dropped (same kind, platform,
-/// and ID; a card with no ID deduplicates by its address,
-/// and one with neither is never a repeat), the
-/// continuation becomes `next`'s (absent when `next` has
-/// none, so load-more ends), and every other key of
-/// `existing` is kept as it was.
+/// Append a load-more document to the one on screen: each
+/// list it carries (`cards`, or Twitch's `items` and
+/// `categories`) joins in order with repeats dropped (same
+/// list, kind, platform, and ID; a row with no ID
+/// deduplicates by its address, and one with neither is
+/// never a repeat), the continuation becomes `next`'s
+/// (absent when `next` has none, so load-more ends), and
+/// every other key of `existing` is kept as it was.
 pub fn merge_external_home_documents(existing: &Value, next: &Value) -> Value {
-    fn card_key(card: &Value) -> Option<String> {
+    fn card_key(list: &str, card: &Value) -> Option<String> {
         let kind = card.get("kind").and_then(Value::as_str).unwrap_or_default();
         let body = card
             .get(kind)
@@ -5549,29 +5649,39 @@ pub fn merge_external_home_documents(existing: &Value, next: &Value) -> Value {
         };
         let (platform, id, url) = (field("platform"), field("id"), field("url"));
         if !id.is_empty() {
-            Some(format!("{kind}\u{1}{platform}\u{1}id\u{1}{id}"))
+            Some(format!("{list}\u{1}{kind}\u{1}{platform}\u{1}id\u{1}{id}"))
         } else if !url.is_empty() {
-            Some(format!("{kind}\u{1}{platform}\u{1}url\u{1}{url}"))
+            Some(format!(
+                "{list}\u{1}{kind}\u{1}{platform}\u{1}url\u{1}{url}"
+            ))
         } else {
             None
         }
     }
     let mut merged = existing.as_object().cloned().unwrap_or_default();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut cards: Vec<Value> = Vec::new();
-    for card in [existing, next]
-        .iter()
-        .filter_map(|doc| doc.get("cards").and_then(Value::as_array))
-        .flatten()
-    {
-        if let Some(key) = card_key(card) {
-            if !seen.insert(key) {
-                continue;
-            }
+    for list in ["cards", "items", "categories"] {
+        if [existing, next]
+            .iter()
+            .all(|doc| doc.get(list).and_then(Value::as_array).is_none())
+        {
+            continue;
         }
-        cards.push(card.clone());
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut rows: Vec<Value> = Vec::new();
+        for card in [existing, next]
+            .iter()
+            .filter_map(|doc| doc.get(list).and_then(Value::as_array))
+            .flatten()
+        {
+            if let Some(key) = card_key(list, card) {
+                if !seen.insert(key) {
+                    continue;
+                }
+            }
+            rows.push(card.clone());
+        }
+        merged.insert(list.to_owned(), Value::Array(rows));
     }
-    merged.insert("cards".to_owned(), Value::Array(cards));
     match next
         .get("continuation")
         .and_then(Value::as_str)
@@ -5904,40 +6014,7 @@ pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRe
                 true,
             )])
         }
-        ExternalTarget::Twitch { query, .. } => {
-            if query.trim().is_empty() {
-                Ok(vec![
-                    twitch_gql_request(
-                        &format!(
-                            "query {{ streams(first: 30) {{ edges {{ node \
-                             {{ {TWITCH_STREAM_FIELDS} broadcaster \
-                             {{ id login displayName profileImageURL(width: 70) }} }} }} }} }}"
-                        ),
-                        serde_json::json!({}),
-                        true,
-                    ),
-                    twitch_gql_request(
-                        &format!(
-                            "query {{ games(first: 100) {{ edges {{ node \
-                             {{ {TWITCH_CATEGORY_FIELDS} }} }} }} }}"
-                        ),
-                        serde_json::json!({}),
-                        false,
-                    ),
-                ])
-            } else {
-                Ok(vec![twitch_gql_request(
-                    &format!(
-                        "query($query: String!) {{ searchFor(userQuery: $query, \
-                         platform: \"web\", target: {{ index: VOD, limit: 20 }}) \
-                         {{ videos {{ items {{ {TWITCH_VIDEO_FIELDS} \
-                         owner {{ id login displayName profileImageURL(width: 70) }} }} }} }} }}"
-                    ),
-                    serde_json::json!({ "query": query.trim() }),
-                    true,
-                )])
-            }
-        }
+        ExternalTarget::Twitch { query, .. } => twitch_page_requests(query, None),
         ExternalTarget::Home { platform, query } => external_home_requests(platform, query, None),
     }
 }
@@ -7864,6 +7941,87 @@ fn bilibili_playlist_row(
     ]))
 }
 
+/// Fold Twitch home/search answers into `{items, categories,
+/// continuation}`: home streams page by their connection
+/// cursor (`nextCursor` in twitch.js) and carry the top
+/// categories on the first page only, so a next page
+/// (`next_page`) folds the streams answer alone and answers
+/// no categories; search VODs page by their section cursor,
+/// which keeps coming at the end, so only a full page (20)
+/// mints a continuation, like `search` in twitch.js. A list
+/// that failed inside the answer is an error, never an
+/// empty page.
+fn twitch_home_search_document(
+    query: &str,
+    docs: &[Value],
+    next_page: bool,
+) -> Result<Value, String> {
+    let doc = |index: usize| docs.get(index).cloned().unwrap_or(Value::Null);
+    if !query.trim().is_empty() {
+        let data = twitch_data(&doc(0))?.clone();
+        let section = data
+            .get("searchFor")
+            .and_then(|search| search.get("videos"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let found = section
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| "Twitch returned no search results".to_owned())?;
+        let items: Vec<Value> = found
+            .iter()
+            .filter_map(|node| {
+                let owner = node.get("owner").cloned().unwrap_or(Value::Null);
+                twitch_video_item(node, &owner)
+            })
+            .collect();
+        let continuation = section
+            .get("cursor")
+            .and_then(Value::as_str)
+            .filter(|cursor| found.len() >= 20 && twitch_cursor_valid(cursor))
+            .map(str::to_owned);
+        return Ok(serde_json::json!({
+            "items": items, "categories": [], "continuation": continuation,
+        }));
+    }
+    let streams = twitch_data(&doc(0))?.clone();
+    if streams
+        .get("streams")
+        .and_then(|list| list.get("edges"))
+        .is_none()
+    {
+        return Err("Twitch returned no streams".to_owned());
+    }
+    let items: Vec<Value> = gql_nodes(streams.get("streams"))
+        .iter()
+        .filter_map(|node| {
+            let owner = node.get("broadcaster").cloned().unwrap_or(Value::Null);
+            twitch_stream_item(node, &owner)
+        })
+        .collect();
+    let continuation = twitch_next_cursor(streams.get("streams"));
+    let categories: Vec<Value> = if next_page {
+        Vec::new()
+    } else {
+        let games = twitch_data(&doc(1))?.clone();
+        if games
+            .get("games")
+            .and_then(|list| list.get("edges"))
+            .is_none()
+        {
+            return Err("Twitch returned no categories".to_owned());
+        }
+        gql_nodes(games.get("games"))
+            .iter()
+            .filter_map(twitch_category_value)
+            .collect()
+    };
+    Ok(serde_json::json!({
+        "items": items, "categories": categories, "continuation": continuation,
+    }))
+}
+
 /// Folds the answers of [`external_fetch_requests`] into one
 /// platform document (`{channel|playlist|category, items,
 /// categories}`) the external screens render. A missing channel,
@@ -8474,55 +8632,7 @@ pub fn external_document(
                 .collect();
             Ok(serde_json::json!({ "category": category, "items": items }))
         }
-        ExternalTarget::Twitch { query, .. } => {
-            if query.trim().is_empty() {
-                let streams = twitch_data(&doc(0))?.clone();
-                if streams
-                    .get("streams")
-                    .and_then(|list| list.get("edges"))
-                    .is_none()
-                {
-                    return Err("Twitch returned no streams".to_owned());
-                }
-                let items: Vec<Value> = gql_nodes(streams.get("streams"))
-                    .iter()
-                    .filter_map(|node| {
-                        let owner = node.get("broadcaster").cloned().unwrap_or(Value::Null);
-                        twitch_stream_item(node, &owner)
-                    })
-                    .collect();
-                let games = twitch_data(&doc(1))?.clone();
-                if games
-                    .get("games")
-                    .and_then(|list| list.get("edges"))
-                    .is_none()
-                {
-                    return Err("Twitch returned no categories".to_owned());
-                }
-                let categories: Vec<Value> = gql_nodes(games.get("games"))
-                    .iter()
-                    .filter_map(twitch_category_value)
-                    .collect();
-                Ok(serde_json::json!({ "items": items, "categories": categories }))
-            } else {
-                let data = twitch_data(&doc(0))?.clone();
-                let found = data
-                    .get("searchFor")
-                    .and_then(|search| search.get("videos"))
-                    .and_then(|videos| videos.get("items"))
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .ok_or_else(|| "Twitch returned no search results".to_owned())?;
-                let items: Vec<Value> = found
-                    .iter()
-                    .filter_map(|node| {
-                        let owner = node.get("owner").cloned().unwrap_or(Value::Null);
-                        twitch_video_item(node, &owner)
-                    })
-                    .collect();
-                Ok(serde_json::json!({ "items": items, "categories": [] }))
-            }
-        }
+        ExternalTarget::Twitch { query, .. } => twitch_home_search_document(query, docs, false),
         ExternalTarget::Home { platform, query } => {
             external_home_document(platform, query, docs, now_ms, None)
         }
@@ -13352,14 +13462,6 @@ mod tests {
         assert!(external_home_next_requests(&home("peertube", ""), "x").is_err());
         assert!(external_home_next_requests(&home("mediaccc", ""), "2").is_err());
         assert!(external_home_next_requests(&home("twitch", ""), "2").is_err());
-        assert!(external_home_next_requests(
-            &ExternalTarget::Twitch {
-                tab: None,
-                query: String::new(),
-            },
-            "2"
-        )
-        .is_err());
         assert!(external_home_next_document(&home("bilibili", ""), &[], 0, "").is_err());
     }
 
@@ -13461,6 +13563,144 @@ mod tests {
         );
         assert!(ended.get("continuation").is_none());
         assert_eq!(ended["cards"], merged["cards"]);
+    }
+
+    #[test]
+    fn twitch_home_and_search_load_more_by_cursor() {
+        let home = ExternalTarget::Twitch {
+            tab: None,
+            query: String::new(),
+        };
+        let stream = |id: &str, cursor: &str| {
+            json!({ "cursor": cursor, "node": {
+                "id": id, "title": "Live", "viewersCount": 5,
+                "broadcaster": { "id": "9", "login": "chan", "displayName": "Chan" },
+            }})
+        };
+        let streams_page = |edges: Vec<Value>, has_next: bool| {
+            json!({ "data": { "streams": {
+                "pageInfo": { "hasNextPage": has_next }, "edges": edges,
+            }}})
+        };
+        let games = json!({ "data": { "games": { "edges": [{ "node": {
+            "slug": "chess", "displayName": "Chess", "viewersCount": 7,
+        }}]}}});
+        // First page: streams ask for their cursor, categories
+        // ride along once; the document mints the last edge's
+        // cursor only while a next page exists.
+        let first_requests = external_fetch_requests(&home).unwrap();
+        assert_eq!(first_requests.len(), 2);
+        let ExternalRequest::Post(request) = &first_requests[0] else {
+            panic!("twitch home plans a POST");
+        };
+        assert!(request.body["query"].as_str().unwrap().contains("pageInfo"));
+        assert_eq!(request.body["variables"]["cursor"], Value::Null);
+        let first = external_document(
+            &home,
+            &[
+                streams_page(vec![stream("1", "c0"), stream("2", "c1")], true),
+                games,
+            ],
+            0,
+        )
+        .unwrap();
+        assert_eq!(first["continuation"], json!("c1"));
+        assert_eq!(first["categories"][0]["id"], json!("chess"));
+        let last = external_document(
+            &home,
+            &[
+                streams_page(vec![stream("1", "c0")], false),
+                json!({"data": {"games": {"edges": []}}}),
+            ],
+            0,
+        )
+        .unwrap();
+        assert_eq!(last["continuation"], Value::Null);
+        // Next page: one streams request at the cursor, no
+        // categories refetch; a foreign cursor plans nothing.
+        let next_requests = external_home_next_requests(&home, "c1").unwrap();
+        assert_eq!(next_requests.len(), 1);
+        let ExternalRequest::Post(request) = &next_requests[0] else {
+            panic!("twitch next page plans a POST");
+        };
+        assert_eq!(request.body["variables"]["cursor"], json!("c1"));
+        assert!(external_home_next_requests(&home, "").is_err());
+        assert!(external_home_next_requests(&home, "bad cursor!").is_err());
+        let next = external_home_next_document(
+            &home,
+            &[streams_page(
+                vec![stream("2", "c1"), stream("3", "c2")],
+                true,
+            )],
+            0,
+            "c1",
+        )
+        .unwrap();
+        assert_eq!(next["continuation"], json!("c2"));
+        assert_eq!(next["categories"], json!([]));
+        // Merge dedupes items, keeps first-page categories,
+        // and a page with no cursor ends load-more.
+        let merged = merge_external_home_documents(&first, &next);
+        let ids: Vec<&str> = merged["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["1", "2", "3"]);
+        assert_eq!(merged["categories"], first["categories"]);
+        assert_eq!(merged["continuation"], json!("c2"));
+        let ended = external_home_next_document(
+            &home,
+            &[streams_page(vec![stream("4", "c3")], false)],
+            0,
+            "c2",
+        )
+        .unwrap();
+        let merged = merge_external_home_documents(&merged, &ended);
+        assert!(merged.get("continuation").is_none());
+        assert_eq!(merged["items"].as_array().unwrap().len(), 4);
+
+        // Search: the section cursor continues only a full
+        // page of 20, and the next request carries it.
+        let search = ExternalTarget::Twitch {
+            tab: None,
+            query: "chess".to_owned(),
+        };
+        let video = |id: u32| {
+            json!({ "id": id.to_string(), "title": "VOD",
+                    "owner": { "id": "9", "login": "chan", "displayName": "Chan" } })
+        };
+        let search_page = |count: u32, cursor: &str| {
+            json!({ "data": { "searchFor": { "videos": {
+                "cursor": cursor,
+                "items": (1..=count).map(video).collect::<Vec<_>>(),
+            }}}})
+        };
+        let first = external_document(&search, &[search_page(20, "s1")], 0).unwrap();
+        assert_eq!(first["continuation"], json!("s1"));
+        let short = external_document(&search, &[search_page(3, "s1")], 0).unwrap();
+        assert_eq!(short["continuation"], Value::Null);
+        let next_requests = external_home_next_requests(&search, "s1").unwrap();
+        let ExternalRequest::Post(request) = &next_requests[0] else {
+            panic!("twitch search next page plans a POST");
+        };
+        assert_eq!(request.body["variables"]["query"], json!("chess"));
+        assert_eq!(request.body["variables"]["cursor"], json!("s1"));
+        assert!(request.body["query"]
+            .as_str()
+            .unwrap()
+            .contains("cursor: $cursor"));
+        let next = external_home_next_document(&search, &[search_page(20, "s2")], 0, "s1").unwrap();
+        assert_eq!(next["continuation"], json!("s2"));
+        // Same VODs again: merge adds nothing and keeps order.
+        let merged = merge_external_home_documents(&first, &next);
+        assert_eq!(merged["items"].as_array().unwrap().len(), 20);
+        assert_eq!(merged["continuation"], json!("s2"));
+        assert!(
+            external_home_next_document(&search, &[search_page(20, "s2")], 0, "bad cursor!")
+                .is_err()
+        );
     }
 
     #[test]

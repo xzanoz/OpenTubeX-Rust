@@ -40,7 +40,11 @@
 //! SoundCloud/PeerTube/Rumble trending endpoint fixes
 //! from `96dd1a3`, formatted at `4c6f27c`, and the
 //! current test counts; no item was re-audited and no
-//! P0 status rose). At `4c6f27c` the web crate has 446
+//! P0 status rose), and `86dde2b` (the external
+//! load-more/Twitch wording and its `NEXT_GAPS` entry
+//! only, after `f16d4bc` wired non-Twitch home/search
+//! load-more; no status rose and the test counts were
+//! not recounted). At `4c6f27c` the web crate has 446
 //! tests (net 160, bridge 61/61 last known); CI last
 //! recorded at `e6e67a4` had Conflicts, web, rust,
 //! tvos, android, and shell on Ubuntu and Windows
@@ -113,9 +117,11 @@
 //! trending endpoints were fixed in code at `96dd1a3`
 //! (formatted at `4c6f27c`) after the earlier live
 //! check failed on the old endpoints, with no new live
-//! or desktop proof claimed, and external continuation
-//! load-more is wired in code for home/search, not yet
-//! proven live. Web 446 tests (net 160, bridge 61/61
+//! or desktop proof claimed, and continuation
+//! load-more is wired in code for the non-Twitch and Twitch
+//! home/search routes (`f16d4bc`, Twitch in this batch), not yet proven
+//! live, so it closes none of the five
+//! P0 gates. Web 446 tests (net 160, bridge 61/61
 //! last known) and the CI successes last recorded at
 //! `e6e67a4` (iOS/macOS pending) close none of them.
 //! A headless-Chromium harness run did decode
@@ -751,9 +757,20 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      at 96dd1a3 (formatted at 4c6f27c) after \
                      the earlier anonymous live check failed \
                      on the old endpoints; no new live or \
-                     desktop proof is claimed. External \
-                     continuation load-more is wired in code for home/search, \
-                     in the current batch, not yet verified.",
+                     desktop proof is claimed. Continuation \
+                     load-more is wired in code for the \
+                     non-Twitch home/search route only \
+                     (app.rs load_more_external_home, \
+                     data.rs external_home_next_requests; \
+                     f16d4bc), not yet proven live. Twitch \
+                     load-more is not wired: screens/\
+                     external.rs twitch_connection_/\
+                     twitch_search_continuation are pure \
+                     helpers with no caller, the Twitch \
+                     queries in data.rs ask for first: 30 \
+                     (search limit: 20) with no pageInfo, \
+                     edge cursor, or after: $cursor, and \
+                     no Twitch screen offers a next page.",
         status: ParityStatus::Partial,
         next_step: "P1: prove one platform end to end in a \
                     desktop build first (Rumble: home/search, \
@@ -876,7 +893,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     },
 ];
 
-/// The remaining gaps at HEAD `4c6f27c`, ranked P0 (SABR
+/// The remaining gaps at HEAD `86dde2b`, ranked P0 (SABR
 /// playback cannot start in a shipped build) through P3
 /// (polish and dedupe). Each entry is (priority, area in
 /// `PARITY_AUDIT`, file evidence), in priority order. The
@@ -897,8 +914,11 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// SoundCloud/PeerTube/Rumble trending endpoint fixes
 /// from `96dd1a3` replace the endpoints that failed the
 /// earlier live check, with no new live or desktop
-/// proof claimed, and external continuation load-more
-/// is wired in code, not yet proven live; Conflicts, web,
+/// proof claimed, and continuation load-more is
+/// wired in code for the non-Twitch home/search
+/// route only, not yet proven live, while Twitch
+/// load-more is not wired (helpers only, no caller);
+/// Conflicts, web,
 /// rust, tvos, android, and
 /// shell on Ubuntu and Windows succeeded, iOS and
 /// macOS pending, which is not a pass); the rest stand
@@ -948,7 +968,7 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P1", "Innertube and SABR data path",
      "SABR live and segment indexes are code, not proof (live-proof P0 gates 1 and 2): the bridge (rust/bridge/player-bridge.js buildMinimalSabrManifest, parseSabrSegmentIndex, SabrLiveWindow over the LIVE_METADATA head) and the structured reload signal (net UmpHostSignal::ReloadPlayer in rust/crates/opentubex-net/src/ump.rs, bridge sabr:reload-player) are mock/unit-tested only, LOGIN_REQUIRED classification and retry backoff (rust/crates/opentubex-net/src/innertube.rs) mint nothing on their own while a live attested mint is unproven, and no live SABR stream or live reload has played for real. The harness --browser run (rust/bridge/youtubei-harness.mjs, rust/bridge/README.md) decoded real SABR segments in headless Chromium (currentTime 2.398 s, playbackProven true) anonymously with no PO token, but STREAM_PROTECTION_STATUS stayed 2, sustained long-video playback is not live-verified, and no real mint or SABR/UMP playback is proven in a desktop or packaged shell build."),
     ("P1", "External routes (Twitch and friends)",
-     "External home/search and Twitch are wired code, not live proof (live-proof P0 gate 5): since e6e67a4 the non-Twitch platforms (SoundCloud, Bilibili, Dailymotion, PeerTube, media.ccc, Odysee, Rumble) load home and search through ExternalTarget::Home and screens/external_home.rs ExternalHomeScreen, planned and folded by external_home_requests/external_home_document in rust/crates/opentubex-web/src/data.rs, and since 5abca00 twitch_shell_state in app.rs supplies rewards and the sign-in/sign-out/send/redeem/follow callbacks as Some in the shell (rust/shell/src/twitch_account.rs, token never reaches the renderer; None and honest not-wired states on the plain web), with Twitch live chat reading anonymously over the IRC WebSocket (TwitchChatPanel in screens/external.rs); the SoundCloud/PeerTube/Rumble trending endpoints were fixed in code at 96dd1a3 (formatted at 4c6f27c) after the earlier live check failed on the old endpoints, with no new live or desktop proof claimed, and external continuation load-more is wired in code for home/search, not yet proven live; yet no platform has a recorded desktop home/search, open/challenge/play, or Twitch sign-in/send/redeem/follow run and embed/live playback is unproven there. (SoundCloud permalink, Odysee reference and playlist, and Bilibili series load through external_followup_requests in rust/crates/opentubex-web/src/data.rs; categories are Twitch-only in the original too.)"),
+     "External home/search and Twitch are wired code, not live proof (live-proof P0 gate 5): since e6e67a4 the non-Twitch platforms (SoundCloud, Bilibili, Dailymotion, PeerTube, media.ccc, Odysee, Rumble) load home and search through ExternalTarget::Home and screens/external_home.rs ExternalHomeScreen, planned and folded by external_home_requests/external_home_document in rust/crates/opentubex-web/src/data.rs, and since 5abca00 twitch_shell_state in app.rs supplies rewards and the sign-in/sign-out/send/redeem/follow callbacks as Some in the shell (rust/shell/src/twitch_account.rs, token never reaches the renderer; None and honest not-wired states on the plain web), with Twitch live chat reading anonymously over the IRC WebSocket (TwitchChatPanel in screens/external.rs); the SoundCloud/PeerTube/Rumble trending endpoints were fixed in code at 96dd1a3 (formatted at 4c6f27c) after the earlier live check failed on the old endpoints, with no new live or desktop proof claimed, and continuation load-more is wired in code for non-Twitch home/search (f16d4bc) and Twitch live/search in this batch (data.rs twitch_page_requests, app.rs load_more_external, TwitchScreen props), not yet proven live, so load-more closes none of the five live-proof P0 gates and gate 5 stays open; yet no platform has a recorded desktop home/search, open/challenge/play, or Twitch sign-in/send/redeem/follow run and embed/live playback is unproven there. (SoundCloud permalink, Odysee reference and playlist, and Bilibili series load through external_followup_requests in rust/crates/opentubex-web/src/data.rs; categories are Twitch-only in the original too.)"),
     ("P1", "Mobile (Android/iOS)",
      "CI builds only (live-proof P0 gate 4): Android debug APK from the tracked rust/shell/gen/android project and unsigned iOS simulator app with gen/apple generated in-job on macOS, not yet committed (CI uploads the generated gen/apple project as a review artifact and queues the macOS shell leg and iOS job FIFO per ref with queue: max, .github/workflows/rust.yml; at e6e67a4 android succeeded and iOS and macOS were still pending, and a pending job is not a pass), no emulator/simulator/device run and no signed release; mobile window takes no session proxy, PO webview refuses Android and iOS and po_token_status reports the play-without-po-token fallback with no renderer caller yet (rust/shell/src/po_token.rs), deep-link delivery unproven, tvOS has no Tauri target."),
     ("P2", "Tray, dock, and taskbar media controls",
@@ -1700,6 +1720,16 @@ mod tests {
             external_gap.2.contains("ExternalHomeScreen")
                 && external_gap.2.contains("no platform has a recorded"),
             "external gap must name home/search and its proof limit"
+        );
+        // Load-more at f16d4bc covers the non-Twitch
+        // home/search route only; Twitch has pure
+        // continuation helpers and no caller, so the gap
+        // must say so and keep P0 gate 5 open.
+        assert!(
+            external_gap.2.contains("non-Twitch home/search route only")
+                && external_gap.2.contains("Twitch live/search")
+                && external_gap.2.contains("gate 5 stays open"),
+            "external gap must state Twitch load-more wiring without live proof"
         );
         for item in PARITY_AUDIT {
             assert!(

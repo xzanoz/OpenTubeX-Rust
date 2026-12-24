@@ -6,9 +6,9 @@ be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
 first ported module; the application still runs the existing JavaScript/Vue
 code unchanged.
 
-## Status snapshot (2026-12-24, HEAD `4c6f27c`)
+## Status snapshot (2026-12-24, HEAD `86dde2b`)
 
-This is a phase report, not "full Rust done". As of HEAD `4c6f27c`
+This is a phase report, not "full Rust done". As of HEAD `86dde2b`
 (2026-12-24): logic and wiring keep moving, but no P0 below is closed.
 SABR decode is proven only as a short headless-Chromium run
 (`currentTime` 2.398 s, `playbackProven: true`,
@@ -24,8 +24,10 @@ attestation wiring (shell `attestation_produce` plus renderer merge
 into `sabr_mint_request`), and the SoundCloud/PeerTube/Rumble
 trending endpoint fixes (`96dd1a3`, formatted at `4c6f27c`);
 none of that is live evidence, and the attestation chain is not yet
-proven live. External continuation load-more is wired in code for
-home/search and is not yet proven live. Test counts last known at
+proven live. External continuation load-more is wired in code for the
+non-Twitch platforms' home/search (`f16d4bc`, plus a shell clippy
+fix at `86dde2b`) and is not yet proven live; Twitch continuation
+load-more is wired in code in this batch and not yet proven live. Test counts last known at
 this HEAD: web 446, net 160, storage 91, bridge 61/61. Rising test
 counts close logic regressions, not P0s. CI last recorded for the pushed
 external home/search change (`ed616eb`): Conflicts, web, rust, tvos,
@@ -130,7 +132,7 @@ success is the existing Swift workflow, not a Rust tvOS build.
   disruptive bugs and proven faster. The real-phone browser gate has
   not passed.
 
-### Platform parity (honest status, 2026-12-24, HEAD `4c6f27c`)
+### Platform parity (honest status, 2026-12-24, HEAD `86dde2b`)
 
 | Platform | Proven so far | Not yet proven / not done |
 | --- | --- | --- |
@@ -142,7 +144,7 @@ success is the existing Swift workflow, not a Rust tvOS build.
 
 ### Remaining gates
 
-Open P0s at HEAD `4c6f27c`, in impact order; none is closed:
+Open P0s at HEAD `86dde2b`, in impact order; none is closed:
 
 External trending live check (once, anonymous, 24 Dec 2026,
 `rust/bridge/external-trending-live.mjs`): Odysee, Dailymotion,
@@ -153,8 +155,9 @@ SoundCloud, PeerTube, and Rumble trending endpoints were then
 fixed in code (`96dd1a3`, formatted at `4c6f27c`), which replaces
 those failing endpoint choices; no new live check or desktop run
 is claimed here, so those three paths are still not proven live.
-External continuation load-more is wired in code for
-home/search and is not yet proven live.
+External continuation load-more is wired in code for the
+non-Twitch platforms' home/search (`f16d4bc`) and is not yet
+proven live; Twitch continuation load-more is wired in code in this batch, not yet proven live.
 
 
 1. **PO-token mint inside the packaged app:** the code chain is wired
@@ -218,8 +221,10 @@ home/search and is not yet proven live.
    sign-in, sending, redeeming, and follow callbacks in the shell
    since `5abca00`; on plain web those controls still name the
    missing shell wiring), but no live sign-in, send, redeem, or
-   follow run is recorded. External continuation load-more is in
-   progress in the current batch and is not yet verified.
+   follow run is recorded. External continuation load-more is wired
+   in code for the non-Twitch platforms' home/search (`f16d4bc`)
+   and is not yet proven live; Twitch continuation load-more is wired in code in this batch,
+   not yet proven live (cursor parsers exist, no document emits one yet).
 
 - **Live browser, phone plus player:** open and exercise the Leptos/WASM
   build, including the thin JS player bridge, in a real browser on a

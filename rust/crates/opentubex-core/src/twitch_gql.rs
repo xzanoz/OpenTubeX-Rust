@@ -336,6 +336,71 @@ pub fn twitch_gql_data(
     }
 }
 
+/// A connection's `pageInfo`: whether another page follows, and the
+/// cursor it starts after. Twitch's own lists put that cursor on the
+/// last edge instead (see `crate::twitch_platform::next_cursor`); this
+/// is for connections that name it `endCursor`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TwitchPageInfo {
+    pub has_next_page: bool,
+    pub end_cursor: Option<String>,
+}
+
+impl TwitchPageInfo {
+    /// The cursor to ask for the next page with, or `None` on the last
+    /// page. A page that claims a next one but names no usable cursor
+    /// ends the list too, rather than asking for the same page again.
+    pub fn next_cursor(&self) -> Option<&str> {
+        if !self.has_next_page {
+            return None;
+        }
+        self.end_cursor
+            .as_deref()
+            .filter(|cursor| crate::twitch_platform::is_valid_cursor(cursor))
+    }
+}
+
+/// Reads `pageInfo` off a connection. `None` when the connection or its
+/// `pageInfo` is missing or not an object; fields of the wrong type
+/// read as absent, as `hasNextPage === true` does in the JS.
+pub fn twitch_page_info(connection: &JsonValue) -> Option<TwitchPageInfo> {
+    let page_info = connection.get("pageInfo")?;
+    if !matches!(page_info, JsonValue::Object(_)) {
+        return None;
+    }
+    Some(TwitchPageInfo {
+        has_next_page: page_info.get("hasNextPage") == Some(&JsonValue::Bool(true)),
+        end_cursor: match page_info.get("endCursor") {
+            Some(JsonValue::String(cursor)) if !cursor.is_empty() => Some(cursor.clone()),
+            _ => None,
+        },
+    })
+}
+
+/// `variables` with `after` set to the cursor of the page to load, or
+/// null for the first page. An existing `after` is replaced, not
+/// repeated; variables that are not an object start from none. Asking
+/// for the page after the last one is the caller's to avoid: it stops
+/// when [`TwitchPageInfo::next_cursor`] is `None`.
+pub fn with_twitch_after(variables: &JsonValue, after: Option<&str>) -> JsonValue {
+    let mut entries: Vec<(String, JsonValue)> = match variables {
+        JsonValue::Object(entries) => entries
+            .iter()
+            .filter(|(name, _)| name != "after")
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    entries.push((
+        "after".to_string(),
+        match after {
+            Some(cursor) if !cursor.is_empty() => JsonValue::String(cursor.to_string()),
+            _ => JsonValue::Null,
+        },
+    ));
+    JsonValue::Object(entries)
+}
+
 /// Where a page of a video's chat replay starts: the cursor of the page,
 /// or the second of the video it starts at.
 #[derive(Clone, Debug, PartialEq)]
@@ -694,5 +759,136 @@ mod tests {
             fetch_twitch_chat_replay_page(&mut fetcher, "12345", &ChatReplayPosition::Seconds(0.0))
                 .unwrap_err();
         assert!(error.message().contains("too large"), "{}", error.message());
+    }
+
+    #[test]
+    fn reads_the_next_pages_cursor_from_page_info() {
+        let connection =
+            parse_json("{\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":\"MzA=\"},\"edges\":[]}")
+                .unwrap();
+        let page_info = twitch_page_info(&connection).unwrap();
+        assert_eq!(
+            page_info,
+            TwitchPageInfo {
+                has_next_page: true,
+                end_cursor: Some("MzA=".to_string()),
+            }
+        );
+        assert_eq!(page_info.next_cursor(), Some("MzA="));
+
+        // The last page names no next cursor, whatever endCursor says.
+        for body in [
+            "{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":\"MzA=\"}}",
+            "{\"pageInfo\":{\"endCursor\":\"MzA=\"}}",
+            // Only the boolean counts, as `hasNextPage === true` in the JS.
+            "{\"pageInfo\":{\"hasNextPage\":\"true\",\"endCursor\":\"MzA=\"}}",
+            "{\"pageInfo\":{\"hasNextPage\":1,\"endCursor\":\"MzA=\"}}",
+            "{\"pageInfo\":{\"hasNextPage\":null,\"endCursor\":\"MzA=\"}}",
+        ] {
+            let page_info = twitch_page_info(&parse_json(body).unwrap()).unwrap();
+            assert!(!page_info.has_next_page, "{body}");
+            assert_eq!(page_info.next_cursor(), None, "{body}");
+        }
+
+        // A next page without a usable cursor ends the list instead of
+        // asking for the same page again.
+        for body in [
+            "{\"pageInfo\":{\"hasNextPage\":true}}",
+            "{\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":null}}",
+            "{\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":\"\"}}",
+            "{\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":30}}",
+            "{\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":[\"MzA=\"]}}",
+            "{\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":\"bad cursor\"}}",
+        ] {
+            let page_info = twitch_page_info(&parse_json(body).unwrap()).unwrap();
+            assert!(page_info.has_next_page, "{body}");
+            assert_eq!(page_info.next_cursor(), None, "{body}");
+        }
+        let long = format!(
+            "{{\"pageInfo\":{{\"hasNextPage\":true,\"endCursor\":\"{}\"}}}}",
+            "a".repeat(301)
+        );
+        assert_eq!(
+            twitch_page_info(&parse_json(&long).unwrap())
+                .unwrap()
+                .next_cursor(),
+            None
+        );
+        // Every character Twitch's cursors use stays usable.
+        let page_info = twitch_page_info(
+            &parse_json("{\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":\"31|1:=+/.-_\"}}")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page_info.next_cursor(), Some("31|1:=+/.-_"));
+
+        // No pageInfo to read: not a connection, or not an object.
+        for body in [
+            "{}",
+            "{\"pageInfo\":null}",
+            "{\"pageInfo\":[]}",
+            "{\"pageInfo\":\"MzA=\"}",
+            "[]",
+            "null",
+            "\"pageInfo\"",
+        ] {
+            assert_eq!(twitch_page_info(&parse_json(body).unwrap()), None, "{body}");
+        }
+
+        // Duplicate keys read as the last one, as in JS.
+        let page_info = twitch_page_info(
+            &parse_json(
+                "{\"pageInfo\":{\"hasNextPage\":true,\"hasNextPage\":false,\
+                 \"endCursor\":\"old\",\"endCursor\":\"MzA=\"}}",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page_info.end_cursor.as_deref(), Some("MzA="));
+        assert_eq!(page_info.next_cursor(), None);
+    }
+
+    #[test]
+    fn builds_the_after_variable_for_the_next_page() {
+        let variables = parse_json("{\"login\":\"someone\",\"first\":20}").unwrap();
+        assert_eq!(
+            with_twitch_after(&variables, Some("MzA=")).stringify(),
+            "{\"login\":\"someone\",\"first\":20,\"after\":\"MzA=\"}"
+        );
+        // The first page asks after nothing.
+        assert_eq!(
+            with_twitch_after(&variables, None).stringify(),
+            "{\"login\":\"someone\",\"first\":20,\"after\":null}"
+        );
+        assert_eq!(
+            with_twitch_after(&variables, Some("")).stringify(),
+            "{\"login\":\"someone\",\"first\":20,\"after\":null}"
+        );
+
+        // An existing after is replaced once, however often it appears.
+        let variables =
+            parse_json("{\"after\":\"old\",\"login\":\"someone\",\"after\":\"older\"}").unwrap();
+        assert_eq!(
+            with_twitch_after(&variables, Some("MzA=")).stringify(),
+            "{\"login\":\"someone\",\"after\":\"MzA=\"}"
+        );
+
+        // Variables that are not an object start from none.
+        for variables in [JsonValue::Null, JsonValue::Array(Vec::new())] {
+            assert_eq!(
+                with_twitch_after(&variables, Some("MzA=")).stringify(),
+                "{\"after\":\"MzA=\"}"
+            );
+        }
+
+        // Page by page: the cursor read off one page loads the next.
+        let connection =
+            parse_json("{\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":\"MzA=\"}}").unwrap();
+        let page_info = twitch_page_info(&connection).unwrap();
+        let next = page_info.next_cursor();
+        assert_eq!(
+            with_twitch_after(&JsonValue::Object(Vec::new()), next).stringify(),
+            "{\"after\":\"MzA=\"}"
+        );
     }
 }

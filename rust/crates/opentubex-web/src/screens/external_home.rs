@@ -1,6 +1,9 @@
-//! Generic home/search screen for one external platform other
-//! than Twitch, which keeps its own live/categories screen
-//! ([`super::external::TwitchScreen`]).
+//! Generic home/search screen for one external platform.
+//! Twitch keeps its own live/categories screen
+//! ([`super::external::TwitchScreen`]), but nothing here assumes
+//! a platform: the load-more props below work the same for a
+//! Twitch list (cursor page, disabled while loading, retry after
+//! a failed page) as for every other platform's.
 //!
 //! Same caller boundary as the other external screens: this
 //! component never fetches and needs no account. The shell hands
@@ -171,15 +174,33 @@ pub fn external_home_heading(platform: &str, title: &str) -> String {
 }
 
 /// Whether the Load more button renders under the list: only
-/// when another page exists, the shell can load it, and cards
-/// are already shown, so there is never a dead button and never
-/// a pager under an empty, loading, or error body.
+/// when the shell can load another page, cards are already
+/// shown, and either another page exists or the last page load
+/// failed, so there is never a dead button, never a pager under
+/// an empty, loading, or error body, and a failed page load
+/// always keeps its retry even if the shell dropped `has_more`
+/// while recording the error.
 pub fn external_home_load_more_visible(
     has_more: bool,
+    has_load_error: bool,
     has_callback: bool,
     card_count: usize,
 ) -> bool {
-    has_more && has_callback && card_count > 0
+    (has_more || has_load_error) && has_callback && card_count > 0
+}
+
+/// The Load more button's label: Loading while a page (or the
+/// list itself) is loading and the button is disabled, Retry
+/// after a failed page load so the same button plainly retries
+/// it, and Load more otherwise.
+pub fn external_home_load_more_label(loading: bool, load_error: &str) -> String {
+    if loading {
+        tr("Global.Loading", "Loading…")
+    } else if !load_error.trim().is_empty() {
+        tr("User Playlists.SinglePlaylistView.Retry", "Retry")
+    } else {
+        tr("Theme Discovery.Load More", "Load more")
+    }
 }
 
 /// One platform's home or search results: platform title, a
@@ -193,8 +214,9 @@ pub fn external_home_load_more_visible(
 /// empty line only once the load has settled with no cards.
 /// With `has_more` and `on_load_more`, a Load more button under
 /// the cards reports through the callback and disables while
-/// `loading_more`; a `load_error` from that page load shows
-/// above the button with the loaded cards kept.
+/// `loading_more` (or while the list itself reloads); a
+/// `load_error` from that page load shows above the button with
+/// the loaded cards kept, and the button becomes its Retry.
 #[component]
 pub fn ExternalHomeScreen(
     platform: String,
@@ -216,7 +238,11 @@ pub fn ExternalHomeScreen(
     let mode_label = external_home_mode_label(&platform, mode);
     let card_count = cards.len();
     let body = external_home_body(&status, card_count);
-    let busy = (status == FeedStatus::Loading).to_string();
+    // A page load in flight is busy too, and it disables Load
+    // more just like a list reload does, so neither can be
+    // clicked into a second fetch.
+    let loading = loading_more || status == FeedStatus::Loading;
+    let busy = loading.to_string();
     // Only a settled load with no cards may claim empty; while
     // loading or after an error the card list's status speaks.
     let custom_empty = (body == ExternalHomeBody::Empty)
@@ -249,18 +275,18 @@ pub fn ExternalHomeScreen(
         .into_any(),
     };
     let load_error = load_error.trim().to_owned();
-    let load_more = if external_home_load_more_visible(has_more, on_load_more.is_some(), card_count)
-    {
+    let load_more = if external_home_load_more_visible(
+        has_more,
+        !load_error.is_empty(),
+        on_load_more.is_some(),
+        card_count,
+    ) {
         on_load_more
     } else {
         None
     }
     .map(|load_more| {
-        let label = if loading_more {
-            tr("Global.Loading", "Loading…")
-        } else {
-            tr("Theme Discovery.Load More", "Load more")
-        };
+        let label = external_home_load_more_label(loading, &load_error);
         view! {
             {(!load_error.is_empty()).then(|| view! {
                 <p class="externalLoadMoreError" role="alert">{load_error}</p>
@@ -268,7 +294,7 @@ pub fn ExternalHomeScreen(
             <button
                 type="button"
                 class="externalLoadMore"
-                disabled=loading_more
+                disabled=loading
                 on:click=move |_| load_more.run(())
             >
                 <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16">
@@ -462,13 +488,47 @@ mod tests {
 
     #[test]
     fn load_more_needs_another_page_a_callback_and_cards() {
-        assert!(external_home_load_more_visible(true, true, 1));
-        assert!(external_home_load_more_visible(true, true, 24));
-        // No next page, no callback, or nothing loaded yet:
-        // no button, so none of them can render a dead one.
-        assert!(!external_home_load_more_visible(false, true, 24));
-        assert!(!external_home_load_more_visible(true, false, 24));
-        assert!(!external_home_load_more_visible(true, true, 0));
-        assert!(!external_home_load_more_visible(false, false, 0));
+        assert!(external_home_load_more_visible(true, false, true, 1));
+        assert!(external_home_load_more_visible(true, false, true, 24));
+        // A failed page load keeps its retry button even when
+        // the shell no longer reports another page.
+        assert!(external_home_load_more_visible(false, true, true, 24));
+        // No next page and no error, no callback, or nothing
+        // loaded yet: no button, so none of them can render a
+        // dead one.
+        assert!(!external_home_load_more_visible(false, false, true, 24));
+        assert!(!external_home_load_more_visible(true, false, false, 24));
+        assert!(!external_home_load_more_visible(false, true, false, 24));
+        assert!(!external_home_load_more_visible(true, false, true, 0));
+        assert!(!external_home_load_more_visible(false, true, true, 0));
+        assert!(!external_home_load_more_visible(false, false, false, 0));
+    }
+
+    #[test]
+    fn load_more_label_is_loading_then_retry_then_load_more() {
+        assert_eq!(external_home_load_more_label(true, ""), "Loading…");
+        // Loading wins over a stale error: the button is
+        // disabled, so it must not invite a retry click.
+        assert_eq!(external_home_load_more_label(true, "down"), "Loading…");
+        assert_eq!(external_home_load_more_label(false, "down"), "Retry");
+        assert_eq!(external_home_load_more_label(false, ""), "Load more");
+        assert_eq!(external_home_load_more_label(false, "  "), "Load more");
+    }
+
+    #[test]
+    fn twitch_is_a_plain_home_list_here() {
+        // Twitch reusing this screen gets no trending claim and
+        // names itself in the heading and the empty line, like
+        // any other non-trending platform.
+        assert_eq!(external_home_mode("twitch", ""), ExternalHomeMode::Home);
+        assert_eq!(
+            external_home_mode("twitch", "valorant"),
+            ExternalHomeMode::Search
+        );
+        assert_eq!(external_home_heading("twitch", ""), "Twitch");
+        assert_eq!(
+            external_home_empty_text("twitch", "", ""),
+            "No Twitch items came back."
+        );
     }
 }

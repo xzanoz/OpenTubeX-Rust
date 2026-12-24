@@ -2076,6 +2076,57 @@ fn status_view(
     }
 }
 
+/// Whether the Load more button renders under a list: only when
+/// another page exists, the shell can load it, and entries are
+/// already shown, so there is never a dead button and never a
+/// pager under an empty, loading, or error body, where the
+/// status or the empty state speaks instead. Same rule as
+/// `external_home_load_more_visible` on the home/search screen.
+pub fn external_load_more_visible(has_more: bool, has_callback: bool, shown: usize) -> bool {
+    has_more && has_callback && shown > 0
+}
+
+/// The Load more button under a list whose next page the shell
+/// loads (a Twitch live, channel-tab, or category continuation,
+/// say): disabled and named Loading while that page loads, so
+/// pagination cannot double-fire, and a failed page load shows
+/// its error above the button with the loaded entries kept. The
+/// shell keeps `has_more` after such a failure, as the Vue pages
+/// keep their continuation, so the button is the retry.
+fn load_more_view(
+    has_more: bool,
+    loading_more: bool,
+    load_error: &str,
+    on_load_more: Option<Callback<()>>,
+    shown: usize,
+) -> Option<impl IntoView> {
+    let load_more = external_load_more_visible(has_more, on_load_more.is_some(), shown)
+        .then_some(on_load_more)
+        .flatten()?;
+    let load_error = load_error.trim().to_owned();
+    let label = if loading_more {
+        tr("Global.Loading", "Loading…")
+    } else {
+        tr("Theme Discovery.Load More", "Load more")
+    };
+    Some(view! {
+        {(!load_error.is_empty()).then(|| view! {
+            <p class="externalLoadMoreError" role="alert">{load_error}</p>
+        })}
+        <button
+            type="button"
+            class="externalLoadMore"
+            disabled=loading_more
+            on:click=move |_| load_more.run(())
+        >
+            <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16">
+                <path d="M3.5 6 8 10.5 12.5 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            {label}
+        </button>
+    })
+}
+
 /// One item card: thumbnail and title play it, the author opens its
 /// channel, the category opens its category page. An item without a
 /// URL renders inert, like the video card without an id.
@@ -2454,6 +2505,13 @@ pub fn ExternalChannelScreen(
     // loaded items, which keeps the old rendering unchanged.
     #[prop(default = Vec::new())] playlists: Vec<ExternalPlaylist>,
     #[prop(default = Vec::new())] channels: Vec<ExternalChannel>,
+    // Next page of the active tab, when the shell holds a
+    // continuation for it (a Twitch channel tab, say); without
+    // `on_load_more` no button renders. See `load_more_view`.
+    #[prop(default = false)] has_more: bool,
+    #[prop(default = false)] loading_more: bool,
+    #[prop(default = String::new())] load_error: String,
+    #[prop(optional)] on_load_more: Option<Callback<()>>,
 ) -> impl IntoView {
     let heading = if channel.name.is_empty() {
         platform_name(&channel.platform).to_owned()
@@ -2467,6 +2525,7 @@ pub fn ExternalChannelScreen(
         .filter(|tab| tabs.contains(&tab.as_str()))
         .unwrap_or_else(|| tabs.first().copied().unwrap_or_default().to_owned());
     let busy = (status == FeedStatus::Loading).to_string();
+    let shown = items.len() + playlists.len() + channels.len();
     let resolved_permalink = soundcloud_resolved_permalink(&channel);
     let rumble_ready = channel.platform == "rumble" && status == FeedStatus::Ready;
     view! {
@@ -2544,6 +2603,7 @@ pub fn ExternalChannelScreen(
                 empty_text(),
                 &status,
             )}
+            {load_more_view(has_more, loading_more, &load_error, on_load_more, shown)}
         </section>
     }
 }
@@ -2601,6 +2661,13 @@ pub fn ExternalCategoryScreen(
     items: Vec<ExternalItem>,
     #[prop(default = FeedStatus::Ready)] status: FeedStatus,
     #[prop(optional)] on_retry: Option<Callback<()>>,
+    // Next page of the category, when the shell holds a
+    // continuation for it (a Twitch category, say); without
+    // `on_load_more` no button renders. See `load_more_view`.
+    #[prop(default = false)] has_more: bool,
+    #[prop(default = false)] loading_more: bool,
+    #[prop(default = String::new())] load_error: String,
+    #[prop(optional)] on_load_more: Option<Callback<()>>,
 ) -> impl IntoView {
     let heading = if category.name.is_empty() {
         platform_name(&category.platform).to_owned()
@@ -2608,6 +2675,7 @@ pub fn ExternalCategoryScreen(
         category.name.clone()
     };
     let busy = (status == FeedStatus::Loading).to_string();
+    let shown = items.len();
     view! {
         <section class="externalCategoryPage" aria-busy=busy>
             <h2>{heading.clone()}</h2>
@@ -2626,6 +2694,7 @@ pub fn ExternalCategoryScreen(
             {original_link(&category.url, &category.platform)}
             {status_view(&status, &category.platform, on_retry)}
             {item_list(items, empty_text(), &status)}
+            {load_more_view(has_more, loading_more, &load_error, on_load_more, shown)}
         </section>
     }
 }
@@ -3463,6 +3532,15 @@ pub fn TwitchScreen(
     #[prop(default = RwSignal::new(None))] sign_in_pending: RwSignal<Option<TwitchSignInPending>>,
     #[prop(default = None)] on_sign_in: Option<Callback<()>>,
     #[prop(default = None)] on_sign_out: Option<Callback<()>>,
+    // Next page of the live streams, when the shell holds their
+    // continuation; the categories tab has none, as in
+    // `TwitchPage.vue`, so the button renders under the live
+    // list only. Without `on_load_more` no button renders.
+    // See `load_more_view`.
+    #[prop(default = false)] has_more: bool,
+    #[prop(default = false)] loading_more: bool,
+    #[prop(default = String::new())] load_error: String,
+    #[prop(optional)] on_load_more: Option<Callback<()>>,
 ) -> impl IntoView {
     let (tab, set_tab) = signal("live".to_owned());
     let (query, set_query) = signal(String::new());
@@ -3574,11 +3652,21 @@ pub fn TwitchScreen(
                         }.into_any()
                     }
                 } else {
-                    item_list(
-                        live.clone(),
-                        tr("Twitch Page.No Live Streams", "No live streams right now."),
-                        &status,
-                    )
+                    view! {
+                        {item_list(
+                            live.clone(),
+                            tr("Twitch Page.No Live Streams", "No live streams right now."),
+                            &status,
+                        )}
+                        {load_more_view(
+                            has_more,
+                            loading_more,
+                            &load_error,
+                            on_load_more,
+                            live.len(),
+                        )}
+                    }
+                    .into_any()
                 }
             }}
         </section>
@@ -5414,6 +5502,19 @@ mod tests {
             twitch_search_continuation(&json!({ "cursor": "next" })),
             None
         );
+    }
+
+    #[test]
+    fn load_more_needs_another_page_a_callback_and_entries() {
+        assert!(external_load_more_visible(true, true, 1));
+        assert!(external_load_more_visible(true, true, 24));
+        // The last page, an unwired shell, and an empty list
+        // (where the status or the empty state speaks) all hide
+        // the button instead of leaving a dead one.
+        assert!(!external_load_more_visible(false, true, 24));
+        assert!(!external_load_more_visible(true, false, 24));
+        assert!(!external_load_more_visible(true, true, 0));
+        assert!(!external_load_more_visible(false, false, 0));
     }
 
     #[test]

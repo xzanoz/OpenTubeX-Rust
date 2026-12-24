@@ -23,6 +23,13 @@
 // Exit code 0 only when every request answers HTTP 200 with no
 // GraphQL errors and the home lists are non-empty. Failures (blocked
 // network, integrity wall, schema drift) are reported as-is.
+//
+// checkChannelLoadMore below is the channel videos/clips load-more
+// page (cursor from the previous page), exported for the offline
+// test in twitch-harness.test.mjs; the CLI run above does not chain
+// it yet. It is fetch-tier evidence only: tier "fetch" and passed
+// false however clean the page, like external-trending-live.mjs;
+// render and playback stay manual-pending.
 
 const GQL_URL = 'https://gql.twitch.tv/gql'
 // Public client IDs, copied from twitch_gql_request in data.rs: the
@@ -98,6 +105,37 @@ const search = (query) =>
     true
   )
 
+// Load-more cursor rules mirrored from twitch_platform.rs in
+// opentubex-core: CURSOR_PATTERN (is_valid_cursor), PAGE_FIELDS,
+// tab_fields, and next_cursor (only pageInfo.hasNextPage === true
+// and a valid last-edge cursor continue; anything else is the
+// last page).
+export const isValidCursor = (cursor) =>
+  typeof cursor === 'string' &&
+  cursor.length >= 1 &&
+  cursor.length <= 300 &&
+  /^[\w|:=+/.-]+$/.test(cursor)
+
+export function nextCursor (connection) {
+  if (connection?.pageInfo?.hasNextPage !== true) return null
+  const last = connection.edges?.at(-1)?.cursor
+  return isValidCursor(last) ? last : null
+}
+
+// tab_fields with a cursor: the next channel videos/clips page,
+// cursor sent as a variable, never interpolated into the query.
+export function channelLoadMore (login, cursor, clips = false) {
+  const list = clips
+    ? `clips(first: 30, after: $cursor, criteria: { period: ALL_TIME, sort: VIEWS_DESC }) { pageInfo { hasNextPage } edges { cursor node { ${CLIP_FIELDS} } } }`
+    : `videos(first: 30, after: $cursor, sort: TIME) { pageInfo { hasNextPage } edges { cursor node { ${VIDEO_FIELDS} } } }`
+  return gqlRequest(
+    `channel-load-more:${login}`,
+    `query($login: String, $cursor: String) { user(login: $login) { ${list} } }`,
+    { login, cursor },
+    true
+  )
+}
+
 const edges = (node) =>
   Array.isArray(node?.edges) ? node.edges.map((e) => e?.node).filter(Boolean) : []
 const present = (obj, keys) => keys.filter((k) => obj?.[k] != null && obj[k] !== '')
@@ -166,10 +204,10 @@ function summarize(name, data) {
   return { items: 0 }
 }
 
-async function run(request) {
+async function run(request, fetchImpl = fetch) {
   const started = Date.now()
   try {
-    const response = await fetch(request.url, {
+    const response = await fetchImpl(request.url, {
       method: 'POST',
       headers: request.headers,
       body: JSON.stringify(request.body),
@@ -207,54 +245,95 @@ async function run(request) {
   }
 }
 
-const args = process.argv.slice(2)
-const opt = (flag) => {
-  const i = args.indexOf(flag)
-  return i >= 0 ? args[i + 1] : undefined
-}
-if (args.includes('--help')) {
-  console.log(
-    'Usage: node rust/bridge/twitch-harness.mjs [--login <login>] [--category <slug>] [--search <query>] [--clips] [--dry-run]'
-  )
-  process.exit(0)
+// One anonymous load-more page. An invalid cursor never reaches
+// the network. passed stays false even on a clean page: this is
+// fetch-tier evidence only, not a render/playback pass.
+export async function checkChannelLoadMore (login, cursor, fetchImpl = fetch, clips = false) {
+  const base = {
+    name: `channel-load-more:${login}`,
+    tier: 'fetch',
+    passed: false,
+    anonymous: true,
+    accountTokenSent: false,
+    cookiesSent: false
+  }
+  if (!isValidCursor(cursor)) {
+    return { ...base, ok: false, httpStatus: null, items: 0, nextCursor: null, error: 'invalid cursor' }
+  }
+  const result = await run(channelLoadMore(login, cursor, clips), fetchImpl)
+  const connection = clips
+    ? result.data?.user?.clips
+    : result.data?.user?.videos
+  const items = edges(connection).length
+  const ok =
+    result.httpStatus === 200 &&
+    !(result.graphqlErrors?.length > 0) &&
+    items > 0
+  return {
+    ...base,
+    ok,
+    httpStatus: result.httpStatus,
+    items,
+    nextCursor: nextCursor(connection),
+    graphqlErrors: result.graphqlErrors ?? [],
+    error: ok ? null : result.error ?? 'load-more page not clean'
+  }
 }
 
-const planned = [homeStreams(), homeGames()]
-if (opt('--category')) planned.push(category(opt('--category')))
-if (opt('--search')) planned.push(search(opt('--search')))
-if (args.includes('--dry-run')) {
-  console.log(
-    JSON.stringify(
-      planned.map(({ name, client, url }) => ({ name, client, url })),
-      null,
-      2
+async function main () {
+  const args = process.argv.slice(2)
+  const opt = (flag) => {
+    const i = args.indexOf(flag)
+    return i >= 0 ? args[i + 1] : undefined
+  }
+  if (args.includes('--help')) {
+    console.log(
+      'Usage: node rust/bridge/twitch-harness.mjs [--login <login>] [--category <slug>] [--search <query>] [--clips] [--dry-run]'
     )
+    process.exit(0)
+  }
+
+  const planned = [homeStreams(), homeGames()]
+  if (opt('--category')) planned.push(category(opt('--category')))
+  if (opt('--search')) planned.push(search(opt('--search')))
+  if (args.includes('--dry-run')) {
+    console.log(
+      JSON.stringify(
+        planned.map(({ name, client, url }) => ({ name, client, url })),
+        null,
+        2
+      )
+    )
+    process.exit(0)
+  }
+
+  const results = []
+  for (const request of planned) results.push(await run(request))
+
+  // Channel plan: --login, else the first home stream's broadcaster,
+  // so the default run also proves the channel path on a live login.
+  const login =
+    opt('--login') ?? results[0]?.data?.streams?.edges?.[0]?.node?.broadcaster?.login
+  if (login) results.push(await run(channel(login, args.includes('--clips'))))
+
+  const ok = results.every(
+    (r) =>
+      r.httpStatus === 200 &&
+      !(r.graphqlErrors?.length > 0) &&
+      (r.found ?? r.items > 0)
   )
-  process.exit(0)
+  const report = {
+    harness: 'twitch-harness',
+    anonymous: true,
+    accountTokenSent: false,
+    cookiesSent: false,
+    ok,
+    results: results.map(({ data, ...rest }) => rest)
+  }
+  console.log(JSON.stringify(report, null, 2))
+  process.exit(ok ? 0 : 1)
 }
 
-const results = []
-for (const request of planned) results.push(await run(request))
-
-// Channel plan: --login, else the first home stream's broadcaster,
-// so the default run also proves the channel path on a live login.
-const login =
-  opt('--login') ?? results[0]?.data?.streams?.edges?.[0]?.node?.broadcaster?.login
-if (login) results.push(await run(channel(login, args.includes('--clips'))))
-
-const ok = results.every(
-  (r) =>
-    r.httpStatus === 200 &&
-    !(r.graphqlErrors?.length > 0) &&
-    (r.found ?? r.items > 0)
-)
-const report = {
-  harness: 'twitch-harness',
-  anonymous: true,
-  accountTokenSent: false,
-  cookiesSent: false,
-  ok,
-  results: results.map(({ data, ...rest }) => rest)
+if (import.meta.url === `file://${process.argv[1]}`) {
+  await main()
 }
-console.log(JSON.stringify(report, null, 2))
-process.exit(ok ? 0 : 1)
