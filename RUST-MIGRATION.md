@@ -6,9 +6,9 @@ be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
 first ported module; the application still runs the existing JavaScript/Vue
 code unchanged.
 
-## Status snapshot (2026-12-24, HEAD `86a6ace`)
+## Status snapshot (2026-12-24, HEAD `8aabf6d`)
 
-This is a phase report, not "full Rust done". As of HEAD `86a6ace`
+This is a phase report, not "full Rust done". As of HEAD `8aabf6d`
 (2026-12-24): logic and wiring keep moving, but no P0 below is closed.
 SABR decode is proven only as a short headless-Chromium run
 (`currentTime` 2.398 s, `playbackProven: true`,
@@ -453,17 +453,31 @@ pairing, external desktop, or Twitch account run is
 recorded, watching still needs no account, YouTube
 stays in front with the external platforms behind
 the one "Platform lain" menu, and all five P0s
+below stay open; no P0 status rises. At `8aabf6d`
+the proof paths were hardened further in code,
+harness, and CI configuration only: mint expiry,
+SABR attestation-pending answers returned for a
+fresh token instead of re-POSTing the pending one,
+a gate phone screen, recorder vetoes, pairing
+branchless AES, downloads refusing symlinked
+files at open, cast discovery limited to LAN
+sources, and CI actions SHA-pinned. No live mint,
+SABR, phone, device, downloads, pairing, cast,
+external desktop, or Twitch account run is
+recorded, watching still needs no account, YouTube
+stays in front with the external platforms behind
+the one "Platform lain" menu, and all five P0s
 below stay open; no P0 status rises.
-Latest known test counts: web 475, net 194, and
-bridge 218/218 in total; storage 91 is last known,
+Latest known test counts: web 475, net 195, and
+bridge 220/220 in total; storage 91 is last known,
 not recounted here. Rising test counts close logic
-regressions, not P0s. No CI result for `86a6ace` is
-recorded here. The latest CI reported before it had
-Conflicts, rust, web, and tvos succeeded and the rest
-still running or queued when reported, so nothing
-else is claimed green here; running or queued is
-not a pass, and that report is not a result for
-`86a6ace`. The tvos success is the existing Swift
+regressions, not P0s. No CI result for `8aabf6d` is
+recorded here. The latest CI reported before
+`86a6ace` had Conflicts, rust, web, and tvos
+succeeded and the rest still running or queued
+when reported, so nothing else is claimed green
+here; running or queued is not a pass, and that
+report is not a result for `8aabf6d`. The tvos success is the existing Swift
 workflow, not a Rust tvOS build.
 
 - **Pure logic (phase 2): ported in code, not the shipped
@@ -480,7 +494,7 @@ workflow, not a Rust tvOS build.
   the Innertube transport, the subscription RSS parser, SponsorBlock,
   SABR/UMP (including pushing a fresh PO token into the running SABR
   plugin for later segment requests), and the raw attestation producer
-  in front of PO-token minting (194 tests). The local extractor stays
+  in front of PO-token minting (195 tests). The local extractor stays
   in the JS bridge
   (phase 7).
 - **Web renderer (phase 6): started, not yet the live site.** The Leptos
@@ -541,7 +555,7 @@ workflow, not a Rust tvOS build.
   is the one documented bridge (Shaka Player, Innertube/youtubei.js
   extractor, PO-token/BotGuard hook); the Rust player state machine,
   queue, quality, caption, and SponsorBlock logic sits around it. The
-  bridge surface is mock-tested (218/218 bridge tests in
+  bridge surface is mock-tested (220/220 bridge tests in
   total across `rust/bridge/*.test.mjs`). bgutils-js 4.0.3 is vendored
   under `rust/bridge/vendor/bgutils-js-4.0.3/` and synced to
   `dist/bgutils/`; minting is vendor-only everywhere (the bridge and
@@ -573,7 +587,7 @@ workflow, not a Rust tvOS build.
   disruptive bugs and proven faster. The real-phone browser gate has
   not passed.
 
-### Platform parity (honest status, 2026-12-24, HEAD `86a6ace`)
+### Platform parity (honest status, 2026-12-24, HEAD `8aabf6d`)
 
 | Platform | Proven so far | Not yet proven / not done |
 | --- | --- | --- |
@@ -585,7 +599,7 @@ workflow, not a Rust tvOS build.
 
 ### Remaining gates
 
-Open P0s at HEAD `86a6ace`, in impact order; all five stay open, none is closed:
+Open P0s at HEAD `8aabf6d`, in impact order; all five stay open, none is closed:
 
 External trending live check (once, anonymous, 24 Dec 2026,
 `rust/bridge/external-trending-live.mjs`): Odysee, Dailymotion,
@@ -817,7 +831,7 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    run and no live Twitch account run is recorded, so this
    P0 stays open.
 
-Next code gaps, largest first (audit at `86a6ace`; code
+Next code gaps, largest first (audit at `8aabf6d`; code
 gaps, separate from the live evidence each P0 waits on):
 
 1. Plain web has no UMP host hook, so SABR segment
@@ -851,7 +865,7 @@ gaps, separate from the live evidence each P0 waits on):
   in Node/jsdom, and SABR segments decoded in headless Chromium
   (2.398 s, `playbackProven: true`, status 2); the packaged-app mint
   and playback, a phone, and a fully attested long session are still
-  open. Mock tests (218/218 bridge) do not close this.
+  open. Mock tests (220/220 bridge) do not close this.
 - **yt.nazuaf.com switch-over:** only after the live-browser gate above;
   it has not been pointed at the Rust build yet.
 - **README replacement:** only after the port works normally and is

@@ -592,7 +592,12 @@ runbook):
    itself (same origin + pathname after redirects and
    `/dist/` vs `/dist/index.html` included, a copy of the other
    build plus a dummy asset included), a stub-sized wasm, a
-   computed boot load, and any redirect that adds a query. Only
+   computed load in an inline or fetched script (the dist
+   bridge's own `import(url)` of its player/extractor included,
+   so the current dist earns that warning until those loads are
+   named in the measured set; a warned report is the honest
+   record, not a reason to rerun until clean), and any redirect
+   that adds a query. Only
    `measured-manual-pending` with exit code 0 is a clean
    measurement, and it is still not a gate pass: check its
    `head` equals the recorded HEAD, its `generatedAt` is this

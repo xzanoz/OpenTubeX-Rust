@@ -45,7 +45,10 @@
 //! (`usePairingCode` with `invite: false`), and
 //! [`pairing_status`] polls that recipient session, then
 //! consumes and opens the sealed transfer once it is
-//! approved. [`PairingFlowState`] holds the one active
+//! approved; it also polls a minted invite (the source
+//! `pollInvite`: 404 until the other device registers,
+//! then the request rebuilt from that session for the
+//! user to confirm by comparison code before approving). [`PairingFlowState`] holds the one active
 //! flow shell-side, so the recipient private key and
 //! pairing secret never cross to the renderer; only the
 //! codes meant to be shown and, after approval, the
@@ -80,10 +83,12 @@
 
 use hpke::rand_core::{Infallible, TryCryptoRng, TryRng};
 use hpke::{Deserializable, Kem as _, OpModeR, OpModeS, PskBundle, Serializable};
+use opentubex_core::sync_pairing::INVITE_TTL_MS;
 use opentubex_core::sync_pairing_payload::{
     bind_pairing_request_to_account, create_pairing_invite_payload, create_pairing_qr_payload,
-    is_valid_pairing_qr_request, pairing_comparison_code, parse_pairing_invite_payload,
-    parse_pairing_qr_payload, BoundPairingQrRequest, PairingInvite, PairingQrRequest,
+    is_valid_pairing_qr_request, pairing_comparison_code, pairing_request_from_invite_session,
+    parse_pairing_invite_payload, parse_pairing_qr_payload, BoundPairingQrRequest, PairingInvite,
+    PairingQrRequest,
 };
 use opentubex_core::sync_pairing_transfer::{
     create_pairing_invite, create_pairing_recipient, create_pairing_request, decrypt_pairing_key,
@@ -1048,11 +1053,17 @@ enum PairingFlow {
     Busy,
     /// This device minted an invite for another device.
     /// Nothing is registered with the server until that
-    /// device redeems it, so there is nothing to poll or
-    /// cancel here; the invite is held so a later approver
-    /// step can bind to it, and so replacing it is explicit.
-    #[allow(dead_code)]
-    Inviter { invite: PairingInvite },
+    /// device redeems it; `pairing_status` polls for that
+    /// registration until `expires_at_ms` (the source
+    /// invite TTL), then hands the rebuilt request to the
+    /// renderer as a confirm step. Replacing the flow
+    /// cancels a registered session best-effort, except
+    /// when the replacement is the approval of that very
+    /// session.
+    Inviter {
+        invite: PairingInvite,
+        expires_at_ms: i64,
+    },
     /// This device redeemed an invite and waits for the
     /// inviting account to approve its session.
     Recipient(Box<RecipientFlow>),
@@ -1129,18 +1140,17 @@ impl PairingFlowState {
         *self.lock() = flow;
     }
 
-    /// Takes the recipient flow out for a status step,
-    /// marking the state busy. An inviter flow stays put:
-    /// it has no session to poll, which is reported as no
-    /// waiting session rather than clearing the invite.
-    fn take_recipient(&self) -> Result<Box<RecipientFlow>, String> {
+    /// Takes the pollable flow (recipient or inviter) out
+    /// for a status step, marking the state busy. An
+    /// approver claim is not pollable: it waits on the
+    /// user retrying the same code, not on the server.
+    fn take_pollable(&self) -> Result<PairingFlow, String> {
         let mut slot = self.lock();
         match slot.as_ref() {
             Some(PairingFlow::Busy) => Err("A pairing step is already in progress.".to_owned()),
-            Some(PairingFlow::Recipient(_)) => match slot.replace(PairingFlow::Busy) {
-                Some(PairingFlow::Recipient(flow)) => Ok(flow),
-                _ => unreachable!("checked recipient above"),
-            },
+            Some(PairingFlow::Recipient(_) | PairingFlow::Inviter { .. }) => Ok(slot
+                .replace(PairingFlow::Busy)
+                .expect("checked pollable above")),
             _ => Err("No pairing session is waiting for approval.".to_owned()),
         }
     }
@@ -1179,19 +1189,35 @@ fn now_ms() -> i64 {
 }
 
 /// Best-effort cancel of a flow a new action replaces, so
-/// a replaced recipient session cannot still be approved.
-/// Failure is ignored: the replacement proceeds either
-/// way, and the old session expires on its own.
+/// a replaced recipient or invite session cannot still be
+/// approved (the source `releaseInvite` deletes a session
+/// registered under the invite). Failure is ignored: the
+/// replacement proceeds either way, and the old session
+/// expires on its own. `keep_session_id` spares the invite
+/// session the replacement is about to approve.
 fn cancel_replaced<T: PairingTransport>(
     replaced: Option<PairingFlow>,
+    keep_session_id: Option<&str>,
     make_transport: &mut impl FnMut(&str) -> T,
 ) {
-    if let Some(PairingFlow::Recipient(flow)) = replaced {
-        if let Some(mut client) =
-            PairingClient::with_transport(&flow.origin, None, make_transport(&flow.origin))
+    let target = match replaced {
+        Some(PairingFlow::Recipient(flow)) => Some((
+            flow.origin,
+            flow.recipient.session_id,
+            flow.recipient.recipient_token,
+        )),
+        Some(PairingFlow::Inviter { invite, .. })
+            if keep_session_id != Some(invite.session_id.as_str()) =>
         {
-            let _ =
-                client.cancel_session(&flow.recipient.session_id, &flow.recipient.recipient_token);
+            Some((invite.origin, invite.session_id, invite.recipient_token))
+        }
+        _ => None,
+    };
+    if let Some((origin, session_id, recipient_token)) = target {
+        if let Some(mut client) =
+            PairingClient::with_transport(&origin, None, make_transport(&origin))
+        {
+            let _ = client.cancel_session(&session_id, &recipient_token);
         }
     }
 }
@@ -1504,8 +1530,11 @@ fn pairing_action_with<T: PairingTransport>(
                 );
             };
             let replaced = state.begin()?;
-            cancel_replaced(replaced, &mut make_transport);
-            state.finish(Some(PairingFlow::Inviter { invite }));
+            cancel_replaced(replaced, None, &mut make_transport);
+            state.finish(Some(PairingFlow::Inviter {
+                invite,
+                expires_at_ms: now_ms() + INVITE_TTL_MS as i64,
+            }));
             Ok(serde_json::json!({
                 "state": "created",
                 "code": code,
@@ -1536,7 +1565,7 @@ fn pairing_action_with<T: PairingTransport>(
                 .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
 
             let replaced = state.begin()?;
-            cancel_replaced(replaced, &mut make_transport);
+            cancel_replaced(replaced, None, &mut make_transport);
             let registered = (|| {
                 let mut client = PairingClient::with_transport(
                     &invite.origin,
@@ -1651,7 +1680,10 @@ fn pairing_action_with<T: PairingTransport>(
                     Some(flow)
                 }
                 other => {
-                    cancel_replaced(other, &mut make_transport);
+                    // Approving the session this device's own
+                    // invite registered keeps that session;
+                    // any other replaced flow is cancelled.
+                    cancel_replaced(other, Some(&request.session_id), &mut make_transport);
                     None
                 }
             };
@@ -1750,15 +1782,29 @@ fn pairing_action_with<T: PairingTransport>(
 
 /// The `pairing_status` command body, generic over the
 /// transport so tests drive it against a fake. A waiting
-/// or failed poll restores the recipient flow for the
-/// next poll; only a completed pairing (or a transfer
-/// that does not authenticate, after the one-shot consume)
-/// clears it.
+/// or failed poll restores the flow for the next poll;
+/// only a completed pairing, an expired invite, or a
+/// session that no longer matches the invite clears it.
 fn pairing_status_with<T: PairingTransport>(
     state: &PairingFlowState,
+    make_transport: impl FnMut(&str) -> T,
+) -> Result<serde_json::Value, String> {
+    pairing_status_at(state, now_ms(), make_transport)
+}
+
+fn pairing_status_at<T: PairingTransport>(
+    state: &PairingFlowState,
+    now: i64,
     mut make_transport: impl FnMut(&str) -> T,
 ) -> Result<serde_json::Value, String> {
-    let flow = state.take_recipient()?;
+    let flow = match state.take_pollable()? {
+        PairingFlow::Recipient(flow) => flow,
+        PairingFlow::Inviter {
+            invite,
+            expires_at_ms,
+        } => return inviter_poll(state, invite, expires_at_ms, now, &mut make_transport),
+        _ => unreachable!("take_pollable only returns recipient or inviter"),
+    };
     let origin = flow.origin.clone();
     let outcome = (|| {
         let mut client =
@@ -1780,9 +1826,9 @@ fn pairing_status_with<T: PairingTransport>(
         let bound = bind_pairing_request_to_account(flow.request.clone(), flow.account_id.clone())
             .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
         let matches = if session.account_id.is_none() {
-            session.matches_unclaimed_request(&flow.request, session.approved, now_ms())
+            session.matches_unclaimed_request(&flow.request, session.approved, now)
         } else {
-            session.matches_bound_request(&bound, session.approved, now_ms())
+            session.matches_bound_request(&bound, session.approved, now)
         };
         if !matches {
             return Err("The pairing request changed on the sync server.".to_owned());
@@ -1840,6 +1886,89 @@ fn pairing_status_with<T: PairingTransport>(
             // refusal instead of inventing a state here.
             state.finish(Some(PairingFlow::Recipient(flow)));
             Err(error)
+        }
+    }
+}
+
+/// One invite poll (the source `pollInvite`): 404 means
+/// the other device has not registered its key yet, so
+/// the invite waits until its TTL runs out; a registered
+/// session is rebuilt into the pairing request through
+/// core (unclaimed, unapproved, unexpired, echoing this
+/// invite) and returned as a `confirm` step carrying the
+/// request code and the comparison code both devices
+/// show. The code carries the pairing secret, like the
+/// invite and recipient codes already returned to the
+/// renderer; it is never rendered or logged there, only
+/// sent back if the user approves. The inviter flow is
+/// restored on waiting, confirm, and transient failure,
+/// so approving that session (or replacing the flow,
+/// which cancels it) stays possible; an expired invite
+/// or a changed session cancels best-effort and clears.
+fn inviter_poll<T: PairingTransport>(
+    state: &PairingFlowState,
+    invite: PairingInvite,
+    expires_at_ms: i64,
+    now: i64,
+    make_transport: &mut impl FnMut(&str) -> T,
+) -> Result<serde_json::Value, String> {
+    let origin = invite.origin.clone();
+    let restore = |state: &PairingFlowState, invite: PairingInvite| {
+        state.finish(Some(PairingFlow::Inviter {
+            invite,
+            expires_at_ms,
+        }));
+    };
+    let mut client = match PairingClient::with_transport(&origin, None, make_transport(&origin)) {
+        Some(client) => client,
+        None => {
+            restore(state, invite);
+            return Err(INVALID_PAIRING_CODE_MESSAGE.to_owned());
+        }
+    };
+    let session = match client.get_session(&invite.session_id, &invite.recipient_token) {
+        Ok(session) => session,
+        Err(PairingExchangeError::Http(404)) if now < expires_at_ms => {
+            restore(state, invite);
+            return Ok(serde_json::json!({ "state": "waiting", "origin": origin }));
+        }
+        Err(PairingExchangeError::Http(404)) => {
+            // Nobody registered before the invite expired.
+            let _ = client.cancel_session(&invite.session_id, &invite.recipient_token);
+            state.finish(None);
+            return Err("The pairing request changed on the sync server.".to_owned());
+        }
+        Err(error) => {
+            restore(state, invite);
+            return Err(exchange_error(error));
+        }
+    };
+    let request =
+        pairing_request_from_invite_session(&invite, &session.as_core(SESSION_FIELDS), now)
+            .and_then(|request| {
+                let comparison_code = pairing_comparison_code(&request)?;
+                let code = create_pairing_qr_payload(&request)?;
+                Some((request, comparison_code, code))
+            });
+    match request {
+        Some((request, comparison_code, code)) => {
+            let value = serde_json::json!({
+                "state": "confirm",
+                "origin": origin,
+                "code": code,
+                "comparisonCode": comparison_code,
+                "recipientDeviceName": request.recipient_device_name,
+            });
+            restore(state, invite);
+            Ok(value)
+        }
+        None => {
+            // Claimed, approved, expired, or not this
+            // invite's session: delete it so it cannot be
+            // approved later, as `releaseInvite` does.
+            let _ = client.cancel_session(&invite.session_id, &invite.recipient_token);
+            state.finish(None);
+            Err("The pairing request changed on the sync server.".to_owned())
         }
     }
 }
@@ -1912,10 +2041,13 @@ pub async fn pairing_action(
     .map_err(|_| "The pairing step failed.".to_owned())?
 }
 
-/// Polls the waiting recipient session once: `waiting`
-/// until the inviting account approves, then `paired`
-/// with the transfer for the renderer to store. Without a
-/// recipient session this refuses instead of inventing a
+/// Polls the active flow once: a recipient session is
+/// `waiting` until the inviting account approves, then
+/// `paired` with the transfer for the renderer to store;
+/// a minted invite is `waiting` until the other device
+/// registers, then `confirm` with its request and
+/// comparison code for the user to approve. Without a
+/// pollable flow this refuses instead of inventing a
 /// state.
 #[tauri::command]
 pub async fn pairing_status(
@@ -3070,9 +3202,175 @@ mod tests {
             parse_pairing_invite_payload(created["code"].as_str().expect("code")).expect("invite");
         assert_eq!(invite.origin, ORIGIN);
         assert_eq!(invite.account_id, ACCOUNT_ID);
-        // An inviter has no session to poll.
+        // The inviter polls: 404 is the other device not
+        // having registered yet, so it waits.
+        fake.queue(vec![FlowResponse::Fixed(404, "{}".to_owned())]);
+        assert_eq!(
+            flow_status(&state, &fake).expect("waiting"),
+            serde_json::json!({"state": "waiting", "origin": ORIGIN})
+        );
+        assert_eq!(
+            fake.requests(),
+            [(
+                "GET".to_owned(),
+                format!("{ORIGIN}/v1/pairing/{}", invite.session_id)
+            )]
+        );
+    }
+
+    /// A session record for `session_id` carrying the
+    /// vector recipient's key and device, unclaimed unless
+    /// `account_id` is given.
+    fn invite_session_body(session_id: &str, account_id: Option<&str>) -> String {
+        let recipient = vector_request().request;
+        serde_json::json!({
+            "version": 1,
+            "id": session_id,
+            "account_id": account_id,
+            "recipient_public_key": recipient.recipient_public_key,
+            "recipient_device_id": recipient.recipient_device_id,
+            "recipient_device_name": recipient.recipient_device_name,
+            "approving_device_id": null,
+            "expires_at": 4_102_444_800_000i64,
+            "approved": false,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn inviter_poll_confirms_then_approver_keeps_the_session() {
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        let created = flow_action(
+            &state,
+            &fake,
+            "createPairingCode",
+            None,
+            Some(ORIGIN),
+            None,
+            Some(ACCOUNT_ID),
+        )
+        .expect("created");
+        let invite =
+            parse_pairing_invite_payload(created["code"].as_str().expect("code")).expect("invite");
+
+        // The other device registered: the poll rebuilds
+        // its request and shows the comparison code.
+        fake.queue(vec![FlowResponse::Fixed(
+            200,
+            invite_session_body(&invite.session_id, None),
+        )]);
+        let confirm = flow_status(&state, &fake).expect("confirm");
+        assert_eq!(confirm["state"], "confirm");
+        assert_eq!(confirm["origin"], ORIGIN);
+        assert_eq!(confirm["recipientDeviceName"], "Vector laptop");
+        let request =
+            parse_pairing_qr_payload(confirm["code"].as_str().expect("code")).expect("request");
+        assert_eq!(request.session_id, invite.session_id);
+        // The rebuilt request carries the invite's secret
+        // (compared, never printed) and the comparison
+        // code the recipient device shows.
+        assert!(request.pairing_secret == invite.pairing_secret);
+        assert_eq!(
+            confirm["comparisonCode"].as_str().expect("comparison"),
+            pairing_comparison_code(&request).expect("comparison")
+        );
+
+        // Approving that code claims and approves the same
+        // session; replacing the inviter flow must not
+        // cancel it first.
+        let claim = format!(
+            r#"{{"session":{},"jwt":"fresh.pairing.token"}}"#,
+            invite_session_body(&invite.session_id, Some(ACCOUNT_ID))
+        );
+        fake.queue(vec![
+            FlowResponse::Fixed(200, claim),
+            FlowResponse::Fixed(200, "{}".to_owned()),
+        ]);
+        let approved = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            confirm["code"].as_str(),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect("approved");
+        assert_eq!(approved["state"], "approved");
+        assert_eq!(
+            approved["comparisonCode"], confirm["comparisonCode"],
+            "the confirmed code is the approved one"
+        );
+        let requests = fake.requests();
+        let methods: Vec<&str> = requests.iter().map(|(method, _)| method.as_str()).collect();
+        assert_eq!(methods, ["GET", "POST", "PUT"], "no DELETE before approve");
+    }
+
+    #[test]
+    fn inviter_poll_changed_or_expired_cancels_and_clears() {
+        // A session already claimed by an account is not
+        // this invite's to confirm: it is deleted and the
+        // flow clears.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        let created = flow_action(
+            &state,
+            &fake,
+            "createPairingCode",
+            None,
+            Some(ORIGIN),
+            None,
+            Some(ACCOUNT_ID),
+        )
+        .expect("created");
+        let invite =
+            parse_pairing_invite_payload(created["code"].as_str().expect("code")).expect("invite");
+        fake.queue(vec![
+            FlowResponse::Fixed(
+                200,
+                invite_session_body(&invite.session_id, Some(ACCOUNT_ID)),
+            ),
+            FlowResponse::Fixed(200, "{}".to_owned()),
+        ]);
+        let refused = flow_status(&state, &fake).expect_err("changed");
+        assert!(refused.contains("changed"), "{refused}");
+        assert!(!refused.contains(&invite.pairing_secret));
+        assert_eq!(
+            fake.requests().last().map(|(method, _)| method.as_str()),
+            Some("DELETE")
+        );
         assert!(flow_status(&state, &fake)
-            .expect_err("no session")
+            .expect_err("cleared")
+            .contains("No pairing session"));
+
+        // Nobody registers before the invite TTL: the poll
+        // stops waiting, cancels, and clears.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        flow_action(
+            &state,
+            &fake,
+            "createPairingCode",
+            None,
+            Some(ORIGIN),
+            None,
+            Some(ACCOUNT_ID),
+        )
+        .expect("created");
+        fake.queue(vec![
+            FlowResponse::Fixed(404, "{}".to_owned()),
+            FlowResponse::Fixed(404, "{}".to_owned()),
+        ]);
+        let fake_clone = fake.clone();
+        let refused = pairing_status_at(&state, now_ms() + INVITE_TTL_MS as i64 + 1, move |_| {
+            fake_clone.clone()
+        })
+        .expect_err("expired");
+        assert!(refused.contains("changed"), "{refused}");
+        assert!(flow_status(&state, &fake)
+            .expect_err("cleared")
             .contains("No pairing session"));
     }
 

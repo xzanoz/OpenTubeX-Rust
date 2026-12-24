@@ -21,6 +21,7 @@ on:
   schedule:
     - cron: '*/30 * * * *'
 
+cache-mode: none
 permissions: {}
 
 concurrency:

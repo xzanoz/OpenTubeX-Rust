@@ -920,6 +920,29 @@ test('duplicate spellings, stub wasm, HTML-body JS earn no clean verdict', async
   assert.match(dynamic.dynamicWarning, /computed address/)
   assert.equal(dynamic.verdict,
     'measured-with-warnings-manual-pending')
+  // The same computed load inside a fetched JS asset (the dist
+  // bridge loads its player/extractor with import(url)) named no
+  // literal reference, so it vanished from every count and the
+  // verdict read clean. An empty import() in a comment is not a
+  // load and must not warn the other build.
+  const fetchedDynamic = await compareLoads({ ...base,
+    fetchImpl: async url => url.endsWith('.wasm')
+      ? new Response('\0asm' + 'x'.repeat(70000),
+          { headers: { 'content-type': 'application/wasm' } })
+      : url.includes('app.js')
+        ? new Response(url.includes('/old/')
+            ? '// pulled in with dynamic import()'
+            : "const u = './bundle.js'; import(u)")
+        : htmlRes('<script src="app.js"></script>' +
+            "<script>init('./app_bg.wasm')</script>") })
+  assert.equal(fetchedDynamic.passed, false)
+  assert.equal(fetchedDynamic.new.runs[0].dynamicLoadCount, 1)
+  assert.equal(fetchedDynamic.new.runs[0].externalAssetCount, 0)
+  assert.equal(fetchedDynamic.new.runs[0].unmeasuredAssetCount, 0)
+  assert.equal(fetchedDynamic.old.runs[0].dynamicLoadCount, 0)
+  assert.match(fetchedDynamic.dynamicWarning, /inline or fetched/)
+  assert.equal(fetchedDynamic.verdict,
+    'measured-with-warnings-manual-pending')
   // A copy of the old build plus one dummy asset is still the
   // old build compared against itself.
   const copyPlus = await compareLoads({ ...base,

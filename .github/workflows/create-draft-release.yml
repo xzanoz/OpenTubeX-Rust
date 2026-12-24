@@ -18,6 +18,7 @@ on:
         default: false
         type: boolean
 
+cache-mode: none
 permissions: {}
 
 jobs:
@@ -48,6 +49,11 @@ jobs:
     name: Full E2E test run
     needs: resolve-target
     if: ${{ !inputs.skipE2e }}
+    # The workflow-level none above would cap the called E2E
+    # workflow too; its prepare job saves the pnpm and Electron
+    # caches the shards restore. Dispatch-only, so write here
+    # does not bypass a low-trust trigger's read-only default.
+    cache-mode: write
     permissions:
       contents: read
       # The network shards join the tailnet with the YouTube proxy.

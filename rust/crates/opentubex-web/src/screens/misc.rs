@@ -2419,7 +2419,7 @@ impl PairingAction {
 /// renders whatever it holds. Without a shell signal Settings
 /// keeps a local one, so pending and validation state still
 /// show; only the shell's result has nowhere to land.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub enum PairingState {
     #[default]
     Idle,
@@ -2436,6 +2436,18 @@ pub enum PairingState {
     Using {
         origin: String,
     },
+    /// The device this device invited registered its key
+    /// (the shell's invite poll): `comparison_code` is the
+    /// code that device shows, and nothing is approved
+    /// until the user confirms it matches. `code` is the
+    /// rebuilt request the approval sends back; it carries
+    /// the pairing secret, so it is never rendered.
+    Confirm {
+        code: String,
+        comparison_code: String,
+        recipient_device_name: String,
+        origin: String,
+    },
     /// This device approved the other device's QR code and
     /// sealed the transfer for it. The other device still
     /// has to finish pairing, so this is not `Paired`.
@@ -2448,6 +2460,52 @@ pub enum PairingState {
         origin: String,
     },
     Error(String),
+}
+
+/// Codes carry the pairing secret, so `Debug` shows only
+/// that one is held, never its value.
+impl std::fmt::Debug for PairingState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Idle => formatter.write_str("Idle"),
+            Self::Creating { device_name } => formatter
+                .debug_struct("Creating")
+                .field("device_name", device_name)
+                .finish(),
+            Self::Created {
+                comparison_code, ..
+            } => formatter
+                .debug_struct("Created")
+                .field("code", &"[redacted]")
+                .field("comparison_code", comparison_code)
+                .finish(),
+            Self::Using { origin } => formatter
+                .debug_struct("Using")
+                .field("origin", origin)
+                .finish(),
+            Self::Confirm {
+                comparison_code,
+                recipient_device_name,
+                origin,
+                ..
+            } => formatter
+                .debug_struct("Confirm")
+                .field("code", &"[redacted]")
+                .field("comparison_code", comparison_code)
+                .field("recipient_device_name", recipient_device_name)
+                .field("origin", origin)
+                .finish(),
+            Self::Approved { comparison_code } => formatter
+                .debug_struct("Approved")
+                .field("comparison_code", comparison_code)
+                .finish(),
+            Self::Paired { origin } => formatter
+                .debug_struct("Paired")
+                .field("origin", origin)
+                .finish(),
+            Self::Error(message) => formatter.debug_tuple("Error").field(message).finish(),
+        }
+    }
 }
 
 impl PairingState {
@@ -2477,6 +2535,14 @@ impl PairingState {
             }
             Self::Created { .. } => Some("Enter this pairing code on the other device.".to_owned()),
             Self::Using { origin } => Some(format!("Pairing with {origin}…")),
+            Self::Confirm {
+                comparison_code,
+                recipient_device_name,
+                origin,
+                ..
+            } => Some(format!(
+                "{recipient_device_name} is asking to pair with this device via {origin}. Comparison code {comparison_code}. Check it matches the other device, then approve."
+            )),
             Self::Approved { .. } => {
                 Some("Approved. The other device can finish pairing.".to_owned())
             }
@@ -2540,6 +2606,11 @@ fn pairing_reply_comparison_code(reply: &Value) -> Result<Option<String>, String
 ///   sends are ignored and never rendered.
 /// - `{state: "paired", origin}` becomes
 ///   [`PairingState::Paired`].
+/// - `{state: "confirm", code, comparisonCode,
+///   recipientDeviceName, origin}` (the invite poll found
+///   the invited device) becomes [`PairingState::Confirm`];
+///   the comparison code must be exactly six digits and
+///   the device name bounded and control-free.
 /// - `{state: "waiting", ..}` is `Err`: approval is still
 ///   outstanding and the reply carries nothing the panel can
 ///   render as a new state, so the caller keeps its pending
@@ -2560,6 +2631,20 @@ pub fn pairing_state_from_reply(reply: &Value) -> Result<PairingState, String> {
             comparison_code: pairing_reply_comparison_code(reply)?,
         }),
         Some("paired") => Ok(PairingState::Paired {
+            origin: pairing_reply_token(reply, "origin", PAIRING_REPLY_ORIGIN_MAX)?,
+        }),
+        Some("confirm") => Ok(PairingState::Confirm {
+            code: pairing_reply_token(reply, "code", PAIRING_REPLY_CODE_MAX)?,
+            comparison_code: pairing_reply_comparison_code(reply)?
+                .ok_or_else(|| "Invalid pairing reply.".to_owned())?,
+            recipient_device_name: reply
+                .get("recipientDeviceName")
+                .and_then(Value::as_str)
+                .filter(|name| {
+                    !name.is_empty() && name.len() <= 240 && !name.chars().any(char::is_control)
+                })
+                .map(str::to_owned)
+                .ok_or_else(|| "Invalid pairing reply.".to_owned())?,
             origin: pairing_reply_token(reply, "origin", PAIRING_REPLY_ORIGIN_MAX)?,
         }),
         Some("waiting") => Err("Pairing is still waiting for approval.".to_owned()),
@@ -4576,6 +4661,93 @@ pub fn Settings(
                                                 }
                                             })}
                                         }
+                                    })
+                                }}
+                                {move || {
+                                    // The invite poll found the
+                                    // invited device: approving
+                                    // is the same explicit step
+                                    // as for a pasted QR code,
+                                    // and the request code
+                                    // itself never renders.
+                                    let PairingState::Confirm { code, .. } =
+                                        pairing_state.get()
+                                    else {
+                                        return None;
+                                    };
+                                    Some(view! {
+                                        <div class="settings-custom pairing-approval">
+                                            <button
+                                                type="button"
+                                                on:click=move |_| {
+                                                    let Ok(parsed) = parse_pairing_code(&code)
+                                                    else {
+                                                        pairing_state.set(PairingState::Error(
+                                                            "This pairing code is invalid."
+                                                                .to_owned(),
+                                                        ));
+                                                        return;
+                                                    };
+                                                    if !pairing_approval_ready(&parsed) {
+                                                        pairing_state.set(PairingState::Error(
+                                                            "This pairing code cannot be approved here."
+                                                                .to_owned(),
+                                                        ));
+                                                        return;
+                                                    }
+                                                    if on_pairing.is_none()
+                                                        && on_action.is_none()
+                                                    {
+                                                        set_pairing_status.set(
+                                                            "Pairing is not wired in this build."
+                                                                .to_owned(),
+                                                        );
+                                                        return;
+                                                    }
+                                                    let current = defs.get_untracked();
+                                                    let request = pairing_use_action(
+                                                        code.clone(),
+                                                        &parsed,
+                                                        setting_text(
+                                                            &current,
+                                                            "syncServerDeviceName",
+                                                            "",
+                                                        )
+                                                        .to_owned(),
+                                                        setting_text(
+                                                            &current,
+                                                            "syncServerDeviceId",
+                                                            "",
+                                                        )
+                                                        .to_owned(),
+                                                    );
+                                                    pairing_state
+                                                        .set(PairingState::pending(&request));
+                                                    set_pairing_status.set(String::new());
+                                                    if let Some(on_pairing) = on_pairing {
+                                                        on_pairing.run(request);
+                                                    } else if let Some(action) = on_action {
+                                                        action.run(request.action_payload());
+                                                    }
+                                                }
+                                            >
+                                                {tr(
+                                                    "Settings.Sync Settings.Approve Pairing",
+                                                    "Approve Pairing",
+                                                )}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                on:click=move |_| {
+                                                    pairing_state.set(PairingState::Idle);
+                                                    set_pairing_status.set(
+                                                        "Pairing approval cancelled.".to_owned(),
+                                                    );
+                                                }
+                                            >
+                                                {tr("Global.Cancel", "Cancel")}
+                                            </button>
+                                        </div>
                                     })
                                 }}
                             </div>
@@ -7158,6 +7330,51 @@ mod tests {
                 origin: "https://sync.example.com".to_owned(),
             })
         );
+        // The invite poll's confirm step: the invited
+        // device, its comparison code, and the request code
+        // held for approval (redacted in Debug).
+        let confirm = pairing_state_from_reply(&json!({
+            "state": "confirm",
+            "code": "opentubex-pairing:secretcode",
+            "comparisonCode": "042731",
+            "recipientDeviceName": "Vector laptop",
+            "origin": "https://sync.example.com",
+        }))
+        .expect("confirm");
+        assert_eq!(
+            confirm,
+            PairingState::Confirm {
+                code: "opentubex-pairing:secretcode".to_owned(),
+                comparison_code: "042731".to_owned(),
+                recipient_device_name: "Vector laptop".to_owned(),
+                origin: "https://sync.example.com".to_owned(),
+            }
+        );
+        assert!(!format!("{confirm:?}").contains("secretcode"));
+        assert!(confirm.status_text().expect("text").contains("042731"));
+        // A confirm without a comparison code is never
+        // approved blind, and a control-bearing name fails.
+        for reply in [
+            json!({
+                "state": "confirm",
+                "code": "opentubex-pairing:abc",
+                "recipientDeviceName": "Phone",
+                "origin": "https://sync.example.com",
+            }),
+            json!({
+                "state": "confirm",
+                "code": "opentubex-pairing:abc",
+                "comparisonCode": "042731",
+                "recipientDeviceName": "Ph\u{7}one",
+                "origin": "https://sync.example.com",
+            }),
+        ] {
+            assert_eq!(
+                pairing_state_from_reply(&reply),
+                Err("Invalid pairing reply.".to_owned()),
+                "{reply}"
+            );
+        }
         // Waiting is not a renderable state: the caller keeps
         // its pending state and polls again.
         assert_eq!(

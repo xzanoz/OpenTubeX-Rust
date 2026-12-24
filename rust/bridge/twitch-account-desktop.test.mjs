@@ -519,3 +519,17 @@ test('already signed in, second clicks, CSP, and parity redaction', () => {
   assert.ok(!JSON.stringify(done).includes('planted'),
     JSON.stringify(done))
 })
+
+test('fullwidth, entity, and hash secrets never reach the report', () => {
+  const run = runSnippet()
+  Object.assign(run.scene, {
+    chat: true,
+    chatError: 'ｔｏｋｅｎ：planted-fw Ｂｅａｒｅｒ planted-bearer ' +
+      'token&#61;planted-entity hash: planted-hash ' +
+      'code：planted-code hashtag: keepme'
+  })
+  run.tick()
+  const json = JSON.stringify(run.context.__twitchAccountDesktop.finish())
+  assert.ok(!json.includes('planted'), json)
+  assert.ok(json.includes('hashtag: keepme'), json)
+})

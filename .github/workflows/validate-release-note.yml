@@ -4,6 +4,7 @@ on:
   pull_request_target:
     types: [opened, edited, labeled, unlabeled, reopened, synchronize, ready_for_review]
 
+cache-mode: none
 permissions: {}
 
 concurrency:

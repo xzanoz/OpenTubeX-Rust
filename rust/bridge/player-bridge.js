@@ -3166,6 +3166,14 @@ async function createPlayerOnce(options, forget) {
     /** Load a DASH/HLS manifest (or a progressive file). startTime in seconds. */
     async load(url, startTime = null, mimeType = undefined) {
       requireNonEmptyString(url, 'url', 'player/invalid-argument')
+      if (startTime != null &&
+          (typeof startTime !== 'number' || !Number.isFinite(startTime))) {
+        throw invalidArgument('startTime must be a finite number',
+          'player/invalid-argument')
+      }
+      if (mimeType !== undefined) {
+        requireNonEmptyString(mimeType, 'mimeType', 'player/invalid-argument')
+      }
       assertAlive()
       teardownCurrentStream()
       const generation = streamGeneration
@@ -3265,6 +3273,10 @@ async function createPlayerOnce(options, forget) {
       innertubeClientVersion: loadClientVersion
     } = {}) {
       const bad = message => invalidArgument(message, 'player/invalid-argument')
+      if (startTime != null &&
+          (typeof startTime !== 'number' || !Number.isFinite(startTime))) {
+        throw bad('startTime must be a finite number')
+      }
       if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
         throw bad('manifest must be an object')
       }
@@ -5780,6 +5792,10 @@ export async function send(json) {
       if (command.mimeType != null) {
         requireNonEmptyString(command.mimeType, 'mimeType', 'bridge/invalid-argument')
       }
+      if (command.startTime != null) requireFinite(command.startTime, 'startTime')
+      if (command.autoplay != null && typeof command.autoplay !== 'boolean') {
+        throw bridgeInvalid('autoplay must be a boolean')
+      }
       const loaded = await player.load(
         command.manifestSrc, command.startTime ?? 0, command.mimeType ?? undefined)
       if (command.autoplay) await player.play()
@@ -5792,6 +5808,10 @@ export async function send(json) {
       // window.OpenTubeXHost.sabrUmpRequest); the client version and
       // the raw init/index documents (base64, in sabrData or here)
       // ride along as plain data.
+      if (command.startTime != null) requireFinite(command.startTime, 'startTime')
+      if (command.autoplay != null && typeof command.autoplay !== 'boolean') {
+        throw bridgeInvalid('autoplay must be a boolean')
+      }
       const loaded = await player.loadSabr(command.manifest, {
         startTime: command.startTime ?? 0,
         sabrData: command.sabrData ?? null,

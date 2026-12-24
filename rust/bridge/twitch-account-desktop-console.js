@@ -54,8 +54,16 @@
   // session's free text gets no weaker treatment than the
   // anonymous one's.
   const redact = value => value == null ? null : value.slice(0, 2000)
-    // Zero-width characters split a label or a credential
-    // past every pattern below; they carry no evidence.
+    // Fullwidth spellings name the same label or scheme as
+    // their plain forms (a fullwidth token label, Bearer, or
+    // colon), and an HTML-entity separator hides the same
+    // assignment: normalize both before any pattern runs, as
+    // the recorder's claim scan already does. Zero-width
+    // characters split a label or a credential past every
+    // pattern below; they carry no evidence.
+    .normalize('NFKC')
+    .replace(/&#(?:61|x3d);|&equals;/gi, '=')
+    .replace(/&#(?:58|x3a);|&colon;/gi, ':')
     .replace(/[\u00ad\u200b-\u200d\u2060\ufeff]/g, '')
     .replace(/\b(Bearer|Basic)(?:\s*:\s*|\s+)[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
     .replace(/oauth:[A-Za-z0-9._~+/=-]+/gi, 'oauth:[redacted]')
@@ -109,9 +117,9 @@
     // Bare labels too: a device code reported as plain
     // "code:", "key:", "auth:", or "pass:" is still a
     // credential. Word-edged, so author/keyboard survive.
-    .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
+    .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn|hash)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
       '$1$2$3[redacted]$3')
-    .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn)(["':=\s]+(?:(?:is|was)["':=\s]+)?)[^\s"',}]+/gi,
+    .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn|hash)(["':=\s]+(?:(?:is|was)["':=\s]+)?)[^\s"',}]+/gi,
       '$1$2[redacted]')
     // A quoted secret value can contain spaces, and an
     // unterminated quote (or one past the kept-text cap)

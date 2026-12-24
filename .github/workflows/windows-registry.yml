@@ -15,6 +15,7 @@ on:
       - '_scripts/windows/interposer.mjs'
       - '.github/workflows/windows-registry.yml'
 
+cache-mode: none
 permissions: {}
 
 jobs:

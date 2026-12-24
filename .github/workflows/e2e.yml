@@ -180,6 +180,11 @@ jobs:
     # timeout on Run E2E tests fires first, leaving room for the
     # report uploads a job-level kill would skip.
     timeout-minutes: 240
+    # Shards only restore caches (actions/cache/restore below);
+    # prepare-e2e is the job that saves them. Read keeps a shard
+    # from poisoning the caches other workflows restore, on
+    # trusted triggers too, where the default would be write.
+    cache-mode: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare-e2e.outputs.matrix) }}
@@ -420,6 +425,7 @@ jobs:
     needs: e2e-shard
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    cache-mode: none
     permissions: {}
     steps:
     - name: Check E2E shards

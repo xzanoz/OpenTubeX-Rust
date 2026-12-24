@@ -119,9 +119,11 @@
 //! resolved light/dark palette plus `data-theme` attributes);
 //! pairing requests land in a shell-owned state signal: in
 //! the Tauri shell they run through the shell's
-//! `pairing_action` command and, after a used invite, poll
-//! `pairing_status` until the transfer lands in the sync
-//! settings; approving another device's code sends this
+//! `pairing_action` command and poll `pairing_status`
+//! after a used invite (until the transfer lands in the
+//! sync settings) and after a created invite (until the
+//! invited device registers and its request lands as a
+//! confirm step); approving another device's code sends this
 //! device's sync account fields with that one request and
 //! an `approved` reply lands as approved. On the plain web
 //! they report honestly that pairing needs the shell,
@@ -1708,16 +1710,53 @@ fn pairing_action_state(reply: &Value, approving: bool) -> Result<PairingState, 
     }
 }
 
-/// What one `pairing_status` reply means: keep waiting, or
-/// the transfer landed and these sync settings are saved
-/// through the same settings data `on_change` writes.
-#[derive(Debug, PartialEq, Eq)]
+/// What one `pairing_status` reply means: keep waiting,
+/// the invited device registered and its request awaits
+/// the user's confirmation, or the transfer landed and
+/// these sync settings are saved through the same
+/// settings data `on_change` writes. `Confirm`'s code
+/// carries the pairing secret; `Debug` redacts it.
+#[derive(PartialEq, Eq)]
 enum PairingStatus {
     Waiting,
+    Confirm {
+        code: String,
+        comparison_code: String,
+        recipient_device_name: String,
+        origin: String,
+    },
     Paired {
         origin: String,
         settings: Vec<(&'static str, String)>,
     },
+}
+
+impl std::fmt::Debug for PairingStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Waiting => formatter.write_str("Waiting"),
+            Self::Confirm {
+                comparison_code,
+                recipient_device_name,
+                origin,
+                ..
+            } => formatter
+                .debug_struct("Confirm")
+                .field("code", &"[redacted]")
+                .field("comparison_code", comparison_code)
+                .field("recipient_device_name", recipient_device_name)
+                .field("origin", origin)
+                .finish(),
+            Self::Paired { origin, settings } => formatter
+                .debug_struct("Paired")
+                .field("origin", origin)
+                .field(
+                    "settings",
+                    &settings.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+                )
+                .finish(),
+        }
+    }
 }
 
 /// One transfer field in the shape the core validators
@@ -1752,6 +1791,35 @@ fn pairing_status_outcome(reply: &Value, expected_origin: &str) -> Result<Pairin
     }
     match reply.get("state").and_then(Value::as_str) {
         Some("waiting") => Ok(PairingStatus::Waiting),
+        Some("confirm") => {
+            // The invited device registered: its request
+            // code (secret-bearing, held only to send back
+            // on approval), the comparison code the user
+            // checks, and its name, all bounded as in the
+            // paired arm before they reach the panel.
+            let code = pairing_transfer_field(reply, "code", 4096, |byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'_' | b'-')
+            })?;
+            let comparison_code = pairing_reply_str(reply, "comparisonCode")?;
+            if comparison_code.len() != 6
+                || !comparison_code.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(unexpected());
+            }
+            let recipient_device_name = reply
+                .get("recipientDeviceName")
+                .and_then(Value::as_str)
+                .filter(|name| {
+                    !name.is_empty() && name.len() <= 240 && !name.chars().any(char::is_control)
+                })
+                .ok_or_else(unexpected)?;
+            Ok(PairingStatus::Confirm {
+                code,
+                comparison_code: comparison_code.to_owned(),
+                recipient_device_name: recipient_device_name.to_owned(),
+                origin: expected_origin.to_owned(),
+            })
+        }
         Some("paired") => {
             let transfer = reply.get("transfer").ok_or_else(unexpected)?;
             // The verification code proves the transfer is the
@@ -1831,8 +1899,9 @@ fn pairing_poll_after_error(attempts_left: u32, retries_left: u32) -> Option<(u3
 /// Runs one pairing request: pending at once, the shell's
 /// `pairing_action` in the Tauri shell, the honest
 /// unavailable error on the plain web. A used invite then
-/// polls for the approval; a created invite waits on the
-/// other device, so this side never polls for it.
+/// polls for the approval, and a created invite polls
+/// for the invited device to register (the source
+/// `pollInvite`), landing as a confirm step.
 fn start_pairing(
     mut action: PairingAction,
     data: RwSignal<AppData>,
@@ -1844,12 +1913,14 @@ fn start_pairing(
         return;
     }
     pairing_state.set(PairingState::pending(&action));
-    let poll_after = matches!(&action, PairingAction::Use { invite: true, .. });
-    // The origin the used invite named; poll replies for
-    // any other origin are not this flow's outcome.
+    let poll_after = matches!(
+        &action,
+        PairingAction::Create { .. } | PairingAction::Use { invite: true, .. }
+    );
+    // The origin the invite named; poll replies for any
+    // other origin are not this flow's outcome.
     let poll_origin = match &action {
-        PairingAction::Use { origin, .. } => origin.clone(),
-        PairingAction::Create { .. } => String::new(),
+        PairingAction::Use { origin, .. } | PairingAction::Create { origin, .. } => origin.clone(),
     };
     // An approving `Use` sends this device's sync account
     // for the shell to seal; every other request sends
@@ -1932,6 +2003,19 @@ fn poll_pairing_status(
                                 attempts_left - 1,
                                 PAIRING_POLL_ERROR_RETRIES,
                             ),
+                            Ok(PairingStatus::Confirm {
+                                code,
+                                comparison_code,
+                                recipient_device_name,
+                                origin,
+                            }) => {
+                                pairing_state.set(PairingState::Confirm {
+                                    code,
+                                    comparison_code,
+                                    recipient_device_name,
+                                    origin,
+                                });
+                            }
                             Ok(PairingStatus::Paired { origin, settings }) => {
                                 data.update(|data| {
                                     for (key, value) in settings {
@@ -13949,6 +14033,54 @@ mod tests {
                 ],
             })
         );
+        // The invite poll's confirm reply: validated, and
+        // its secret-bearing code redacted in Debug.
+        let confirm = pairing_status_outcome(
+            &json!({
+                "state": "confirm",
+                "code": "opentubex-pairing:secretcode",
+                "comparisonCode": "042731",
+                "recipientDeviceName": "Vector laptop",
+                "origin": "https://sync.example",
+            }),
+            "https://sync.example",
+        )
+        .expect("confirm");
+        assert_eq!(
+            confirm,
+            PairingStatus::Confirm {
+                code: "opentubex-pairing:secretcode".into(),
+                comparison_code: "042731".into(),
+                recipient_device_name: "Vector laptop".into(),
+                origin: "https://sync.example".into(),
+            }
+        );
+        assert!(!format!("{confirm:?}").contains("secretcode"));
+        for reply in [
+            json!({
+                "state": "confirm",
+                "code": "has space",
+                "comparisonCode": "042731",
+                "recipientDeviceName": "Phone",
+                "origin": "https://sync.example",
+            }),
+            json!({
+                "state": "confirm",
+                "code": "opentubex-pairing:abc",
+                "comparisonCode": "42731",
+                "recipientDeviceName": "Phone",
+                "origin": "https://sync.example",
+            }),
+            json!({
+                "state": "confirm",
+                "code": "opentubex-pairing:abc",
+                "comparisonCode": "042731",
+                "recipientDeviceName": "",
+                "origin": "https://sync.example",
+            }),
+        ] {
+            assert!(pairing_status_outcome(&reply, "https://sync.example").is_err());
+        }
         // A paired reply missing a secret is an error, and the
         // error carries none of the values it did carry.
         let error = pairing_status_outcome(

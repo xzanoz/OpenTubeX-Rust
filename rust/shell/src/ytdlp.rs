@@ -1787,10 +1787,18 @@ impl Job {
     }
 
     fn signal_parts(&self, signal: &str) -> bool {
-        let pids = self.pids.lock().map(|p| p.clone()).unwrap_or_default();
+        // The lock is held across the signalling, not just the
+        // listing: `run_part` reaps a part and drops its pid
+        // under the same lock, so a pid listed here cannot be
+        // reaped, reused by an unrelated process group, and
+        // then signalled by mistake. Cloning the list first
+        // left exactly that window open.
+        let Ok(pids) = self.pids.lock() else {
+            return false;
+        };
         let mut signalled = Vec::new();
         let mut failed = pids.is_empty();
-        for pid in pids {
+        for pid in pids.iter().copied() {
             if signal_tree_named(pid, signal) {
                 signalled.push(pid);
             } else {
@@ -3144,7 +3152,26 @@ fn run_part(
                 Err(_) => break,
             }
         }
-        match child.try_wait() {
+        // Reap and drop the pid under the lock `signal_parts`
+        // signals under: once `try_wait` reaps the child its
+        // pid can be reused by an unrelated process group, so
+        // the pid must leave the list in the same critical
+        // section, not after the pipe drain below. A cancel
+        // landing during that drain no longer signals the
+        // group; the drain is bounded and the descendant it
+        // would have reached is orphaned either way once it
+        // ends, which beats signalling a reused pid.
+        let waited = {
+            let mut slot = job.pids.lock().ok();
+            let waited = child.try_wait();
+            if matches!(waited, Ok(Some(_)) | Err(_)) {
+                if let Some(slot) = slot.as_mut() {
+                    slot.retain(|pid| *pid != child.id());
+                }
+            }
+            waited
+        };
+        match waited {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {}
             Err(_) => break None,
@@ -3179,9 +3206,6 @@ fn run_part(
             Ok(line) => handle(line, job),
             Err(_) => break,
         }
-    }
-    if let Ok(mut slot) = job.pids.lock() {
-        slot.retain(|pid| *pid != child.id());
     }
     if let Some(cookies) = &mut cookies {
         cookies.release();
@@ -4576,6 +4600,68 @@ mod tests {
         assert!(job.signal_parts("TERM"));
         thread.join().unwrap();
         assert_eq!(job.snapshot()["status"], "cancelled");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pid leaves the job when the child is reaped, not
+    /// after the pipe drain: a descendant flooding the pipes
+    /// holds the drain for its full bound, and a pid kept
+    /// listed through it could be reused by an unrelated
+    /// process group that a cancel or pause then signals.
+    #[cfg(unix)]
+    #[test]
+    fn reaped_part_pid_is_dropped_before_the_pipe_drain() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-ytdlp-drain-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("yt-dlp");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             i=0\nwhile [ $i -lt 60 ]; do\n\
+             echo flooding\n\
+             i=$((i + 1))\n\
+             sleep 0.05\n\
+             done &\n\
+             sleep 0.3\n\
+             exit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let job = Arc::new(Job::new(3));
+        let worker = Arc::clone(&job);
+        let notify: Notify = Arc::new(|_| {});
+        let script_path = script.clone();
+        let thread = std::thread::spawn(move || {
+            run(&worker, &script_path, &[Vec::new()], "tok", &notify);
+        });
+        // See the pid listed first, so the empty list below is
+        // the drop and not the moment before the spawn.
+        for _ in 0..100 {
+            if job.pids.lock().is_ok_and(|pids| !pids.is_empty()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The child then exits and the drain runs about two
+        // seconds on the descendant's lines, so the pid must be
+        // gone while the job still shows downloading.
+        let mut dropped_during_drain = false;
+        for _ in 0..150 {
+            if job.status() == "downloading" && job.pids.lock().is_ok_and(|pids| pids.is_empty()) {
+                dropped_during_drain = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        thread.join().unwrap();
+        assert!(dropped_during_drain, "pid stayed listed through the drain");
+        assert_eq!(job.snapshot()["status"], "completed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

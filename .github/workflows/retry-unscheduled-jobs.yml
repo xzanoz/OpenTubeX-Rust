@@ -8,6 +8,7 @@ on:
     workflows: [Build, iOS and iPadOS, Apple TV, Upload Release]
     types: [completed]
 
+cache-mode: none
 permissions: {}
 
 jobs:

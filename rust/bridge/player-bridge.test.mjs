@@ -5119,3 +5119,34 @@ test('desktop session console: seek, mint verdict, cleanup', async () => {
     JSON.stringify(cleared.report.statusLine.map(s => s.codes)),
     JSON.stringify([['active'], []]))
 })
+
+test('load/loadSabr reject bad startTime/mimeType before teardown', async () => {
+  const cleanups = []
+  await withMockPlayer({}, async ({ player, calls }) => {
+    const manifest = {
+      scheme: 'sabr0', duration: 60,
+      formats: [{ itag: 248, mimeType: 'video/webm', bitrate: 2500000 }],
+      captions: []
+    }
+    await player.loadSabr(manifest, {
+      sabrData: { scheme: 'sabr0', url: 'https://example.invalid/sabr' }
+    })
+    const loadsBefore = calls.load.length
+    await rejectsWithCode(
+      player.load('https://example.invalid/m.mpd', Infinity),
+      'player/invalid-argument')
+    await rejectsWithCode(
+      player.load('https://example.invalid/m.mpd', 0, 42),
+      'player/invalid-argument')
+    await rejectsWithCode(
+      player.loadSabr(manifest, { startTime: '5' }),
+      'player/invalid-argument')
+    assert.deepEqual(cleanups, [])
+    assert.equal(calls.load.length, loadsBefore)
+    await player.load('https://example.invalid/live.mpd', -30)
+    assert.equal(calls.load.at(-1)[1], -30)
+    await player.destroy()
+  }, {
+    sabrSetup: data => ({ cleanup: () => cleanups.push(data.scheme) })
+  })
+})

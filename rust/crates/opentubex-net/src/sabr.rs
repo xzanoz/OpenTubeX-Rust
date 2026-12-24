@@ -679,6 +679,20 @@ pub struct MediaSegment {
     pub is_initialization: bool,
 }
 
+/// A same-format media segment the server sent instead of the
+/// wanted one (`neighborSegment` in the source): live segment
+/// times are estimates, so SABR answers the requested time with
+/// the segment containing it, which can be the wanted segment's
+/// neighbor. Its sequence/start are what the next request
+/// re-targets its player time from; without them the caller can
+/// only re-POST the identical estimate and get the same neighbor
+/// back until its attempts run out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NeighborSegment {
+    pub sequence_number: i32,
+    pub start_ms: i64,
+}
+
 /// `NextRequestPolicy`: wait this long before the next request and
 /// echo the cookie in it.
 #[derive(Clone, PartialEq, Eq)]
@@ -1012,6 +1026,13 @@ impl SabrCuepoint {
 #[derive(Clone, Default, PartialEq)]
 pub struct ParsedResponse {
     pub media: Option<MediaSegment>,
+    /// The first same-format media header that was not the wanted
+    /// segment, when a specific sequence number was wanted: the
+    /// neighbor a live request re-targets from (see
+    /// [`NeighborSegment`]). Recorded whether or not the wanted
+    /// segment also arrived later in the same answer, as the
+    /// source keeps it beside the delivered segment.
+    pub neighbor_segment: Option<NeighborSegment>,
     pub redirect_url: Option<String>,
     pub next_request_policy: Option<NextRequestPolicy>,
     /// 2 = attestation pending (mint a fresh token), 3 = required
@@ -1063,6 +1084,7 @@ impl fmt::Debug for ParsedResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ParsedResponse")
             .field("media_bytes", &self.media.as_ref().map(|m| m.data.len()))
+            .field("neighbor_segment", &self.neighbor_segment)
             .field(
                 "redirect_url",
                 &self.redirect_url.as_ref().map(|_| "<redacted>"),
@@ -1721,6 +1743,32 @@ fn parse_ump_response_inner(
                                 }
                             }
                             header = Some(candidate);
+                        } else if parsed.neighbor_segment.is_none()
+                            && wanted
+                                .format_id
+                                .matches_received(candidate.format_id.as_ref())
+                            && !wanted.is_initialization
+                            && !candidate.is_initialization
+                            && wanted
+                                .sequence_number
+                                .is_some_and(|sequence| sequence != candidate.sequence_number)
+                            && candidate.sequence_number >= 0
+                            && (0..=MAX_SAFE_INTEGER).contains(&candidate.start_ms)
+                        {
+                            // The segment containing the requested
+                            // time, not the wanted one: keep its
+                            // place on the timeline so the caller
+                            // re-targets the next request from it
+                            // (`neighborSegment` in the source, which
+                            // likewise only records the first, and
+                            // only before a header selects). Its
+                            // media is not buffered: no header is
+                            // selected for it, so its MEDIA parts
+                            // charge as stray frames above.
+                            parsed.neighbor_segment = Some(NeighborSegment {
+                                sequence_number: candidate.sequence_number,
+                                start_ms: candidate.start_ms,
+                            });
                         }
                     }
                 }
@@ -3736,6 +3784,46 @@ mod tests {
         assert_eq!(media.start_ms, 10_000);
         assert_eq!(media.duration_ms, Some(5_000));
         assert_eq!(parsed.redirect_url, None);
+    }
+
+    #[test]
+    fn neighbor_header_is_recorded_beside_the_wanted_segment() {
+        // SABR answers the requested live time with the segment
+        // containing it: a same-format header for another
+        // sequence is the neighbor the caller re-targets from,
+        // kept even when the wanted segment follows in the same
+        // answer, and its media is never delivered as the wanted
+        // segment's.
+        let mut body = Vec::new();
+        body.extend(media_header(1, &wanted().format_id, 1, false, Some(3)));
+        body.extend(media_part(part_id::MEDIA, 1, b"old"));
+        body.extend(media_part(part_id::MEDIA_END, 1, b""));
+        body.extend(media_header(2, &wanted().format_id, 2, false, Some(5)));
+        body.extend(media_part(part_id::MEDIA, 2, b"audio"));
+        body.extend(media_part(part_id::MEDIA_END, 2, b""));
+
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(
+            parsed.neighbor_segment,
+            Some(NeighborSegment {
+                sequence_number: 1,
+                start_ms: 10_000,
+            })
+        );
+        assert_eq!(parsed.media.unwrap().data, b"audio");
+
+        // An init ask and a live lookup (no sequence named)
+        // record no neighbor: the first selects its header, the
+        // second accepts whichever segment the server places.
+        let mut init_wanted = wanted();
+        init_wanted.is_initialization = true;
+        let parsed = parse_ump_response(&body, &init_wanted).unwrap();
+        assert_eq!(parsed.neighbor_segment, None);
+        let mut lookup = wanted();
+        lookup.sequence_number = None;
+        let parsed = parse_ump_response(&body, &lookup).unwrap();
+        assert_eq!(parsed.neighbor_segment, None);
+        assert_eq!(parsed.media.unwrap().sequence_number, 1);
     }
 
     #[test]

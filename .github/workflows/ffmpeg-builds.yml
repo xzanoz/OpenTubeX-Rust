@@ -9,6 +9,7 @@ on:
     - cron: "29 6 * * 1"
   workflow_dispatch:
 
+cache-mode: none
 permissions: {}
 
 concurrency:

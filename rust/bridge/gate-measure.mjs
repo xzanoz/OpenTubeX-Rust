@@ -371,6 +371,18 @@ function codeRefs(text, isCss) {
   return refs
 }
 
+// Computed load addresses in a script, inline or fetched: a
+// template/concatenated import, an import/worker/service-worker
+// registration from a variable. Literal spellings are measured or
+// flagged by the reference scans; computed ones name no file any
+// scan can fetch or count, so they are flagged instead. An empty
+// import() (the usual comment spelling) loads nothing and is not
+// counted.
+function countDynamicLoads(text) {
+  return [...text.matchAll(
+    /\b(?:import|importScripts)\s*\(\s*(?:`[^`]*\$\{|["'][^"']*["']\s*\+|(?![\s"'`)]))|\bnew\s+(?:Worker|SharedWorker)\s*\(\s*(?:`[^`]*\$\{|(?![\s"'`)]))|\bserviceWorker\s*\.\s*register\s*\(\s*(?:`[^`]*\$\{|(?![\s"'`)]))/g)].length
+}
+
 export function median(values) {
   const sorted = [...values].sort((a, b) => a - b)
   const mid = Math.floor(sorted.length / 2)
@@ -503,9 +515,11 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
     // variable) names no file any scan can fetch or count, so the
     // bundle it loads vanished under the clean verdict. Literal
     // spellings are measured above; computed ones are flagged.
-    dynamicLoadCount = inlineScripts(html).reduce((count, block) =>
-      count + [...block.matchAll(
-        /\b(?:import|importScripts)\s*\(\s*(?:`[^`]*\$\{|["'][^"']*["']\s*\+|(?!["'`]))|\bnew\s+(?:Worker|SharedWorker)\s*\(\s*(?:`[^`]*\$\{|(?!["'`]))|\bserviceWorker\s*\.\s*register\s*\(\s*(?:`[^`]*\$\{|(?!["'`]))/g)].length, 0)
+    // Fetched JS assets add theirs below: the dist bridge itself
+    // loads its player/extractor with import(url), and scanning
+    // only the inline boot script let that weight vanish.
+    dynamicLoadCount = inlineScripts(html).reduce(
+      (count, block) => count + countDynamicLoads(block), 0)
     const found = assetUrls(html, page.finalUrl)
     // assetUrls returns one sentinel past the cap; only over-cap
     // means the byte total is a floor, not the build size.
@@ -526,6 +540,9 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
           const asset = await fetchBytes(url, fetchImpl, isCode)
           if (isCode && asset.body?.byteLength) {
             const text = new TextDecoder().decode(asset.body)
+            if (!/\.css$/i.test(new URL(url).pathname)) {
+              dynamicLoadCount += countDynamicLoads(text)
+            }
             for (const ref of codeRefs(
               text, /\.css$/i.test(new URL(url).pathname))) {
               let parsed
@@ -835,7 +852,8 @@ export async function compareLoads(
     caveat: 'Node fetch from this machine: HTML + same-origin assets ' +
       'named in the initial HTML only (lazy chunks, fonts, and CSS ' +
       'url() assets named inside fetched JS/CSS are flagged as ' +
-      'unmeasured, not counted), decoded bytes (fetch ' +
+      'unmeasured, and computed loads in inline or fetched scripts ' +
+      'are flagged as dynamic, neither counted), decoded bytes (fetch ' +
       'decompresses, so this is not wire size), no rendering/WASM ' +
       'compile/phone radio. Compare medians only when both builds ' +
       'were served the same way; the phone session still decides.',
@@ -880,9 +898,10 @@ export async function compareLoads(
         'numbers describe a shell it leaves, not the build it runs'
     } : {}),
     ...(dynamicLoads ? {
-      dynamicWarning: 'a build boot script loads through a ' +
-        'computed address (template/concatenated import, worker ' +
-        'from a variable; see dynamicLoadCount per run): that ' +
+      dynamicWarning: 'a build script (inline or fetched) ' +
+        'loads through a computed address (template/concatenated ' +
+        'import, import/worker from a variable; see ' +
+        'dynamicLoadCount per run): that ' +
         'load names no file this script can count, so the total ' +
         'understates that build'
     } : {}),

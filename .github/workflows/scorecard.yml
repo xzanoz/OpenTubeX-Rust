@@ -13,6 +13,7 @@ on:
   schedule:
     - cron: '17 4 * * 1'
 
+cache-mode: none
 permissions: {}
 
 # A newer validation run supersedes a waiting one. Runs whose jobs are skipped

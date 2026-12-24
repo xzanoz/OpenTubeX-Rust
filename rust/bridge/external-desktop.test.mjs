@@ -843,3 +843,18 @@ test('a seek is not played; mixed screens and new secrets do not pass', () => {
   tick()
   assert.ok(!JSON.stringify(report.finish()).includes('planted'))
 })
+
+test('fullwidth, entity, and hash secrets never reach the report', () => {
+  const { context, scene, tick, listeners } = runSnippet()
+  walkClean({ context, scene, tick })
+  const report = context.__externalDesktop
+  listeners.error({
+    message: 'ｔｏｋｅｎ：planted-fw Ｂｅａｒｅｒ planted-bearer ' +
+      'token&#61;planted-entity hash: planted-hash ' +
+      'code：planted-code hashtag: keepme',
+    type: 'error'
+  })
+  const json = JSON.stringify(report.finish())
+  assert.ok(!json.includes('planted'), json)
+  assert.ok(json.includes('hashtag: keepme'), json)
+})

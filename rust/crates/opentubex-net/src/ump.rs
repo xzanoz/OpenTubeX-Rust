@@ -38,7 +38,11 @@
 //!   backoff waited out with a 30 s cap, `STREAM_PROTECTION_STATUS`
 //!   3 without media is a refused PO token, and the media request
 //!   reports the other kind's format fully buffered so only the
-//!   wanted segment is sent.
+//!   wanted segment is sent. A live answer carrying the wanted
+//!   segment's neighbor (`targetDurationMs` asks) re-targets the
+//!   next attempt's player time from that neighbor between the
+//!   bounds neighbors seen so far set, as `retargetLiveRequest`
+//!   does in the source, instead of re-POSTing the estimate.
 //!
 //! Boundaries: the host must be constructed with the audio/video
 //! format pair the manifest selected, because a bridge segment
@@ -74,7 +78,8 @@ use serde_json::Value;
 use crate::sabr::{
     parse_ump_response_without_media_data, part_id, post_segment, read_ump_varint,
     reload_payload_decodes, validate_sabr_url, write_ump_varint, BufferedRange, BytesTransport,
-    ClientInfo, Error, FormatId, SabrLiveHead, SabrSession, SegmentRequest, WantedSegment,
+    ClientInfo, Error, FormatId, NeighborSegment, SabrLiveHead, SabrSession, SegmentRequest,
+    WantedSegment,
 };
 
 /// Attempts per segment request, handshake retries included (the
@@ -136,6 +141,12 @@ pub struct UmpHostRequest {
     pub stream_kind: Option<String>,
     pub sequence_number: Option<i32>,
     pub start_time_ms: Option<i64>,
+    /// Live segments only (`targetDurationMs`): the duration the
+    /// manifest estimates each segment at. With it, an answer
+    /// carrying the wanted segment's neighbor re-targets the
+    /// next attempt's player time instead of re-POSTing the
+    /// estimate that produced the neighbor.
+    pub target_duration_ms: Option<i64>,
     pub resolution: Option<i32>,
     /// Fake video format an audio-only stream names to the server.
     pub video_format: Option<FormatId>,
@@ -235,6 +246,13 @@ impl UmpHostRequest {
                 .get("startTimeMs")
                 .and_then(Value::as_i64)
                 .filter(|value| (0..=LIVE_HEAD_TIME_MS).contains(value)),
+            // A zero/negative duration estimates nothing (the
+            // source reads it as absent); the retarget math
+            // divides the timeline by it.
+            target_duration_ms: request
+                .get("targetDurationMs")
+                .and_then(Value::as_i64)
+                .filter(|value| (1..=LIVE_HEAD_TIME_MS).contains(value)),
             resolution: request
                 .get("resolution")
                 .and_then(Value::as_i64)
@@ -815,7 +833,10 @@ impl UmpHost {
         transport: &dyn BytesTransport,
         request_json: &Value,
     ) -> Result<UmpHostResponse, Error> {
-        let request = UmpHostRequest::from_bridge_json(request_json)?;
+        // Mutable: a live answer carrying the wanted segment's
+        // neighbor re-targets this request's player time for the
+        // next attempt (see `retarget_live_request`).
+        let mut request = UmpHostRequest::from_bridge_json(request_json)?;
         match &self.reload_retired_url {
             // Reload already signaled for this retired URL: hand
             // the same signal (and the retained reload part, so
@@ -846,6 +867,10 @@ impl UmpHost {
         // head is still forwarded instead of being lost to the
         // exhausted-attempts error.
         let mut last_head: Option<(SabrLiveHead, Vec<u8>)> = None;
+        // The wanted live segment lies between these player
+        // times (`liveTimeBounds` in the source, per request):
+        // each neighbor answer narrows one side.
+        let mut live_bounds = (f64::NEG_INFINITY, f64::INFINITY);
         let mut backoff = Duration::ZERO;
         // The harness cap is a ceiling, not just a default: a
         // larger field value must not let handshake answers loop
@@ -870,6 +895,7 @@ impl UmpHost {
             // the parse must not also copy the segment out of it:
             // only its presence is checked below.
             let parsed = parse_ump_response_without_media_data(&response.body, &wanted)?;
+            let neighbor = parsed.neighbor_segment;
             if let Some(session) = &mut self.session {
                 session.apply(&parsed);
             }
@@ -913,7 +939,13 @@ impl UmpHost {
                     || parsed.next_request_policy.is_some()
                     || !parsed.context_events.is_empty()
                     || !parsed.cuepoints.is_empty();
-                if request.is_live_head || (parsed.media.is_none() && !handshake) {
+                // A neighbor beside the head is retry progress
+                // like a handshake part: the re-targeted attempt
+                // can land the segment, so the head alone does
+                // not answer a segment ask that carried one.
+                if request.is_live_head
+                    || (parsed.media.is_none() && !handshake && !retargetable(&request, neighbor))
+                {
                     return Ok(UmpHostResponse {
                         ump: response.body,
                         attempts: attempt,
@@ -1022,6 +1054,12 @@ impl UmpHost {
             if let Some(policy) = &parsed.next_request_policy {
                 backoff = backoff_wait(policy.backoff_time_ms);
             }
+            // A neighbor answer re-targets the player time the
+            // next attempt asks at, handshake parts or not, as
+            // the source re-targets before its retry POST.
+            if retargetable(&request, neighbor) {
+                retarget_live_request(&mut request, &mut live_bounds, neighbor.expect("checked"));
+            }
         }
         if let Some((head, ump)) = last_head {
             return Ok(UmpHostResponse {
@@ -1081,6 +1119,65 @@ fn reload_latch_bytes(body: &[u8]) -> Vec<u8> {
         rest = &rest[framed..];
     }
     Vec::new()
+}
+
+/// A neighbor answer can re-target this request: a live media
+/// ask naming its sequence number and the manifest's target
+/// duration, as the source records a neighbor only then. A
+/// hand-built request gets the bridge parse's bounds.
+fn retargetable(request: &UmpHostRequest, neighbor: Option<NeighborSegment>) -> bool {
+    neighbor.is_some()
+        && !request.is_init
+        && !request.is_live_head
+        && request
+            .sequence_number
+            .is_some_and(|sequence| sequence >= 0)
+        && request
+            .target_duration_ms
+            .is_some_and(|target| (1..=LIVE_HEAD_TIME_MS).contains(&target))
+}
+
+/// `retargetLiveRequest` in the source: live segment times are
+/// estimates, which a segment shorter than the target duration
+/// shifts by up to a segment. SABR answers a time with the
+/// segment containing it, so ask for the wanted segment at a
+/// time derived from the neighbor SABR sent instead, between
+/// the neighbors seen so far (`bounds` is `(after_ms,
+/// before_ms)`, narrowed per answer).
+fn retarget_live_request(
+    request: &mut UmpHostRequest,
+    bounds: &mut (f64, f64),
+    neighbor: NeighborSegment,
+) {
+    let sequence_number = request.sequence_number.expect("retargetable checked");
+    let target_duration_ms = request.target_duration_ms.expect("retargetable checked") as f64;
+    if neighbor.sequence_number < sequence_number {
+        bounds.0 = bounds
+            .0
+            .max(request.start_time_ms.unwrap_or_default() as f64);
+    } else {
+        bounds.1 = bounds.1.min(neighbor.start_ms as f64);
+    }
+    let mut time_ms = neighbor.start_ms as f64
+        + (f64::from(sequence_number) - f64::from(neighbor.sequence_number) + 0.5)
+            * target_duration_ms;
+    if time_ms <= bounds.0 || time_ms >= bounds.1 {
+        // Segments around it differ from the target duration.
+        let after_ms = if bounds.0.is_finite() {
+            bounds.0
+        } else {
+            bounds.1 - target_duration_ms
+        };
+        let before_ms = if bounds.1.is_finite() {
+            bounds.1
+        } else {
+            bounds.0 + target_duration_ms
+        };
+        time_ms = (after_ms + before_ms) / 2.0;
+    }
+    // The wire player time keeps the bridge parse's range; a
+    // midpoint past it names no placeable segment either way.
+    request.start_time_ms = Some((time_ms.round() as i64).clamp(0, LIVE_HEAD_TIME_MS));
 }
 
 /// Backoff actually waited: the policy value, floored at zero and
@@ -1262,6 +1359,74 @@ mod tests {
         let mut request = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
         request.sequence_number = Some(-1);
         assert_eq!(request.wanted().sequence_number, None);
+    }
+
+    #[test]
+    fn live_neighbor_answers_retarget_the_player_time() {
+        // Live times are estimates: SABR answers the requested
+        // time with the segment containing it. A neighbor answer
+        // must move the next attempt's player time (between the
+        // bounds neighbors seen so far set), not re-POST the
+        // estimate that produced the neighbor until attempts end.
+        fn neighbor_ump(sequence: i32, start_ms: u64) -> Vec<u8> {
+            let mut header = Vec::new();
+            varint_field(&mut header, 1, 1);
+            varint_field(&mut header, 8, 0);
+            varint_field(&mut header, 9, sequence as i64 as u64);
+            varint_field(&mut header, 11, start_ms);
+            varint_field(&mut header, 12, 6_000);
+            bytes_field(&mut header, 13, &format_bytes(248, 1_700_000_000_000));
+            varint_field(&mut header, 14, 2);
+            let mut body = Vec::new();
+            encode_ump_part(&mut body, part_id::MEDIA_HEADER, &header);
+            encode_ump_part(&mut body, part_id::MEDIA, &[1, 9, 9]);
+            encode_ump_part(&mut body, part_id::MEDIA_END, &[1]);
+            body
+        }
+        fn player_time_needle(time_ms: u64) -> Vec<u8> {
+            // ClientAbrState field 28, the player time on the wire.
+            let mut needle = Vec::new();
+            proto_varint(&mut needle, 28 << 3);
+            proto_varint(&mut needle, time_ms);
+            needle
+        }
+
+        let mut request = bridge_request();
+        request["sequenceNumber"] = json!(10);
+        request["startTimeMs"] = json!(60_000);
+        request["targetDurationMs"] = json!(6_000);
+        assert_eq!(
+            UmpHostRequest::from_bridge_json(&request)
+                .unwrap()
+                .target_duration_ms,
+            Some(6_000)
+        );
+        // A zero duration estimates nothing and reads as absent.
+        let mut no_target = request.clone();
+        no_target["targetDurationMs"] = json!(0);
+        assert_eq!(
+            UmpHostRequest::from_bridge_json(&no_target)
+                .unwrap()
+                .target_duration_ms,
+            None
+        );
+
+        let transport = QueueTransport::new(vec![
+            // Segment 11 at 66 s: wanted 10 lies before it, ask
+            // at 66 s - 0.5 * 6 s = 63 s.
+            neighbor_ump(11, 66_000),
+            // Segment 9 at 48 s contains 63 s, so 10 starts
+            // after 63 s and before 66 s: ask at the midpoint.
+            neighbor_ump(9, 48_000),
+            segment_ump(248, 1_700_000_000_000, 10, false, &[7]),
+        ]);
+        let response = host().handle(&transport, &request).unwrap();
+        assert_eq!(response.signal, UmpHostSignal::Segment);
+        assert_eq!(response.attempts, 3);
+        let seen = transport.seen.borrow();
+        assert!(contains(&seen[0].1, &player_time_needle(60_000)));
+        assert!(contains(&seen[1].1, &player_time_needle(63_000)));
+        assert!(contains(&seen[2].1, &player_time_needle(64_500)));
     }
 
     #[test]

@@ -51,8 +51,10 @@
 //   key casing, under a *Status/*State name as well as the
 //   bare ones, and an error named by suffix -- chatError,
 //   lastError -- as well as by prefix), a phase/health
-//   failure, an HTTP-style status
-//   code of 400 or more, a nonzero failed count, an is-prefixed
+//   failure, a claim field holding a failure status as its
+//   value (ok: 'failed'), an HTTP-style status
+//   code of 400 or more however written, a nonzero failed
+//   count, an is-prefixed
 //   failure flag, a fixture/mock kind or mode label, a second
 //   alias for the same section in any
 //   shape, a malformed (non-list) item list, conflicting ids
@@ -80,8 +82,12 @@
 //   secret between padding or separators, or its reversal;
 //   a credential shape (Bearer/Basic/oauth, a JWT, a
 //   labelled or query value)
-//   sitting in a neutral field is collected the same way,
-//   and an id that is itself a bare credential shape (a
+//   sitting in a neutral field is collected the same way
+//   (a JSON-quoted label, a whole Authorization/Cookie line,
+//   a credential path segment, a percent- or entity-encoded
+//   separator, URL userinfo, a bare provider token, a PEM
+//   body -- the shapes the desktop consoles redact), and an
+//   id that is itself a bare credential shape (a
 //   Twitch stream key, a provider token) never counts. A
 //   wrapper whose event or
 //   click log is present but empty, or whose clicks show no
@@ -106,14 +112,14 @@ const SECRET_KEY =
 // keyboard, or errorCode. Case-sensitive on purpose: the
 // camel boundary is the capital letter itself.
 const SECRET_KEY_SHORT =
-  /(^|[-_])(?:[Aa]uth|[Pp]ass|[Pp]wd|[Pp]in|[Ss]alt|[Cc]ode|[Kk]ey|[Mm]fa|[Ss]eed|[Mm]nemonic|[Pp]rivate|[Ee]ncryption)($|[-_]|(?=[A-Z]))|(^|[-_])(?:AUTH|PASS|PWD|PIN|SALT|CODE|KEY|MFA|SEED)($|[-_])/
+  /(^|[-_])(?:[Aa]uth|[Pp]ass|[Pp]wd|[Pp]in|[Ss]alt|[Cc]ode|[Kk]ey|[Mm]fa|[Ss]eed|[Mm]nemonic|[Pp]rivate|[Ee]ncryption|[Hh]ash)($|[-_]|(?=[A-Z]))|(^|[-_])(?:AUTH|PASS|PWD|PIN|SALT|CODE|KEY|MFA|SEED|HASH)($|[-_])/
 // A camel or separated *Key, *Pin, *Salt, or *Seed tail is
 // that credential (streamKey, userPin, recoverySeed), without
 // matching monkey, keyboard, spin, or seedling; a public key
 // is the one *Key that is not a secret. Zero-width and
 // fullwidth spellings normalize to the name they pose as.
 const SECRET_KEY_TAIL =
-  /(?:[a-z]Key|[-_][Kk]ey|[-_]KEY|[a-z]Pin|[-_][Pp]in|[-_]PIN|[a-z]Salt|[-_][Ss]alt|[-_]SALT|[a-z]Seed|[-_][Ss]eed|[-_]SEED)$/
+  /(?:[a-z]Key|[-_][Kk]ey|[-_]KEY|[a-z]Pin|[-_][Pp]in|[-_]PIN|[a-z]Salt|[-_][Ss]alt|[-_]SALT|[a-z]Seed|[-_][Ss]eed|[-_]SEED|[a-z]Hash|[-_][Hh]ash|[-_]HASH)$/
 const INVISIBLE = /[\u00ad\u200b-\u200d\u2060\ufeff]/g
 const stripInvisible = (value) =>
   value.normalize('NFKC').replace(INVISIBLE, '')
@@ -321,11 +327,11 @@ function scanSecrets (value) {
         // ?token=) is still that credential: collect the
         // value so it cannot ride out as a whitelisted id.
         const shapes = stripInvisible(entry.slice(0, 10_000)).matchAll(
-          /\b(?:Bearer|Basic)(?:\s*:\s*|\s+)([A-Za-z0-9._~+/=-]+)|oauth:([A-Za-z0-9._~+/=-]+)|\b(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)|[?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|password|session|secret)=([^&\s"]+)|\b(?:access[-_]?token|refresh[-_]?token|token|secret|api[-_]?key|client[-_]?secret|password|session[-_]?id)\s*[:=]\s*"?([^\s"',}]+)/gi)
+          /\b(?:Bearer|Basic)(?:\s*:\s*|\s+)([A-Za-z0-9._~+/=-]+)|oauth:([A-Za-z0-9._~+/=-]+)|\b(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|live_\d+_[A-Za-z0-9_-]{8,})|-----BEGIN[^-]*-----([\s\S]*?)(?:-----END[^-]*-----|$)|[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s":@]+:([^\s"@]+)@|\/(?:reset|invite|magic[-_]?link|verify|verification|confirm|confirmation|recovery|token|secret|webhook|auth|session|signed|presigned)\/([^\s/"'?&#]+)|[?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|password|session|secret)=([^&\s"]+)|\b(?:authorization|set[-_]?cookie|cookie)["']?\s*[:=]\s*"?([^\n\r]+)|\b(?:token|secret|api[-_ ]?key|client[-_ ]?id|password|session|auth|code|key|hash)(?:%3d|%3a|&#61;|&#x3d;|&#58;|&#x3a;|&equals;|&colon;)([^\s&%"']+)|["']?\b(?:access[-_]?token|refresh[-_]?token|token|secret|api[-_]?key|client[-_]?secret|client[-_]?id|password|passwd|passphrase|session[-_]?id|sessionid|device[-_]?code|verification[-_]?code|stream[-_]?key|private[-_]?key|secret[-_]?key|nonce|csrf|xsrf|signature|credential|bearer|jwt|oauth|otp|totp|pin|code|key|auth|pass|seed|mnemonic|webhook|dsn|hash)["']?\s*[:=]\s*["']?([^\s"',}]+)/gi)
         let shaped = false
         for (const match of shapes) {
           shaped = true
-          collect(match.slice(1).find(Boolean))
+          collect(match.slice(1).find(Boolean) ?? match[0])
         }
         if (shaped) count++
       }
@@ -381,6 +387,14 @@ const isFailureStatus = (value) => {
     normalized.endsWith(`-${status}`) ||
     normalized.includes(`-${status}-`))
 }
+// An HTTP-style code as a number, its spelling, or a reason
+// phrase naming it ('HTTP 403', '403 Forbidden'): the code is
+// the failure it names however it is written.
+const httpCode = (entry) => typeof entry === 'number'
+  ? entry
+  : typeof entry === 'string'
+    ? Number(entry.match(/\b[1-5]\d\d\b/)?.[0])
+    : NaN
 // Boolean claim fields: false (or the string 'false') under any
 // of these names contradicts a success status in the section.
 // Boolean failure flags: true (or 'true'/'yes'/1) under any of
@@ -467,6 +481,12 @@ function deepError (section) {
               (typeof entry === 'string' &&
                 ['true', 'yes', 'on', '1'].includes(
                   normClaim(entry))))) ||
+          // A claim field holding a failure status as its
+          // value (ok: 'failed', complete: 'pending',
+          // pending: 'pending') contradicts the success
+          // beside it exactly as a status field would.
+          ((CLAIM_FIELDS.has(bare) || FAILURE_FIELDS.has(bare)) &&
+            isFailureStatus(entry)) ||
           (['failed', 'failedat'].includes(bare) && present &&
             !(typeof entry === 'string' &&
               ['false', 'no', 'off', '0'].includes(
@@ -487,7 +507,7 @@ function deepError (section) {
               name === 'httpcode' || name === 'httpstatuscode' ||
               name === 'responsestatus' ||
               name === 'status' || name === 'state') &&
-            Number(entry) >= 400) ||
+            httpCode(entry) >= 400) ||
           ((name === 'failedcount' || name === 'deniedcount' ||
               name === 'rejectedcount' || name === 'cancelledcount' ||
               name === 'canceledcount') &&
@@ -497,10 +517,11 @@ function deepError (section) {
           // contradicts the live claim beside it; other
           // kinds and modes (track, home) name no claim.
           ((name === 'kind' || name === 'mode') &&
-            typeof entry === 'string' &&
-            ['fixture', 'mock', 'simulated', 'replay', 'dryrun',
-              'dry-run', 'manual-pending', 'fetch',
-              'live-incomplete'].includes(normClaim(entry))) ||
+            [entry].flat().some((value) =>
+              typeof value === 'string' &&
+              ['fixture', 'mock', 'simulated', 'replay', 'dryrun',
+                'dry-run', 'manual-pending', 'fetch',
+                'live-incomplete'].includes(normClaim(value)))) ||
           // A section (or the snapshot) labelling its own
           // evidence anything but live contradicts a live pass.
           ((name === 'evidencetier' || name === 'tier') &&
@@ -1050,20 +1071,27 @@ export function recordTwitchAccountEvidence (snapshot) {
           (typeof value === 'string' &&
             ['true', 'yes', 'on', '1'].includes(
               normClaim(value))))) ||
+      // The top-level passed/verdict exemption above covers
+      // this too: manual-pending around the skeleton is the
+      // console's own verdict, not a nested failure claim.
+      ((CLAIM_FIELDS.has(bare) || FAILURE_FIELDS.has(bare)) &&
+        !(top && (name === 'passed' || name === 'verdict')) &&
+        isFailureStatus(value)) ||
       ((name === 'phase' || name === 'health' ||
           name === 'stage') && isFailureStatus(value)) ||
       ((name === 'httpstatus' || name === 'statuscode' ||
           name === 'resultcode' || name === 'responsecode' ||
           name === 'httpcode' || name === 'httpstatuscode' ||
           name === 'responsestatus') &&
-        Number(value) >= 400) ||
+        httpCode(value) >= 400) ||
       ((name === 'failedcount' || name === 'deniedcount' ||
           name === 'rejectedcount') && Number(value) > 0) ||
       ((name === 'kind' || name === 'mode') &&
-        typeof value === 'string' &&
-        ['fixture', 'mock', 'simulated', 'replay', 'dryrun',
-          'dry-run', 'manual-pending', 'fetch',
-          'live-incomplete'].includes(normClaim(value))) ||
+        [value].flat().some((entry) =>
+          typeof entry === 'string' &&
+          ['fixture', 'mock', 'simulated', 'replay', 'dryrun',
+            'dry-run', 'manual-pending', 'fetch',
+            'live-incomplete'].includes(normClaim(entry)))) ||
       ((CLAIM_FIELDS.has(bare) || name === 'live' ||
           name === 'islive') &&
         !(top && (name === 'passed' || name === 'verdict')) &&

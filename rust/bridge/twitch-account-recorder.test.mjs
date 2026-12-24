@@ -1375,3 +1375,60 @@ test('embedded secrets scrub; obfuscated claims veto', () => {
       false, JSON.stringify(over))
   }
 })
+
+test('claim failure values veto; neutral console shapes scrub', () => {
+  // A claim field holding a failure status as its value, an
+  // HTTP code written as a reason phrase, and a fixture kind
+  // in a list veto beside otherwise clean evidence; a claim
+  // holding a success value does not.
+  for (const extra of [
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: 'failed' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      complete: 'pending' } },
+    { passed: 'failed' },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      statusCode: 'HTTP 403' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      kind: ['fixture'] } }
+  ]) {
+    assert.equal(
+      recordTwitchAccountEvidence(complete({ live: true, ...extra }))
+        .passed,
+      false, JSON.stringify(extra))
+  }
+  assert.equal(recordTwitchAccountEvidence(complete({
+    live: true,
+    chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: 'success', complete: 'complete' }
+  })).passed, true)
+
+  // The shapes the desktop consoles redact, sitting in a
+  // neutral field, are collected the same way: a JSON-quoted
+  // label, a whole Authorization/Cookie line, a credential
+  // path segment, a percent- or entity-encoded separator,
+  // URL userinfo, a bare code/hash label, and a PEM body.
+  // A hash field is a secret field under any of its names.
+  for (const extra of [
+    { note: '{"token":"planted-neutral"}' },
+    { note: 'Authorization: Token planted-neutral' },
+    { note: 'Cookie: planted-neutral' },
+    { note: 'https://x.invalid/reset/planted-neutral' },
+    { note: 'token%3Dplanted-neutral' },
+    { note: 'token&#61;planted-neutral' },
+    { note: 'https://user:planted-neutral@x.invalid/' },
+    { note: 'code: planted-neutral' },
+    { note: 'hash: planted-neutral' },
+    { note: '-----BEGIN PRIVATE KEY----- planted-neutral ' +
+      '-----END PRIVATE KEY-----' },
+    { hash: 'planted-neutral' },
+    { myHash: 'planted-neutral' }
+  ]) {
+    const snapshot = complete({ live: true, ...extra })
+    snapshot.chat.messages = [{ id: 'planted-neutral' }]
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual([report.passed, report.sections.chat.ids],
+      [false, []], JSON.stringify(extra))
+    assert.ok(!JSON.stringify(report).includes('planted-neutral'))
+  }
+})

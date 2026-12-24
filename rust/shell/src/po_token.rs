@@ -982,16 +982,42 @@ fn require_object(value: &Value, name: &str) -> Result<(), String> {
     }
 }
 
+/// Whether a parsed interpreter host is a YouTube/Google host
+/// the interpreter is served from (`www.youtube.com` in every
+/// captured challenge). Suffix match on a dot boundary, so
+/// `evilyoutube.com` and `youtube.com.evil.invalid` fail; the
+/// URL parser has already lowercased and punycoded the host,
+/// so case and Unicode spellings cannot slip past. User-content
+/// domains (`googleusercontent.com`) are deliberately absent:
+/// code someone else uploaded is not Google's interpreter.
+fn interpreter_host(host: &str) -> bool {
+    [
+        "youtube.com",
+        "youtube-nocookie.com",
+        "google.com",
+        "googleapis.com",
+        "gstatic.com",
+    ]
+    .iter()
+    .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
 /// The challenge the bridge will run, judged before enqueueing.
 /// The renderer can hand over attestation data straight from a
 /// watch document, bypassing the net crate producer's checks
 /// (`opentubex_net::attestation`), so the same shape is required
 /// here: `R.bgChallenge` an object; with an interpreter URL,
 /// `program`/`globalName` present and the URL HTTPS (a
-/// protocol-relative one is pinned by the bridge) with a real
-/// host and no userinfo, whitespace, control byte, or backslash,
-/// because the bridge fetches it and evaluates the answer in the
-/// mint window; without one, the bridge's `/att/get` fallback
+/// protocol-relative one is pinned by the bridge) on a
+/// YouTube/Google host, with no userinfo, non-default port,
+/// whitespace, control byte, or backslash, because the bridge
+/// fetches it and evaluates the answer in the mint window: the
+/// renderer handing over attestation data straight from a watch
+/// document must no more choose that code than it chooses the
+/// bgutils modules (`validate_bgutils_urls`), and a challenge
+/// the shell itself fetched needs no such pin because its URL
+/// arrived over TLS from YouTube, not over IPC. Without an
+/// interpreter URL, the bridge's `/att/get` fallback
 /// needs the `T` eacrToken and a `context.client` object whose
 /// `clientVersion` it sends as a header. The bridge's own caps
 /// apply here too (program within the whole-attestation budget,
@@ -1074,7 +1100,12 @@ fn validate_challenge(initial: &Value, context: &Value) -> Result<(), String> {
         && authority.is_some_and(|host| !host.is_empty() && !host.contains('@'))
         && parsed.is_some_and(|parsed| {
             parsed.scheme() == "https"
-                && parsed.host_str().is_some_and(|host| !host.is_empty())
+                && parsed.host_str().is_some_and(interpreter_host)
+                // A non-default port is a different service on
+                // that host, never where YouTube serves the
+                // interpreter; the parser already folds an
+                // explicit `:443` away.
+                && parsed.port().is_none()
                 && parsed.username().is_empty()
                 && parsed.password().is_none()
         })
@@ -1082,7 +1113,7 @@ fn validate_challenge(initial: &Value, context: &Value) -> Result<(), String> {
             .bytes()
             .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b'\\');
     if !valid {
-        return Err("bgChallenge interpreterUrl is not an https URL".to_string());
+        return Err("bgChallenge interpreterUrl is not a YouTube https URL".to_string());
     }
     Ok(())
 }
@@ -2930,6 +2961,16 @@ mod tests {
         };
         for url in [
             serde_json::json!("http://example.invalid/i.js"),
+            // The interpreter is evaluated in the mint window,
+            // so a renderer-chosen host is remote code of its
+            // choosing, exactly what the bgutils pin refuses:
+            // only YouTube/Google hosts queue, however the
+            // suffix is spelled, and never on another port.
+            serde_json::json!("https://example.invalid/i.js"),
+            serde_json::json!("//example.invalid/i.js"),
+            serde_json::json!("https://www.youtube.com.example.invalid/i.js"),
+            serde_json::json!("https://evilyoutube.com/i.js"),
+            serde_json::json!("https://www.youtube.com:8443/i.js"),
             serde_json::json!("data:text/javascript,evil()"),
             serde_json::json!("https://user:secret@example.invalid/i.js"),
             serde_json::json!("https://example.invalid\\@evil.invalid/i.js"),
@@ -2945,6 +2986,25 @@ mod tests {
                 .map(|_| ())
                 .expect_err("bad interpreter refused");
             assert!(!error.contains("secret"), "{error}");
+        }
+        // YouTube/Google interpreter hosts queue, protocol-
+        // relative and explicit-443 spellings included.
+        for url in [
+            "//www.youtube.com/s/player/botguard.js",
+            "https://music.youtube.com/s/player/botguard.js",
+            "https://www.youtube.com:443/s/player/botguard.js",
+            "https://www.google.com/js/th/botguard.js",
+        ] {
+            assert!(
+                bad(
+                    "v",
+                    serde_json::json!({}),
+                    challenge(serde_json::json!(url)),
+                    urls.clone()
+                )
+                .is_ok(),
+                "{url}"
+            );
         }
         // No program/globalName with an interpreter, and no
         // bgChallenge at all, are refused by field.

@@ -10,6 +10,7 @@ on:
         required: true
         type: string
 
+cache-mode: none
 permissions: {}
 
 concurrency:

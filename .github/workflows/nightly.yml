@@ -3,6 +3,7 @@ name: Schedule Nightly
 on:
   workflow_dispatch:
 
+cache-mode: none
 permissions: {}
 
 jobs:
