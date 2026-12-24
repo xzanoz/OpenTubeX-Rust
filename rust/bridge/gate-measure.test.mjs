@@ -160,6 +160,53 @@ test('exactly at the asset cap is complete, not truncated', async () => {
   assert.match(overCap.assetWarning, /asset cap/)
 })
 
+test('SPA fallback and empty assets are failures, not successes', async () => {
+  const fallback = async url => url.endsWith('/')
+    ? new Response('<script src="app.js"></script>' +
+        "<script>init('./app_bg.wasm')</script>")
+    : new Response('<html>fallback shell</html>',
+        { headers: { 'content-type': 'text/html' } })
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1, fetchImpl: fallback })
+  assert.equal(report.passed, false)
+  assert.equal(report.new.failures.length, 2)
+  assert.match(report.new.failures[0].error, /SPA fallback/)
+  const empty = async url => url.endsWith('/')
+    ? new Response("<script>init('./a.wasm')</script>")
+    : new Response(new ArrayBuffer(0),
+        { headers: { 'content-type': 'application/wasm' } })
+  const emptyReport = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1, fetchImpl: empty })
+  assert.equal(emptyReport.new.failures.length, 1)
+  assert.match(emptyReport.new.failures[0].error, /empty asset/)
+})
+
+test('assetUrls sees srcset, unquoted, bare, absolute, parent refs', () => {
+  const html = '<img srcset="hero.png 1x, hero2x.png 2x">' +
+    '<img srcset="data:image/png;base64,AA 1x">' +
+    '<script src=plain.js></script>' +
+    "<script>import 'assets/chunk.js'; import '/abs.js'; " +
+    "import '../shared.js'</script>"
+  assert.deepEqual(assetUrls(html, 'http://127.0.0.1:9/app/'),
+    ['http://127.0.0.1:9/app/plain.js',
+     'http://127.0.0.1:9/app/hero.png',
+     'http://127.0.0.1:9/app/hero2x.png',
+     'http://127.0.0.1:9/app/assets/chunk.js',
+     'http://127.0.0.1:9/abs.js',
+     'http://127.0.0.1:9/shared.js'])
+})
+
+test('percent-encoded spelling of the same build is flagged', async () => {
+  const ok = async () => new Response('<script src="app.js"></script>')
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/dist/',
+    oldUrl: 'http://127.0.0.1:9/%64ist/', runs: 1, fetchImpl: ok })
+  assert.equal(report.passed, false)
+  assert.match(report.warning, /same URL/)
+})
+
 test('parseArgs rejects duplicate flags', () => {
   assert.throws(
     () => parseArgs(['--new', 'a', '--old', 'b', '--runs', '1', '--runs', '20']),

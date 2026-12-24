@@ -620,7 +620,10 @@ function setCheck (id, ok, text) {
 const EXPECTED_404_URL =
   new URL('./missing-shaka-player.js', location.href).href
 function noteLoadProblem (kind, detail) {
-  if (detail.includes(EXPECTED_404_URL)) return
+  // Exact final token only: a substring match also excused
+  // missing-shaka-player.js-malicious and query variants, whose
+  // 404 is a real load problem, not the deliberate import.
+  if (detail.split(' ').at(-1) === EXPECTED_404_URL) return
   gate.loadProblems.push({ kind, detail, at: new Date().toISOString() })
   log(`load problem (${kind}): ${detail}`)
   publishGate()
@@ -637,6 +640,17 @@ addEventListener('error', event => {
   }
 }, true)
 let resourceObserverOk = false
+// The default resource-timing buffer holds 150 entries; the
+// extractor's CDN modules alone can fill it, after which a
+// same-origin 404 is dropped before the observer sees it and
+// clean-load passes unwatched. Grow it, and if it still fills,
+// that itself is a load problem clean-load must not pass over.
+performance.setResourceTimingBufferSize?.(1000)
+performance.addEventListener?.('resourcetimingbufferfull', () => {
+  noteLoadProblem('resource-buffer-full',
+    'resource timing buffer full; same-origin statuses may ' +
+    'have been dropped')
+})
 try {
   // responseStatus is not Baseline: where the property does not
   // exist every entry reads undefined, no 4xx/5xx is ever noted,
@@ -814,16 +828,33 @@ document.getElementById('dist').addEventListener('click', async (event) => {
       vp.width === 'device-width' &&
       ['1', '1.0'].includes(vp['initial-scale']) &&
       vp['viewport-fit'] === 'cover'
-    const directives = Object.fromEntries((csps[0] ?? '').split(';')
-      .map(part => part.trim().split(/\s+/)).filter(t => t[0])
-      .map(t => [t[0], t.slice(1)]))
+    // Browsers honor the first occurrence of a directive and
+    // ignore repeats, so the parser must too: last-wins let
+    // "script-src *; script-src 'self' 'wasm-unsafe-eval'" pass
+    // here while the browser enforced the wildcard.
+    const directives = {}
+    for (const part of (csps[0] ?? '').split(';')) {
+      const tokens = part.trim().split(/\s+/).filter(Boolean)
+      if (tokens[0] && !(tokens[0].toLowerCase() in directives)) {
+        directives[tokens[0].toLowerCase()] = tokens.slice(1)
+      }
+    }
     const script = directives['script-src'] ?? []
+    // script-src-elem/attr override script-src for elements and
+    // inline handlers, so a host source hiding there is still a
+    // wildcard script source. Unquoted tokens are host/scheme/
+    // wildcard sources; quoted ones are keywords, hashes, or
+    // nonces (the shipped policy's 'unsafe-inline'/'unsafe-eval'
+    // included, by design).
+    const hostSource = s => !s.startsWith("'")
     const cspOk = csps.length === 1 &&
       directives['default-src']?.join(' ') === "'self'" &&
       directives['object-src']?.join(' ') === "'none'" &&
       directives['base-uri']?.join(' ') === "'self'" &&
       script.includes("'self'") && script.includes("'wasm-unsafe-eval'") &&
-      !script.some(s => ['*', 'http:', 'https:'].includes(s))
+      ![...script,
+        ...(directives['script-src-elem'] ?? []),
+        ...(directives['script-src-attr'] ?? [])].some(hostSource)
     log(`dist index meta: viewportOk=${viewportOk} (${viewports.length} meta), ` +
       `cspOk=${cspOk} (${csps.length} meta)`)
     if (!viewportOk || !cspOk) assetsOk = false
@@ -839,7 +870,17 @@ document.getElementById('dist').addEventListener('click', async (event) => {
       ...[...html.matchAll(/\b(?:from|import|init|fetch|importScripts)\s*\(?\s*['"`]([^'"`]+)['"`]/g)]
         .map(m => m[1]),
       ...[...html.matchAll(/\bnew\s+(?:URL|Worker)\s*\(\s*['"`]([^'"`]+)['"`]/g)]
-        .map(m => m[1])
+        .map(m => m[1]),
+      // srcset candidates are local references too (data: skipped
+      // whole, its commas are payload, not separators).
+      ...[...html.matchAll(/\bsrcset\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)]
+        .flatMap(m => {
+          const value = m[1] ?? m[2]
+          return value.includes('data:')
+            ? []
+            : value.split(',').map(c => c.trim().split(/\s+/)[0])
+                .filter(Boolean)
+        })
     ]
     const local = [...new Set(refs.map(r => r.split(/[?#]/)[0])
       .filter(r => r && !/^([a-z][a-z0-9+.-]*:|\/\/|#)/i.test(r)))]
@@ -887,6 +928,16 @@ document.getElementById('dist').addEventListener('click', async (event) => {
       log(`dist HEAD ${asset}: HTTP ${res.status}` +
         ` content-length=${res.headers.get('content-length') ?? '?'}`)
       if (!res.ok || res.headers.get('content-length') === '0') assetsOk = false
+      // An SPA fallback answers a missing .js/.wasm with the HTML
+      // shell at 200; status and length alone called that
+      // reachable. A non-HTML asset served as text/html is the
+      // fallback, not the asset.
+      const type = res.headers.get('content-type') ?? ''
+      if (/text\/html/i.test(type) &&
+        /\.(?:js|mjs|css|wasm|json|map|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|mp4|webm|mp3|ya?ml|txt)$/i.test(asset)) {
+        assetsOk = false
+        log(`dist HEAD ${asset}: content-type ${type} (SPA fallback?)`)
+      }
     } catch (error) {
       assetsOk = false
       logError(`dist HEAD ${asset}`, error)

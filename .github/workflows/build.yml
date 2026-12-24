@@ -73,8 +73,12 @@ jobs:
     if: github.repository == 'OpenTubeX/OpenTubeX' || github.event_name == 'workflow_dispatch'
 
     cache-mode: write
+    # contents:read only: cache and artifact steps use the
+    # runtime token, not GITHUB_TOKEN (rust.yml runs the same
+    # actions with no actions permission), and this job passes
+    # GITHUB_TOKEN into a third-party container image below,
+    # so it must not also be able to write Actions state.
     permissions:
-      actions: write
       contents: read
 
     strategy:
@@ -292,6 +296,7 @@ jobs:
 
     - name: Upload Linux .zip x64 Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'ubuntu') && startsWith(matrix.runtime, 'linux-x64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-linux-x64-portable.zip
@@ -301,6 +306,7 @@ jobs:
 
     - name: Upload Linux .7z x64 Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'ubuntu') && startsWith(matrix.runtime, 'linux-x64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-linux-x64-portable.7z
@@ -310,6 +316,7 @@ jobs:
 
     - name: Upload Linux .zip ARM64 Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'ubuntu') && startsWith(matrix.runtime, 'linux-arm64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-linux-arm64-portable.zip
@@ -319,6 +326,7 @@ jobs:
 
     - name: Upload Linux .7z ARM64 Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'ubuntu') && startsWith(matrix.runtime, 'linux-arm64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-linux-arm64-portable.7z
@@ -328,6 +336,7 @@ jobs:
 
     - name: Upload .deb x64 Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'ubuntu') && startsWith(matrix.runtime, 'linux-x64')
       with:
         name: opentubex_${{ steps.versionNumber.outputs.version }}_amd64.deb
@@ -337,6 +346,7 @@ jobs:
 
     - name: Upload .deb ARM64 Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'ubuntu') && startsWith(matrix.runtime, 'linux-arm64')
       with:
         name: opentubex_${{ steps.versionNumber.outputs.version }}_arm64.deb
@@ -346,6 +356,7 @@ jobs:
 
     - name: Upload AppImage x64 Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'ubuntu') && startsWith(matrix.runtime, 'linux-x64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-amd64.AppImage
@@ -355,6 +366,7 @@ jobs:
 
     - name: Upload AppImage x64 zsync Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'ubuntu') && startsWith(matrix.runtime, 'linux-x64') && github.ref == 'refs/heads/development'
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-amd64.zsync
@@ -364,6 +376,7 @@ jobs:
 
     - name: Upload AppImage ARM64 Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'ubuntu') && startsWith(matrix.runtime, 'linux-arm64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-arm64.AppImage
@@ -373,6 +386,7 @@ jobs:
 
     - name: Upload AppImage ARM64 zsync Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'ubuntu') && startsWith(matrix.runtime, 'linux-arm64') && github.ref == 'refs/heads/development'
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-arm64.zsync
@@ -382,6 +396,7 @@ jobs:
 
     - name: Upload .rpm x64 Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'ubuntu') && startsWith(matrix.runtime, 'linux-x64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}.amd64.rpm
@@ -391,6 +406,7 @@ jobs:
 
     - name: Upload .rpm ARM64 Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'ubuntu') && startsWith(matrix.runtime, 'linux-arm64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}.arm64.rpm
@@ -400,6 +416,7 @@ jobs:
 
     - name: Upload Pacman .pacman x64 Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'ubuntu') && startsWith(matrix.runtime, 'linux-x64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-amd64.pacman
@@ -409,6 +426,7 @@ jobs:
 
     - name: Upload Pacman .pacman ARM64 Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'ubuntu') && startsWith(matrix.runtime, 'linux-arm64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-arm64.pacman
@@ -418,6 +436,7 @@ jobs:
 
     - name: Upload Windows x64 .exe Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'windows') && startsWith(matrix.runtime, 'win-x64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-setup-x64.exe
@@ -427,6 +446,7 @@ jobs:
 
     - name: Upload Windows x64 .zip Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'windows') && startsWith(matrix.runtime, 'win-x64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-win-x64-portable.zip
@@ -436,6 +456,7 @@ jobs:
 
     - name: Upload Windows x64 .7z Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'windows') && startsWith(matrix.runtime, 'win-x64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-win-x64-portable.7z
@@ -445,6 +466,7 @@ jobs:
 
     - name: Upload Windows arm64 .exe Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'windows') && startsWith(matrix.runtime, 'win-arm64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-setup-arm64.exe
@@ -454,6 +476,7 @@ jobs:
 
     - name: Upload Windows arm64 .zip Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'windows') && startsWith(matrix.runtime, 'win-arm64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-win-arm64-portable.zip
@@ -463,6 +486,7 @@ jobs:
 
     - name: Upload Windows arm64 .7z Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'windows') && startsWith(matrix.runtime, 'win-arm64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-win-arm64-portable.7z
@@ -472,6 +496,7 @@ jobs:
 
     - name: Upload Mac x64 .dmg Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'macos') && startsWith(matrix.runtime, 'osx-x64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-mac-x64.dmg
@@ -481,6 +506,7 @@ jobs:
 
     - name: Upload Mac x64 .zip Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'macos') && startsWith(matrix.runtime, 'osx-x64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-mac-x64.zip
@@ -490,6 +516,7 @@ jobs:
 
     - name: Upload Mac x64 .7z Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'macos') && startsWith(matrix.runtime, 'osx-x64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-mac-x64.7z
@@ -499,6 +526,7 @@ jobs:
 
     - name: Upload Mac arm64 .dmg Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'macos') && startsWith(matrix.runtime, 'osx-arm64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-mac-arm64.dmg
@@ -508,6 +536,7 @@ jobs:
 
     - name: Upload Mac arm64 .zip Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'macos') && startsWith(matrix.runtime, 'osx-arm64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-mac-arm64.zip
@@ -517,6 +546,7 @@ jobs:
 
     - name: Upload Mac arm64 .7z Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       if: startsWith(matrix.os, 'macos') && startsWith(matrix.runtime, 'osx-arm64')
       with:
         name: opentubex-${{ steps.versionNumber.outputs.version }}-mac-arm64.7z
@@ -543,8 +573,10 @@ jobs:
     timeout-minutes: 120
 
     cache-mode: write
+    # contents:read only, like the build job: cache and
+    # artifact steps use the runtime token, and nothing here
+    # calls the Actions API with GITHUB_TOKEN.
     permissions:
-      actions: write
       contents: read
 
     steps:
@@ -691,6 +723,7 @@ jobs:
 
     - name: Upload Android arm64-v8a APK
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       with:
         name: opentubex-${{ steps.apk.outputs.version }}-android-arm64-v8a.apk
         path: android-apks/opentubex-${{ steps.apk.outputs.version }}-android-arm64-v8a.apk
@@ -699,6 +732,7 @@ jobs:
 
     - name: Upload Android armeabi-v7a APK
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       with:
         name: opentubex-${{ steps.apk.outputs.version }}-android-armeabi-v7a.apk
         path: android-apks/opentubex-${{ steps.apk.outputs.version }}-android-armeabi-v7a.apk
@@ -707,6 +741,7 @@ jobs:
 
     - name: Upload Android x86 APK
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       with:
         name: opentubex-${{ steps.apk.outputs.version }}-android-x86.apk
         path: android-apks/opentubex-${{ steps.apk.outputs.version }}-android-x86.apk
@@ -715,6 +750,7 @@ jobs:
 
     - name: Upload Android x86_64 APK
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       with:
         name: opentubex-${{ steps.apk.outputs.version }}-android-x86_64.apk
         path: android-apks/opentubex-${{ steps.apk.outputs.version }}-android-x86_64.apk
@@ -723,6 +759,7 @@ jobs:
 
     - name: Upload Android universal APK
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       with:
         name: opentubex-${{ steps.apk.outputs.version }}-android-universal.apk
         path: android-apks/opentubex-${{ steps.apk.outputs.version }}-android-universal.apk
@@ -731,6 +768,7 @@ jobs:
 
     - name: Upload Android lite arm64-v8a APK
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       with:
         name: opentubex-${{ steps.apk.outputs.version }}-android-lite-arm64-v8a.apk
         path: android-lite-apks/opentubex-${{ steps.apk.outputs.version }}-android-lite-arm64-v8a.apk
@@ -739,6 +777,7 @@ jobs:
 
     - name: Upload Android lite armeabi-v7a APK
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       with:
         name: opentubex-${{ steps.apk.outputs.version }}-android-lite-armeabi-v7a.apk
         path: android-lite-apks/opentubex-${{ steps.apk.outputs.version }}-android-lite-armeabi-v7a.apk
@@ -747,6 +786,7 @@ jobs:
 
     - name: Upload Android lite x86 APK
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       with:
         name: opentubex-${{ steps.apk.outputs.version }}-android-lite-x86.apk
         path: android-lite-apks/opentubex-${{ steps.apk.outputs.version }}-android-lite-x86.apk
@@ -755,6 +795,7 @@ jobs:
 
     - name: Upload Android lite x86_64 APK
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       with:
         name: opentubex-${{ steps.apk.outputs.version }}-android-lite-x86_64.apk
         path: android-lite-apks/opentubex-${{ steps.apk.outputs.version }}-android-lite-x86_64.apk
@@ -763,6 +804,7 @@ jobs:
 
     - name: Upload Android lite universal APK
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       with:
         name: opentubex-${{ steps.apk.outputs.version }}-android-lite-universal.apk
         path: android-lite-apks/opentubex-${{ steps.apk.outputs.version }}-android-lite-universal.apk
@@ -1020,6 +1062,7 @@ jobs:
       run: bash _scripts/release/wait-for-release-assets.sh "tags/$TAG" "$ASSET_PATTERN" "$ASSET_COUNT"
 
     - name: Notify package repository
+      timeout-minutes: 5
       env:
         GH_TOKEN: ${{ secrets.PUSH_TOKEN }}
         REPOSITORY: ${{ matrix.repository }}

@@ -18,8 +18,21 @@
 //! process every Nth entry, local playlists consecutive videos. A
 //! cookie file is checked out per process and merged back on exit
 //! (`src/main/ytDlpCookieFile.js`), so parallel parts cannot discard
-//! each other's rotated cookies. The temporary-folder dance is not
-//! ported here. The queue itself persists: every unfinished job is
+//! each other's rotated cookies. Partial files go to a temporary
+//! folder (`--paths temp:<folder>`), created beside the finished
+//! files (`.opentubex-download-*` in the download folder, falling
+//! back to `opentubex-download-*` in the system temporary folder),
+//! marked with the owning process id, and removed when the
+//! download finishes, fails, or is cancelled. A queued, paused, or
+//! interrupted download keeps its folder in the persisted queue and
+//! resumes from the partial files in it; a folder another live
+//! process owns, a symbolic link, or a path outside those two
+//! parents is never reused or removed. On restore, temporary
+//! folders no unfinished job keeps are removed unless a live
+//! process owns them (or, for folders from versions without an
+//! owner mark, they changed within a day). The free-space check
+//! the source runs before spawning is not ported. The queue itself
+//! persists: every unfinished job is
 //! written to `yt-dlp-download-queue.json` in the app data folder
 //! (mode `0600` on Unix, replaced atomically) on each state change,
 //! so waiting downloads survive the app closing. On restore a
@@ -93,6 +106,15 @@ const MAX_PERSISTED_DESTINATIONS: usize = 500;
 /// Error shown on a job that was running when the app closed.
 const INTERRUPTED_ERROR: &str =
     "interrupted: the app closed before this download finished; resume to restart it";
+/// Temporary-folder names, as in the source: dotted in the
+/// download folder so it stays hidden beside the finished files,
+/// plain in the system temporary folder.
+const TEMPORARY_FOLDER_PREFIX: &str = "opentubex-download-";
+/// Names the process whose download uses a temporary folder.
+const TEMPORARY_FOLDER_OWNER_FILE: &str = ".opentubex-owner";
+/// Folders without an owner mark (older versions) count as in use
+/// while they changed within this long.
+const TEMPORARY_FOLDER_LEGACY_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Where yt-dlp gets signed-in cookies, as in
 /// `pushYtDlpPlaybackAuthenticationArguments`: a Netscape cookie
@@ -1253,6 +1275,11 @@ pub struct Job {
     /// the app closes. `None` only for jobs built by hand in tests.
     request: Mutex<Option<DownloadRequest>>,
     executable: Mutex<Option<PathBuf>>,
+    /// Folder holding this job's partial files while it is
+    /// queued, paused, or running, so a download stopped by
+    /// quitting continues from them. Persisted with the queue;
+    /// never shown to the renderer.
+    temporary_folder: Mutex<Option<PathBuf>>,
 }
 
 impl Job {
@@ -1276,6 +1303,7 @@ impl Job {
             launch: Mutex::new(None),
             request: Mutex::new(None),
             executable: Mutex::new(None),
+            temporary_folder: Mutex::new(None),
         }
     }
 
@@ -1383,6 +1411,310 @@ impl Job {
     }
 }
 
+/// Lexically normalized absolute path, like Node's `resolve`:
+/// `.` drops out and `..` pops the previous component, without
+/// touching the filesystem or following symbolic links.
+fn normalized_absolute(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Some(normalized)
+}
+
+/// Whether a path names a temporary folder the app made for a
+/// download, in the download folder or the system temporary
+/// folder, so a corrupted queue record cannot reuse or remove
+/// another folder. Ported from `isTemporaryDownloadFolderPath`:
+/// the path must already be normalized (`..` after a symbolic
+/// link would resolve elsewhere than its lexical parent), sit
+/// directly in one of the two parents, and carry that parent's
+/// prefix. The download folder may be named through a symbolic
+/// link, so its canonical form counts as the same parent.
+fn is_temporary_download_folder_path(folder: &Path, download_dir: &Path, temp_dir: &Path) -> bool {
+    // String comparison, like the source's `resolve(folder) !==
+    // folder`: path equality alone would forgive `./`, `//`, and
+    // a trailing slash, which `components` normalizes away.
+    if normalized_absolute(folder)
+        .is_none_or(|normalized| normalized.to_string_lossy() != folder.to_string_lossy())
+    {
+        return false;
+    }
+    let (Some(parent), Some(name)) = (folder.parent(), folder.file_name()) else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    let parent_is = |candidate: &Path| normalized_absolute(candidate).as_deref() == Some(parent);
+    let in_downloads = parent_is(download_dir)
+        || std::fs::canonicalize(download_dir).is_ok_and(|canonical| parent_is(&canonical));
+    let in_temp = parent_is(temp_dir)
+        || std::fs::canonicalize(temp_dir).is_ok_and(|canonical| parent_is(&canonical));
+    (in_downloads && name.starts_with(&format!(".{TEMPORARY_FOLDER_PREFIX}")))
+        || (in_temp && name.starts_with(TEMPORARY_FOLDER_PREFIX))
+}
+
+/// The process id an owner mark names, read like the source's
+/// `parseInt`: leading digits, the rest ignored.
+fn temporary_folder_owner(folder: &Path) -> Option<Option<u32>> {
+    use std::io::Read;
+    // A process id needs a few bytes; a planted owner file must
+    // not make startup read whatever size it claims.
+    let mut text = String::new();
+    std::fs::File::open(folder.join(TEMPORARY_FOLDER_OWNER_FILE))
+        .ok()?
+        .take(64)
+        .read_to_string(&mut text)
+        .ok()?;
+    let digits: String = text
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    Some(digits.parse::<u32>().ok().filter(|pid| *pid > 0))
+}
+
+/// Whether a process is running, without a libc dependency: the
+/// system `kill` probes it with signal 0, as the source's
+/// `process.kill(pid, 0)` does. A process owned by someone else
+/// answers "not permitted", which still means it runs.
+fn process_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        Command::new(format!("{root}\\System32\\tasklist.exe"))
+            .args(["/NH", "/FI", &format!("PID eq {pid}")])
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
+    }
+    #[cfg(not(windows))]
+    {
+        match Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(output) if output.status.success() => true,
+            Ok(output) => String::from_utf8_lossy(&output.stderr)
+                .to_lowercase()
+                .contains("not permitted"),
+            Err(_) => false,
+        }
+    }
+}
+
+/// Whether a download may still use a temporary folder.
+/// Development and test instances can run at the same time and
+/// share the downloads folder, so a folder is in use while the
+/// process that made it runs. Ported from
+/// `isTemporaryDownloadFolderInUse`.
+fn temporary_folder_in_use(folder: &Path) -> bool {
+    match temporary_folder_owner(folder) {
+        // Older versions wrote no owner mark, so only folders
+        // unchanged for a day are left over.
+        None => std::fs::metadata(folder)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| {
+                modified
+                    .elapsed()
+                    .map_or(true, |age| age < TEMPORARY_FOLDER_LEGACY_MAX_AGE)
+            }),
+        Some(None) => false,
+        Some(Some(pid)) => pid == std::process::id() || process_alive(pid),
+    }
+}
+
+/// The temporary folder an earlier run of a download left behind,
+/// which yt-dlp continues the partial files in instead of
+/// starting over. Ported from
+/// `findReusableTemporaryDownloadFolder`.
+fn find_reusable_temporary_folder(
+    folder: &Path,
+    download_dir: &Path,
+    temp_dir: &Path,
+) -> Option<PathBuf> {
+    if !is_temporary_download_folder_path(folder, download_dir, temp_dir) {
+        return None;
+    }
+    // A symbolic link could point yt-dlp's partial files anywhere.
+    if !std::fs::symlink_metadata(folder).is_ok_and(|metadata| metadata.is_dir()) {
+        return None;
+    }
+    // Another instance that shares the download folder may still
+    // use it.
+    if temporary_folder_owner(folder) != Some(Some(std::process::id()))
+        && temporary_folder_in_use(folder)
+    {
+        return None;
+    }
+    Some(folder.to_path_buf())
+}
+
+/// Creates one temporary folder directly in `parent`, like
+/// `mkdtemp`: a random suffix, owner-only on Unix, retrying the
+/// unlikely name clash instead of reusing a folder that is
+/// already there.
+fn create_temporary_folder(parent: &Path, prefix: &str) -> Option<PathBuf> {
+    for _ in 0..16 {
+        let folder = parent.join(format!("{prefix}{}", random_token()));
+        match std::fs::create_dir(&folder) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700));
+                }
+                return Some(folder);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Marks a temporary folder with this process, so another
+/// instance leaves it alone. Best effort, like the source: without
+/// the mark the folder is only removed once it is a day old. A
+/// symbolic link in the mark's place is removed first, so the
+/// write cannot be steered onto another file.
+fn mark_temporary_folder_owner(folder: &Path) {
+    let owner = folder.join(TEMPORARY_FOLDER_OWNER_FILE);
+    if std::fs::symlink_metadata(&owner).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        let _ = std::fs::remove_file(&owner);
+    }
+    let _ = std::fs::write(&owner, std::process::id().to_string());
+}
+
+/// The temporary folder one run of a job downloads into: the
+/// folder an earlier run left behind when it can be reused, else
+/// a fresh one beside the finished files so a sandbox's
+/// capacity-limited runtime directory does not hold the media
+/// data, falling back to the system temporary folder. Records
+/// the folder on the job; the caller persists the queue so a
+/// download a crash stops also continues. `Err` when neither
+/// folder can be made, as in the source.
+fn prepare_temporary_folder(job: &Job, temp_dir: &Path) -> Result<PathBuf, ()> {
+    let download_dir = job.download_dir();
+    let existing = job
+        .temporary_folder
+        .lock()
+        .ok()
+        .and_then(|folder| folder.clone());
+    if let Some(folder) = existing
+        .as_deref()
+        .and_then(|folder| find_reusable_temporary_folder(folder, &download_dir, temp_dir))
+    {
+        mark_temporary_folder_owner(&folder);
+        return Ok(folder);
+    }
+    // Beside the finished files, under the real download folder
+    // when it exists, so the folder path is absolute and
+    // normalized even if the setting named it through a link.
+    let beside = std::fs::canonicalize(&download_dir)
+        .ok()
+        .or_else(|| normalized_absolute(&download_dir));
+    let folder = beside
+        .as_deref()
+        .and_then(|parent| create_temporary_folder(parent, &format!(".{TEMPORARY_FOLDER_PREFIX}")))
+        .or_else(|| create_temporary_folder(temp_dir, TEMPORARY_FOLDER_PREFIX))
+        .ok_or(())?;
+    if let Ok(mut slot) = job.temporary_folder.lock() {
+        *slot = Some(folder.clone());
+    }
+    mark_temporary_folder_owner(&folder);
+    Ok(folder)
+}
+
+/// Deletes the partial files of a download that will not
+/// continue. Only a validated temporary folder is removed, and
+/// only while it is still a real directory, never through a
+/// symbolic link. Ported from `discardTemporaryDownloadFolder`.
+fn discard_temporary_folder(job: &Job, temp_dir: &Path) {
+    let folder = job
+        .temporary_folder
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    let Some(folder) = folder else {
+        return;
+    };
+    if is_temporary_download_folder_path(&folder, &job.download_dir(), temp_dir)
+        && std::fs::symlink_metadata(&folder).is_ok_and(|metadata| metadata.is_dir())
+    {
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}
+
+/// Removes the temporary folders of downloads that a crash or
+/// forced quit left behind, which can hold gigabytes of partial
+/// media. Queued and paused downloads keep theirs to continue
+/// from their partial files. Ported from
+/// `removeStaleTemporaryDownloadFolders`.
+fn remove_stale_temporary_folders(download_dirs: &[PathBuf], temp_dir: &Path, kept: &[PathBuf]) {
+    let kept: Vec<PathBuf> = kept
+        .iter()
+        .filter_map(|folder| normalized_absolute(folder))
+        .collect();
+    let parents = download_dirs
+        .iter()
+        .map(|dir| (dir.as_path(), format!(".{TEMPORARY_FOLDER_PREFIX}")))
+        .chain(std::iter::once((
+            temp_dir,
+            TEMPORARY_FOLDER_PREFIX.to_string(),
+        )));
+    for (parent, prefix) in parents {
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            // Symbolic links are not directories here, so their
+            // targets stay untouched.
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir())
+                || !entry.file_name().to_string_lossy().starts_with(&prefix)
+            {
+                continue;
+            }
+            let folder = entry.path();
+            if kept.contains(&folder)
+                || normalized_absolute(&folder).is_some_and(|folder| kept.contains(&folder))
+                || temporary_folder_in_use(&folder)
+            {
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    }
+}
+
+/// Points every part's intermediary files at the temporary
+/// folder: `--paths temp:<folder>` right after the home
+/// `--paths`, before the custom arguments and URLs, like the
+/// source appending it before spawning. Custom `--paths` is
+/// denied, so the first `--paths` pair is the shell's own.
+fn add_temporary_paths(parts: &mut [Vec<String>], folder: &Path) {
+    let value = format!("temp:{}", folder.to_string_lossy());
+    for part in parts {
+        let at = part
+            .iter()
+            .position(|arg| arg == "--paths")
+            .map_or(0, |index| (index + 2).min(part.len()));
+        part.insert(at, value.clone());
+        part.insert(at, "--paths".to_string());
+    }
+}
+
 type Notify = Arc<dyn Fn(Value) + Send + Sync>;
 
 /// What a queued job needs when its turn comes.
@@ -1440,6 +1772,7 @@ struct PersistedJob {
     executable: PathBuf,
     download_dir: PathBuf,
     destinations: Vec<String>,
+    temporary_folder: Option<PathBuf>,
     request: DownloadRequest,
 }
 
@@ -1519,6 +1852,18 @@ fn persisted_entry(job: &Job) -> Option<Value> {
     if !within_persist_caps(&request, &executable, &download_dir, &destinations) {
         return None;
     }
+    // A folder past the path cap is dropped, not the job: the
+    // download restarts without its partial files instead of
+    // leaving the persisted queue altogether.
+    let temporary_folder = job
+        .temporary_folder
+        .lock()
+        .ok()
+        .and_then(|folder| folder.clone())
+        .filter(|folder| {
+            let text = folder.to_string_lossy();
+            text.chars().count() <= MAX_PERSISTED_PATH_CHARS && !text.chars().any(char::is_control)
+        });
     Some(serde_json::json!({
         "id": job.id,
         "queuePosition": job.queue_position(),
@@ -1527,6 +1872,7 @@ fn persisted_entry(job: &Job) -> Option<Value> {
         "executable": executable.to_string_lossy(),
         "downloadDir": download_dir.to_string_lossy(),
         "destinations": destinations,
+        "temporaryFolder": temporary_folder.map(|folder| folder.to_string_lossy().into_owned()),
         "request": {
             "videoId": request.video_id,
             "externalUrl": request.external_url,
@@ -1662,6 +2008,18 @@ fn parse_queue_file(bytes: &[u8]) -> Option<Vec<PersistedJob>> {
             // tampered file cannot smuggle in a request the shell
             // would have refused.
             build_download_args(&request, &download_dir, "restore-check").ok()?;
+            // The folder is validated where it is reused or
+            // removed, not here: a tampered value drops only the
+            // folder, never the download waiting behind it.
+            let temporary_folder = match entry.get("temporaryFolder") {
+                Some(Value::String(text))
+                    if text.chars().count() <= MAX_PERSISTED_PATH_CHARS
+                        && !text.chars().any(char::is_control) =>
+                {
+                    Some(PathBuf::from(text))
+                }
+                _ => None,
+            };
             Some(PersistedJob {
                 id,
                 queue_position: entry
@@ -1676,6 +2034,7 @@ fn parse_queue_file(bytes: &[u8]) -> Option<Vec<PersistedJob>> {
                 executable,
                 download_dir,
                 destinations,
+                temporary_folder,
                 request,
             })
         })();
@@ -1822,8 +2181,24 @@ fn restore_in(registry: &Arc<Registry>, app_data_dir: &Path, notify: Notify) -> 
     let Some(entries) = read_queue_file(&path) else {
         // Unusable file: left untouched until a real state change
         // overwrites it, and the shell starts with an empty queue.
+        // Its folders are left alone too: which of them a waiting
+        // download keeps is exactly what the file would have said.
         return 0;
     };
+    // Partial files of downloads no record keeps any more go
+    // before anything drains, so a waiting download's folder is
+    // never mistaken for a leftover.
+    let mut download_dirs: Vec<PathBuf> = Vec::new();
+    for entry in &entries {
+        if !download_dirs.contains(&entry.download_dir) {
+            download_dirs.push(entry.download_dir.clone());
+        }
+    }
+    let kept: Vec<PathBuf> = entries
+        .iter()
+        .filter_map(|entry| entry.temporary_folder.clone())
+        .collect();
+    remove_stale_temporary_folders(&download_dirs, &std::env::temp_dir(), &kept);
     let mut restored = 0;
     {
         let (Ok(mut jobs), Ok(mut order)) = (registry.jobs.lock(), registry.order.lock()) else {
@@ -1848,6 +2223,9 @@ fn restore_in(registry: &Arc<Registry>, app_data_dir: &Path, notify: Notify) -> 
             }
             if let Ok(mut slot) = job.destinations.lock() {
                 *slot = entry.destinations.clone();
+            }
+            if let Ok(mut slot) = job.temporary_folder.lock() {
+                *slot = entry.temporary_folder.clone();
             }
             if let Ok(mut slot) = job.request.lock() {
                 *slot = Some(entry.request.clone());
@@ -2208,13 +2586,45 @@ fn spawn_launch(registry: &Arc<Registry>, job: &Arc<Job>, launch: Launch) {
     let registry = Arc::clone(registry);
     let job = Arc::clone(job);
     std::thread::spawn(move || {
-        run(
-            &job,
-            &launch.executable,
-            &launch.parts,
-            &launch.line_token,
-            &launch.notify,
-        );
+        let mut launch = launch;
+        // Partial files are isolated from finished files with the
+        // same title, and a resumed download continues in the
+        // folder its earlier run left. The folder is persisted
+        // before spawning, so a crash from here still resumes.
+        match prepare_temporary_folder(&job, &std::env::temp_dir()) {
+            Ok(folder) => {
+                add_temporary_paths(&mut launch.parts, &folder);
+                persist_queue(&registry);
+                run(
+                    &job,
+                    &launch.executable,
+                    &launch.parts,
+                    &launch.line_token,
+                    &launch.notify,
+                );
+            }
+            Err(()) => {
+                // Neither folder could be made: the download
+                // fails before spawning, as in the source, with a
+                // generic error that names no path.
+                if job.cancel.load(Ordering::Relaxed) {
+                    job.set_status("cancelled");
+                } else {
+                    let message =
+                        "could not create a temporary folder for the download".to_string();
+                    if let Ok(mut slot) = job.error.lock() {
+                        *slot = Some(message.clone());
+                    }
+                    job.push_log(message);
+                    job.set_status("failed");
+                }
+                (launch.notify)(job.snapshot());
+            }
+        }
+        // The run is over either way, so its partial files go;
+        // only a queued, paused, or interrupted download keeps
+        // them, and those never reach this thread.
+        discard_temporary_folder(&job, &std::env::temp_dir());
         // Finished jobs leave the persisted queue.
         persist_queue(&registry);
         drain_queue(&registry);
@@ -2445,6 +2855,9 @@ fn cancel_in(registry: &Arc<Registry>, id: u64) -> bool {
         if let Ok(mut slot) = job.launch.lock() {
             *slot = None;
         }
+        // A cancelled waiting download will not continue, so its
+        // partial files go now instead of at the next launch.
+        discard_temporary_folder(&job, &std::env::temp_dir());
         // No slot freed; this only self-heals if one was idle.
         drain_queue(registry);
         persist_queue(registry);
@@ -4922,6 +5335,308 @@ mod tests {
             Value::Null
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temporary_test_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "opentubex-ytdlp-{name}-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_folder_path_validation_matches_the_source() {
+        let downloads = Path::new("/home/user/Downloads");
+        let temp = Path::new("/tmp");
+        for valid in [
+            "/home/user/Downloads/.opentubex-download-abc",
+            "/tmp/opentubex-download-abc",
+        ] {
+            assert!(
+                is_temporary_download_folder_path(Path::new(valid), downloads, temp),
+                "{valid}"
+            );
+        }
+        for invalid in [
+            // Relative, unnormalized, nested, or the wrong parent.
+            ".opentubex-download-abc",
+            "/home/user/Downloads/../Downloads/.opentubex-download-abc",
+            "/home/user/Downloads/./.opentubex-download-abc",
+            "/home/user/Downloads/sub/.opentubex-download-abc",
+            "/home/user/.opentubex-download-abc",
+            "/home/user/Downloads",
+            // Each parent has its own prefix.
+            "/home/user/Downloads/opentubex-download-abc",
+            "/tmp/.opentubex-download-abc",
+            "/tmp/other-abc",
+        ] {
+            assert!(
+                !is_temporary_download_folder_path(Path::new(invalid), downloads, temp),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_reuses_marks_and_discards_the_temporary_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temporary_test_root("prepare");
+        let downloads = root.join("downloads");
+        let temp = root.join("temp");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        let job = Job::new(1);
+        *job.download_dir.lock().unwrap() = downloads.clone();
+
+        // Created beside the finished files, owner-only, marked
+        // with this process.
+        let folder = prepare_temporary_folder(&job, &temp).unwrap();
+        assert_eq!(
+            folder.parent(),
+            Some(std::fs::canonicalize(&downloads).unwrap().as_path())
+        );
+        assert!(folder
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".opentubex-download-"));
+        assert_eq!(
+            std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            temporary_folder_owner(&folder),
+            Some(Some(std::process::id()))
+        );
+
+        // A second run reuses it, partial files included, and the
+        // parts point yt-dlp's intermediary files at it.
+        std::fs::write(folder.join("partial"), "bytes").unwrap();
+        assert_eq!(prepare_temporary_folder(&job, &temp).unwrap(), folder);
+        assert_eq!(
+            std::fs::read_to_string(folder.join("partial")).unwrap(),
+            "bytes"
+        );
+        let mut parts = vec![build_download_args(&video_request(), &downloads, "tok").unwrap()];
+        add_temporary_paths(&mut parts, &folder);
+        let paths: Vec<&str> = parts[0]
+            .windows(2)
+            .filter(|pair| pair[0] == "--paths")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                downloads.to_string_lossy().as_ref(),
+                format!("temp:{}", folder.display()).as_str()
+            ]
+        );
+
+        // Discard removes it and clears the record.
+        discard_temporary_folder(&job, &temp);
+        assert!(!folder.exists());
+        assert!(job.temporary_folder.lock().unwrap().is_none());
+
+        // A record naming another folder, or a symbolic link with
+        // a temporary name, is never reused or removed through.
+        let keep = root.join("keep");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(keep.join("file"), "keep").unwrap();
+        *job.temporary_folder.lock().unwrap() = Some(keep.clone());
+        discard_temporary_folder(&job, &temp);
+        assert!(keep.join("file").exists());
+        let link = downloads.join(".opentubex-download-link");
+        std::os::unix::fs::symlink(&keep, &link).unwrap();
+        *job.temporary_folder.lock().unwrap() = Some(link.clone());
+        let fresh = prepare_temporary_folder(&job, &temp).unwrap();
+        assert_ne!(fresh, link);
+        assert!(keep.join("file").exists());
+        *job.temporary_folder.lock().unwrap() = Some(link.clone());
+        discard_temporary_folder(&job, &temp);
+        assert!(keep.join("file").exists());
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+
+        // A folder another live process owns is left to it; this
+        // download gets its own.
+        let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+        let owned = downloads.join(".opentubex-download-owned");
+        std::fs::create_dir_all(&owned).unwrap();
+        std::fs::write(
+            owned.join(TEMPORARY_FOLDER_OWNER_FILE),
+            sleeper.id().to_string(),
+        )
+        .unwrap();
+        *job.temporary_folder.lock().unwrap() = Some(owned.clone());
+        let fresh = prepare_temporary_folder(&job, &temp).unwrap();
+        assert_ne!(fresh, owned);
+        assert!(owned.exists());
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_temporary_folders_are_removed_and_kept_ones_stay() {
+        let root = temporary_test_root("stale");
+        let downloads = root.join("downloads");
+        let temp = root.join("temp");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        // A process that already exited: its folders are leftovers.
+        let mut exited = Command::new("true").spawn().unwrap();
+        let dead = exited.id().to_string();
+        exited.wait().unwrap();
+        let make = |parent: &Path, name: &str, owner: Option<&str>| {
+            let folder = parent.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("partial"), "bytes").unwrap();
+            if let Some(owner) = owner {
+                std::fs::write(folder.join(TEMPORARY_FOLDER_OWNER_FILE), owner).unwrap();
+            }
+            folder
+        };
+        let stale_downloads = make(&downloads, ".opentubex-download-stale", Some(&dead));
+        let stale_temp = make(&temp, "opentubex-download-stale", Some(&dead));
+        let invalid_owner = make(&temp, "opentubex-download-junk", Some("junk"));
+        let kept = make(&downloads, ".opentubex-download-kept", Some(&dead));
+        let live = make(
+            &temp,
+            "opentubex-download-live",
+            Some(&std::process::id().to_string()),
+        );
+        // No owner mark and changed just now: an older version
+        // may still be using it.
+        let legacy = make(&downloads, ".opentubex-download-legacy", None);
+        // The plain prefix in the download folder is not ours.
+        let plain = make(&downloads, "opentubex-download-plain", Some(&dead));
+        let target = root.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("file"), "keep").unwrap();
+        std::os::unix::fs::symlink(&target, downloads.join(".opentubex-download-link")).unwrap();
+
+        remove_stale_temporary_folders(
+            std::slice::from_ref(&downloads),
+            &temp,
+            std::slice::from_ref(&kept),
+        );
+
+        assert!(!stale_downloads.exists());
+        assert!(!stale_temp.exists());
+        assert!(!invalid_owner.exists());
+        for folder in [&kept, &live, &legacy, &plain] {
+            assert!(folder.join("partial").exists(), "{}", folder.display());
+        }
+        assert!(target.join("file").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn temporary_folder_persists_and_a_tampered_one_drops_alone() {
+        let job = Job::new(7);
+        job.set_status("paused");
+        *job.download_dir.lock().unwrap() = PathBuf::from("/dl");
+        *job.request.lock().unwrap() = Some(video_request());
+        *job.executable.lock().unwrap() = Some(PathBuf::from("/usr/bin/yt-dlp"));
+        *job.temporary_folder.lock().unwrap() = Some(PathBuf::from("/dl/.opentubex-download-abc"));
+        let entry = persisted_entry(&job).expect("unfinished job persists");
+        assert_eq!(entry["temporaryFolder"], "/dl/.opentubex-download-abc");
+        let body = serde_json::json!({ "version": 1, "jobs": [entry] }).to_string();
+        let parsed = parse_queue_file(body.as_bytes()).unwrap();
+        assert_eq!(
+            parsed[0].temporary_folder.as_deref(),
+            Some(Path::new("/dl/.opentubex-download-abc"))
+        );
+
+        // An old queue file has no folder; a tampered one loses
+        // only the folder, not the waiting download.
+        let body = serde_json::json!({ "version": 1, "jobs": [queue_entry(1, "queued", false)] })
+            .to_string();
+        assert!(parse_queue_file(body.as_bytes()).unwrap()[0]
+            .temporary_folder
+            .is_none());
+        let mut tampered = queue_entry(2, "queued", false);
+        tampered["temporaryFolder"] = serde_json::json!(42);
+        let body = serde_json::json!({ "version": 1, "jobs": [tampered] }).to_string();
+        let parsed = parse_queue_file(body.as_bytes()).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].temporary_folder.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_continues_in_the_kept_temporary_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temporary_test_root("resume-temp");
+        let downloads = root.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        // The folder an earlier run left, partial file included.
+        let folder = std::fs::canonicalize(&downloads)
+            .unwrap()
+            .join(".opentubex-download-kept");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("partial"), "partial-bytes").unwrap();
+        mark_temporary_folder_owner(&folder);
+        let log = root.join("args.log");
+        let script = root.join("yt-dlp");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$@\" >> '{}'\n\
+                 for arg in \"$@\"; do case \"$arg\" in temp:*) \
+                 cat \"${{arg#temp:}}/partial\" >> '{}';; esac; done\n",
+                log.display(),
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let registry = Registry::new();
+        let job = Arc::new(Job::new(1));
+        job.set_status("paused");
+        job.paused.store(true, Ordering::Relaxed);
+        *job.download_dir.lock().unwrap() = downloads.clone();
+        *job.temporary_folder.lock().unwrap() = Some(folder.clone());
+        *job.request.lock().unwrap() = Some(video_request());
+        *job.executable.lock().unwrap() = Some(script.clone());
+        let notify: Notify = Arc::new(|_| {});
+        *job.launch.lock().unwrap() = Some(Launch {
+            executable: script,
+            parts: Vec::new(),
+            line_token: "tok".to_string(),
+            notify,
+        });
+        registry.jobs.lock().unwrap().insert(1, Arc::clone(&job));
+        registry.order.lock().unwrap().push(1);
+
+        assert!(resume_in(&registry, 1));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while job.status() != "completed" || folder.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "resumed download never finished; status {}",
+                job.status()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        // The same folder was handed to yt-dlp, its partial file
+        // was still there to continue from, and the folder is
+        // gone now the download finished.
+        assert!(
+            logged.contains(&format!("temp:{}", folder.display())),
+            "{logged}"
+        );
+        assert!(logged.contains("partial-bytes"), "{logged}");
+        assert!(job.temporary_folder.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

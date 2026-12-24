@@ -84,11 +84,13 @@ jobs:
         working-directory: rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
         with:
           persist-credentials: false
       # Pinned to match rust/rust-toolchain.toml; dtolnay/rust-toolchain
       # does not read that file, it needs the toolchain named in the ref.
       - uses: dtolnay/rust-toolchain@1.85.0
+        timeout-minutes: 10
         with:
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
@@ -99,6 +101,7 @@ jobs:
       # an exact hit, and the web job below uses its own prefix
       # because it builds the same target dir with stable.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 10
         with:
           path: |
             ~/.cargo/registry
@@ -124,6 +127,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
         with:
           persist-credentials: false
       # Fixture test, no cargo/network: bridge + vendored-bgutils
@@ -138,6 +142,7 @@ jobs:
         timeout-minutes: 5
         run: node --test rust/bridge/*.test.mjs
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
         with:
           targets: wasm32-unknown-unknown
       # Only the Trunk binary was cached before, so the Leptos
@@ -145,6 +150,7 @@ jobs:
       # prefix: stable artifacts must not mix with the rust
       # job's pinned-1.85 target dir.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 10
         with:
           path: |
             ~/.cargo/registry
@@ -153,6 +159,7 @@ jobs:
           key: web-cargo-stable-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: web-cargo-stable-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 10
         id: trunk-cache
         with:
           path: ~/.cargo/bin/trunk
@@ -188,6 +195,7 @@ jobs:
         timeout-minutes: 5
         run: ./build-dist.sh --verify
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 10
         with:
           name: opentubex-web-dist
           path: rust/crates/opentubex-web/dist
@@ -429,7 +437,8 @@ jobs:
       # AndroidManifest/Info.plist; the android/ios jobs below
       # assert the scheme landed there. Every format in the
       # matrix bundles list is also asserted present and
-      # non-empty here: the upload below is warn-only, so
+      # non-empty here: the upload below only fails when it
+      # finds no files at all, so
       # without this a leg that produced only one of its two
       # formats (no dmg, no msi, no AppImage) would still pass
       # green. The bundle directory was deleted before the
@@ -487,18 +496,22 @@ jobs:
           esac
       # Evidence, uploaded even when the verify step above
       # failed, so a red macOS leg still leaves its bundle to
-      # inspect instead of only a log. warn, not error: the
-      # bundle and verify steps are the gate, and a leg that
-      # failed before bundling must not gain a second, masking
-      # failure here. A leg cancelled while queued uploads
-      # nothing, which the status job states as not passed.
+      # inspect instead of only a log. error, not warn, like
+      # the android/ios uploads: the status job names this
+      # artifact as evidence when the leg succeeds, so a green
+      # leg must prove files were uploaded, not merely that
+      # the bundle existed at verify time. On an already-red
+      # leg that failed before bundling this adds a second
+      # failure; it never turns a failed bundle or verify
+      # green. A leg cancelled while queued uploads nothing,
+      # which the status job states as not passed.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         timeout-minutes: 10
         with:
           name: opentubex-shell-${{ runner.os }}
           path: rust/shell/target/release/bundle
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 7
       # The cargo cache above saves rust/shell/target in a post
       # step after all steps; the installers were just uploaded

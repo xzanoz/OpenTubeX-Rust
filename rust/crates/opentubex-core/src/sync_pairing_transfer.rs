@@ -42,11 +42,12 @@ use crate::sync_pairing_payload::{
 };
 use crate::sync_server_pairing::{
     base64_url_to_bytes, bytes_to_base64_url, encryption_context_json, is_canonical_base64_url,
-    parse_encrypted_payload, saved_device_id_is_reusable, serialize_encrypted_payload,
-    verification_code_from_random, AES_256_KEY_BYTES, DEVICE_ID_BYTES, HPKE_INFO,
-    PAIRING_SECRET_BYTES, PRIVACY_FORMAT_VERSION, PRIVACY_SALT_BYTES, RECIPIENT_TOKEN_BYTES,
-    SESSION_ID_BYTES, UNAUTHENTICATED_RESPONSE_MESSAGE, UNSUPPORTED_PRIVACY_FORMAT_MESSAGE,
-    X25519_PUBLIC_KEY_BYTES,
+    is_normalized_pairing_origin, is_valid_account_id, parse_encrypted_payload,
+    saved_device_id_is_reusable, serialize_encrypted_payload, verification_code_from_random,
+    AES_256_KEY_BYTES, DEVICE_ID_BYTES, HPKE_INFO, MAX_ENCRYPTED_PAYLOAD_BYTES,
+    MIN_ENCRYPTED_PAYLOAD_BYTES, PAIRING_SECRET_BYTES, PRIVACY_FORMAT_VERSION, PRIVACY_SALT_BYTES,
+    RECIPIENT_TOKEN_BYTES, SESSION_ID_BYTES, UNAUTHENTICATED_RESPONSE_MESSAGE,
+    UNSUPPORTED_PRIVACY_FORMAT_MESSAGE, X25519_PUBLIC_KEY_BYTES,
 };
 use crate::sync_server_protocol::{
     base64_url_to_standard_base64, is_valid_sync_server_device_name, standard_base64_to_base64_url,
@@ -125,6 +126,12 @@ pub fn create_pairing_invite(
     origin: &str,
     account_id: &str,
 ) -> Option<PairingInvite> {
+    // Reject a plainly invalid origin or account before drawing
+    // secrets for an invite that cannot be used; the full wire
+    // check below still decides.
+    if !is_normalized_pairing_origin(origin) || !is_valid_account_id(account_id) {
+        return None;
+    }
     let invite = PairingInvite {
         origin: origin.to_owned(),
         session_id: random_base64_url(entropy, SESSION_ID_BYTES)?,
@@ -212,8 +219,13 @@ pub fn create_pairing_recipient<H: PairingHpke>(
     saved_device_id: Option<&str>,
     invite: Option<&PairingInvite>,
 ) -> Option<PairingRecipient<H::RecipientPrivateKey>> {
+    // The BOM edge check matches the wire request: JavaScript
+    // `trim` strips U+FEFF, Rust `trim` keeps it, so without it
+    // a recipient could be minted whose request never validates.
     if invite.is_some_and(|invite| !is_valid_pairing_invite(invite))
         || !is_valid_sync_server_device_name(device_name)
+        || device_name.starts_with('\u{feff}')
+        || device_name.ends_with('\u{feff}')
     {
         return None;
     }
@@ -387,10 +399,20 @@ pub fn encrypt_pairing_key<H: PairingHpke>(
     )
     .and_then(|bytes| bytes.try_into().ok())
     .ok_or(PairingTransferError::Failed)?;
-    let (psk_id, psk_key) = psk(bound).ok_or(PairingTransferError::Failed)?;
+    let (psk_id, mut psk_key) = psk(bound).ok_or(PairingTransferError::Failed)?;
     let additional_data =
         additional_data(bound, approving_device_id).ok_or(PairingTransferError::Failed)?;
     let mut plaintext = pairing_key_payload_json(&payload).into_bytes();
+    // A username/token within their own caps can still exceed
+    // the framed payload cap; fail before sealing (version byte
+    // + encapsulated key + AES-GCM tag around the plaintext)
+    // instead of spending entropy on an unframeable payload.
+    // `serialize_encrypted_payload` remains the final check.
+    if 1 + X25519_PUBLIC_KEY_BYTES + plaintext.len() + 16 > MAX_ENCRYPTED_PAYLOAD_BYTES {
+        plaintext.fill(0);
+        psk_key.fill(0);
+        return Err(PairingTransferError::Failed);
+    }
     let sealed = hpke.seal(
         entropy,
         &recipient_public_key,
@@ -401,6 +423,7 @@ pub fn encrypt_pairing_key<H: PairingHpke>(
         &plaintext,
     );
     plaintext.fill(0);
+    psk_key.fill(0);
     let (encapsulated_key, ciphertext) = sealed.ok_or(PairingTransferError::Failed)?;
     let framed = serialize_encrypted_payload(&encapsulated_key, &ciphertext)
         .ok_or(PairingTransferError::Failed)?;
@@ -430,11 +453,20 @@ fn decrypt_pairing_key_inner<H: PairingHpke>(
     payload: &str,
 ) -> Option<PairingPrivacyTransfer> {
     let additional_data = additional_data(bound, approving_device_id)?;
+    // Bound the encoded length before decoding, so a relay
+    // cannot make this allocate for a payload the framing cap
+    // would reject anyway (framed bytes encode at 4 chars per
+    // 3 bytes, unpadded).
+    if !(MIN_ENCRYPTED_PAYLOAD_BYTES.div_ceil(3) * 4..=MAX_ENCRYPTED_PAYLOAD_BYTES.div_ceil(3) * 4)
+        .contains(&payload.len())
+    {
+        return None;
+    }
     let framed = base64_url_to_bytes(payload, None)?;
     let (encapsulated_key, ciphertext) = parse_encrypted_payload(&framed)?;
     let encapsulated_key: &[u8; X25519_PUBLIC_KEY_BYTES] = encapsulated_key.try_into().ok()?;
-    let (psk_id, psk_key) = psk(bound)?;
-    let mut plaintext = hpke.open(
+    let (psk_id, mut psk_key) = psk(bound)?;
+    let plaintext = hpke.open(
         recipient_key,
         encapsulated_key,
         &psk_id,
@@ -442,11 +474,19 @@ fn decrypt_pairing_key_inner<H: PairingHpke>(
         HPKE_INFO,
         &additional_data,
         ciphertext,
-    )?;
-    let parsed = String::from_utf8(plaintext.clone())
-        .ok()
-        .and_then(|serialized| parse_pairing_key_plaintext(&serialized));
-    plaintext.fill(0);
+    );
+    psk_key.fill(0);
+    // Consume the plaintext instead of cloning it: the clone
+    // would keep the token and privacy key alive past the wipe.
+    let serialized = match String::from_utf8(plaintext?) {
+        Ok(serialized) => serialized,
+        Err(error) => {
+            error.into_bytes().fill(0);
+            return None;
+        }
+    };
+    let parsed = parse_pairing_key_plaintext(&serialized);
+    serialized.into_bytes().fill(0);
     let parsed = parsed?;
     Some(PairingPrivacyTransfer {
         username: parsed.username,
@@ -504,6 +544,7 @@ mod tests {
         sealed_info: Vec<u8>,
         sealed_additional_data: Vec<u8>,
         sealed_recipient_public_key: Vec<u8>,
+        opened: usize,
     }
 
     const TAG_BYTES: usize = 16;
@@ -586,6 +627,7 @@ mod tests {
             additional_data: &[u8],
             ciphertext: &[u8],
         ) -> Option<Vec<u8>> {
+            self.opened += 1;
             let (body, tag) = ciphertext.split_at(ciphertext.len().checked_sub(TAG_BYTES)?);
             if tag != fake_tag(&[body, psk, additional_data]) {
                 return None;
@@ -653,11 +695,19 @@ mod tests {
         assert_eq!(invite.recipient_token, bytes_to_base64_url(&[3u8; 32]));
         assert!(is_valid_pairing_invite(&invite));
         // Unnormalized origin, bad account, and dry entropy fail.
+        // The first two are rejected before any entropy is drawn,
+        // as the source normalizes the origin before drawing.
         let mut entropy = ScriptedEntropy::new(&[&[1u8; 32], &[2u8; 32], &[3u8; 32]]);
         assert_eq!(
             create_pairing_invite(&mut entropy, "http://sync.example.com", ACCOUNT_ID),
             None
         );
+        assert_eq!(entropy.chunks.len(), 3);
+        assert_eq!(
+            create_pairing_invite(&mut entropy, ORIGIN, "not-an-account"),
+            None
+        );
+        assert_eq!(entropy.chunks.len(), 3);
         let mut entropy = ScriptedEntropy::new(&[&[1u8; 32]]);
         assert_eq!(
             create_pairing_invite(&mut entropy, ORIGIN, ACCOUNT_ID),
@@ -728,6 +778,15 @@ mod tests {
             create_pairing_recipient(&mut hpke, &mut entropy, " Phone", None, None),
             None
         );
+        // A BOM edge is untrimmed in the source (JavaScript
+        // `trim` strips U+FEFF) and rejected by the wire request,
+        // so the recipient must not be minted with it either.
+        let mut entropy = ScriptedEntropy::new(&[&[7u8; 32], &[1u8; 32], &[2u8; 32], &[4u8; 32]]);
+        assert_eq!(
+            create_pairing_recipient(&mut hpke, &mut entropy, "\u{feff}Pixel", None, None),
+            None
+        );
+        assert_eq!(entropy.chunks.len(), 4);
     }
 
     #[test]
@@ -873,6 +932,21 @@ mod tests {
             ),
             unauthenticated
         );
+        // An encoded payload past the framing cap (1536 framed
+        // bytes encode to 2048 chars) is refused before decoding
+        // or opening, however large the relay makes it.
+        let opened = hpke.opened;
+        assert_eq!(
+            decrypt_pairing_key(
+                &mut hpke,
+                &bound,
+                &approving_device_id,
+                &recipient.recipient_key,
+                &"A".repeat(2049),
+            ),
+            unauthenticated
+        );
+        assert_eq!(hpke.opened, opened);
         assert_eq!(
             PairingTransferError::UnauthenticatedResponse.message(),
             Some(UNAUTHENTICATED_RESPONSE_MESSAGE)
@@ -936,6 +1010,25 @@ mod tests {
                 Err(PairingTransferError::Failed)
             );
         }
+        // A token within its own cap can still make a plaintext
+        // that cannot fit the framed payload cap; that fails
+        // before sealing, so no entropy is spent on it.
+        let oversized = PairingPrivacyTransfer {
+            token: "a".repeat(2000),
+            ..transfer()
+        };
+        let mut entropy = ScriptedEntropy::new(&[&[6u8; 32]]);
+        assert_eq!(
+            encrypt_pairing_key(
+                &mut hpke,
+                &mut entropy,
+                &bound,
+                &approving_device_id,
+                &oversized
+            ),
+            Err(PairingTransferError::Failed)
+        );
+        assert_eq!(entropy.chunks.len(), 1);
     }
 
     #[test]

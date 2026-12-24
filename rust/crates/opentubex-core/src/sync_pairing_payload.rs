@@ -42,7 +42,7 @@ use crate::sync_server_protocol::is_valid_sync_server_device_name;
 
 /// The request a device being added shows as a QR code
 /// (`validatePairingRequest`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PairingQrRequest {
     pub origin: String,
     pub session_id: String,
@@ -54,13 +54,49 @@ pub struct PairingQrRequest {
 
 /// The invite a connected device shows to the device being added
 /// (`validatePairingInvite`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PairingInvite {
     pub origin: String,
     pub session_id: String,
     pub pairing_secret: String,
     pub recipient_token: String,
     pub account_id: String,
+}
+
+// Secrets never reach logs through Debug.
+impl std::fmt::Debug for PairingQrRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingQrRequest")
+            .field("origin", &self.origin)
+            .field("session_id", &self.session_id)
+            .field("recipient_public_key", &"[redacted]")
+            .field("recipient_device_id", &self.recipient_device_id)
+            .field("recipient_device_name", &self.recipient_device_name)
+            .field("pairing_secret", &"[redacted]")
+            .finish()
+    }
+}
+impl std::fmt::Debug for PairingInvite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingInvite")
+            .field("origin", &self.origin)
+            .field("session_id", &self.session_id)
+            .field("pairing_secret", &"[redacted]")
+            .field("recipient_token", &"[redacted]")
+            .field("account_id", &self.account_id)
+            .finish()
+    }
+}
+impl std::fmt::Debug for PairingKeyPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingKeyPayload")
+            .field("username", &self.username)
+            .field("token", &"[redacted]")
+            .field("privacy_key", &"[redacted]")
+            .field("privacy_salt", &"[redacted]")
+            .field("verification_code", &"[redacted]")
+            .finish()
+    }
 }
 
 fn is_canonical_base64_url(value: &str, expected_length: usize) -> bool {
@@ -239,7 +275,7 @@ pub fn pairing_request_from_invite_session(
 /// after opening in `decryptPairingKey` (the `KEY_FIELDS` shape).
 /// Key and salt are canonical base64url here; the caller converts
 /// to and from the standard base64 the privacy store keeps.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PairingKeyPayload {
     pub username: String,
     pub token: String,

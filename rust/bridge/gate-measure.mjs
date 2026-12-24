@@ -46,12 +46,24 @@ export function assetUrls(html, pageUrl) {
   // (import './opentubex-web.js'; init('./opentubex-web_bg.wasm')),
   // and missing the wasm would understate the new build by ~5 MB.
   const refs = [
-    ...html.matchAll(/<(?:script|link|img|source)\b[^>]*?(?:src|href)\s*=\s*["']([^"']+)["']/gi),
-    ...html.matchAll(/["'](\.\/[^"']+\.(?:js|css|wasm|json))["']/gi)
+    ...[...html.matchAll(/<(?:script|link|img|source)\b[^>]*?(?:src|href)\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/gi)]
+      .map(match => match[1] ?? match[2]),
+    // srcset candidates are named assets too; a data: srcset is
+    // skipped whole (its commas are payload, not separators, and
+    // a data image is not a network asset anyway).
+    ...[...html.matchAll(/<(?:img|source)\b[^>]*?srcset\s*=\s*["']([^"']+)["']/gi)]
+      .flatMap(match => match[1].includes('data:')
+        ? []
+        : match[1].split(',').map(c => c.trim().split(/\s+/)[0]).filter(Boolean)),
+    // Quoted code/style/wasm paths in any relative spelling
+    // (./, ../, bare, root-absolute), not only ./: missing one
+    // understates that build exactly like missing the wasm.
+    ...[...html.matchAll(/["']((?:\.\.?\/|\/)?[\w@][\w\-./@]*\.(?:js|css|wasm|json)(?:\?[^"']*)?)["']/gi)]
+      .map(match => match[1])
   ]
-  for (const match of refs) {
+  for (const ref of refs) {
     let url
-    try { url = new URL(match[1], pageUrl) } catch { continue }
+    try { url = new URL(ref, pageUrl) } catch { continue }
     if (url.origin !== new URL(pageUrl).origin) continue
     if (!/^https?:$/.test(url.protocol)) continue
     url.hash = ''
@@ -82,6 +94,7 @@ async function fetchBytes(url, fetchImpl, keepBody = false) {
     const body = await response.arrayBuffer()
     return {
       url, status: response.status, bytes: body.byteLength,
+      contentType: response.headers?.get?.('content-type') ?? null,
       // After a redirect the assets belong to the final URL, not
       // the requested one; record it so the pair is auditable.
       ...(keepBody ? { body, finalUrl: response.url || url } : {}),
@@ -124,7 +137,22 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
         while (next < queue.length) results.push(await fetchBytes(queue[next++], fetchImpl))
       }))
     assets = results.sort((a, b) => a.url.localeCompare(b.url))
-    failures.push(...assets.filter(asset => asset.status !== 200))
+    // A 200 is not the asset: an SPA fallback answers a missing
+    // .js/.wasm with the HTML shell, and an empty 200 is a broken
+    // asset either way. Both counted as success (and the fallback
+    // shell's bytes as build size) before this.
+    for (const asset of assets) {
+      if (asset.status !== 200) continue
+      const path = new URL(asset.url).pathname
+      if (asset.bytes === 0) asset.error = 'empty asset (0 bytes)'
+      else if (/text\/html/i.test(asset.contentType ?? '') &&
+        /\.(?:js|mjs|css|wasm|json|map|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|mp4|webm|mp3|ya?ml|txt)$/i.test(path)) {
+        asset.error = `content-type ${asset.contentType} for a ` +
+          'non-HTML asset (SPA fallback?)'
+      }
+    }
+    failures.push(...assets.filter(
+      asset => asset.status !== 200 || asset.error))
   }
   return {
     pageUrl: reportUrl(pageUrl),
@@ -178,8 +206,18 @@ export async function compareLoads({ newUrl, oldUrl, runs = 5, fetchImpl = fetch
   // the requested URLs and the final URLs after redirects. The
   // index document is the same build as its directory, so
   // /dist/ vs /dist/index.html is flagged too.
-  const identity = url => reportUrl(url)
-    .replace(/\/index\.html?$/i, '').replace(/\/+$/, '')
+  // Percent-encoded spellings (%64ist for dist) reach the same
+  // directory on a static server, so identity decodes the path
+  // before comparing; the reported URLs keep their spelling.
+  const identity = url => {
+    try {
+      const parsed = new URL(reportUrl(url))
+      let path = parsed.pathname
+      try { path = decodeURIComponent(path) } catch { /* keep raw */ }
+      return parsed.origin + path
+        .replace(/\/index\.html?$/i, '').replace(/\/+$/, '')
+    } catch { return reportUrl(url) }
+  }
   const sameBuild = identity(newUrl) === identity(oldUrl) ||
     summary.new.runs.some(run => summary.old.runs.some(
       other => identity(run.finalUrl) === identity(other.finalUrl)))

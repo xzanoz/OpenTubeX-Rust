@@ -6,11 +6,14 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
+
+import { platforms } from './external-platforms-harness.mjs'
 
 const dir = dirname(fileURLToPath(import.meta.url))
 const repo = join(dir, '..', '..')
@@ -377,4 +380,132 @@ test('shell redacts and caps app output and deletes every profile', () => {
   const kept = run.stdout.split('\n')
     .filter(line => line && !line.startsWith('[app.log truncated'))
   assert.ok(kept.join('\n').length <= 30, run.stdout)
+})
+
+// The fetch harness, driven offline with a mocked fetch: error
+// payloads veto beside items on every platform, items naming
+// another owner do not count, and malformed targets never
+// reach the network. Watching stays anonymous throughout.
+async function runPlatform (name, target, handler) {
+  const original = globalThis.fetch
+  const urls = []
+  globalThis.fetch = async (url) => {
+    urls.push(String(url))
+    return handler(String(url))
+  }
+  try {
+    const run = platforms.find(([platform]) => platform === name)[1]
+    return { result: await run(target), urls }
+  } finally {
+    globalThis.fetch = original
+  }
+}
+
+const jsonResponse = (json, status = 200) => new Response(
+  JSON.stringify(json),
+  { status, headers: { 'content-type': 'application/json' } })
+
+const soundcloudHandler = (resolve, tracks) => (url) => {
+  if (url === 'https://soundcloud.com/') {
+    return new Response(
+      '<script src="https://a-v2.sndcdn.com/assets/x.js"></script>')
+  }
+  if (url.includes('sndcdn')) {
+    return new Response(`client_id:"${'A'.repeat(32)}"`)
+  }
+  return jsonResponse(url.includes('/resolve') ? resolve : tracks)
+}
+
+test('harness error payloads veto beside items on every platform', async () => {
+  const cases = [
+    ['soundcloud', 'someone', soundcloudHandler(
+      { id: 7, kind: 'user', permalink: 'someone', error: 'bad' },
+      { collection: [{ id: 1 }] })],
+    ['soundcloud', 'someone', soundcloudHandler(
+      { id: 7, kind: 'user', permalink: 'someone' },
+      { collection: [{ id: 1 }], error: 'bad' })],
+    ['bilibili', '2', (url) => jsonResponse(url.includes('live')
+      ? { code: 0, data: { 2: { liveStatus: 0 } }, errors: ['bad'] }
+      : { code: 0, data: { card: { mid: 2 }, archive: { item: [{ bvid: 'BV1' }] } } })],
+    ['dailymotion', 'someone', (url) => jsonResponse(url.includes('/videos')
+      ? { list: [{ id: 'v1' }], errors: ['bad'] }
+      : { id: 'u1', username: 'someone' })],
+    ['peertube', 'chan@example.com', (url) => jsonResponse(
+      url.includes('/videos')
+        ? { data: [{ uuid: 'x' }], total: 1, errors: ['bad'] }
+        : { id: 3, name: 'chan', host: 'example.com' })],
+    ['mediaccc', '38c3', () => jsonResponse(
+      { acronym: '38c3', events: [{ guid: 'g1' }], errors: ['bad'] })]
+  ]
+  for (const [name, target, handler] of cases) {
+    const { result } = await runPlatform(name, target, handler)
+    assert.equal(result.ok, false, name)
+  }
+})
+
+test('harness items naming another owner do not count', async () => {
+  const soundcloud = await runPlatform('soundcloud', 'someone',
+    soundcloudHandler(
+      { id: 7, kind: 'user', permalink: 'someone' },
+      { collection: [{ id: 1, user_id: 8 }] }))
+  assert.deepEqual([soundcloud.result.ok, soundcloud.result.items], [false, 0])
+
+  const dailymotion = await runPlatform('dailymotion', 'someone',
+    (url) => jsonResponse(url.includes('/videos')
+      ? { list: [{ id: 'v1', owner: 'other' }] }
+      : { id: 'u1', username: 'someone' }))
+  assert.deepEqual(
+    [dailymotion.result.ok, dailymotion.result.items], [false, 0])
+
+  const peertube = await runPlatform('peertube', 'chan@example.com',
+    (url) => jsonResponse(url.includes('/videos')
+      ? {
+          data: [{
+            uuid: 'x',
+            channel: { name: 'other', host: 'example.com' }
+          }],
+          total: 1
+        }
+      : { id: 3, name: 'chan', host: 'example.com' }))
+  assert.deepEqual([peertube.result.ok, peertube.result.items], [false, 0])
+
+  // The same shapes with the right owner, or none named, pass
+  // the fetch tier (passed itself stays false in main()).
+  const clean = await runPlatform('dailymotion', 'someone',
+    (url) => jsonResponse(url.includes('/videos')
+      ? { list: [{ id: 'v1', owner: 'u1' }, { id: 'v2' }] }
+      : { id: 'u1', username: 'someone' }))
+  assert.deepEqual([clean.result.ok, clean.result.items], [true, 2])
+})
+
+test('harness malformed targets and empty live status fail closed', async () => {
+  // A mid that could inject signed-query fields, and a PeerTube
+  // host pointing at the local network, fetch nothing at all.
+  for (const [name, target] of [
+    ['bilibili', '2&ps=1'],
+    ['peertube', 'chan@127.0.0.1'],
+    ['peertube', 'chan@box.local']
+  ]) {
+    const { result, urls } = await runPlatform(name, target,
+      () => { throw new Error('must not fetch') })
+    assert.deepEqual([result.ok, urls.length], [false, 0], target)
+  }
+  const bilibili = await runPlatform('bilibili', '2',
+    (url) => jsonResponse(url.includes('live')
+      ? { code: 0, data: { 2: {} } }
+      : {
+          code: 0,
+          data: { card: { mid: 2 }, archive: { item: [{ bvid: 'BV1' }] } }
+        }))
+  assert.equal(bilibili.result.ok, false)
+})
+
+test('harness CLI runs from a path with a space', () => {
+  const dirWithSpace = mkdtempSync(join(tmpdir(), 'otx harness-'))
+  const copy = join(dirWithSpace, 'external-platforms-harness.mjs')
+  copyFileSync(join(dir, 'external-platforms-harness.mjs'), copy)
+  const run = spawnSync(process.execPath, [copy, '--dry-run'],
+    { encoding: 'utf8' })
+  assert.equal(run.status, 0, run.stderr)
+  assert.match(run.stdout, /"anonymous": true/)
 })

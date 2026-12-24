@@ -37,7 +37,7 @@ const MAX_HOME_BYTES = 2 * 1024 * 1024;
 async function readBounded(response, cap = MAX_BODY_BYTES) {
   if (!response.body?.getReader) {
     const text = await response.text();
-    return text.length > cap ? null : text;
+    return Buffer.byteLength(text) > cap ? null : text;
   }
   const reader = response.body.getReader();
   const chunks = [];
@@ -84,18 +84,21 @@ export function parseArgs(argv) {
 
 // Items count only with the identity their parser keys on, and an
 // error payload vetoes ok even beside items. An identity is a
-// non-empty string or a positive number; 0, false, and an object
-// in the id slot are schema drift, not an item.
+// whitespace-free string or a positive safe integer; 0, false,
+// 1.5, and an object in the id slot are schema drift, not an item.
 const isId = (value) =>
-  (typeof value === 'string' && value.trim() !== '') ||
-  (typeof value === 'number' && Number.isFinite(value) && value > 0);
+  (typeof value === 'string' && value !== '' && !/\s/.test(value)) ||
+  (typeof value === 'number' && Number.isSafeInteger(value) && value > 0);
 const countWith = (list, keys) =>
   Array.isArray(list)
     ? list.filter((item) => keys.some((k) => isId(item?.[k]))).length
     : 0;
-// An errors field vetoes in any shape, not only as a list.
+// An error payload vetoes in any shape and spelling the APIs
+// use: error beside items, an errors list, or a detail message
+// is not a clean answer however many items ride along.
 const hasErrors = (json) =>
-  Array.isArray(json?.errors) ? json.errors.length > 0 : Boolean(json?.errors);
+  Boolean(json?.error) || Boolean(json?.detail) ||
+  (Array.isArray(json?.errors) ? json.errors.length > 0 : Boolean(json?.errors));
 // The answer must name the target that was asked for: a clean
 // page for another user or conference is not this target's
 // proof, however many items it carries.
@@ -113,7 +116,9 @@ async function getJson(url, label) {
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (error) {
-    throw new Error(`${label}: ${error.cause?.code || error.name || error.message}`);
+    // Never the message: it can carry the request URL, and with
+    // it the SoundCloud client_id or the Bilibili signature.
+    throw new Error(`${label}: ${error.cause?.code || error.name || 'fetch failed'}`);
   }
   const text = await readBounded(response);
   if (text === null) throw new Error(`${label}: response too large`);
@@ -138,10 +143,15 @@ const pathOf = (url) => {
 // to both (without it api-v2 answers HTTP 401).
 
 async function scrapeSoundCloudClientId() {
-  const home = await fetch('https://soundcloud.com/', {
-    headers: HEADERS,
-    signal: AbortSignal.timeout(TIMEOUT_MS),
-  });
+  let home;
+  try {
+    home = await fetch('https://soundcloud.com/', {
+      headers: HEADERS,
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new Error(`home page: ${error.cause?.code || error.name || 'fetch failed'}`);
+  }
   if (!home.ok) throw new Error(`home page HTTP ${home.status}`);
   const html = await readBounded(home, MAX_HOME_BYTES);
   if (html === null) throw new Error('home page response too large');
@@ -198,7 +208,15 @@ async function soundcloud(permalink) {
     `?limit=${PAGE_SIZE}&linked_partitioning=1&client_id=${clientId}`;
   const tracks = await getJson(tracksUrl, 'tracks');
   steps.push({ request: pathOf(tracksUrl), status: tracks.status });
-  const items = countWith(tracks.json?.collection, ['id']);
+  // A track naming another owner is not this user's track,
+  // however the page was scoped; an unnamed owner still counts.
+  const items = Array.isArray(tracks.json?.collection)
+    ? tracks.json.collection.filter((item) =>
+        isId(item?.id) &&
+        (item.user_id == null || String(item.user_id) === String(userId)) &&
+        (item.user?.id == null || String(item.user.id) === String(userId)),
+      ).length
+    : 0;
   return {
     ok: tracks.status === 200 && items > 0 && !hasErrors(tracks.json),
     steps,
@@ -226,6 +244,12 @@ function bilibiliSpaceUrl(mid) {
 }
 
 async function bilibili(mid) {
+  // The mid rides unencoded in the signed query, as the app
+  // builds it; anything but digits could inject query fields
+  // into a request the signature then blesses.
+  if (!/^[0-9]+$/.test(String(mid))) {
+    return { ok: false, steps: [], items: 0, note: 'target must be a numeric mid' };
+  }
   const spaceUrl = bilibiliSpaceUrl(mid);
   const space = await getJson(spaceUrl, 'space');
   const steps = [{ request: pathOf(spaceUrl), status: space.status }];
@@ -235,16 +259,22 @@ async function bilibili(mid) {
     `get_status_info_by_uids?uids%5B%5D=${mid}`;
   const live = await getJson(liveUrl, 'live status');
   steps.push({ request: pathOf(liveUrl), status: live.status });
-  // The live answer must name this uid: an empty data object is
-  // an unknown uid, not a known offline room.
+  // The live answer must name this uid with an actual status:
+  // an empty data object, or an empty per-uid object, is an
+  // unknown uid, not a known offline room.
+  const liveEntry = live.json?.data?.[mid];
   const liveKnown =
     live.json?.code === 0 &&
-    live.json?.data?.[mid] != null &&
-    typeof live.json.data[mid] === 'object';
+    liveEntry != null &&
+    typeof liveEntry === 'object' &&
+    !Array.isArray(liveEntry) &&
+    Object.keys(liveEntry).length > 0;
   return {
     ok:
       space.status === 200 &&
       space.json?.code === 0 &&
+      !hasErrors(space.json) &&
+      !hasErrors(live.json) &&
       sameTarget(
         space.json?.data?.card?.mid == null
           ? null
@@ -284,19 +314,30 @@ async function dailymotion(user) {
   const page = await getJson(pageUrl, 'videos page');
   steps.push({ request: pathOf(pageUrl), status: page.status });
   // parse_video drops private and unpublished videos; count the
-  // same list the app would render, not the raw page.
+  // same list the app would render, not the raw page. A video
+  // naming another owner (by id or username) is not this
+  // channel's video; an unnamed owner still counts.
   const items = Array.isArray(page.json?.list)
-    ? page.json.list.filter(
-        (item) => isId(item?.id) && item.private !== true &&
-          item.published !== false,
-      ).length
+    ? page.json.list.filter((item) => {
+        const ownerId = item?.owner != null &&
+          typeof item.owner === 'object' ? item.owner.id : item?.owner;
+        const ownerName = item?.['owner.username'] ??
+          (item?.owner != null && typeof item.owner === 'object'
+            ? item.owner.username
+            : undefined);
+        return isId(item?.id) && item.private !== true &&
+          item.published !== false &&
+          (ownerId == null || channel.json?.id == null ||
+            String(ownerId) === String(channel.json.id)) &&
+          (ownerName == null || sameTarget(ownerName, user));
+      }).length
     : 0;
   return {
     ok:
       channel.status === 200 && isId(channel.json?.id) &&
       sameTarget(channel.json?.username, user) &&
-      !channel.json?.error && page.status === 200 && items > 0 &&
-      !page.json?.error,
+      !hasErrors(channel.json) && page.status === 200 && items > 0 &&
+      !hasErrors(page.json),
     steps,
     items,
     note: `channel resolved, ${items} videos on first page`,
@@ -311,7 +352,12 @@ async function peertube(id) {
   const at = id.lastIndexOf('@');
   const name = id.slice(0, at);
   const host = id.slice(at + 1);
-  if (!name || !/^[A-Za-z0-9.-]+$/.test(host) || !host.includes('.')) {
+  // A PeerTube instance is a public hostname; an IP literal or
+  // a local name would point the anonymous fetch at the local
+  // network instead of an instance.
+  if (!name || !/^[A-Za-z0-9.-]+$/.test(host) || !host.includes('.') ||
+      /^[0-9.]+$/.test(host) ||
+      /(^|\.)(localhost|local|internal)$/i.test(host)) {
     return { ok: false, steps: [], items: 0, note: 'target must be name@host' };
   }
   const base = `https://${host}/api/v1/video-channels/${encodeURIComponent(name)}`;
@@ -320,7 +366,24 @@ async function peertube(id) {
   const pageUrl = `${base}/videos?start=0&count=20&sort=-publishedAt`;
   const page = await getJson(pageUrl, 'videos page');
   steps.push({ request: pathOf(pageUrl), status: page.status });
-  const items = countWith(page.json?.data, ['uuid', 'shortUUID', 'id']);
+  // A video naming another channel (by id or name@host) is not
+  // this channel's video; an unnamed channel still counts.
+  const items = Array.isArray(page.json?.data)
+    ? page.json.data.filter((item) => {
+        const itemChannel = item?.channel;
+        const channelName = itemChannel != null &&
+          typeof itemChannel.name === 'string' &&
+          typeof itemChannel.host === 'string'
+          ? `${itemChannel.name}@${itemChannel.host}`
+          : null;
+        return ['uuid', 'shortUUID', 'id'].some((k) => isId(item?.[k])) &&
+          (item.channelId == null || channel.json?.id == null ||
+            String(item.channelId) === String(channel.json.id)) &&
+          (itemChannel?.id == null || channel.json?.id == null ||
+            String(itemChannel.id) === String(channel.json.id)) &&
+          (channelName === null || sameTarget(channelName, id));
+      }).length
+    : 0;
   return {
     ok:
       channel.status === 200 && isId(channel.json?.id) &&
@@ -330,9 +393,9 @@ async function peertube(id) {
           ? `${channel.json.name}@${channel.json.host}`
           : null,
         id) &&
-      !channel.json?.detail && !channel.json?.error &&
+      !hasErrors(channel.json) &&
       page.status === 200 && items > 0 &&
-      !page.json?.detail && !page.json?.error,
+      !hasErrors(page.json),
     steps,
     items,
     note:
@@ -354,7 +417,7 @@ async function mediaccc(acronym) {
   return {
     ok: conference.status === 200 && items > 0 &&
       sameTarget(conference.json?.acronym, acronym) &&
-      !conference.json?.error,
+      !hasErrors(conference.json),
     steps,
     items,
     note: `${items} talks in the conference document`,
@@ -444,6 +507,12 @@ async function main() {
   process.exitCode = results.every((result) => result.ok) ? 0 : 1;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+// pathToFileURL, not string interpolation: a checkout path
+// with a space or non-ASCII character must still run main
+// instead of exiting 0 having done nothing.
+import { pathToFileURL } from 'node:url';
+
+if (process.argv[1] &&
+    import.meta.url === pathToFileURL(process.argv[1]).href) {
   await main();
 }

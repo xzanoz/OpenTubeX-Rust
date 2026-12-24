@@ -153,7 +153,8 @@ test('secret-shaped fields anywhere are dropped, never echoed', () => {
   const report = recordTwitchAccountEvidence(snapshot)
   const text = JSON.stringify(report)
   assert.ok(!text.includes('planted-'), text)
-  assert.equal(report.secretsDropped, 10)
+  // The auth container itself is secret-shaped, beside its fields.
+  assert.equal(report.secretsDropped, 11)
   // Dropping secrets is not a veto: the evidence itself is clean.
   assert.equal(report.passed, true)
 
@@ -560,4 +561,134 @@ test('an unscannable snapshot fails closed; CLI caps a device stream', () => {
     assert.equal(run.status, 2)
     assert.match(run.stderr, /snapshot too large/)
   }
+})
+
+test('failure fields veto in any casing, nesting, or alias shape', () => {
+  for (const mutate of [
+    (s) => { s.chat.Error = 'send failed' },
+    (s) => { s.chat.FAILED = true },
+    (s) => { s.chat.error_code = 500 },
+    (s) => { s.redeem.redemptions[0].result = { status: 'failed' } },
+    (s) => { s.chat.messages[0].result = { state: 'denied' } },
+    (s) => { s.chatSend = 'failed' },
+    (s) => {
+      s.chat = 'failed'
+      s.chatSend = { status: 'sent', messages: [{ id: 'msg-1' }] }
+    }
+  ]) {
+    const snapshot = complete({ live: true })
+    mutate(snapshot)
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.equal(report.passed, false)
+    assert.ok(Object.values(report.sections).some((section) => !section.ok))
+  }
+  // A zero error code is a success code, not a veto.
+  const clean = complete({ live: true })
+  clean.chat.errorCode = 0
+  assert.equal(recordTwitchAccountEvidence(clean).passed, true)
+})
+
+test('secret values in containers and the wrapper are scrubbed', () => {
+  for (const mutate of [
+    (s) => { s.accessToken = ['msg-1'] },
+    (s) => { s.accessToken = { value: 'msg-1' } },
+    (s) => { s.auth = 'msg-1' },
+    (s) => { s.oauth = 'msg-1' },
+    (s) => { s.verificationCode = 'msg-1' }
+  ]) {
+    const snapshot = complete({ live: true })
+    mutate(snapshot)
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual(
+      [report.passed, report.sections.chat.ok, report.sections.chat.ids],
+      [false, false, []])
+    assert.ok(!JSON.stringify(report).includes('msg-1'))
+  }
+  // A secret in the console wrapper is not counted as skeleton
+  // evidence, but it must not ride out as a skeleton id either.
+  const wrapped = recordTwitchAccountEvidence({
+    accessToken: 'msg-1',
+    recorderSnapshot: complete({ live: true })
+  })
+  assert.deepEqual(
+    [wrapped.passed, wrapped.secretsDropped, wrapped.sections.chat.ids],
+    [false, 0, []])
+  assert.ok(!JSON.stringify(wrapped).includes('msg-1'))
+  // A malformed wrapper, or evidence beside the wrapper, is
+  // ambiguous about which snapshot counts: neither is read.
+  for (const snapshot of [
+    { ...complete({ live: true }), recorderSnapshot: 'failed' },
+    { ...complete({ live: true }), recorderSnapshot: complete({ live: true }) }
+  ]) {
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.equal(report.passed, false)
+    assert.equal(report.sections.chat.reason, 'section missing')
+  }
+})
+
+test('conflicting ids and follow-by-login are not evidence', () => {
+  // One item naming two ids does not count, so a follow item
+  // cannot hide the signed-in user behind a second id key.
+  const conflict = recordTwitchAccountEvidence(complete({
+    live: true,
+    follow: { status: 'following', follows: [{ id: '456', userId: '123' }] },
+    chat: { status: 'sent', messages: [{ id: 'msg-1', messageId: 'msg-2' }] }
+  }))
+  assert.deepEqual(
+    [conflict.passed, conflict.sections.follow.items,
+      conflict.sections.chat.items],
+    [false, 0, 0])
+  // The same id under two keys is one identity and counts.
+  const agreed = recordTwitchAccountEvidence(complete({
+    live: true,
+    follow: { status: 'following', follows: [{ id: '456', channelId: 456 }] }
+  }))
+  assert.equal(agreed.passed, true)
+  assert.deepEqual(agreed.sections.follow.logins, [])
+
+  const signInConflict = complete({ live: true })
+  signInConflict.signIn.userId = '999'
+  signInConflict.follow.follows = [{ id: '999' }]
+  const report = recordTwitchAccountEvidence(signInConflict)
+  assert.deepEqual(
+    [report.passed, report.sections.signIn.reason],
+    [false, 'conflicting user id'])
+
+  // Following only your own login, under another id, is still
+  // following yourself; logins compare case-insensitively.
+  const followLogin = recordTwitchAccountEvidence(complete({
+    live: true,
+    follow: {
+      status: 'following',
+      follows: [{ id: '456', login: 'SomeUser' }]
+    }
+  }))
+  assert.deepEqual(
+    [followLogin.passed, followLogin.sections.follow.reason],
+    [false, 'follow target is the signed-in user'])
+})
+
+test('CLI refuses duplicate JSON keys instead of overwriting', () => {
+  const clean = JSON.stringify(complete({ live: true }))
+  // A failed chat section overwritten by a clean second key,
+  // including through a unicode-escaped spelling of the key.
+  for (const input of [
+    clean.replace('"chat":',
+      '"chat":{"status":"failed","error":"x"},"chat":'),
+    clean.replace('"chat":',
+      '"\\u0063hat":{"status":"failed"},"chat":')
+  ]) {
+    const run = spawnSync(process.execPath, [recorder, '-'],
+      { encoding: 'utf8', input })
+    assert.equal(run.status, 2)
+    assert.match(run.stderr, /duplicate keys/)
+    assert.ok(!run.stdout.includes('account-half-passed'))
+  }
+  // Braces and quotes inside string values are not keys.
+  const tricky = complete({ live: true })
+  tricky.chat.messages[0].text = '{"chat": "failed"}'
+  const run = spawnSync(process.execPath, [recorder, '-'],
+    { encoding: 'utf8', input: JSON.stringify(tricky) })
+  assert.equal(run.status, 0, run.stderr)
+  assert.equal(JSON.parse(run.stdout).passed, true)
 })

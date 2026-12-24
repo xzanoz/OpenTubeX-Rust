@@ -617,15 +617,20 @@ const MAX_ERROR_CHARS: usize = 300;
 /// are dropped, as is any word long enough to be a token or
 /// session value rather than error prose (the slot is written
 /// by code in the mint window, so a bare token there must not
-/// reach the caller or the log either), whitespace and control
-/// characters collapse to single spaces (no forged log lines),
-/// and the result is capped. URL-shaped includes the spellings
-/// without a scheme (protocol-relative, or a bare host carrying
-/// a query), and an assignment-shaped word (`name=value`) is
-/// redacted at any length, since a short session value rides
-/// one as easily as a long token rides a bare word. The token
-/// is never in an error to begin with; this keeps it that way
-/// for everything else.
+/// reach the caller or the log either), whitespace collapses
+/// to single spaces and a word carrying a non-whitespace
+/// control character is redacted whole (no forged log lines
+/// or terminal escapes), and the result is capped. URL-shaped
+/// includes the spellings without a scheme (protocol-relative,
+/// or a bare host carrying a query), and an assignment-shaped
+/// word (`name=value`, or `name:value` with the colon not
+/// merely trailing prose punctuation) is redacted at any
+/// length, since a short session value rides one as easily as
+/// a long token rides a bare word; so are userinfo (`@`), a
+/// `host:port` endpoint, and path-shaped words (a leading `/`
+/// or any `\`), which can carry a proxy credential, the proxy
+/// endpoint, or a local path. The token is never in an error
+/// to begin with; this keeps it that way for everything else.
 fn sanitize_mint_error(message: &str) -> String {
     let mut sanitized = String::new();
     for word in message.split_whitespace() {
@@ -635,7 +640,14 @@ fn sanitize_mint_error(message: &str) -> String {
         sanitized.push_str(
             if word.contains("://") || word.starts_with("//") || word.contains('?') {
                 "<url>"
-            } else if word.len() > 64 || word.contains('=') {
+            } else if word.len() > 64
+                || word.contains('=')
+                || word.contains('@')
+                || word.contains('\\')
+                || word.starts_with('/')
+                || word.chars().any(char::is_control)
+                || word.trim_end_matches(':').contains(':')
+            {
                 "<redacted>"
             } else {
                 word
@@ -651,10 +663,14 @@ fn sanitize_mint_error(message: &str) -> String {
 
 /// Whether a result-slot `code` is a bridge code worth
 /// forwarding; anything else the webview put there (a URL, a
-/// forged log line) is dropped rather than echoed.
+/// forged log line) is dropped rather than echoed. The length
+/// is capped too: the longest real code is 22 characters past
+/// the prefix, and an uncapped one would ride into the caller
+/// error at whatever length the slot carried.
 fn valid_bridge_code(code: &str) -> bool {
     code.strip_prefix("po-token/").is_some_and(|rest| {
         !rest.is_empty()
+            && rest.len() <= 64
             && rest
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b == b'-' || b.is_ascii_digit())
@@ -910,7 +926,9 @@ fn validate_challenge(initial: &Value, context: &Value) -> Result<(), String> {
         if !context["client"]["clientVersion"]
             .as_str()
             .is_some_and(|value| {
-                value.len() <= 256 && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+                !value.is_empty()
+                    && value.len() <= 256
+                    && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
             })
         {
             return Err("context.client.clientVersion is missing".to_string());
@@ -924,7 +942,9 @@ fn validate_challenge(initial: &Value, context: &Value) -> Result<(), String> {
         return Err("bgChallenge program is missing".to_string());
     }
     if !challenge["globalName"].as_str().is_some_and(|value| {
-        value.len() <= 256 && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+        !value.is_empty()
+            && value.len() <= 256
+            && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
     }) {
         return Err("bgChallenge globalName is missing".to_string());
     }
@@ -2700,6 +2720,17 @@ mod tests {
                         "https://example.invalid/i.js"
                 }
             }}}),
+            // An empty globalName is not a name: the bridge's
+            // `^[!-~]+$` refuses it as challenge-failed, which
+            // would also burn the fallback origin.
+            serde_json::json!({"R": {"bgChallenge": {
+                "program": "p",
+                "globalName": "",
+                "interpreterUrl": {
+                    "privateDoNotAccessOrElseTrustedResourceUrlWrappedValue":
+                        "https://example.invalid/i.js"
+                }
+            }}}),
         ] {
             assert!(bad("v", serde_json::json!({}), challenge, urls.clone()).is_err());
         }
@@ -3169,6 +3200,49 @@ mod tests {
         assert_eq!(
             sanitize_mint_error("failed eacrToken=secret"),
             "failed <redacted>"
+        );
+        // The same values in their other spellings: userinfo, a
+        // bare proxy endpoint, a colon assignment, a local path,
+        // and a non-whitespace control character (a terminal
+        // escape) are redacted whole, while coded stage prose
+        // with a trailing colon and the att/get stage survive.
+        for leaked in [
+            "failed user:pass@127.0.0.1:8080",
+            "failed 127.0.0.1:8080",
+            "failed token:secret",
+            "failed /home/user/secret",
+            "failed C:\\Users\\secret",
+            "failed \u{1b}[31mforged",
+        ] {
+            assert_eq!(
+                sanitize_mint_error(leaked),
+                "failed <redacted>",
+                "{leaked:?}"
+            );
+        }
+        assert_eq!(
+            sanitize_mint_error("po-token/challenge-failed: att/get failed with status 403"),
+            "po-token/challenge-failed: att/get failed with status 403"
+        );
+        // A bridge code is short; one past the cap is dropped
+        // like any other forged code instead of riding into
+        // the caller error at slot length, and one at the cap
+        // still forwards.
+        let at_cap = format!("po-token/{}", "a".repeat(64));
+        let raw =
+            serde_json::json!({"status": "error", "id": 1, "code": at_cap, "message": "boom"})
+                .to_string();
+        assert_eq!(
+            parse_mint_result(&raw, 1),
+            MintPoll::Failed(format!("{at_cap}: boom"))
+        );
+        let over_cap = format!("po-token/{}", "a".repeat(65));
+        let raw =
+            serde_json::json!({"status": "error", "id": 1, "code": over_cap, "message": "boom"})
+                .to_string();
+        assert_eq!(
+            parse_mint_result(&raw, 1),
+            MintPoll::Failed("boom".to_string())
         );
         // Debug output never carries the token.
         let done = MintPoll::Done {

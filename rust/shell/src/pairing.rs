@@ -44,8 +44,9 @@ use opentubex_core::sync_server_pairing::X25519_PUBLIC_KEY_BYTES;
 /// show as-is. It names the missing piece instead of a generic
 /// failure, so a user (and the next worker) can tell this is a
 /// missing adapter, not a rejected code.
-pub const PAIRING_UNAVAILABLE: &str = "Pairing needs an HPKE adapter \
-    (DHKEM X25519, HKDF-SHA256, AES-256-GCM, PSK mode), which this build does not have yet.";
+pub const PAIRING_UNAVAILABLE: &str = "Pairing is not available in this build yet: \
+    it needs an HPKE adapter (DHKEM X25519, HKDF-SHA256, AES-256-GCM, PSK mode) \
+    and the sync-server exchange.";
 
 /// The shell's CSPRNG: `getrandom::fill` is the OS source
 /// (BCryptGenRandom on Windows, where `/dev/urandom` does not

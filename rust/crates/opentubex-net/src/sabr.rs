@@ -121,6 +121,20 @@ const MAX_SABR_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 /// budgeted like the other server-supplied lists.
 const MAX_SEGMENT_REFERENCES: usize = 100_000;
 
+/// Most contributing `MEDIA` parts one segment may arrive in, the
+/// bridge parser's chunk cap (`SABR_MAX_MEDIA_CHUNKS`).
+/// Contributing parts charge no metadata entry, so without this a
+/// body of one-byte chunks loops tens of millions of times inside
+/// the media cap; real segments arrive in a handful of chunks.
+const MAX_MEDIA_CHUNKS: usize = 65_536;
+
+/// Most boxes/elements one init-index walk may step over. The raw
+/// byte cap alone does not bound the walk: minimum-size boxes and
+/// EBML elements loop tens of millions of times inside it. Cue
+/// references cap at [`MAX_SEGMENT_REFERENCES`] and each carries a
+/// few elements, so this stays far past any real init segment.
+const MAX_INIT_INDEX_ELEMENTS: usize = 1_000_000;
+
 /// The only headers a SABR POST carries (`SabrSchemePlugin.js`
 /// request init). Anonymous by construction: no `Authorization`, no
 /// `Cookie`, nothing the bridge forwards in its own header map.
@@ -271,6 +285,11 @@ impl FormatId {
                     }
                     format.xtags = Some(String::from_utf8_lossy(v).into_owned())
                 }
+                // A known field with a foreign wire type is a
+                // malformed message, not an absent field keeping
+                // the earlier value (last-one-wins is for the
+                // field's own type).
+                (1..=3, _) => return None,
                 _ => {}
             }
         }
@@ -685,16 +704,16 @@ impl SabrLiveHead {
         let mut max_timescale = None;
         for field in ProtoFields::new(bytes) {
             let (number, value) = field.ok()?;
-            let ProtoValue::Varint(value) = value else {
-                continue;
-            };
-            match number {
-                3 => sequence_number = Some(value as i64),
-                4 => time_ms = Some(value as i64),
-                12 => min_ticks = Some(value as i64),
-                13 => min_timescale = Some(value as i64),
-                14 => max_ticks = Some(value as i64),
-                15 => max_timescale = Some(value as i64),
+            match (number, value) {
+                (3, ProtoValue::Varint(v)) => sequence_number = Some(v as i64),
+                (4, ProtoValue::Varint(v)) => time_ms = Some(v as i64),
+                (12, ProtoValue::Varint(v)) => min_ticks = Some(v as i64),
+                (13, ProtoValue::Varint(v)) => min_timescale = Some(v as i64),
+                (14, ProtoValue::Varint(v)) => max_ticks = Some(v as i64),
+                (15, ProtoValue::Varint(v)) => max_timescale = Some(v as i64),
+                // A known field with a foreign wire type malforms
+                // the part; it does not keep the earlier value.
+                (3 | 4 | 12..=15, _) => return None,
                 _ => {}
             }
         }
@@ -752,7 +771,9 @@ pub struct ParsedResponse {
     /// caller's (`parseSabrCuepoints` in the source).
     pub cuepoint_lists: Vec<Vec<u8>>,
     /// Raw `LIVE_METADATA` payload, kept for callers that hand the
-    /// answer back to the bridge.
+    /// answer back to the bridge. When a usable head was decoded
+    /// this is the payload it came from: a later unusable part
+    /// replaces neither the head nor its raw payload.
     pub live_metadata: Option<Vec<u8>>,
     /// The usable live head that payload named, decoded. A later
     /// unusable `LIVE_METADATA` part does not erase an earlier
@@ -1207,6 +1228,7 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
     let mut parsed = ParsedResponse::default();
     let mut header: Option<MediaHeader> = None;
     let mut media: Vec<u8> = Vec::new();
+    let mut media_chunks = 0usize;
     let mut complete = false;
     // Stored-entry and copied-byte budgets for non-media parts, so
     // a body inside the media cap cannot expand into unbounded
@@ -1263,13 +1285,14 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                             // before any media is buffered for it.
                             // A negative start or duration is the
                             // same class: no timeline can place it.
-                            if !(0..=MAX_SAFE_INTEGER).contains(&candidate.start_ms)
+                            if candidate.sequence_number < 0
+                                || !(0..=MAX_SAFE_INTEGER).contains(&candidate.start_ms)
                                 || candidate
                                     .duration_ms
                                     .is_some_and(|ms| !(0..=MAX_SAFE_INTEGER).contains(&ms))
                             {
                                 return Err(Error::Protocol(
-                                    "segment start or duration is out of range".into(),
+                                    "segment sequence, start or duration is out of range".into(),
                                 ));
                             }
                             match candidate.segment_length_bytes {
@@ -1310,6 +1333,16 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                     let (header_id, used) = read_ump_varint(payload)
                         .ok_or_else(|| Error::Protocol("MEDIA part without header id".into()))?;
                     if header_id == u64::from(selected.header_id) {
+                        // Contributing chunks charge no metadata
+                        // entry; cap their count like the bridge
+                        // parser caps its chunk list, judged before
+                        // the copy.
+                        if used < payload.len() {
+                            media_chunks += 1;
+                            if media_chunks > MAX_MEDIA_CHUNKS {
+                                return Err(Error::TooLarge);
+                            }
+                        }
                         // Check before copying: extending first
                         // would briefly hold up to twice the cap.
                         let data = &payload[used..];
@@ -1451,8 +1484,14 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 charge_metadata(1, payload.len())?;
                 if let Some(head) = SabrLiveHead::decode(payload) {
                     parsed.live_head = Some(head);
+                    parsed.live_metadata = Some(payload.to_vec());
+                } else if parsed.live_metadata.is_none() {
+                    // No usable head yet: keep the raw part for
+                    // callers that hand it back, but never let an
+                    // unusable part overwrite the payload a usable
+                    // head was decoded from.
+                    parsed.live_metadata = Some(payload.to_vec());
                 }
-                parsed.live_metadata = Some(payload.to_vec());
             }
             other => {
                 charge_metadata(1, 0)?;
@@ -1518,6 +1557,7 @@ impl MediaHeader {
                 (12, ProtoValue::Varint(v)) => header.duration_ms = Some(v as i64),
                 (13, ProtoValue::Bytes(v)) => header.format_id = FormatId::decode(v),
                 (14, ProtoValue::Varint(v)) => header.segment_length_bytes = Some(v as i64),
+                (1 | 8 | 9 | 11 | 12 | 13 | 14, _) => return None,
                 _ => {}
             }
         }
@@ -1541,6 +1581,7 @@ impl NextRequestPolicy {
                 (7, ProtoValue::Bytes(value)) => {
                     policy.playback_cookie = Some(value.to_vec());
                 }
+                (4 | 7, _) => return None,
                 _ => {}
             }
         }
@@ -1582,7 +1623,8 @@ impl SabrContextSendingPolicy {
                         capped(list, rest.take_varint()?);
                     }
                 }
-                _ => {}
+                // A fixed-width field 1/2/3 malforms the part.
+                _ => return None,
             }
         }
         Some(policy)
@@ -1590,12 +1632,28 @@ impl SabrContextSendingPolicy {
 }
 
 impl SabrContextUpdate {
+    /// One pass, singular fields last-one-wins, a known field
+    /// with a foreign wire type malforms the part whole.
     fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut context_type = None;
+        let mut value = Vec::new();
+        let mut send_by_default = false;
+        let mut keep_existing = false;
+        for field in ProtoFields::new(bytes) {
+            match field.ok()? {
+                (1, ProtoValue::Varint(v)) => context_type = Some(proto_i32(v)?),
+                (3, ProtoValue::Bytes(v)) => value = v.to_vec(),
+                (4, ProtoValue::Varint(v)) => send_by_default = v != 0,
+                (5, ProtoValue::Varint(v)) => keep_existing = v == 2,
+                (1 | 3 | 4 | 5, _) => return None,
+                _ => {}
+            }
+        }
         Some(Self {
-            context_type: proto_i32(proto_varint_field(bytes, 1)?)?,
-            value: proto_bytes_field(bytes, 3).unwrap_or_default().to_vec(),
-            send_by_default: proto_varint_field(bytes, 4).unwrap_or_default() != 0,
-            keep_existing: proto_varint_field(bytes, 5).unwrap_or_default() == 2,
+            context_type: context_type?,
+            value,
+            send_by_default,
+            keep_existing,
         })
     }
 }
@@ -1711,7 +1769,9 @@ impl SabrFormat {
         let step_ms = step_ms as u64;
         // A sub-millisecond or absurd duration must not allocate an
         // unbounded reference list; real SABR segments are seconds.
-        if duration_ms / step_ms > MAX_SEGMENT_REFERENCES as u64 {
+        // The clipped tail reference counts: ceil(duration/step),
+        // not the floor a plain division gives.
+        if (duration_ms - 1) / step_ms >= MAX_SEGMENT_REFERENCES as u64 {
             return None;
         }
         let mut references = Vec::new();
@@ -1918,7 +1978,9 @@ pub fn parse_init_index(raw: &[u8]) -> Result<InitIndex, Error> {
     }
     let mut offset = 0u64;
     let mut init_end: Option<u64> = None;
+    let mut boxes = 0usize;
     loop {
+        charge_init_element(&mut boxes)?;
         let (size, kind) = mp4_box_header(raw, offset)?;
         let end = offset
             .checked_add(size)
@@ -1955,6 +2017,18 @@ pub fn parse_init_index(raw: &[u8]) -> Result<InitIndex, Error> {
             return Err(Error::Protocol("no sidx box in the init response".into()));
         }
     }
+}
+
+/// One more box/element stepped over by an init-index walk,
+/// refused past [`MAX_INIT_INDEX_ELEMENTS`].
+fn charge_init_element(walked: &mut usize) -> Result<(), Error> {
+    *walked += 1;
+    if *walked > MAX_INIT_INDEX_ELEMENTS {
+        return Err(Error::Protocol(
+            "too many boxes/elements in the init response".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// `(size, type)` of the top-level box at `offset`, largesize
@@ -2234,7 +2308,9 @@ fn webm_byte_ranges(raw: &[u8]) -> Result<(ByteRange, ByteRange), Error> {
     // The Segment usually declares unknown size; its children
     // start at its data, not after it.
     let mut offset = segment.data_offset;
+    let mut walked = 0usize;
     loop {
+        charge_init_element(&mut walked)?;
         let (element, next) = ebml_element(raw, offset)?;
         if element.id == EBML_CUES_ID_VALUE {
             let Some(size) = element.declared_size else {
@@ -2284,12 +2360,14 @@ fn webm_container(init_data: &[u8]) -> Result<(usize, u64, f64), Error> {
     }
     let segment_offset = segment.data_offset;
     let mut offset = segment.data_offset;
+    let mut walked = 0usize;
     // Find the Info element among the Segment children; an
     // unknown-size child swallows the rest, as in the source.
     let info = loop {
         if offset >= init_data.len() {
             return Err(Error::Protocol("WebM Info element missing".into()));
         }
+        charge_init_element(&mut walked)?;
         let (element, next) = ebml_element(init_data, offset)?;
         if element.id == EBML_INFO_ID {
             break element;
@@ -2303,6 +2381,7 @@ fn webm_container(init_data: &[u8]) -> Result<(usize, u64, f64), Error> {
     let mut duration_ticks: Option<f64> = None;
     let mut offset = 0;
     while offset < info.data.len() {
+        charge_init_element(&mut walked)?;
         let (element, next) = ebml_element(info.data, offset)?;
         match element.id {
             EBML_TIMECODE_SCALE_ID => timecode_scale_ns = ebml_uint(&element)?,
@@ -2356,7 +2435,11 @@ fn parse_webm_cues(
     // (cue time ticks, absolute cluster byte offset) per CuePoint.
     let mut points: Vec<(u64, u64)> = Vec::new();
     let mut offset = 0;
+    // Shared with the positions walk below: tiny elements in
+    // either loop charge the same element budget.
+    let mut walked = 0usize;
     while offset < cues.data.len() {
+        charge_init_element(&mut walked)?;
         let (point, next) = ebml_element(cues.data, offset)?;
         offset = next;
         if point.id != EBML_CUE_POINT_ID {
@@ -2377,6 +2460,7 @@ fn parse_webm_cues(
         let mut relative_offset = 0u64;
         let mut inner = 0;
         while inner < positions.data.len() {
+            charge_init_element(&mut walked)?;
             let (element, next) = ebml_element(positions.data, inner)?;
             inner = next;
             if element.id == EBML_CUE_CLUSTER_POSITION_ID {
@@ -2862,6 +2946,9 @@ fn proto_varint_field(bytes: &[u8], wanted: u32) -> Option<u64> {
     for field in ProtoFields::new(bytes) {
         match field {
             Ok((number, ProtoValue::Varint(value))) if number == wanted => found = Some(value),
+            // The wanted field with a foreign wire type malforms
+            // the message; it does not keep the earlier value.
+            Ok((number, _)) if number == wanted => return None,
             Ok(_) => {}
             Err(()) => return None,
         }
@@ -2874,6 +2961,7 @@ fn proto_bytes_field(bytes: &[u8], wanted: u32) -> Option<&[u8]> {
     for field in ProtoFields::new(bytes) {
         match field {
             Ok((number, ProtoValue::Bytes(value))) if number == wanted => found = Some(value),
+            Ok((number, _)) if number == wanted => return None,
             Ok(_) => {}
             Err(()) => return None,
         }
@@ -3173,6 +3261,9 @@ mod tests {
         both.extend(part(part_id::LIVE_METADATA, &junk));
         let parsed = parse_ump_response(&both, &wanted()).unwrap();
         assert_eq!(parsed.live_head.unwrap().sequence_number, 100);
+        // The raw payload kept for the bridge is the usable one
+        // the head was decoded from, not the later junk part.
+        assert_eq!(parsed.live_metadata.as_deref(), Some(&payload[..]));
 
         // A negative head time is no head; negative seekable
         // ticks and an inverted seekable window fall back to the
@@ -3710,6 +3801,107 @@ mod tests {
         // metadata part before it is scanned for its last fields.
         let body = part(part_id::SABR_ERROR, &vec![0; MAX_UMP_METADATA_BYTES + 1]);
         assert_eq!(parse_ump_response(&body, &wanted()), Err(Error::TooLarge));
+    }
+
+    #[test]
+    fn wrong_wire_type_singular_field_malforms_the_part() {
+        // Last-one-wins applies to a field carrying its own wire
+        // type. The same field number with a foreign wire type is
+        // what a generated protobuf parser rejects whole; keeping
+        // the earlier value read a part the sender never framed.
+        // Redirect: a varint field 1 after the URL drops the part.
+        let mut redirect = Vec::new();
+        put_bytes_field(
+            &mut redirect,
+            1,
+            b"https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=2",
+        );
+        put_varint_field(&mut redirect, 1, 7);
+        let parsed =
+            parse_ump_response(&part(part_id::SABR_REDIRECT, &redirect), &wanted()).unwrap();
+        assert_eq!(parsed.redirect_url, None);
+
+        // Policy: a bytes backoff after a good policy leaves the
+        // earlier policy standing, cookie and backoff included.
+        let mut policy = Vec::new();
+        put_varint_field(&mut policy, 4, 250);
+        put_bytes_field(&mut policy, 7, b"cookie-bytes");
+        let mut body = part(part_id::NEXT_REQUEST_POLICY, &policy);
+        let mut bad = Vec::new();
+        put_bytes_field(&mut bad, 4, b"soon");
+        body.extend(part(part_id::NEXT_REQUEST_POLICY, &bad));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.next_request_policy.unwrap().backoff_time_ms, 250);
+
+        // Context update: a bytes send-by-default after the value
+        // applies nothing, activation included.
+        let mut update = Vec::new();
+        put_varint_field(&mut update, 1, 5);
+        put_bytes_field(&mut update, 3, b"context-value");
+        put_bytes_field(&mut update, 4, b"yes");
+        let parsed =
+            parse_ump_response(&part(part_id::SABR_CONTEXT_UPDATE, &update), &wanted()).unwrap();
+        assert!(parsed.context_events.is_empty());
+
+        // Media header: a bytes sequence number after the varint
+        // one does not keep the segment the varint named.
+        let mut header = Vec::new();
+        put_varint_field(&mut header, 1, 1);
+        put_varint_field(&mut header, 9, 2);
+        put_bytes_field(&mut header, 9, b"2");
+        put_bytes_field(&mut header, 13, &wanted().format_id.encode());
+        put_varint_field(&mut header, 14, 3);
+        let mut body = part(part_id::MEDIA_HEADER, &header);
+        body.extend(media_part(part_id::MEDIA, 1, b"abc"));
+        body.extend(media_part(part_id::MEDIA_END, 1, b""));
+        assert_eq!(parse_ump_response(&body, &wanted()).unwrap().media, None);
+
+        // Live metadata: a bytes head sequence after the varint
+        // one names no head.
+        let mut live = Vec::new();
+        put_varint_field(&mut live, 3, 100);
+        put_varint_field(&mut live, 4, 594_000);
+        put_bytes_field(&mut live, 3, b"100");
+        let parsed = parse_ump_response(&part(part_id::LIVE_METADATA, &live), &wanted()).unwrap();
+        assert_eq!(parsed.live_head, None);
+    }
+
+    #[test]
+    fn contributing_media_chunks_are_capped() {
+        // Contributing MEDIA parts charge no metadata entry, so a
+        // body of one-byte chunks looped tens of millions of times
+        // inside the media cap. The bridge caps one segment's
+        // chunk list at 65_536; the net parser mirrors it.
+        let build = |chunks: usize| {
+            let mut body = media_header(1, &wanted().format_id, 2, false, None);
+            for _ in 0..chunks {
+                body.extend(media_part(part_id::MEDIA, 1, b"x"));
+            }
+            body.extend(media_part(part_id::MEDIA_END, 1, b""));
+            body
+        };
+        let parsed = parse_ump_response(&build(65_536), &wanted()).unwrap();
+        assert_eq!(parsed.media.unwrap().data.len(), 65_536);
+        assert_eq!(
+            parse_ump_response(&build(65_537), &wanted()),
+            Err(Error::TooLarge)
+        );
+    }
+
+    #[test]
+    fn negative_sequence_number_names_no_segment() {
+        // A live/init lookup accepts the segment the server
+        // places, but a negative sequence number places nothing,
+        // the same class as a negative start or duration.
+        let mut lookup = wanted();
+        lookup.sequence_number = None;
+        let mut body = media_header(1, &wanted().format_id, -1, false, Some(3));
+        body.extend(media_part(part_id::MEDIA, 1, b"abc"));
+        body.extend(media_part(part_id::MEDIA_END, 1, b""));
+        assert!(matches!(
+            parse_ump_response(&body, &lookup),
+            Err(Error::Protocol(message)) if message.contains("out of range")
+        ));
     }
 
     #[test]
@@ -4753,6 +4945,48 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn init_index_element_loops_are_capped() {
+        // The raw cap alone does not bound the walk: a body of
+        // minimum-size boxes/elements loops tens of millions of
+        // times inside it, the same expansion the UMP metadata
+        // budget charges for. One million walked boxes/elements
+        // is far past any real init segment (cue references
+        // themselves cap at 100_000).
+        let mut raw = mp4_box(b"moov", &[0u8; 8]);
+        for _ in 0..=1_000_000 {
+            raw.extend(mp4_box(b"free", &[]));
+        }
+        raw.extend(sidx_box(0, 1000, 0, 0, &[(100, 5000)]));
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("too many")
+        ));
+
+        // Same for tiny non-CuePoint elements padding the Cues.
+        // The Cues size needs a four-byte vint at this length,
+        // wider than the ebml() fixture helper writes.
+        let info = ebml(&[0x44, 0x89], &10_000f64.to_be_bytes());
+        let mut cues_payload = Vec::new();
+        for _ in 0..=1_000_000 {
+            cues_payload.extend(ebml(&[0xec], &[])); // Void
+        }
+        cues_payload.extend(cue_point(0, Some(100)));
+        let size = cues_payload.len();
+        let mut cues = EBML_CUES_ID.to_vec();
+        cues.push(0x10 | ((size >> 24) as u8 & 0x0f));
+        cues.extend_from_slice(&(size as u32).to_be_bytes()[1..]);
+        cues.extend_from_slice(&cues_payload);
+        let mut raw = ebml(&EBML_HEADER_ID, &[0x42, 0x86, 0x81, 0x01]);
+        raw.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xff]); // Segment, unknown size
+        raw.extend(ebml(&[0x15, 0x49, 0xa9, 0x66], &info));
+        raw.extend_from_slice(&cues);
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("too many")
+        ));
+    }
+
     fn timeline_format(segment_duration_sec: Option<f64>) -> SabrFormat {
         SabrFormat {
             format_id: FormatId::new(140),
@@ -4810,6 +5044,12 @@ mod tests {
         let format = timeline_format(Some(0.001));
         assert_eq!(format.segment_references(100_000).unwrap().len(), 100_000);
         assert_eq!(format.segment_references(100_001), None);
+        // The cap counts the clipped tail reference too: a step
+        // that divides the cap still tiles one past it when the
+        // duration runs one millisecond over an exact multiple.
+        let format = timeline_format(Some(0.002));
+        assert_eq!(format.segment_references(200_000).unwrap().len(), 100_000);
+        assert_eq!(format.segment_references(200_001), None);
 
         // A huge step beside a huge duration ends instead of
         // overflowing the next start.

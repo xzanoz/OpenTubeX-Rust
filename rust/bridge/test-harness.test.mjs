@@ -141,3 +141,31 @@ test('no false pass: run-all coherence, exact 404, stamp, height', () => {
   // A short wide window is not a phone viewport.
   assert.match(html, /innerWidth <= 480 && innerHeight >= 480/)
 })
+
+test('no false pass: CSP first-wins, fallback HEAD, 404 token, buffer', () => {
+  // Browsers honor the first CSP directive; a last-wins parser
+  // passed "script-src *; script-src 'self' ..." and ignored
+  // script-src-elem/attr overriding script-src with a host source.
+  assert.match(html, /tokens\[0\]\.toLowerCase\(\) in directives/)
+  assert.ok(!html.includes('Object.fromEntries((csps[0]'),
+    'CSP directives are not last-wins')
+  assert.match(html, /directives\['script-src-elem'\]/)
+  assert.match(html, /directives\['script-src-attr'\]/)
+  assert.match(html, /const hostSource = s => !s\.startsWith\("'"\)/)
+  // A missing dist asset answered by an SPA fallback shell at
+  // 200 text/html is not reachable.
+  assert.match(html, /content-type \$\{type\} \(SPA fallback\?\)/)
+  // srcset candidates are local references the dist check HEADs.
+  assert.match(html, /\\bsrcset\\s\*=/)
+  // The deliberate-404 excuse is an exact final token, not a
+  // substring that also excuses missing-shaka-player.js-malicious.
+  assert.match(html,
+    /detail\.split\(' '\)\.at\(-1\) === EXPECTED_404_URL/)
+  assert.ok(!html.includes('detail.includes(EXPECTED_404_URL)'))
+  // A full resource-timing buffer drops same-origin statuses
+  // before the observer sees them; grow it and fail clean if it
+  // still fills.
+  assert.match(html, /performance\.setResourceTimingBufferSize\?\.\(1000\)/)
+  assert.match(html, /resourcetimingbufferfull/)
+  assert.match(html, /noteLoadProblem\('resource-buffer-full'/)
+})

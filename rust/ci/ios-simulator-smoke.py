@@ -56,16 +56,20 @@ def pick_device():
             # Older simctl JSON has no isAvailable and reports
             # availabilityError instead; defaulting that to
             # available would pick a device that cannot boot.
+            # iPhone only: the phone layout is the gate that
+            # matters, an iPad-only pass would hide it, and the
+            # workflow summary states an iPhone simulator ran.
+            # Preferring iPhone only within the newest runtime
+            # still let a newer iPad-only runtime win over an
+            # older iPhone.
             if device.get("isAvailable", True) \
-                    and not device.get("availabilityError"):
+                    and not device.get("availabilityError") \
+                    and device["name"].startswith("iPhone"):
                 candidates.append((version, device))
     if not candidates:
-        sys.exit("no available iOS simulator at or above "
+        sys.exit("no available iPhone simulator at or above "
                  f"{MIN_OS[0]}.{MIN_OS[1]}")
-    # Newest runtime, iPhone before iPad: the phone layout is
-    # the gate that matters, and an iPad-only pass would hide it.
-    candidates.sort(key=lambda c: (c[0],
-                                   c[1]["name"].startswith("iPhone")))
+    candidates.sort(key=lambda c: c[0])
     version, device = candidates[-1]
     print(f"simulator: {device['name']} iOS {version[0]}.{version[1]} "
           f"({device['udid']})")

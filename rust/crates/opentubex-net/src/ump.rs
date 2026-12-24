@@ -261,13 +261,19 @@ fn parse_format(format: Option<&Value>, format_id: Option<&Value>) -> Option<For
             Some(value) => value.as_u64()?,
             None => 0,
         };
-        let xtags = format
-            .get("xtags")
-            .and_then(Value::as_str)
-            .filter(|xtags| !xtags.is_empty() && xtags.len() <= MAX_BRIDGE_STRING_BYTES)
-            .map(str::to_owned);
+        // An over-long or non-string xtags is refused, not
+        // dropped: dropping it would alias this format to the
+        // same itag/lastModified without xtags.
+        let xtags = match format.get("xtags") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) if text.is_empty() => None,
+            Some(Value::String(text)) if text.len() <= MAX_BRIDGE_STRING_BYTES => {
+                Some(text.clone())
+            }
+            Some(_) => return None,
+        };
         return Some(FormatId {
-            itag: i32::try_from(itag).ok()?,
+            itag: i32::try_from(itag).ok().filter(|itag| *itag > 0)?,
             last_modified,
             xtags,
         });
@@ -1391,6 +1397,22 @@ mod tests {
         for last_modified in [json!(-1), json!(1.5)] {
             let mut odd = bridge_request();
             odd["format"]["lastModified"] = last_modified;
+            assert!(UmpHostRequest::from_bridge_json(&odd).is_err());
+        }
+
+        // An over-long or non-string xtags is refused, not
+        // dropped: dropping it aliased the format to the same
+        // itag/lastModified without xtags, a different format
+        // the header match would then accept. A non-positive
+        // itag names no format either.
+        for xtags in [json!("x".repeat(MAX_BRIDGE_STRING_BYTES + 1)), json!(42)] {
+            let mut odd = bridge_request();
+            odd["format"]["xtags"] = xtags;
+            assert!(UmpHostRequest::from_bridge_json(&odd).is_err());
+        }
+        for itag in [json!(0), json!(-248)] {
+            let mut odd = bridge_request();
+            odd["format"]["itag"] = itag;
             assert!(UmpHostRequest::from_bridge_json(&odd).is_err());
         }
 

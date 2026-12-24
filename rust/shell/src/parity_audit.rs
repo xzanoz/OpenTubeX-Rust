@@ -195,15 +195,41 @@
 //! over background luminance; and CI requires 1
 //! unsigned tvOS IPA among the release assets
 //! before publishing; no live run recorded and
-//! no P0 status rose). Test counts: bridge
+//! no P0 status rose), and `fed41db`
+//! (documentation alignment only here: shell
+//! mint caps per attestation with refresh-margin
+//! discard, slot token shape judged in the
+//! shell, and wider mint-error redaction; net
+//! SABR refused-token status latching,
+//! malformed parts applying nothing, request
+//! budget covering wire overhead, and UMP
+//! varint saturation; gate verdicts earned
+//! only by one whole run-all with an exact
+//! expected-404 excuse, complete dist stamp,
+//! and phone viewport, and gate-measure
+//! http(s)-only, duplicate-flag, index-identity,
+//! and asset-cap honesty; the Twitch account
+//! recorder bounded and failing closed, with
+//! deep error vetoes, duplicate-alias and
+//! self-follow refusal, and secret-equal id
+//! scrubbing; desktop sessions redacting and
+//! capping app output and deleting the session
+//! profile on exit; cast start replies keeping
+//! only id, name, sanitized status, and fixed
+//! errors; History paginating at 100 per page;
+//! and CI requiring exactly 38 non-empty
+//! release assets, bounded emulator `adb`
+//! calls with the same pid after the deep
+//! link, and available iOS simulators only;
+//! no live run recorded and no P0 status
+//! rose). Test counts: bridge
 //! 134/134 in total, of which the external/
 //! Twitch recorder and harness tests are
 //! 57/57; web 472 and net 175; in the latest
-//! reported CI Conflicts, rust, web, and tvos
-//! succeeded and the
-//! rest were still queued when last reported;
-//! queued is not a pass, and none of that closes
-//! a P0 below.
+//! reported CI Conflicts, tvos, and web
+//! succeeded and rust was still running when
+//! last reported; running is not a pass, and
+//! none of that closes a P0 below.
 //!
 //! This module is documentation plus the pure decisions the wiring
 //! uses (`menu_spec`, `menu_item_visible`, `tauri_accelerator`,
@@ -258,7 +284,7 @@
 //! proof (deep-link delivery, PO mint, SABR/UMP playback
 //! in a packaged shell, presentation transitions) is
 //! missing. The five live-proof P0 gates in
-//! `RUST-MIGRATION.md` all stay open at `77b82fd`:
+//! `RUST-MIGRATION.md` all stay open at `fed41db`:
 //! (1) a PO-token mint inside the packaged app, now
 //! blocked only by live proof, not by missing wiring;
 //! (2) YouTube/SABR playback end to end, sustained and
@@ -275,12 +301,12 @@
 //! load-more is wired in code for the non-Twitch and Twitch
 //! home/search routes (`f16d4bc`, Twitch at `9ac8078`), not yet proven
 //! live, so it closes none of the five
-//! P0 gates. Web 471 tests (net 175; bridge
+//! P0 gates. Web 472 tests (net 175; bridge
 //! 134/134, external/Twitch recorder and
 //! harness 57/57) and the latest reported CI
-//! (Conflicts, rust, web, and tvos succeeded,
-//! the rest still
-//! queued when last reported) close none of them.
+//! (Conflicts, tvos, and web succeeded, rust
+//! still running when last reported) close
+//! none of them.
 //! A headless-Chromium harness run did decode
 //! real SABR segments (`currentTime` 2.398 s,
 //! `playbackProven: true`), but `STREAM_PROTECTION_STATUS`
@@ -1134,7 +1160,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     },
 ];
 
-/// The remaining gaps at HEAD `4fa19d7`, ranked P0 (SABR
+/// The remaining gaps at HEAD `fed41db`, ranked P0 (SABR
 /// playback cannot start in a shipped build) through P3
 /// (polish and dedupe). Each entry is (priority, area in
 /// `PARITY_AUDIT`, file evidence), in priority order. The
@@ -1202,7 +1228,16 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// the gate harness getter-only `__bridgeGate`,
 /// and the build-workflow keystore and release
 /// asset-count hardening, all code and
-/// harness only with no live run; test counts
+/// harness only with no live run, and at
+/// `fed41db` for the mint caps and error
+/// redaction, SABR status latch and malformed
+/// parts, gate and recorder verdicts, desktop
+/// session output redaction and profile
+/// deletion, cast start-reply sanitizing,
+/// History pagination, and the exact
+/// release-asset and emulator/simulator CI
+/// checks, documentation alignment only with
+/// no live run and no P0 status rose; test counts
 /// web 472, net 175, bridge 134/134,
 /// bridge Twitch account tests 14/14; the
 /// SoundCloud/PeerTube/Rumble trending endpoint fixes
@@ -1211,10 +1246,10 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// proof claimed, and continuation load-more is
 /// wired in code for the non-Twitch home/search
 /// route and Twitch live/search, not yet proven live;
-/// in the latest reported CI Conflicts, rust,
-/// web, and tvos succeeded and the rest were
-/// still queued
-/// when last reported, which is not a pass); the
+/// in the latest reported CI Conflicts, tvos,
+/// and web succeeded and rust was still
+/// running when last reported, which is not
+/// a pass); the
 /// rest stand
 /// as last audited. Closed and therefore absent: the
 /// renderer PO-mint dispatch (opentubex-web
