@@ -574,3 +574,22 @@ test('homoglyph, separator-split, and glued secrets never reach the report', () 
   assert.ok(json.includes('saltwater=keepme'), json)
   assert.ok(json.includes('author=keepme'), json)
 })
+
+test('leetspeak and reversed secrets never reach the report', () => {
+  const run = runSnippet()
+  Object.assign(run.scene, {
+    chat: true,
+    chatError: 'Top 10 hits 2024 h264 author=keepme ' +
+      't0k3n=planted-1 nekot=planted-2 ' +
+      '53cr37=planted-5 terces=planted-6 ' +
+      '4pi-k3y=planted-7 yek_ipa=planted-8 ' +
+      't-0-k-e-n=planted-9 n-e-k-o-t=planted-a ' +
+      'b34r3r planted-b reraeb planted-c ' +
+      'p@ssw0rd=planted-3 drowssap=planted-4'
+  })
+  run.tick()
+  const json = JSON.stringify(run.context.__twitchAccountDesktop.finish())
+  assert.ok(!json.includes('planted'), json)
+  assert.ok(json.includes('Top 10 hits 2024 h264'), json)
+  assert.ok(json.includes('author=keepme'), json)
+})

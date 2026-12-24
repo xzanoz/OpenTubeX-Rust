@@ -35,7 +35,9 @@
 //! enforced in the client, not only in the `ureq`
 //! implementation: an unknown or informational final
 //! status, a redirect, a body past the cap, a record with
-//! missing, extra, or wrongly typed fields, and a deviant
+//! missing or wrongly typed required fields (extra fields
+//! a newer sync server adds are ignored, as the source
+//! client ignores them), and a deviant
 //! capability or encrypted-sync manifest shape are all
 //! refused by kind, with no server text in the error, and
 //! an error status keeps its code whatever its body holds,
@@ -122,7 +124,7 @@ use opentubex_core::sync_pairing_transfer::{
     encrypt_pairing_key, EntropySource, PairingHpke, PairingPrivacyTransfer, PairingRecipient,
 };
 use opentubex_core::sync_server_pairing::{
-    base64_url_to_bytes, has_exact_fields, is_canonical_base64_url, is_normalized_pairing_origin,
+    base64_url_to_bytes, is_canonical_base64_url, is_normalized_pairing_origin,
     is_valid_account_id, is_valid_token, is_valid_username, pairing_session_matches_request,
     parse_encrypted_payload, PairingRequest, PairingSession, AES_256_KEY_BYTES, DEVICE_ID_BYTES,
     HPKE_INFO, INVALID_PAIRING_CODE_MESSAGE, MAX_ENCRYPTED_PAYLOAD_BYTES, PAIRING_PROTOCOL_VERSION,
@@ -616,10 +618,12 @@ impl PairingTransport for UreqPairingTransport {
     }
 }
 
-/// A session record as the server returns it, owned. The
-/// shape is core's `SESSION_FIELDS` exactly; parsing
-/// rejects anything else before the flow compares it
-/// against its request.
+/// A session record as the server returns it, owned. It
+/// carries core's `SESSION_FIELDS`; parsing rejects a
+/// record missing any of them or carrying one wrongly
+/// typed or valued, and ignores extra fields a newer
+/// server adds, before the flow compares it against its
+/// request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairingSessionRecord {
     pub id: String,
@@ -711,8 +715,9 @@ impl std::fmt::Debug for PairingConsume {
 
 fn parse_session_record(value: &serde_json::Value) -> Option<PairingSessionRecord> {
     let object = value.as_object()?;
-    let keys: Vec<&str> = object.keys().map(String::as_str).collect();
-    if !has_exact_fields(&keys, SESSION_FIELDS)
+    if !SESSION_FIELDS
+        .iter()
+        .all(|field| object.contains_key(*field))
         || object.get("version")?.as_u64() != Some(PAIRING_PROTOCOL_VERSION as u64)
     {
         return None;
@@ -755,14 +760,18 @@ fn parse_session_record(value: &serde_json::Value) -> Option<PairingSessionRecor
     .then_some(record)
 }
 
-/// Whether a response object carries exactly `fields`:
-/// a missing or extra field is a deviant record, the
-/// same rule the session record already follows.
-fn has_exact_response_fields(value: &serde_json::Value, fields: &[&str]) -> bool {
-    value.as_object().is_some_and(|object| {
-        let keys: Vec<&str> = object.keys().map(String::as_str).collect();
-        has_exact_fields(&keys, fields)
-    })
+/// Whether a response object carries every required
+/// `fields` entry. Extra fields are ignored: a sync
+/// server that grows its records must not break pairing,
+/// and the source client reads only the fields it knows.
+/// Presence is all this checks; each caller still
+/// validates the type and value of every required field
+/// it reads, so a missing or deviant required field is
+/// refused exactly as before.
+fn has_required_response_fields(value: &serde_json::Value, fields: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|object| fields.iter().all(|field| object.contains_key(*field)))
 }
 
 /// The `payload` of an encrypted-sync record: absent,
@@ -1101,7 +1110,7 @@ impl<T: PairingTransport> PairingClient<T> {
                 "encrypted_device_info": encrypted_device_info,
             })),
         )?;
-        if !has_exact_response_fields(&claim, &["session", "jwt"]) {
+        if !has_required_response_fields(&claim, &["session", "jwt"]) {
             return Err(PairingExchangeError::InvalidResponse);
         }
         let session = claim
@@ -1164,7 +1173,7 @@ impl<T: PairingTransport> PairingClient<T> {
             Some(recipient_token),
             None,
         )?;
-        if !has_exact_response_fields(&transfer, &["approving_device_id", "encrypted_payload"]) {
+        if !has_required_response_fields(&transfer, &["approving_device_id", "encrypted_payload"]) {
             return Err(PairingExchangeError::InvalidResponse);
         }
         let approving_device_id = transfer
@@ -3587,10 +3596,9 @@ mod tests {
             ),
             Err(PairingExchangeError::Http(404))
         );
-        // An extra field, an approved session with no
-        // approver, and a fractional expiry are not records.
+        // An approved session with no approver and a
+        // fractional expiry are not records.
         for body in [
-            session_json(None, false).replacen('}', r#","extra":1}"#, 1),
             session_json(None, true).replace(VECTOR_APPROVING_DEVICE_ID, "short"),
             session_json(None, false).replace("2000000", "2000000.5"),
             session_json(Some("not-an-account"), false),
@@ -3819,12 +3827,8 @@ mod tests {
             r#"{{"session":{},"jwt":"fresh.pairing.token"}}"#,
             session_json(Some(ACCOUNT_ID), false)
         );
-        // Extra, missing, and wrongly typed claim fields.
+        // Missing and wrongly typed claim fields.
         for body in [
-            format!(
-                r#"{{"session":{},"jwt":"fresh.pairing.token","extra":"server-secret-text"}}"#,
-                session_json(Some(ACCOUNT_ID), false)
-            ),
             format!(r#"{{"session":{}}}"#, session_json(Some(ACCOUNT_ID), false)),
             claim.replace(r#""fresh.pairing.token""#, "42"),
             claim.replace(&session_json(Some(ACCOUNT_ID), false), r#""not-a-session""#),
@@ -3836,18 +3840,11 @@ mod tests {
                 .claim_session(&request, "{}")
                 .expect_err("deviant claim");
             assert_eq!(error, PairingExchangeError::InvalidResponse);
-            assert!(!format!("{error:?}").contains("server-secret-text"));
             assert!(!format!("{error:?}").contains("fresh.pairing.token"));
         }
-        // The same for consume: exactly the approver and
-        // the framed payload, both strings.
-        let consume = serde_json::json!({
-            "approving_device_id": VECTOR_APPROVING_DEVICE_ID,
-            "encrypted_payload": VECTOR_PAYLOAD,
-        })
-        .to_string();
+        // The same for consume: the approver and the
+        // framed payload are required, both strings.
         for body in [
-            consume.replacen('}', r#","extra":1}"#, 1),
             serde_json::json!({ "approving_device_id": VECTOR_APPROVING_DEVICE_ID }).to_string(),
             serde_json::json!({
                 "approving_device_id": 42,
@@ -3899,6 +3896,82 @@ mod tests {
             );
             assert_eq!(record.is_ok(), accepted);
         }
+    }
+
+    #[test]
+    fn exchange_ignores_extra_server_fields_but_requires_known_ones() {
+        let request = vector_request().request;
+        let token = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+        // A session record carrying fields this client does
+        // not know (a newer server's `created_at`, a nested
+        // `server` note) parses to the same record as
+        // without them.
+        let mut session: serde_json::Value =
+            serde_json::from_str(&session_json(None, false)).expect("session json");
+        session["created_at"] = serde_json::json!(1_900_000);
+        session["server"] = serde_json::json!({ "region": "eu" });
+        let mut client = exchange_client(vec![(200, session.to_string())]);
+        let record = client
+            .get_session(&request.session_id, token)
+            .expect("extra session fields ignored");
+        assert_eq!(record.id, request.session_id);
+        assert_eq!(record.recipient_device_name, "Vector laptop");
+        assert!(!record.approved);
+        // Dropping a required field is still refused, extra
+        // fields or not, as is a wrongly typed one.
+        for mutate in [
+            |session: &mut serde_json::Value| {
+                session
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("expires_at");
+            },
+            |session: &mut serde_json::Value| {
+                session["approved"] = serde_json::json!("false");
+            },
+        ] {
+            let mut session: serde_json::Value =
+                serde_json::from_str(&session_json(None, false)).expect("session json");
+            session["created_at"] = serde_json::json!(1_900_000);
+            mutate(&mut session);
+            let mut client = exchange_client(vec![(200, session.to_string())]);
+            assert_eq!(
+                client.get_session(&request.session_id, token),
+                Err(PairingExchangeError::InvalidResponse)
+            );
+        }
+        // Claim: extra fields beside `session`/`jwt` and
+        // inside the session are ignored; the token and
+        // session still come through, and no extra server
+        // text reaches `Debug`.
+        let mut claimed_session: serde_json::Value =
+            serde_json::from_str(&session_json(Some(ACCOUNT_ID), false)).expect("session json");
+        claimed_session["created_at"] = serde_json::json!(1_900_000);
+        let claim = serde_json::json!({
+            "session": claimed_session,
+            "jwt": "fresh.pairing.token",
+            "expires_in": 3600,
+            "note": "server-secret-text",
+        });
+        let mut client = exchange_client(vec![(200, claim.to_string())]);
+        let claim = client
+            .claim_session(&request, "{}")
+            .expect("extra claim fields ignored");
+        assert_eq!(claim.jwt, "fresh.pairing.token");
+        assert_eq!(claim.session.account_id.as_deref(), Some(ACCOUNT_ID));
+        assert!(!format!("{claim:?}").contains("server-secret-text"));
+        // Consume: the same beside the approver and payload.
+        let consume = serde_json::json!({
+            "approving_device_id": VECTOR_APPROVING_DEVICE_ID,
+            "encrypted_payload": VECTOR_PAYLOAD,
+            "consumed_at": 1_900_000,
+        });
+        let mut client = exchange_client(vec![(200, consume.to_string())]);
+        let consume = client
+            .consume_session(&request.session_id, token)
+            .expect("extra consume fields ignored");
+        assert_eq!(consume.approving_device_id, VECTOR_APPROVING_DEVICE_ID);
+        assert_eq!(consume.encrypted_payload, VECTOR_PAYLOAD);
     }
 
     #[test]

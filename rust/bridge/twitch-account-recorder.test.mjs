@@ -1621,3 +1621,62 @@ test('enabled false and short failure spellings veto the pass', () => {
     { kind: 'follow', enabled: true }
   ]), true)
 })
+
+test('leetspeak and reversed labels scrub; leet claims veto', () => {
+  // A leetspeak or reversed label names the same credential
+  // as its plain form, as a secret key and in a neutral field.
+  for (const extra of [
+    { 't0k3n': 'planted-secret-9' },
+    { nekot: 'planted-secret-9' },
+    { 'p@ssw0rd': 'planted-secret-9' },
+    { drowssap: 'planted-secret-9' },
+    { '4pi-k3y': 'planted-secret-9' },
+    { yek_ipa: 'planted-secret-9' },
+    { 't-0-k-e-n': 'planted-secret-9' },
+    { 'n-e-k-o-t': 'planted-secret-9' },
+    { note: 't0k3n=planted-secret-9' },
+    { note: 'nekot=planted-secret-9' },
+    { note: '53cr37=planted-secret-9' },
+    { note: 'terces=planted-secret-9' },
+    { note: 'b34r3r planted-secret-9' },
+    { note: 'reraeb planted-secret-9' }
+  ]) {
+    const snapshot = complete({ live: true, ...extra })
+    snapshot.chat.messages = [{ id: 'planted-secret-9' }]
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual([report.passed, report.sections.chat.ids],
+      [false, []], JSON.stringify(extra))
+    assert.ok(!JSON.stringify(report).includes('planted-secret-9'),
+      JSON.stringify(extra))
+  }
+  // The same spellings on a failure claim veto beside clean
+  // sections.
+  for (const extra of [
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      '3rr0r': 'boom' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      rorre: 'boom' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      f41led: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      deliaf: true } },
+    { chat: { st4tus: 'f41led', messages: [{ id: 'msg-1' }] } },
+    { chat: { sutats: 'deliaf', messages: [{ id: 'msg-1' }] } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: 'f41se' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: 'eslaf' } }
+  ]) {
+    assert.equal(
+      recordTwitchAccountEvidence(complete({ live: true, ...extra }))
+        .passed,
+      false, JSON.stringify(extra))
+  }
+  // Ordinary numbers and lookalike neighbours are not labels
+  // or failures: the clean snapshot still passes.
+  assert.equal(recordTwitchAccountEvidence(complete({
+    live: true,
+    note: 'Top 10 hits 2024 h264 1080p error404 author=keepme ' +
+      'keyboard=keepme sign-in channel-points evil nip'
+  })).passed, true)
+})

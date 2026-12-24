@@ -451,7 +451,11 @@ attached so a broken attach still reports. Its `passed` is always
 `live-playback-observed-manual-pending` (and only when the viewport
 check passes as a phone-sized touch viewport on a phone-sized
 screen (screen short side <= 480 CSS px; a narrow window on a
-tablet/laptop screen is not a phone) with no horizontal
+tablet/laptop screen is not a phone, and neither is a client
+reporting itself desktop -- `userAgentData.mobile` false or a
+Windows/Macintosh/CrOS/X11 user agent -- since display scaling
+can shrink a touchscreen laptop's screen into phone range in
+CSS pixels) with no horizontal
 overflow and zoom reset, the page is visible, the sampled
 position advances at roughly playback speed on both the player
 state and the page's actual `<video>` element at the same
@@ -659,7 +663,11 @@ afterwards, clears `runAllCompleted` and caps the verdict at
    scrolls sideways. Passes only at a phone viewport (width 320-480 CSS px, height 480-1024)
    on a phone-sized screen (screen short side <= 480 CSS px, so a
    narrow split-screen window on a tablet or a touchscreen laptop
-   in tablet mode cannot earn it either)
+   in tablet mode cannot earn it either; a client reporting itself
+   desktop -- `userAgentData.mobile` false or a
+   Windows/Macintosh/CrOS/X11 user agent -- cannot either, since
+   display scaling can shrink that laptop screen into phone range
+   in CSS pixels)
    with the single expected viewport meta, touch points, pinch zoom
    reset (`visualViewport.scale` ~1, neither zoomed in nor out),
    no horizontal overflow, and a secure context (plain LAN http is

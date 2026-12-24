@@ -256,7 +256,12 @@ impl DownloadRequest {
 // cookie source stays the only way in. `--rm-cache-dir` deletes
 // files outside the download folder, and `--mark-watched` changes
 // account state with those configured cookies; neither is a
-// download the request named.
+// download the request named. The TLS downgrades are denied for
+// the same cookies: `--no-check-certificates` and
+// `--legacy-server-connect` let a network attacker present any
+// certificate for the media host, and `--prefer-insecure` (old
+// alias `--prefer-unsecure`) retrieves over plain HTTP, so either
+// hands the configured cookies to whoever is on the path.
 const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--alias",
     "--ap-password",
@@ -281,12 +286,14 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--external-downloader-args",
     "--ffmpeg-location",
     "--js-runtimes",
+    "--legacy-server-connect",
     "--load-info-json",
     "--load-pages",
     "--mark-watched",
     "--metadata-from-title",
     "--netrc-cmd",
     "--netrc-location",
+    "--no-check-certificates",
     "--output",
     "--output-na-placeholder",
     "--parse-metadata",
@@ -295,6 +302,8 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--plugin-dirs",
     "--postprocessor-args",
     "--ppa",
+    "--prefer-insecure",
+    "--prefer-unsecure",
     "--print-to-file",
     "--remote-components",
     "--replace-in-metadata",
@@ -4770,6 +4779,14 @@ mod tests {
             "--rm-cache",
             "--mark-watched",
             "--mark-w",
+            // TLS downgrades would hand the configured cookies
+            // to a network attacker, prefixes and the old
+            // `--prefer-unsecure` alias included.
+            "--no-check-certificates",
+            "--no-check-cert",
+            "--prefer-insecure",
+            "--prefer-unsecure",
+            "--legacy-server-connect",
             "-u",
             "-phunter2",
             "-xpsecret",
@@ -4785,6 +4802,7 @@ mod tests {
             "-n",
             "--user-agent",
             "--no-mark-watched",
+            "--check-formats",
             "--write-thumbnail",
             "-x",
         ] {

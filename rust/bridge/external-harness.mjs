@@ -154,7 +154,71 @@ function errorText (error) {
 // is redacted first, as in the desktop console recorders:
 // Basic as well as Bearer, or the scheme word is eaten and the
 // credential behind it survives.
-const redact = (value) => String(value)
+// A leetspeak or reversed spelling names the same label or
+// failure as its plain form: t0k3n, p@ssw0rd, and nekot are
+// the token and password labels, f41led and deliaf the
+// failure. Fold a word only when the folded form is a known
+// label, claim, or failure word (or carries one inside a
+// compound), so ordinary numbers and titles (2024, h264,
+// error404, Top 10) keep their spelling.
+const LEET_WORDS = new Set(('token secret password passphrase passcode passwd ' +
+  'apikey clientid clientsecret streamkey privatekey secretkey accesstoken ' +
+  'refreshtoken authtoken idtoken devicecode verificationcode recoveryphrase ' +
+  'seedphrase code key auth pass pin salt seed mnemonic webhook dsn hash hmac ' +
+  'passkey cookie session credential credentials nonce bearer oauth csrf xsrf ' +
+  'signature otp totp mfa authorization twofactor entropy encryption decryption ' +
+  'access refresh client stream private recovery verification device channel ' +
+  'login signing error errors errored failed failure failures exception fault ' +
+  'denied rejected cancelled canceled expired timeout unauthorized forbidden ' +
+  'pending blocked revoked invalid declined aborted skipped partial incomplete ' +
+  'unconfirmed unsuccessful banned suspended deleted disabled inactive ' +
+  'unavailable gone offline disconnected unknown fixture mock simulated dryrun ' +
+  'replay truncated loading notfound false true success successful succeeded ' +
+  'passed complete completed valid verified confirmed available status state ' +
+  'result outcome verdict ok manualpending signedout notsignedin timedout ' +
+  'ratelimited internalerror serviceunavailable toomanyrequests notok errorcode ' +
+  'errorcount hasfailed isfailed haserror iserror issuccess isfixture ismock ' +
+  'isreplay evidencetier httpstatus statuscode').split(' '))
+const LEET_COMPOUND = new RegExp([...LEET_WORDS]
+  .filter((word) => word.length >= 5).join('|'))
+const LEET = { 0: 'o', 1: 'il', 3: 'e', 4: 'a', 5: 's', 6: 'g', 7: 't',
+  8: 'b', 9: 'g', '@': 'a', $: 's', '!': 'i', '+': 't' }
+const leetForms = (word) => {
+  let forms = ['']
+  for (const ch of word) {
+    const options = LEET[ch] ?? ch
+    forms = forms.flatMap((form) => [...options].map((o) => form + o))
+    if (forms.length > 64) return []
+  }
+  return forms
+}
+const foldWord = (lower, exactOnly) => {
+  if (lower.length < 2 || lower.length > 32 ||
+      LEET_WORDS.has(lower) ||
+      (!exactOnly && LEET_COMPOUND.test(lower))) return null
+  const candidates = []
+  if (/[013456789@$!+]/.test(lower)) {
+    candidates.push(...leetForms(lower))
+  }
+  if (lower.length >= 4) {
+    const reversed = [...lower].reverse().join('')
+    candidates.push(reversed, ...leetForms(reversed))
+  }
+  return candidates.find((candidate) =>
+    LEET_WORDS.has(candidate) ||
+    (!exactOnly && LEET_COMPOUND.test(candidate))) ?? null
+}
+const foldLeetReversed = (value) => value
+  // A separator-joined spelling (4pi-k3y, yek_ipa,
+  // nekot-ssecca) joins to the label it poses as; exact
+  // joined forms only, so sign-in and channel-points keep
+  // their spelling.
+  .replace(/\b[A-Za-z0-9@$!+]+(?:[-_.][A-Za-z0-9@$!+]+)+\b/g,
+    (joined) => foldWord(
+      joined.toLowerCase().replace(/[-_.]/g, ''), true) ?? joined)
+  .replace(/[!+]?[A-Za-z0-9@$]+(?:[!+][A-Za-z0-9@$]+)*/g,
+    (token) => foldWord(token.toLowerCase(), false) ?? token)
+const redact = (value) => foldLeetReversed(String(value)
   // Fullwidth spellings name the same label or scheme as
   // their plain forms (a fullwidth token label, Bearer, or
   // colon), and an HTML-entity separator hides the same
@@ -166,7 +230,7 @@ const redact = (value) => String(value)
   .normalize('NFKC')
   .replace(/&#(?:61|x3d);?|&equals;?/gi, '=')
   .replace(/&#(?:58|x3a);?|&colon;?/gi, ':')
-  .replace(/[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '')
+  .replace(/[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, ''))
   .replace(/\b(Bearer|Basic)(?:\s*:\s*|\s+)[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
   .replace(/oauth:[A-Za-z0-9._~+/=-]+/gi, 'oauth:[redacted]')
   // The shapes the shell redactor in desktop-session.sh
@@ -557,8 +621,9 @@ const isClaimId = (value) =>
 // or excludes the item: error/errors beside the payload, a
 // non-success errorCode/code, a failure status/state, or an
 // ok/success/successful false.
-const stripInvisible = (value) => value.normalize('NFKC')
-  .replace(/[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '')
+const stripInvisible = (value) => foldLeetReversed(
+  value.normalize('NFKC')
+    .replace(/[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, ''))
 // Claim names compare normalized, as in the recorder: casing,
 // separators, dots, spaces, invisible characters, and
 // fullwidth spellings name the same claim.

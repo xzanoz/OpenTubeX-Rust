@@ -392,7 +392,11 @@ test('console-shaped secrets and normalized claims fail closed', async () => {
     'client.id=planted-dot',
     'live_123456_planted-live',
     'https://example.invalid/reset/planted-path',
-    '//user:planted-rel@example.invalid/'
+    '//user:planted-rel@example.invalid/',
+    't0k3n=planted-leet',
+    'nekot=planted-reversed',
+    'p@ssw0rd=planted-leet-pass',
+    'drowssap=planted-reversed-pass'
   ]) {
     const html = '<article class="video-item ">' +
       '<a href="/v1abc-x.html"></a>' +
@@ -407,7 +411,11 @@ test('console-shaped secrets and normalized claims fail closed', async () => {
   for (const extra of [
     { 'ｃｏｄｅ': 403 },
     { 'de\u200btail': 'gone' },
-    { result: { meta: { 'ｅｒｒｏｒ': 'gone' } } }
+    { result: { meta: { 'ｅｒｒｏｒ': 'gone' } } },
+    { '3rr0r': 'gone' },
+    { rorre: 'gone' },
+    { st4tus: 'f41led' },
+    { sutats: 'deliaf' }
   ]) {
     const fetchImpl = async (url) => {
       url = String(url)

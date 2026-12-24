@@ -72,13 +72,22 @@ test('runbook reaches a real phone honestly', () => {
 test('no false pass: secure context, clean downgrade, dist stamp', () => {
   // LAN http cannot earn the viewport pass.
   assert.match(html,
-    /phoneScreen && noOverflow && metaOk && touch &&\s*coarsePointer && zoomReset && isSecureContext/)
+    /phoneScreen && !desktopClient && noOverflow &&\s*metaOk && touch && coarsePointer && zoomReset && isSecureContext/)
   // A narrow window on a tablet/laptop screen is not a phone:
   // the screen's short side is judged and published, not just
   // the window's.
   assert.match(html,
     /Math\.min\(screen\.width, screen\.height\) <= 480/)
   assert.match(html, /screenWidth: screen\?\.width \?\? null/)
+  // Display scaling can shrink a touchscreen laptop's screen
+  // into phone range in CSS pixels, so a client reporting itself
+  // desktop (userAgentData.mobile false, or a desktop user
+  // agent) earns no viewport pass; the report is published too.
+  assert.match(html,
+    /const desktopClient = navigator\.userAgentData\?\.mobile === false \|\|/)
+  assert.match(html, /Windows NT\\b\|\\bMacintosh\\b\|\\bCrOS\\b\|\\bX11\\b/)
+  assert.match(html,
+    /userAgentMobile: navigator\.userAgentData\?\.mobile \?\? null/)
   // Evidence binds to the browser and the dist actually checked.
   assert.match(html, /gate\.environment = \{/)
   assert.match(html, /secureContext: isSecureContext/)

@@ -313,7 +313,14 @@ test('normalized error claims and console-shaped secrets veto', async () => {
     { id: '1', 'ｅｒｒｏｒ': 'gone' },
     { id: '1', status: 'denied by server' },
     { id: '1', ok: 'false' },
-    { id: '1', failed: true }
+    { id: '1', failed: true },
+    { id: '1', '3rr0r': 'gone' },
+    { id: '1', rorre: 'gone' },
+    { id: '1', st4tus: 'f41led' },
+    { id: '1', sutats: 'deliaf' },
+    { id: '1', ok: 'f41se' },
+    { id: '1', f41led: true },
+    { id: '1', deliaf: true }
   ]) {
     const { fetchImpl } = mockFetch({
       pageInfo: { hasNextPage: true },
@@ -329,7 +336,8 @@ test('normalized error claims and console-shaped secrets veto', async () => {
   // dotted label, stream key).
   const { fetchImpl } = mockFetch(page(true, ['x']), undefined, {
     'Ｅｒｒｏｒｓ': [{ message: 'token -> planted-arrow ' +
-      'client.id=planted-dot live_123456_planted-live' }]
+      'client.id=planted-dot live_123456_planted-live ' +
+      't0k3n=planted-leet nekot=planted-reversed' }]
   })
   const vetoed = await checkChannelLoadMore(
     'somechannel', 'prev', fetchImpl)

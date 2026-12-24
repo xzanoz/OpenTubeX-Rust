@@ -40,8 +40,9 @@
 //! refusal is recorded in `po_token`'s shared mobile
 //! negative cache (bounded backoff, `retryAfterMs` in
 //! `po_token_status`, cleared by discard), so alternating
-//! generate and attestation cannot re-ask a mint that can
-//! never run on every video; the error text is unchanged
+//! generate, mint-from-attestation, and attestation cannot
+//! re-ask a mint that can never run on every video; the
+//! error text is unchanged
 //! inside and outside the suppression window.
 //!
 //! Validation and output shaping are pure and unit-tested below

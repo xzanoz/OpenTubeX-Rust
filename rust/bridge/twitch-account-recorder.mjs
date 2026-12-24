@@ -234,11 +234,76 @@ const collapseLabels = (value) => value
 // marks go, then NFC recomposes what is left, Hangul
 // included): a combining or precomposed spelling of a label
 // or failure (tóken, f\u0301ailed) compares as the plain one.
-const stripInvisible = (value) => foldLookalikes(decodeEscapes(
+// A leetspeak or reversed spelling names the same label or
+// failure as its plain form: t0k3n, p@ssw0rd, and nekot are
+// the token and password labels, f41led and deliaf the
+// failure. Fold a word only when the folded form is a known
+// label, claim, or failure word (or carries one inside a
+// compound), so ordinary numbers and titles (2024, h264,
+// error404, Top 10) keep their spelling.
+const LEET_WORDS = new Set(('token secret password passphrase passcode passwd ' +
+  'apikey clientid clientsecret streamkey privatekey secretkey accesstoken ' +
+  'refreshtoken authtoken idtoken devicecode verificationcode recoveryphrase ' +
+  'seedphrase code key auth pass pin salt seed mnemonic webhook dsn hash hmac ' +
+  'passkey cookie session credential credentials nonce bearer oauth csrf xsrf ' +
+  'signature otp totp mfa authorization twofactor entropy encryption decryption ' +
+  'access refresh client stream private recovery verification device channel ' +
+  'login signing error errors errored failed failure failures exception fault ' +
+  'denied rejected cancelled canceled expired timeout unauthorized forbidden ' +
+  'pending blocked revoked invalid declined aborted skipped partial incomplete ' +
+  'unconfirmed unsuccessful banned suspended deleted disabled inactive ' +
+  'unavailable gone offline disconnected unknown fixture mock simulated dryrun ' +
+  'replay truncated loading notfound false true success successful succeeded ' +
+  'passed complete completed valid verified confirmed available status state ' +
+  'result outcome verdict ok manualpending signedout notsignedin timedout ' +
+  'ratelimited internalerror serviceunavailable toomanyrequests notok errorcode ' +
+  'errorcount hasfailed isfailed haserror iserror issuccess isfixture ismock ' +
+  'isreplay evidencetier httpstatus statuscode').split(' '))
+const LEET_COMPOUND = new RegExp([...LEET_WORDS]
+  .filter((word) => word.length >= 5).join('|'))
+const LEET = { 0: 'o', 1: 'il', 3: 'e', 4: 'a', 5: 's', 6: 'g', 7: 't',
+  8: 'b', 9: 'g', '@': 'a', $: 's', '!': 'i', '+': 't' }
+const leetForms = (word) => {
+  let forms = ['']
+  for (const ch of word) {
+    const options = LEET[ch] ?? ch
+    forms = forms.flatMap((form) => [...options].map((o) => form + o))
+    if (forms.length > 64) return []
+  }
+  return forms
+}
+const foldWord = (lower, exactOnly) => {
+  if (lower.length < 2 || lower.length > 32 ||
+      LEET_WORDS.has(lower) ||
+      (!exactOnly && LEET_COMPOUND.test(lower))) return null
+  const candidates = []
+  if (/[013456789@$!+]/.test(lower)) {
+    candidates.push(...leetForms(lower))
+  }
+  if (lower.length >= 4) {
+    const reversed = [...lower].reverse().join('')
+    candidates.push(reversed, ...leetForms(reversed))
+  }
+  return candidates.find((candidate) =>
+    LEET_WORDS.has(candidate) ||
+    (!exactOnly && LEET_COMPOUND.test(candidate))) ?? null
+}
+const foldLeetReversed = (value) => value
+  // A separator-joined spelling (4pi-k3y, yek_ipa,
+  // nekot-ssecca) joins to the label it poses as; exact
+  // joined forms only, so sign-in and channel-points keep
+  // their spelling.
+  .replace(/\b[A-Za-z0-9@$!+]+(?:[-_.][A-Za-z0-9@$!+]+)+\b/g,
+    (joined) => foldWord(
+      joined.toLowerCase().replace(/[-_.]/g, ''), true) ?? joined)
+  .replace(/[!+]?[A-Za-z0-9@$]+(?:[!+][A-Za-z0-9@$]+)*/g,
+    (token) => foldWord(token.toLowerCase(), false) ?? token)
+const stripInvisible = (value) => foldLeetReversed(
+  foldLookalikes(decodeEscapes(
   value.normalize('NFKD').replace(INVISIBLE, '')
     .replace(/\p{Mn}/gu, ''))
   .normalize('NFKD').replace(INVISIBLE, '')
-  .replace(/\p{Mn}/gu, '')).normalize('NFC')
+  .replace(/\p{Mn}/gu, '')).normalize('NFC'))
 // Claim names compare normalized everywhere: casing,
 // separators, dots, spaces, zero-width characters, and
 // fullwidth spellings name the same claim (Chat, chat_send,
@@ -258,7 +323,7 @@ const isSecretKey = (key) => {
   const name = stripInvisible(key).replace(/[\s.]+/g, '-')
   // A separator-split spelling (t-o-k-e-n) joins to the same
   // field name; test the joined form beside the written one.
-  const joined = name.replace(/[-_]/g, '')
+  const joined = foldLeetReversed(name.replace(/[-_]/g, ''))
   if (/^public[-_]?key$/i.test(name) ||
       /^publickey$/i.test(joined)) return false
   return SECRET_KEY.test(name) || SECRET_KEY_SHORT.test(name) ||
@@ -450,8 +515,8 @@ function scanSecrets (value) {
         // quoting a Bearer header, a homepage URL carrying
         // ?token=) is still that credential: collect the
         // value so it cannot ride out as a whitelisted id.
-        const shapes = collapseLabels(
-          stripInvisible(entry.slice(0, 10_000))).matchAll(
+        const shapes = foldLeetReversed(collapseLabels(
+          stripInvisible(entry.slice(0, 10_000)))).matchAll(
           /\b(?:Bearer|Basic)(?:\s*[:\-/._|]\s*|\s+)([A-Za-z0-9._~+/=-]+)|oauth(?:[:\-/._|]|\s+)([A-Za-z0-9._~+/=-]+)|\b(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|live_\d+_[A-Za-z0-9_-]{8,})|-----BEGIN[^-]*-----([\s\S]*?)(?:-----END[^-]*-----|$)|[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s":@]+:([^\s"@]+)@|\/(?:reset|invite|magic[-_]?link|verify|verification|confirm|confirmation|recovery|token|secret|webhook|auth|session|signed|presigned)\/([^\s/"'?&#]+)|[?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|client_id|password|session|secret|hmac|salt|passkey|seed|mnemonic|webhook|dsn|hash|pin|csrf|xsrf|nonce|jwt|bearer|oauth|credential|two_factor|2fa|entropy|encryption|decryption)=([^&\s"]+)|\b(?:authorization|set[-_]?cookie|cookie)["']?\s*[:=]\s*"?([^\n\r]+)|\b(?:token|secret|api[-_ ]?key|client[-_ ]?id|password|session|auth|code|key|hash|hmac|salt|passkey|seed|mnemonic|webhook|dsn|pin|otp|csrf|nonce|jwt|bearer|oauth|credential|entropy)(?:%3d|%3a|&#61;?|&#x3d;?|&#58;?|&#x3a;?|&equals;?|&colon;?)([^\s&%"']+)|["']?\b(?:access[-_]?token|refresh[-_]?token|token|secret|api[-_.]?key|client[-_.]?secret|client[-_.]?id|password|passwd|passphrase|session[-_]?id|sessionid|device[-_]?code|verification[-_]?code|stream[-_.]?key|private[-_.]?key|secret[-_.]?key|nonce|csrf|xsrf|signature|credential|bearer|jwt|oauth|otp|totp|pin|code|key|auth|pass|seed|mnemonic|webhook|dsn|hash|hmac|passkey|salt|two[-_]?factor|2fa|entropy|encryption|decryption)["']?(?:\s+(?:->|=>)\s+|\s*[:=\-/._|#@+(\[{<>\u2236\u02d0\ua789]+\s*|[,;](?!\s))["']?([^\s"',}]+)|["']?\b(?:token|secret|password|passphrase|api[-_.]?key|stream[-_.]?key|private[-_.]?key|hmac|passkey|salt|code|key|auth|seed|mnemonic)["']?\s+["']?([^\s"',}]{12,}|[^\s"',}]*[0-9_-][^\s"',}]*)/gi)
         let shaped = false
         for (const match of shapes) {

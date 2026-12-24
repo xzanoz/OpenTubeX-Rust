@@ -1841,11 +1841,11 @@ function* sabrProtoFields(bytes) {
         if (offset + length > bytes.length) {
           throw new Error('truncated protobuf bytes field')
         }
-        yield [number, bytes.subarray(offset, offset + length)]
+        yield [number, bytes.subarray(offset, offset + length), 2]
         offset += length
         break
       }
-      case 5: offset += 4; yield [number, null]; break
+      case 5: offset += 4; yield [number, null, 5]; break
       case 1: offset += 8; yield [number, null]; break
       default: throw new Error(`unsupported protobuf wire type ${Number(tag & 7n)}`)
     }
@@ -2102,13 +2102,20 @@ const sabrSegmentCacheKey = segment =>
 // Boundaries, stated plainly: whether googlevideo answers a
 // cross-origin POST from the app origin (CORS) is the browser's and
 // YouTube's answer, not proven here; a refused fetch rejects naming
-// that instead of faking a segment. SSAP cuepoints are not echoed
-// (the net host does), and buffered ranges are the harness shape
-// (the other kind reported fully buffered), not player-accurate.
+// that instead of faking a segment. Buffered ranges are the harness
+// shape (the other kind reported fully buffered), not
+// player-accurate.
 
 const SABR_WEB_MAX_SESSION_BYTES = 64 * 1024
 const SABR_WEB_MAX_CONTEXTS = 256
 const SABR_WEB_MAX_CONTEXT_BYTES = 256 * 1024
+// CUEPOINT_LIST (69) ad breaks, kept and echoed as the net host
+// keeps them: last 8 by identifier, identifier capped at 256 bytes,
+// because SABR withholds the segment that ends a break until a
+// later request reports it as an SsapPlaybackInfo.
+const SABR_WEB_CUEPOINT_LIST = 69
+const SABR_WEB_MAX_CUEPOINTS = 8
+const SABR_WEB_MAX_CUEPOINT_ID_BYTES = 256
 
 // The net crate's validate_sabr_url rule: https on a
 // *.googlevideo.com host, no userinfo, no non-443 port. The body
@@ -2224,11 +2231,129 @@ function sabrWebClientInfoBytes(request) {
   return out.length ? Uint8Array.from(out) : null
 }
 
+// One CUEPOINT_LIST payload as { identifier, startTimeMs,
+// durationMs } breaks, mirroring the net decode: field 1 entries,
+// each with field 1 the Cuepoint (3/4 total-duration and playhead
+// seconds as fixed64 doubles, 6 the identifier) and field 4 the
+// TimeRange (1 start ticks, 3 timescale). Entries without a
+// cuepoint or a time range are skipped; a known field with a
+// foreign wire type, a non-finite second value, an over-long or
+// non-UTF-8 identifier, or more entries than the metadata budget
+// drops the part whole (the caller catches), so a hostile answer
+// cannot store a break under a name the server did not send.
+// Times clamp to the safe-integer range the varint writer takes;
+// the net host saturates at the i64 edge the same way.
+function sabrWebCuepoints(payload) {
+  const fields = function* (bytes) {
+    let offset = 0
+    const varint = () => {
+      let value = 0n
+      let shift = 0n
+      for (;;) {
+        if (offset >= bytes.length) throw new Error('truncated varint')
+        const byte = bytes[offset++]
+        value |= BigInt(byte & 0x7f) << shift
+        if (!(byte & 0x80)) return value
+        shift += 7n
+        if (shift > 63n) throw new Error('varint too long')
+      }
+    }
+    while (offset < bytes.length) {
+      const tag = varint()
+      const number = Number(tag >> 3n)
+      switch (Number(tag & 7n)) {
+        case 0: yield [number, Number(varint()), 0]; break
+        case 2: {
+          const length = Number(varint())
+          if (offset + length > bytes.length) {
+            throw new Error('truncated bytes field')
+          }
+          yield [number, bytes.subarray(offset, offset + length), 2]
+          offset += length
+          break
+        }
+        case 1: {
+          if (offset + 8 > bytes.length) {
+            throw new Error('truncated fixed64 field')
+          }
+          const view = new DataView(
+            bytes.buffer, bytes.byteOffset + offset, 8)
+          offset += 8
+          yield [number, view.getFloat64(0, true), 1]
+          break
+        }
+        case 5: offset += 4; yield [number, null, 5]; break
+        default: throw new Error('unsupported wire type')
+      }
+      if (offset > bytes.length) throw new Error('truncated fixed field')
+    }
+  }
+  const clampMs = value => Math.max(-Number.MAX_SAFE_INTEGER,
+    Math.min(Number.MAX_SAFE_INTEGER, value))
+  const cuepoints = []
+  let entries = 0
+  for (const [number, entry] of fields(payload)) {
+    if (number !== 1) continue
+    if (!(entry instanceof Uint8Array)) throw new Error('entry not bytes')
+    if (++entries > SABR_MAX_METADATA_PARTS) {
+      throw new Error('too many cuepoint entries')
+    }
+    let seenCuepoint = false
+    let seenTimeRange = false
+    let identifier = new Uint8Array()
+    let totalDurationSec = 0
+    let playheadTimeSec = 0
+    let startTicks = 0
+    let timescale = 0
+    for (const [entryNumber, value] of fields(entry)) {
+      if (entryNumber === 1 || entryNumber === 4) {
+        if (!(value instanceof Uint8Array)) {
+          throw new Error('cuepoint part not bytes')
+        }
+        if (entryNumber === 1) seenCuepoint = true
+        else seenTimeRange = true
+        for (const [sub, subValue, wire] of fields(value)) {
+          if (entryNumber === 1 && sub === 3) {
+            if (wire !== 1) throw new Error('bad double')
+            totalDurationSec = subValue
+          } else if (entryNumber === 1 && sub === 4) {
+            if (wire !== 1) throw new Error('bad double')
+            playheadTimeSec = subValue
+          } else if (entryNumber === 1 && sub === 6) {
+            if (!(subValue instanceof Uint8Array)) {
+              throw new Error('identifier not bytes')
+            }
+            identifier = subValue
+          } else if (entryNumber === 4 && sub === 1) {
+            if (wire !== 0) throw new Error('bad varint')
+            startTicks = subValue
+          } else if (entryNumber === 4 && sub === 3) {
+            if (wire !== 0) throw new Error('bad varint')
+            timescale = subValue
+          }
+        }
+      }
+    }
+    if (!seenCuepoint || !seenTimeRange) continue
+    if (identifier.length > SABR_WEB_MAX_CUEPOINT_ID_BYTES ||
+        !Number.isFinite(totalDurationSec) ||
+        !Number.isFinite(playheadTimeSec)) continue
+    cuepoints.push({
+      identifier: new TextDecoder('utf-8', { fatal: true })
+        .decode(identifier),
+      startTimeMs: clampMs(Math.floor(
+        (startTicks / (timescale || 1000) - playheadTimeSec) * 1000)),
+      durationMs: clampMs(Math.round(totalDurationSec * 1000))
+    })
+  }
+  return cuepoints
+}
+
 // Session answers in one UMP response, applied before the bytes go
 // back to the scheme plugin: redirect target (allowlist-checked),
-// playback cookie, context updates and sending policy. Malformed
-// session parts are ignored here; the plugin's parser judges the
-// answer as a whole.
+// playback cookie, context updates, sending policy, and cuepoint
+// breaks. Malformed session parts are ignored here; the plugin's
+// parser judges the answer as a whole.
 function applySabrWebSession(session, bytes) {
   let offset = 0
   let metadataParts = 0
@@ -2285,6 +2410,18 @@ function applySabrWebSession(session, bytes) {
           }
         }
         if (sendByDefault) session.activeContextTypes.add(contextType)
+      } else if (type[0] === SABR_WEB_CUEPOINT_LIST) {
+        // Recorded once by identifier, oldest evicted past the cap:
+        // a break re-sent at its STOP event keeps its first
+        // start/duration and its place in the order, as in the net
+        // session and the app's Map.
+        for (const cuepoint of sabrWebCuepoints(payload)) {
+          if (session.cuepoints.has(cuepoint.identifier)) continue
+          session.cuepoints.set(cuepoint.identifier, cuepoint)
+          if (session.cuepoints.size > SABR_WEB_MAX_CUEPOINTS) {
+            session.cuepoints.delete(session.cuepoints.keys().next().value)
+          }
+        }
       } else if (type[0] === 59) { // SABR_CONTEXT_SENDING_POLICY
         for (const [number, field] of sabrProtoFields(payload)) {
           // Repeated int32: unpacked varints, or one packed run.
@@ -2351,6 +2488,7 @@ export function createWebSabrUmpRequest({ fetch: fetchImpl, formats } = {}) {
   const freshSession = url => ({
     sourceUrl: url, url, requestNumber: 0, playbackCookie: null,
     contexts: new Map(), activeContextTypes: new Set(),
+    cuepoints: new Map(),
     audio: sabrWebFormat(seedAudio), video: sabrWebFormat(seedVideo),
     caption: null
   })
@@ -2451,6 +2589,17 @@ export function createWebSabrUmpRequest({ fetch: fetchImpl, formats } = {}) {
     if (video) sabrProtoBytesField(out, 17, sabrWebFormatBytes(video))
     if (caption) sabrProtoBytesField(out, 18, sabrWebFormatBytes(caption))
     sabrProtoBytesField(out, 19, Uint8Array.from(streamerContext))
+    // ssapPlaybackInfos: every break the session still reports, so
+    // SABR releases the segment that ends it (state 11,
+    // RATECONTROL_CLIENT, as createSsapPlaybackInfos builds them).
+    for (const cuepoint of session.cuepoints.values()) {
+      const info = []
+      sabrProtoStringField(info, 7, cuepoint.identifier)
+      sabrProtoVarintField(info, 8, 11)
+      sabrProtoVarintField(info, 10, cuepoint.startTimeMs)
+      sabrProtoVarintField(info, 11, cuepoint.durationMs)
+      sabrProtoBytesField(out, 24, Uint8Array.from(info))
+    }
     // rn is spent synchronously, before any await, so concurrent
     // audio/video requests never share a request number.
     const postUrl = new URL(session.url)
@@ -5859,6 +6008,7 @@ export async function browserGate(options = {}) {
     screenHeight: win?.screen?.height ?? null,
     orientation: win?.screen?.orientation?.type ?? null,
     maxTouchPoints: nav?.maxTouchPoints ?? null,
+    userAgentMobile: nav?.userAgentData?.mobile ?? null,
     scrollWidth,
     fullscreenEnabled: doc?.fullscreenEnabled ?? null,
     pictureInPictureEnabled: doc?.pictureInPictureEnabled ?? null
@@ -5876,7 +6026,15 @@ export async function browserGate(options = {}) {
   // a tablet, or a touchscreen laptop in tablet mode where the
   // primary pointer really is coarse, fits every window test above
   // while the device is no phone, and screenWidth/screenHeight sat
-  // in the report unchecked. Anything else is 'warn', not
+  // in the report unchecked. Display scaling shrinks that screen
+  // back into phone range in CSS pixels (a 1920x1080 touchscreen
+  // laptop at 250% reports a 432x768 screen), so a client that
+  // positively reports itself desktop -- userAgentData.mobile
+  // false, or a Windows/Macintosh/CrOS/X11 user agent -- earns no
+  // pass either, however phone-shaped its window and screen read.
+  // Absence stays neutral: Safari has no userAgentData, and its
+  // iPhone user agent names none of those desktop tokens.
+  // Anything else is 'warn', not
   // 'fail': a desktop run is still useful diagnostics, it just
   // cannot support the phone verdict below.
   viewport.phoneViewport = viewport.width > 0 && viewport.height > 0 &&
@@ -5893,8 +6051,13 @@ export async function browserGate(options = {}) {
     viewport.coarsePointer = typeof win?.matchMedia === 'function'
       ? win.matchMedia('(pointer: coarse)').matches === true : null
   } catch { viewport.coarsePointer = null }
+  viewport.desktopClient = viewport.userAgentMobile === false ||
+    (/\bWindows NT\b|\bMacintosh\b|\bCrOS\b|\bX11\b/
+      .test(typeof nav?.userAgent === 'string' ? nav.userAgent : '') &&
+      !/Android/i.test(nav.userAgent))
   const viewportOk = viewport.phoneViewport &&
     viewport.phoneScreen &&
+    viewport.desktopClient !== true &&
     viewport.maxTouchPoints > 0 &&
     viewport.coarsePointer === true &&
     viewport.horizontalOverflow !== true &&
@@ -5905,8 +6068,11 @@ export async function browserGate(options = {}) {
       'no horizontal overflow'
     : 'not a phone viewport run: need short side 320-480, long ' +
       'side 480-1024, screen short side <= 480 (a narrow window ' +
-      'on a tablet/laptop screen is not a phone), touch points, ' +
-      'coarse primary pointer, zoom reset, no horizontal overflow'
+      'on a tablet/laptop screen is not a phone), no desktop ' +
+      'client report (userAgentData.mobile false or a desktop ' +
+      'user agent; display scaling can shrink a laptop screen ' +
+      'into phone range), touch points, coarse primary pointer, ' +
+      'zoom reset, no horizontal overflow'
   checks.push(gateCheck('viewport', viewportOk ? 'pass' : 'warn', viewport))
 
   const mediaSource = win?.MediaSource ?? win?.ManagedMediaSource ?? null

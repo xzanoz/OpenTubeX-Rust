@@ -949,9 +949,10 @@ impl SabrCuepoint {
     /// without a cuepoint or a time range are skipped, as in the
     /// source; malformed framing or a known field with a foreign
     /// wire type fails the part whole, as a failed `decodePart`
-    /// does there. A non-finite second value or an identifier
-    /// past the cap skips its entry instead of reporting a break
-    /// at no placeable time under a name the server did not send.
+    /// does there. A non-finite second value, a start/duration
+    /// off the safe-integer timeline, or an identifier past the
+    /// cap skips its entry instead of reporting a break at no
+    /// placeable time under a name the server did not send.
     /// At most the metadata entry cap is stored; the payload
     /// bytes were already charged by the caller.
     fn decode_list(bytes: &[u8]) -> Option<Vec<Self>> {
@@ -1030,16 +1031,25 @@ impl SabrCuepoint {
         let Ok(identifier) = std::str::from_utf8(identifier) else {
             return Some(None);
         };
-        // `timeRange.timescale || 1000` in the source; the casts
-        // saturate, so a hostile magnitude lands on the i64 edge
-        // instead of wrapping to the opposite end of the timeline.
+        // `timeRange.timescale || 1000` in the source. Judged as
+        // f64 before the casts: a negative or past-safe-integer
+        // start/duration names no place on the timeline (the same
+        // bound the media header and live head carry), and stored
+        // it would echo back as an SSAP time at the i64 edge on
+        // every later request.
         let timescale = if timescale == 0 { 1000 } else { timescale } as f64;
+        let start_time_ms = ((start_ticks as f64 / timescale - playhead_time_sec) * 1000.0).floor();
+        // JavaScript `Math.round`: halves toward positive infinity.
+        let duration_ms = (total_duration_sec * 1000.0 + 0.5).floor();
+        if !(0.0..=MAX_SAFE_INTEGER as f64).contains(&start_time_ms)
+            || !(0.0..=MAX_SAFE_INTEGER as f64).contains(&duration_ms)
+        {
+            return Some(None);
+        }
         Some(Some(Self {
             identifier: identifier.to_owned(),
-            start_time_ms: ((start_ticks as f64 / timescale - playhead_time_sec) * 1000.0).floor()
-                as i64,
-            // JavaScript `Math.round`: halves toward positive infinity.
-            duration_ms: (total_duration_sec * 1000.0 + 0.5).floor() as i64,
+            start_time_ms: start_time_ms as i64,
+            duration_ms: duration_ms as i64,
         }))
     }
 }
@@ -7052,9 +7062,15 @@ mod tests {
 
         // Non-finite seconds, an over-long identifier, and
         // malformed framing report nothing and keep the session.
+        // So do a negative or past-safe-integer start/duration:
+        // stored, they would echo back as SSAP times at the i64
+        // edge (or wrapped past it) on every later request.
         for payload in [
             cuepoint_list(b"nan", f64::NAN, 0.0),
             cuepoint_list(&vec![b'x'; MAX_CUEPOINT_ID_BYTES + 1], 1.0, 0.0),
+            cuepoint_list(b"neg-duration", -60.0, 0.0),
+            cuepoint_list(b"neg-start", 60.0, 1e9),
+            cuepoint_list(b"huge-duration", 1e308, 0.0),
             vec![0x0a, 0x05, 0x01],
         ] {
             let parsed =

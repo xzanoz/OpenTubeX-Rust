@@ -263,6 +263,13 @@ test('normalized claim spellings veto like their plain forms', async () => {
     { 'ｅｒｒｏｒ': 'gone' },
     { status: 'ｄｅｎｉｅｄ by server' },
     { ok: 'ｆａｌｓｅ' },
+    { '3rr0r': 'gone' },
+    { rorre: 'gone' },
+    { st4tus: 'f41led' },
+    { sutats: 'deliaf' },
+    { ok: 'f41se' },
+    { f41led: true },
+    { deliaf: true },
   ]) {
     const fetchImpl = async () =>
       Response.json({ data: [{ uuid: 'u1' }], ...extra });

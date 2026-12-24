@@ -151,9 +151,11 @@
 //! fallback is to play without a PO token, never to mint in
 //! the main window's user session, never a fabricated token,
 //! and nothing attests the current or proxy IP silently.
-//! Refused mobile generate/attestation attempts are also
-//! negative-cached (shared, bounded backoff, reported as
-//! `retryAfterMs` in the status, cleared by discard), so a
+//! Refused mobile generate/attestation attempts, and
+//! mint-from-attestation probes (permanently `null` there),
+//! are also negative-cached (shared, bounded backoff,
+//! reported as `retryAfterMs` in the status, cleared by
+//! discard), so a
 //! renderer that ignores the status cannot re-ask a mint
 //! that can never run on every video; the cache expires,
 //! repeat calls never extend it, and the refusal itself
@@ -903,8 +905,9 @@ pub(crate) fn mobile_mint_refusal_for(os: &str) -> &'static str {
 /// user session, and nothing attests the current IP (or a
 /// proxy's) silently, plus `retryAfterMs`: how long the
 /// negative cache below still suppresses repeat refusals
-/// (0 before the first refused generate/attestation, and
-/// asking for status never arms or extends it). Desktop
+/// (0 before the first refused generate/attestation or
+/// mint-from-attestation probe, and asking for status
+/// never arms or extends it). Desktop
 /// reports `supported: true` with no code, no fallback, and
 /// no retry delay; a desktop mint can still fail per
 /// attempt, which generate reports as before.
@@ -956,8 +959,9 @@ const MOBILE_REFUSAL_BACKOFF_BASE_MS: i64 = 60_000;
 const MOBILE_REFUSAL_BACKOFF_MAX_MS: i64 = 60 * 60_000;
 
 /// Pure negative cache for mobile mint refusals, shared by
-/// generate here and `attestation_produce` (one cache, so
-/// alternating the two commands cannot dodge the backoff).
+/// generate and mint-from-attestation here and
+/// `attestation_produce` (one cache, so alternating the
+/// commands cannot dodge the backoff).
 /// It changes no outcome: every mobile attempt still gets
 /// the same coded refusal, with no network request, no
 /// BotGuard run, and no token. It only records that the
@@ -1034,6 +1038,21 @@ pub(crate) fn record_mobile_refusal(now_ms: i64) -> i64 {
         .lock()
         .map(|mut cache| cache.record(now_ms))
         .unwrap_or(MOBILE_REFUSAL_BACKOFF_BASE_MS)
+}
+
+/// Mobile mint-from-attestation outcome: `null`, always,
+/// because no attestation can ever exist there. Recorded
+/// in the shared negative cache like a refused generate:
+/// the probe is the renderer's per-video first ask, and
+/// without recording it a renderer that never calls
+/// generate (or reads the status) re-probes every video
+/// while `retryAfterMs` dishonestly stays 0. Recording
+/// changes no outcome and spends no network request; it
+/// only makes the status report the suppression window.
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+fn mobile_mint_from_attestation(now_ms: i64) -> Option<String> {
+    record_mobile_refusal(now_ms);
+    None
 }
 
 /// Running negative-cache window for `po_token_status`;
@@ -2448,11 +2467,14 @@ pub async fn po_token_mint_from_attestation(
     // Mobile never holds an attestation; resolve `null` at
     // once instead of validating a proxy/video id for a mint
     // that cannot run, so the tokenless fallback is the only
-    // mobile outcome.
+    // mobile outcome. The probe is recorded in the shared
+    // negative cache (see `mobile_mint_from_attestation`),
+    // so `po_token_status` reports a real `retryAfterMs`
+    // instead of inviting a re-probe on every video.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         let _ = (app, state, video_id, proxy_url);
-        Ok(None)
+        Ok(mobile_mint_from_attestation(now_ms()))
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -3001,6 +3023,29 @@ mod tests {
         cache.reset();
         assert_eq!(cache.retry_after_ms(now), 0);
         assert_eq!(cache.record(now), MOBILE_REFUSAL_BACKOFF_BASE_MS);
+    }
+
+    #[test]
+    fn mobile_mint_from_attestation_probe_is_negative_cached() {
+        // The probe resolves null (no attestation can exist
+        // on mobile, no token fabricated) and records the
+        // refusal, so the status retry window is honest even
+        // when the renderer only ever probes this command
+        // per video and never calls generate.
+        reset_mobile_refusal_cache();
+        assert_eq!(mobile_refusal_retry_after_ms(1_000), 0);
+        assert_eq!(mobile_mint_from_attestation(1_000), None);
+        assert_eq!(
+            mobile_refusal_retry_after_ms(1_000),
+            MOBILE_REFUSAL_BACKOFF_BASE_MS
+        );
+        // A repeat probe inside the window neither extends
+        // it nor changes the null outcome.
+        assert_eq!(mobile_mint_from_attestation(31_000), None);
+        assert_eq!(mobile_refusal_retry_after_ms(31_000), 30_000);
+        // Discard's reset clears it, as for generate.
+        reset_mobile_refusal_cache();
+        assert_eq!(mobile_refusal_retry_after_ms(31_000), 0);
     }
 
     #[test]

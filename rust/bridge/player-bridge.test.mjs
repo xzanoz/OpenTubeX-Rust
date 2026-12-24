@@ -1591,6 +1591,102 @@ test('createWebSabrUmpRequest: encode, session echo, allowlist, failures', async
       error.message.includes('no selected audio format'))
 })
 
+// Plain-web SSAP echo: a CUEPOINT_LIST break is reported as an
+// ssapPlaybackInfo (field 24) on every later POST, as the net host
+// reports it, because SABR withholds the segment that ends the
+// break until a request does. Mock fetch only.
+test('createWebSabrUmpRequest: cuepoint echo, dedupe, malformed skip',
+  async () => {
+    const audio = {
+      itag: 140, lastModified: '1700000000000', mimeType: 'audio/mp4',
+      bitrate: 128000, isOriginal: true
+    }
+    const video = {
+      itag: 248, lastModified: '1700000000000', mimeType: 'video/webm',
+      bitrate: 2500000
+    }
+    const protoDouble = (out, number, value) => {
+      protoVarint(out, (number << 3) | 1)
+      const view = new DataView(new ArrayBuffer(8))
+      view.setFloat64(0, value, true)
+      out.push(...new Uint8Array(view.buffer))
+    }
+    const cuepointList = (identifier, totalSec, playheadSec, ticks) => {
+      const cuepoint = []
+      protoDouble(cuepoint, 3, totalSec)
+      protoDouble(cuepoint, 4, playheadSec)
+      protoBytes(cuepoint, 6, [...new TextEncoder().encode(identifier)])
+      const timeRange = []
+      protoField(timeRange, 1, ticks)
+      protoField(timeRange, 3, 1000)
+      const entry = []
+      protoBytes(entry, 1, cuepoint)
+      protoBytes(entry, 4, timeRange)
+      const list = []
+      protoBytes(list, 1, entry)
+      return umpPart(69, list)
+    }
+    const posts = []
+    const answers = [
+      // Break at (120 - 5) s, 30.5 s long; then the same break
+      // re-sent with other times (first report stands), a break
+      // with a non-finite duration (skipped), and an over-long
+      // identifier (skipped).
+      new Uint8Array(cuepointList('break-1', 30.5, 5, 120000)),
+      new Uint8Array([
+        ...cuepointList('break-1', 99, 0, 0),
+        ...cuepointList('break-nan', NaN, 0, 0),
+        ...cuepointList('x'.repeat(257), 1, 0, 0),
+        ...umpSegment(1, video, { isInit: true, data: [10] })
+      ]),
+      new Uint8Array(umpSegment(1, video, { isInit: true, data: [10] }))
+    ]
+    const hook = createWebSabrUmpRequest({
+      fetch: async (postUrl, init) => {
+        posts.push(init.body)
+        const body = answers[posts.length - 1]
+        return {
+          ok: true, status: 200, headers: { get: () => null },
+          arrayBuffer: async () => body.buffer.slice(
+            body.byteOffset, body.byteOffset + body.byteLength)
+        }
+      },
+      formats: [audio, video]
+    })
+    const request = {
+      url: 'https://rr1---sn-example.googlevideo.com/videoplayback?cpn=mock',
+      format: { itag: 248, lastModified: '1700000000000', xtags: '' },
+      formatId: '248-1700000000000-', isInit: true, streamKind: 'video',
+      startTimeMs: 0, resolution: 1080,
+      uri: 'sabr0:video?formatId=248-1700000000000-&init',
+      poToken: Buffer.from([5]).toString('base64'),
+      ustreamerConfig: Buffer.from([7]).toString('base64'),
+      clientInfo: { clientName: 'WEB', clientVersion: '2.0' }
+    }
+    await hook(request, {})
+    await hook(request, {})
+    await hook(request, {})
+    // The exact SsapPlaybackInfo the net host encodes for this
+    // break: field 24 { 7: 'break-1', 8: 11, 10: 115000, 11: 30500 }.
+    const info = []
+    protoBytes(info, 7, [...new TextEncoder().encode('break-1')])
+    protoField(info, 8, 11)
+    protoField(info, 10, 115000)
+    protoField(info, 11, 30500)
+    const reported = []
+    protoBytes(reported, 24, info)
+    const bodyText = body => [...body].join(',')
+    assert.ok(!bodyText(posts[0]).includes(reported.join(',')))
+    assert.ok(bodyText(posts[1]).includes(reported.join(',')))
+    // Still reported on the next POST, once, with the first times;
+    // the skipped breaks never appear.
+    assert.ok(bodyText(posts[2]).includes(reported.join(',')))
+    assert.equal(bodyText(posts[2]).split(reported.join(',')).length, 2)
+    assert.ok(!bodyText(posts[2]).includes(
+      [...new TextEncoder().encode('break-nan')].join(',')))
+    assert.ok(!bodyText(posts[2]).includes('120,120,120'))
+  })
+
 // Live SABR: the parser builds the app's live window from the head
 // the scheme plugin reads out of LIVE_METADATA, segment indexes list
 // estimated sq references, consecutive requests continue after the
@@ -4412,6 +4508,45 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   assert.equal(bigScreen.verdict, 'ready-for-manual-check')
   assert.equal(bigScreen.passed, false)
   win.screen = { width: 390, height: 844 }
+  // Display scaling shrinks that laptop screen into phone range
+  // in CSS pixels (1920x1080 at 250% reports 432x768) while its
+  // tablet-mode pointer stays coarse: every size test passes, so
+  // a client reporting itself desktop (userAgentData.mobile
+  // false, or a desktop user agent alone) must still earn no
+  // viewport pass and no live verdict.
+  win.screen = { width: 432, height: 768 }
+  nav.userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
+    'AppleWebKit/537.36 Chrome/140.0 Safari/537.36'
+  nav.userAgentData = { mobile: false, platform: 'Windows' }
+  video.currentTime = state.currentTime
+  setTimeout(() => { state.currentTime += 0.04; video.currentTime += 0.04 }, 10)
+  const scaledLaptop = await gate({ sampleMs: 40 })
+  assert.equal(byId(scaledLaptop)['viewport'].status, 'warn')
+  assert.equal(byId(scaledLaptop)['viewport'].detail.phoneViewport, true)
+  assert.equal(byId(scaledLaptop)['viewport'].detail.phoneScreen, true)
+  assert.equal(byId(scaledLaptop)['viewport'].detail.desktopClient, true)
+  assert.equal(byId(scaledLaptop)['viewport'].detail.userAgentMobile, false)
+  assert.equal(byId(scaledLaptop)['player-live'].status, 'pass')
+  assert.equal(scaledLaptop.verdict, 'ready-for-manual-check')
+  assert.equal(scaledLaptop.passed, false)
+  // Each desktop report blocks on its own; absence (Safari has no
+  // userAgentData) stays neutral and the phone shape passes again.
+  nav.userAgent = 'MockPhone'
+  const mobileFalse = await gate()
+  assert.equal(byId(mobileFalse)['viewport'].status, 'warn')
+  assert.equal(byId(mobileFalse)['viewport'].detail.desktopClient, true)
+  delete nav.userAgentData
+  nav.userAgent = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 ' +
+    'Chrome/140.0 Safari/537.36'
+  const desktopUa = await gate()
+  assert.equal(byId(desktopUa)['viewport'].status, 'warn')
+  assert.equal(byId(desktopUa)['viewport'].detail.desktopClient, true)
+  assert.equal(byId(desktopUa)['viewport'].detail.userAgentMobile, null)
+  nav.userAgent = 'MockPhone'
+  win.screen = { width: 390, height: 844 }
+  const phoneAgain = await gate()
+  assert.equal(byId(phoneAgain)['viewport'].status, 'pass')
+  assert.equal(byId(phoneAgain)['viewport'].detail.desktopClient, false)
 
   // Advancing without a video frame (audio-only or frameless) and
   // advancing in a hidden page earn no live verdict.

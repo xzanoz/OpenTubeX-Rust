@@ -42,7 +42,7 @@ mod tray;
 mod twitch_account;
 mod ytdlp;
 use invidious_route::{check_instance, parse_route, Route, Tab};
-use native_media::{DlnaDevice, MediaProxy};
+use native_media::{CastMediaProxy, CastStream, DlnaDevice};
 
 struct AppState {
     data_dir: PathBuf,
@@ -110,7 +110,7 @@ enum CastSlot {
     },
     Active {
         device_id: String,
-        proxy: MediaProxy,
+        proxy: CastMediaProxy,
     },
 }
 
@@ -1297,8 +1297,10 @@ fn cast_select_device(
 /// empty. An unknown device is an error, never a pretend success. The media
 /// is served to the device through the local proxy in `native_media`
 /// (token path, device address only, GET/HEAD/Range forwarded to
-/// `media_url`); there is no audio mux in the Tauri shell yet. A
-/// failed start stops the proxy and frees the slot.
+/// `media_url`). Split video/audio streams (`audio_url` plus the
+/// two MIME types) are muxed through FFmpeg when one is on `PATH`;
+/// without it the start is rejected rather than casting silent
+/// video. A failed start stops the proxy and frees the slot.
 #[tauri::command]
 async fn cast_start(
     window: tauri::WebviewWindow,
@@ -1307,11 +1309,19 @@ async fn cast_start(
     device_id: String,
     media_url: String,
     title: String,
+    audio_url: Option<String>,
+    media_mime: Option<String>,
+    audio_mime: Option<String>,
+    start_seconds: Option<f64>,
+    duration_seconds: Option<f64>,
 ) -> Result<Value, String> {
     if !cast_discovery::renderer_window(window.label()) { return Err("unknown window".into()); }
     let cast_devices = Arc::clone(&state.cast_devices);
     let active_cast = Arc::clone(&state.active_cast);
     native_media::parse_http_url(&media_url)?;
+    if let Some(audio_url) = &audio_url {
+        native_media::parse_http_url(audio_url)?;
+    }
     if title.chars().count() > 500 {
         return Err("title is too long".to_string());
     }
@@ -1347,7 +1357,17 @@ async fn cast_start(
             device_id: device.id.clone(),
         });
     }
-    let started = start_cast(&device, &media_url, &title).await;
+    let started = start_cast(
+        &device,
+        &media_url,
+        media_mime.as_deref().unwrap_or("video/mp4"),
+        audio_url.as_deref(),
+        audio_mime.as_deref().unwrap_or("audio/mp4"),
+        start_seconds.unwrap_or(0.0),
+        duration_seconds.unwrap_or(0.0),
+        &title,
+    )
+    .await;
     match started {
         Ok(proxy) => {
             let Ok(mut active) = active_cast.lock() else {
@@ -1380,12 +1400,31 @@ async fn cast_start(
 /// Starts the media proxy, then SetAVTransportURI and Play against
 /// the proxy URL. Any failure stops the proxy; a Play failure also
 /// sends Stop, since the device already holds the URI.
+#[allow(clippy::too_many_arguments)]
 async fn start_cast(
     device: &DlnaDevice,
     media_url: &str,
+    media_mime: &str,
+    audio_url: Option<&str>,
+    audio_mime: &str,
+    start_seconds: f64,
+    duration_seconds: f64,
     title: &str,
-) -> Result<MediaProxy, String> {
-    let proxy = native_media::start_media_proxy(media_url, &device.address)?;
+) -> Result<CastMediaProxy, String> {
+    let proxy = native_media::start_cast_media_proxy(
+        Some(CastStream {
+            url: media_url,
+            mime_type: media_mime,
+        }),
+        audio_url.map(|url| CastStream {
+            url,
+            mime_type: audio_mime,
+        }),
+        &device.address,
+        Some(std::path::Path::new("ffmpeg")),
+        start_seconds,
+        duration_seconds,
+    )?;
     let proxy_url = proxy.url.clone();
     let cast_device = device.clone();
     let title = title.to_string();

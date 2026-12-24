@@ -23,15 +23,17 @@
 //! addresses refused, connects pinned to the validated addresses,
 //! and googlevideo playback hops carry the youtube.com referrer
 //! the Electron shell's cast relay sends).
-//! There is no audio muxer here yet: `plan_cast_mux` decides
-//! when one stream is enough, when split video/audio streams
-//! would need muxing, and when to refuse, so a video-only stream
-//! is never cast silent and called success.
-//! `cast_mux_ffmpeg_args` turns a `Mux` plan into the exact
-//! stream-copy FFmpeg argument list the Electron shell spawns
-//! (`src/main/dlnaMux.js`), but nothing spawns it or relays the
-//! two inputs to loopback yet, so callers still pass
-//! `mux_available: false`. A device that
+//! `plan_cast_mux` decides when one stream is enough, when
+//! split video/audio streams need muxing, and when to refuse,
+//! so a video-only stream is never cast silent and called
+//! success. `start_cast_media_proxy` acts on that decision: a
+//! single stream goes through the proxy above, and a split
+//! pair is stream-copied into one fragmented stream by FFmpeg
+//! (the same spawn the Electron shell does in
+//! `src/main/dlnaMux.js`), reading both inputs through loopback
+//! relays so credentials and address checks stay scoped to
+//! each source. Without an FFmpeg executable the split pair is
+//! refused, never cast silent. A device that
 //! was not discovered is an error, never a pretend success.
 //! Chromecast and FCast discovery, the FCast socket, the CASTv2
 //! codec, and the rustls Chromecast transport live at the end of
@@ -48,7 +50,9 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -595,10 +599,11 @@ pub struct CastStream<'a> {
 }
 
 /// What a cast receiver should be handed for a set of streams.
-/// `Mux` is an instruction to a muxer, not a muxed stream: this
-/// file has no muxer yet, so callers pass `mux_available: false`
-/// until one exists and get an honest `Reject` for split streams
-/// instead of a silent video-only cast.
+/// `Mux` is an instruction to a muxer, not a muxed stream:
+/// `start_cast_media_proxy` runs it through FFmpeg, and callers
+/// without an FFmpeg executable pass `mux_available: false` and
+/// get an honest `Reject` for split streams instead of a silent
+/// video-only cast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CastMuxPlan<'a> {
     /// One stream already carries everything (progressive,
@@ -1258,6 +1263,1039 @@ mod cast_mux_tests {
             .is_err());
         }
     }
+    fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn mp4_header_duration_is_written_like_dlna_mux() {
+        // mvhd/mdhd version 0: version+flags, ctime, mtime,
+        // timescale, duration. tkhd: version+flags, ctime,
+        // mtime, track id, reserved, duration.
+        let mut mvhd = vec![0u8; 24];
+        mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        let mut mdhd = vec![0u8; 24];
+        mdhd[12..16].copy_from_slice(&90_000u32.to_be_bytes());
+        let tkhd = vec![0u8; 32];
+        let trak = mp4_box(
+            b"trak",
+            &[
+                mp4_box(b"tkhd", &tkhd),
+                mp4_box(b"mdia", &mp4_box(b"mdhd", &mdhd)),
+            ]
+            .concat(),
+        );
+        let moov = mp4_box(
+            b"moov",
+            &[
+                mp4_box(b"mvhd", &mvhd),
+                trak,
+                mp4_box(b"mvex", &mp4_box(b"trex", &[0u8; 16])),
+            ]
+            .concat(),
+        );
+        let header = [mp4_box(b"ftyp", b"isom\0\0\0\0isom"), moov].concat();
+        assert!(matches!(
+            mp4_header_end(&header),
+            Mp4Header::Complete(end) if end == header.len()
+        ));
+        assert!(matches!(mp4_header_end(&header[..10]), Mp4Header::NeedMore));
+        assert!(matches!(mp4_header_end(b"junkjunk"), Mp4Header::Invalid));
+
+        let patched = set_mp4_header_duration(&header, 12.5);
+        // The inserted mehd grows moov and mvex by 20 bytes and
+        // the header still parses as one complete header.
+        assert_eq!(patched.len(), header.len() + 20);
+        assert!(matches!(
+            mp4_header_end(&patched),
+            Mp4Header::Complete(end) if end == patched.len()
+        ));
+        let read_u32 =
+            |bytes: &[u8], at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        let find = |bytes: &[u8], kind: &[u8; 4]| {
+            bytes.windows(4).position(|window| window == kind).unwrap() - 4
+        };
+        // mvhd duration at +24 (12.5s at timescale 1000), tkhd
+        // at +28 in movie timescale, mdhd at +24 (timescale
+        // 90000), mehd version 1 u64 at +12.
+        assert_eq!(read_u32(&patched, find(&patched, b"mvhd") + 24), 12_500);
+        assert_eq!(read_u32(&patched, find(&patched, b"tkhd") + 28), 12_500);
+        assert_eq!(read_u32(&patched, find(&patched, b"mdhd") + 24), 1_125_000);
+        let mehd = find(&patched, b"mehd");
+        assert_eq!(patched[mehd + 8], 1);
+        assert_eq!(
+            u64::from_be_bytes(patched[mehd + 12..mehd + 20].try_into().unwrap()),
+            12_500
+        );
+        // Box sizes stay consistent after the insertion.
+        let moov_at = find(&patched, b"moov");
+        assert_eq!(
+            read_u32(&patched, moov_at) as usize,
+            patched.len() - moov_at
+        );
+    }
+
+    #[test]
+    fn cast_media_proxy_refuses_split_streams_without_ffmpeg() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let video = stream(
+            "https://example.com/v.mp4",
+            "video/mp4; codecs=\"avc1.640028\"",
+        );
+        let audio = stream(
+            "https://example.com/a.m4a",
+            "audio/mp4; codecs=\"mp4a.40.2\"",
+        );
+        // No FFmpeg, and an FFmpeg path that does not exist:
+        // both refuse instead of casting silent video.
+        for ffmpeg in [None, Some(Path::new("/nonexistent/ffmpeg"))] {
+            let error = start_cast_media_proxy_on(
+                Some(video),
+                Some(audio),
+                ffmpeg,
+                0.0,
+                0.0,
+                loopback,
+                loopback,
+                true,
+            )
+            .err()
+            .expect("split streams without a muxer are refused");
+            assert!(error.contains("need muxing"), "{error}");
+        }
+        // Video-only alone is refused even with a muxer.
+        assert!(start_cast_media_proxy_on(
+            Some(video),
+            None,
+            Some(Path::new("ffmpeg")),
+            0.0,
+            0.0,
+            loopback,
+            loopback,
+            true,
+        )
+        .is_err());
+        // A single stream carrying its audio needs no muxer.
+        let proxy = start_cast_media_proxy_on(
+            Some(stream(
+                "https://example.com/v.mp4",
+                "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+            )),
+            None,
+            None,
+            0.0,
+            0.0,
+            loopback,
+            loopback,
+            true,
+        )
+        .unwrap();
+        assert_eq!(proxy.content_type, "video/mp4");
+        assert!(proxy.url.starts_with("http://127.0.0.1:"));
+        assert!(!proxy.mux_failed());
+        proxy.stop();
+    }
+
+    /// Serves `files` by path on loopback with Range support,
+    /// the way a googlevideo upstream answers the relays.
+    fn serve_files(files: Vec<(&'static str, Vec<u8>)>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let files = files.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(match stream.try_clone() {
+                        Ok(clone) => clone,
+                        Err(_) => return,
+                    });
+                    let mut head = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        head.push_str(&line);
+                    }
+                    let mut parts = head.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+                    let Some((_, body)) = files.iter().find(|(name, _)| *name == path) else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                        return;
+                    };
+                    let range = head.lines().find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("range: bytes=")
+                            .map(str::to_string)
+                    });
+                    let (status, slice, content_range) = match range
+                        .as_deref()
+                        .and_then(|range| range.split_once('-'))
+                    {
+                        Some((start, end)) => {
+                            let start: usize = start.parse().unwrap_or(0);
+                            let end: usize = if end.is_empty() {
+                                body.len() - 1
+                            } else {
+                                end.parse().unwrap_or(body.len() - 1)
+                            }
+                            .min(body.len() - 1);
+                            (
+                                "206 Partial Content",
+                                &body[start..=end],
+                                format!("Content-Range: bytes {start}-{end}/{}\r\n", body.len()),
+                            )
+                        }
+                        None => ("200 OK", &body[..], String::new()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: video/mp4\r\n\
+                         Accept-Ranges: bytes\r\n{content_range}\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    if method != "HEAD" {
+                        let _ = stream.write_all(slice);
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn split_streams_mux_through_ffmpeg_end_to_end() {
+        if !ffmpeg_available(Path::new("ffmpeg")) {
+            // No FFmpeg on this machine: the refusal path above
+            // is the behavior, and there is nothing to mux with.
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("opentubex-cast-mux-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video_path = dir.join("v.mp4");
+        let audio_path = dir.join("a.m4a");
+        for args in [
+            vec![
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:r=5:d=1",
+                "-c:v",
+                "mpeg4",
+                "-an",
+                video_path.to_str().unwrap(),
+            ],
+            vec![
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:d=1",
+                "-c:a",
+                "aac",
+                "-vn",
+                audio_path.to_str().unwrap(),
+            ],
+        ] {
+            let status = Command::new("ffmpeg").args(&args).status().unwrap();
+            assert!(status.success(), "ffmpeg fixture failed: {args:?}");
+        }
+        let port = serve_files(vec![
+            ("/v.mp4", std::fs::read(&video_path).unwrap()),
+            ("/a.m4a", std::fs::read(&audio_path).unwrap()),
+        ]);
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let video_url = format!("http://127.0.0.1:{port}/v.mp4");
+        let audio_url = format!("http://127.0.0.1:{port}/a.m4a");
+        let proxy = start_cast_media_proxy_on(
+            Some(stream(&video_url, "video/mp4; codecs=\"avc1.640028\"")),
+            Some(stream(&audio_url, "audio/mp4; codecs=\"mp4a.40.2\"")),
+            Some(Path::new("ffmpeg")),
+            0.0,
+            1.0,
+            loopback,
+            loopback,
+            true,
+        )
+        .unwrap();
+        assert_eq!(proxy.content_type, "video/mp4");
+        let url = parse_http_url(&proxy.url).unwrap();
+        let request = |method: &str, path: &str, extra: &str| -> Vec<u8> {
+            let mut stream = TcpStream::connect(("127.0.0.1", url.port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            stream
+                .write_all(format!("{method} {path} HTTP/1.1\r\nHost: x\r\n{extra}\r\n").as_bytes())
+                .unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            response
+        };
+
+        // HEAD and a mid-stream range never spawn FFmpeg.
+        let head = String::from_utf8(request("HEAD", &url.path_query, "")).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Content-Type: video/mp4"), "{head}");
+        assert!(head.ends_with("\r\n\r\n"), "{head}");
+        let ranged =
+            String::from_utf8(request("GET", &url.path_query, "Range: bytes=10-\r\n")).unwrap();
+        assert!(ranged.starts_with("HTTP/1.1 416"), "{ranged}");
+        let wrong = String::from_utf8(request("GET", "/deadbeef/video.mp4", "")).unwrap();
+        assert!(wrong.starts_with("HTTP/1.1 404"), "{wrong}");
+
+        // The GET is one fragmented MP4 carrying both tracks,
+        // with the duration patched into the header.
+        let response = request("GET", &url.path_query, "");
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let head = String::from_utf8_lossy(&response[..split]).into_owned();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let body = &response[split..];
+        assert_eq!(&body[4..8], b"ftyp");
+        assert!(matches!(mp4_header_end(body), Mp4Header::Complete(_)));
+        let tracks = body.windows(4).filter(|window| *window == b"trak").count();
+        assert_eq!(tracks, 2, "muxed output must carry video and audio");
+        let mvhd = body
+            .windows(4)
+            .position(|window| window == b"mvhd")
+            .unwrap()
+            - 4;
+        let timescale = u32::from_be_bytes(body[mvhd + 20..mvhd + 24].try_into().unwrap());
+        let duration = u32::from_be_bytes(body[mvhd + 24..mvhd + 28].try_into().unwrap());
+        assert_eq!(duration, timescale, "1s duration patched into mvhd");
+        assert!(!proxy.mux_failed());
+        proxy.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A running cast media server for one cast, whichever shape
+/// `plan_cast_mux` chose. Dropping it stops the server (and any
+/// FFmpeg mux feeding it); `stop` does the same explicitly.
+pub struct CastMediaProxy {
+    /// `http://<local-ip>:<port>/<token>/video.mp4`, handed to
+    /// the receiver.
+    pub url: String,
+    /// The MIME type the receiver should be told about.
+    pub content_type: &'static str,
+    inner: CastMediaInner,
+}
+
+enum CastMediaInner {
+    Single(MediaProxy),
+    Muxed(Box<MuxedMediaProxy>),
+}
+
+impl CastMediaProxy {
+    pub fn stop(self) {
+        match self.inner {
+            CastMediaInner::Single(proxy) => proxy.stop(),
+            CastMediaInner::Muxed(mut proxy) => proxy.shutdown(),
+        }
+    }
+
+    /// Whether the FFmpeg mux behind this cast has failed (spawn
+    /// error, stall, or a non-zero exit), as `dlnaMux.js` exposes
+    /// `server.muxFailed` for DLNA recovery. Always false for a
+    /// single-stream cast.
+    pub fn mux_failed(&self) -> bool {
+        match &self.inner {
+            CastMediaInner::Single(_) => false,
+            CastMediaInner::Muxed(proxy) => proxy.failed.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Starts the cast media server for `primary` plus an optional
+/// separate `audio` stream, bound to the local address that
+/// routes toward `device_address`; only that device address may
+/// fetch from it.
+///
+/// This is the caller `plan_cast_mux` was waiting for: a single
+/// stream that already carries its audio is served through the
+/// plain proxy, a compatible split pair is muxed by the FFmpeg
+/// at `ffmpeg_path` (stream copy, no transcode), and everything
+/// else is refused with the plan's reason. `ffmpeg_path: None`,
+/// or a path that does not resolve to an executable, means no
+/// muxer: split streams are then refused instead of cast
+/// silent. `start_seconds` seeks the muxed output (a single
+/// stream is served whole; the receiver seeks it with Range),
+/// and `duration_seconds` (0 when unknown) is written into the
+/// fragmented MP4 header, which FFmpeg leaves at 0.
+pub fn start_cast_media_proxy(
+    primary: Option<CastStream<'_>>,
+    audio: Option<CastStream<'_>>,
+    device_address: &str,
+    ffmpeg_path: Option<&Path>,
+    start_seconds: f64,
+    duration_seconds: f64,
+) -> Result<CastMediaProxy, String> {
+    let device_ip: IpAddr = device_address
+        .parse()
+        .map_err(|_| "casting device address is not an IP address".to_string())?;
+    let local_ip = local_address_toward(device_ip)?;
+    start_cast_media_proxy_on(
+        primary,
+        audio,
+        ffmpeg_path,
+        start_seconds,
+        duration_seconds,
+        local_ip,
+        device_ip,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_cast_media_proxy_on(
+    primary: Option<CastStream<'_>>,
+    audio: Option<CastStream<'_>>,
+    ffmpeg_path: Option<&Path>,
+    start_seconds: f64,
+    duration_seconds: f64,
+    bind_ip: IpAddr,
+    device_ip: IpAddr,
+    allow_private_upstream: bool,
+) -> Result<CastMediaProxy, String> {
+    if !start_seconds.is_finite()
+        || start_seconds < 0.0
+        || !duration_seconds.is_finite()
+        || duration_seconds < 0.0
+    {
+        return Err("invalid cast start position or duration".to_string());
+    }
+    let ffmpeg = ffmpeg_path.filter(|path| ffmpeg_available(path));
+    match plan_cast_mux(primary, audio, ffmpeg.is_some()) {
+        CastMuxPlan::Single { url, content_type } => {
+            let proxy = start_media_proxy_on(url, bind_ip, device_ip, allow_private_upstream)?;
+            Ok(CastMediaProxy {
+                url: proxy.url.clone(),
+                content_type,
+                inner: CastMediaInner::Single(proxy),
+            })
+        }
+        CastMuxPlan::Reject(reason) => Err(reason.to_string()),
+        plan @ CastMuxPlan::Mux { content_type, .. } => {
+            // The plan only says Mux when a muxer exists.
+            let ffmpeg = ffmpeg.expect("mux plan without a muxer");
+            let proxy = start_muxed_media_proxy(
+                &plan,
+                ffmpeg,
+                start_seconds,
+                duration_seconds,
+                bind_ip,
+                device_ip,
+                allow_private_upstream,
+            )?;
+            Ok(CastMediaProxy {
+                url: proxy.url.clone(),
+                content_type,
+                inner: CastMediaInner::Muxed(Box::new(proxy)),
+            })
+        }
+    }
+}
+
+/// Whether `path` names an executable FFmpeg: a path with a
+/// directory part must be an executable file, a bare name is
+/// looked up on `PATH` the way spawning it would.
+fn ffmpeg_available(path: &Path) -> bool {
+    fn executable(file: &Path) -> bool {
+        let Ok(metadata) = std::fs::metadata(file) else {
+            return false;
+        };
+        if !metadata.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+    if path
+        .parent()
+        .is_some_and(|parent| !parent.as_os_str().is_empty())
+    {
+        return executable(path);
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .any(|dir| {
+            executable(&dir.join(path))
+                || (cfg!(windows) && executable(&dir.join(path).with_extension("exe")))
+        })
+}
+
+/// FFmpeg's header for two tracks is a few kilobytes; a header
+/// that has not completed within this bound is passed through
+/// unpatched, as in `dlnaMux.js`.
+const MAX_MUX_HEADER_BYTES: usize = 1024 * 1024;
+/// A mux that produces nothing for this long is killed and
+/// marked failed, as in `dlnaMux.js`.
+const MUX_STALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Concurrent FFmpeg muxes per cast, as in `dlnaMux.js`: a
+/// receiver probing plus playing is two; more is abuse.
+const MAX_MUX_PROCESSES: usize = 2;
+
+struct MuxedMediaProxy {
+    url: String,
+    stop: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    clients: ProxyClients,
+    accept_thread: Option<std::thread::JoinHandle<()>>,
+    /// The loopback relays FFmpeg reads through; dropping them
+    /// cuts its inputs, so it exits even mid-stream.
+    relays: Option<(MediaProxy, MediaProxy)>,
+}
+
+impl MuxedMediaProxy {
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(clients) = self.clients.lock() {
+            for (client, _) in clients.iter() {
+                let _ = client.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        if let Some(thread) = self.accept_thread.take() {
+            let _ = thread.join();
+        }
+        self.relays = None;
+    }
+}
+
+impl Drop for MuxedMediaProxy {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct MuxConfig {
+    ffmpeg: PathBuf,
+    args: Vec<String>,
+    content_type: &'static str,
+    path: String,
+    device_ip: IpAddr,
+    /// Seconds of media the output holds (duration minus start),
+    /// 0 when unknown.
+    remaining_seconds: f64,
+}
+
+/// The muxed server behind a `Mux` plan: two loopback relays
+/// (one per upstream, each with the plain proxy's validation)
+/// feeding one FFmpeg stream-copy per receiver GET.
+fn start_muxed_media_proxy(
+    plan: &CastMuxPlan<'_>,
+    ffmpeg: &Path,
+    start_seconds: f64,
+    duration_seconds: f64,
+    bind_ip: IpAddr,
+    device_ip: IpAddr,
+    allow_private_upstream: bool,
+) -> Result<MuxedMediaProxy, String> {
+    let CastMuxPlan::Mux {
+        video_url,
+        audio_url,
+        content_type,
+    } = plan
+    else {
+        return Err("cast plan does not need muxing".to_string());
+    };
+    let loopback: IpAddr = "127.0.0.1".parse().expect("loopback literal");
+    let video_relay = start_media_proxy_on(video_url, loopback, loopback, allow_private_upstream)?;
+    let audio_relay = start_media_proxy_on(audio_url, loopback, loopback, allow_private_upstream)?;
+    let args = cast_mux_ffmpeg_args(plan, &video_relay.url, &audio_relay.url, start_seconds)
+        .map_err(str::to_string)?;
+    let listener = TcpListener::bind((bind_ip, 0))
+        .map_err(|e| format!("cannot start the local media proxy: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("cannot start the local media proxy: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("cannot start the local media proxy: {e}"))?
+        .port();
+    let suffix = if *content_type == "video/webm" {
+        "video.webm"
+    } else {
+        "video.mp4"
+    };
+    let path = format!("/{}/{suffix}", media_token());
+    let url = format!("http://{}:{port}{path}", bracket_host(&bind_ip.to_string()));
+    let config = Arc::new(MuxConfig {
+        ffmpeg: ffmpeg.to_path_buf(),
+        args,
+        content_type,
+        path,
+        device_ip,
+        remaining_seconds: (duration_seconds - start_seconds).max(0.0),
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let failed = Arc::new(AtomicBool::new(false));
+    let clients: ProxyClients = Arc::new(Mutex::new(Vec::new()));
+    let accept_thread = {
+        let stop = Arc::clone(&stop);
+        let failed = Arc::clone(&failed);
+        let clients = Arc::clone(&clients);
+        let handlers = Arc::new(AtomicUsize::new(0));
+        let processes = Arc::new(AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, peer)) => {
+                        if handlers.fetch_add(1, Ordering::Relaxed) >= MAX_PROXY_HANDLERS {
+                            handlers.fetch_sub(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let _ = stream.set_nonblocking(false);
+                        let done = Arc::new(AtomicBool::new(false));
+                        if let Ok(clone) = stream.try_clone() {
+                            if let Ok(mut clients) = clients.lock() {
+                                clients.retain(|(_, done)| !done.load(Ordering::Relaxed));
+                                clients.push((clone, Arc::clone(&done)));
+                            }
+                        }
+                        let stop = Arc::clone(&stop);
+                        let failed = Arc::clone(&failed);
+                        let handlers = Arc::clone(&handlers);
+                        let processes = Arc::clone(&processes);
+                        let config = Arc::clone(&config);
+                        std::thread::spawn(move || {
+                            let closer = stream.try_clone().ok();
+                            handle_mux_client(
+                                stream,
+                                peer.ip(),
+                                &config,
+                                &stop,
+                                &failed,
+                                &processes,
+                            );
+                            if let Some(closer) = closer {
+                                let _ = closer.shutdown(std::net::Shutdown::Both);
+                            }
+                            done.store(true, Ordering::Relaxed);
+                            handlers.fetch_sub(1, Ordering::Relaxed);
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    };
+    Ok(MuxedMediaProxy {
+        url,
+        stop,
+        failed,
+        clients,
+        accept_thread: Some(accept_thread),
+        relays: Some((video_relay, audio_relay)),
+    })
+}
+
+fn mux_response_head(content_type: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n\
+         Accept-Ranges: none\r\ntransferMode.dlna.org: Streaming\r\n\
+         Connection: close\r\n\r\n"
+    )
+}
+
+/// One muxed-server connection, mirroring `createMuxedMediaServer`
+/// in `dlnaMux.js`: only GET/HEAD on the token path from the
+/// device address, ranges refused (a fragmented stream has no
+/// stable byte offsets), one FFmpeg per GET.
+fn handle_mux_client(
+    mut stream: TcpStream,
+    peer_ip: IpAddr,
+    config: &MuxConfig,
+    stop: &AtomicBool,
+    failed: &AtomicBool,
+    processes: &AtomicUsize,
+) {
+    let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+    let Some((method, request_path, range)) = read_proxy_request(&stream) else {
+        return;
+    };
+    if normalize_ip(peer_ip) != normalize_ip(config.device_ip) || request_path != config.path {
+        write_status(&mut stream, 404);
+        return;
+    }
+    if range
+        .as_deref()
+        .is_some_and(|range| range.trim() != "bytes=0-")
+    {
+        let _ = stream.write_all(
+            b"HTTP/1.1 416 Range Not Satisfiable\r\nAccept-Ranges: none\r\n\
+              Content-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    }
+    if method == "HEAD" {
+        let _ = stream.write_all(mux_response_head(config.content_type).as_bytes());
+        return;
+    }
+    if processes.fetch_add(1, Ordering::Relaxed) >= MAX_MUX_PROCESSES {
+        processes.fetch_sub(1, Ordering::Relaxed);
+        let _ = stream.write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    }
+    // The slot frees however this handler ends.
+    struct Slot<'a>(&'a AtomicUsize);
+    impl Drop for Slot<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let _slot = Slot(processes);
+
+    let mut child = match Command::new(&config.ffmpeg)
+        .args(&config.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => {
+            failed.store(true, Ordering::Relaxed);
+            write_status(&mut stream, 502);
+            return;
+        }
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        failed.store(true, Ordering::Relaxed);
+        let _ = child.kill();
+        let _ = child.wait();
+        write_status(&mut stream, 502);
+        return;
+    };
+    // A reader thread feeds a bounded channel: the handler can
+    // watch the stall clock and the stop flag while FFmpeg runs,
+    // and a receiver that stops draining fills the channel, then
+    // the pipe, pausing FFmpeg instead of buffering unboundedly
+    // (and the stall clock only runs while output can flow,
+    // because the handler is then blocked writing, not waiting).
+    let (sender, receiver) = sync_channel::<Vec<u8>>(8);
+    std::thread::spawn(move || {
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            match stdout.read(&mut buffer) {
+                Ok(0) | Err(_) => return,
+                Ok(read) => {
+                    if sender.send(buffer[..read].to_vec()).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut head_sent = false;
+    // The fragmented MP4 header is held back until complete so
+    // its duration can be patched; WebM and unknown durations
+    // pass straight through.
+    let mut header: Option<Vec<u8>> =
+        (config.content_type == "video/mp4" && config.remaining_seconds > 0.0).then(Vec::new);
+    let mut last_output = Instant::now();
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(250)) {
+            Ok(chunk) => {
+                last_output = Instant::now();
+                if !head_sent {
+                    if stream
+                        .write_all(mux_response_head(config.content_type).as_bytes())
+                        .is_err()
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    head_sent = true;
+                }
+                let bytes = match header.as_mut() {
+                    None => chunk,
+                    Some(buffered) => {
+                        buffered.extend_from_slice(&chunk);
+                        match mp4_header_end(buffered) {
+                            Mp4Header::Complete(end) => {
+                                let mut out = set_mp4_header_duration(
+                                    &buffered[..end],
+                                    config.remaining_seconds,
+                                );
+                                out.extend_from_slice(&buffered[end..]);
+                                header = None;
+                                out
+                            }
+                            Mp4Header::Invalid => header.take().expect("header present"),
+                            Mp4Header::NeedMore if buffered.len() >= MAX_MUX_HEADER_BYTES => {
+                                header.take().expect("header present")
+                            }
+                            Mp4Header::NeedMore => continue,
+                        }
+                    }
+                };
+                if stream.write_all(&bytes).is_err() {
+                    // The receiver went away; FFmpeg has nowhere
+                    // to write and must not linger.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if stop.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                if last_output.elapsed() >= MUX_STALL_TIMEOUT {
+                    if !stop.load(Ordering::Relaxed) {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if !head_sent {
+                        write_status(&mut stream, 502);
+                    }
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                // FFmpeg closed its output: flush any held-back
+                // header, then judge the exit.
+                if let Some(buffered) = header.take() {
+                    if !buffered.is_empty() {
+                        if !head_sent {
+                            let _ =
+                                stream.write_all(mux_response_head(config.content_type).as_bytes());
+                            head_sent = true;
+                        }
+                        let _ = stream.write_all(&buffered);
+                    }
+                }
+                let success = child.wait().is_ok_and(|status| status.success());
+                if !success {
+                    if !stop.load(Ordering::Relaxed) {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    if !head_sent {
+                        write_status(&mut stream, 502);
+                    }
+                }
+                return;
+            }
+        }
+    }
+}
+
+enum Mp4Header {
+    NeedMore,
+    Invalid,
+    Complete(usize),
+}
+
+/// The end of the `moov` box FFmpeg writes after `ftyp`, ported
+/// from `findMp4HeaderEnd` in `dlnaMux.js`.
+fn mp4_header_end(bytes: &[u8]) -> Mp4Header {
+    let mut offset = 0;
+    while offset + 8 <= bytes.len() {
+        let size =
+            u32::from_be_bytes(bytes[offset..offset + 4].try_into().expect("4 bytes")) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        if size < 8 || !(kind == b"ftyp" || kind == b"moov") {
+            return Mp4Header::Invalid;
+        }
+        if offset + size > bytes.len() {
+            return Mp4Header::NeedMore;
+        }
+        if kind == b"moov" {
+            return Mp4Header::Complete(offset + size);
+        }
+        offset += size;
+    }
+    Mp4Header::NeedMore
+}
+
+/// The boxes directly inside `bytes[start..end]`, as
+/// `(type, start, end)`; a malformed tail ends the walk, as in
+/// `dlnaMux.js`.
+fn mp4_boxes(bytes: &[u8], start: usize, end: usize) -> Vec<([u8; 4], usize, usize)> {
+    let mut boxes = Vec::new();
+    let mut offset = start;
+    while offset + 8 <= end && offset + 8 <= bytes.len() {
+        let size =
+            u32::from_be_bytes(bytes[offset..offset + 4].try_into().expect("4 bytes")) as usize;
+        if size < 8 || offset + size > end {
+            break;
+        }
+        let kind: [u8; 4] = bytes[offset + 4..offset + 8].try_into().expect("4 bytes");
+        boxes.push((kind, offset, offset + size));
+        offset += size;
+    }
+    boxes
+}
+
+/// Writes the presentation's duration into the header, which a
+/// streamed fragmented MP4 leaves at 0, ported from
+/// `setMp4HeaderDuration` in `dlnaMux.js`: renderers otherwise
+/// show the length of the fragments received as the video's
+/// length (FFmpeg-based ones read the track headers, GStreamer
+/// ones `mehd`).
+fn set_mp4_header_duration(header: &[u8], seconds: f64) -> Vec<u8> {
+    let mut bytes = header.to_vec();
+    let field = |bytes: &[u8], start: usize, end: usize, offset: usize, size: usize| {
+        start + offset + size <= end && start + offset + size <= bytes.len()
+    };
+    let version = |bytes: &[u8], start: usize, end: usize| -> i32 {
+        if field(bytes, start, end, 8, 1) {
+            i32::from(bytes[start + 8])
+        } else {
+            -1
+        }
+    };
+    let timescale = |bytes: &[u8], start: usize, end: usize| -> u32 {
+        let offset = if version(bytes, start, end) == 1 {
+            28
+        } else {
+            20
+        };
+        if matches!(version(bytes, start, end), 0 | 1) && field(bytes, start, end, offset, 4) {
+            u32::from_be_bytes(
+                bytes[start + offset..start + offset + 4]
+                    .try_into()
+                    .expect("4 bytes"),
+            )
+        } else {
+            0
+        }
+    };
+    // A duration that does not fit stays unknown.
+    let scaled = |scale: u32| -> Option<u64> {
+        let value = (seconds * f64::from(scale)).round();
+        (value.is_finite() && (0.0..=9_007_199_254_740_991.0).contains(&value))
+            .then_some(value as u64)
+    };
+    let write_duration =
+        |bytes: &mut [u8], start: usize, end: usize, scale: u32, offsets: (usize, usize)| {
+            let Some(value) = scaled(scale) else {
+                return;
+            };
+            if version(bytes, start, end) == 1 && field(bytes, start, end, offsets.1, 8) {
+                bytes[start + offsets.1..start + offsets.1 + 8]
+                    .copy_from_slice(&value.to_be_bytes());
+            } else if version(bytes, start, end) == 0
+                && value < 0xffff_ffff
+                && field(bytes, start, end, offsets.0, 4)
+            {
+                bytes[start + offsets.0..start + offsets.0 + 4]
+                    .copy_from_slice(&(value as u32).to_be_bytes());
+            }
+        };
+
+    let Some((_, moov_start, moov_end)) = mp4_boxes(&bytes, 0, bytes.len())
+        .into_iter()
+        .find(|(kind, _, _)| kind == b"moov")
+    else {
+        return bytes;
+    };
+    let mut movie_scale = 0;
+    let mut mvex = None;
+    for (kind, start, end) in mp4_boxes(&bytes, moov_start + 8, moov_end) {
+        if &kind == b"mvhd" {
+            movie_scale = timescale(&bytes, start, end);
+            if movie_scale != 0 {
+                write_duration(&mut bytes, start, end, movie_scale, (24, 32));
+            }
+        }
+        if &kind == b"mvex" {
+            mvex = Some((start, end));
+        }
+        if &kind != b"trak" {
+            continue;
+        }
+        for (part_kind, part_start, part_end) in mp4_boxes(&bytes, start + 8, end) {
+            if &part_kind == b"tkhd" && movie_scale != 0 {
+                write_duration(&mut bytes, part_start, part_end, movie_scale, (28, 36));
+            }
+            if &part_kind != b"mdia" {
+                continue;
+            }
+            for (media_kind, media_start, media_end) in mp4_boxes(&bytes, part_start + 8, part_end)
+            {
+                if &media_kind == b"mdhd" {
+                    let scale = timescale(&bytes, media_start, media_end);
+                    if scale != 0 {
+                        write_duration(&mut bytes, media_start, media_end, scale, (24, 32));
+                    }
+                }
+            }
+        }
+    }
+    let Some((mvex_start, mvex_end)) = mvex else {
+        return bytes;
+    };
+    if movie_scale == 0 {
+        return bytes;
+    }
+    let Some(value) = scaled(movie_scale) else {
+        return bytes;
+    };
+    if let Some((_, start, end)) = mp4_boxes(&bytes, mvex_start + 8, mvex_end)
+        .into_iter()
+        .find(|(kind, _, _)| kind == b"mehd")
+    {
+        write_duration(&mut bytes, start, end, movie_scale, (12, 12));
+        return bytes;
+    }
+    let mut added = vec![0u8; 20];
+    added[..4].copy_from_slice(&20u32.to_be_bytes());
+    added[4..8].copy_from_slice(b"mehd");
+    added[8] = 1;
+    added[12..20].copy_from_slice(&value.to_be_bytes());
+    let mut result = bytes[..mvex_start + 8].to_vec();
+    result.extend_from_slice(&added);
+    result.extend_from_slice(&bytes[mvex_start + 8..]);
+    for (start, end) in [(moov_start, moov_end), (mvex_start, mvex_end)] {
+        let size = (end - start + added.len()) as u32;
+        result[start..start + 4].copy_from_slice(&size.to_be_bytes());
+    }
+    result
 }
 
 type ProxyClients = Arc<Mutex<Vec<(TcpStream, Arc<AtomicBool>)>>>;
