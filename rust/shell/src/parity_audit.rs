@@ -120,11 +120,26 @@
 //! adapter or pairing handler, so the app still
 //! reports pairing unavailable, custom theme
 //! tokens beyond background and accent apply
-//! when present and valid, and the Google
-//! Cast/FCast picker invokes the shell
-//! `remote_cast_discover` for discovery only,
-//! receivers listed disabled, only DLNA
-//! sessions going through the shell; no live run
+//! when present and valid; no live run
+//! recorded, no item was re-audited and no P0
+//! status rose), and `4fa19d7` (documentation
+//! alignment only here: the Google Cast/FCast
+//! picker invokes the shell `remote_cast_discover`
+//! for discovery and start/stop, receivers choosable,
+//! remote commands in shell, no physical run yet, and
+//! the shell discovery boundary caps and cleans
+//! LAN answers with one browse per protocol under
+//! a caller deadline and fixed error categories;
+//! the bridge PO-token mint retries a fresh
+//! BotGuard run up to 3 attempts on a long
+//! untrusted token, discarding that minter; the
+//! net SABR UMP metadata budget charges
+//! non-contributing MEDIA and MEDIA_END parts;
+//! the gate harness exposes `__bridgeGate` only
+//! as a getter returning a fresh copy, `passed`
+//! still false; and the build workflow hardened
+//! Android keystore handling and checks release
+//! asset counts before publishing; no live run
 //! recorded, no item was re-audited and no P0
 //! status rose). Test counts, last known: web
 //! 469, net 168, bridge 89/89, bridge Twitch
@@ -187,7 +202,7 @@
 //! proof (deep-link delivery, PO mint, SABR/UMP playback
 //! in a packaged shell, presentation transitions) is
 //! missing. The five live-proof P0 gates in
-//! `RUST-MIGRATION.md` all stay open at `c5d898f`:
+//! `RUST-MIGRATION.md` all stay open at `4fa19d7`:
 //! (1) a PO-token mint inside the packaged app, now
 //! blocked only by live proof, not by missing wiring;
 //! (2) YouTube/SABR playback end to end, sustained and
@@ -640,16 +655,25 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      power-save hold (see blocker item). The \
                      Google Cast mDNS TXT parser in core \
                      (cast_mdns_txt.rs) is used by shell \
-                     discovery, and the shell registers \
+                     discovery, the shell registers \
                      remote_cast_discover (cast_discovery.rs) \
                      for Google Cast/FCast mDNS discovery, \
-                     but the renderer picker does not invoke \
-                     it and still says both protocols are \
-                     unavailable in this shell; no remote \
-                     start/control/stop commands exist yet.",
+                     and since 4fa19d7 the renderer picker \
+                     invokes it for discovery and start/stop: \
+                     receivers are choosable, remote \
+                     start/status/control/stop commands \
+                     exist in shell (UI toggle), no \
+                     physical receiver run yet, and the shell caps \
+                     and cleans LAN answers (at most 64 \
+                     receivers, deduplicated, bounded \
+                     control-free fields, usable unicast \
+                     address and port), runs one browse per \
+                     protocol under a caller deadline, and \
+                     returns fixed error categories without \
+                     OS detail.",
         status: ParityStatus::Partial,
-        next_step: "Wire the picker to remote_cast_discover and \
-                    add remote start/control/stop commands; \
+        next_step: "Add remote start/control/stop commands so \
+                    discovered receivers can be cast to; \
                     needs physical DLNA/Chromecast/FCast \
                     receivers to claim parity; CI cannot \
                     prove discovery or playback on a LAN.",
@@ -1035,7 +1059,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     },
 ];
 
-/// The remaining gaps at HEAD `c5d898f`, ranked P0 (SABR
+/// The remaining gaps at HEAD `4fa19d7`, ranked P0 (SABR
 /// playback cannot start in a shipped build) through P3
 /// (polish and dedupe). Each entry is (priority, area in
 /// `PARITY_AUDIT`, file evidence), in priority order. The
@@ -1090,11 +1114,19 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// downloads queue, Twitch follows sync and
 /// pending follow resend, the pairing transfer
 /// and renderer caller without a shell HPKE
-/// adapter or handler, custom theme tokens
-/// applying when present and valid, and the
-/// Google Cast/FCast picker wired to the shell
-/// `remote_cast_discover` command for discovery
-/// only (only DLNA sessions go through the shell), all code and
+/// adapter or handler, and custom theme tokens
+/// applying when present and valid, and at
+/// `4fa19d7` for the Google Cast/FCast picker
+/// wired to the shell `remote_cast_discover`
+/// command for discovery and start/stop (receivers
+/// choosable, remote commands in shell, no physical
+/// run yet, LAN answers capped and cleaned), the
+/// bridge PO-token retry on a long untrusted
+/// token, the net SABR UMP budget charging
+/// non-contributing MEDIA and MEDIA_END parts,
+/// the gate harness getter-only `__bridgeGate`,
+/// and the build-workflow keystore and release
+/// asset-count hardening, all code and
 /// harness only with no live run; test counts
 /// last known web 469, net 168, bridge 89/89,
 /// bridge Twitch account tests 14/14; the
@@ -1164,7 +1196,7 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P2", "Datastore and settings data",
      "The sync pairing payload codec and transfer exist in core (rust/crates/opentubex-core/src/sync_pairing_payload.rs, sync_pairing_transfer.rs) with renderer caller functions for invite, receiver, seal, and open (rust/crates/opentubex-web/src/screens/misc.rs), but the shell HPKE adapter and pairing handler do not exist yet and the app still reports pairing unavailable (pairing_unavailable in rust/crates/opentubex-web/src/app.rs), so pairing cannot complete end to end."),
     ("P2", "Cast and external playback",
-     "The Google Cast mDNS TXT parser in core (rust/crates/opentubex-core/src/cast_mdns_txt.rs) is the single source shell discovery uses and the shell registers remote_cast_discover (rust/shell/src/cast_discovery.rs) for Google Cast/FCast mDNS discovery, but the renderer picker does not invoke it: the watch cast menu still says both protocols are unavailable in this shell and only DLNA discovery and sessions go through the shell (cast_discover/cast_start/cast_stop in rust/crates/opentubex-web/src/app.rs), with no remote start/control/stop commands yet, so Google Cast/FCast casting cannot be claimed from the UI."),
+     "The Google Cast mDNS TXT parser in core (rust/crates/opentubex-core/src/cast_mdns_txt.rs) is the single source shell discovery uses, the shell registers remote_cast_discover (rust/shell/src/cast_discovery.rs) for Google Cast/FCast mDNS discovery, and the renderer picker invokes it for discovery and start/stop (rust/crates/opentubex-web/src/screens/extra.rs): receivers are choosable, remote start/status/control/stop commands exist in shell (UI start/stop toggle), the shell caps and cleans LAN answers and returns fixed error categories, and no physical receiver run is recorded, so Google Cast/FCast casting is wired in code but not proven live."),
     ("P2", "Tray, dock, and taskbar media controls",
      "Media items, new-window item, SET_TRAY_ICON selectable/monochrome icons, dock/thumbnail-toolbar buttons, and quit confirmation absent from rust/shell/src/tray.rs; labels English only."),
     ("P2", "Application menu",

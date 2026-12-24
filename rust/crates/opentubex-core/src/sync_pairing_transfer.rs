@@ -166,7 +166,7 @@ pub fn random_pairing_verification_code(entropy: &mut dyn EntropySource) -> Opti
 /// itself never enters the QR payload; only its SHA-256 hash is
 /// registered, so the server can recognize the invited device
 /// without holding the token.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PairingRecipient<K> {
     pub session_id: String,
     pub recipient_device_id: String,
@@ -176,6 +176,26 @@ pub struct PairingRecipient<K> {
     pub recipient_token: String,
     pub recipient_token_hash: String,
     pub recipient_key: K,
+}
+
+/// Secrets stay out of logs: the source keeps the private key in
+/// a non-extractable `CryptoKey`, so `Debug` here shows the
+/// public fields and redacts the pairing secret, the recipient
+/// token, and the private key itself.
+impl<K> std::fmt::Debug for PairingRecipient<K> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PairingRecipient")
+            .field("session_id", &self.session_id)
+            .field("recipient_device_id", &self.recipient_device_id)
+            .field("recipient_device_name", &self.recipient_device_name)
+            .field("recipient_public_key", &self.recipient_public_key)
+            .field("pairing_secret", &"[redacted]")
+            .field("recipient_token", &"[redacted]")
+            .field("recipient_token_hash", &self.recipient_token_hash)
+            .field("recipient_key", &"[redacted]")
+            .finish()
+    }
 }
 
 /// `createPairingRecipient`. With an invite, the session id,
@@ -254,7 +274,7 @@ pub fn create_pairing_request<K>(
 /// to another, in the privacy store's own shape: key and salt
 /// are standard base64 here and become base64url only inside
 /// the sealed payload, as in the source.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PairingPrivacyTransfer {
     pub username: String,
     pub token: String,
@@ -262,6 +282,23 @@ pub struct PairingPrivacyTransfer {
     pub salt: String,
     pub version: u8,
     pub verification_code: String,
+}
+
+/// Same redaction as [`PairingRecipient`]: the account token and
+/// the privacy key and salt never reach a log line through
+/// `Debug`.
+impl std::fmt::Debug for PairingPrivacyTransfer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PairingPrivacyTransfer")
+            .field("username", &self.username)
+            .field("token", &"[redacted]")
+            .field("key", &"[redacted]")
+            .field("salt", &"[redacted]")
+            .field("version", &self.version)
+            .field("verification_code", &self.verification_code)
+            .finish()
+    }
 }
 
 /// The two failures the source gives their own message; every
@@ -321,8 +358,14 @@ pub fn encrypt_pairing_key<H: PairingHpke>(
     approving_device_id: &str,
     privacy: &PairingPrivacyTransfer,
 ) -> Result<String, PairingTransferError> {
-    let additional_data =
-        additional_data(bound, approving_device_id).ok_or(PairingTransferError::Failed)?;
+    // The source's order: bound request, key/salt conversion,
+    // privacy-format version, payload fields, and only then the
+    // approving device inside the encryption context. Checking
+    // the approving id first would mask the unsupported-format
+    // message the source shows for a newer privacy store.
+    if !is_valid_bound_pairing_qr_request(bound) {
+        return Err(PairingTransferError::Failed);
+    }
     let payload = PairingKeyPayload {
         username: privacy.username.clone(),
         token: privacy.token.clone(),
@@ -345,6 +388,8 @@ pub fn encrypt_pairing_key<H: PairingHpke>(
     .and_then(|bytes| bytes.try_into().ok())
     .ok_or(PairingTransferError::Failed)?;
     let (psk_id, psk_key) = psk(bound).ok_or(PairingTransferError::Failed)?;
+    let additional_data =
+        additional_data(bound, approving_device_id).ok_or(PairingTransferError::Failed)?;
     let mut plaintext = pairing_key_payload_json(&payload).into_bytes();
     let sealed = hpke.seal(
         entropy,
@@ -857,6 +902,13 @@ mod tests {
             PairingTransferError::UnsupportedPrivacyFormat.message(),
             Some(UNSUPPORTED_PRIVACY_FORMAT_MESSAGE)
         );
+        // The version check precedes the approving-device check,
+        // as in the source, so a bad approving id cannot mask it.
+        let mut entropy = ScriptedEntropy::new(&[&[6u8; 32]]);
+        assert_eq!(
+            encrypt_pairing_key(&mut hpke, &mut entropy, &bound, "corrupt", &future),
+            Err(PairingTransferError::UnsupportedPrivacyFormat)
+        );
         // Key material that is not canonical standard base64 of
         // the right size, and a short verification code, fail
         // before anything is sealed.
@@ -884,6 +936,21 @@ mod tests {
                 Err(PairingTransferError::Failed)
             );
         }
+    }
+
+    #[test]
+    fn debug_output_redacts_pairing_secrets() {
+        let (_hpke, recipient, _invite) = recipient_with_invite();
+        let shown = format!("{recipient:?}");
+        assert!(shown.contains("[redacted]"));
+        assert!(!shown.contains(&recipient.pairing_secret));
+        assert!(!shown.contains(&recipient.recipient_token));
+        assert!(shown.contains(&recipient.recipient_public_key));
+        let shown = format!("{:?}", transfer());
+        assert!(!shown.contains("header.payload.signature"));
+        assert!(!shown.contains(&transfer().key));
+        assert!(!shown.contains(&transfer().salt));
+        assert!(shown.contains("sync-user"));
     }
 
     #[test]

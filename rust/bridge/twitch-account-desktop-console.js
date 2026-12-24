@@ -52,7 +52,7 @@
   const redact = value => value == null ? null : value
     .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
     .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
-    .replace(/\b[\w-]*(token|password|authorization|cookie|secret|user_code|device_code|api_key|session|credential)(["' :=]+)[^\s"',}]+/gi,
+    .replace(/\b[\w-]*(token|password|authorization|cookie|secret|user_code|device_code|api_key|client[-_]?id|session|credential)(["' :=]+(?:is|was)\s+|["' :=]+)[^\s"',}]+/gi,
       '$1$2[redacted]')
   const text = selector =>
     redact(document.querySelector(selector)?.textContent.trim() || null)

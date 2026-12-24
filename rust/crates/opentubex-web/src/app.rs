@@ -70,10 +70,11 @@
 //! when the `castProtocols` setting enables a protocol; DLNA
 //! discovery and sessions use the shell's `cast_discover`,
 //! `cast_start`, and `cast_stop` commands, and Google Cast/FCast
-//! say they are unavailable in this shell. Watch also mounts the
-//! JS player bridge into `#player-bridge` (see
-//! `mount_player_bridge`); commands sent before the player attaches
-//! queue and flush in order. External media is one UI, not two:
+//! discovery runs in the picker through `remote_cast_discover`
+//! with sessions through `remote_cast_start`/`remote_cast_stop`.
+//! Watch also mounts the JS player bridge into `#player-bridge`
+//! (see `mount_player_bridge`); commands sent before the player
+//! attaches queue and flush in order. External media is one UI, not two:
 //! `ExternalMediaScreen` alone renders the route, and its
 //! `loadExternal` command is translated here to the bridge's
 //! `mountExternal` host command (embed iframe or direct stream in
@@ -2683,6 +2684,44 @@ fn cast_media_url(doc: &Value) -> Option<String> {
         })
         .unwrap_or_default();
     select_dlna_source(&formats).map(|source| source.url)
+}
+
+/// The `remote_cast_start` arguments for a chosen Google Cast
+/// or FCast receiver, mirroring the DLNA `cast_start` fields
+/// plus the protocol id the shell parses. `None` for DLNA,
+/// which keeps its own command.
+fn remote_cast_start_args(
+    protocol: &str,
+    device_id: &str,
+    media_url: &str,
+    title: &str,
+) -> Option<Value> {
+    matches!(protocol, "google" | "fcast").then(|| {
+        json!({
+            "protocol": protocol,
+            "deviceId": device_id,
+            "mediaUrl": media_url,
+            "title": title,
+        })
+    })
+}
+
+/// A remote cast reply as a result: the shell answers session
+/// failures in-band as `{error, errorCode}`, so an `Ok` reply
+/// carrying `error` is a failure with that message, never a
+/// pretend success. A start's `castId` is returned for the
+/// later status/control/stop calls; other replies return
+/// `None` here.
+fn remote_cast_reply(reply: Result<Value, String>) -> Result<Option<String>, String> {
+    let reply = reply?;
+    if let Some(error) = reply.get("error").and_then(Value::as_str) {
+        return Err(error.to_owned());
+    }
+    Ok(reply
+        .get("castId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned))
 }
 
 /// DeArrow correction and SponsorBlock segments fetched for one
@@ -9576,33 +9615,172 @@ fn render_destination(
                         };
                         let cast_states = RwSignal::new(cast_states_from_data(&snapshot));
                         let cast_error = RwSignal::new(String::new());
+                        // Session ids of running Google Cast/FCast
+                        // casts by protocol id, for their stop
+                        // command; DLNA's slot needs none.
+                        let cast_ids = RwSignal::new(Vec::<(String, String)>::new());
                         let cast_doc = page.doc.clone();
                         let cast_title = info.title.clone();
-                        // DLNA is the only protocol the Tauri shell
-                        // implements (`cast_discover`/`cast_start`/
-                        // `cast_stop`); Google Cast and FCast say so.
+                        // DLNA runs through the shell's
+                        // `cast_discover`/`cast_start`/`cast_stop`;
+                        // Google Cast and FCast discover in the
+                        // picker and run through
+                        // `remote_cast_start`/`remote_cast_stop`.
                         // Choosing the active device again stops it.
                         let on_cast_choose =
                             Callback::new(move |(protocol, value): (String, String)| {
-                                let set_dlna = |update: &dyn Fn(&mut CastProtocolState)| {
-                                    cast_states.update(|states| {
-                                        if let Some(state) = states
-                                            .iter_mut()
-                                            .find(|state| state.protocol.id() == "dlna")
-                                        {
-                                            update(state);
-                                        }
-                                    });
-                                };
+                                let set_state =
+                                    |protocol: &str, update: &dyn Fn(&mut CastProtocolState)| {
+                                        cast_states.update(|states| {
+                                            if let Some(state) = states
+                                                .iter_mut()
+                                                .find(|state| state.protocol.id() == protocol)
+                                            {
+                                                update(state);
+                                            }
+                                        });
+                                    };
+                                let active = cast_states.with_untracked(|states| {
+                                    states.iter().any(|state| {
+                                        state.protocol.id() == protocol
+                                            && state.casting
+                                            && state.options.iter().any(|option| {
+                                                option.active && option.value == value
+                                            })
+                                    })
+                                });
                                 if protocol != "dlna" {
-                                    cast_error.set(format!(
-                                        "{protocol} casting is not available in \
-                                         this shell yet."
-                                    ));
+                                    // Remote refresh is the picker's
+                                    // own discovery; it never reports
+                                    // here, and a stray one is not a
+                                    // device choice.
+                                    if value == "refresh" {
+                                        return;
+                                    }
+                                    if active {
+                                        let cast_id = cast_ids.with_untracked(|ids| {
+                                            ids.iter()
+                                                .find(|(id_protocol, _)| id_protocol == &protocol)
+                                                .map(|(_, id)| id.clone())
+                                        });
+                                        let Some(cast_id) = cast_id else {
+                                            cast_error
+                                                .set("Cast session is unavailable.".to_owned());
+                                            return;
+                                        };
+                                        set_state(&protocol, &|state| state.busy = true);
+                                        invoke_shell(
+                                            "remote_cast_stop",
+                                            json!({
+                                                "protocol": protocol.clone(),
+                                                "castId": cast_id,
+                                            }),
+                                            Box::new(move |reply| {
+                                                let stopped = remote_cast_reply(reply);
+                                                cast_states.update(|states| {
+                                                    if let Some(state) =
+                                                        states.iter_mut().find(|state| {
+                                                            state.protocol.id() == protocol
+                                                        })
+                                                    {
+                                                        state.busy = false;
+                                                        if stopped.is_ok() {
+                                                            state.casting = false;
+                                                            for option in &mut state.options {
+                                                                option.active = false;
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                                if stopped.is_ok() {
+                                                    cast_ids.update(|ids| {
+                                                        ids.retain(|(id_protocol, _)| {
+                                                            id_protocol != &protocol
+                                                        });
+                                                    });
+                                                }
+                                                cast_error.set(match stopped {
+                                                    Ok(_) => String::new(),
+                                                    Err(message) => message,
+                                                });
+                                            }),
+                                        );
+                                        return;
+                                    }
+                                    let Some(media_url) = cast_media_url(&cast_doc) else {
+                                        cast_error.set(
+                                            "No complete MP4 stream to cast for \
+                                             this video."
+                                                .to_owned(),
+                                        );
+                                        return;
+                                    };
+                                    let Some(args) = remote_cast_start_args(
+                                        &protocol,
+                                        &value,
+                                        &media_url,
+                                        &cast_title,
+                                    ) else {
+                                        cast_error.set(format!(
+                                            "{protocol} casting is not available in \
+                                             this shell yet."
+                                        ));
+                                        return;
+                                    };
+                                    set_state(&protocol, &|state| state.busy = true);
+                                    cast_error.set(String::new());
+                                    invoke_shell(
+                                        "remote_cast_start",
+                                        args,
+                                        Box::new(move |reply| {
+                                            let started =
+                                                remote_cast_reply(reply).and_then(|cast_id| {
+                                                    cast_id.ok_or_else(|| {
+                                                        "Cast session is unavailable.".to_owned()
+                                                    })
+                                                });
+                                            cast_states.update(|states| {
+                                                if let Some(state) = states
+                                                    .iter_mut()
+                                                    .find(|state| state.protocol.id() == protocol)
+                                                {
+                                                    state.busy = false;
+                                                    if started.is_ok() {
+                                                        state.casting = true;
+                                                        // The picker merges
+                                                        // its discovered rows
+                                                        // over these, keeping
+                                                        // this one active so
+                                                        // it can stop the
+                                                        // session.
+                                                        state.options = vec![CastOption {
+                                                            label: value.clone(),
+                                                            value: value.clone(),
+                                                            disabled: false,
+                                                            active: true,
+                                                            divider: false,
+                                                        }];
+                                                    }
+                                                }
+                                            });
+                                            if let Ok(cast_id) = &started {
+                                                cast_ids.update(|ids| {
+                                                    ids.retain(|(id_protocol, _)| {
+                                                        id_protocol != &protocol
+                                                    });
+                                                    ids.push((protocol.clone(), cast_id.clone()));
+                                                });
+                                            }
+                                            cast_error.set(match started {
+                                                Ok(_) => String::new(),
+                                                Err(message) => message,
+                                            });
+                                        }),
+                                    );
                                     return;
                                 }
                                 if value == "refresh" {
-                                    set_dlna(&|state| state.loading = true);
+                                    set_state("dlna", &|state| state.loading = true);
                                     cast_error.set(String::new());
                                     invoke_shell(
                                         "cast_discover",
@@ -9635,15 +9813,6 @@ fn render_destination(
                                     );
                                     return;
                                 }
-                                let active = cast_states.with_untracked(|states| {
-                                    states.iter().any(|state| {
-                                        state.protocol.id() == "dlna"
-                                            && state.casting
-                                            && state.options.iter().any(|option| {
-                                                option.active && option.value == value
-                                            })
-                                    })
-                                });
                                 if active {
                                     invoke_shell(
                                         "cast_stop",
@@ -9677,7 +9846,7 @@ fn render_destination(
                                     );
                                     return;
                                 };
-                                set_dlna(&|state| state.busy = true);
+                                set_state("dlna", &|state| state.busy = true);
                                 cast_error.set(String::new());
                                 invoke_shell(
                                     "cast_start",
@@ -13383,6 +13552,40 @@ mod tests {
             "tallest complete MP4, adaptive excluded"
         );
         assert_eq!(cast_media_url(&json!({})), None);
+
+        // Remote start carries the protocol beside the DLNA
+        // fields; DLNA itself gets no remote arguments.
+        assert_eq!(
+            remote_cast_start_args("fcast", "tv-1", "https://e.com/v.mp4", "Title"),
+            Some(json!({
+                "protocol": "fcast",
+                "deviceId": "tv-1",
+                "mediaUrl": "https://e.com/v.mp4",
+                "title": "Title",
+            }))
+        );
+        assert_eq!(
+            remote_cast_start_args("dlna", "tv-1", "https://e.com/v.mp4", "Title"),
+            None
+        );
+        // In-band session errors are failures, a start reply
+        // yields its cast id, and a stop reply yields none.
+        assert_eq!(
+            remote_cast_reply(Ok(json!({"castId": "cast-1", "deviceName": "TV"}))),
+            Ok(Some("cast-1".to_owned()))
+        );
+        assert_eq!(remote_cast_reply(Ok(json!({"connected": false}))), Ok(None));
+        assert_eq!(
+            remote_cast_reply(Ok(json!({
+                "error": "Another window is already casting",
+                "errorCode": "CAST_BUSY",
+            }))),
+            Err("Another window is already casting".to_owned())
+        );
+        assert_eq!(
+            remote_cast_reply(Err("unknown window".to_owned())),
+            Err("unknown window".to_owned())
+        );
     }
 
     #[test]

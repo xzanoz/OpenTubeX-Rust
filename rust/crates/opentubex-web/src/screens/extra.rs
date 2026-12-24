@@ -3319,9 +3319,10 @@ pub fn Downloads(
 // protocols' device lists, derives option and error states, turns
 // a chosen control into the command the shell sends, and runs
 // Google Cast/FCast discovery itself through the shell's
-// `remote_cast_discover` command (disabled, with a note, on the
-// plain web build). Discovery only lists receivers; no Google
-// Cast/FCast session starts here.
+// `remote_cast_discover` command (unavailable, with a note, on
+// the plain web build); choosing a listed receiver reports it
+// to the caller, whose `remote_cast_start`/`remote_cast_stop`
+// commands run that session like DLNA's.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastProtocol {
@@ -4166,9 +4167,9 @@ pub fn cast_picker_status(
 /// and accepting a refresh (`cast_can_refresh`). DLNA discovery
 /// is the caller's (`cast_discover`, with `cast_start`/
 /// `cast_stop` for its session); Google Cast and FCast discovery
-/// runs here through `remote_cast_discover`, because the caller
-/// has no start command for them yet and would only answer a
-/// refresh choice with "not available".
+/// runs here through `remote_cast_discover`, and choosing a
+/// listed receiver goes back to the caller for its
+/// `remote_cast_start`/`remote_cast_stop` session.
 pub fn cast_picker_refresh_targets(states: &[CastProtocolState]) -> Vec<CastProtocol> {
     cast_refresh_targets(states)
         .into_iter()
@@ -4180,18 +4181,6 @@ pub fn cast_picker_refresh_targets(states: &[CastProtocolState]) -> Vec<CastProt
                     cast_can_refresh(*protocol, state.loading, state.casting, false)
                 })
         })
-        .collect()
-}
-
-/// Enabled protocols the shell can only discover, not cast to
-/// yet: their receivers list here, disabled, and the picker
-/// says casting to them is not available instead of implying a
-/// click would start a session.
-pub fn cast_picker_discovery_only_protocols(states: &[CastProtocolState]) -> Vec<CastProtocol> {
-    states
-        .iter()
-        .map(|state| state.protocol)
-        .filter(|protocol| *protocol != CastProtocol::Dlna)
         .collect()
 }
 
@@ -4212,9 +4201,9 @@ pub fn cast_discovery_command(protocol: CastProtocol) -> Option<(&'static str, V
 /// Device options from a `remote_cast_discover` reply
 /// (`[{id, name}]`, sorted by name in the shell): rows without
 /// an id are dropped, a missing name falls back to the id, and
-/// duplicate ids collapse to the first. Every row is disabled:
-/// discovery lists receivers, but no start command exists for
-/// these protocols yet, so a row must not look choosable.
+/// duplicate ids collapse to the first. Rows are choosable:
+/// the caller starts (or stops) the session for the chosen
+/// receiver through the shell's remote cast commands.
 pub fn cast_discovery_options(reply: &Value) -> Vec<CastOption> {
     let mut seen = HashSet::new();
     reply
@@ -4235,7 +4224,7 @@ pub fn cast_discovery_options(reply: &Value) -> Vec<CastOption> {
                     Some(CastOption {
                         label: name.to_owned(),
                         value: id.to_owned(),
-                        disabled: true,
+                        disabled: false,
                         active: false,
                         divider: false,
                     })
@@ -4248,8 +4237,11 @@ pub fn cast_discovery_options(reply: &Value) -> Vec<CastOption> {
 /// Picker states with this screen's own discovery rounds folded
 /// in: a remote protocol's loading flag and listed receivers
 /// replace the caller's (which never discovers those), while
-/// its busy/casting flags stay the caller's. Protocols the
-/// caller did not enable never appear.
+/// its busy/casting flags stay the caller's. The caller's
+/// active receiver stays active in the merged list (and is
+/// kept even if a later round no longer lists it), so its row
+/// remains the way to stop that session. Protocols the caller
+/// did not enable never appear.
 pub fn cast_picker_states(
     states: &[CastProtocolState],
     discovered: &[CastProtocolState],
@@ -4264,6 +4256,16 @@ pub fn cast_picker_states(
             {
                 merged.loading = found.loading;
                 merged.options = found.options.clone();
+                for active in state.options.iter().filter(|option| option.active) {
+                    match merged
+                        .options
+                        .iter_mut()
+                        .find(|option| option.value == active.value)
+                    {
+                        Some(option) => option.active = true,
+                        None => merged.options.push(active.clone()),
+                    }
+                }
             }
             merged
         })
@@ -4282,12 +4284,12 @@ pub fn cast_picker_icon_path(action: &str) -> Option<&'static str> {
 
 /// Cast device picker: every enabled protocol's rows in one list,
 /// a refresh choice, and the last error when the shell reports one.
-/// Choosing a DLNA row (or refreshing it) reports
+/// Choosing a row (or refreshing DLNA) reports
 /// `(protocol id, value)` to the caller, whose shell commands
-/// run that session. Google Cast and FCast refresh here through
-/// `remote_cast_discover` and list what answered, disabled:
-/// discovery only, casting to them is not available in this
-/// shell yet and the picker says so. The plain web build says
+/// run that session; choosing the active row again stops it.
+/// Google Cast and FCast refresh here through
+/// `remote_cast_discover` and list what answered as choosable
+/// rows. The plain web build says
 /// casting is unavailable up front instead of failing on click,
 /// a running search and a starting session say so, an error
 /// offers retry through the same refresh path, and an
@@ -4409,7 +4411,6 @@ pub fn CastMenu(
                 let rows = cast_device_rows(&combined);
                 let refreshing = combined.iter().any(|state| state.loading);
                 let starting = combined.iter().any(|state| state.busy);
-                let discovery_only = cast_picker_discovery_only_protocols(&combined);
                 let retry = status == CastPickerStatus::Error && can_refresh;
                 if status == CastPickerStatus::Unavailable {
                     view! {
@@ -4426,22 +4427,6 @@ pub fn CastMenu(
                 } else {
                     view! {
                         <div>
-                            {discovery_only
-                                .into_iter()
-                                .map(|protocol| {
-                                    view! {
-                                        <p role="status">
-                                            {tr_format(
-                                                "Video.Player.Cast Discovery Only",
-                                                "{protocol} devices can be listed \
-                                                 here, but casting to them is not \
-                                                 available in this shell yet.",
-                                                &[("protocol", protocol.name())],
-                                            )}
-                                        </p>
-                                    }
-                                })
-                                .collect_view()}
                             {(status == CastPickerStatus::Loading)
                                 .then(|| {
                                     view! {
@@ -8851,8 +8836,7 @@ mod tests {
         );
         // Every enabled protocol refreshes now: DLNA through the
         // caller, Google Cast/FCast through `remote_cast_discover`
-        // here. The remote two are discovery-only, never
-        // presented as castable.
+        // here, and their listed receivers are choosable.
         assert_eq!(
             cast_picker_refresh_targets(&idle),
             [
@@ -8860,10 +8844,6 @@ mod tests {
                 CastProtocol::Fcast,
                 CastProtocol::Dlna
             ]
-        );
-        assert_eq!(
-            cast_picker_discovery_only_protocols(&idle),
-            [CastProtocol::Google, CastProtocol::Fcast]
         );
         assert_eq!(
             cast_picker_refresh_targets(&idle[..1]),
@@ -8890,7 +8870,7 @@ mod tests {
             Some(("remote_cast_discover", json!({ "protocol": "fcast" })))
         );
         assert_eq!(cast_discovery_command(CastProtocol::Dlna), None);
-        // Discovery replies list disabled rows: id-less and
+        // Discovery replies list choosable rows: id-less and
         // duplicate rows drop, a missing name falls back to the
         // id, and an empty reply is an empty list.
         let found = cast_discovery_options(&json!([
@@ -8903,7 +8883,9 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].label, "Bedroom");
         assert_eq!(found[1].label, "receiver-2");
-        assert!(found.iter().all(|option| option.disabled && !option.active));
+        assert!(found
+            .iter()
+            .all(|option| !option.disabled && !option.active));
         assert!(cast_discovery_options(&json!([])).is_empty());
         assert!(cast_discovery_options(&json!({})).is_empty());
         // A discovery round folds into its protocol's state
@@ -8913,7 +8895,7 @@ mod tests {
             &idle,
             &[
                 state(CastProtocol::Fcast, true, true, found.clone()),
-                state(CastProtocol::Google, false, false, found),
+                state(CastProtocol::Google, false, false, found.clone()),
             ],
         );
         assert!(!merged[0].loading && merged[0].options.len() == 2);
@@ -8928,6 +8910,33 @@ mod tests {
             &[state(CastProtocol::Fcast, false, false, Vec::new())],
         );
         assert_eq!(google_only.len(), 1);
+        // The caller's active receiver survives the merge, so
+        // its row stays clickable to stop the session, even
+        // when a later round no longer lists it.
+        let casting_google = vec![CastProtocolState {
+            casting: true,
+            options: vec![CastOption {
+                label: "Bedroom".to_owned(),
+                value: "receiver-1".to_owned(),
+                active: true,
+                ..Default::default()
+            }],
+            ..state(CastProtocol::Google, false, false, Vec::new())
+        }];
+        let merged = cast_picker_states(
+            &casting_google,
+            &[state(CastProtocol::Google, false, false, found.clone())],
+        );
+        assert!(merged[0].casting);
+        assert_eq!(merged[0].options.len(), 2);
+        assert!(merged[0].options[0].active && !merged[0].options[0].disabled);
+        assert!(!merged[0].options[1].active);
+        let merged = cast_picker_states(
+            &casting_google,
+            &[state(CastProtocol::Google, false, false, Vec::new())],
+        );
+        assert_eq!(merged[0].options.len(), 1);
+        assert!(merged[0].options[0].active);
         // A starting session locks its own device rows.
         let starting = vec![state(CastProtocol::Dlna, false, true, device)];
         assert!(cast_device_rows(&starting)[0].disabled);

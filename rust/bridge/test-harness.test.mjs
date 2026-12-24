@@ -85,4 +85,15 @@ test('no false pass: secure context, clean downgrade, dist stamp', () => {
   assert.match(html, /video\.currentTime > 0\.5 && !video\.paused/)
   // Screenshots must be unzoomed and full width.
   assert.match(html, /zoomed or cropped snapshot/)
+  // responseStatus is not Baseline: without the property the
+  // observer notes nothing, so clean must not be earnable there.
+  assert.match(html,
+    /'responseStatus' in PerformanceResourceTiming\.prototype/)
+  // No /favicon.ico request whose 404 would poison clean-load.
+  assert.match(html, /<link rel="icon" href="data:,">/)
+  // Verdict is computed after the clean downgrade, never before:
+  // automated-observed must not sit beside a clean FAIL.
+  assert.ok(html.indexOf('gate.loadProblems.length &&') <
+    html.indexOf('gate.verdict ='),
+  'verdict computed after clean downgrade')
 })

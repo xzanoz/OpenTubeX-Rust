@@ -6,9 +6,9 @@ be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
 first ported module; the application still runs the existing JavaScript/Vue
 code unchanged.
 
-## Status snapshot (2026-12-24, HEAD `c5d898f`)
+## Status snapshot (2026-12-24, HEAD `4fa19d7`)
 
-This is a phase report, not "full Rust done". As of HEAD `c5d898f`
+This is a phase report, not "full Rust done". As of HEAD `4fa19d7`
 (2026-12-24): logic and wiring keep moving, but no P0 below is closed.
 SABR decode is proven only as a short headless-Chromium run
 (`currentTime` 2.398 s, `playbackProven: true`,
@@ -101,17 +101,33 @@ not exist yet, so the app still reports pairing unavailable,
 and custom theme tokens beyond background and accent (text,
 surfaces, border, error, shadow) apply when present and
 valid, with missing or broken fields keeping the built-in
-palette value. The cast picker now invokes the shell
+palette value. At `4fa19d7` the cast picker invokes the shell
 `remote_cast_discover` command for Google Cast and FCast
-discovery only: receivers are listed disabled with an honest
-note that casting to them is not available in this shell yet,
-only DLNA discovery and sessions go through the shell
-(`cast_discover`/`cast_start`/`cast_stop`), and no remote
-start/control/stop commands exist yet. P0 proof paths were
-hardened further in code and harness only. No live
-downloads, Twitch account, pairing, theme, or cast run is
-recorded, watching still needs no account, and no P0 status
-rises. The build workflow's
+discovery and start/stop: receivers are choosable,
+remote start/status/control/stop commands exist in shell
+(UI start/stop toggle), DLNA keeps its own commands, and
+no physical receiver run is recorded yet; the shell discovery
+boundary caps and cleans LAN answers (at most 64 receivers,
+deduplicated, bounded control-free fields, usable unicast
+address and port), runs one browse per protocol under a
+caller deadline, and returns fixed error categories without
+OS detail. The bridge PO-token mint now retries a fresh
+BotGuard run, up to 3 attempts in total, when a token is
+long (over 120 characters, the untrusted-attestation shape),
+discarding that minter and keeping the long token if a retry
+fails; the net SABR UMP metadata budget now also charges
+MEDIA parts that contribute nothing to the selected segment
+and MEDIA_END markers; the gate harness exposes
+`window.__bridgeGate` only as a getter returning a fresh
+copy, with `passed` still non-writable `false`; and the
+build workflow decodes the Android nightly keystore under a
+restrictive umask with cleanup on failure, unsets the encoded
+key before signing, and fails before publishing unless the
+release assets hold 10 APKs and 1 unsigned iOS IPA. All of
+that is code, harness, and CI configuration only. No live
+downloads, Twitch account, pairing, theme, cast, mint, or
+SABR run is recorded, watching still needs no account, and
+no P0 status rises. The build workflow's
 artifact uploads now set `if-no-files-found: error`, so a
 missing artifact fails that upload step instead of passing
 silently; that is CI configuration, not a green run. Test
@@ -224,7 +240,7 @@ is the existing Swift workflow, not a Rust tvOS build.
   disruptive bugs and proven faster. The real-phone browser gate has
   not passed.
 
-### Platform parity (honest status, 2026-12-24, HEAD `c5d898f`)
+### Platform parity (honest status, 2026-12-24, HEAD `4fa19d7`)
 
 | Platform | Proven so far | Not yet proven / not done |
 | --- | --- | --- |
@@ -236,7 +252,7 @@ is the existing Swift workflow, not a Rust tvOS build.
 
 ### Remaining gates
 
-Open P0s at HEAD `c5d898f`, in impact order; none is closed:
+Open P0s at HEAD `4fa19d7`, in impact order; none is closed:
 
 External trending live check (once, anonymous, 24 Dec 2026,
 `rust/bridge/external-trending-live.mjs`): Odysee, Dailymotion,
@@ -275,7 +291,13 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    a fixed-code failure notice with bounded retry instead of
    failing silently. Mint validation was hardened at `908110d`
    and mint input caps (video-id, generate payload, token size)
-   landed at `00a70cd`; that is code, not a live mint.
+   landed at `00a70cd`; that is code, not a live mint. At
+   `4fa19d7` the bridge mint retries a fresh BotGuard run, up
+   to 3 attempts in total, when a token is long (over 120
+   characters, the untrusted-attestation shape), discarding
+   that minter and keeping the long token if a retry fails;
+   still code only, no live packaged mint, so this P0 stays
+   open.
 2. **YouTube/SABR playback end to end:** SABR segments, UMP, and
    timeline guards are wired, `LOGIN_REQUIRED` answers are
    classified (bot attestation, age, sign-in) with bounded retry
@@ -293,7 +315,12 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    unit-tested, no live stream played). A SABR 60-second harness
    landed at `908110d` and its played-time verdict plus the net
    UMP session-metadata budget were hardened at `00a70cd`; a
-   harness verdict is not a 60-second attested session. The earlier
+   harness verdict is not a 60-second attested session. At
+   `4fa19d7` the net UMP metadata budget also charges MEDIA
+   parts that contribute nothing to the selected segment and
+   MEDIA_END markers, so stray tiny frames cannot loop
+   unbounded inside the media cap; that is parser hardening,
+   not playback evidence. The earlier
    jsdom run appended 7 real segments (532,943 bytes) into a labeled
    MSE stub that decodes nothing; the Chromium run supersedes it as
    decode evidence, within the limits above.
@@ -304,7 +331,10 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    non-SABR source) and, separately on a shell/host surface, the
    60-second real SABR watch (plain web has no UMP hook, so that
    item cannot be run in a phone browser). The phone gate was
-   hardened at `908110d`, harness only. `passed` stays `false`,
+   hardened at `908110d`, harness only, and at `4fa19d7` the
+   harness exposes `window.__bridgeGate` only as a getter
+   returning a fresh copy, so console edits cannot flip the
+   copied output. `passed` stays `false`,
    and yt.nazuaf.com has not been redirected.
 4. **Mobile and tvOS installable:** CI artifacts only, now built
    from the committed `rust/shell/gen/android` project (iOS still
@@ -313,7 +343,13 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    not committing it, and macOS/iOS jobs queue FIFO instead of being
    dropped); emulator CI landed at `908110d` (Android emulator
    and iOS simulator smoke scripts), but no emulator or device
-   install is recorded, and tvOS has no Tauri target.
+   install is recorded, and tvOS has no Tauri target. At
+   `4fa19d7` the build workflow hardened the Android nightly
+   keystore handling (restrictive-umask decode, cleanup on
+   failure, encoded key unset before signing) and fails
+   before publishing unless the release assets hold 10 APKs
+   and 1 unsigned iOS IPA; CI configuration only, not a
+   device run.
 5. **External platforms and Twitch rendered:** routes, screens, and
    the Twitch model are wired (including Rumble session cookies,
    Rumble/Odysee/Twitch external paths, the anonymous live Twitch chat

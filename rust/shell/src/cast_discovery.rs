@@ -1,26 +1,32 @@
-//! Shell command discovering Google Cast and FCast receivers for
-//! the web cast picker: the caller half of
-//! `native_media::discover_cast_devices` and
-//! `PresentationHost::register_devices`, which until now had no
-//! Tauri command, so the picker named both protocols unavailable
-//! in this shell (`cast_picker_unavailable_protocols` in
-//! `rust/crates/opentubex-web/src/screens/extra.rs`) and only DLNA
-//! refreshed, through `cast_discover` in `lib.rs`.
+//! Shell commands discovering Google Cast and FCast receivers
+//! for the web cast picker and running their sessions: the
+//! caller half of `native_media::discover_cast_devices` and
+//! `PresentationHost`, which had no Tauri command while the
+//! picker could only list both protocols beside DLNA's
+//! `cast_discover` session in `lib.rs`.
 //!
-//! Caller boundary: the coordinator registers
-//! `mod cast_discovery;` and adds
-//! `cast_discovery::remote_cast_discover` to `generate_handler!`
-//! in `lib.rs`. No state needs managing: the one
-//! `PresentationHost` lives in this module, so the devices a
-//! discovery round remembers are the ones a later start command
-//! in this module presents to, as the Electron managers keep
-//! theirs. The picker then invokes `remote_cast_discover` with
-//! `{ protocol }` (`google` or `fcast`, its `CastProtocol::id`
-//! values, the same strings Electron's `CAST_DISCOVER` takes)
-//! and reads the reply with the parser it already uses for
-//! DLNA: `[{id, name}]`, empty when nothing answered. A failed
+//! Caller boundary: `lib.rs` registers this module and its
+//! five commands in `generate_handler!`. No state needs
+//! managing: the one `PresentationHost` lives in this module,
+//! so the devices a discovery round remembers are the ones
+//! `remote_cast_start` presents to, as the Electron managers
+//! keep theirs. The
+//! picker invokes `remote_cast_discover` with `{ protocol }`
+//! (`google` or `fcast`, its `CastProtocol::id` values, the
+//! same strings Electron's `CAST_DISCOVER` takes) and reads
+//! the reply with the parser it already uses for DLNA:
+//! `[{id, name}]`, empty when nothing answered. A failed
 //! browse is an error string, like `cast_discover`, never an
 //! empty list dressed up as "no devices found".
+//! `remote_cast_start` takes `{ protocol, deviceId, mediaUrl,
+//! title }` (the DLNA `cast_start` fields plus the protocol)
+//! and answers the host's `{castId, deviceName, status}` or
+//! `{error, errorCode}` shape; `remote_cast_status`,
+//! `remote_cast_control`, and `remote_cast_stop` take
+//! `{ protocol, castId }` (control adds `{ action, value }`)
+//! and answer the host's media-state or error shape. A
+//! session belongs to the window that started it, so another
+//! window's status/control/stop sees it as disconnected.
 //!
 //! Only shell windows may ask (`main` / `window-<n>`, checked
 //! like the `po_token` commands), so the isolated mint window
@@ -28,9 +34,10 @@
 //! `native_media`; it runs off the main thread and the host
 //! lock is taken only to remember the result, so a three-second
 //! browse blocks neither the other protocol nor a session
-//! status call. Nothing here starts a session: discovery only
-//! lists receivers, and the picker stays honest about that
-//! until start/control/stop commands land beside this one.
+//! status call. Session calls hold the host lock for their
+//! (bounded, socket-timed-out) duration on a blocking thread:
+//! a second start then waits and gets the host's busy answer
+//! instead of racing the first.
 //!
 //! The LAN answers are untrusted input, so this boundary caps
 //! and cleans them before they are remembered or returned:
@@ -47,6 +54,8 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
+
+use opentubex_core::chromecast_session::{CastControlValue, CastSource, CastStartRequest};
 
 use crate::native_media::{discover_cast_devices, CastDevice, CastKind, PresentationHost};
 
@@ -261,6 +270,190 @@ pub async fn remote_cast_discover(
     .map_err(|_| "cast discovery failed".to_string())?
 }
 
+/// Longest accepted media URL. The host accepts far longer
+/// inline manifests, but this command only ever carries the
+/// progressive MP4 URL the picker selected.
+const MAX_MEDIA_URL_CHARS: usize = 16_384;
+
+/// The session owner a window label maps to: `main` is 0 and
+/// `window-<n>` is `n + 1`, so no two shell windows share an
+/// owner and one window cannot stop another's session.
+fn owner_id(label: &str) -> Option<u64> {
+    if label == "main" {
+        return Some(0);
+    }
+    label
+        .strip_prefix("window-")
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse::<u64>().ok())
+        .and_then(|n| n.checked_add(1))
+}
+
+/// The protocol a session command may run. DLNA keeps its own
+/// commands and session slot, refused by name like discovery.
+fn parse_session_protocol(protocol: &str) -> Result<CastKind, String> {
+    if protocol == "dlna" {
+        return Err("DLNA casting uses cast_start and cast_stop".to_string());
+    }
+    parse_protocol(protocol)
+}
+
+/// The start request the picker fields build: the progressive
+/// MP4 it selected, from the beginning, playing at normal
+/// rate, no captions (the host refuses those anyway). Fields
+/// are bounded here so a renderer cannot hand the host an
+/// unbounded string; the host still validates the device,
+/// source, and title itself. Errors never echo the input.
+fn start_request(
+    device_id: String,
+    media_url: String,
+    title: String,
+) -> Result<CastStartRequest, String> {
+    if !clean_field(&device_id)
+        || media_url.chars().count() > MAX_MEDIA_URL_CHARS
+        || media_url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        || title.chars().count() > 500
+        || title.chars().any(char::is_control)
+    {
+        return Err("invalid cast start request".to_string());
+    }
+    Ok(CastStartRequest {
+        device_id: Some(device_id),
+        source: Some(CastSource {
+            content_type: "video/mp4".to_string(),
+            url: Some(media_url),
+        }),
+        title: Some(title),
+        start_seconds: 0.0,
+        paused: Some(false),
+        playback_rate: 1.0,
+        captions: None,
+        caption_index: None,
+        is_live: false,
+    })
+}
+
+/// A control value from the renderer: a finite number, a
+/// boolean, or nothing. Anything else is refused here instead
+/// of reaching the host as a made-up default.
+fn control_value(value: Option<Value>) -> Result<CastControlValue, String> {
+    match value {
+        None | Some(Value::Null) => Ok(CastControlValue::None),
+        Some(Value::Bool(muted)) => Ok(CastControlValue::Bool(muted)),
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .map(CastControlValue::Number)
+            .ok_or_else(|| "invalid cast control value".to_string()),
+        Some(_) => Err("invalid cast control value".to_string()),
+    }
+}
+
+/// A cast id as the host issued it: bounded and control-free,
+/// like the device fields discovery remembers.
+fn clean_cast_id(cast_id: &str) -> Result<(), String> {
+    if clean_field(cast_id) {
+        Ok(())
+    } else {
+        Err("invalid cast id".to_string())
+    }
+}
+
+/// Runs one session call against the one host. The lock is
+/// held for the call, so session calls serialize instead of
+/// racing the host's per-protocol slot.
+fn with_host<T>(call: impl FnOnce(&mut PresentationHost) -> T) -> Result<T, String> {
+    let mut host = host()
+        .lock()
+        .map_err(|_| "cast session is unavailable".to_string())?;
+    Ok(call(&mut host))
+}
+
+/// Starts casting `media_url` to a receiver `remote_cast_discover`
+/// remembered for `protocol` (`google`/`fcast`). Answers
+/// `{castId, deviceName, status}`, or the host's
+/// `{error, errorCode}` when the device is unknown, the
+/// protocol is already casting, or the receiver refuses.
+#[tauri::command]
+pub async fn remote_cast_start(
+    window: tauri::WebviewWindow,
+    protocol: String,
+    device_id: String,
+    media_url: String,
+    title: String,
+) -> Result<Value, String> {
+    let owner = owner_id(window.label()).ok_or_else(|| "unknown window".to_string())?;
+    let kind = parse_session_protocol(&protocol)?;
+    let request = start_request(device_id, media_url, title)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        with_host(|host| host.start(owner, kind, &request, &mut |_| {}))
+    })
+    .await
+    .map_err(|_| "cast start failed".to_string())?
+}
+
+/// The media state of this window's `protocol` session, or
+/// `{connected: false}` when it has none under `cast_id`.
+#[tauri::command]
+pub async fn remote_cast_status(
+    window: tauri::WebviewWindow,
+    protocol: String,
+    cast_id: String,
+) -> Result<Value, String> {
+    let owner = owner_id(window.label()).ok_or_else(|| "unknown window".to_string())?;
+    let kind = parse_session_protocol(&protocol)?;
+    clean_cast_id(&cast_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        with_host(|host| host.status(owner, kind, &cast_id))
+    })
+    .await
+    .map_err(|_| "cast status failed".to_string())?
+}
+
+/// One control (`play`, `pause`, `seek`, `volume`, `mute`,
+/// `caption`) on this window's `protocol` session, answering
+/// the media state or the host's `{error, errorCode}`.
+#[tauri::command]
+pub async fn remote_cast_control(
+    window: tauri::WebviewWindow,
+    protocol: String,
+    cast_id: String,
+    action: String,
+    value: Option<Value>,
+) -> Result<Value, String> {
+    let owner = owner_id(window.label()).ok_or_else(|| "unknown window".to_string())?;
+    let kind = parse_session_protocol(&protocol)?;
+    clean_cast_id(&cast_id)?;
+    if action.len() > 16 {
+        return Err("invalid cast control".to_string());
+    }
+    let value = control_value(value)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        with_host(|host| host.control(owner, kind, &cast_id, &action, value))
+    })
+    .await
+    .map_err(|_| "cast control failed".to_string())?
+}
+
+/// Stops this window's `protocol` session and its media proxy,
+/// answering the last media state with `connected: false`;
+/// no such session answers `{connected: false}` as-is.
+#[tauri::command]
+pub async fn remote_cast_stop(
+    window: tauri::WebviewWindow,
+    protocol: String,
+    cast_id: String,
+) -> Result<Value, String> {
+    let owner = owner_id(window.label()).ok_or_else(|| "unknown window".to_string())?;
+    let kind = parse_session_protocol(&protocol)?;
+    clean_cast_id(&cast_id)?;
+    tauri::async_runtime::spawn_blocking(move || with_host(|host| host.stop(owner, kind, &cast_id)))
+        .await
+        .map_err(|_| "cast stop failed".to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,5 +647,130 @@ mod tests {
         })
         .unwrap();
         assert_eq!(reply, json!([{"id": "receiver-9", "name": "Living room"}]));
+    }
+    #[test]
+    fn session_owners_are_per_window() {
+        assert_eq!(owner_id("main"), Some(0));
+        assert_eq!(owner_id("window-0"), Some(1));
+        assert_eq!(owner_id("window-2"), Some(3));
+        // The mint window and junk labels own nothing.
+        for label in ["po-token", "window-", "window-x", ""] {
+            assert_eq!(owner_id(label), None, "{label}");
+        }
+        // DLNA sessions keep their own commands, by name.
+        assert_eq!(
+            parse_session_protocol("dlna").unwrap_err(),
+            "DLNA casting uses cast_start and cast_stop"
+        );
+        assert_eq!(
+            parse_session_protocol("google").unwrap(),
+            CastKind::Chromecast
+        );
+        assert_eq!(parse_session_protocol("fcast").unwrap(), CastKind::Fcast);
+    }
+
+    #[test]
+    fn start_request_bounds_its_fields() {
+        let request = start_request(
+            "receiver-1".to_string(),
+            "https://example.com/video.mp4".to_string(),
+            "Title".to_string(),
+        )
+        .unwrap();
+        assert_eq!(request.device_id.as_deref(), Some("receiver-1"));
+        let source = request.source.unwrap();
+        assert_eq!(source.content_type, "video/mp4");
+        assert_eq!(source.url.as_deref(), Some("https://example.com/video.mp4"));
+        assert_eq!(request.paused, Some(false));
+        // Oversized or control-bearing fields refuse without
+        // echoing them; the host validates the rest itself.
+        for (device, url, title) in [
+            (
+                "".to_string(),
+                "https://e.com/v.mp4".to_string(),
+                "T".to_string(),
+            ),
+            (
+                "r".to_string(),
+                "https://e.com/a b.mp4".to_string(),
+                "T".to_string(),
+            ),
+            (
+                "r".to_string(),
+                format!("https://e.com/{}", "x".repeat(MAX_MEDIA_URL_CHARS)),
+                "T".to_string(),
+            ),
+            (
+                "r".to_string(),
+                "https://e.com/v.mp4".to_string(),
+                "x".repeat(501),
+            ),
+            (
+                "r".to_string(),
+                "https://e.com/v.mp4".to_string(),
+                "bad\ntitle".to_string(),
+            ),
+        ] {
+            assert_eq!(
+                start_request(device, url, title).unwrap_err(),
+                "invalid cast start request"
+            );
+        }
+    }
+
+    #[test]
+    fn control_values_and_cast_ids_are_checked() {
+        assert_eq!(control_value(None).unwrap(), CastControlValue::None);
+        assert_eq!(
+            control_value(Some(json!(null))).unwrap(),
+            CastControlValue::None
+        );
+        assert_eq!(
+            control_value(Some(json!(true))).unwrap(),
+            CastControlValue::Bool(true)
+        );
+        assert_eq!(
+            control_value(Some(json!(0.5))).unwrap(),
+            CastControlValue::Number(0.5)
+        );
+        for value in [json!("play"), json!([1]), json!({"level": 1})] {
+            assert_eq!(
+                control_value(Some(value)).unwrap_err(),
+                "invalid cast control value"
+            );
+        }
+        assert!(clean_cast_id("cast-1").is_ok());
+        assert!(clean_cast_id("").is_err());
+        assert!(clean_cast_id("bad\nid").is_err());
+    }
+
+    #[test]
+    fn unknown_sessions_answer_disconnected_not_success() {
+        // No session was started under this id, so status and
+        // stop say disconnected and control says unavailable,
+        // for both protocols, without touching the network.
+        for kind in [CastKind::Chromecast, CastKind::Fcast] {
+            let status = with_host(|host| host.status(0, kind, "no-such-cast")).unwrap();
+            assert_eq!(status, json!({"connected": false}));
+            let stopped = with_host(|host| host.stop(0, kind, "no-such-cast")).unwrap();
+            assert_eq!(stopped, json!({"connected": false}));
+            let control = with_host(|host| {
+                host.control(0, kind, "no-such-cast", "play", CastControlValue::None)
+            })
+            .unwrap();
+            assert_eq!(control["errorCode"], "CAST_DISCONNECTED");
+        }
+        // An undiscovered device is the host's invalid-request
+        // shape, never a pretend start.
+        let request = start_request(
+            "no-such-receiver".to_string(),
+            "https://example.com/video.mp4".to_string(),
+            "Title".to_string(),
+        )
+        .unwrap();
+        let started =
+            with_host(|host| host.start(0, CastKind::Fcast, &request, &mut |_| {})).unwrap();
+        assert_eq!(started["errorCode"], "CAST_INVALID_REQUEST");
+        assert!(started.get("castId").is_none());
     }
 }

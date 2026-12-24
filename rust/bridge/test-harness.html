@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- No /favicon.ico request: its 404 would poison clean-load. -->
+<link rel="icon" href="data:,">
 <title>OpenTubeX browser gate: phone viewport, dist fetch, locale, public Shaka stream, SABR mock, extractor</title>
 <style>
   * { box-sizing: border-box; }
@@ -530,12 +532,6 @@ function publishGate () {
         'desktop script'
     }
   }
-  const automated = CHECK_IDS.filter(id => !MANUAL_IDS.includes(id))
-  gate.verdict = CHECK_IDS.some(id => gate.checks[id].status === 'fail')
-    ? 'blocked-manual-pending'
-    : automated.every(id => gate.checks[id].status === 'pass')
-      ? 'automated-observed-manual-pending'
-      : 'manual-pending'
   // Bind the evidence to the browser that produced it: without the
   // user agent and secure-context flag a copied JSON from an
   // emulated desktop viewport or an insecure LAN origin reads the
@@ -559,6 +555,15 @@ function publishGate () {
     el.textContent = gate.checks.clean.detail
     el.className = 'fail'
   }
+  // Verdict last, after the clean downgrade above: computing it
+  // earlier left automated-observed beside a clean FAIL in the
+  // same copied JSON.
+  const automated = CHECK_IDS.filter(id => !MANUAL_IDS.includes(id))
+  gate.verdict = CHECK_IDS.some(id => gate.checks[id].status === 'fail')
+    ? 'blocked-manual-pending'
+    : automated.every(id => gate.checks[id].status === 'pass')
+      ? 'automated-observed-manual-pending'
+      : 'manual-pending'
   gate.updatedAt = new Date().toISOString()
   gate.viewport = {
     innerWidth, innerHeight, devicePixelRatio,
@@ -619,6 +624,13 @@ addEventListener('error', event => {
 }, true)
 let resourceObserverOk = false
 try {
+  // responseStatus is not Baseline: where the property does not
+  // exist every entry reads undefined, no 4xx/5xx is ever noted,
+  // and an empty problem list would earn a clean pass that watched
+  // nothing. Only a browser that exposes it can earn that pass.
+  if (!('responseStatus' in PerformanceResourceTiming.prototype)) {
+    throw new Error('PerformanceResourceTiming.responseStatus unsupported')
+  }
   new PerformanceObserver(list => {
     for (const entry of list.getEntries()) {
       if (entry.responseStatus >= 400 &&

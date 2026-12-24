@@ -1592,8 +1592,10 @@ test('SABR live manifest: head, window, continuation, retime, stop', async () =>
 // decoding, or playback is proven.
 // Offline UMP hardening, mirroring the net parser: wrapped proto
 // ints do not alias wanted values, server error text is reduced
-// to an identifier, metadata/empty frames charge a budget, and a
-// live head with a negative or inverted window is not trusted.
+// to an identifier, metadata and non-contributing MEDIA frames
+// charge a budget, bytes after MEDIA_END stay out of the finished
+// segment, and a live head with a negative or inverted window is
+// not trusted.
 test('SABR UMP parser: wrapped ints, error kind, budgets, head shape', () => {
   const headerWithItag = itag => {
     const formatId = []
@@ -1639,13 +1641,23 @@ test('SABR UMP parser: wrapped ints, error kind, budgets, head shape', () => {
   assert.deepEqual(errorWithKind('bad kind! '.repeat(20)),
     { type: 'unknown', code: 7 })
 
-  for (const part of [umpPart(43, []), umpPart(21, [1])]) {
+  // Redirects, empty MEDIA frames, and data-bearing MEDIA frames
+  // for no selected header all charge the same budget: none of
+  // them contributes segment bytes the media cap could bound.
+  for (const part of [umpPart(43, []), umpPart(21, [1]),
+    umpPart(21, [99, 120])]) {
     const body = []
     for (let i = 0; i <= 4096; i++) body.push(...part)
     assert.throws(() => parseSabrUmpResponse(new Uint8Array(body)),
       error => error.code === 'player/operation-failed' &&
         error.message.includes('too many metadata parts'))
   }
+
+  // MEDIA after MEDIA_END does not join the finished segment.
+  const finished = parseSabrUmpResponse(new Uint8Array(
+    [...headerWithItag(248), ...umpPart(21, [1, 99, 98])])).segments[0]
+  assert.equal(finished.byteLength, 3)
+  assert.deepEqual([...new Uint8Array(finished.data)], [1, 2, 3])
 
   assert.equal(
     parseSabrLiveHead({ headSequenceNumber: 100, headTimeMs: -1 }), null)
@@ -2754,6 +2766,13 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
       engagementType: 'ENGAGEMENT_TYPE_UNBOUND', eacrToken: 'eacr-token', context
     })
     assert.equal(fetches[1][0], 'https://example.invalid/interpreter.js')
+    // Every mint request is anonymous and redirect-free: a
+    // followed 307/308 would re-send the eacrToken body to an
+    // unchecked Location, and the interpreter answer is evaluated.
+    for (const [, init] of fetches) {
+      assert.equal(init.credentials, 'omit')
+      assert.equal(init.redirect, 'error')
+    }
 
     // Attestation reuse: later videos mint with no new fetch, and a
     // throwing/empty minter is coded mint-failed, not a raw error or
@@ -2767,6 +2786,33 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
     await rejectsWithCode(mintFromAttestation('vid2'), 'po-token/mint-failed')
     delete globalThis.__poMint
     assert.equal(await mintFromAttestation('vid2'), 'token-for-vid2')
+    discardAttestation()
+
+    // att/get inputs are judged before any request, as the net
+    // producer judges them: no eacrToken or an unusable
+    // clientVersion never reaches the network (and never goes
+    // out as a literal "undefined" header), while a missing
+    // visitorData only omits its optional header.
+    const noInterpreter = {
+      R: { bgChallenge: { program: 'p', globalName: 'MockBgVm' } }
+    }
+    const beforeInvalid = fetches.length
+    await rejectsWithCode(mintPoToken({
+      ...base, initialAttestationData: noInterpreter
+    }), 'po-token/invalid-argument')
+    await rejectsWithCode(mintPoToken({
+      ...base,
+      context: { client: { visitorData: 'v', clientVersion: 'bad\r\nx' } },
+      initialAttestationData: { ...noInterpreter, T: 'eacr-token' }
+    }), 'po-token/invalid-argument')
+    assert.equal(fetches.length, beforeInvalid)
+    assert.equal(await mintPoToken({
+      ...base,
+      context: { client: { clientVersion: 'mock' } },
+      initialAttestationData: { ...noInterpreter, T: 'eacr-token' }
+    }), 'token-for-vid1')
+    assert.equal(
+      fetches[beforeInvalid][1].headers['X-Goog-Visitor-Id'], undefined)
     discardAttestation()
 
     // Remaining coded failures, still no network.

@@ -678,9 +678,13 @@ that check settles.
    problem list before anything loaded is a FAIL, not a pass): no
    CSP violations and no same-origin resource answering 4xx/5xx
    while the gate ran, the deliberate missing-Shaka import excluded
-   by name. If the resource-status observer is unavailable the item
-   fails (4xx/5xx were never watched), and a load problem observed
-   after it passed downgrades it back to FAIL in the JSON.
+   by name. If the resource-status observer is unavailable, or the
+   browser lacks `PerformanceResourceTiming.responseStatus` (not
+   Baseline, so entries would never carry a status to judge), the
+   item fails (4xx/5xx were never watched), and a load problem
+   observed after it passed downgrades it back to FAIL in the JSON,
+   with the JSON `verdict` computed after that downgrade so it
+   never reads automated-observed beside a clean FAIL.
 10. **Manual: dist app + console `browserGate`.** Open the dist app
     at the same phone viewport, screenshot Home and the Watch page
     (`screenshot-home` / `screenshot-watch` in the JSON), and check

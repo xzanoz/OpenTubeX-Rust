@@ -283,7 +283,7 @@ test('secret-shaped text and hash queries never reach the report', () => {
   context.location.hash =
     '#/external-home?platform=rumble&access_token=planted-r'
   Object.assign(scene, {
-    cards: 3, heading: 'Results password=planted-u',
+    cards: 3, heading: 'Results password is planted-pw client_id=planted-cid password=planted-u',
     alert: 'failed token=planted-s Authorization: Bearer planted-t'
   })
   tick()

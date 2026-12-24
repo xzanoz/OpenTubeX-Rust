@@ -1736,9 +1736,9 @@ const SABR_UMP_PART = {
   SABR_CONTEXT_UPDATE: 57, STREAM_PROTECTION_STATUS: 58
 }
 const SABR_MAX_RESPONSE_BYTES = 128 * 1024 * 1024 // sabrProtocol.js budget
-// The net parser's budgets, mirrored: non-media parts and empty
-// MEDIA frames charge one entry budget, and one segment's chunk
-// list is capped (data-bearing chunks are bounded by their bytes,
+// The net parser's budgets, mirrored: parts that contribute no
+// segment bytes charge one entry budget, and one segment's chunk
+// list is capped (contributing chunks are bounded by their bytes,
 // but a 1-byte chunk still costs a list entry here).
 const SABR_MAX_METADATA_PARTS = 4096
 const SABR_MAX_MEDIA_CHUNKS = 65536
@@ -1919,11 +1919,19 @@ export function parseSabrUmpResponse(input) {
         }
         case SABR_UMP_PART.MEDIA: {
           const headerId = readUmpVarint(payload, 0)
-          // An empty frame advances nothing; charge it like a
-          // metadata part so empty frames cannot loop unbounded.
-          if (!headerId || headerId[1] >= payload.length) chargeMetadata()
           const segment = headerId && byHeaderId.get(headerId[0])
-          if (segment && headerId[1] < payload.length) {
+          // A frame that contributes nothing (empty, no header
+          // selected, or its segment already ended) advances
+          // nothing the byte budget can bound; charge it like a
+          // metadata part so stray frames cannot loop unbounded
+          // inside the media cap (the net parser's rule). Bytes
+          // after MEDIA_END never join the finished segment:
+          // with no promised length to catch them, they would
+          // ride into Shaka as part of it.
+          const contributes = !!segment && !segment.complete &&
+            headerId[1] < payload.length
+          if (!contributes) chargeMetadata()
+          if (contributes) {
             if (segment.chunks.length >= SABR_MAX_MEDIA_CHUNKS) {
               throw fail('carries too many MEDIA chunks for one segment')
             }
@@ -3974,7 +3982,15 @@ async function poRequest(deadline, url, init, read) {
     }, Math.max(0, Math.min(PO_REQUEST_TIMEOUT_MS, deadline - Date.now())))
   })
   try {
-    return await Promise.race([fetch(url, { ...init, signal: controller.signal }).then(read), timeout])
+    // Anonymous and redirect-free, whatever the caller passed: a
+    // followed 307/308 would re-send the att/get eacrToken (or the
+    // GenerateIT body) to an unchecked Location, a followed
+    // interpreter redirect would swap the host whose answer is
+    // evaluated below, and no mint request may carry cookies. The
+    // net crate's attestation producer holds the same line.
+    return await Promise.race([fetch(url, {
+      ...init, credentials: 'omit', redirect: 'error', signal: controller.signal
+    }).then(read), timeout])
   } finally {
     clearTimeout(timer)
   }
@@ -4084,16 +4100,36 @@ async function mintPoTokenInner(options = {}) {
     if (!context.client || typeof context.client !== 'object') {
       throw poInvalid('context.client must be an object to fetch a BotGuard challenge')
     }
+    // Judged here, as the net producer judges them, before any
+    // request: without the eacrToken the POST cannot succeed, and
+    // a missing or line-broken header value would otherwise go
+    // out as the literal "undefined" or fail opaquely in fetch.
+    // The visitor id is optional in the source, so an unusable
+    // one is omitted rather than sent or fatal.
+    const headerSafe = value => typeof value === 'string' &&
+      /^[!-~]+$/.test(value)
+    if (typeof initialAttestationData.T !== 'string' ||
+        !initialAttestationData.T ||
+        initialAttestationData.T.length > PO_MAX_TOKEN_CHARS) {
+      throw poInvalid('initialAttestationData.T is missing, so /att/get cannot be asked')
+    }
+    if (!headerSafe(context.client.clientVersion) ||
+        context.client.clientVersion.length > 256) {
+      throw poInvalid('context.client.clientVersion is missing')
+    }
+    const visitorData = headerSafe(context.client.visitorData) &&
+      context.client.visitorData.length <= PO_MAX_TOKEN_CHARS
+      ? context.client.visitorData
+      : null
     try {
       challengeData = await poRequest(deadline,
         'https://www.youtube.com/youtubei/v1/att/get?prettyPrint=false&alt=json',
         {
           method: 'POST',
-          credentials: 'omit',
           headers: {
             Accept: '*/*',
             'Content-Type': 'application/json',
-            'X-Goog-Visitor-Id': context.client.visitorData,
+            ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
             'X-Youtube-Client-Version': context.client.clientVersion,
             'X-Youtube-Client-Name': '1'
           },

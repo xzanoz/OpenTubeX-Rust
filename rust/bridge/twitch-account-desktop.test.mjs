@@ -81,13 +81,13 @@ test('shell redactor strips token-shaped app output', () => {
   const input = 'oauth:abc123 token=sekret "access_token": "sekret2" ' +
     'Authorization: Bearer abc.def ACCESS_TOKEN=sekret3 ' +
     'password=hunter2 secret=sekret4 cookie=sekret5 session=sekret6 ' +
-    'device_code=ABCD-EFGH api_key=sekret7 twitch chat error'
+    'password is hunter2 client_id=sekret8 device_code=ABCD-EFGH api_key=sekret7 twitch chat error'
   const run = spawnSync('sed', ['-E', pattern],
     { input, encoding: 'utf8' })
   assert.equal(run.status, 0, run.stderr)
   for (const secret of [
     'abc123', 'sekret', 'sekret2', 'abc.def', 'sekret3', 'hunter2',
-    'sekret4', 'sekret5', 'sekret6', 'ABCD-EFGH', 'sekret7'
+    'sekret4', 'sekret5', 'sekret6', 'ABCD-EFGH', 'sekret7', 'sekret8'
   ]) {
     assert.ok(!run.stdout.includes(secret), `${secret} survived redaction`)
   }
@@ -230,7 +230,7 @@ test('recorder tracks sign-in/chat/redeem/follow state, no secrets', () => {
   tick()
 
   // An error line carrying credentials is redacted, not kept raw.
-  scene.chatError = 'failed Authorization: Bearer abc.def token=xyz'
+  scene.chatError = 'failed Authorization: Bearer abc.def token=xyz password is hunter2 client_id=sekret8'
   tick()
 
   const done = report.finish()
@@ -245,6 +245,8 @@ test('recorder tracks sign-in/chat/redeem/follow state, no secrets', () => {
   assert.equal(states.at(-1).hash, '#/external-media')
   assert.ok(!states.at(-1).chatError.includes('abc.def'))
   assert.ok(!states.at(-1).chatError.includes('xyz'))
+  assert.ok(!states.at(-1).chatError.includes('hunter2'))
+  assert.ok(!states.at(-1).chatError.includes('sekret8'))
   const json = JSON.stringify(done)
   for (const secret of [
     'SecretName', 'ABCD-EFGH', 'secret chat text', '12345', 'someone'

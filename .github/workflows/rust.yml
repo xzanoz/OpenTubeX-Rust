@@ -25,6 +25,12 @@ on:
       - 'static/locales/**'
       - 'static/invidious-instances.json'
       - 'static/external-player-map.json'
+      # The tvos check job asserts the native tvos/ app and
+      # tvos.yml's simulator gate still exist; without these
+      # paths, deleting or weakening either would never
+      # trigger the job that is supposed to catch it.
+      - 'tvos/**'
+      - '.github/workflows/tvos.yml'
   pull_request:
     # Same paths as push above; keep the two lists in sync.
     paths:
@@ -35,6 +41,12 @@ on:
       - 'static/locales/**'
       - 'static/invidious-instances.json'
       - 'static/external-player-map.json'
+      # The tvos check job asserts the native tvos/ app and
+      # tvos.yml's simulator gate still exist; without these
+      # paths, deleting or weakening either would never
+      # trigger the job that is supposed to catch it.
+      - 'tvos/**'
+      - '.github/workflows/tvos.yml'
 
 permissions:
   contents: read
@@ -1029,10 +1041,23 @@ jobs:
           runtimes = json.load(open("/tmp/runtimes.json"))["runtimes"]
           ios = [r for r in runtimes if r.get("name", "").startswith("iOS")]
           for r in ios:
-              print("runtime:", r.get("name"), r.get("version"))
-          if not ios:
-              sys.exit("no iOS simulator runtime installed on this runner; "
-                       "tauri ios build --target aarch64-sim cannot run")
+              print("runtime:", r.get("name"), r.get("version"),
+                    "available:", r.get("isAvailable", True))
+          # Any iOS runtime is not enough: the bundle's
+          # MinimumOSVersion is 17.4 and the simulator smoke
+          # step needs an available runtime at or above it.
+          # Fail here instead of after the build.
+          def usable(r):
+              try:
+                  version = tuple(int(x) for x in
+                                  str(r.get("version", "")).split("."))
+              except ValueError:
+                  return False
+              return r.get("isAvailable", True) and version >= (17, 4)
+          if not any(usable(r) for r in ios):
+              sys.exit("no available iOS simulator runtime at or above "
+                       "17.4 on this runner; tauri ios build "
+                       "--target aarch64-sim cannot be smoke-tested")
           PY
       # gen/apple belongs in the repo like gen/android, but
       # ios init needs macOS (the Linux CLI has no ios
