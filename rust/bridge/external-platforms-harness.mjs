@@ -35,6 +35,13 @@ const HEADERS = { 'User-Agent': 'OpenTubeX', Accept: 'application/json' };
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_HOME_BYTES = 2 * 1024 * 1024;
 async function readBounded(response, cap = MAX_BODY_BYTES) {
+  // A declared length past the cap is refused before reading;
+  // a lying header is still caught by the reader count below.
+  const declared = Number(response.headers?.get?.('content-length'));
+  if (declared > cap) {
+    try { await response.body?.cancel?.(); } catch { /* already gone */ }
+    return null;
+  }
   if (!response.body?.getReader) {
     const text = await response.text();
     return Buffer.byteLength(text) > cap ? null : text;
@@ -76,6 +83,9 @@ export function parseArgs(argv) {
       if (!value || value.startsWith('--')) {
         throw new Error(`${arg} needs a value`);
       }
+      // No platform target is longer than a hostname; a longer
+      // value is a pasted credential or junk, never echoed.
+      if (value.length > 254) throw new Error(`${arg} value too long`);
       opts[arg.slice(2)] = value;
     // Never echo the argument: a pasted credential in place of
     // an option must not reach the terminal or a log.
@@ -92,27 +102,129 @@ const isId = (value) =>
   (typeof value === 'string' && value !== '' && !/\s/.test(value)) ||
   (typeof value === 'number' && Number.isSafeInteger(value) && value > 0);
 // An error payload vetoes in any shape and spelling the APIs
-// use: error beside items, an errors list, a detail message, or
-// a non-success code is not a clean answer however many items
-// ride along. The same check runs on nested documents and on
-// each item, not only the top level.
-const hasErrors = (json) =>
-  Boolean(json?.error) || Boolean(json?.detail) ||
-  (Array.isArray(json?.errors) ? json.errors.length > 0 : Boolean(json?.errors)) ||
-  (json?.code != null &&
-    !['0', '200', 'ok', 'success'].includes(String(json.code).toLowerCase()));
+// use: error/errorMessage/error_code beside items, an errors
+// list, a detail message, a non-success code, a failure
+// status/state, a failed flag, or an ok/success/passed false
+// (or 0) is not a clean answer however many items ride along.
+// Generic code/detail only veto at the top of a document: a
+// nested language code or detail field is metadata, not an
+// error. Inside an item the check runs deep, so an error in
+// its owner/channel/result object excludes that item; a
+// document-level call stays shallow, so one bad item beside
+// clean ones excludes only itself.
+const FAILURE_STATUSES = new Set([
+  'error', 'errored', 'failed', 'failure', 'unsuccessful',
+  'denied', 'rejected', 'cancelled', 'canceled', 'expired',
+  'timeout', 'timed-out', 'unauthorized', 'forbidden',
+  'not-found', 'not-ok', 'pending', 'blocked', 'revoked',
+  'invalid', 'declined', 'aborted', 'skipped', 'partial',
+  'incomplete', 'unconfirmed', 'not-confirmed', 'unknown',
+  'disconnected', 'offline', 'rate-limited', 'banned',
+  'suspended', 'deleted', 'disabled',
+]);
+function errorFields(json, top) {
+  if (!json || typeof json !== 'object') return false;
+  if (top && Boolean(json.detail)) return true;
+  if (top && json.code != null &&
+      !['0', '200', 'ok', 'success'].includes(
+        String(json.code).toLowerCase())) {
+    return true;
+  }
+  for (const [key, value] of Object.entries(json)) {
+    const name = key.toLowerCase().replace(/[-_]/g, '');
+    const present = Array.isArray(value) ? value.length > 0 : Boolean(value);
+    if (name === 'errorcode') {
+      if (present &&
+          !['0', 'ok', 'success', 'none'].includes(
+            String(value).toLowerCase())) {
+        return true;
+      }
+    } else if (['errorcount', 'errorscount', 'failurecount',
+      'failurescount'].includes(name)) {
+      if (Number(value) > 0) return true;
+    } else if (((name.startsWith('error') ||
+        name.startsWith('failure') || name.startsWith('exception') ||
+        name.startsWith('fault') || name === 'err' ||
+        name === 'haserror' || name === 'iserror') && present &&
+        name !== 'errorfree') ||
+        (['ok', 'success', 'passed'].includes(name) &&
+          (value === false || value === 0 ||
+            value === 'false' || value === '0')) ||
+        (['failed', 'hasfailed', 'isfailed', 'failedat'].includes(name) &&
+          present && value !== 'false') ||
+        ((name === 'status' || name === 'state') &&
+          typeof value === 'string' &&
+          FAILURE_STATUSES.has(
+            value.toLowerCase().replace(/[\s_]+/g, '-')))) {
+      return true;
+    }
+  }
+  return false;
+}
+function hasErrors(json, deep = false) {
+  if (!deep) return errorFields(json, true);
+  // Iterative with an entry budget, like the recorder beside
+  // this file: past the budget the item is excluded unscanned
+  // rather than counted clean.
+  const seen = new WeakSet();
+  const stack = [[json, true]];
+  let budget = 100_000;
+  while (stack.length > 0) {
+    const [current, top] = stack.pop();
+    if (!current || typeof current !== 'object' || seen.has(current)) {
+      continue;
+    }
+    seen.add(current);
+    if (errorFields(current, top)) return true;
+    for (const value of Object.values(current)) {
+      if (budget-- <= 0) return true;
+      if (value && typeof value === 'object') stack.push([value, false]);
+    }
+  }
+  return false;
+}
+// A page that answers with more items than any of these APIs
+// page at (conference talks included) is schema drift or a
+// flood, not evidence: it counts as zero, never truncated
+// into a clean page.
+const MAX_ITEMS = 10_000;
 // Distinct identities only: the same item listed twice is one
-// item of evidence, however often the page repeats it.
+// item of evidence, however often the page repeats it, and an
+// item naming itself under two id keys (bvid beside aid, uuid
+// beside id) links those names, so a second listing under
+// either name is still the same item.
+function countIdentities(idSets) {
+  if (idSets.length > MAX_ITEMS) return 0;
+  const parent = idSets.map((_, i) => i);
+  const find = (i) => {
+    while (parent[i] !== i) {
+      parent[i] = parent[parent[i]];
+      i = parent[i];
+    }
+    return i;
+  };
+  const owner = new Map();
+  idSets.forEach((ids, i) => {
+    for (const id of ids) {
+      if (owner.has(id)) parent[find(i)] = find(owner.get(id));
+      else owner.set(id, i);
+    }
+  });
+  return new Set(idSets.map((_, i) => find(i))).size;
+}
 const countWith = (list, keys) =>
-  Array.isArray(list)
-    ? new Set(list
-        .filter((item) => !hasErrors(item))
-        .map((item) => keys.map((k) => item?.[k]).find(isId))
-        .filter((id) => id !== undefined)
-        .map(String)).size
+  Array.isArray(list) && list.length <= MAX_ITEMS
+    ? countIdentities(list
+        .filter((item) => !hasErrors(item, true))
+        .map((item) => keys
+          .filter((k) => isId(item?.[k]))
+          .map((k) => `${k}:${item[k]}`))
+        .filter((ids) => ids.length > 0))
     : 0;
 const countDistinct = (items, idOf) =>
-  new Set(items.map(idOf).filter((id) => id != null).map(String)).size;
+  items.length > MAX_ITEMS
+    ? 0
+    : new Set(items.map(idOf).filter((id) => id != null).map(String)).size;
 // The answer must name the target that was asked for: a clean
 // page for another user or conference is not this target's
 // proof, however many items it carries.
@@ -124,9 +236,11 @@ const sameTarget = (value, target) =>
 // credentials into the request or the report, so it fetches
 // nothing and is never echoed back as-is.
 const isPlainTarget = (value) =>
-  typeof value === 'string' && /^@?[A-Za-z0-9._-]+$/.test(value);
+  typeof value === 'string' && value.length <= 100 &&
+  /^@?[A-Za-z0-9._-]+$/.test(value);
 const shownTarget = (value) =>
-  isPlainTarget(value) || /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$/.test(value)
+  typeof value === 'string' && value.length <= 254 &&
+  (isPlainTarget(value) || /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$/.test(value))
     ? value
     : '[redacted]';
 const badTarget = (note) => ({ ok: false, steps: [], items: 0, note });
@@ -190,6 +304,7 @@ async function scrapeSoundCloudClientId() {
   for (const match of html.matchAll(/<script[^>]*\ssrc="([^"]+)"/g)) {
     const url = match[1];
     if (
+      url.length <= 2048 &&
       url.startsWith('https://a-v2.sndcdn.com/assets/') &&
       url.endsWith('.js') &&
       !scripts.includes(url)
@@ -197,8 +312,13 @@ async function scrapeSoundCloudClientId() {
       scripts.push(url);
     }
   }
-  // Latest scripts first, as the shell scrape does.
+  // Latest scripts first, as the shell scrape does. The whole
+  // scrape is capped too, not only each script: 32 scripts at
+  // the per-body cap would otherwise pull a quarter gigabyte
+  // hunting one client_id.
+  let downloaded = 0;
   for (const url of scripts.reverse().slice(0, 32)) {
+    if (downloaded > 32 * 1024 * 1024) break;
     try {
       const script = await fetch(url, {
         headers: HEADERS,
@@ -208,6 +328,7 @@ async function scrapeSoundCloudClientId() {
       if (!script.ok) continue;
       const body = await readBounded(script);
       if (body === null) continue;
+      downloaded += body.length;
       const found = body.match(/client_id\s*:\s*"([A-Za-z0-9]{32})"/);
       if (found) return found[1];
     } catch {
@@ -247,9 +368,10 @@ async function soundcloud(permalink) {
   // however the page was scoped; an unnamed owner still counts.
   // A playlist or user in the collection is not a track, and an
   // item carrying its own error is not a clean track either.
-  const items = Array.isArray(tracks.json?.collection)
+  const items = Array.isArray(tracks.json?.collection) &&
+      tracks.json.collection.length <= MAX_ITEMS
     ? countDistinct(tracks.json.collection.filter((item) =>
-        isId(item?.id) && !hasErrors(item) &&
+        isId(item?.id) && !hasErrors(item, true) &&
         (item.kind == null || item.kind === 'track') &&
         (item.user_id == null || String(item.user_id) === String(userId)) &&
         (item.user?.id == null || String(item.user.id) === String(userId)),
@@ -285,7 +407,7 @@ async function bilibili(mid) {
   // The mid rides unencoded in the signed query, as the app
   // builds it; anything but digits could inject query fields
   // into a request the signature then blesses.
-  if (!/^[0-9]+$/.test(String(mid))) {
+  if (!/^[0-9]{1,20}$/.test(String(mid))) {
     return { ok: false, steps: [], items: 0, note: 'target must be a numeric mid' };
   }
   const spaceUrl = bilibiliSpaceUrl(mid);
@@ -313,6 +435,8 @@ async function bilibili(mid) {
       space.json?.code === 0 &&
       !hasErrors(space.json) &&
       !hasErrors(space.json?.data) &&
+      !hasErrors(space.json?.data?.card) &&
+      !hasErrors(space.json?.data?.archive) &&
       !hasErrors(live.json) &&
       !hasErrors(liveEntry) &&
       sameTarget(
@@ -360,7 +484,8 @@ async function dailymotion(user) {
   // same list the app would render, not the raw page. A video
   // naming another owner (by id or username) is not this
   // channel's video; an unnamed owner still counts.
-  const items = Array.isArray(page.json?.list)
+  const items = Array.isArray(page.json?.list) &&
+      page.json.list.length <= MAX_ITEMS
     ? countDistinct(page.json.list.filter((item) => {
         const ownerId = item?.owner != null &&
           typeof item.owner === 'object' ? item.owner.id : item?.owner;
@@ -368,7 +493,7 @@ async function dailymotion(user) {
           (item?.owner != null && typeof item.owner === 'object'
             ? item.owner.username
             : undefined);
-        return isId(item?.id) && !hasErrors(item) &&
+        return isId(item?.id) && !hasErrors(item, true) &&
           item.private !== true &&
           item.published !== false &&
           (ownerId == null || channel.json?.id == null ||
@@ -393,15 +518,26 @@ async function dailymotion(user) {
 // and its first videos page.
 
 async function peertube(id) {
+  if (typeof id !== 'string' || id.length > 354) {
+    return { ok: false, steps: [], items: 0, note: 'target must be name@host' };
+  }
   const at = id.lastIndexOf('@');
   const name = id.slice(0, at);
   const host = id.slice(at + 1);
   // A PeerTube instance is a public hostname; an IP literal or
   // a local name would point the anonymous fetch at the local
-  // network instead of an instance.
+  // network instead of an instance. Labels are validated one
+  // by one: a hex label is an IP literal in disguise (the URL
+  // parser reads 0x7f.0.0.1 as 127.0.0.1), an all-numeric
+  // suffix is an address, and empty or hyphen-edged labels
+  // are not hostnames at all.
+  const labels = host.split('.');
   if (!isPlainTarget(name) || name.startsWith('@') ||
-      !/^[A-Za-z0-9.-]+$/.test(host) || !host.includes('.') ||
-      /^[0-9.]+$/.test(host) ||
+      host.length > 253 || labels.length < 2 ||
+      labels.some((label) =>
+        !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label) ||
+        /^0x[0-9a-f]+$/i.test(label)) ||
+      /^[0-9]+$/.test(labels.at(-1)) ||
       /(^|\.)(localhost|local|internal)$/i.test(host)) {
     return { ok: false, steps: [], items: 0, note: 'target must be name@host' };
   }
@@ -413,8 +549,9 @@ async function peertube(id) {
   steps.push({ request: pathOf(pageUrl), status: page.status });
   // A video naming another channel (by id or name@host) is not
   // this channel's video; an unnamed channel still counts.
-  const items = Array.isArray(page.json?.data)
-    ? countDistinct(page.json.data.filter((item) => {
+  const items = Array.isArray(page.json?.data) &&
+      page.json.data.length <= MAX_ITEMS
+    ? countIdentities(page.json.data.filter((item) => {
         const itemChannel = item?.channel;
         const channelName = itemChannel != null &&
           typeof itemChannel.name === 'string' &&
@@ -422,14 +559,15 @@ async function peertube(id) {
           ? `${itemChannel.name}@${itemChannel.host}`
           : null;
         return ['uuid', 'shortUUID', 'id'].some((k) => isId(item?.[k])) &&
-          !hasErrors(item) &&
+          !hasErrors(item, true) &&
           (item.channelId == null || channel.json?.id == null ||
             String(item.channelId) === String(channel.json.id)) &&
           (itemChannel?.id == null || channel.json?.id == null ||
             String(itemChannel.id) === String(channel.json.id)) &&
           (channelName === null || sameTarget(channelName, id));
-      }), (item) => ['uuid', 'shortUUID', 'id']
-        .map((k) => item[k]).find(isId))
+      }).map((item) => ['uuid', 'shortUUID', 'id']
+        .filter((k) => isId(item[k]))
+        .map((k) => `${k}:${item[k]}`)))
     : 0;
   return {
     ok:
@@ -441,6 +579,7 @@ async function peertube(id) {
           : null,
         id) &&
       !hasErrors(channel.json) &&
+      !hasErrors(channel.json?.account) &&
       page.status === 200 && items > 0 &&
       !hasErrors(page.json),
     steps,
@@ -496,6 +635,8 @@ async function main() {
     console.log(
       JSON.stringify(
         {
+          tier: 'fetch',
+          passed: false,
           anonymous: true,
           targets: Object.fromEntries(
             platforms.map(([name]) => [name, shownTarget(opts[name])]),
@@ -519,13 +660,21 @@ async function main() {
         platform: name, target: shownTarget(opts[name]), ...result
       });
     } catch (error) {
+      // Only this file's own bounded messages are reported; an
+      // unexpected error's text could carry a request URL and
+      // the credential riding in its query.
+      const known =
+        /^[a-z ]+: ([A-Z][A-Z0-9_]*|fetch failed|response too large)$/.test(
+          error.message) ||
+        /^home page( HTTP \d+| response too large)?$/.test(error.message) ||
+        error.message === 'SoundCloud client ID not found';
       results.push({
         platform: name,
         target: shownTarget(opts[name]),
         ok: false,
         steps: [],
         items: 0,
-        note: error.message,
+        note: known ? error.message : 'fetch failed',
       });
     }
   }
@@ -567,5 +716,12 @@ import { pathToFileURL } from 'node:url';
 
 if (process.argv[1] &&
     import.meta.url === pathToFileURL(process.argv[1]).href) {
-  await main();
+  try {
+    await main();
+  } catch (error) {
+    // Argument errors only, and their messages never echo the
+    // argument; a stack trace would add nothing but noise.
+    console.error(error.message);
+    process.exitCode = 2;
+  }
 }

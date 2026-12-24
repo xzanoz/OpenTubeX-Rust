@@ -2,7 +2,15 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import test from 'node:test'
-import { assetUrls, compareLoads, median, parseArgs } from './gate-measure.mjs'
+import { assetUrls, compareLoads, externalAssetCount, median, parseArgs } from './gate-measure.mjs'
+
+// Pages must be served as text/html or measureOnce records a
+// failure; assets must not be, or they read as SPA fallbacks.
+const htmlRes = body => new Response(body,
+  { headers: { 'content-type': 'text/html' } })
+const okPage = async url => url.includes('app.js')
+  ? new Response('x')
+  : htmlRes('<script src="app.js"></script>')
 
 test('assetUrls keeps same-origin refs, drops external/data/hash', () => {
   const html = '<script src="/a.js"></script><link href="b.css">' +
@@ -23,6 +31,7 @@ test('median', () => {
 test('compareLoads measures both, passed stays false, failures surface', async () => {
   const server = createServer((req, res) => {
     if (req.url === '/new/' || req.url === '/old/') {
+      res.setHeader('content-type', 'text/html')
       res.end(`<script src="${req.url}app.js"></script>`)
     } else if (req.url === '/new/app.js') res.end('x'.repeat(100))
     else if (req.url === '/old/app.js') { res.statusCode = 404; res.end('no') }
@@ -34,7 +43,7 @@ test('compareLoads measures both, passed stays false, failures surface', async (
     const report = await compareLoads({
       newUrl: `${base}/new/`, oldUrl: `${base}/old/`, runs: 2 })
     assert.equal(report.passed, false)
-    assert.equal(report.verdict, 'measured-manual-pending')
+    assert.equal(report.verdict, 'measured-with-failures-manual-pending')
     assert.equal(report.sameOrigin, true)
     assert.equal(report.new.runs.length, 2)
     assert.equal(report.new.failures.length, 0)
@@ -47,7 +56,7 @@ test('compareLoads measures both, passed stays false, failures surface', async (
 test('dead asset is a recorded failure, report still produced', async () => {
   const fetchImpl = async url => {
     if (url.endsWith('/')) {
-      return new Response('<script src="app.js"></script>', { status: 200 })
+      return htmlRes('<script src="app.js"></script>')
     }
     throw new Error('connection refused')
   }
@@ -63,8 +72,9 @@ test('dead asset is a recorded failure, report still produced', async () => {
 test('zero assets, truncation, and same URL are flagged', async () => {
   const many = Array.from({ length: 250 },
     (_, i) => `<script src="a${i}.js"></script>`).join('')
-  const fetchImpl = async url => new Response(
-    url.includes('/many/') ? many : '<p>shell</p>', { status: 200 })
+  const fetchImpl = async url => url.endsWith('.js')
+    ? new Response('x')
+    : htmlRes(url.includes('/many/') ? many : '<p>shell</p>')
   const report = await compareLoads({
     newUrl: 'http://127.0.0.1:9/many/', oldUrl: 'http://127.0.0.1:9/many/',
     runs: 1, fetchImpl })
@@ -78,7 +88,7 @@ test('zero assets, truncation, and same URL are flagged', async () => {
 })
 
 test('same build via query or redirect is flagged, passed stays false', async () => {
-  const ok = async () => new Response('<script src="app.js"></script>')
+  const ok = okPage
   const byQuery = await compareLoads({
     newUrl: 'http://127.0.0.1:9/dist/?a=1',
     oldUrl: 'http://127.0.0.1:9/dist/?b=2', runs: 1, fetchImpl: ok })
@@ -89,7 +99,10 @@ test('same build via query or redirect is flagged, passed stays false', async ()
       res.statusCode = 302
       res.setHeader('location', '/old/')
       res.end()
-    } else res.end('<script src="app.js"></script>')
+    } else if (req.url.endsWith('/')) {
+      res.setHeader('content-type', 'text/html')
+      res.end('<script src="app.js"></script>')
+    } else res.end('x')
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   try {
@@ -107,7 +120,7 @@ test('same build via query or redirect is flagged, passed stays false', async ()
 test('report URLs carry no query string', async () => {
   const fetchImpl = async url => url.includes('app.js')
     ? new Response('no', { status: 404 })
-    : new Response('<script src="app.js?sig=planted-sig"></script>')
+    : htmlRes('<script src="app.js?sig=planted-sig"></script>')
   const report = await compareLoads({
     newUrl: 'http://127.0.0.1:9/new/?token=planted-url',
     oldUrl: 'http://127.0.0.1:9/old/', runs: 1, fetchImpl })
@@ -124,7 +137,7 @@ test('parseArgs rejects mistyped flags', () => {
 })
 
 test('index document is the same build as its directory', async () => {
-  const ok = async () => new Response('<script src="app.js"></script>')
+  const ok = okPage
   const report = await compareLoads({
     newUrl: 'http://127.0.0.1:9/dist/',
     oldUrl: 'http://127.0.0.1:9/dist/index.html', runs: 1, fetchImpl: ok })
@@ -149,20 +162,22 @@ test('exactly at the asset cap is complete, not truncated', async () => {
     (_, i) => `<script src="a${i}.js"></script>`).join('')
   const atCap = await compareLoads({
     newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
-    runs: 1, fetchImpl: async () => new Response(page(200)) })
+    runs: 1, fetchImpl: async url => url.endsWith('.js')
+      ? new Response('x') : htmlRes(page(200)) })
   assert.equal(atCap.passed, false)
   assert.equal(atCap.new.runs[0].assetsTruncated, false)
   assert.equal(atCap.assetWarning, undefined)
   const overCap = await compareLoads({
     newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
-    runs: 1, fetchImpl: async () => new Response(page(201)) })
+    runs: 1, fetchImpl: async url => url.endsWith('.js')
+      ? new Response('x') : htmlRes(page(201)) })
   assert.equal(overCap.new.runs[0].assetsTruncated, true)
   assert.match(overCap.assetWarning, /asset cap/)
 })
 
 test('SPA fallback and empty assets are failures, not successes', async () => {
   const fallback = async url => url.endsWith('/')
-    ? new Response('<script src="app.js"></script>' +
+    ? htmlRes('<script src="app.js"></script>' +
         "<script>init('./app_bg.wasm')</script>")
     : new Response('<html>fallback shell</html>',
         { headers: { 'content-type': 'text/html' } })
@@ -171,9 +186,10 @@ test('SPA fallback and empty assets are failures, not successes', async () => {
     runs: 1, fetchImpl: fallback })
   assert.equal(report.passed, false)
   assert.equal(report.new.failures.length, 2)
-  assert.match(report.new.failures[0].error, /SPA fallback/)
+  assert.ok(report.new.failures.some(f => /SPA fallback/.test(f.error)))
+  assert.ok(report.new.failures.some(f => /magic bytes/.test(f.error)))
   const empty = async url => url.endsWith('/')
-    ? new Response("<script>init('./a.wasm')</script>")
+    ? htmlRes("<script>init('./a.wasm')</script>")
     : new Response(new ArrayBuffer(0),
         { headers: { 'content-type': 'application/wasm' } })
   const emptyReport = await compareLoads({
@@ -199,7 +215,7 @@ test('assetUrls sees srcset, unquoted, bare, absolute, parent refs', () => {
 })
 
 test('percent-encoded spelling of the same build is flagged', async () => {
-  const ok = async () => new Response('<script src="app.js"></script>')
+  const ok = okPage
   const report = await compareLoads({
     newUrl: 'http://127.0.0.1:9/dist/',
     oldUrl: 'http://127.0.0.1:9/%64ist/', runs: 1, fetchImpl: ok })
@@ -214,7 +230,7 @@ test('parseArgs rejects duplicate flags', () => {
 })
 
 test('head stamp binds the report; missing or bad head is flagged', async () => {
-  const ok = async () => new Response('<script src="app.js"></script>')
+  const ok = okPage
   const stamped = await compareLoads({
     newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
     runs: 1, head: 'ABCDEF0123456789', fetchImpl: ok })
@@ -238,9 +254,9 @@ test('head stamp binds the report; missing or bad head is flagged', async () => 
 })
 
 test('content stamp changes with bytes, flags a mid-run rebuild', async () => {
-  let body = 'a'.repeat(100)
+  let body = '\0asm' + 'a'.repeat(96)
   const fetchImpl = async url => url.endsWith('/')
-    ? new Response("<script>init('./app_bg.wasm')</script>")
+    ? htmlRes("<script>init('./app_bg.wasm')</script>")
     : new Response(body, { headers: { 'content-type': 'application/wasm' } })
   const stable = await compareLoads({
     newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
@@ -257,7 +273,7 @@ test('content stamp changes with bytes, flags a mid-run rebuild', async () => {
   // pair: the median would mix two builds, so it is flagged.
   let calls = 0
   const swapping = async url => {
-    if (++calls > 4) body = 'b'.repeat(100)
+    if (++calls > 4) body = '\0asm' + 'b'.repeat(96)
     return fetchImpl(url)
   }
   const swapped = await compareLoads({
@@ -282,7 +298,10 @@ test('userinfo and fragment URLs are rejected before any fetch', async () => {
 
 test('cross-origin redirect is flagged, passed stays false', async () => {
   const target = createServer((req, res) => {
-    res.end('<script src="app.js"></script>')
+    if (req.url.endsWith('/')) {
+      res.setHeader('content-type', 'text/html')
+      res.end('<script src="app.js"></script>')
+    } else res.end('x')
   })
   await new Promise(resolve => target.listen(0, '127.0.0.1', resolve))
   const source = createServer((req, res) => {
@@ -291,7 +310,10 @@ test('cross-origin redirect is flagged, passed stays false', async () => {
       res.setHeader('location',
         `http://127.0.0.1:${target.address().port}/elsewhere/`)
       res.end()
-    } else res.end('<script src="app.js"></script>')
+    } else if (req.url.endsWith('/')) {
+      res.setHeader('content-type', 'text/html')
+      res.end('<script src="app.js"></script>')
+    } else res.end('x')
   })
   await new Promise(resolve => source.listen(0, '127.0.0.1', resolve))
   try {
@@ -313,4 +335,94 @@ test('parseArgs rejects missing values and non-decimal runs', () => {
   assert.deepEqual(parseArgs(
     ['--new', 'a', '--old', 'b', '--runs', '5', '--head', 'abcdef0']),
   { new: 'a', old: 'b', runs: '5', head: 'abcdef0' })
+})
+
+test('external assets and <base> are flagged, not silently dropped', async () => {
+  const html = '<base href="https://cdn.example/app/">' +
+    '<script src="https://cdn.example/bundle.js"></script>' +
+    '<script src="app.js"></script>'
+  assert.equal(externalAssetCount(html, 'http://127.0.0.1:9/new/'), 1)
+  const fetchImpl = async url => url.includes('app.js')
+    ? new Response('x') : htmlRes(html)
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1, fetchImpl })
+  assert.equal(report.passed, false)
+  assert.equal(report.new.runs[0].externalAssetCount, 1)
+  assert.equal(report.new.runs[0].baseHref, true)
+  assert.match(report.externalWarning, /cross-origin assets/)
+  assert.match(report.baseWarning, /<base href>/)
+})
+
+test('non-HTML page and bad wasm magic are failures', async () => {
+  const jsonPage = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1,
+    fetchImpl: async () => new Response('{"error":"nope"}',
+      { headers: { 'content-type': 'application/json' } }) })
+  assert.equal(jsonPage.passed, false)
+  assert.match(jsonPage.new.failures[0].error, /is not text\/html/)
+  assert.equal(jsonPage.new.runs[0].assetCount, 0)
+  const badWasm = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1,
+    fetchImpl: async url => url.endsWith('/')
+      ? htmlRes("<script>init('./app_bg.wasm')</script>")
+      : new Response('x'.repeat(100),
+          { headers: { 'content-type': 'application/wasm' } }) })
+  assert.equal(badWasm.new.failures.length, 1)
+  assert.match(badWasm.new.failures[0].error, /magic bytes/)
+})
+
+test('asset redirect to another origin is flagged', async () => {
+  const target = createServer((req, res) => res.end('x'.repeat(10)))
+  await new Promise(resolve => target.listen(0, '127.0.0.1', resolve))
+  const source = createServer((req, res) => {
+    if (req.url.endsWith('/')) {
+      res.setHeader('content-type', 'text/html')
+      res.end('<script src="app.js"></script>')
+    } else if (req.url.includes('/new/')) {
+      res.statusCode = 302
+      res.setHeader('location',
+        `http://127.0.0.1:${target.address().port}/app.js`)
+      res.end()
+    } else res.end('x')
+  })
+  await new Promise(resolve => source.listen(0, '127.0.0.1', resolve))
+  try {
+    const base = `http://127.0.0.1:${source.address().port}`
+    const report = await compareLoads({
+      newUrl: `${base}/new/`, oldUrl: `${base}/old/`, runs: 1 })
+    assert.equal(report.passed, false)
+    assert.equal(report.new.runs[0].redirectedAssetCount, 1)
+    assert.match(report.redirectWarning, /different origin/)
+  } finally { source.close(); target.close() }
+})
+
+test('doubled slash is the same build; fragment stays out of errors', async () => {
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/dist/',
+    oldUrl: 'http://127.0.0.1:9//dist/', runs: 1, fetchImpl: okPage })
+  assert.equal(report.passed, false)
+  assert.match(report.warning, /same URL/)
+  const failed = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1,
+    fetchImpl: async () => {
+      throw new Error('fetch failed https://example.invalid/x#planted-frag')
+    } })
+  assert.ok(!JSON.stringify(failed).includes('planted-frag'))
+})
+
+test('oversized body is a recorded failure, not an OOM', async () => {
+  const chunk = new Uint8Array(1024 * 1024)
+  const fetchImpl = async () => new Response(new ReadableStream({
+    pull (controller) { controller.enqueue(chunk) }
+  }), { headers: { 'content-type': 'text/html' } })
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1, fetchImpl })
+  assert.equal(report.passed, false)
+  assert.match(report.new.failures[0].error, /byte cap/)
+  assert.equal(report.new.runs[0].pageSha256, null)
 })

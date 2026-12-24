@@ -817,8 +817,11 @@ jobs:
               if head[:4] != b"\x7fELF" or struct.unpack("<H", head[18:20])[0] != machine:
                   sys.exit(f"{apk}: {lib} is not an ELF for e_machine {machine}")
               dex = [n for n in names if re.fullmatch(r"classes[0-9]*\.dex", n)]
-              if not dex or not z.read(dex[0])[:4] == b"dex\n":
-                  sys.exit(f"{apk}: no dex entry with dex magic")
+              # Every dex, not just the first: a truncated
+              # classes2.dex would pass a first-entry check and
+              # fail only when its classes load.
+              if not dex or any(z.read(n)[:4] != b"dex\n" for n in dex):
+                  sys.exit(f"{apk}: dex entry without dex magic: {dex}")
           PY
             local badging manifest
             badging="$("$aapt2" dump badging "$apk")"
@@ -899,8 +902,8 @@ jobs:
                   sys.exit(f"{aab}: shell library is not an AArch64 ELF")
               dex = [n for n in names
                      if re.fullmatch(r"base/dex/classes[0-9]*\.dex", n)]
-              if not dex or z.read(dex[0])[:4] != b"dex\n":
-                  sys.exit(f"{aab}: no base dex entry with dex magic")
+              if not dex or any(z.read(n)[:4] != b"dex\n" for n in dex):
+                  sys.exit(f"{aab}: base dex entry without dex magic: {dex}")
           PY
             ls -lh "$aab"
           done
@@ -969,7 +972,7 @@ jobs:
           {
             echo "## Android (Tauri)"
             echo "Build step outcome: $BUILD_OUTCOME; artifact verify step outcome: $VERIFY_OUTCOME; emulator install step outcome: $EMULATOR_OUTCOME; upload step outcome: $UPLOAD_OUTCOME. Only success for all four proves the artifacts below exist as described and the x86_64 APK installed and launched; failure, skipped, or cancelled proves nothing about them, even if an upload of partial output succeeded."
-            echo "Hard gate when those pass: cargo clippy for aarch64-linux-android plus debug builds from the committed gen/android project (arm64 APK and AAB, x86_64 APK, Gradle debug key), uploaded as opentubex-shell-android-debug (retention 7 days). In every built debug APK: verified signature, package id org.opentubex.app.dev, minSdk 26, debuggable flag, launchable MainActivity, a shell library that is an ELF for the ABI its path claims, a dex entry with dex magic, and one VIEW/BROWSABLE intent-filter with android:scheme opentubex. In every built debug AAB: BundleConfig.pb, base manifest, an AArch64 ELF shell library, and a base dex entry with dex magic only; its protobuf manifest is not re-asserted for package or scheme. The x86_64 APK was installed on an API 35 google_apis emulator, launched, and sent an opentubex:// VIEW intent, staying running and resumed."
+            echo "Hard gate when those pass: cargo clippy for aarch64-linux-android plus debug builds from the committed gen/android project (arm64 APK and AAB, x86_64 APK, Gradle debug key), uploaded as opentubex-shell-android-debug (retention 7 days). In every built debug APK: verified signature, package id org.opentubex.app.dev, minSdk 26, debuggable flag, launchable MainActivity, a shell library that is an ELF for the ABI its path claims, dex magic in every dex entry, and one VIEW/BROWSABLE intent-filter with android:scheme opentubex. In every built debug AAB: BundleConfig.pb, base manifest, an AArch64 ELF shell library, and dex magic in every base dex entry only; its protobuf manifest is not re-asserted for package or scheme. The x86_64 APK was installed on an API 35 google_apis emulator, launched, and sent an opentubex:// VIEW intent, staying running and resumed."
             echo "Not covered: install or launch of the arm64 APK/AAB on a device or arm64 emulator, other ABIs, release build (minify/R8) or signed release APK/AAB (the debug AAB is not Play-uploadable), Play upload, playback."
           } >> "$GITHUB_STEP_SUMMARY"
 

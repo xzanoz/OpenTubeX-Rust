@@ -583,3 +583,99 @@ test('harness never follows redirects or fetches a smuggled target', async () =>
     () => parseArgs(['--token=planted-secret']),
     (error) => !error.message.includes('planted'))
 })
+
+test('harness claim-shaped errors veto; nested item errors exclude', async () => {
+  // status/success/ok/failed/error_code/errorMessage beside
+  // items are error payloads in other spellings, not clean pages.
+  for (const extra of [
+    { status: 'error' }, { success: false }, { ok: false },
+    { ok: 0 }, { failed: true }, { error_code: 500 },
+    { errorMessage: 'gone' }, { state: 'banned' }
+  ]) {
+    const { result } = await runPlatform('mediaccc', '38c3',
+      () => jsonResponse({ acronym: '38c3', events: [{ guid: 'g1' }], ...extra }))
+    assert.equal(result.ok, false, JSON.stringify(extra))
+  }
+  // An error nested in a known container vetoes the document;
+  // an error nested inside one item excludes only that item.
+  const card = await runPlatform('bilibili', '2',
+    (url) => jsonResponse(url.includes('live')
+      ? { code: 0, data: { 2: { error_code: 500, liveStatus: 0 } } }
+      : {
+          code: 0,
+          data: {
+            card: { mid: 2, error: 'gone' },
+            archive: { item: [{ bvid: 'BV1' }] }
+          }
+        }))
+  assert.equal(card.result.ok, false)
+
+  const nestedItem = await runPlatform('mediaccc', '38c3',
+    () => jsonResponse({
+      acronym: '38c3',
+      events: [
+        { guid: 'g1', result: { error: 'gone' } },
+        { guid: 'g2' }
+      ]
+    }))
+  assert.deepEqual([nestedItem.result.ok, nestedItem.result.items], [true, 1])
+
+  const failedTrack = await runPlatform('soundcloud', 'someone',
+    soundcloudHandler(
+      { id: 7, kind: 'user', permalink: 'someone' },
+      { collection: [{ id: 1, kind: 'track', state: 'failed' }] }))
+  assert.deepEqual([failedTrack.result.ok, failedTrack.result.items], [false, 0])
+})
+
+test('harness linked identities count once; floods count as zero', async () => {
+  // One upload named by bvid and aid, listed again by aid only,
+  // is one item; same for a PeerTube uuid beside its id.
+  const bilibili = await runPlatform('bilibili', '2',
+    (url) => jsonResponse(url.includes('live')
+      ? { code: 0, data: { 2: { liveStatus: 0 } } }
+      : {
+          code: 0,
+          data: {
+            card: { mid: 2 },
+            archive: { item: [{ bvid: 'BV1', aid: 9 }, { aid: 9 }] }
+          }
+        }))
+  assert.deepEqual([bilibili.result.ok, bilibili.result.items], [true, 1])
+
+  const peertube = await runPlatform('peertube', 'chan@example.com',
+    (url) => jsonResponse(url.includes('/videos')
+      ? { data: [{ uuid: 'u1', id: 5 }, { id: 5 }], total: 2 }
+      : { id: 3, name: 'chan', host: 'example.com' }))
+  assert.deepEqual([peertube.result.ok, peertube.result.items], [true, 1])
+
+  const flood = await runPlatform('mediaccc', '38c3',
+    () => jsonResponse({
+      acronym: '38c3',
+      events: Array.from({ length: 10_001 }, (_, i) => ({ guid: `g${i}` }))
+    }))
+  assert.deepEqual([flood.result.ok, flood.result.items], [false, 0])
+})
+
+test('harness hex-IP hosts and oversized targets fetch nothing', async () => {
+  // 0x7f.0.0.1 is 127.0.0.1 to the URL parser; empty and
+  // hyphen-edged labels are not hostnames either.
+  for (const target of [
+    'chan@0x7f.0.0.1', 'chan@0x7f.1', 'chan@a..b.com',
+    'chan@-bad-.com', `chan@${'a'.repeat(250)}.com`,
+    `${'a'.repeat(101)}@example.com`
+  ]) {
+    const { result, urls } = await runPlatform('peertube', target,
+      () => { throw new Error('must not fetch') })
+    assert.deepEqual([result.ok, urls.length], [false, 0], target)
+  }
+  const long = await runPlatform('soundcloud', 'a'.repeat(101),
+    () => { throw new Error('must not fetch') })
+  assert.deepEqual([long.result.ok, long.urls.length], [false, 0])
+  assert.throws(
+    () => parseArgs(['--soundcloud', 'a'.repeat(255)]),
+    (error) => /value too long/.test(error.message) &&
+      !error.message.includes('aaa'))
+  const mid = await runPlatform('bilibili', '2'.repeat(21),
+    () => { throw new Error('must not fetch') })
+  assert.deepEqual([mid.result.ok, mid.urls.length], [false, 0])
+})

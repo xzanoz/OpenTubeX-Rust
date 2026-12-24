@@ -6,9 +6,9 @@ be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
 first ported module; the application still runs the existing JavaScript/Vue
 code unchanged.
 
-## Status snapshot (2026-12-24, HEAD `3cfb678`)
+## Status snapshot (2026-12-24, HEAD `4175834`)
 
-This is a phase report, not "full Rust done". As of HEAD `3cfb678`
+This is a phase report, not "full Rust done". As of HEAD `4175834`
 (2026-12-24): logic and wiring keep moving, but no P0 below is closed.
 SABR decode is proven only as a short headless-Chromium run
 (`currentTime` 2.398 s, `playbackProven: true`,
@@ -288,8 +288,40 @@ device, downloads, pairing, external desktop, or Twitch
 account run is recorded, watching still needs no
 account, YouTube stays in front with the external
 platforms behind the one "Platform lain" menu, and no
-P0 status rises. Test counts: bridge 146/146 in total;
-web 472 and net 179, and storage 91 is last known, not
+P0 status rises. At `4175834` the same proof paths
+were hardened further, in code, harness, and CI
+configuration only: shell mint caps are judged before
+allocation (the generate payload is measured with a
+capped serializer and an oversized result slot is
+refused by size in the slot script, before parsing);
+net SABR/UMP caps cover the whole response size, the
+reload latch keeps only a capped reload part, and
+truncated or overlapping EBML media values are
+refused; the gate harness and gate-measure stamp the
+dist they measured (index and wasm SHA-256, per-run
+content stamps, and a warning when no `--head` binds
+the report to a commit), so stale-dist evidence
+cannot pass as evidence for HEAD; the external and
+Twitch recorders let contradictory failure claims
+veto a section and count distinct item identities
+only; downloads queue safety caps the persisted
+queue file, replaces a symlinked queue file instead
+of following it, renumbers duplicate queue
+positions, and pauses a job paused before any pid
+exists, on top of the per-job temporary folder from
+`3cfb678`; and CI build steps gain per-step
+`timeout-minutes` bounds (queue time is not bounded
+by them), on top of the `contents: read` scopes
+from `3cfb678`. Pairing secret redaction also
+landed at `3cfb678` (see above) and pairing still
+reports unavailable. No live cast, mint, SABR,
+phone, device, downloads, pairing, external desktop,
+or Twitch account run is recorded, watching still
+needs no account, YouTube stays in front with the
+external platforms behind the one "Platform lain"
+menu, and no P0 status rises. Test counts: bridge
+158/158 in total; web 472 and net 182, and storage
+91 is last known, not
 recounted here. Rising test counts close logic
 regressions, not P0s. Latest reported CI: Conflicts and
 tvos succeeded and rust and web were still running when
@@ -311,7 +343,7 @@ Swift workflow, not a Rust tvOS build.
   the Innertube transport, the subscription RSS parser, SponsorBlock,
   SABR/UMP (including pushing a fresh PO token into the running SABR
   plugin for later segment requests), and the raw attestation producer
-  in front of PO-token minting (179 tests). The local extractor stays
+  in front of PO-token minting (182 tests). The local extractor stays
   in the JS bridge
   (phase 7).
 - **Web renderer (phase 6): started, not yet the live site.** The Leptos
@@ -372,7 +404,7 @@ Swift workflow, not a Rust tvOS build.
   is the one documented bridge (Shaka Player, Innertube/youtubei.js
   extractor, PO-token/BotGuard hook); the Rust player state machine,
   queue, quality, caption, and SponsorBlock logic sits around it. The
-  bridge surface is mock-tested (146/146 bridge tests in
+  bridge surface is mock-tested (158/158 bridge tests in
   total across `rust/bridge/*.test.mjs`). bgutils-js 4.0.3 is vendored
   under `rust/bridge/vendor/bgutils-js-4.0.3/` and synced to
   `dist/bgutils/`; minting is vendor-only everywhere (the bridge and
@@ -404,7 +436,7 @@ Swift workflow, not a Rust tvOS build.
   disruptive bugs and proven faster. The real-phone browser gate has
   not passed.
 
-### Platform parity (honest status, 2026-12-24, HEAD `3cfb678`)
+### Platform parity (honest status, 2026-12-24, HEAD `4175834`)
 
 | Platform | Proven so far | Not yet proven / not done |
 | --- | --- | --- |
@@ -416,7 +448,7 @@ Swift workflow, not a Rust tvOS build.
 
 ### Remaining gates
 
-Open P0s at HEAD `3cfb678`, in impact order; none is closed:
+Open P0s at HEAD `4175834`, in impact order; none is closed:
 
 External trending live check (once, anonymous, 24 Dec 2026,
 `rust/bridge/external-trending-live.mjs`): Odysee, Dailymotion,
@@ -467,7 +499,11 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    `3cfb678` shell challenge validation also refuses an
    empty `program` or `globalName` like the bridge, and
    mint error redaction and the bridge error-code cap
-   were tightened; still no live packaged mint.
+   were tightened; still no live packaged mint. At
+   `4175834` the mint caps are judged before
+   allocation (capped payload measurement, oversized
+   result slot refused by size before parsing);
+   code only, still no live packaged mint.
 2. **YouTube/SABR playback end to end:** SABR segments, UMP, and
    timeline guards are wired, `LOGIN_REQUIRED` answers are
    classified (bot attestation, age, sign-in) with bounded retry
@@ -499,7 +535,11 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    carries a foreign wire type, keeps a decoded live head
    and its raw payload against later unusable parts, and
    refuses an over-long or non-string `xtags`; parser
-   hardening only, no new playback evidence. The earlier
+   hardening only, no new playback evidence. At
+   `4175834` net SABR/UMP caps cover the whole
+   response size and the reload latch, and truncated
+   or overlapping EBML media values are refused;
+   parser hardening only. The earlier
    jsdom run appended 7 real segments (532,943 bytes) into a labeled
    MSE stub that decodes nothing; the Chromium run supersedes it as
    decode evidence, within the limits above.
@@ -522,6 +562,10 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    HTML fallback or empty 200 is not a reachable asset,
    and the CSP is read first-directive-wins including
    `script-src-elem`/`attr`; harness only, no phone run.
+   At `4175834` the gate stamps the measured dist
+   (index and wasm SHA-256) and gate-measure stamps
+   each run's content and warns without a `--head`
+   commit binding; harness only, no phone run.
    `passed` stays `false`,
    and yt.nazuaf.com has not been redirected.
 4. **Mobile and tvOS installable:** CI artifacts only, now built
@@ -545,6 +589,9 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    uploads gain timeouts and fail when no files are
    found, and the iOS simulator smoke picks an iPhone
    rather than an iPad-only runtime; configuration only.
+   At `4175834` CI build steps gain per-step
+   `timeout-minutes` bounds; configuration only, not
+   an install.
 5. **External platforms and Twitch rendered:** routes, screens, and
    the Twitch model are wired (including Rumble session cookies,
    Rumble/Odysee/Twitch external paths, the anonymous live Twitch chat
@@ -607,7 +654,9 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    duplicate JSON keys, failure fields in any casing,
    nesting, or alias shape, secret values held in
    containers, conflicting ids, and a follow of only the
-   signed-in user by login. Recorder
+   signed-in user by login; at `4175834` contradictory
+   failure claims veto a recorder section and only
+   distinct item identities count. Recorder
    and harness hardening only: no desktop render/playback
    run and no live Twitch account run is recorded, so this
    P0 stays open.
@@ -621,7 +670,7 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
   in Node/jsdom, and SABR segments decoded in headless Chromium
   (2.398 s, `playbackProven: true`, status 2); the packaged-app mint
   and playback, a phone, and a fully attested long session are still
-  open. Mock tests (146/146 bridge) do not close this.
+  open. Mock tests (158/158 bridge) do not close this.
 - **yt.nazuaf.com switch-over:** only after the live-browser gate above;
   it has not been pointed at the Rust build yet.
 - **README replacement:** only after the port works normally and is

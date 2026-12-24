@@ -70,7 +70,7 @@ test('runbook reaches a real phone honestly', () => {
 
 test('no false pass: secure context, clean downgrade, dist stamp', () => {
   // LAN http cannot earn the viewport pass.
-  assert.match(html, /zoomReset &&\s*isSecureContext/)
+  assert.match(html, /coarsePointer && zoomReset && isSecureContext/)
   // Evidence binds to the browser and the dist actually checked.
   assert.match(html, /gate\.environment = \{/)
   assert.match(html, /secureContext: isSecureContext/)
@@ -126,7 +126,7 @@ test('no false pass: run-all coherence, exact 404, stamp, height', () => {
   // (or a late settle after a run-all timeout) clears it, so stale
   // passes from before a rebuild cannot combine into the verdict.
   assert.match(html,
-    /runAllOk && resourceObserverOk &&\s*gate\.loadProblems\.length === 0 &&\s*gate\.checks\.extractor\.status === 'pass'/)
+    /runAllOk &&\s*RUN_ALL_IDS\.every\(id => gate\.checks\[id\]\.status === 'pass'\) &&\s*gate\.dist\?\.wasm\?\.sha256 && gate\.dist\?\.indexSha256 &&\s*resourceObserverOk &&\s*gate\.loadProblems\.length === 0 &&\s*gate\.checks\.extractor\.status === 'pass'/)
   assert.match(html,
     /if \(!inRunAll && RUN_ALL_IDS\.includes\(id\)\) runAllOk = false/)
   assert.match(html, /gate\.runAllCompleted = runAllOk/)
@@ -141,7 +141,8 @@ test('no false pass: run-all coherence, exact 404, stamp, height', () => {
   assert.match(html, /more than one wasm/)
   assert.match(html, /new TextEncoder\(\)\.encode\(html\)\.length/)
   // A short wide window is not a phone viewport.
-  assert.match(html, /innerWidth <= 480 && innerHeight >= 480/)
+  assert.match(html,
+    /innerWidth >= 320 && innerWidth <= 480 &&\s*innerHeight >= 480/)
 })
 
 test('no false pass: CSP first-wins, fallback HEAD, 404 token, buffer', () => {
@@ -204,4 +205,45 @@ test('no false pass: hash stamp, URL redaction, observer held', () => {
   assert.match(html, /queryOrHashPresent: Boolean\(location\.search \|\| location\.hash\)/)
   // gate-measure runbook command carries the HEAD stamp.
   assert.match(html, /--head &lt;recorded HEAD&gt;/)
+})
+
+test('no false pass: head metas, worker-src, external refs, stamp assets', () => {
+  // A commented-out or body-placed CSP/viewport meta is not the
+  // policy/layout the browser applies; only uncommented head
+  // metas are judged, and references read the same stripped text.
+  assert.match(html, /html\.replace\(\/<!--\[\\s\\S\]\*\?-->\/g, ''\)/)
+  assert.match(html, /cleanHtml\.match\(\/<head\\b/)
+  assert.match(html, /headHtml\.match\(\/<meta\\b/)
+  assert.ok(!html.includes('html.match(/<meta'),
+    'metas are never read from the raw index text')
+  // worker-src/child-src load script too; a host source there
+  // runs remote code however tight script-src reads.
+  assert.match(html, /directives\['worker-src'\]/)
+  assert.match(html, /directives\['child-src'\]/)
+  assert.match(html, /workerSources\.some\(s => hostSource\(s\) && s !== 'blob:'\)/)
+  // Cross-origin load references and same-origin references
+  // outside dist/ fail the dist check instead of being dropped
+  // from the asset list unchecked.
+  assert.match(html, /dist index loads a cross-origin reference/)
+  assert.match(html, /parsed\.pathname\.startsWith\(distPath\)/)
+  // Fetches bypass the HTTP cache and a redirect off the recorded
+  // path fails: stale or swapped bytes cannot earn the pass.
+  assert.match(html, /cache: 'no-store'/)
+  assert.match(html, /dist index redirected to/)
+  assert.match(html, /redirected to \$\{redactUrls\(res\.url\)\}/)
+  // Code assets are GET and hash-stamped, HEAD assets need a
+  // positive content-length, and an incomplete asset stamp
+  // fails the dist check.
+  assert.match(html, /stamp\.assets\.push\(/)
+  assert.match(html, /stamp\.assets\.some\(asset => !asset\.bytes \|\| !asset\.sha256\)/)
+  assert.match(html, /no positive content-length/)
+  // Same-origin status 0 (no HTTP response) is a load problem,
+  // and run-all settles before clean-load is judged so async
+  // observer/CSP delivery lands first.
+  assert.match(html, /entry\.responseStatus === 0/)
+  assert.ok(html.indexOf('setTimeout(resolve, 500)') <
+    html.indexOf('evaluateClean()', html.indexOf('setTimeout(resolve, 500)')),
+  'settle before clean judgement')
+  // A touchscreen laptop in a narrow window is not a phone.
+  assert.match(html, /matchMedia\('\(pointer: coarse\)'\)\.matches/)
 })

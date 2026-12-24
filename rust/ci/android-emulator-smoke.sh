@@ -37,6 +37,12 @@ test -s "$apk"
 echo "installing $apk"
 
 adb_t 120 wait-for-device
+# Remove any earlier install first: on a reused emulator an
+# old copy of the package would otherwise satisfy the pm path
+# and launch checks below even if this APK carried a
+# different package name. Failure here only means the package
+# was not installed, which the install then proves either way.
+adb_t 60 shell pm uninstall "$package" >/dev/null 2>&1 || true
 # Print captured output on failure too: under set -e a failed
 # command substitution would otherwise exit with adb's reason
 # trapped in the variable.

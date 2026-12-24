@@ -1493,10 +1493,16 @@ fn is_temporary_download_folder_path(folder: &Path, download_dir: &Path, temp_di
 /// `parseInt`: leading digits, the rest ignored.
 fn temporary_folder_owner(folder: &Path) -> Option<Option<u32>> {
     use std::io::Read;
+    let owner = folder.join(TEMPORARY_FOLDER_OWNER_FILE);
+    // Opening a FIFO blocks until a writer appears, so a planted
+    // one in a scanned folder must never reach `File::open`.
+    if !std::fs::metadata(&owner).is_ok_and(|metadata| metadata.is_file()) {
+        return None;
+    }
     // A process id needs a few bytes; a planted owner file must
     // not make startup read whatever size it claims.
     let mut text = String::new();
-    std::fs::File::open(folder.join(TEMPORARY_FOLDER_OWNER_FILE))
+    std::fs::File::open(owner)
         .ok()?
         .take(64)
         .read_to_string(&mut text)
@@ -2147,6 +2153,16 @@ fn write_queue_file(path: &Path, body: &str) -> std::io::Result<()> {
 /// line: never the path, never file contents.
 fn read_queue_file(path: &Path) -> Option<Vec<PersistedJob>> {
     use std::io::Read;
+    // A FIFO in the queue file's place would block `File::open`
+    // until a writer appears; only a regular file is opened.
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        _ => {
+            eprintln!("OpenTubeX: could not read the saved download queue");
+            return None;
+        }
+    }
     // Size and contents come from the opened file, and the read
     // itself is capped: a file swapped or grown between a stat
     // and a read must not be loaded without bound.
@@ -5759,6 +5775,34 @@ mod tests {
             assert!(folder.join("partial").exists(), "{}", folder.display());
         }
         assert!(target.join("file").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_owner_and_queue_file_do_not_hang_restore() {
+        let root = temporary_test_root("fifo");
+        let downloads = root.join("downloads");
+        let temp = root.join("temp");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        let make_fifo = |path: &Path| {
+            assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+        };
+        // A planted FIFO owner mark reads as no mark, and the
+        // stale scan returns instead of blocking on opening it;
+        // the recent folder is kept like a legacy one.
+        let folder = downloads.join(".opentubex-download-fifo");
+        std::fs::create_dir_all(&folder).unwrap();
+        make_fifo(&folder.join(TEMPORARY_FOLDER_OWNER_FILE));
+        assert_eq!(temporary_folder_owner(&folder), None);
+        remove_stale_temporary_folders(std::slice::from_ref(&downloads), &temp, &[]);
+        assert!(folder.exists());
+        // The same plant in the queue file's place is unusable,
+        // not a startup hang.
+        let queue = root.join(QUEUE_FILE);
+        make_fifo(&queue);
+        assert!(read_queue_file(&queue).is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 

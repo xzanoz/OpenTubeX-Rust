@@ -24,10 +24,34 @@
 //! Hand-rolling X25519/AES-GCM here would be unaudited
 //! cryptography, so [`UnavailableHpke`] fails closed instead
 //! and [`pairing_handler`] refuses the exchange by name.
-//! A real adapter is a dependency decision for the
-//! coordinator (an `hpke`-style crate, or x25519 + aes-gcm +
-//! hkdf), after which it replaces `UnavailableHpke` without
-//! touching core or the renderer caller.
+//!
+//! Crate evaluation (Context7, 24 Dec 2026): `rozbb/rust-hpke`
+//! (package `hpke` 0.15.3 at the indexed head) matches the
+//! suite on paper: it exports an `AesGcm256` AEAD,
+//! `setup_sender`/`setup_receiver`, and KEM
+//! `derive_keypair`/`gen_keypair_with_rng`, so PSK mode with
+//! DHKEM(X25519, HKDF-SHA256) needs no hand-rolled primitive
+//! and the recipient key can derive from 32 handed entropy
+//! bytes as core requires. It is not in `Cargo.lock` yet,
+//! though: adding it is a coordinator dependency step (fetch,
+//! lock update, CI build), and its exact 0.15 API surface
+//! (feature flags, the `rand_core` trait version its RNG
+//! bound names, the PSK bundle shape) must be verified
+//! against the fetched source at that point, not guessed
+//! here, or the adapter would be unverified cryptography
+//! wiring. That step is: add `hpke` (x25519 feature if
+//! gated), wrap the
+//! handed [`EntropySource`] as its RNG (fail the operation
+//! if any fill fails; never an OS RNG inside the adapter),
+//! derive the recipient key pair from 32 entropy bytes, and
+//! prove interop offline against the published protocol v1
+//! vector in `tests/unit/sync-server-pairing.test.mjs`
+//! (`VECTOR_PAYLOAD` opens to the fixture transfer under the
+//! IKM-derived recipient key; a sealed payload must open
+//! under the same vector request). Until then this module
+//! only hardens the seam: the private-key handle below is
+//! redacted and zeroized so the real adapter inherits a safe
+//! type instead of a bare byte array.
 //!
 //! Caller boundary: `lib.rs` registers `mod pairing;` (the
 //! coordinator's file, not edited here). No Tauri command is
@@ -61,18 +85,59 @@ impl EntropySource for OsEntropy {
     }
 }
 
+/// The recipient private key a real adapter derives: the
+/// 32-byte DHKEM(X25519) scalar shape, kept opaque. It is
+/// deliberately not `Clone`/`Copy`, its `Debug` is redacted
+/// (the source keeps a non-extractable `CryptoKey`; a derived
+/// `Debug` on a byte array would print the secret into any
+/// log that formats a recipient), and dropping it overwrites
+/// the bytes. [`UnavailableHpke`] never produces a value; the
+/// constructor exists for the adapter that replaces it.
+pub struct PairingPrivateKey([u8; X25519_PUBLIC_KEY_BYTES]);
+
+impl PairingPrivateKey {
+    // Used by the HPKE adapter once the crate lands (see the
+    // module docs); tests exercise it until then.
+    #[allow(dead_code)]
+    pub(crate) fn from_bytes(bytes: [u8; X25519_PUBLIC_KEY_BYTES]) -> Self {
+        Self(bytes)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn as_bytes(&self) -> &[u8; X25519_PUBLIC_KEY_BYTES] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PairingPrivateKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PairingPrivateKey([redacted])")
+    }
+}
+
+impl Drop for PairingPrivateKey {
+    fn drop(&mut self) {
+        // Volatile writes plus a fence so the overwrite is not
+        // optimized away as a dead store; no zeroize crate is
+        // in the shell tree for this one buffer.
+        for byte in &mut self.0 {
+            // SAFETY: `byte` is a live, aligned `u8` in `self`.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The HPKE adapter this build honestly has: none. Every
 /// operation returns `None` without consuming entropy, so the
 /// core transfer functions fail closed (`create_pairing_recipient`
 /// yields nothing, sealing is `Failed`, opening is the one
 /// unauthenticated-response error) instead of minting keys or
-/// ciphertext from a stand-in. The private-key type is the
-/// 32-byte shape a real adapter derives; this one never
-/// produces a value of it.
+/// ciphertext from a stand-in.
 pub struct UnavailableHpke;
 
 impl PairingHpke for UnavailableHpke {
-    type RecipientPrivateKey = [u8; X25519_PUBLIC_KEY_BYTES];
+    type RecipientPrivateKey = PairingPrivateKey;
 
     fn generate_recipient_key_pair(
         &mut self,
@@ -242,7 +307,7 @@ mod tests {
                 &mut hpke,
                 &bound,
                 &approving_device_id,
-                &[0u8; X25519_PUBLIC_KEY_BYTES],
+                &PairingPrivateKey::from_bytes([0u8; X25519_PUBLIC_KEY_BYTES]),
                 "AAAA",
             ),
             Err(PairingTransferError::UnauthenticatedResponse)
@@ -257,5 +322,42 @@ mod tests {
         // Unknown input is refused without echoing it back.
         let refused = pairing_handler("createPairingCode; rm -rf").expect_err("refused");
         assert_eq!(refused, "unknown pairing action");
+        // Action ids are exact: case and padding do not match.
+        for action in [
+            "",
+            "CreatePairingCode",
+            " createPairingCode",
+            "usePairingCode ",
+        ] {
+            assert_eq!(
+                pairing_handler(action),
+                Err("unknown pairing action".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn private_key_handle_is_redacted_in_debug() {
+        let key = PairingPrivateKey::from_bytes([0xAB; X25519_PUBLIC_KEY_BYTES]);
+        assert_eq!(key.as_bytes(), &[0xAB; X25519_PUBLIC_KEY_BYTES]);
+        let shown = format!("{key:?}");
+        assert_eq!(shown, "PairingPrivateKey([redacted])");
+        assert!(!shown.contains("171"));
+    }
+
+    #[test]
+    fn suite_identifiers_match_the_source_scheme() {
+        // The adapter the coordinator adds must instantiate
+        // exactly these RFC 9180 identifiers (the JS suite:
+        // DhkemX25519HkdfSha256, HkdfSha256, Aes256Gcm, PSK
+        // mode); a crate default of ChaCha20Poly1305 or base
+        // mode would silently break wire compatibility.
+        use opentubex_core::sync_pairing_transfer::{
+            HPKE_AEAD_ID, HPKE_KDF_ID, HPKE_KEM_ID, HPKE_MODE_PSK,
+        };
+        assert_eq!(HPKE_KEM_ID, 0x0020);
+        assert_eq!(HPKE_KDF_ID, 0x0001);
+        assert_eq!(HPKE_AEAD_ID, 0x0002);
+        assert_eq!(HPKE_MODE_PSK, 0x01);
     }
 }

@@ -239,15 +239,31 @@
 //! and CI permission scopes with an
 //! iPhone-only simulator pick; no live or
 //! desktop run recorded and no P0 status
-//! rose). Last known test counts, not
-//! recounted at `3cfb678`: bridge
-//! 134/134 in total, of which the external/
-//! Twitch recorder and harness tests are
-//! 57/57; web 472 and net 175; in the latest
-//! reported CI Conflicts, tvos, and web
-//! succeeded and rust was still running when
-//! last reported; running is not a pass, and
-//! none of that closes a P0 below.
+//! rose), and `4175834` (documentation
+//! alignment only here: shell mint caps judged
+//! before allocation, net SABR/UMP response and
+//! reload-latch caps with truncated or
+//! overlapping EBML media values refused, gate
+//! dist SHA-256 stamps and gate-measure per-run
+//! content stamps with a no-`--head` warning,
+//! recorder failure-claim vetoes and
+//! distinct-identity counting, downloads queue
+//! safety (capped persisted queue file, a
+//! symlinked queue file replaced not followed,
+//! duplicate queue positions renumbered, a job
+//! paused before any pid exists pauses) on top
+//! of the per-job temporary folder, and CI
+//! per-step `timeout-minutes` bounds on top of
+//! the `3cfb678` permission scopes; pairing
+//! secret redaction landed at `3cfb678` and
+//! pairing still reports unavailable; no live
+//! or desktop run recorded and no P0 status
+//! rose). Latest test counts: bridge 158/158
+//! in total; web 472 and net 182; in the latest
+//! reported CI Conflicts and tvos succeeded
+//! and web and rust were still running when
+//! reported; running is not a pass, and none
+//! of that closes a P0 below.
 //!
 //! This module is documentation plus the pure decisions the wiring
 //! uses (`menu_spec`, `menu_item_visible`, `tauri_accelerator`,
@@ -302,7 +318,7 @@
 //! proof (deep-link delivery, PO mint, SABR/UMP playback
 //! in a packaged shell, presentation transitions) is
 //! missing. The five live-proof P0 gates in
-//! `RUST-MIGRATION.md` all stay open at `3cfb678`:
+//! `RUST-MIGRATION.md` all stay open at `4175834`:
 //! (1) a PO-token mint inside the packaged app, now
 //! blocked only by live proof, not by missing wiring;
 //! (2) YouTube/SABR playback end to end, sustained and
@@ -319,13 +335,11 @@
 //! load-more is wired in code for the non-Twitch and Twitch
 //! home/search routes (`f16d4bc`, Twitch at `9ac8078`), not yet proven
 //! live, so it closes none of the five
-//! P0 gates. Last known counts, not
-//! recounted at `3cfb678`: web 472 tests (net 175; bridge
-//! 134/134, external/Twitch recorder and
-//! harness 57/57) and the latest reported CI
-//! (Conflicts, tvos, and web succeeded, rust
-//! still running when last reported) close
-//! none of them.
+//! P0 gates. Latest counts: web 472 tests
+//! (net 182; bridge 158/158) and the latest
+//! reported CI (Conflicts and tvos succeeded,
+//! web and rust still running when reported)
+//! close none of them.
 //! A headless-Chromium harness run did decode
 //! real SABR segments (`currentTime` 2.398 s,
 //! `playbackProven: true`), but `STREAM_PROTECTION_STATUS`
@@ -1190,7 +1204,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     },
 ];
 
-/// The remaining gaps at HEAD `3cfb678`, ranked P0 (SABR
+/// The remaining gaps at HEAD `4175834`, ranked P0 (SABR
 /// playback cannot start in a shipped build) through P3
 /// (polish and dedupe). Each entry is (priority, area in
 /// `PARITY_AUDIT`, file evidence), in priority order. The
@@ -1277,9 +1291,15 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// permission scopes with an iPhone-only
 /// simulator pick, documentation alignment
 /// only with no live or desktop run and no
-/// P0 status rose; last known test counts,
-/// not recounted at `3cfb678`, web 472,
-/// net 175, bridge 134/134,
+/// P0 status rose, and at `4175834` for the
+/// mint caps before allocation, SABR/UMP caps,
+/// gate dist stamps, recorder vetoes,
+/// downloads queue safety on top of the
+/// per-job temporary folder, and CI per-step
+/// timeouts, documentation alignment only with
+/// no live or desktop run and no P0 status
+/// rose; latest test counts web 472,
+/// net 182, bridge 158/158,
 /// bridge Twitch account tests 14/14; the
 /// SoundCloud/PeerTube/Rumble trending endpoint fixes
 /// from `96dd1a3` replace the endpoints that failed the
@@ -1287,9 +1307,9 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// proof claimed, and continuation load-more is
 /// wired in code for the non-Twitch home/search
 /// route and Twitch live/search, not yet proven live;
-/// in the latest reported CI Conflicts, tvos,
-/// and web succeeded and rust was still
-/// running when last reported, which is not
+/// in the latest reported CI Conflicts and
+/// tvos succeeded and web and rust were still
+/// running when reported, which is not
 /// a pass); the
 /// rest stand
 /// as last audited. Closed and therefore absent: the
@@ -1342,7 +1362,7 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P1", "Mobile (Android/iOS)",
      "CI builds only (live-proof P0 gate 4): Android debug APK from the tracked rust/shell/gen/android project and unsigned iOS simulator app with gen/apple generated in-job on macOS, not yet committed (CI uploads the generated gen/apple project as a review artifact and queues the macOS shell leg and iOS job FIFO per ref with queue: max, .github/workflows/rust.yml; at e6e67a4 android succeeded and iOS and macOS were still pending, and a pending job is not a pass), no emulator/simulator/device run and no signed release; mobile window takes no session proxy, PO webview refuses Android and iOS and po_token_status reports the play-without-po-token fallback and the watch renderer now calls it once on mount and gates minting on it (rust/shell/src/po_token.rs), not yet proven on a device, deep-link delivery unproven, tvOS has no Tauri target."),
     ("P2", "Downloads and yt-dlp",
-     "The shell downloads queue is real in code (rust/shell/src/ytdlp.rs: start_download queues past 4 active, drain follows queuePosition, ytdlp_download_move changes start order) with shell log/open/remove-file commands the renderer invokes, and the downloads screen shows queued rank; unfinished jobs persist to yt-dlp-download-queue.json in the app data folder and restore after a restart (a job running at close returns paused as interrupted), and a paused or interrupted job resumes in code (a waiting job rebuilds its launch with yt-dlp --continue so a partial file resumes where that is safe, and a resume validation refuses stays paused), and partial files go to a per-job temporary folder in code (prepare_temporary_folder/add_temporary_paths in rust/shell/src/ytdlp.rs: --paths temp:<folder> beside the finished file, system-temp fallback, owner-marked, reused on restore, stale folders swept, only validated folders removed), but no desktop run proves the queue, the restore, the resume, or the temporary-folder reuse and cleanup."),
+     "The shell downloads queue is real in code (rust/shell/src/ytdlp.rs: start_download queues past 4 active, drain follows queuePosition, ytdlp_download_move changes start order) with shell log/open/remove-file commands the renderer invokes, and the downloads screen shows queued rank; unfinished jobs persist to yt-dlp-download-queue.json in the app data folder and restore after a restart (a job running at close returns paused as interrupted), and a paused or interrupted job resumes in code (a waiting job rebuilds its launch with yt-dlp --continue so a partial file resumes where that is safe, and a resume validation refuses stays paused), and partial files go to a per-job temporary folder in code (prepare_temporary_folder/add_temporary_paths in rust/shell/src/ytdlp.rs: --paths temp:<folder> beside the finished file, system-temp fallback, owner-marked, reused on restore, stale folders swept, only validated folders removed), and at 4175834 the queue file is size-capped, a symlinked queue file is replaced instead of followed, duplicate queue positions are renumbered, and a job paused before any pid exists pauses, but no desktop run proves the queue, the restore, the resume, or the temporary-folder reuse and cleanup."),
     ("P2", "Datastore and settings data",
      "The custom theme editor edits and deletes customThemes (rust/crates/opentubex-web/src/screens/misc.rs) and apply_theme in rust/crates/opentubex-web/src/app.rs applies the background, accent, and the remaining custom tokens (text, surfaces, border, error, shadow) when present and valid in code, with missing or broken fields keeping the built-in palette value, and no live run proves it."),
     ("P2", "Datastore and settings data",

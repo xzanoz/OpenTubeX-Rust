@@ -49,8 +49,9 @@
 //! generate the caller saw fail arms no hidden retry.
 //!
 //! Result handling never trusts the webview slot blindly: the
-//! poll script caps the slot's size in the mint window before
-//! it crosses to the shell, and each mint carries a generation
+//! poll script extracts only the known fields and caps each
+//! one in the mint window before anything is serialized or
+//! crosses to the shell, and each mint carries a generation
 //! id the poll must match, so a stale
 //! result from an earlier mint cannot satisfy a later request,
 //! a synchronous bridge throw settles as an error instead of a
@@ -193,16 +194,26 @@ const MAX_GENERATE_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 /// token is a few hundred characters; a slot carrying more is
 /// not a token and must not cross IPC to the renderer.
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
-/// Cap on one raw result-slot reply, enforced in the poll
-/// script before the reply crosses to the shell and again here
-/// before parsing. The slot is written by code running in the
-/// mint window (BotGuard's interpreter included), so its size
-/// is not trusted: a legitimate reply is a token under
-/// [`MAX_TOKEN_BYTES`] (six bytes per character once JSON
-/// escaping is counted twice over) plus a short message, and
-/// anything past this is refused instead of transferred and
-/// parsed into memory on every poll.
+/// Cap on one raw result-slot reply, enforced here before
+/// parsing; the poll script's per-field caps keep a reply it
+/// builds well under this, so this is the second line for a
+/// reply that did not come from that script. The slot is
+/// written by code running in the mint window (BotGuard's
+/// interpreter included), so its size is not trusted: a
+/// legitimate reply is a token under [`MAX_TOKEN_BYTES`] (six
+/// bytes per character once JSON escaping is counted twice
+/// over) plus a short message, and anything past this is
+/// refused instead of transferred and parsed into memory on
+/// every poll.
 const MAX_RESULT_SLOT_BYTES: usize = 256 * 1024;
+/// Longest slot error message the poll script forwards, in
+/// UTF-16 units (the unit JS `length` and `slice` count). The
+/// shell sanitizes a message down to [`MAX_ERROR_CHARS`]
+/// anyway; this bound exists so the poll script truncates
+/// before serializing instead of copying a slot-sized string,
+/// and token plus message at their caps, six escaped bytes
+/// per unit, stay under [`MAX_RESULT_SLOT_BYTES`].
+const MAX_SLOT_MESSAGE_UNITS: usize = 16 * 1024;
 /// Longest proxy URL accepted. A proxy URL is scheme, host,
 /// port, and maybe credentials; anything longer is not one and
 /// must not be parsed, stored, or compared as the attestation's
@@ -1308,19 +1319,41 @@ fn valid_po_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-/// Poll script for the result slot. The size cap is judged in
-/// the mint window, before the reply crosses to the shell:
-/// checking only in [`parse_mint_result`] would still transfer
-/// and allocate a slot of any size on every 100ms poll for the
-/// whole generation timeout. An oversized slot answers the
-/// fixed sentinel `oversized` instead (a legitimate slot
-/// stringifies to `null` or an object, never that word); the
-/// shell-side byte cap in `parse_mint_result` stays as the
-/// second line, since JS length counts UTF-16 units.
+/// Poll script for the result slot. The caps are judged in
+/// the mint window, before the reply crosses to the shell and
+/// before anything slot-sized is allocated there: checking
+/// only in [`parse_mint_result`] would still transfer and
+/// allocate a slot of any size on every 100ms poll for the
+/// whole generation timeout, and stringifying the slot to
+/// measure it would allocate that same string in the webview
+/// first. So the script extracts only the fields
+/// `parse_mint_result` reads, each read once: an overlong
+/// token answers the fixed sentinel `oversized` (a legitimate
+/// reply is `null` or an object, never that word), the
+/// message and code are truncated to bounds the shell would
+/// cut them to anyway, and only that small object is
+/// serialized. Extra fields a hostile slot carries are never
+/// copied. Truncation drops a trailing high surrogate it
+/// split, so the reply stays parseable JSON instead of
+/// reading as pending until the timeout. The shell-side byte
+/// cap in `parse_mint_result` stays as the second line, since
+/// JS length counts UTF-16 units, not bytes.
 fn result_slot_script() -> String {
     format!(
-        "(function(){{var s=JSON.stringify(window.__poTokenResult||null);\
-         return s.length>{MAX_RESULT_SLOT_BYTES}?'oversized':s;}})()"
+        "(function(){{var r=window.__poTokenResult;\
+         if(!r||typeof r!=='object')return 'null';\
+         function cap(s,n){{s=s.slice(0,n);\
+         var c=s.charCodeAt(s.length-1);\
+         return c>=0xd800&&c<=0xdbff?s.slice(0,-1):s;}}\
+         var t=typeof r.token==='string'?r.token:null;\
+         if(t!==null&&t.length>{MAX_TOKEN_BYTES})return 'oversized';\
+         return JSON.stringify({{\
+         status:typeof r.status==='string'?cap(r.status,32):null,\
+         id:typeof r.id==='number'?r.id:null,token:t,\
+         validForSecs:typeof r.validForSecs==='number'?r.validForSecs:null,\
+         code:typeof r.code==='string'?cap(r.code,128):null,\
+         message:typeof r.message==='string'?\
+         cap(r.message,{MAX_SLOT_MESSAGE_UNITS}):null}});}})()"
     )
 }
 
@@ -3244,12 +3277,31 @@ mod tests {
             parse_mint_result(&oversized_raw, 1),
             MintPoll::Failed("PO token minting returned an oversized result".to_string())
         );
-        // The poll script judges that cap in the mint window and
-        // answers a fixed sentinel, so an oversized slot never
-        // crosses to the shell at all; the sentinel settles as
-        // the same failure, quoted or bare.
+        // The poll script judges its caps in the mint window,
+        // before serializing: it never stringifies the slot
+        // itself (that would allocate a slot-sized string in
+        // the webview on every poll, the allocation the cap
+        // exists to prevent), an overlong token answers the
+        // fixed sentinel, and the message is truncated to its
+        // bound before the small extracted object is
+        // serialized. The sentinel settles as the same failure,
+        // quoted or bare.
         let script = result_slot_script();
-        assert!(script.contains(&format!("s.length>{MAX_RESULT_SLOT_BYTES}")));
+        assert!(
+            !script.contains("JSON.stringify(window.__poTokenResult"),
+            "{script}"
+        );
+        let token_cap = script
+            .find(&format!("t.length>{MAX_TOKEN_BYTES}"))
+            .expect("token cap in poll script");
+        let serialize = script
+            .find("JSON.stringify({")
+            .expect("extracted object serialized");
+        assert!(token_cap < serialize, "{script}");
+        assert!(
+            script.contains(&format!("cap(r.message,{MAX_SLOT_MESSAGE_UNITS})")),
+            "{script}"
+        );
         assert!(script.contains("'oversized'"));
         for sentinel in ["oversized", "\"oversized\""] {
             assert_eq!(

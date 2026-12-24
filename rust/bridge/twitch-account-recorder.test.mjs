@@ -796,3 +796,105 @@ test('conflicting logins are ambiguous identity, case is not', () => {
   assert.equal(casedReport.passed, true)
   assert.deepEqual(casedReport.sections.follow.logins, ['SomeChannel'])
 })
+
+test('short secret names and case variants are scrubbed as ids', () => {
+  for (const key of [
+    'code', 'passcode', 'pinCode', 'authValue', 'key', 'mfa',
+    'seed', 'recoveryPhrase'
+  ]) {
+    const snapshot = complete({ live: true })
+    snapshot[key] = 'msg-1'
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual(
+      [report.passed, report.sections.chat.ids], [false, []], key)
+    assert.ok(!JSON.stringify(report).includes('msg-1'), key)
+  }
+  // The same secret in another case, or padded, still matches.
+  for (const value of ['MSG-1', ' msg-1 ']) {
+    const snapshot = complete({ live: true })
+    snapshot.accessToken = value
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual(
+      [report.passed, report.sections.chat.ids], [false, []], value)
+  }
+  // Near-miss field names are not secrets: an author or a
+  // zero error code beside clean evidence still passes.
+  const clean = complete({ live: true })
+  clean.author = 'msg-1'
+  clean.errorCode = 0
+  assert.equal(recordTwitchAccountEvidence(clean).passed, true)
+})
+
+test('zero claims, failure stamps, and login claims veto', () => {
+  for (const mutate of [
+    (s) => { s.chat.ok = 0 },
+    (s) => { s.chat.success = '0' },
+    (s) => { s.chat.hasFailed = true },
+    (s) => { s.chat.failedAt = '2026-12-24T00:00:00Z' },
+    (s) => { s.chat.exceptionMessage = 'boom' },
+    (s) => { s.chat.messages[0].result = { status: 'incomplete' } },
+    (s) => { s.chat.messages[0].result = { status: 'send not confirmed' } },
+    (s) => { s.signIn.loggedIn = false },
+    (s) => { s.signIn.authenticated = false },
+    (s) => { s.passed = 0 }
+  ]) {
+    const snapshot = complete({ live: true })
+    mutate(snapshot)
+    assert.equal(recordTwitchAccountEvidence(snapshot).passed, false)
+  }
+})
+
+test('every named user id and login must agree', () => {
+  for (const mutate of [
+    (s) => { s.signIn.user.userId = '999' },
+    (s) => { s.signIn.id = '999' },
+    (s) => { s.signIn.user.username = 'otheruser' },
+    (s) => { s.signIn.username = 'otheruser' }
+  ]) {
+    const snapshot = complete({ live: true })
+    mutate(snapshot)
+    snapshot.follow.follows = [{ id: '999', login: 'otheruser' }]
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.equal(report.passed, false)
+    assert.equal(report.sections.signIn.ok, false)
+  }
+  // The same identity under every name still passes.
+  const agreed = complete({ live: true })
+  agreed.signIn.user.userId = '123'
+  agreed.signIn.id = 123
+  agreed.signIn.user.username = 'SomeUser'
+  assert.equal(recordTwitchAccountEvidence(agreed).passed, true)
+})
+
+test('wrapper errors and alias variants beside the skeleton veto', () => {
+  for (const wrapper of [
+    { error: 'session failed' },
+    { errors: [{ message: 'boom' }] },
+    { status: 'failed' },
+    { Chat: { status: 'failed' } },
+    { chat_send: { status: 'sent', messages: [{ id: 'msg-1' }] } }
+  ]) {
+    const report = recordTwitchAccountEvidence({
+      ...wrapper,
+      recorderSnapshot: complete({ live: true })
+    })
+    assert.equal(report.passed, false, JSON.stringify(wrapper))
+  }
+  // The console's own clean wrapper still passes.
+  const clean = recordTwitchAccountEvidence({
+    passed: false,
+    verdict: 'manual-pending',
+    errors: [],
+    recorderSnapshot: complete({ live: true })
+  })
+  assert.equal(clean.passed, true)
+
+  // A casing variant beside the real section is a duplicate
+  // claim, and the section itself reports not-ok.
+  const snapshot = complete({ live: true })
+  snapshot.Chat = { status: 'failed' }
+  const report = recordTwitchAccountEvidence(snapshot)
+  assert.deepEqual(
+    [report.passed, report.sections.chat.ok, report.sections.chat.reason],
+    [false, false, 'duplicate section'])
+})

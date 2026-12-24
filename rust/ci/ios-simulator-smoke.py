@@ -9,6 +9,7 @@ APP_PATH overrides the search (used by the local stub test).
 
 import json
 import os
+import plistlib
 import re
 import subprocess
 import sys
@@ -89,15 +90,19 @@ def pick_device():
     return device["udid"]
 
 
-def running_pid(udid):
+def running_pid(udid, expected=None):
     # launchctl list rows are "PID Status Label"; the app row's
     # label carries the bundle id. No row, or a "-" pid, means
-    # the app is not running.
+    # the app is not running. With an expected pid, only that
+    # exact process counts: an extension or helper row whose
+    # label also contains the bundle id must neither stand in
+    # for the app nor shadow its row.
     out = run("xcrun", "simctl", "spawn", udid, "launchctl", "list")
     for line in out.splitlines():
         fields = line.split(None, 2)
         if len(fields) == 3 and BUNDLE_ID in fields[2] \
-                and fields[0].isdigit():
+                and fields[0].isdigit() \
+                and (expected is None or int(fields[0]) == expected):
             return int(fields[0])
     return None
 
@@ -112,17 +117,45 @@ def launch_and_check_alive(udid):
     # Same pid, not just any process: terminate alone would
     # also succeed on a fresh process after a crash, which is
     # the failure this check exists to catch.
-    if running_pid(udid) != pid:
+    if running_pid(udid, pid) != pid:
         sys.exit(f"app did not stay running as pid {pid}")
     return pid
+
+
+def check_app_identity(app):
+    # The workflow verify step asserts every built .app, but
+    # this script also runs standalone with APP_PATH: without
+    # its own identity check, installing a different app on a
+    # simulator that already holds org.opentubex.app would
+    # launch the old copy and pass. DTPlatformName keeps a
+    # device bundle from passing as the simulator build.
+    plist = app / "Info.plist"
+    if not plist.is_file():
+        sys.exit(f"app bundle has no Info.plist: {app}")
+    with plist.open("rb") as f:
+        info = plistlib.load(f)
+    if info.get("CFBundleIdentifier") != BUNDLE_ID:
+        sys.exit(f"CFBundleIdentifier is not {BUNDLE_ID}: "
+                 f"{info.get('CFBundleIdentifier')!r}")
+    if info.get("DTPlatformName") != "iphonesimulator":
+        sys.exit("DTPlatformName is not iphonesimulator: "
+                 f"{info.get('DTPlatformName')!r}")
 
 
 def main():
     app = find_app()
     if not app.is_dir():
         sys.exit(f"app bundle missing: {app}")
+    check_app_identity(app)
     udid = pick_device()
     run("xcrun", "simctl", "bootstatus", udid, "-b", timeout=420)
+    # Remove any earlier install first, for the same stale-copy
+    # reason as the identity check. simctl uninstall fails
+    # when the app is absent; that is the expected fresh case,
+    # and the install below is the real gate either way.
+    print("+ xcrun simctl uninstall", udid, BUNDLE_ID, flush=True)
+    subprocess.run(["xcrun", "simctl", "uninstall", udid, BUNDLE_ID],
+                   text=True, capture_output=True, timeout=120)
     run("xcrun", "simctl", "install", udid, str(app), timeout=180)
     listed = run("xcrun", "simctl", "listapps", udid)
     # Exact quoted key: a substring match would also pass on
@@ -136,7 +169,7 @@ def main():
     # terminate succeeds on any running process.
     run("xcrun", "simctl", "openurl", udid, "opentubex://home")
     time.sleep(3)
-    if running_pid(udid) != pid:
+    if running_pid(udid, pid) != pid:
         sys.exit(f"app restarted or died on deep link (pid {pid})")
     run("xcrun", "simctl", "terminate", udid, BUNDLE_ID)
     print("simulator install, launch, and deep link ok")

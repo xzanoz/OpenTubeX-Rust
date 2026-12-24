@@ -109,8 +109,10 @@
     <code>dist.wasm.lastModified</code> against the fresh
     <code>--verify</code> output for the recorded HEAD, and the
     <code>dist.indexSha256</code> / <code>dist.wasm.sha256</code>
-    stamps against <code>sha256sum</code> of the dist
-    <code>index.html</code> and wasm on disk: a mismatch means the
+    stamps (and the per-asset <code>dist.assets</code> hashes for
+    the JS/CSS/JSON the shell loads) against <code>sha256sum</code>
+    of the dist <code>index.html</code>, wasm, and those assets on
+    disk: a mismatch means the
     evidence came from a stale dist and proves nothing about HEAD,
     however green the checks look. Byte counts and timestamps
     alone can match a different build; the hashes cannot.</li>
@@ -585,9 +587,17 @@ function publishGate () {
     loadProblems: gate.loadProblems.length
   }
   gate.runAllCompleted = runAllOk
+  // runAllOk alone is not the verdict: every run-all check must
+  // still read pass and the dist stamp must still carry its
+  // hashes, so a check or stamp changed after run-all (resize,
+  // late load problem, a rerun that only rewrote one entry)
+  // cannot leave automated-observed standing over it.
   gate.verdict = CHECK_IDS.some(id => gate.checks[id].status === 'fail')
     ? 'blocked-manual-pending'
-    : runAllOk && resourceObserverOk &&
+    : runAllOk &&
+        RUN_ALL_IDS.every(id => gate.checks[id].status === 'pass') &&
+        gate.dist?.wasm?.sha256 && gate.dist?.indexSha256 &&
+        resourceObserverOk &&
         gate.loadProblems.length === 0 &&
         gate.checks.extractor.status === 'pass' &&
         gate.checks.bgutils.status === 'pass'
@@ -701,8 +711,12 @@ try {
   }
   resourceObserver = new PerformanceObserver(list => {
     for (const entry of list.getEntries()) {
-      if (entry.responseStatus >= 400 &&
-          entry.name.startsWith(location.origin)) {
+      // Status 0 on a same-origin resource means no HTTP response
+      // ever arrived (connection dropped, aborted fetch): the
+      // >= 400 test alone called that clean. Cross-origin opaque
+      // entries also read 0, so this stays same-origin only.
+      if (entry.name.startsWith(location.origin) &&
+          (entry.responseStatus >= 400 || entry.responseStatus === 0)) {
         noteLoadProblem('http-status', `${entry.responseStatus} ${entry.name}`)
       }
     }
@@ -760,11 +774,11 @@ addEventListener('resize', () => {
   // makes it stale, so drop it back to FAIL until rerun at phone
   // width instead of letting the copied JSON claim both sizes.
   if (gate.checks.viewport.status === 'pass' &&
-      (innerWidth > 480 || innerHeight < 480)) {
+      (innerWidth < 320 || innerWidth > 480 || innerHeight < 480)) {
     setCheck('viewport', false,
       `FAIL: stale viewport pass invalidated by resize to ` +
       `${innerWidth}x${innerHeight}; rerun at a phone viewport ` +
-      '(width <= 480, height >= 480)')
+      '(width 320-480, height >= 480)')
   } else {
     publishGate()
   }
@@ -785,7 +799,10 @@ visualViewport?.addEventListener('resize', () => {
 
 document.getElementById('env-check').addEventListener('click', () => {
   showEnv().forEach(line => log(`env ${line}`))
-  const phoneWidth = innerWidth <= 480 && innerHeight >= 480
+  // A sliver window under 320 CSS px is not a phone viewport
+  // either; the runbook sizes are 360x740 and 390x844.
+  const phoneWidth = innerWidth >= 320 && innerWidth <= 480 &&
+    innerHeight >= 480
   const scrollWidth = Math.max(document.documentElement.scrollWidth,
     document.body?.scrollWidth ?? 0)
   const noOverflow = scrollWidth <= innerWidth
@@ -800,6 +817,9 @@ document.getElementById('env-check').addEventListener('click', () => {
     ['1', '1.0'].includes(tokens['initial-scale']) &&
     tokens['viewport-fit'] === 'cover'
   const touch = navigator.maxTouchPoints > 0
+  // A touchscreen laptop in a narrow window has touch points but
+  // a fine primary pointer; a phone's primary pointer is coarse.
+  const coarsePointer = matchMedia('(pointer: coarse)').matches
   // Pinch zoom shrinks the visual viewport without changing
   // innerWidth; a zoomed-in page is not the layout a phone user
   // gets, so require the zoom reset.
@@ -807,10 +827,11 @@ document.getElementById('env-check').addEventListener('click', () => {
   const zoomReset = zoomScale >= 0.99 && zoomScale <= 1.01
   // Plain http on a LAN address is a layout-only look (runbook):
   // it must not earn the viewport pass gate evidence rests on.
-  const ok = phoneWidth && noOverflow && metaOk && touch && zoomReset &&
-    isSecureContext
-  log(`viewport check: phoneViewport(<=480x>=480)=${phoneWidth} noOverflow=${noOverflow} ` +
+  const ok = phoneWidth && noOverflow && metaOk && touch &&
+    coarsePointer && zoomReset && isSecureContext
+  log(`viewport check: phoneViewport(320-480x>=480)=${phoneWidth} noOverflow=${noOverflow} ` +
     `viewportMetaOk=${metaOk} (${metas.length} meta) touch=${touch} ` +
+    `coarsePointer=${coarsePointer} ` +
     `visualScale=${visualViewport?.scale ?? 'n/a'} ` +
     `secureContext=${isSecureContext}`)
   setCheck('viewport', ok,
@@ -819,6 +840,7 @@ document.getElementById('env-check').addEventListener('click', () => {
        : `FAIL: width=${innerWidth} height=${innerHeight} ` +
          `scrollWidth=${scrollWidth} ` +
          `viewportMetaOk=${metaOk} maxTouchPoints=${navigator.maxTouchPoints} ` +
+         `coarsePointer=${coarsePointer} ` +
          `visualScale=${visualViewport?.scale ?? 'n/a'} ` +
          `secureContext=${isSecureContext}` +
          ' (run at a touch phone viewport, e.g. 360x740, zoom reset, ' +
@@ -840,7 +862,10 @@ async function fetchWithTimeout (url, options = {}, ms = 15000) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), ms)
   try {
-    return await fetch(url, { ...options, signal: controller.signal })
+    // no-store: a cached index/asset from before a dist rebuild
+    // must not earn the dist pass for the dist now on disk.
+    return await fetch(url,
+      { cache: 'no-store', ...options, signal: controller.signal })
   } finally {
     clearTimeout(timer)
   }
@@ -859,7 +884,8 @@ document.getElementById('dist').addEventListener('click', async (event) => {
   // nothing or ships a wildcard script-src.
   let assetsOk = true
   const stamp = {
-    indexBytes: null, indexSha256: null, wasm: null,
+    indexBytes: null, indexSha256: null, indexLastModified: null,
+    wasm: null, assets: [],
     at: new Date().toISOString()
   }
   const assets = ['player-bridge.js', 'shaka-player.js',
@@ -869,6 +895,16 @@ document.getElementById('dist').addEventListener('click', async (event) => {
     const html = await indexRes.text()
     log(`dist GET index.html: HTTP ${indexRes.status}, ${html.length} chars`)
     if (!indexRes.ok) assetsOk = false
+    // A redirect means the bytes judged below are not the dist
+    // index at the recorded path (a stale build mounted elsewhere
+    // answers 200 just as well); the stamp would bind to it.
+    if (new URL(indexRes.url).pathname !==
+        new URL(DIST + 'index.html', location.href).pathname) {
+      assetsOk = false
+      log(`dist index redirected to ${redactUrls(indexRes.url)}; ` +
+        'not the dist index at the recorded path')
+    }
+    stamp.indexLastModified = indexRes.headers.get('last-modified')
     // A 200 index served as anything but HTML (JSON error body,
     // text/plain from a misconfigured static server) is not the
     // app shell a browser would run, however parseable its text.
@@ -877,7 +913,17 @@ document.getElementById('dist').addEventListener('click', async (event) => {
       assetsOk = false
       log(`dist index content-type ${indexType || '(none)'} is not text/html`)
     }
-    const metas = name => (html.match(/<meta\b[^>]*>/gi) ?? [])
+    // Metas inside HTML comments are not metas, and a CSP or
+    // viewport meta outside <head> is not the policy/layout the
+    // browser applies to the app: judge only uncommented head
+    // metas, or a commented-out strict CSP passes a dist that
+    // ships no CSP at all. References below get the same
+    // comment-stripped text, so a commented-out script neither
+    // earns nor fails the asset check.
+    const cleanHtml = html.replace(/<!--[\s\S]*?-->/g, '')
+    const headHtml =
+      cleanHtml.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i)?.[1] ?? ''
+    const metas = name => (headHtml.match(/<meta\b[^>]*>/gi) ?? [])
       .filter(tag => new RegExp(
         `(?:name|http-equiv)\\s*=\\s*["']${name}["']`, 'i').test(tag))
       .map(tag => tag.match(/content\s*=\s*"([^"]*)"/i)?.[1] ??
@@ -910,6 +956,12 @@ document.getElementById('dist').addEventListener('click', async (event) => {
     // nonces (the shipped policy's 'unsafe-inline'/'unsafe-eval'
     // included, by design).
     const hostSource = s => !s.startsWith("'")
+    // worker-src (and child-src, its fallback) load script too:
+    // a host source there runs remote code in a worker however
+    // tight script-src reads. blob: is the shipped spelling for
+    // workers built from same-origin code, so it stays allowed.
+    const workerSources = [...(directives['worker-src'] ?? []),
+      ...(directives['child-src'] ?? [])]
     const cspOk = csps.length === 1 &&
       directives['default-src']?.join(' ') === "'self'" &&
       directives['object-src']?.join(' ') === "'none'" &&
@@ -917,26 +969,27 @@ document.getElementById('dist').addEventListener('click', async (event) => {
       script.includes("'self'") && script.includes("'wasm-unsafe-eval'") &&
       ![...script,
         ...(directives['script-src-elem'] ?? []),
-        ...(directives['script-src-attr'] ?? [])].some(hostSource)
+        ...(directives['script-src-attr'] ?? [])].some(hostSource) &&
+      !workerSources.some(s => hostSource(s) && s !== 'blob:')
     log(`dist index meta: viewportOk=${viewportOk} (${viewports.length} meta), ` +
       `cspOk=${cspOk} (${csps.length} meta)`)
     if (!viewportOk || !cspOk) assetsOk = false
-    if (/<base\b/i.test(html)) {
+    if (/<base\b/i.test(cleanHtml)) {
       // A <base> retargets every relative reference below, so
       // HEADing them under dist/ would prove nothing.
       assetsOk = false
       log('dist index has a <base> tag; relative references retargeted')
     }
     const refs = [
-      ...[...html.matchAll(/(?<![-\w])(?:src|href|poster|data|action|background|cite|longdesc|manifest)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)]
+      ...[...cleanHtml.matchAll(/(?<![-\w])(?:src|href|poster|data|action|background|cite|longdesc|manifest)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)]
         .map(m => m[1] ?? m[2] ?? m[3]),
-      ...[...html.matchAll(/\b(?:from|import|init|fetch|importScripts)\s*\(?\s*['"`]([^'"`]+)['"`]/g)]
+      ...[...cleanHtml.matchAll(/\b(?:from|import|init|fetch|importScripts)\s*\(?\s*['"`]([^'"`]+)['"`]/g)]
         .map(m => m[1]),
-      ...[...html.matchAll(/\bnew\s+(?:URL|Worker)\s*\(\s*['"`]([^'"`]+)['"`]/g)]
+      ...[...cleanHtml.matchAll(/\bnew\s+(?:URL|Worker)\s*\(\s*['"`]([^'"`]+)['"`]/g)]
         .map(m => m[1]),
       // srcset candidates are local references too (data: skipped
       // whole, its commas are payload, not separators).
-      ...[...html.matchAll(/\bsrcset\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)]
+      ...[...cleanHtml.matchAll(/\bsrcset\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)]
         .flatMap(m => {
           const value = m[1] ?? m[2]
           return value.includes('data:')
@@ -945,8 +998,40 @@ document.getElementById('dist').addEventListener('click', async (event) => {
                 .filter(Boolean)
         })
     ]
-    const local = [...new Set(refs.map(r => r.split(/[?#]/)[0])
-      .filter(r => r && !/^([a-z][a-z0-9+.-]*:|\/\/|#)/i.test(r)))]
+    // A load-bearing reference to another origin is not a dist
+    // asset this check can vouch for, and under script-src 'self'
+    // it is a broken or hostile shell either way; an <a href>
+    // link is not load-bearing and stays allowed. Same-origin
+    // absolute references are local references in long spelling:
+    // normalize them under dist/ instead of dropping them from
+    // the asset list unchecked.
+    const distPath = new URL(DIST, location.href).pathname
+    for (const ref of [...cleanHtml.matchAll(
+      /<(?:script|link|img|iframe|source|video|audio|embed|track|input)\b[^>]*?(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)]
+      .map(m => m[1] ?? m[2] ?? m[3])) {
+      if (!/^(?:https?:)?\/\//i.test(ref)) continue
+      let parsed
+      try { parsed = new URL(ref, location.href) } catch { continue }
+      if (parsed.origin !== location.origin) {
+        assetsOk = false
+        log(`dist index loads a cross-origin reference: ${redactUrls(ref)}`)
+      }
+    }
+    const local = [...new Set(refs.map(r => {
+      const bare = r.split(/[?#]/)[0]
+      if (/^https?:\/\//i.test(bare)) {
+        try {
+          const parsed = new URL(bare)
+          if (parsed.origin !== location.origin) return bare
+          // Same origin but outside dist/ is an outside reference
+          // in long spelling; the ../ form trips the check below.
+          return parsed.pathname.startsWith(distPath)
+            ? parsed.pathname.slice(distPath.length)
+            : `..${parsed.pathname}`
+        } catch { return bare }
+      }
+      return bare
+    }).filter(r => r && !/^([a-z][a-z0-9+.-]*:|\/\/|#)/i.test(r)))]
     for (const ref of local) {
       const rel = ref.replace(/^\.\//, '').replace(/^\//, '')
       if (rel === '..' || rel.startsWith('../') || rel.includes('/../') ||
@@ -973,46 +1058,72 @@ document.getElementById('dist').addEventListener('click', async (event) => {
   for (const asset of assets) {
     try {
       const isWasm = asset.endsWith('.wasm')
-      // The wasm is GET, not HEAD: its stamp hashes the actual
-      // bytes and checks the \0asm magic, so a same-size,
-      // same-timestamp different build (or an HTML fallback with
-      // a forged content-type) cannot pass as the dist for HEAD.
+      // Code/config assets are GET, not HEAD: the stamp hashes
+      // their actual bytes (the wasm also gets its \0asm magic
+      // checked), so a same-size, same-timestamp different build
+      // (or an HTML fallback with a forged content-type) cannot
+      // pass as the dist for HEAD. HEAD alone proved only that
+      // something answered, never which bytes the app would run.
+      const isCode = /\.(?:m?js|css|json|wasm)$/i.test(asset)
       const res = await fetchWithTimeout(DIST + asset,
-        isWasm ? {} : { method: 'HEAD' }, isWasm ? 30000 : 15000)
-      if (isWasm) {
-        // Bind the JSON to the dist it actually checked: the parent
-        // compares wasm name/bytes/hash against the fresh
-        // build-dist.sh --verify output and sha256sum for HEAD; a
-        // mismatch means this evidence came from a stale dist. A
-        // second wasm would make the singular stamp ambiguous, so
-        // it fails the check.
-        if (stamp.wasm) {
-          assetsOk = false
-          log(`dist references more than one wasm: ${stamp.wasm.path}, ${asset}`)
-        }
+        isCode ? {} : { method: 'HEAD' }, isWasm ? 30000 : 15000)
+      if (new URL(res.url).pathname !==
+          new URL(DIST + asset, location.href).pathname) {
+        assetsOk = false
+        log(`dist asset ${asset} redirected to ${redactUrls(res.url)}; ` +
+          'not the asset at the recorded path')
+      }
+      if (isCode) {
         const body = await res.arrayBuffer()
-        const head = new Uint8Array(body.slice(0, 4))
-        if (!(head[0] === 0 && head[1] === 0x61 &&
-              head[2] === 0x73 && head[3] === 0x6d)) {
+        if (!body.byteLength) {
           assetsOk = false
-          log(`dist wasm ${asset}: missing \\0asm magic bytes`)
+          log(`dist asset ${asset}: empty body`)
         }
-        const declared = Number(res.headers.get('content-length'))
-        if (declared && declared !== body.byteLength) {
-          assetsOk = false
-          log(`dist wasm ${asset}: content-length ${declared} != ` +
-            `${body.byteLength} bytes received`)
-        }
-        stamp.wasm = {
-          path: asset,
-          bytes: body.byteLength || null,
-          lastModified: res.headers.get('last-modified'),
+        stamp.assets.push({
+          path: asset, bytes: body.byteLength || null,
           sha256: await sha256Hex(body)
+        })
+        if (isWasm) {
+          // Bind the JSON to the dist it actually checked: the
+          // parent compares wasm name/bytes/hash against the
+          // fresh build-dist.sh --verify output and sha256sum
+          // for HEAD; a mismatch means this evidence came from a
+          // stale dist. A second wasm would make the singular
+          // stamp ambiguous, so it fails the check.
+          if (stamp.wasm) {
+            assetsOk = false
+            log(`dist references more than one wasm: ${stamp.wasm.path}, ${asset}`)
+          }
+          const head = new Uint8Array(body.slice(0, 4))
+          if (!(head[0] === 0 && head[1] === 0x61 &&
+                head[2] === 0x73 && head[3] === 0x6d)) {
+            assetsOk = false
+            log(`dist wasm ${asset}: missing \\0asm magic bytes`)
+          }
+          const declared = Number(res.headers.get('content-length'))
+          if (declared && declared !== body.byteLength) {
+            assetsOk = false
+            log(`dist wasm ${asset}: content-length ${declared} != ` +
+              `${body.byteLength} bytes received`)
+          }
+          stamp.wasm = {
+            path: asset,
+            bytes: body.byteLength || null,
+            lastModified: res.headers.get('last-modified'),
+            sha256: await sha256Hex(body)
+          }
         }
       }
-      log(`dist HEAD ${asset}: HTTP ${res.status}` +
+      log(`dist ${isCode ? 'GET' : 'HEAD'} ${asset}: HTTP ${res.status}` +
         ` content-length=${res.headers.get('content-length') ?? '?'}`)
-      if (!res.ok || res.headers.get('content-length') === '0') assetsOk = false
+      if (!res.ok) assetsOk = false
+      // A HEAD asset with no (or zero) content-length may be an
+      // empty file the status alone called reachable; without a
+      // positive length its non-emptiness is unproven.
+      if (!isCode && !(Number(res.headers.get('content-length')) > 0)) {
+        assetsOk = false
+        log(`dist HEAD ${asset}: no positive content-length`)
+      }
       // An SPA fallback answers a missing .js/.wasm with the HTML
       // shell at 200; status and length alone called that
       // reachable. A non-HTML asset served as text/html is the
@@ -1033,10 +1144,12 @@ document.getElementById('dist').addEventListener('click', async (event) => {
   // context) cannot be bound to the --verify output for HEAD, so
   // it cannot earn the dist pass however reachable the assets are.
   if (!stamp.wasm?.bytes || !stamp.wasm?.lastModified ||
-      !stamp.wasm?.sha256 || !stamp.indexSha256) {
+      !stamp.wasm?.sha256 || !stamp.indexSha256 ||
+      !stamp.assets.length ||
+      stamp.assets.some(asset => !asset.bytes || !asset.sha256)) {
     assetsOk = false
-    log('dist stamp incomplete: wasm bytes/lastModified/sha256 or ' +
-      'indexSha256 missing')
+    log('dist stamp incomplete: wasm bytes/lastModified/sha256, ' +
+      'indexSha256, or a code asset bytes/sha256 missing')
   }
   gate.dist = stamp
   log(`dist stamp: indexBytes=${stamp.indexBytes} ` +
@@ -1603,9 +1716,13 @@ document.getElementById('run-all').addEventListener('click', async (event) => {
       }
     }
     // Clean-load is judged last, over everything the gate just
-    // loaded. After an abort it can only fail (a required check
-    // never ran) or judge what already loaded; it never upgrades
-    // the aborted run.
+    // loaded. Observer and CSP-violation delivery is async: a
+    // short settle lets a 404/CSP event from the last step land
+    // before the judgement instead of after it (where only the
+    // publish downgrade would catch it). After an abort it can
+    // only fail (a required check never ran) or judge what
+    // already loaded; it never upgrades the aborted run.
+    await new Promise(resolve => setTimeout(resolve, 500))
     evaluateClean()
     log(`run-all: clean -> ${gate.checks.clean.status}`)
     const ids = RUN_ALL_IDS

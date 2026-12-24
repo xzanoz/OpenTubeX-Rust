@@ -241,7 +241,9 @@ impl FormatId {
             return None;
         }
         Some(Self {
-            itag: itag.parse().ok()?,
+            // Itag 0 is the unset default a header omitting the
+            // field decodes to; it names no format.
+            itag: itag.parse().ok().filter(|itag| *itag > 0)?,
             last_modified: last_modified.parse().ok()?,
             xtags: (!xtags.is_empty()).then(|| xtags.to_owned()),
         })
@@ -250,12 +252,15 @@ impl FormatId {
     /// `isSameSabrFormat`: a received header that omits the zero
     /// fields still names the requested format.
     pub fn matches_received(&self, received: Option<&FormatId>) -> bool {
-        received.is_some_and(|received| {
-            received.itag == self.itag
-                && received.last_modified == self.last_modified
-                && received.xtags.as_deref().unwrap_or_default()
-                    == self.xtags.as_deref().unwrap_or_default()
-        })
+        // A wanted itag of 0 (hand-built) must not match the
+        // empty FormatId message a header can carry.
+        self.itag > 0
+            && received.is_some_and(|received| {
+                received.itag == self.itag
+                    && received.last_modified == self.last_modified
+                    && received.xtags.as_deref().unwrap_or_default()
+                        == self.xtags.as_deref().unwrap_or_default()
+            })
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -279,11 +284,14 @@ impl FormatId {
                 (2, ProtoValue::Varint(v)) => format.last_modified = v,
                 (3, ProtoValue::Bytes(v)) => {
                     // Reject, not truncate: a cut value could alias
-                    // the wanted format's xtags.
+                    // the wanted format's xtags. Strict UTF-8 for
+                    // the same reason: lossy decoding maps any
+                    // invalid byte onto U+FFFD, which a wanted
+                    // xtags could literally carry.
                     if v.len() > MAX_XTAGS_BYTES {
                         return None;
                     }
-                    format.xtags = Some(String::from_utf8_lossy(v).into_owned())
+                    format.xtags = Some(std::str::from_utf8(v).ok()?.to_owned())
                 }
                 // A known field with a foreign wire type is a
                 // malformed message, not an absent field keeping
@@ -861,7 +869,9 @@ impl SabrSession {
             .next_request_policy
             .as_ref()
             .and_then(|policy| policy.playback_cookie.as_ref())
-            .filter(|cookie| cookie.len() <= MAX_UMP_METADATA_BYTES)
+            // An empty cookie is the proto default, not a clear:
+            // it must not erase the cookie the session echoes.
+            .filter(|cookie| !cookie.is_empty() && cookie.len() <= MAX_UMP_METADATA_BYTES)
         {
             self.playback_cookie = Some(cookie.clone());
         }
@@ -883,31 +893,33 @@ impl SabrSession {
         for event in &response.context_events {
             match event {
                 SabrContextEvent::Update(update) => {
-                    if update.value.is_empty() || update.value.len() > MAX_UMP_METADATA_BYTES {
-                        continue;
-                    }
-                    // A long session must not accumulate unbounded
-                    // distinct context types across responses; the
-                    // per-response cap alone does not bound that.
-                    // The stored values share one byte budget too:
-                    // each value may ride the per-response cap, so
-                    // distinct types alone could otherwise retain
-                    // entries-times-cap bytes and clone them into
-                    // every later request.
-                    let known = self.contexts.get(&update.context_type);
-                    let replaced_bytes = known.map_or(0, Vec::len);
-                    if !(update.keep_existing && known.is_some())
-                        && (known.is_some() || self.contexts.len() < MAX_UMP_METADATA_ENTRIES)
-                        && stored_bytes
-                            .saturating_sub(replaced_bytes)
-                            .saturating_add(update.value.len())
-                            <= MAX_UMP_METADATA_BYTES
-                    {
-                        stored_bytes = stored_bytes
-                            .saturating_sub(replaced_bytes)
-                            .saturating_add(update.value.len());
-                        self.contexts
-                            .insert(update.context_type, update.value.clone());
+                    // An empty or over-budget value stores nothing,
+                    // but its activation below still applies, as
+                    // KEEP_EXISTING's does.
+                    if !update.value.is_empty() && update.value.len() <= MAX_UMP_METADATA_BYTES {
+                        // A long session must not accumulate unbounded
+                        // distinct context types across responses; the
+                        // per-response cap alone does not bound that.
+                        // The stored values share one byte budget too:
+                        // each value may ride the per-response cap, so
+                        // distinct types alone could otherwise retain
+                        // entries-times-cap bytes and clone them into
+                        // every later request.
+                        let known = self.contexts.get(&update.context_type);
+                        let replaced_bytes = known.map_or(0, Vec::len);
+                        if !(update.keep_existing && known.is_some())
+                            && (known.is_some() || self.contexts.len() < MAX_UMP_METADATA_ENTRIES)
+                            && stored_bytes
+                                .saturating_sub(replaced_bytes)
+                                .saturating_add(update.value.len())
+                                <= MAX_UMP_METADATA_BYTES
+                        {
+                            stored_bytes = stored_bytes
+                                .saturating_sub(replaced_bytes)
+                                .saturating_add(update.value.len());
+                            self.contexts
+                                .insert(update.context_type, update.value.clone());
+                        }
                     }
                     // Activation applies even when KEEP_EXISTING
                     // retains the value, as in the source.
@@ -1350,7 +1362,21 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                         }
                         // Check before copying: extending first
                         // would briefly hold up to twice the cap.
+                        // The declared length caps the copy too: a
+                        // header naming 3 bytes must not buffer a
+                        // whole response of media before the
+                        // mismatch is judged at MEDIA_END.
                         let data = &payload[used..];
+                        if let Some(expected) = selected.segment_length_bytes {
+                            // Validated 0..=response cap at header
+                            // selection, so the cast cannot wrap.
+                            if media.len() + data.len() > expected as usize {
+                                return Err(Error::Protocol(format!(
+                                    "segment length mismatch: expected {expected}, received {}",
+                                    media.len() + data.len()
+                                )));
+                            }
+                        }
                         if data.len() > MAX_SABR_RESPONSE_BYTES - media.len() {
                             return Err(Error::TooLarge);
                         }
@@ -1389,7 +1415,19 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 // source; overwriting it with defaults would drop
                 // the cookie and the backoff a retry must honor.
                 charge_metadata(1, payload.len())?;
-                if let Some(policy) = NextRequestPolicy::decode(payload) {
+                if let Some((mut policy, backoff_present)) = NextRequestPolicy::decode(payload) {
+                    // A later part carrying only one field must
+                    // not erase the other field an earlier part
+                    // in the same response carried, as a malformed
+                    // part leaves the earlier policy standing.
+                    if let Some(previous) = parsed.next_request_policy.take() {
+                        if policy.playback_cookie.is_none() {
+                            policy.playback_cookie = previous.playback_cookie;
+                        }
+                        if !backoff_present {
+                            policy.backoff_time_ms = previous.backoff_time_ms;
+                        }
+                    }
                     parsed.next_request_policy = Some(policy);
                 }
             }
@@ -1405,9 +1443,13 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 // fresh string per part outside the budget.
                 charge_metadata(1, payload.len())?;
                 let url = proto_bytes_field(payload, 1);
+                // Strict UTF-8, judged before the copy: lossy
+                // decoding would rewrite invalid query bytes to
+                // U+FFFD and POST to a URL the server never sent.
                 if let Some(url) = url
                     .filter(|url| url.len() <= MAX_SABR_URL_BYTES)
-                    .map(|url| String::from_utf8_lossy(url).into_owned())
+                    .and_then(|url| std::str::from_utf8(url).ok())
+                    .map(str::to_owned)
                 {
                     if validate_sabr_url(&url).is_ok() {
                         parsed.redirect_url = Some(url);
@@ -1447,10 +1489,14 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 // the source: a later status part (or an empty or
                 // malformed one decoding to no status) must not
                 // read a refused token back as accepted and send
-                // the caller into handshake retries with it.
+                // the caller into handshake retries with it. An
+                // empty/malformed/overflowing part erases no
+                // earlier status either: status 2 is the caller's
+                // signal to mint a fresh token.
                 if parsed.stream_protection_status != Some(3) {
-                    parsed.stream_protection_status =
-                        proto_varint_field(payload, 1).and_then(proto_i32);
+                    if let Some(status) = proto_varint_field(payload, 1).and_then(proto_i32) {
+                        parsed.stream_protection_status = Some(status);
+                    }
                 }
             }
             part_id::SABR_CONTEXT_UPDATE => {
@@ -1575,25 +1621,32 @@ impl MediaHeader {
 
 impl NextRequestPolicy {
     /// `None` on malformed protobuf framing: the part is skipped
-    /// whole, never read as a default policy.
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    /// whole, never read as a default policy. The bool reports
+    /// whether a backoff field was present, so merging parts can
+    /// tell an absent backoff from an explicit zero. An empty
+    /// cookie is the proto default and reads as absent; a backoff
+    /// past i32 malforms the part instead of reading as zero
+    /// (a retry with no wait).
+    fn decode(bytes: &[u8]) -> Option<(Self, bool)> {
         let mut policy = Self {
             backoff_time_ms: 0,
             playback_cookie: None,
         };
+        let mut backoff_present = false;
         for field in ProtoFields::new(bytes) {
             match field.ok()? {
                 (4, ProtoValue::Varint(value)) => {
-                    policy.backoff_time_ms = proto_i32(value).unwrap_or_default();
+                    policy.backoff_time_ms = proto_i32(value)?;
+                    backoff_present = true;
                 }
                 (7, ProtoValue::Bytes(value)) => {
-                    policy.playback_cookie = Some(value.to_vec());
+                    policy.playback_cookie = (!value.is_empty()).then(|| value.to_vec());
                 }
                 (4 | 7, _) => return None,
                 _ => {}
             }
         }
-        Some(policy)
+        Some((policy, backoff_present))
     }
 }
 
@@ -2133,6 +2186,12 @@ fn parse_sidx(box_bytes: &[u8], sidx_offset: u64) -> Result<Sidx, Error> {
     let first_offset = read_time(&mut cursor)?;
     let _reserved = take(&mut cursor, 2)?;
     let reference_count = u16::from_be_bytes(take(&mut cursor, 2)?.try_into().unwrap());
+    // Judged before the allocation: a tiny box declaring 65_535
+    // references must not reserve the list it cannot fill. Each
+    // reference is three 32-bit words.
+    if box_bytes.len() - cursor < usize::from(reference_count) * 12 {
+        return Err(Error::Protocol("truncated sidx box".into()));
+    }
 
     let mut references = Vec::with_capacity(usize::from(reference_count));
     let mut unscaled_start = u128::from(earliest_presentation_time);
@@ -2629,6 +2688,18 @@ pub fn dash_manifest(
         if !format.is_audio() && !format.mime_type.starts_with("video/") {
             continue;
         }
+        // Itag 0 names no format, and an over-long xtags (a
+        // hand-built format; received ones cap at the bridge)
+        // must not be copied into every manifest string.
+        if format.format_id.itag <= 0
+            || format
+                .format_id
+                .xtags
+                .as_ref()
+                .is_some_and(|xtags| xtags.len() > MAX_XTAGS_BYTES)
+        {
+            continue;
+        }
         let id = format.format_id.to_string_id();
         if !seen.insert(id) {
             continue;
@@ -2703,8 +2774,14 @@ pub fn dash_manifest(
             // $Time$ per segment); otherwise the format's own
             // segmentDurationSec paces the template, falling back
             // to the caller's nominal duration.
-            match format.segment_references(options.duration_ms) {
-                Some(segments) if !format.segments.is_empty() => {
+            // Only measured segments become a timeline; asking a
+            // tiled format for its references would allocate the
+            // whole list just to discard it here.
+            match (!format.segments.is_empty())
+                .then(|| format.segment_references(options.duration_ms))
+                .flatten()
+            {
+                Some(segments) => {
                     mpd.push_str(&format!(
                         "<SegmentTemplate timescale=\"1000\" startNumber=\"{}\" \
                          initialization=\"{segment_base}&amp;init\" \
@@ -3093,6 +3170,11 @@ mod tests {
             })
         );
         assert_eq!(FormatId::parse("nope"), None);
+        // Itag 0 is the unset default, not a format: the string
+        // form refuses it, and a hand-built wanted 0 does not
+        // match the empty FormatId message a header can carry.
+        assert_eq!(FormatId::parse("0-0-"), None);
+        assert!(!FormatId::new(0).matches_received(Some(&FormatId::new(0))));
         // A received header omitting the zero fields still matches.
         assert!(FormatId::new(251).matches_received(Some(&FormatId::new(251))));
         assert!(!FormatId::new(251).matches_received(None));
@@ -3365,6 +3447,16 @@ mod tests {
         assert!(matches!(
             parse_ump_response(&body, &wanted()),
             Err(Error::Protocol(message)) if message.contains("expected 5, received 3")
+        ));
+
+        // Media past the declared length is refused as it
+        // arrives, before the excess is copied: a header naming
+        // 3 bytes must not buffer a whole response first.
+        let mut body = media_header(1, &wanted().format_id, 2, false, Some(3));
+        body.extend(media_part(part_id::MEDIA, 1, b"audio"));
+        assert!(matches!(
+            parse_ump_response(&body, &wanted()),
+            Err(Error::Protocol(message)) if message.contains("expected 3, received 5")
         ));
 
         assert!(matches!(
@@ -3947,6 +4039,38 @@ mod tests {
     }
 
     #[test]
+    fn invalid_utf8_xtags_and_redirect_do_not_alias() {
+        // Lossy decoding maps any invalid byte onto U+FFFD: a
+        // received xtags of one 0xff byte would match a wanted
+        // xtags literally carrying that replacement character.
+        let mut lookup = wanted();
+        lookup.format_id.xtags = Some("\u{fffd}".to_owned());
+        let mut format_id = Vec::new();
+        put_varint_field(&mut format_id, 1, 251);
+        put_varint_field(&mut format_id, 2, 123);
+        put_bytes_field(&mut format_id, 3, &[0xff]);
+        let mut header = Vec::new();
+        put_varint_field(&mut header, 1, 1);
+        put_varint_field(&mut header, 9, 2);
+        put_bytes_field(&mut header, 13, &format_id);
+        put_varint_field(&mut header, 14, 3);
+        let mut body = part(part_id::MEDIA_HEADER, &header);
+        body.extend(media_part(part_id::MEDIA, 1, b"abc"));
+        body.extend(media_part(part_id::MEDIA_END, 1, b""));
+        assert_eq!(parse_ump_response(&body, &lookup).unwrap().media, None);
+
+        // Same for the redirect URL: invalid query bytes are not
+        // rewritten to U+FFFD and POSTed to as a different URL.
+        let mut redirect = Vec::new();
+        let mut url = b"https://rr1---sn-abc.googlevideo.com/videoplayback?x=".to_vec();
+        url.push(0xff);
+        put_bytes_field(&mut redirect, 1, &url);
+        let parsed =
+            parse_ump_response(&part(part_id::SABR_REDIRECT, &redirect), &wanted()).unwrap();
+        assert_eq!(parsed.redirect_url, None);
+    }
+
+    #[test]
     fn contributing_media_chunks_are_capped() {
         // Contributing MEDIA parts charge no metadata entry, so a
         // body of one-byte chunks looped tens of millions of times
@@ -4000,6 +4124,19 @@ mod tests {
             assert_eq!(parsed.stream_protection_status, Some(3));
         }
 
+        // An empty or overflowing status part erases no earlier
+        // status either: status 2 is the mint-a-fresh-token
+        // signal and must survive junk after it.
+        for tail in [
+            part(part_id::STREAM_PROTECTION_STATUS, &[]),
+            protection((1u64 << 32) + 2),
+        ] {
+            let mut body = protection(2);
+            body.extend(tail);
+            let parsed = parse_ump_response(&body, &wanted()).unwrap();
+            assert_eq!(parsed.stream_protection_status, Some(2));
+        }
+
         // A malformed policy part leaves the earlier cookie and
         // backoff standing instead of overwriting both with
         // defaults a retry would hammer through.
@@ -4015,6 +4152,44 @@ mod tests {
             policy.playback_cookie.as_deref(),
             Some(&b"cookie-bytes"[..])
         );
+
+        // A later policy part carrying only one field merges
+        // with the earlier part instead of erasing the other
+        // field, an empty cookie erases nothing, and a backoff
+        // past i32 malforms its part instead of reading as a
+        // zero wait.
+        let policy_part = |backoff: Option<u64>, cookie: Option<&[u8]>| {
+            let mut payload = Vec::new();
+            if let Some(backoff) = backoff {
+                put_varint_field(&mut payload, 4, backoff);
+            }
+            if let Some(cookie) = cookie {
+                put_bytes_field(&mut payload, 7, cookie);
+            }
+            part(part_id::NEXT_REQUEST_POLICY, &payload)
+        };
+        let mut body = policy_part(Some(250), Some(b"cookie-bytes"));
+        body.extend(policy_part(Some(500), None));
+        body.extend(policy_part(None, Some(b"new-cookie")));
+        body.extend(policy_part(Some(600), Some(b"")));
+        body.extend(policy_part(Some((1u64 << 32) + 1), Some(b"junk")));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        let policy = parsed.next_request_policy.unwrap();
+        assert_eq!(policy.backoff_time_ms, 600);
+        assert_eq!(policy.playback_cookie.as_deref(), Some(&b"new-cookie"[..]));
+
+        // An empty cookie applied to a session keeps its cookie.
+        let mut session =
+            SabrSession::new("https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=1");
+        session.playback_cookie = Some(b"kept".to_vec());
+        session.apply(&ParsedResponse {
+            next_request_policy: Some(NextRequestPolicy {
+                backoff_time_ms: 0,
+                playback_cookie: Some(Vec::new()),
+            }),
+            ..ParsedResponse::default()
+        });
+        assert_eq!(session.playback_cookie.as_deref(), Some(&b"kept"[..]));
 
         // Malformed context parts apply nothing: a truncated
         // packed sending-policy run, and a context update cut
@@ -4177,6 +4352,29 @@ mod tests {
             send.iter().map(|c| c.context_type).collect::<Vec<_>>(),
             [2, 3]
         );
+        assert!(unsent.is_empty());
+
+        // An update with an empty value stores nothing, but its
+        // send-by-default activation still applies to the value
+        // already stored, as KEEP_EXISTING's does.
+        let mut session =
+            SabrSession::new("https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=1");
+        let apply_update = |session: &mut SabrSession, value: &[u8], send_by_default: bool| {
+            session.apply(&ParsedResponse {
+                context_events: vec![SabrContextEvent::Update(SabrContextUpdate {
+                    context_type: 5,
+                    value: value.to_vec(),
+                    send_by_default,
+                    keep_existing: false,
+                })],
+                ..ParsedResponse::default()
+            });
+        };
+        apply_update(&mut session, b"value", false);
+        apply_update(&mut session, b"", true);
+        let (send, unsent) = session.request_contexts();
+        assert_eq!(send.len(), 1);
+        assert_eq!(send[0].value, b"value");
         assert!(unsent.is_empty());
     }
 
@@ -4358,7 +4556,20 @@ mod tests {
                 segment_duration_sec: None,
                 segments: Vec::new(),
             },
-            // Duplicate id and a non-media format are skipped.
+            // Itag 0 names no format and is skipped, as are a
+            // duplicate id and a non-media format.
+            SabrFormat {
+                format_id: FormatId::new(0),
+                mime_type: "audio/mp4".to_owned(),
+                bitrate: Some(1),
+                width: None,
+                height: None,
+                fps: None,
+                init_range: None,
+                index_range: None,
+                segment_duration_sec: None,
+                segments: Vec::new(),
+            },
             SabrFormat {
                 format_id: FormatId::new(137),
                 mime_type: "video/mp4; codecs=\"avc1.640028\"".to_owned(),
@@ -4788,6 +4999,18 @@ mod tests {
         // Truncated sidx: the error names the needed byte count.
         let mut raw = moov.clone();
         raw.extend_from_slice(&sidx[..sidx.len() - 4]);
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("truncated sidx")
+        ));
+
+        // A box declaring more references than it can hold is
+        // truncated, judged before the reference list is
+        // reserved. (Count field at byte 30 of a version-0 sidx.)
+        let mut inflated = sidx.clone();
+        inflated[30..32].copy_from_slice(&u16::MAX.to_be_bytes());
+        let mut raw = moov.clone();
+        raw.extend_from_slice(&inflated);
         assert!(matches!(
             parse_init_index(&raw),
             Err(Error::Protocol(message)) if message.contains("truncated sidx")

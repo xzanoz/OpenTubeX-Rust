@@ -960,6 +960,40 @@ jobs:
           exit 1
         fi
 
+        # Counts and non-empty only prove a file with the right
+        # name arrived; a truncated or mis-packaged APK/IPA
+        # would still publish. Both formats are zips: check the
+        # CRC of every entry and the entries that make it an
+        # installable package (APK manifest + dex, IPA
+        # Payload/*.app/Info.plist). This is structure only; it
+        # does not verify signatures or install anything.
+        python3 - <<'PY'
+        import glob, re, sys, zipfile
+        for path in sorted(glob.glob("release-assets/*.apk")):
+            with zipfile.ZipFile(path) as z:
+                bad = z.testzip()
+                names = z.namelist()
+                dex = [n for n in names
+                       if re.fullmatch(r"classes[0-9]*\.dex", n)]
+                if bad or "AndroidManifest.xml" not in names or not dex \
+                        or any(z.getinfo(n).file_size == 0
+                               for n in ["AndroidManifest.xml", *dex]):
+                    sys.exit(f"{path}: not a sound APK "
+                             f"(bad entry: {bad}, dex: {dex})")
+            print(f"APK structure ok: {path}")
+        for path in sorted(glob.glob("release-assets/*.ipa")):
+            with zipfile.ZipFile(path) as z:
+                bad = z.testzip()
+                infos = [n for n in z.namelist()
+                         if re.fullmatch(
+                             r"Payload/[^/]+\.app/Info\.plist", n)]
+                if bad or len(infos) != 1 \
+                        or z.getinfo(infos[0]).file_size == 0:
+                    sys.exit(f"{path}: not a sound IPA "
+                             f"(bad entry: {bad}, Info.plist: {infos})")
+            print(f"IPA structure ok: {path}")
+        PY
+
     # The web app's Local API extension. Its name has no version, like on
     # stable releases.
     - name: Package the Local API extension

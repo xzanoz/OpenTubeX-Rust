@@ -307,7 +307,12 @@ fn parse_client_info(request: &Value, client_info: Option<&Value>) -> Option<Cli
         info.os_version = text(source, "osVersion");
         info.client_name = match source.get("clientName") {
             Some(Value::String(name)) => client_name_id(name),
-            Some(value) => value.as_i64().and_then(|value| i32::try_from(value).ok()),
+            // Client-name ids are positive; a negative or zero
+            // number names no client, like an unknown string.
+            Some(value) => value
+                .as_i64()
+                .and_then(|value| i32::try_from(value).ok())
+                .filter(|value| *value > 0),
             None => None,
         };
     }
@@ -427,9 +432,11 @@ pub enum UmpHostSignal {
     /// the head alone (no handshake part a retry could advance).
     /// The decoded head is in [`UmpHostResponse::live_head`] and
     /// the raw answer still rides along for the bridge, which
-    /// publishes the head to the live window. Not an error and not
-    /// retried inside the host: whether to ask again for the
-    /// segment is the caller's pacing decision.
+    /// publishes the head to the live window (when handshake
+    /// retries exhaust, only the retained `LIVE_METADATA` part
+    /// rides along, not a clone of the whole padded body). Not
+    /// an error and not retried inside the host: whether to ask
+    /// again for the segment is the caller's pacing decision.
     LiveHead,
     /// The answer carried `RELOAD_PLAYER_RESPONSE`: reload the
     /// player response once, as the source aborts the request and
@@ -636,6 +643,22 @@ impl UmpHost {
             }
         }
         let (audio_format, video_format) = self.pair(request)?;
+        // Every format this request names must carry a real itag:
+        // itag 0 is the unset default, and a negative one names
+        // nothing the server can answer (hand-built requests and
+        // host formats bypass the bridge parse that checks this).
+        // Judged before the session starts or `rn` is consumed.
+        if audio_format.itag <= 0
+            || video_format.as_ref().is_some_and(|format| format.itag <= 0)
+            || self
+                .caption_format
+                .as_ref()
+                .is_some_and(|format| format.itag <= 0)
+        {
+            return Err(Error::Protocol(
+                "UMP host request format itag is not positive".into(),
+            ));
+        }
         if self.session_source_url.as_deref() != Some(request.url.as_str()) {
             // A different stream URL is a different session; redirect
             // targets keep the source URL they were reached from.
@@ -841,12 +864,19 @@ impl UmpHost {
                     });
                 }
                 // Only a head without the segment can be the
-                // exhausted-attempts answer; with media present
-                // the segment return below discards the clone,
-                // which is a second copy of a body up to the
-                // response cap.
+                // exhausted-attempts answer. Retain only the
+                // framed LIVE_METADATA part (inside the metadata
+                // budget the parser charged), never a clone of
+                // the whole body: an unknown part can pad that
+                // body to the response cap, and the clone would
+                // be replaced on every handshake attempt. The
+                // bridge still sees the head part it publishes.
                 if parsed.media.is_none() {
-                    last_head = Some((head, response.body.clone()));
+                    let mut framed = Vec::new();
+                    if let Some(payload) = &parsed.live_metadata {
+                        encode_ump_part(&mut framed, part_id::LIVE_METADATA, payload);
+                    }
+                    last_head = Some((head, framed));
                 }
             }
             if parsed.media.is_some() {
@@ -1094,6 +1124,13 @@ mod tests {
         assert_eq!(info.client_name, Some(1));
         assert_eq!(info.client_version.as_deref(), Some("2.20261223.00.00"));
         assert_eq!(info.hl.as_deref(), Some("en"));
+
+        // A non-positive numeric clientName names no client,
+        // like an unknown client-name string.
+        let mut odd = bridge_request();
+        odd["clientInfo"] = json!({ "hl": "en", "clientName": -1 });
+        let request = UmpHostRequest::from_bridge_json(&odd).unwrap();
+        assert_eq!(request.client_info.unwrap().client_name, None);
 
         // URL-safe, unpadded base64 decodes; garbage is named, not
         // echoed.
@@ -1411,11 +1448,27 @@ mod tests {
 
         // Head plus the wanted segment is still a segment answer,
         // with the head decoded alongside for the live window.
-        let mut both = head;
+        let mut both = head.clone();
         both.extend(segment_ump(248, 1_700_000_000_000, 1, false, &[21]));
         let transport = QueueTransport::new(vec![both]);
         let response = host().handle(&transport, &bridge_request()).unwrap();
         assert_eq!(response.signal, UmpHostSignal::Segment);
+        assert_eq!(response.live_head.unwrap().sequence_number, 100);
+
+        // Head plus a handshake part on every attempt: the
+        // retries exhaust and the head is forwarded, but only
+        // its framed LIVE_METADATA part is retained, not a clone
+        // of the whole (potentially padded) answer body.
+        let mut handshake_head = Vec::new();
+        encode_ump_part(&mut handshake_head, part_id::SABR_REDIRECT, &redirect);
+        handshake_head.extend_from_slice(&head);
+        let transport = QueueTransport::new(vec![handshake_head.clone(), handshake_head]);
+        let mut host = host();
+        host.max_attempts = 2;
+        let response = host.handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.signal, UmpHostSignal::LiveHead);
+        assert_eq!(response.attempts, 2);
+        assert_eq!(response.ump, head);
         assert_eq!(response.live_head.unwrap().sequence_number, 100);
     }
 
@@ -1558,6 +1611,17 @@ mod tests {
         let mut request = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
         request.format.xtags = Some("x".repeat(MAX_BRIDGE_STRING_BYTES + 1));
         assert!(host().segment_request(&request).is_err());
+
+        // A hand-built format with a non-positive itag names
+        // nothing, whether it is the wanted format or the
+        // host's caption format.
+        let mut request = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
+        request.format.itag = 0;
+        assert!(host().segment_request(&request).is_err());
+        let request = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
+        let mut caption_host = host();
+        caption_host.caption_format = Some(FormatId::new(-1));
+        assert!(caption_host.segment_request(&request).is_err());
 
         let request = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
         let mut host = host();

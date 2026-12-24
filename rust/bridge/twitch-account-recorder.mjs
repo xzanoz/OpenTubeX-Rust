@@ -72,7 +72,20 @@ import { createReadStream } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 const SECRET_KEY =
-  /token|secret|password|passwd|passphrase|authorization|cookie|device[-_]?code|user[-_]?code|verification[-_]?code|auth[-_]?code|api[-_]?key|client[-_]?id|credential|session|bearer|private[-_]?key|one[-_]?time[-_]?code|oauth|jwt|otp|totp|csrf|xsrf|signature|signing|encryption[-_]?key|master[-_]?key|access[-_]?key|(?:confirmation|activation|login|security|recovery|backup|authentication)[-_]?code|(^|[-_])(?:auth|pass|pwd|pin|salt)($|[-_])/i
+  /token|secret|password|passwd|passphrase|passcode|pincode|authorization|cookie|device[-_]?code|user[-_]?code|verification[-_]?code|auth[-_]?code|api[-_]?key|client[-_]?id|credential|session|bearer|private[-_]?key|one[-_]?time[-_]?code|oauth|jwt|otp|totp|csrf|xsrf|signature|signing|encryption[-_]?key|master[-_]?key|access[-_]?key|(?:confirmation|activation|login|security|recovery|backup|authentication)[-_]?code|(?:recovery|backup)[-_]?phrase|(^|[-_])(?:auth|pass|pwd|pin|salt)($|[-_])/i
+// The short names a device-code snapshot actually uses (code,
+// passcode, pinCode, authValue, key, mfa, seed) at a word edge
+// or camel boundary, without matching author, monkey,
+// keyboard, or errorCode. Case-sensitive on purpose: the
+// camel boundary is the capital letter itself.
+const SECRET_KEY_SHORT =
+  /(^|[-_])(?:[Aa]uth|[Pp]ass|[Pp]wd|[Pp]in|[Ss]alt|[Cc]ode|[Kk]ey|[Mm]fa|[Ss]eed|[Mm]nemonic|[Pp]rivate|[Ee]ncryption)($|[-_]|(?=[A-Z]))|(^|[-_])(?:AUTH|PASS|PWD|PIN|SALT|CODE|KEY|MFA|SEED)($|[-_])/
+const isSecretKey = (key) =>
+  SECRET_KEY.test(key) || SECRET_KEY_SHORT.test(key)
+// The scan stores case-folded secret values; an id or login
+// matches in any case it is written in.
+const secretMatch = (values, value) =>
+  values.has(value) || values.has(value.toLowerCase())
 const ID_PATTERN = /^[\w-]{1,64}$/
 const LOGIN_PATTERN = /^[A-Za-z0-9_]{1,25}$/
 const MAX_ITEMS = 1000
@@ -113,7 +126,11 @@ function scanSecrets (value) {
   const collect = (entry) => {
     if ((typeof entry === 'string' && entry.length <= 64) ||
         typeof entry === 'number' || typeof entry === 'boolean') {
+      // Trimmed and case-folded too: a secret recorded with
+      // padding or in another case is still that secret when
+      // it poses as an id or login.
       values.add(String(entry))
+      values.add(String(entry).trim().toLowerCase())
     }
   }
   while (stack.length > 0 && complete) {
@@ -127,7 +144,7 @@ function scanSecrets (value) {
         complete = false
         break
       }
-      const secret = SECRET_KEY.test(key) &&
+      const secret = isSecretKey(key) &&
         entry != null && entry !== ''
       if (secret) {
         count++
@@ -154,6 +171,10 @@ const FAILURE_STATUSES = new Set([
   'canceled', 'expired', 'timeout', 'timed-out', 'unauthorized',
   'forbidden', 'not-found', 'pending', 'blocked', 'revoked',
   'invalid', 'declined', 'aborted', 'skipped', 'partial',
+  'incomplete', 'unconfirmed', 'not-confirmed', 'unsuccessful',
+  'errored', 'not-ok', 'banned', 'suspended', 'deleted',
+  'disabled', 'awaiting', 'queued', 'processing', 'in-progress',
+  'started', 'attempted',
   'unknown', 'disconnected', 'offline', 'rate-limited',
   'not-sent', 'unsent', 'unfollowed',
   // The desktop console's own non-success statuses: one nested
@@ -166,8 +187,9 @@ const FAILURE_STATUSES = new Set([
 // of these names contradicts a success status in the section.
 const CLAIM_FIELDS = new Set([
   'ok', 'success', 'succeeded', 'passed', 'complete', 'completed',
-  'done', 'signedin', 'authorized', 'sent', 'redeemed',
-  'following', 'followed'
+  'done', 'signedin', 'issignedin', 'loggedin', 'authenticated',
+  'authorized', 'verified', 'confirmed', 'sent', 'redeemed',
+  'following', 'isfollowing', 'followed', 'hasfollowed'
 ])
 
 function deepError (section) {
@@ -190,26 +212,28 @@ function deepError (section) {
         ? entry.length > 0
         : Boolean(entry)
       if (((name.startsWith('error') || name.startsWith('failure') ||
+            name.startsWith('exception') || name.startsWith('fault') ||
             name === 'haserror' || name === 'iserror' ||
-            name === 'err' || name === 'exception' ||
-            name === 'fault') && present &&
+            name === 'err') && present &&
             name !== 'errorfree' && name !== 'errorcode' &&
             // A zero error count is a clean count, and a false
             // hasError is a denial, not a failure claim.
-            !((name === 'errorcount' || name === 'errorscount') &&
+            !((name === 'errorcount' || name === 'errorscount' ||
+                name === 'failurecount' || name === 'failurescount') &&
               Number(entry) === 0)) ||
           (name === 'errorcode' && present &&
             !['0', 'ok', 'success', 'none'].includes(
               String(entry).toLowerCase())) ||
           (CLAIM_FIELDS.has(name) &&
-            (entry === false || entry === 'false')) ||
-          (name === 'failed' &&
-            (entry === true || entry === 'true' ||
-              entry === 1 || entry === 'yes')) ||
+            (entry === false || entry === 'false' ||
+              entry === 0 || entry === '0' || entry === 'no')) ||
+          (['failed', 'hasfailed', 'isfailed', 'wasfailed',
+            'failedat'].includes(name) && present &&
+            entry !== 'false') ||
           ((name === 'status' || name === 'state') &&
             typeof entry === 'string' &&
             FAILURE_STATUSES.has(
-              entry.toLowerCase().replace(/_/g, '-')))) {
+              entry.toLowerCase().replace(/[\s_]+/g, '-')))) {
         return 'error'
       }
       if (entry && typeof entry === 'object') stack.push(entry)
@@ -231,11 +255,16 @@ const sectionOf = (snapshot, names) => {
 // ambiguous evidence: whichever one is clean, the other may
 // carry the failure, so the section does not pass at all. An
 // alias in a malformed shape ('failed' as a bare string) is
-// still a second claim about the section, not an absence.
-const duplicateSection = (snapshot, names) =>
-  names.filter((name) =>
-    Object.prototype.hasOwnProperty.call(snapshot ?? {}, name) &&
-    snapshot[name] != null).length > 1
+// still a second claim about the section, not an absence, and
+// neither is a casing/separator variant (Chat, chat_send):
+// names compare normalized, so a variant beside the real
+// section is a second claim, never silently ignored.
+const normalizeName = (name) => name.toLowerCase().replace(/[-_]/g, '')
+const duplicateSection = (snapshot, names) => {
+  const wanted = new Set(names.map(normalizeName))
+  return Object.keys(snapshot ?? {}).filter((name) =>
+    wanted.has(normalizeName(name)) && snapshot[name] != null).length > 1
+}
 
 // A section may be a bare list, an object holding the list under
 // one of its known keys, or a single result object. Every known
@@ -243,15 +272,31 @@ const duplicateSection = (snapshot, names) =>
 // skipped because the first was clean), and a known list key
 // holding a non-list is malformed, not silently ignored.
 function itemsOf (section, listKeys) {
-  if (Array.isArray(section)) return { items: section, malformed: false }
-  if (!isObject(section)) return { items: [], malformed: false }
+  // The cap is checked on the lengths before any list is
+  // copied: a huge list is refused, not materialized first.
+  if (Array.isArray(section)) {
+    return section.length > MAX_ITEMS
+      ? { items: [], malformed: false, tooMany: true }
+      : { items: section, malformed: false, tooMany: false }
+  }
+  if (!isObject(section)) {
+    return { items: [], malformed: false, tooMany: false }
+  }
   const present = listKeys.filter((key) =>
     Object.prototype.hasOwnProperty.call(section, key))
-  if (present.length === 0) return { items: [section], malformed: false }
+  if (present.length === 0) {
+    return { items: [section], malformed: false, tooMany: false }
+  }
+  const total = present.reduce((sum, key) =>
+    sum + (Array.isArray(section[key]) ? section[key].length : 0), 0)
+  if (total > MAX_ITEMS) {
+    return { items: [], malformed: false, tooMany: true }
+  }
   return {
     items: present.flatMap((key) =>
       Array.isArray(section[key]) ? section[key] : []),
-    malformed: present.some((key) => !Array.isArray(section[key]))
+    malformed: present.some((key) => !Array.isArray(section[key])),
+    tooMany: false
   }
 }
 
@@ -304,7 +349,7 @@ function verdict (section,
     }
   }
   const status = statusOf(section)
-  const { items, malformed } = itemsOf(section, listKeys)
+  const { items, malformed, tooMany } = itemsOf(section, listKeys)
   const shownStatus = status !== null && successStatuses.includes(status)
     ? status
     : status === null
@@ -312,7 +357,7 @@ function verdict (section,
       : 'not-success'
   // Fail closed rather than truncate: an error veto sitting past
   // the cap must not be skipped into a pass.
-  if (items.length > MAX_ITEMS) {
+  if (tooMany) {
     return {
       ok: false, items: 0, ids: [], entries: [], status: shownStatus,
       ...(loginKeys.length ? { logins: [] } : {}),
@@ -385,18 +430,24 @@ function signInVerdict (section, duplicate) {
   const user = isObject(section.user)
     ? section.user
     : malformedUser ? {} : section
-  // user.id and the section-level userId must name the same
-  // person; two different valid ids are ambiguous identity,
-  // and the follow-self check must not run against only one.
+  // Every id the section names for the user (user.id,
+  // user.userId, section userId, section id) must name the
+  // same person; two different valid ids are ambiguous
+  // identity, and the follow-self check must not run against
+  // only one of them. Logins likewise, username included.
   const candidates = [...new Set([
     validId(user.id),
-    malformedUser ? null : validId(section.userId)
+    validId(user.userId),
+    malformedUser ? null : validId(section.userId),
+    malformedUser || user === section ? null : validId(section.id)
   ].filter(Boolean))]
   const id = candidates.length === 1 ? candidates[0] : null
   const logins = []
   for (const login of [
     validLogin(user.login),
-    user === section ? null : validLogin(section.login)
+    validLogin(user.username),
+    user === section ? null : validLogin(section.login),
+    user === section ? null : validLogin(section.username)
   ].filter(Boolean)) {
     if (!logins.some((kept) =>
       kept.toLowerCase() === login.toLowerCase())) {
@@ -506,11 +557,12 @@ export function recordTwitchAccountEvidence (snapshot) {
   const hasWrapper = isObject(snapshot) &&
     Object.prototype.hasOwnProperty.call(snapshot, 'recorderSnapshot') &&
     snapshot.recorderSnapshot != null
-  const topLevelEvidence = hasWrapper &&
+  const evidenceNames = new Set(
     ['live', 'capturedAt', ...signInNames, ...chatNames,
-      ...redeemNames, ...followNames].some((name) =>
-      Object.prototype.hasOwnProperty.call(snapshot, name) &&
-      snapshot[name] != null)
+      ...redeemNames, ...followNames].map(normalizeName))
+  const topLevelEvidence = hasWrapper &&
+    Object.keys(snapshot).some((name) =>
+      evidenceNames.has(normalizeName(name)) && snapshot[name] != null)
   const ambiguousWrapper = hasWrapper &&
     (!isObject(snapshot.recorderSnapshot) || topLevelEvidence)
   const input = ambiguousWrapper
@@ -554,13 +606,13 @@ export function recordTwitchAccountEvidence (snapshot) {
     secrets.complete = secrets.complete && wrapper.complete
   }
   for (const section of Object.values(sections)) {
-    const kept = section.ids.filter((id) => !secrets.values.has(id))
+    const kept = section.ids.filter((id) => !secretMatch(secrets.values, id))
     if (kept.length !== section.ids.length) {
       section.ids = kept
       section.items = kept.length
       if (section.entries) {
         section.entries = section.entries.filter(
-          (entry) => !secrets.values.has(entry.id))
+          (entry) => !secretMatch(secrets.values, entry.id))
       }
       if (section.ok && kept.length === 0) {
         section.ok = false
@@ -572,10 +624,10 @@ export function recordTwitchAccountEvidence (snapshot) {
       // intact for the follow-self check and are never reported.
       section.logins = (section.entries ?? [])
         .flatMap((entry) => entry.logins)
-        .filter((login) => !secrets.values.has(login))
+        .filter((login) => !secretMatch(secrets.values, login))
     }
   }
-  if (sections.signIn.login && secrets.values.has(sections.signIn.login)) {
+  if (sections.signIn.login && secretMatch(secrets.values, sections.signIn.login)) {
     sections.signIn.login = null
   }
   // An incomplete scan cannot clear any identity it carries: an
@@ -640,12 +692,34 @@ export function recordTwitchAccountEvidence (snapshot) {
     (typeof input.verdict === 'string' &&
       !['account-half-passed', 'passed', 'ok', 'success']
         .includes(input.verdict.toLowerCase()))
+  // The wrapper's own error fields veto too: the console
+  // legitimately wraps the skeleton in passed false and
+  // manual-pending, but a session that recorded page errors,
+  // or an error/failure claim beside the skeleton, is not a
+  // clean pass however complete the skeleton reads. Only the
+  // wrapper's top level is read; its event log is not.
+  const wrapperClaim = hasWrapper && !ambiguousWrapper &&
+    Object.entries(snapshot).some(([key, value]) => {
+      if (key === 'recorderSnapshot') return false
+      const name = key.toLowerCase().replace(/[-_]/g, '')
+      const present = Array.isArray(value)
+        ? value.length > 0 : Boolean(value)
+      return ((name.startsWith('error') ||
+          name.startsWith('failure') || name.startsWith('exception')) &&
+          present && name !== 'errorfree' &&
+          !((name === 'errorcount' || name === 'errorscount') &&
+            Number(value) === 0)) ||
+        ((name === 'status' || name === 'state') &&
+          typeof value === 'string' &&
+          FAILURE_STATUSES.has(
+            value.toLowerCase().replace(/[\s_]+/g, '-')))
+    })
   // Complete live evidence is the only pass: a fixture snapshot,
   // a live snapshot missing its capture time, any section not
   // ok, or a secret scan that ran out of budget before it could
   // clear the snapshot all stay manual-pending.
   const passed = live && capturedAt !== null && allOk &&
-    secrets.complete && !topLevelClaim
+    secrets.complete && !topLevelClaim && !wrapperClaim
   return {
     schemaVersion: 1,
     kind: 'opentubex-twitch-account-evidence',
@@ -739,7 +813,7 @@ const usage =
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [arg, ...extra] = process.argv.slice(2)
-  if (arg === '--help' || arg === '-h') {
+  if ((arg === '--help' || arg === '-h') && extra.length === 0) {
     console.log(usage)
   } else if (!arg || extra.length > 0) {
     console.error(usage)
