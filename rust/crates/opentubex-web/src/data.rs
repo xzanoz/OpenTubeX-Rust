@@ -88,7 +88,8 @@ pub fn parse_route(path: &str) -> Option<Route> {
         .to_ascii_lowercase();
     if matches!(
         head.as_str(),
-        "external-media"
+        "external-home"
+            | "external-media"
             | "external-channel"
             | "external-playlist"
             | "external-category"
