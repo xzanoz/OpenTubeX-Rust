@@ -506,7 +506,9 @@ test('already signed in, second clicks, CSP, and parity redaction', () => {
   })
   Object.assign(csp.scene, {
     chat: true,
-    chatError: 'tok\u200ben=planted-zw oauth:planted.oauth ' +
+    chatError: 'tok\u200ben=planted-zw tok\u200een=planted-lrm ' +
+      'tok\u2066en=planted-iso tok\ufe0fen=planted-vs ' +
+      'oauth:planted.oauth ' +
       '//user:planted-rel@x.invalid/ https://x.invalid/reset/planted-path ' +
       '?refresh_token=planted-query stream_key=planted-stream ' +
       'seed=planted-seed webhook=planted-hook ' +

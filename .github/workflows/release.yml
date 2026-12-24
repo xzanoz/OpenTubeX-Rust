@@ -21,6 +21,18 @@ on:
 cache-mode: none
 permissions: {}
 
+# One run per release at a time: the build matrix uploads assets
+# with --clobber and publish-release then publishes the draft, so
+# two dispatches for the same releaseId running together could
+# overwrite each other's assets mid-publish and repeat the Docker
+# and package-repository notifications. Different releases still
+# run in parallel. queue: max keeps a waiting dispatch instead of
+# letting a third dispatch replace it while it waits.
+concurrency:
+  group: release-${{ inputs.releaseId }}
+  queue: max
+  cancel-in-progress: false
+
 # A workflow run is made up of one or more jobs that can run sequentially or in parallel
 jobs:
   resolve-target:

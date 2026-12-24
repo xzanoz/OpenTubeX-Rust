@@ -58,13 +58,14 @@
     // their plain forms (a fullwidth token label, Bearer, or
     // colon), and an HTML-entity separator hides the same
     // assignment: normalize both before any pattern runs, as
-    // the recorder's claim scan already does. Zero-width
-    // characters split a label or a credential past every
-    // pattern below; they carry no evidence.
+    // the recorder's claim scan already does. Format
+    // characters (zero-width, bidi marks and isolates) and
+    // variation selectors split a label or a credential past
+    // every pattern below; they carry no evidence.
     .normalize('NFKC')
     .replace(/&#(?:61|x3d);|&equals;/gi, '=')
     .replace(/&#(?:58|x3a);|&colon;/gi, ':')
-    .replace(/[\u00ad\u200b-\u200d\u2060\ufeff]/g, '')
+    .replace(/[\p{Cf}\u034f\u180e\ufe00-\ufe0f]/gu, '')
     .replace(/\b(Bearer|Basic)(?:\s*:\s*|\s+)[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
     .replace(/oauth:[A-Za-z0-9._~+/=-]+/gi, 'oauth:[redacted]')
     // The shapes the shell redactor in desktop-session.sh

@@ -450,6 +450,10 @@ async function fetchBytes(url, fetchImpl, keepBody = false) {
       sha256: sha256(body),
       head: [...body.slice(0, 16)],
       contentType: response.headers?.get?.('content-type') ?? null,
+      // A Refresh header navigates a browser like a meta
+      // refresh, but Node fetch ignores it: presence only, the
+      // target URL is not evidence and stays out of the report.
+      refreshHeader: Boolean(response.headers?.get?.('refresh')),
       // After a redirect the bytes belong to the final URL, not
       // the requested one; record it so the pair is auditable
       // (page and assets alike).
@@ -505,11 +509,13 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
     // Inert copies (template/noscript) retarget nothing.
     const live = inertStripped(html)
     baseHref = /<base\b[^>]*?[\s/]href\s*=/i.test(live)
-    // A meta refresh navigates the phone away from the measured
-    // page: the numbers describe a shell the browser leaves,
-    // not the build it ends up running.
-    metaRefresh = /<meta\b[^>]*?[\s/]http-equiv\s*=\s*(?:["']\s*refresh\s*["']|refresh\b)/i
-      .test(live)
+    // A meta refresh (or the equivalent Refresh header, which
+    // Node fetch ignores) navigates the phone away from the
+    // measured page: the numbers describe a shell the browser
+    // leaves, not the build it ends up running.
+    metaRefresh = page.refreshHeader ||
+      /<meta\b[^>]*?[\s/]http-equiv\s*=\s*(?:["']\s*refresh\s*["']|refresh\b)/i
+        .test(live)
     // A boot script loading through a computed address
     // (import(`./${name}.js`), import('./a' + b), a worker from a
     // variable) names no file any scan can fetch or count, so the
@@ -893,9 +899,10 @@ export async function compareLoads(
         'base, so the measured asset set may be the wrong files'
     } : {}),
     ...(metaRefresh ? {
-      refreshWarning: 'a build ships a meta refresh: the phone ' +
-        'browser navigates away from the measured page, so the ' +
-        'numbers describe a shell it leaves, not the build it runs'
+      refreshWarning: 'a build ships a meta refresh or Refresh ' +
+        'header: the phone browser navigates away from the measured ' +
+        'page, so the numbers describe a shell it leaves, not the ' +
+        'build it runs'
     } : {}),
     ...(dynamicLoads ? {
       dynamicWarning: 'a build script (inline or fetched) ' +

@@ -1160,7 +1160,8 @@ test('stream-key shapes scrub; secret slices and spellings scrub', () => {
   // scrubbed; near-miss names are not secrets.
   for (const key of [
     'streamKey', 'sshKey', 'decryptionKey', 'recoverySeed',
-    'userPin', 'channelCode', 'tok\u200ben'
+    'userPin', 'channelCode', 'tok\u200ben', 'tok\u200een',
+    'tok\u2066en', 'tok\ufe0fen'
   ]) {
     const snapshot = complete({ live: true })
     snapshot[key] = '456'
@@ -1322,16 +1323,22 @@ test('embedded secrets scrub; obfuscated claims veto', () => {
     recordTwitchAccountEvidence(loginEmbed).sections.signIn.login,
     null)
 
-  // Zero-width and fullwidth spellings of a failure claim
-  // veto exactly like the plain spelling, in a section, at
-  // the top level, and as a duplicate section alias.
+  // Invisible-character and fullwidth spellings of a failure
+  // claim veto exactly like the plain spelling, in a section,
+  // at the top level, and as a duplicate section alias.
   for (const extra of [
     { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
       'e\u200brror': 'send failed' } },
     { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      'chatErr\u200eor': 'send failed' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
       '\uff45\uff52\uff52\uff4f\uff52': 'send failed' } },
     { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
       sendStatus: 'fail\u200bed' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      sendStatus: 'fai\u200eled' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      sendStatus: 'fail\ufe0fed' } },
     { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
       ok: '\u200bfalse' } },
     { kind: 'fixt\u200bure' },

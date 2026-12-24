@@ -11,8 +11,10 @@
 //! plain-data request, builds the protobuf request through
 //! [`crate::sabr`], POSTs it, applies the session answers a UMP
 //! response carries (redirect, playback cookie, context updates,
-//! backoff), retries the handshake answers, and returns the raw UMP
-//! bytes of the answer that carried the wanted segment.
+//! backoff), retries the handshake answers that change the next
+//! request (an answer with no segment and no such progress is
+//! terminal, as the source's empty response is), and returns the
+//! raw UMP bytes of the answer that carried the wanted segment.
 //!
 //! Source behavior this preserves:
 //! - Bridge request shape (`createSabrSchemePlugin` hostRequest):
@@ -658,6 +660,19 @@ impl UmpHost {
     /// echoing the session state gathered so far. Advances the
     /// session request number, as each POST consumes one.
     pub fn segment_request(&mut self, request: &UmpHostRequest) -> Result<SegmentRequest, Error> {
+        self.segment_request_inner(request, true)
+    }
+
+    /// `consume_rn` false builds the next attempt's request only to
+    /// compare its body with the one just sent (the handshake
+    /// progress check in [`UmpHost::handle`]); no POST follows, so
+    /// no request number is spent, as the source increments `rn`
+    /// only when it POSTs.
+    fn segment_request_inner(
+        &mut self,
+        request: &UmpHostRequest,
+        consume_rn: bool,
+    ) -> Result<SegmentRequest, Error> {
         // `from_bridge_json` already validated, but the fields are
         // public: a hand-built request must not start a session on
         // an off-allowlist URL either.
@@ -736,9 +751,11 @@ impl UmpHost {
         }
         let session = self.session.as_mut().expect("session just ensured");
         let request_number = session.request_number;
-        // Saturate, never wrap back to a reused `rn` (or panic in
-        // an overflow-checked build on a hand-set session).
-        session.request_number = session.request_number.saturating_add(1);
+        if consume_rn {
+            // Saturate, never wrap back to a reused `rn` (or panic in
+            // an overflow-checked build on a hand-set session).
+            session.request_number = session.request_number.saturating_add(1);
+        }
         let (sabr_contexts, unsent_sabr_context_types) = session.request_contexts();
 
         let mut initialization_format_ids = Vec::new();
@@ -882,6 +899,10 @@ impl UmpHost {
             }
             backoff = Duration::ZERO;
             let segment = self.segment_request(&request)?;
+            // The body just sent, for the handshake progress check
+            // below; `rn` rides the URL, so equal bodies mean the
+            // next POST would repeat this one byte for byte.
+            let sent_body = segment.encode();
             // Allowlist, header allowlist, response cap, and the
             // backup-node switch live in `post_segment`, shared
             // with `fetch_segment`.
@@ -1057,8 +1078,43 @@ impl UmpHost {
             // A neighbor answer re-targets the player time the
             // next attempt asks at, handshake parts or not, as
             // the source re-targets before its retry POST.
-            if retargetable(&request, neighbor) {
+            let neighbor_retry = retargetable(&request, neighbor);
+            if neighbor_retry {
                 retarget_live_request(&mut request, &mut live_bounds, neighbor.expect("checked"));
+            }
+            // Only a redirect or a next-request policy retries
+            // unconditionally in the source (`shouldRetry`); a
+            // context, cuepoint, or neighbor answer retries only
+            // when echoing it changes the request body, and an
+            // answer with none of those is its terminal "empty
+            // response". Without this, an empty or unknown-part
+            // answer (or the same context update repeated) was
+            // re-POSTed byte-identical until the attempts ran out.
+            let explicit_retry =
+                parsed.redirect_url.is_some() || parsed.next_request_policy.is_some();
+            if attempt < max_attempts && !explicit_retry {
+                let progress = neighbor_retry
+                    || !parsed.context_events.is_empty()
+                    || !parsed.cuepoints.is_empty();
+                if !progress || self.segment_request_inner(&request, false)?.encode() == sent_body {
+                    if let Some((head, ump)) = last_head.take() {
+                        return Ok(UmpHostResponse {
+                            ump,
+                            attempts: attempt,
+                            stream_protection_status: protection_status,
+                            live_head: Some(head),
+                            signal: UmpHostSignal::LiveHead,
+                        });
+                    }
+                    return Err(Error::Protocol(
+                        if progress {
+                            "SABR handshake did not change the playback request"
+                        } else {
+                            "SABR empty response: no segment or handshake part"
+                        }
+                        .into(),
+                    ));
+                }
             }
         }
         if let Some((head, ump)) = last_head {
@@ -1359,6 +1415,45 @@ mod tests {
         let mut request = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
         request.sequence_number = Some(-1);
         assert_eq!(request.wanted().sequence_number, None);
+    }
+
+    #[test]
+    fn answers_without_progress_stop_instead_of_reposting() {
+        // The source retries only a redirect/policy, or a context,
+        // cuepoint, or neighbor answer that changes the next
+        // request body; anything else is its terminal empty
+        // response. Re-POSTing the identical body until the
+        // attempts ran out only hammered the edge with the token.
+        let transport = QueueTransport::new(vec![Vec::new()]);
+        let error = host().handle(&transport, &bridge_request()).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Protocol(message) if message.contains("empty response")
+        ));
+        assert_eq!(transport.seen.borrow().len(), 1);
+
+        // The first context update changes the echoed body and
+        // retries; the same update again changes nothing, so the
+        // second answer is terminal instead of a third POST.
+        let mut update = Vec::new();
+        varint_field(&mut update, 1, 7);
+        bytes_field(&mut update, 3, b"ctx");
+        varint_field(&mut update, 4, 1);
+        let mut context_ump = Vec::new();
+        encode_ump_part(&mut context_ump, part_id::SABR_CONTEXT_UPDATE, &update);
+        let transport = QueueTransport::new(vec![context_ump.clone(), context_ump]);
+        let error = host().handle(&transport, &bridge_request()).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Protocol(message) if message.contains("did not change")
+        ));
+        let seen = transport.seen.borrow();
+        assert_eq!(seen.len(), 2);
+        assert_ne!(seen[0].1, seen[1].1);
+        // The progress check spends no request number: the two
+        // POSTs carry rn 0 and 1, nothing skipped between them.
+        assert!(seen[0].0.ends_with("rn=0"));
+        assert!(seen[1].0.ends_with("rn=1"));
     }
 
     #[test]

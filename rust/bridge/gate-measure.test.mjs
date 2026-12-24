@@ -1011,3 +1011,30 @@ test('query redirect flagged; --out never overwrites evidence', async () => {
     assert.equal(await readFile(out, 'utf8'), kept)
   } finally { server.close() }
 })
+
+test('Refresh header navigates the phone like a meta refresh', async () => {
+  // Node fetch ignores a Refresh response header, a phone
+  // browser does not: the measured shell is one it leaves, so
+  // the clean verdict must not stand. The target URL itself is
+  // not evidence and stays out of the report.
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 5, head: 'abcdef0',
+    fetchImpl: async url => url.endsWith('.wasm')
+      ? new Response('\0asm' + 'x'.repeat(70000),
+          { headers: { 'content-type': 'application/wasm' } })
+      : url.includes('app.js')
+        ? new Response(url.includes('/old/') ? 'y' : 'x')
+        : new Response('<script src="app.js"></script>' +
+            "<script>init('./app_bg.wasm')</script>",
+            { headers: { 'content-type': 'text/html',
+              ...(url.includes('/new/')
+                ? { refresh: '0; url=https://elsewhere.example/' }
+                : {}) } }) })
+  assert.equal(report.passed, false)
+  assert.equal(report.new.runs[0].metaRefresh, true)
+  assert.equal(report.old.runs[0].metaRefresh, false)
+  assert.match(report.refreshWarning, /Refresh header/)
+  assert.ok(!JSON.stringify(report).includes('elsewhere.example'))
+  assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
+})

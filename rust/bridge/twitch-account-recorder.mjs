@@ -120,7 +120,12 @@ const SECRET_KEY_SHORT =
 // fullwidth spellings normalize to the name they pose as.
 const SECRET_KEY_TAIL =
   /(?:[a-z]Key|[-_][Kk]ey|[-_]KEY|[a-z]Pin|[-_][Pp]in|[-_]PIN|[a-z]Salt|[-_][Ss]alt|[-_]SALT|[a-z]Seed|[-_][Ss]eed|[-_]SEED|[a-z]Hash|[-_][Hh]ash|[-_]HASH)$/
-const INVISIBLE = /[\u00ad\u200b-\u200d\u2060\ufeff]/g
+// Format characters (zero-width, bidi marks and isolates,
+// soft hyphen), variation selectors, the combining grapheme
+// joiner, and the Mongolian vowel separator carry no claim:
+// any of them can split a label or a failure spelling past
+// the patterns below, so all of them go, not a short list.
+const INVISIBLE = /[\p{Cf}\u034f\u180e\ufe00-\ufe0f]/gu
 const stripInvisible = (value) =>
   value.normalize('NFKC').replace(INVISIBLE, '')
 // Claim names compare normalized everywhere: casing,

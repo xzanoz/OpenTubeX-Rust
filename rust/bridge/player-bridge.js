@@ -4509,6 +4509,28 @@ async function mintPoTokenInner(options = {}, deadline) {
   return token
 }
 
+// Bound a mint promise by a deadline, not just its requests: the
+// dynamic imports, BotGuardClient.create, WebPoMinter.create and
+// mintAsWebsafeString awaits take no timeout, so a hung one left
+// the caller (on the plain web, the only minter there is) pending
+// forever, past the run budget the requests already obey. The
+// hung work cannot be cancelled, so onTimeout invalidates it
+// instead: a full mint bumps its generation so the late finish
+// can neither store nor discard a minter, and a mint from the
+// kept attestation drops that minter so the next call runs
+// BotGuard again instead of hanging on the same one.
+function poWithDeadline(promise, deadline, onTimeout) {
+  let timer
+  const timeout = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => {
+      onTimeout()
+      reject(bridgeFail('po-token/mint-failed', 'PO-token minting timed out'))
+    }, Math.max(0, deadline - Date.now()))
+  })
+  return Promise.race([promise, timeout])
+    .finally(() => clearTimeout(timer))
+}
+
 /**
  * mintPoTokenInner with every failure coded: plain errors from the
  * BotGuard run, its requests or the interpreter become
@@ -4530,7 +4552,13 @@ export async function mintPoToken(options = {}) {
   for (let attempt = 1; attempt <= PO_MAX_ATTEST_ATTEMPTS; attempt++) {
     if (token && Date.now() >= deadline) return token
     try {
-      token = await mintPoTokenInner(options, deadline)
+      // The attempt takes the next generation when it starts;
+      // only invalidate that generation on timeout, never a
+      // newer concurrent mint that has since taken a later one.
+      const seqBefore = poMintSeq
+      token = await poWithDeadline(
+        mintPoTokenInner(options, deadline), deadline,
+        () => { if (poMintSeq === seqBefore + 1) poMintSeq++ })
     } catch (error) {
       if (token &&
           !String(error?.message).includes('discarded during minting')) {
@@ -4559,7 +4587,10 @@ export async function mintFromAttestation(videoId) {
   const expiresAtMs = poExpiresAtMs
   const discardSeq = poDiscardSeq
   try {
-    const token = await minter.mintAsWebsafeString(videoId)
+    const token = await poWithDeadline(
+      minter.mintAsWebsafeString(videoId),
+      Date.now() + PO_REQUEST_TIMEOUT_MS,
+      () => { if (poMinter === minter) discardAttestation() })
     // Discarded while minting: the token attests the old route.
     if (discardSeq !== poDiscardSeq) return null
     // Expired while minting: same answer, and only this mint's

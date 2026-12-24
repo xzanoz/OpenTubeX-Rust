@@ -45,7 +45,10 @@
 //! (`usePairingCode` with `invite: false`), and
 //! [`pairing_status`] polls that recipient session, then
 //! consumes and opens the sealed transfer once it is
-//! approved; it also polls a minted invite (the source
+//! approved and verifies the transferred privacy key
+//! against the account's encrypted sync data (the
+//! source's `verifyPrivacyKey`) before handing the
+//! transfer over; it also polls a minted invite (the source
 //! `pollInvite`: 404 until the other device registers,
 //! then the request rebuilt from that session for the
 //! user to confirm by comparison code before approving). [`PairingFlowState`] holds the one active
@@ -102,7 +105,9 @@ use opentubex_core::sync_server_pairing::{
     PAIRING_SECRET_BYTES, PRIVACY_FORMAT_VERSION, PRIVACY_SALT_BYTES, RECIPIENT_TOKEN_BYTES,
     SESSION_FIELDS, SESSION_ID_BYTES, X25519_PUBLIC_KEY_BYTES,
 };
-use opentubex_core::sync_server_protocol::{bytes_to_base64, standard_base64_to_base64_url};
+use opentubex_core::sync_server_protocol::{
+    bytes_to_base64, canonical_base64_to_bytes, standard_base64_to_base64_url,
+};
 use opentubex_core::sync_server_sessions::{
     additional_data, is_valid_device_name, padded_plaintext, IV_BYTES, SESSION_INFO_VERSION,
 };
@@ -437,6 +442,13 @@ pub enum PairingExchangeError {
     Transport,
     /// A 2xx body that is not the record the source reads.
     InvalidResponse,
+    /// The account has no encrypted sync data the
+    /// transferred privacy key can be checked against
+    /// (the source's `Pairing Verification Unavailable`).
+    VerificationUnavailable,
+    /// Encrypted sync data exists but does not open under
+    /// the transferred privacy key.
+    PrivacyKeyMismatch,
 }
 
 /// One exchange request, as the transport sends it. Header
@@ -447,6 +459,11 @@ pub struct PairingHttpRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+    /// Response cap for this request: pairing records are
+    /// a few hundred bytes, an encrypted sync collection
+    /// the privacy key is verified against is not.
+    pub max_response_bytes: usize,
+    pub timeout_secs: u64,
 }
 
 impl std::fmt::Debug for PairingHttpRequest {
@@ -490,13 +507,22 @@ pub trait PairingTransport {
 
 /// The real transport: `ureq` with rustls, no redirects, no
 /// environment proxy, the source client's 60-second
-/// timeout, and a response cap far above the largest record
-/// (a consume body is a few hundred bytes) so a hostile or
+/// timeout (five minutes for an encrypted sync download,
+/// as the source allows), and a per-request response cap
+/// far above the largest record it reads so a hostile or
 /// broken server cannot make the shell buffer without
 /// bound.
 pub struct UreqPairingTransport;
 
 const MAX_EXCHANGE_RESPONSE_BYTES: usize = 64 * 1024;
+/// An encrypted sync collection is padded to 64 KiB
+/// blocks before base64, so one block alone passes the
+/// pairing cap; a large history collection is megabytes.
+/// The cap stays finite so verification cannot be made to
+/// buffer without bound.
+const MAX_ENCRYPTED_SYNC_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const EXCHANGE_TIMEOUT_SECS: u64 = 60;
+const ENCRYPTED_SYNC_TIMEOUT_SECS: u64 = 5 * 60;
 
 impl PairingTransport for UreqPairingTransport {
     fn send(
@@ -508,7 +534,7 @@ impl PairingTransport for UreqPairingTransport {
             .max_redirects(0)
             .http_status_as_error(false)
             .proxy(None)
-            .timeout_global(Some(std::time::Duration::from_secs(60)))
+            .timeout_global(Some(std::time::Duration::from_secs(request.timeout_secs)))
             .build();
         let agent = ureq::Agent::new_with_config(config);
         fn with_headers<B>(
@@ -540,10 +566,10 @@ impl PairingTransport for UreqPairingTransport {
         response
             .into_body()
             .into_reader()
-            .take(MAX_EXCHANGE_RESPONSE_BYTES as u64 + 1)
+            .take(request.max_response_bytes as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| PairingExchangeError::Transport)?;
-        if bytes.len() > MAX_EXCHANGE_RESPONSE_BYTES {
+        if bytes.len() > request.max_response_bytes {
             return Err(PairingExchangeError::InvalidResponse);
         }
         Ok(PairingHttpResponse {
@@ -792,6 +818,26 @@ impl<T: PairingTransport> PairingClient<T> {
         recipient_token: Option<&str>,
         body: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, PairingExchangeError> {
+        self.send_capped(
+            method,
+            path,
+            recipient_token,
+            body,
+            MAX_EXCHANGE_RESPONSE_BYTES,
+            EXCHANGE_TIMEOUT_SECS,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_capped(
+        &mut self,
+        method: &'static str,
+        path: &str,
+        recipient_token: Option<&str>,
+        body: Option<serde_json::Value>,
+        max_response_bytes: usize,
+        timeout_secs: u64,
+    ) -> Result<serde_json::Value, PairingExchangeError> {
         let mut headers = vec![
             ("Accept".to_owned(), "application/json".to_owned()),
             (
@@ -813,6 +859,8 @@ impl<T: PairingTransport> PairingClient<T> {
             url: format!("{}{path}", self.origin),
             headers,
             body: body.map(|body| body.to_string()),
+            max_response_bytes,
+            timeout_secs,
         })?;
         if !(200..300).contains(&response.status) {
             return Err(PairingExchangeError::Http(response.status));
@@ -1039,6 +1087,96 @@ impl<T: PairingTransport> PairingClient<T> {
         )?;
         Ok(())
     }
+
+    /// The source's `verifyPrivacyKey`: with the transfer's
+    /// own token (this client's account token), open the
+    /// account's first encrypted sync collection under the
+    /// transferred privacy key, or the legacy document
+    /// when there is no collection. A pairing whose key
+    /// opens nothing the account stored is refused here
+    /// instead of saving a key every later sync fails
+    /// under; an account with no encrypted data at all is
+    /// `VerificationUnavailable`, as in the source. The
+    /// key itself is never sent or echoed.
+    pub fn verify_privacy_key(&mut self, privacy_key: &str) -> Result<(), PairingExchangeError> {
+        if self.account_token.is_none()
+            || canonical_base64_to_bytes(privacy_key, Some(AES_256_KEY_BYTES)).is_err()
+        {
+            return Err(PairingExchangeError::InvalidInput);
+        }
+        let manifest = self.send("GET", "/v1/encrypted_sync", None, None)?;
+        let first_collection = manifest
+            .get("collections")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|collections| collections.first())
+            .and_then(|entry| entry.get("collection"))
+            .and_then(serde_json::Value::as_str);
+        if let Some(collection) = first_collection {
+            // The name comes from the server and goes into
+            // the path and the authenticated context; only
+            // the shapes the source mints (a collection
+            // name, optionally `.<scope key>`) may pass, so
+            // it cannot walk the path elsewhere.
+            if collection.is_empty()
+                || collection.len() > 128
+                || !collection
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+                || collection.starts_with('.')
+                || collection.contains("..")
+            {
+                return Err(PairingExchangeError::InvalidResponse);
+            }
+            // `since=0` keeps newer servers from refusing a
+            // collection with appended changes, as in the
+            // source.
+            let record = self.send_capped(
+                "GET",
+                &format!("/v1/encrypted_sync/{collection}?since=0"),
+                None,
+                None,
+                MAX_ENCRYPTED_SYNC_RESPONSE_BYTES,
+                ENCRYPTED_SYNC_TIMEOUT_SECS,
+            )?;
+            let payload = record
+                .get("payload")
+                .and_then(serde_json::Value::as_str)
+                .filter(|payload| !payload.is_empty())
+                .ok_or(PairingExchangeError::VerificationUnavailable)?;
+            return verify_sync_payload(
+                payload,
+                privacy_key,
+                &format!("collection:{collection}"),
+                false,
+            )
+            .then_some(())
+            .ok_or(PairingExchangeError::PrivacyKeyMismatch);
+        }
+        if manifest
+            .get("legacy_encrypted_data")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            let record = self.send_capped(
+                "GET",
+                "/v1/encrypted_sync/legacy",
+                None,
+                None,
+                MAX_ENCRYPTED_SYNC_RESPONSE_BYTES,
+                ENCRYPTED_SYNC_TIMEOUT_SECS,
+            )?;
+            if let Some(payload) = record
+                .get("payload")
+                .and_then(serde_json::Value::as_str)
+                .filter(|payload| !payload.is_empty())
+            {
+                return verify_sync_payload(payload, privacy_key, "legacy", true)
+                    .then_some(())
+                    .ok_or(PairingExchangeError::PrivacyKeyMismatch);
+            }
+        }
+        Err(PairingExchangeError::VerificationUnavailable)
+    }
 }
 
 /// One active pairing flow, held shell-side. The recipient
@@ -1178,6 +1316,13 @@ fn exchange_error(error: PairingExchangeError) -> String {
             "The sync server sent an invalid pairing response.".to_owned()
         }
         PairingExchangeError::InvalidInput => "The pairing request was invalid.".to_owned(),
+        PairingExchangeError::VerificationUnavailable => {
+            "Pairing could not be verified: this account has no encrypted sync data yet.".to_owned()
+        }
+        PairingExchangeError::PrivacyKeyMismatch => {
+            "The transferred privacy key does not open this account's encrypted sync data."
+                .to_owned()
+        }
     }
 }
 
@@ -1391,6 +1536,54 @@ fn ghash_mul(x: u128, y: u128) -> u128 {
     product
 }
 
+/// The GCM counter keystream XOR, symmetric for seal
+/// and open; the counter starts at IV||2 (IV||1 masks
+/// the tag).
+fn aes256_gcm_crypt(key: &[u8; AES_256_KEY_BYTES], iv: &[u8; IV_BYTES], input: &[u8]) -> Vec<u8> {
+    let mut counter = [0u8; 16];
+    counter[..IV_BYTES].copy_from_slice(iv);
+    counter[15] = 1;
+    let mut output = Vec::with_capacity(input.len());
+    for chunk in input.chunks(16) {
+        let next = u32::from_be_bytes(counter[12..].try_into().expect("counter")) + 1;
+        counter[12..].copy_from_slice(&next.to_be_bytes());
+        let keystream = aes256_encrypt_block(key, &counter);
+        output.extend(
+            chunk
+                .iter()
+                .zip(keystream)
+                .map(|(byte, stream)| byte ^ stream),
+        );
+    }
+    output
+}
+
+/// The GCM tag over `aad` and `ciphertext` (without the
+/// tag itself), as SP 800-38D computes it.
+fn aes256_gcm_tag(
+    key: &[u8; AES_256_KEY_BYTES],
+    iv: &[u8; IV_BYTES],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> [u8; 16] {
+    let hash_key = u128::from_be_bytes(aes256_encrypt_block(key, &[0u8; 16]));
+    let mut counter = [0u8; 16];
+    counter[..IV_BYTES].copy_from_slice(iv);
+    counter[15] = 1;
+    let tag_mask = aes256_encrypt_block(key, &counter);
+    let mut hash = 0u128;
+    for data in [aad, ciphertext] {
+        for chunk in data.chunks(16) {
+            let mut block = [0u8; 16];
+            block[..chunk.len()].copy_from_slice(chunk);
+            hash = ghash_mul(hash ^ u128::from_be_bytes(block), hash_key);
+        }
+    }
+    let lengths = ((aad.len() as u128 * 8) << 64) | (ciphertext.len() as u128 * 8);
+    hash = ghash_mul(hash ^ lengths, hash_key);
+    (hash ^ u128::from_be_bytes(tag_mask)).to_be_bytes()
+}
+
 /// AES-256-GCM seal with a 96-bit IV, returning
 /// ciphertext with the 16-byte tag appended, as
 /// WebCrypto's `subtle.encrypt` returns it.
@@ -1400,36 +1593,30 @@ fn aes256_gcm_seal(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Vec<u8> {
-    let hash_key = u128::from_be_bytes(aes256_encrypt_block(key, &[0u8; 16]));
-    let mut counter = [0u8; 16];
-    counter[..IV_BYTES].copy_from_slice(iv);
-    counter[15] = 1;
-    let tag_mask = aes256_encrypt_block(key, &counter);
-    let mut ciphertext = Vec::with_capacity(plaintext.len() + 16);
-    for chunk in plaintext.chunks(16) {
-        let next = u32::from_be_bytes(counter[12..].try_into().expect("counter")) + 1;
-        counter[12..].copy_from_slice(&next.to_be_bytes());
-        let keystream = aes256_encrypt_block(key, &counter);
-        ciphertext.extend(
-            chunk
-                .iter()
-                .zip(keystream)
-                .map(|(byte, stream)| byte ^ stream),
-        );
-    }
-    let mut hash = 0u128;
-    for data in [aad, &ciphertext] {
-        for chunk in data.chunks(16) {
-            let mut block = [0u8; 16];
-            block[..chunk.len()].copy_from_slice(chunk);
-            hash = ghash_mul(hash ^ u128::from_be_bytes(block), hash_key);
-        }
-    }
-    let lengths = ((aad.len() as u128 * 8) << 64) | (ciphertext.len() as u128 * 8);
-    hash = ghash_mul(hash ^ lengths, hash_key);
-    let tag = hash ^ u128::from_be_bytes(tag_mask);
-    ciphertext.extend(tag.to_be_bytes());
+    let mut ciphertext = aes256_gcm_crypt(key, iv, plaintext);
+    let tag = aes256_gcm_tag(key, iv, aad, &ciphertext);
+    ciphertext.extend(tag);
     ciphertext
+}
+
+/// AES-256-GCM open of ciphertext with the tag appended,
+/// as WebCrypto's `subtle.decrypt` takes it. The tag is
+/// checked (every byte, no early exit) before any
+/// plaintext is produced, so a wrong key or a tampered
+/// payload yields nothing.
+fn aes256_gcm_open(
+    key: &[u8; AES_256_KEY_BYTES],
+    iv: &[u8; IV_BYTES],
+    aad: &[u8],
+    sealed: &[u8],
+) -> Option<Vec<u8>> {
+    let (ciphertext, tag) = sealed.split_at_checked(sealed.len().checked_sub(16)?)?;
+    let expected = aes256_gcm_tag(key, iv, aad, ciphertext);
+    let difference = tag
+        .iter()
+        .zip(expected)
+        .fold(0u8, |acc, (byte, want)| acc | (byte ^ want));
+    (difference == 0).then(|| aes256_gcm_crypt(key, iv, ciphertext))
 }
 
 /// The claim's `encrypted_device_info`, exactly the
@@ -1491,6 +1678,138 @@ fn approver_device_info(
         return None;
     }
     encrypt_device_info(recipient_name, privacy_key, recipient_device_id, &iv)
+}
+
+/// Whether one encrypted sync payload (the source's
+/// `decryptSyncDocument` / `decryptLegacySyncDocument`
+/// envelope) opens under `privacy_key` for `context`:
+/// the envelope must be a version this build reads with
+/// the exact kdf/cipher the source writes, and the GCM
+/// tag must verify under the context-bound additional
+/// data (version 1 payloads authenticate the one unbound
+/// string, as shipped). That tag is the proof the
+/// transferred key is the account's key. An uncompressed
+/// payload must also hold the document shape the source
+/// checks (matching version, a `data` field, or a legacy
+/// collection list); a gzip-compressed one is not
+/// inflated here (the shell has no gzip decoder), so its
+/// document shape stays the first real sync's to check,
+/// exactly as a corrupt document under the right key
+/// would surface there. Plaintext and key bytes are
+/// wiped; nothing secret reaches an error or a log.
+fn verify_sync_payload(
+    payload: &str,
+    privacy_key: &str,
+    context: &str,
+    allow_legacy_document: bool,
+) -> bool {
+    let Ok(envelope) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return false;
+    };
+    let version = envelope.get("version").and_then(serde_json::Value::as_u64);
+    let kdf = envelope.get("kdf");
+    let cipher = envelope.get("cipher");
+    let compression_ok = match envelope.get("compression") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(compression) => {
+            compression.get("name").and_then(serde_json::Value::as_str) == Some("gzip")
+        }
+    };
+    let compressed = matches!(
+        envelope.get("compression"),
+        Some(value) if !value.is_null()
+    );
+    if !matches!(version, Some(1 | 2))
+        || kdf
+            .and_then(|kdf| kdf.get("name"))
+            .and_then(serde_json::Value::as_str)
+            != Some("PBKDF2")
+        || kdf
+            .and_then(|kdf| kdf.get("hash"))
+            .and_then(serde_json::Value::as_str)
+            != Some("SHA-256")
+        || kdf
+            .and_then(|kdf| kdf.get("iterations"))
+            .and_then(serde_json::Value::as_u64)
+            != Some(600_000)
+        || cipher
+            .and_then(|cipher| cipher.get("name"))
+            .and_then(serde_json::Value::as_str)
+            != Some("AES-GCM")
+        || !compression_ok
+    {
+        return false;
+    }
+    let Some(iv) = cipher
+        .and_then(|cipher| cipher.get("iv"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|iv| canonical_base64_to_bytes(iv, Some(IV_BYTES)).ok())
+        .and_then(|iv| <[u8; IV_BYTES]>::try_from(iv.as_slice()).ok())
+    else {
+        return false;
+    };
+    let Some(mut sealed) = envelope
+        .get("ciphertext")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|ciphertext| canonical_base64_to_bytes(ciphertext, None).ok())
+        .filter(|sealed| sealed.len() >= 16)
+    else {
+        return false;
+    };
+    let Ok(mut key_bytes) = canonical_base64_to_bytes(privacy_key, Some(AES_256_KEY_BYTES)) else {
+        wipe(&mut sealed);
+        return false;
+    };
+    let Ok(mut key) = <[u8; AES_256_KEY_BYTES]>::try_from(key_bytes.as_slice()) else {
+        wipe(&mut sealed);
+        wipe(&mut key_bytes);
+        return false;
+    };
+    wipe(&mut key_bytes);
+    let aad = if version == Some(1) {
+        b"OpenTubeX encrypted sync v1".to_vec()
+    } else {
+        format!("OpenTubeX encrypted sync v2\n{context}").into_bytes()
+    };
+    let opened = aes256_gcm_open(&key, &iv, &aad, &sealed);
+    wipe(&mut key);
+    wipe(&mut sealed);
+    let Some(mut plaintext) = opened else {
+        return false;
+    };
+    if compressed {
+        wipe(&mut plaintext);
+        return true;
+    }
+    // Uncompressed plaintext is the JSON document padded
+    // with spaces; parse it as the source does.
+    let document = serde_json::from_slice::<serde_json::Value>(&plaintext);
+    wipe(&mut plaintext);
+    let Ok(document) = document else {
+        return false;
+    };
+    if document.get("version").and_then(serde_json::Value::as_u64) != version {
+        return false;
+    }
+    if document.get("data").is_some() {
+        return true;
+    }
+    allow_legacy_document
+        && version == Some(1)
+        && [
+            "subscriptions",
+            "playlists",
+            "playlistBookmarks",
+            "history",
+            "subscriptionGroups",
+            "playbackSpeeds",
+        ]
+        .iter()
+        .any(|collection| {
+            document
+                .get(collection)
+                .is_some_and(serde_json::Value::is_array)
+        })
 }
 
 /// The `pairing_action` command body, generic over the
@@ -1855,6 +2174,20 @@ fn pairing_status_at<T: PairingTransport>(
         if transfer.verification_code != flow.comparison_code {
             return Err("The pairing request changed on the sync server.".to_owned());
         }
+        // The source's `verifyPrivacyKey`, before anything
+        // is saved: the transferred token and key must
+        // open the account's encrypted sync data. The
+        // session is already consumed, so a failure here
+        // is terminal for this pairing, as in the source.
+        let mut verification = PairingClient::with_transport(
+            &flow.origin,
+            Some(&transfer.token),
+            make_transport(&flow.origin),
+        )
+        .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+        verification
+            .verify_privacy_key(&transfer.key)
+            .map_err(exchange_error)?;
         Ok(Some(transfer))
     })();
     match outcome {
@@ -2687,6 +3020,8 @@ mod tests {
                 url: request.url.clone(),
                 headers: request.headers.clone(),
                 body: request.body.clone(),
+                max_response_bytes: request.max_response_bytes,
+                timeout_secs: request.timeout_secs,
             });
             self.responses
                 .pop_front()
@@ -3031,6 +3366,8 @@ mod tests {
                     url: request.url.clone(),
                     headers: request.headers.clone(),
                     body: request.body.clone(),
+                    max_response_bytes: request.max_response_bytes,
+                    timeout_secs: request.timeout_secs,
                 });
                 if request.method == "POST" && request.url.ends_with("/v1/pairing") {
                     fake.created = request
@@ -3374,6 +3711,229 @@ mod tests {
             .contains("No pairing session"));
     }
 
+    /// One encrypted sync envelope as the source writes
+    /// it, sealed under key bytes `key_start..key_start+32`
+    /// (the fixture transfer key is 0..32) over `document`
+    /// padded with spaces.
+    fn sync_payload(version: u64, aad: &[u8], document: &str, key_start: u8) -> String {
+        sync_payload_compressed(version, aad, document.as_bytes(), key_start, false)
+    }
+
+    fn sync_payload_compressed(
+        version: u64,
+        aad: &[u8],
+        plaintext: &[u8],
+        key_start: u8,
+        compressed: bool,
+    ) -> String {
+        let key: [u8; AES_256_KEY_BYTES] = std::array::from_fn(|index| key_start + index as u8);
+        let iv: [u8; IV_BYTES] = std::array::from_fn(|index| 12 + index as u8);
+        let mut padded = plaintext.to_vec();
+        padded.resize(128, b' ');
+        let sealed = aes256_gcm_seal(&key, &iv, aad, &padded);
+        let mut envelope = serde_json::json!({
+            "version": version,
+            "kdf": {
+                "name": "PBKDF2",
+                "hash": "SHA-256",
+                "iterations": 600_000,
+                "salt": "AAECAwQFBgcICQoLDA0ODw==",
+            },
+            "cipher": { "name": "AES-GCM", "iv": bytes_to_base64(&iv) },
+            "ciphertext": bytes_to_base64(&sealed),
+        });
+        if compressed {
+            envelope["compression"] = serde_json::json!({ "name": "gzip" });
+        }
+        envelope.to_string()
+    }
+
+    fn collection_payload() -> String {
+        sync_payload(
+            2,
+            b"OpenTubeX encrypted sync v2\ncollection:subscriptions",
+            r#"{"version":2,"data":[]}"#,
+            0,
+        )
+    }
+
+    fn manifest_body() -> String {
+        serde_json::json!({
+            "collections": [{ "collection": "subscriptions", "revision": 1 }],
+            "legacy_encrypted_data": false,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn verify_privacy_key_opens_the_first_collection() {
+        let mut client = exchange_client(vec![
+            (200, manifest_body()),
+            (
+                200,
+                serde_json::json!({ "revision": 1, "payload": collection_payload() }).to_string(),
+            ),
+        ]);
+        client
+            .verify_privacy_key(&transfer().key)
+            .expect("verified");
+        let requests = &client.transport.requests;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].url, format!("{ORIGIN}/v1/encrypted_sync"));
+        assert_eq!(
+            requests[1].url,
+            format!("{ORIGIN}/v1/encrypted_sync/subscriptions?since=0")
+        );
+        // The transfer token authenticates; no pairing
+        // token rides along, and the collection download
+        // gets the encrypted-sync cap and timeout, not
+        // the pairing record's.
+        assert!(requests[1]
+            .headers
+            .contains(&("Authorization".to_owned(), transfer().token)));
+        assert!(!requests[1]
+            .headers
+            .iter()
+            .any(|(name, _)| name == "X-Pairing-Token"));
+        assert_eq!(
+            requests[1].max_response_bytes,
+            MAX_ENCRYPTED_SYNC_RESPONSE_BYTES
+        );
+        assert_eq!(requests[1].timeout_secs, ENCRYPTED_SYNC_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn verify_privacy_key_refuses_wrong_key_and_bad_shapes() {
+        let key = transfer().key;
+        // Sealed under another key, sealed for another
+        // collection, a newer envelope version, and an
+        // uncompressed document without `data` all refuse
+        // as a mismatch, never as verified.
+        for payload in [
+            sync_payload(
+                2,
+                b"OpenTubeX encrypted sync v2\ncollection:subscriptions",
+                r#"{"version":2,"data":[]}"#,
+                32,
+            ),
+            sync_payload(
+                2,
+                b"OpenTubeX encrypted sync v2\ncollection:history",
+                r#"{"version":2,"data":[]}"#,
+                0,
+            ),
+            sync_payload(
+                3,
+                b"OpenTubeX encrypted sync v2\ncollection:subscriptions",
+                r#"{"version":3,"data":[]}"#,
+                0,
+            ),
+            sync_payload(
+                2,
+                b"OpenTubeX encrypted sync v2\ncollection:subscriptions",
+                r#"{"version":2}"#,
+                0,
+            ),
+        ] {
+            let mut client = exchange_client(vec![
+                (200, manifest_body()),
+                (
+                    200,
+                    serde_json::json!({ "revision": 1, "payload": payload }).to_string(),
+                ),
+            ]);
+            assert_eq!(
+                client.verify_privacy_key(&key),
+                Err(PairingExchangeError::PrivacyKeyMismatch)
+            );
+        }
+        // A compressed payload verifies on its tag alone;
+        // the shell does not inflate it.
+        let compressed = sync_payload_compressed(
+            2,
+            b"OpenTubeX encrypted sync v2\ncollection:subscriptions",
+            &[0x1f, 0x8b, 1, 2, 3],
+            0,
+            true,
+        );
+        let mut client = exchange_client(vec![
+            (200, manifest_body()),
+            (
+                200,
+                serde_json::json!({ "revision": 1, "payload": compressed }).to_string(),
+            ),
+        ]);
+        client.verify_privacy_key(&key).expect("compressed");
+        // No collection payload, and no encrypted data at
+        // all, are unavailable rather than verified.
+        for responses in [
+            vec![
+                (200, manifest_body()),
+                (
+                    200,
+                    serde_json::json!({ "revision": 0, "payload": null }).to_string(),
+                ),
+            ],
+            vec![(
+                200,
+                serde_json::json!({ "collections": [], "legacy_encrypted_data": false })
+                    .to_string(),
+            )],
+            vec![
+                (
+                    200,
+                    serde_json::json!({ "collections": [], "legacy_encrypted_data": true })
+                        .to_string(),
+                ),
+                (200, serde_json::json!({ "payload": null }).to_string()),
+            ],
+        ] {
+            let mut client = exchange_client(responses);
+            assert_eq!(
+                client.verify_privacy_key(&key),
+                Err(PairingExchangeError::VerificationUnavailable)
+            );
+        }
+        // A server-named collection cannot walk the path.
+        let mut client = exchange_client(vec![(
+            200,
+            serde_json::json!({
+                "collections": [{ "collection": "../pairing", "revision": 1 }],
+                "legacy_encrypted_data": false,
+            })
+            .to_string(),
+        )]);
+        assert_eq!(
+            client.verify_privacy_key(&key),
+            Err(PairingExchangeError::InvalidResponse)
+        );
+        assert_eq!(client.transport.requests.len(), 1);
+    }
+
+    #[test]
+    fn verify_privacy_key_falls_back_to_the_legacy_document() {
+        let legacy = sync_payload(
+            1,
+            b"OpenTubeX encrypted sync v1",
+            r#"{"version":1,"subscriptions":[]}"#,
+            0,
+        );
+        let mut client = exchange_client(vec![
+            (
+                200,
+                serde_json::json!({ "collections": [], "legacy_encrypted_data": true }).to_string(),
+            ),
+            (200, serde_json::json!({ "payload": legacy }).to_string()),
+        ]);
+        client
+            .verify_privacy_key(&transfer().key)
+            .expect("legacy verified");
+        assert_eq!(
+            client.transport.requests[1].url,
+            format!("{ORIGIN}/v1/encrypted_sync/legacy")
+        );
+    }
+
     #[test]
     fn invite_recipient_waits_then_pairs() {
         let state = PairingFlowState::default();
@@ -3427,8 +3987,26 @@ mod tests {
                 })
                 .to_string(),
             ),
+            // The transferred key is verified against the
+            // account's first collection before pairing
+            // completes (the source's `verifyPrivacyKey`).
+            FlowResponse::Fixed(200, manifest_body()),
+            FlowResponse::Fixed(
+                200,
+                serde_json::json!({ "revision": 1, "payload": collection_payload() }).to_string(),
+            ),
         ]);
         let paired = flow_status(&state, &fake).expect("paired");
+        let sent = fake.sent();
+        assert_eq!(
+            sent.last().map(|(_, url, _, _)| url.as_str()),
+            Some(format!("{ORIGIN}/v1/encrypted_sync/subscriptions?since=0").as_str())
+        );
+        assert!(sent
+            .last()
+            .expect("verification request")
+            .2
+            .contains(&("Authorization".to_owned(), privacy.token.clone())));
         assert_eq!(paired["state"], "paired");
         assert_eq!(paired["origin"], ORIGIN);
         assert_eq!(paired["recipientDeviceId"], "MDEyMzQ1Njc4OTo7PD0-Pw");
@@ -3440,6 +4018,61 @@ mod tests {
         assert_eq!(paired["transfer"]["verificationCode"], comparison);
         // The flow is cleared after pairing.
         assert!(flow_status(&state, &fake).is_err());
+    }
+
+    #[test]
+    fn invite_recipient_refuses_a_key_that_opens_nothing() {
+        // The transfer seals fine and the comparison code
+        // matches, but its privacy key is not the key the
+        // account's collection was sealed under: pairing
+        // refuses instead of saving that key, and the
+        // error carries neither key nor token.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        let created = register_recipient(&state, &fake);
+        let comparison = created["comparisonCode"].as_str().expect("comparison");
+        let request =
+            parse_pairing_qr_payload(created["code"].as_str().expect("code")).expect("qr");
+        let bound = bind_pairing_request_to_account(request, ACCOUNT_ID.to_owned()).expect("bound");
+        let mut privacy = transfer();
+        privacy.verification_code = comparison.to_owned();
+        let payload = encrypt_pairing_key(
+            &mut ShellHpke,
+            &mut FixedEntropy(7),
+            &bound,
+            VECTOR_APPROVING_DEVICE_ID,
+            &privacy,
+        )
+        .expect("sealed");
+        fake.queue(vec![
+            FlowResponse::Session(Some(ACCOUNT_ID.to_owned()), true),
+            FlowResponse::Fixed(
+                200,
+                serde_json::json!({
+                    "approving_device_id": VECTOR_APPROVING_DEVICE_ID,
+                    "encrypted_payload": payload,
+                })
+                .to_string(),
+            ),
+            FlowResponse::Fixed(200, manifest_body()),
+            FlowResponse::Fixed(
+                200,
+                serde_json::json!({
+                    "revision": 1,
+                    "payload": sync_payload(
+                        2,
+                        b"OpenTubeX encrypted sync v2\ncollection:subscriptions",
+                        r#"{"version":2,"data":[]}"#,
+                        32,
+                    ),
+                })
+                .to_string(),
+            ),
+        ]);
+        let refused = flow_status(&state, &fake).expect_err("unverified key");
+        assert!(refused.contains("does not open"), "{refused}");
+        assert!(!refused.contains(&privacy.key));
+        assert!(!refused.contains(&privacy.token));
     }
 
     #[test]
@@ -3523,6 +4156,20 @@ mod tests {
                 0x73, 0x8b,
             ]
         );
+        // Open is seal's inverse and refuses a flipped
+        // tag, ciphertext, or additional-data byte.
+        let sealed = aes256_gcm_seal(&key, &[7u8; IV_BYTES], b"context", b"document");
+        assert_eq!(
+            aes256_gcm_open(&key, &[7u8; IV_BYTES], b"context", &sealed).as_deref(),
+            Some(b"document".as_slice())
+        );
+        for index in [0, sealed.len() - 1] {
+            let mut tampered = sealed.clone();
+            tampered[index] ^= 1;
+            assert!(aes256_gcm_open(&key, &[7u8; IV_BYTES], b"context", &tampered).is_none());
+        }
+        assert!(aes256_gcm_open(&key, &[7u8; IV_BYTES], b"other", &sealed).is_none());
+        assert!(aes256_gcm_open(&key, &[7u8; IV_BYTES], b"context", &sealed[..15]).is_none());
     }
 
     #[test]

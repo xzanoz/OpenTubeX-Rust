@@ -759,7 +759,8 @@ test('whitespace-separated and path-shaped secrets never reach the report', () =
     cards: 3,
     heading: 'token\tplanted-tab stream_key=planted-stream ' +
       'seed=planted-seed webhook=planted-hook dsn=planted-dsn ' +
-      'tok\u200ben=planted-zw',
+      'tok\u200ben=planted-zw tok\u200een=planted-lrm ' +
+      'tok\u2066en=planted-iso tok\ufe0fen=planted-vs',
     alert: 'Cookie\t: a=planted-cookie password\tplanted-pw ' +
       '//user:planted-relative@example.invalid/ ' +
       'https://user:p@planted-tail@example.invalid/ ' +

@@ -3443,6 +3443,117 @@ test('po-token: capped answers, one retry budget, discard wins', async () => {
   }
 })
 
+// The run budget bounds the whole mint, not just its requests: a
+// BotGuardClient.create (or a kept minter) that never settles used
+// to leave mintPoToken/mintFromAttestation pending forever, which
+// on the plain web stuck playback's minting flag with no error.
+// Mock timers only; the hung work is released afterwards and must
+// not store or revive an attestation.
+test('po-token: hung BotGuard/minter settles as timed out, stores nothing', async t => {
+  const bgutilsUrls = mockBgutilsUrls({
+    botguard: `
+      export const BotGuardClient = {
+        async create() {
+          globalThis.__poCreateEntered?.()
+          await globalThis.__poCreateGate
+          return { async snapshot() { return 'botguard-response' } }
+        }
+      }`,
+    utils: `
+      export const GOOG_API_KEY = 'mock-key'
+      export const buildURL = () => 'https://example.invalid/GenerateIT'`,
+    webpo: `
+      export const WebPoMinter = {
+        async create() {
+          return { mintAsWebsafeString: async videoId => {
+            await globalThis.__poMintGate
+            return \`token-for-\${videoId}\`
+          } }
+        }
+      }`
+  })
+  const base = {
+    bgutilsUrls, videoId: 'vid1',
+    context: { client: { visitorData: 'visitor-1', clientVersion: 'mock' } },
+    ytConfig: {},
+    initialAttestationData: { R: { bgChallenge: {
+      program: 'p', globalName: 'MockBgVm',
+      interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
+        'https://example.invalid/interpreter.js' }
+    } } }
+  }
+  const realFetch = globalThis.fetch
+  const flush = async cond => {
+    for (let i = 0; i < 100 && !cond(); i++) {
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    assert.ok(cond(), 'condition not met in time')
+  }
+  globalThis.window = {}
+  globalThis.fetch = async url => url.includes('interpreter')
+    ? { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
+    : { ok: true, status: 200, json: async () => ['integrity-token', 3700, 100] }
+  try {
+    // Full mint hung in BotGuardClient.create: the 25s budget
+    // settles it coded, and releasing the hung run afterwards
+    // stores no minter.
+    let releaseCreate
+    let entered = false
+    globalThis.__poCreateGate = new Promise(resolve => { releaseCreate = resolve })
+    globalThis.__poCreateEntered = () => { entered = true }
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    try {
+      const minting = mintPoToken(base)
+      const rejected = assert.rejects(minting, error =>
+        error instanceof BridgeError &&
+        error.code === 'po-token/mint-failed' &&
+        error.message.includes('timed out'))
+      await flush(() => entered)
+      t.mock.timers.tick(25_000)
+      await rejected
+      releaseCreate()
+      await flush(() => true)
+      assert.equal(await mintFromAttestation('vid1'), null)
+      assert.equal(poTokenValidForSecs(), 0)
+    } finally {
+      t.mock.timers.reset()
+    }
+    delete globalThis.__poCreateGate
+    delete globalThis.__poCreateEntered
+
+    // Kept minter hung in mintAsWebsafeString: bounded by the
+    // request timeout, dropped, and its late token revives
+    // nothing.
+    assert.equal(await mintPoToken(base), 'token-for-vid1')
+    assert.equal(poTokenValidForSecs(), 3600)
+    let releaseMint
+    globalThis.__poMintGate = new Promise(resolve => { releaseMint = resolve })
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    try {
+      const minting = mintFromAttestation('vid1')
+      const rejected = assert.rejects(minting, error =>
+        error instanceof BridgeError &&
+        error.code === 'po-token/mint-failed' &&
+        error.message.includes('timed out'))
+      t.mock.timers.tick(10_000)
+      await rejected
+      assert.equal(poTokenValidForSecs(), 0)
+      releaseMint()
+      await flush(() => true)
+      assert.equal(await mintFromAttestation('vid1'), null)
+    } finally {
+      t.mock.timers.reset()
+    }
+  } finally {
+    globalThis.fetch = realFetch
+    delete globalThis.window
+    delete globalThis.__poCreateGate
+    delete globalThis.__poCreateEntered
+    delete globalThis.__poMintGate
+    discardAttestation()
+  }
+})
+
 // youtubei-harness.mjs --json is the structured mode a Rust consumer
 // parses: one line, versioned, with a derived verdict. Exercised here
 // against a mock library in the pinned dist layout (no network, no

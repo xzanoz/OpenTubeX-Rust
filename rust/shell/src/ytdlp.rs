@@ -1449,9 +1449,30 @@ fn redact_credential_values(text: &str) -> String {
         // A cookie header carries every cookie after the first
         // `;` too, and an authorization header's credential is
         // the token after its scheme (`Basic ...`), so both
-        // values run to the end of the line.
+        // values run to the end of the line. A quoted value runs
+        // to its closing quote instead of the first space: a
+        // passphrase (`password: "correct horse battery"`) is
+        // one value, and stopping at its first space would leave
+        // the rest of it in the log. An escaped quote inside
+        // does not close it.
+        let quote = text[..value_start]
+            .chars()
+            .next_back()
+            .filter(|c| matches!(c, '"' | '\''));
         let value_len = if matches!(*key, "cookie" | "set-cookie" | "authorization") {
             text.len() - value_start
+        } else if let Some(quote) = quote {
+            let mut chars = text[value_start..].char_indices();
+            let mut end = text.len() - value_start;
+            while let Some((at, c)) = chars.next() {
+                if c == '\\' {
+                    chars.next();
+                } else if c == quote {
+                    end = at;
+                    break;
+                }
+            }
+            end
         } else {
             text[value_start..]
                 .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';'))
@@ -5955,6 +5976,17 @@ mod tests {
                 "quotedsecret",
             ),
             ("token='quotedsecret' retry".to_string(), "quotedsecret"),
+            // A quoted passphrase is one value: redacting only
+            // to its first space would leave the rest behind.
+            (
+                "{\"password\": \"correct horse battery\"}".to_string(),
+                "horse",
+            ),
+            ("token='alpha beta gamma' retry".to_string(), "beta"),
+            (
+                "password: \"escaped \\\"quote still secret\" retry".to_string(),
+                "still secret",
+            ),
             (
                 "Cookie: session=firstsecret; theme=secondsecret".to_string(),
                 "secondsecret",

@@ -7,7 +7,8 @@ port keeps exactly one thin, documented JavaScript bridge containing only
 2. the Innertube/youtubei.js extractor,
 3. PO-token/BotGuard handling.
 
-All logic around it is Rust: UI and controls, SponsorBlock, settings,
+The target is for the logic around it to live in Rust: UI and
+controls, SponsorBlock, settings,
 quality/caption/audio policy, Innertube response parsing, network
 filters, error recovery policy, and playback state. The first-party
 JavaScript that does live in the bridge is only what must run inside
@@ -15,11 +16,22 @@ the page next to those libraries: the Shaka SABR manifest parser and
 segment scheme plugin (including UMP segment extraction and the
 init/index segment parse), the external-media element mount, and the
 plain-data translation layer described below. This bridge is the
-official end state, not an unfinished remainder. New logic goes in Rust
-by default; growing this surface needs a deliberate decision, recorded
-here.
+intended end-state boundary for those three libraries; that does not
+make the port finished or "full Rust", and the live gates below stay
+open. New logic goes in Rust by default; growing this surface needs a
+deliberate decision, recorded here.
 
-Current status (2026-12-24):
+Current status (2026-12-25, HEAD `9623740`):
+
+- Labels refreshed to HEAD `9623740`: bridge tests 224/224 in total
+  across `rust/bridge/*.test.mjs` (mock and offline harness tests,
+  not live proof), with web 475 and net 197 recorded in
+  `RUST-MIGRATION.md`. No CI result for `9623740` is confirmed here
+  (the CI check was rate-limited), so nothing at this HEAD is
+  claimed green. All five P0s in `RUST-MIGRATION.md` stay open,
+  yt.nazuaf.com has not been switched to the Rust build, YouTube
+  stays in front with the external platforms behind the one
+  "Platform lain" menu, and watching needs no account.
 
 - `bgutilsUrls` is filled locally by the Rust app, not fetched from a
   CDN and not left for the user to configure: `bgutils_urls_config`
@@ -33,8 +45,9 @@ Current status (2026-12-24):
   `currentTime` 2.398 s, `playbackProven: true`,
   `STREAM_PROTECTION_STATUS` 2 (attestation pending). That is under
   60 seconds, not a phone, and not the packaged app.
-- External fetch is live anonymously for the paths exercised on
-  2026-12-24: Twitch home/channel, Odysee search/resolve/channel,
+- External fetch answered anonymously in the one run exercised on
+  2026-12-24 (not a standing guarantee, and not desktop render or
+  playback proof): Twitch home/channel, Odysee search/resolve/channel,
   and SoundCloud, Bilibili, Dailymotion, PeerTube, and media.ccc.de
   channel fetches (details at the end of this file). Rumble answered
   a Cloudflare browser check and is not proven from this network.
@@ -301,7 +314,7 @@ without a retrieved player script). The page methods (`search`,
 arguments (`extractor/invalid-argument`) and wrap failures as
 `extractor/request-failed` the same way.
 
-`player-bridge.test.mjs` covers this surface with 50 tests against
+`player-bridge.test.mjs` covers this surface with 61 tests against
 mock youtubei.js, shaka-player and bgutils-js libraries plus a fake
 media element (`node --test rust/bridge/player-bridge.test.mjs`,
 including the harness `--json` mode below against a mock library in
