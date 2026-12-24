@@ -186,17 +186,18 @@ use crate::data::{
 };
 use crate::data::{
     channel_search_url, comments_next_page_url, continuation_from_document,
-    external_fetch_requests, feed_cache_after_response, feed_cache_revalidation,
-    innertube_context_from_settings, invidious_instance, merge_page_items, next_page_url,
-    page_items, paged_route_url, parse_route, route_backend_plan, AppData, Backend,
+    external_fetch_requests, external_platforms, feed_cache_after_response,
+    feed_cache_revalidation, innertube_context_from_settings, invidious_instance, merge_page_items,
+    next_page_url, page_items, paged_route_url, parse_route, route_backend_plan, AppData, Backend,
     ExternalRequest, ExternalTarget, FeedCache, FeedCacheError, FeedRevalidation, InnertubeContext,
     Route,
 };
 use crate::screens::external::{
     categories_from_value, channels_from_value, items_from_value, playlists_from_value,
-    ExternalCategory, ExternalCategoryScreen, ExternalChannel, ExternalChannelScreen, ExternalItem,
+    twitch_channel_login, twitch_channel_rewards_from_value, twitch_chat_target, ExternalCategory,
+    ExternalCategoryScreen, ExternalChannel, ExternalChannelScreen, ExternalItem,
     ExternalMediaScreen, ExternalPlaylist, ExternalPlaylistScreen, TwitchAccount,
-    TwitchChannelRewards, TwitchScreen,
+    TwitchChannelRewards, TwitchChatTarget, TwitchScreen, TwitchSignInPending,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::screens::external::{fetch_external_shell_get, shell_fetch_platform};
@@ -253,6 +254,11 @@ pub enum Destination {
     Route(Route),
     About,
     Downloads,
+    /// One external platform's landing (`#/platform/<id>`): the
+    /// channels followed there and, for Twitch, the way into its
+    /// live page. Watching needs no account; an account only
+    /// adds follow, chat, rewards, and private playlists.
+    Platform(String),
     Unknown(String),
 }
 
@@ -286,11 +292,16 @@ pub fn screen_for_destination(destination: &Destination) -> Screen {
         Destination::Route(route) => screen_for_route(route),
         Destination::About => Screen::About,
         Destination::Downloads => Screen::Downloads,
+        Destination::Platform(_) => Screen::External,
         Destination::Unknown(_) => Screen::Unsupported,
     }
 }
 
 /// Side navigation in display order: label and destination.
+/// YouTube stays in front; the external platforms are not rows
+/// here but one expandable "Platform lain" menu the shell
+/// renders after Playlists (see [`platform_nav_items`]), so
+/// they are one tap away without filling a phone screen.
 /// Settings goes through `RedirectRoot`, its parsed route.
 pub const NAV_ITEMS: &[(&str, Destination)] = &[
     ("Home", Destination::Route(Route::Home)),
@@ -307,6 +318,34 @@ pub const NAV_ITEMS: &[(&str, Destination)] = &[
     ("About", Destination::About),
 ];
 
+/// Where the "Platform lain" menu sits in [`NAV_ITEMS`]: after
+/// Playlists, so the YouTube rows come first and the menu is
+/// still in the first screenful of the phone bottom bar.
+pub const PLATFORM_MENU_AFTER: usize = 6;
+
+/// The expandable menu's label, as Zan named it (24 Dec 2026).
+pub const PLATFORM_MENU_LABEL: &str = "Platform lain";
+
+/// The eight external platforms in the "Platform lain" menu, in
+/// the platform metadata's usual order: label and landing.
+/// Every platform lands on its own page; Twitch's page also
+/// leads into its live/categories/search screen.
+pub fn platform_nav_items() -> Vec<(&'static str, Destination)> {
+    external_platforms()
+        .iter()
+        .map(|meta| (meta.name, Destination::Platform(meta.id.to_owned())))
+        .collect()
+}
+
+/// Whether a destination is one the "Platform lain" menu owns,
+/// so the menu button can show it is the current section.
+pub fn is_platform_destination(destination: &Destination) -> bool {
+    matches!(
+        destination,
+        Destination::Platform(_) | Destination::Route(Route::External(_))
+    )
+}
+
 /// Destination for a `location.hash` value (`#/watch/abc`, ``).
 /// `#/about` and `#/downloads` stay distinct from the other
 /// `RedirectRoot` paths; an unmatched hash is kept as
@@ -318,6 +357,13 @@ pub fn destination_from_hash(hash: &str) -> Destination {
         "about" => return Destination::About,
         "downloads" => return Destination::Downloads,
         _ => {}
+    }
+    if let Some(id) = path
+        .trim_matches('/')
+        .strip_prefix("platform/")
+        .filter(|id| external_platforms().iter().any(|meta| meta.id == *id))
+    {
+        return Destination::Platform(id.to_owned());
     }
     match parse_route(hash) {
         Some(route) => Destination::Route(route),
@@ -333,6 +379,7 @@ pub fn hash_for_destination(destination: &Destination) -> String {
         Destination::Route(route) => format!("#{}", route.to_path()),
         Destination::About => "#/about".to_owned(),
         Destination::Downloads => "#/downloads".to_owned(),
+        Destination::Platform(id) => format!("#/platform/{id}"),
         Destination::Unknown(hash) => hash.clone(),
     }
 }
@@ -548,6 +595,10 @@ fn tab_title(destination: &Destination) -> String {
         Destination::Route(_) => "OpenTubeX".to_owned(),
         Destination::About => "About".to_owned(),
         Destination::Downloads => "Downloads".to_owned(),
+        Destination::Platform(id) => external_platforms()
+            .iter()
+            .find(|meta| meta.id == id)
+            .map_or_else(|| id.clone(), |meta| meta.name.to_owned()),
         Destination::Unknown(hash) => hash.clone(),
     }
 }
@@ -696,7 +747,8 @@ fn tabs_from_session_list(list: Option<&Value>) -> Vec<TabState> {
         }
         if let destination @ Destination::Route(_)
         | destination @ Destination::About
-        | destination @ Destination::Downloads = destination_from_hash(url)
+        | destination @ Destination::Downloads
+        | destination @ Destination::Platform(_) = destination_from_hash(url)
         {
             tabs.push(TabState {
                 id: id.to_owned(),
@@ -4085,36 +4137,451 @@ fn twitch_account_from_data(data: &AppData) -> Option<TwitchAccount> {
     })
 }
 
-/// What `external_view` hands the Twitch screens: the signed-in
-/// account when the carrier holds one, and the seams the shell
-/// has not wired yet as explicit `None`s. Rewards need a
-/// token-carrying GraphQL fetch and send/redeem/sign-in/out need
-/// the shell's account flow, so none of them is faked here: the
-/// screens render their signed-out / not-wired states from these
-/// `None`s, and wiring one later means filling its field, not
-/// changing the screens.
+/// Whether the carrier's `followedChannels` list holds this
+/// Twitch login, as `findFollowedChannel` matches it (by id, or
+/// by the login its URL names). No list in the carrier is
+/// unknown, never guessed as not following.
+fn twitch_following_from_data(data: &AppData, login: &str) -> Option<bool> {
+    let followed = data.setting("followedChannels")?.as_array()?;
+    Some(followed.iter().any(|channel| {
+        channel.get("platform").and_then(Value::as_str) == Some("twitch")
+            && (channel
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.eq_ignore_ascii_case(login))
+                || channel
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .and_then(twitch_channel_login)
+                    .is_some_and(|url_login| url_login == login))
+    }))
+}
+
+/// The account identity a shell answer carries (`account` in
+/// `twitch_account_status` and the sign-in poll): id, login,
+/// name, avatar, and never a token, which stays in the shell.
+fn twitch_account_identity(value: &Value) -> Option<TwitchAccount> {
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let login = text("login")?.to_owned();
+    Some(TwitchAccount {
+        id: text("id")?.to_owned(),
+        name: text("name").unwrap_or(&login).to_owned(),
+        login,
+        avatar: text("avatar")
+            .filter(|avatar| avatar.starts_with("https://"))
+            .map(str::to_owned),
+    })
+}
+
+/// The pending device-code sign-in a shell answer carries, as
+/// the panel shows it; the device code itself never crosses.
+fn twitch_pending_from_value(value: &Value) -> Option<TwitchSignInPending> {
+    let user_code = value.get("userCode")?.as_str()?.trim();
+    let sign_in_url = value.get("signInUrl")?.as_str()?.trim();
+    if user_code.is_empty() || !sign_in_url.starts_with("https://") {
+        return None;
+    }
+    Some(TwitchSignInPending {
+        user_code: user_code.to_owned(),
+        sign_in_url: sign_in_url.to_owned(),
+    })
+}
+
+/// Poll interval a pending answer asks for, in seconds.
+fn twitch_poll_interval_secs(value: &Value) -> f64 {
+    value
+        .get("interval")
+        .and_then(Value::as_f64)
+        .filter(|interval| *interval >= 1.0)
+        .unwrap_or(5.0)
+}
+
+/// Asks the shell for one channel's rewards document and folds
+/// it into the panel's signal with the screen's own parser; a
+/// failed ask leaves the signal as it is (empty on first load,
+/// the last balance after a redeem), never a faked balance.
+fn refresh_twitch_rewards(login: String, rewards: RwSignal<Option<TwitchChannelRewards>>) {
+    invoke_shell(
+        "twitch_channel_rewards",
+        json!({ "login": login }),
+        Box::new(move |reply| {
+            if let Ok(doc) = reply {
+                rewards.set(twitch_channel_rewards_from_value(&doc));
+            }
+        }),
+    );
+}
+
+/// One delayed call, for the sign-in poll; the plain web never
+/// schedules one because its callbacks stay `None`.
+#[cfg(target_arch = "wasm32")]
+fn after_secs(secs: f64, done: Box<dyn FnOnce()>) {
+    use wasm_bindgen::JsValue;
+    let Some(window) = leptos::web_sys::window().map(JsValue::from) else {
+        return;
+    };
+    let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
+        done();
+        JsValue::UNDEFINED
+    });
+    let _ = promise::call(
+        &window,
+        "setTimeout",
+        &[callback, JsValue::from_f64(secs * 1000.0)],
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn after_secs(_secs: f64, _done: Box<dyn FnOnce()>) {}
+
+/// Polls the shell's pending sign-in until it settles, as the
+/// JS settings flow does: `pending`/`slow_down` keep polling at
+/// the interval the answer names, `signed_in` lands the account
+/// (and the channel's rewards), `denied`/`expired` clear the
+/// code. A failed poll keeps polling while a sign-in is still
+/// pending in the shell; "no sign-in in progress" stops.
+fn poll_twitch_sign_in(
+    account: RwSignal<Option<TwitchAccount>>,
+    pending: RwSignal<Option<TwitchSignInPending>>,
+    rewards: RwSignal<Option<TwitchChannelRewards>>,
+    login: Option<String>,
+) {
+    invoke_shell(
+        "twitch_account_sign_in_poll",
+        json!({}),
+        Box::new(move |reply| match reply {
+            Ok(reply) => match reply.get("state").and_then(Value::as_str) {
+                Some("signed_in") => {
+                    pending.set(None);
+                    account.set(reply.get("account").and_then(twitch_account_identity));
+                    if let Some(login) = login {
+                        refresh_twitch_rewards(login, rewards);
+                    }
+                }
+                Some("denied" | "expired") => pending.set(None),
+                _ => {
+                    if let Some(next) = reply.get("pending").and_then(twitch_pending_from_value) {
+                        pending.set(Some(next));
+                    }
+                    let interval = reply
+                        .get("pending")
+                        .map(twitch_poll_interval_secs)
+                        .unwrap_or(5.0);
+                    after_secs(
+                        interval,
+                        Box::new(move || poll_twitch_sign_in(account, pending, rewards, login)),
+                    );
+                }
+            },
+            Err(message) if !message.contains("No Twitch sign-in") => {
+                after_secs(
+                    5.0,
+                    Box::new(move || poll_twitch_sign_in(account, pending, rewards, login)),
+                );
+            }
+            Err(_) => pending.set(None),
+        }),
+    );
+}
+
+/// What `external_view` hands the Twitch screens. The account
+/// identity and the follow state show from the carrier on the
+/// plain web too; everything that acts goes through the shell's
+/// Twitch commands, so on the plain web the callbacks stay
+/// `None` and the screens render their honest not-wired states
+/// instead of pretending. In the shell the account is the
+/// shell's own (`twitch_account_status`, refreshed on mount;
+/// the token never reaches the renderer), sign-in is its
+/// device-code flow (`twitch_account_sign_in_start`, then
+/// polling `twitch_account_sign_in_poll` while the panel shows
+/// the code), and sign-out is `twitch_account_sign_out`. The
+/// remaining commands (camelCase args, a rejected promise is
+/// the error):
+///
+/// - `twitch_channel_rewards` `{login}` answers the GraphQL
+///   rewards document `twitch_channel_rewards_from_value`
+///   parses, or `null` when the channel has no channel points
+/// - `twitch_send_chat_message` `{login, message}`
+/// - `twitch_redeem_reward` `{login, rewardId}`; the shell
+///   resolves the reward and spends with the account's token
+/// - `twitch_set_follow` `{login, follow}` answers the new
+///   follow state; the shell persists `followedChannels` and
+///   syncs the account, so the renderer only mirrors the answer
+///
+/// Rewards load only for a signed-in live channel, and reload
+/// after a redeem so the balance the panel shows is the shell's
+/// latest, not a local subtraction.
 struct TwitchShellState {
-    account: Option<TwitchAccount>,
-    rewards: Option<TwitchChannelRewards>,
+    account: RwSignal<Option<TwitchAccount>>,
+    pending: RwSignal<Option<TwitchSignInPending>>,
+    rewards: RwSignal<Option<TwitchChannelRewards>>,
     on_send: Option<Callback<String>>,
     on_redeem: Option<Callback<String>>,
     on_sign_in: Option<Callback<()>>,
     on_sign_out: Option<Callback<()>>,
-    following: Option<bool>,
+    following: RwSignal<Option<bool>>,
     on_follow: Option<Callback<(String, bool)>>,
 }
 
-fn twitch_shell_state(data: &AppData) -> TwitchShellState {
-    TwitchShellState {
-        account: twitch_account_from_data(data),
-        rewards: None,
-        on_send: None,
-        on_redeem: None,
-        on_sign_in: None,
-        on_sign_out: None,
-        following: None,
-        on_follow: None,
+fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShellState {
+    let snapshot = data.get_untracked();
+    let account = RwSignal::new(twitch_account_from_data(&snapshot));
+    let pending = RwSignal::new(None);
+    let rewards = RwSignal::new(None);
+    let following =
+        RwSignal::new(login.and_then(|login| twitch_following_from_data(&snapshot, login)));
+    if !in_tauri_shell() {
+        return TwitchShellState {
+            account,
+            pending,
+            rewards,
+            on_send: None,
+            on_redeem: None,
+            on_sign_in: None,
+            on_sign_out: None,
+            following,
+            on_follow: None,
+        };
     }
+    let login_owned = login.map(str::to_owned);
+    // The shell's account is the truth in the shell; the carrier
+    // identity only covers the moment before this answers.
+    {
+        let login = login_owned.clone();
+        invoke_shell(
+            "twitch_account_status",
+            json!({}),
+            Box::new(move |reply| {
+                if let Ok(reply) = reply {
+                    account.set(reply.get("account").and_then(twitch_account_identity));
+                    if let Some(next) = reply.get("pending").and_then(twitch_pending_from_value) {
+                        pending.set(Some(next));
+                        let interval = reply
+                            .get("pending")
+                            .map(twitch_poll_interval_secs)
+                            .unwrap_or(5.0);
+                        after_secs(
+                            interval,
+                            Box::new(move || poll_twitch_sign_in(account, pending, rewards, login)),
+                        );
+                    } else if account.get_untracked().is_some() {
+                        if let Some(login) = login {
+                            refresh_twitch_rewards(login, rewards);
+                        }
+                    }
+                }
+            }),
+        );
+    }
+    let on_sign_in = {
+        let login = login_owned.clone();
+        Callback::new(move |()| {
+            let login = login.clone();
+            invoke_shell(
+                "twitch_account_sign_in_start",
+                json!({}),
+                Box::new(move |reply| {
+                    if let Ok(reply) = reply {
+                        if let Some(next) = twitch_pending_from_value(&reply) {
+                            pending.set(Some(next));
+                            after_secs(
+                                twitch_poll_interval_secs(&reply),
+                                Box::new(move || {
+                                    poll_twitch_sign_in(account, pending, rewards, login)
+                                }),
+                            );
+                        }
+                    }
+                }),
+            );
+        })
+    };
+    let on_sign_out = Callback::new(move |()| {
+        invoke_shell(
+            "twitch_account_sign_out",
+            json!({}),
+            Box::new(move |reply| {
+                if reply.is_ok() {
+                    account.set(None);
+                    pending.set(None);
+                    rewards.set(None);
+                    // Drop any legacy carrier account too, so the
+                    // plain web does not resurrect it.
+                    data.update(|data| {
+                        data.settings.insert("twitchAccount".into(), Value::Null);
+                    });
+                }
+            }),
+        );
+    });
+    let (on_send, on_redeem, on_follow) = match login {
+        Some(login) => {
+            if account.get_untracked().is_some() {
+                refresh_twitch_rewards(login.to_owned(), rewards);
+            }
+            let send_login = login.to_owned();
+            let on_send = Callback::new(move |message: String| {
+                invoke_shell(
+                    "twitch_send_chat_message",
+                    json!({ "login": send_login, "message": message }),
+                    Box::new(|_| {}),
+                );
+            });
+            let redeem_login = login.to_owned();
+            let on_redeem = Callback::new(move |reward_id: String| {
+                let login = redeem_login.clone();
+                invoke_shell(
+                    "twitch_redeem_reward",
+                    json!({ "login": login, "rewardId": reward_id }),
+                    Box::new(move |reply| {
+                        if reply.is_ok() {
+                            refresh_twitch_rewards(login, rewards);
+                        }
+                    }),
+                );
+            });
+            let on_follow = Callback::new(move |(login, follow): (String, bool)| {
+                invoke_shell(
+                    "twitch_set_follow",
+                    json!({ "login": login, "follow": follow }),
+                    Box::new(move |reply| {
+                        if let Ok(reply) = reply {
+                            following.set(Some(reply.as_bool().unwrap_or(follow)));
+                        }
+                    }),
+                );
+            });
+            (Some(on_send), Some(on_redeem), Some(on_follow))
+        }
+        None => (None, None, None),
+    };
+    TwitchShellState {
+        account,
+        pending,
+        rewards,
+        on_send,
+        on_redeem,
+        on_sign_in: Some(on_sign_in),
+        on_sign_out: Some(on_sign_out),
+        following,
+        on_follow,
+    }
+}
+
+/// The channels followed on one platform, from the carrier's
+/// `followedChannels` list: `(id, name)` in saved order, the
+/// name falling back to the id. No list is an empty page, not
+/// an error; watching never needs an account, so this list is
+/// local either way.
+fn platform_followed_channels(data: &AppData, platform: &str) -> Vec<(String, String)> {
+    let Some(channels) = data.setting("followedChannels").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    channels
+        .iter()
+        .filter(|channel| channel.get("platform").and_then(Value::as_str) == Some(platform))
+        .filter_map(|channel| {
+            let id = channel.get("id").and_then(Value::as_str)?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let name = channel
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(id);
+            Some((id.to_owned(), name.to_owned()))
+        })
+        .collect()
+}
+
+/// One external platform's landing, reached from the
+/// "Platform lain" menu: the channels followed there, each
+/// opening its channel page, and for Twitch the way into its
+/// live page. The note states the account rule plainly:
+/// watching needs no account; signing in only adds follow,
+/// chat, rewards, and private playlists.
+fn platform_view(
+    platform: String,
+    data: RwSignal<AppData>,
+    navigate: Callback<Destination>,
+) -> AnyView {
+    let snapshot = data.get_untracked();
+    let name = external_platforms()
+        .iter()
+        .find(|meta| meta.id == platform)
+        .map_or_else(|| platform.clone(), |meta| meta.name.to_owned());
+    let followed = platform_followed_channels(&snapshot, &platform);
+    let is_twitch = platform == "twitch";
+    view! {
+        <section class="platform-page">
+            <h1>{name.clone()}</h1>
+            <p class="platform-note">
+                "Watching needs no account. An account is optional, for following, chat, rewards, and private playlists."
+            </p>
+            {is_twitch.then(|| {
+                view! {
+                    <button
+                        type="button"
+                        class="platform-open"
+                        on:click=move |_| {
+                            navigate.run(Destination::Route(Route::External(
+                                ExternalTarget::Twitch { tab: None, query: String::new() },
+                            )))
+                        }
+                    >
+                        "Open Twitch live, categories, and search"
+                    </button>
+                }
+            })}
+            {if followed.is_empty() {
+                view! {
+                    <p class="platform-empty">
+                        {format!("No {name} channels followed yet. Channels you follow will show here.")}
+                    </p>
+                }
+                .into_any()
+            } else {
+                view! {
+                    <ul class="platform-channels">
+                        {followed
+                            .into_iter()
+                            .map(|(id, channel_name)| {
+                                let platform = platform.clone();
+                                view! {
+                                    <li>
+                                        <button
+                                            type="button"
+                                            on:click=move |_| {
+                                                navigate.run(Destination::Route(
+                                                    Route::External(ExternalTarget::Channel {
+                                                        platform: platform.clone(),
+                                                        id: id.clone(),
+                                                        tab: None,
+                                                    }),
+                                                ))
+                                            }
+                                        >
+                                            {channel_name}
+                                        </button>
+                                    </li>
+                                }
+                            })
+                            .collect_view()}
+                    </ul>
+                }
+                .into_any()
+            }}
+        </section>
+    }
+    .into_any()
 }
 
 /// One external/Twitch route: media renders from its URL in the
@@ -4129,19 +4596,29 @@ fn external_view(
     target: ExternalTarget,
     fetch_cache: RouteFetchCache,
     go: Callback<Route>,
-    data: &AppData,
+    data: RwSignal<AppData>,
 ) -> AnyView {
-    let twitch = twitch_shell_state(data);
     let retry = Callback::new(move |()| fetch_cache.set(None));
     match &target {
         ExternalTarget::Media { url, timestamp_ms } => {
             let platform = crate::data::external_platform_for_url(url)
                 .map(|meta| meta.id.to_owned())
                 .unwrap_or_default();
+            // A Twitch channel page is its live page (a VOD or
+            // clip names no live login), so the chat, rewards,
+            // account, and follow panels mount for it.
+            let login = (platform == "twitch")
+                .then(|| match twitch_chat_target(url, true) {
+                    Some(TwitchChatTarget::Live(login)) => Some(login),
+                    _ => None,
+                })
+                .flatten();
+            let twitch = twitch_shell_state(data, login.as_deref());
             let item = ExternalItem {
                 platform: platform.clone(),
                 id: url.clone(),
                 url: url.clone(),
+                is_live: login.is_some(),
                 ..Default::default()
             };
             let start_seconds = timestamp_ms.map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
@@ -4155,8 +4632,9 @@ fn external_view(
                     on_play=Callback::new(|command: crate::player::BridgeCommand| {
                         dispatch_external_command(&command);
                     })
-                    twitch_account=twitch.account.clone()
-                    twitch_rewards=twitch.rewards.clone()
+                    twitch_account=twitch.account
+                    twitch_sign_in_pending=twitch.pending
+                    twitch_rewards=twitch.rewards
                     on_twitch_send=twitch.on_send
                     on_twitch_redeem=twitch.on_redeem
                     on_twitch_sign_in=twitch.on_sign_in
@@ -4305,6 +4783,7 @@ fn external_view(
             }
         }
         ExternalTarget::Twitch { .. } => {
+            let twitch = twitch_shell_state(data, None);
             let on_search = Callback::new(move |query: String| {
                 go.run(Route::External(ExternalTarget::Twitch {
                     tab: None,
@@ -4318,7 +4797,8 @@ fn external_view(
                         categories=Vec::new()
                         status=FeedStatus::Loading
                         on_search=on_search
-                        account=twitch.account.clone()
+                        account=twitch.account
+                        sign_in_pending=twitch.pending
                         on_sign_in=twitch.on_sign_in
                         on_sign_out=twitch.on_sign_out
                     />
@@ -4331,7 +4811,8 @@ fn external_view(
                         status=FeedStatus::Error(message)
                         on_search=on_search
                         on_retry=retry
-                        account=twitch.account.clone()
+                        account=twitch.account
+                        sign_in_pending=twitch.pending
                         on_sign_in=twitch.on_sign_in
                         on_sign_out=twitch.on_sign_out
                     />
@@ -4344,7 +4825,8 @@ fn external_view(
                             page.doc.get("categories").unwrap_or(&Value::Null),
                         )
                         on_search=on_search
-                        account=twitch.account.clone()
+                        account=twitch.account
+                        sign_in_pending=twitch.pending
                         on_sign_in=twitch.on_sign_in
                         on_sign_out=twitch.on_sign_out
                     />
@@ -6108,6 +6590,7 @@ fn render_destination(
             }
             .into_any()
         }
+        Destination::Platform(platform) => platform_view(platform, data, navigate),
         Destination::Unknown(hash) => view! {
             <section class="unsupported">
                 <h2>"Unsupported page"</h2>
@@ -7022,7 +7505,7 @@ fn render_destination(
                 }
             }
             Route::Post { .. } => view! { <Post status=PostStatus::Loading/> }.into_any(),
-            Route::External(target) => external_view(target, fetch_cache, go, &snapshot),
+            Route::External(target) => external_view(target, fetch_cache, go, data),
         },
     }
 }
@@ -7033,9 +7516,99 @@ impl Destination {
     fn into_route(self) -> Route {
         match self {
             Destination::Route(route) => route,
-            Destination::About | Destination::Downloads => Route::RedirectRoot,
+            Destination::About | Destination::Downloads | Destination::Platform(_) => {
+                Route::RedirectRoot
+            }
             Destination::Unknown(_) => Route::Default,
         }
+    }
+}
+
+/// One side-navigation button: active on its screen, current
+/// page announced, navigating on click.
+fn nav_button(
+    label: &str,
+    target: Destination,
+    destination: RwSignal<Destination>,
+    navigate: Callback<Destination>,
+) -> impl IntoView {
+    let screen = screen_for_destination(&target);
+    let label = label.to_owned();
+    view! {
+        <button
+            type="button"
+            class:active=move || screen_for_destination(&destination.get()) == screen
+            aria-current=move || {
+                (screen_for_destination(&destination.get()) == screen).then_some("page")
+            }
+            on:click=move |_| navigate.run(target.clone())
+        >
+            {label}
+        </button>
+    }
+}
+
+/// The "Platform lain" disclosure: one button in the navigation
+/// that opens the eight external platforms under it (a panel
+/// above the phone bottom bar, an indented list in the desktop
+/// column; see styles.css). Collapsed it costs one row, so
+/// YouTube keeps the front and the platforms stay one tap
+/// away, never hidden and never filling the screen. Choosing a
+/// platform closes it again.
+fn platform_menu(
+    destination: RwSignal<Destination>,
+    navigate: Callback<Destination>,
+) -> impl IntoView {
+    let open = RwSignal::new(false);
+    view! {
+        <div class="platform-menu">
+            <button
+                type="button"
+                class="platform-menu-button"
+                class:active=move || is_platform_destination(&destination.get())
+                aria-expanded=move || open.get().to_string()
+                aria-controls="platform-menu-list"
+                on:click=move |_| open.update(|open| *open = !*open)
+            >
+                {PLATFORM_MENU_LABEL}
+                <span aria-hidden="true" class="platform-menu-caret">
+                    {move || if open.get() { "▾" } else { "▸" }}
+                </span>
+            </button>
+            {move || {
+                open.get().then(|| {
+                    view! {
+                        <div class="platform-menu-list" id="platform-menu-list">
+                            {platform_nav_items()
+                                .into_iter()
+                                .map(|(label, target)| {
+                                    let active_target = target.clone();
+                                    let current_target = target.clone();
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class:active=move || {
+                                                destination.get() == active_target
+                                            }
+                                            aria-current=move || {
+                                                (destination.get() == current_target)
+                                                    .then_some("page")
+                                            }
+                                            on:click=move |_| {
+                                                open.set(false);
+                                                navigate.run(target.clone());
+                                            }
+                                        >
+                                            {label}
+                                        </button>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+                    }
+                })
+            }}
+        </div>
     }
 }
 
@@ -7520,26 +8093,17 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     view! {
         <div class="app">
             <nav class="side-nav" aria-label="Main">
-                {NAV_ITEMS
+                {NAV_ITEMS[..=PLATFORM_MENU_AFTER]
                     .iter()
                     .map(|(label, target)| {
-                        let target = target.clone();
-                        let screen = screen_for_destination(&target);
-                        view! {
-                            <button
-                                type="button"
-                                class:active=move || {
-                                    screen_for_destination(&destination.get()) == screen
-                                }
-                                aria-current=move || {
-                                    (screen_for_destination(&destination.get()) == screen)
-                                        .then_some("page")
-                                }
-                                on:click=move |_| navigate.run(target.clone())
-                            >
-                                {*label}
-                            </button>
-                        }
+                        nav_button(label, target.clone(), destination, navigate)
+                    })
+                    .collect_view()}
+                {platform_menu(destination, navigate)}
+                {NAV_ITEMS[PLATFORM_MENU_AFTER + 1..]
+                    .iter()
+                    .map(|(label, target)| {
+                        nav_button(label, target.clone(), destination, navigate)
                     })
                     .collect_view()}
             </nav>
@@ -7937,13 +8501,18 @@ mod tests {
 
     #[test]
     fn twitch_shell_state_reads_carrier_account_without_token() {
-        // Signed out by default: no account, and the unwired
-        // rewards/callbacks stay explicit `None`s.
-        let state = twitch_shell_state(&AppData::default());
-        assert!(state.account.is_none());
-        assert!(state.rewards.is_none());
+        // Signed out by default, and off the shell (this host
+        // build, like the plain web) every acting callback stays
+        // `None`: the screens show their not-wired states. The
+        // follow state is unknown without a carrier list.
+        let state = twitch_shell_state(RwSignal::new(AppData::default()), Some("someone"));
+        assert!(state.account.get_untracked().is_none());
+        assert!(state.pending.get_untracked().is_none());
+        assert!(state.rewards.get_untracked().is_none());
         assert!(state.on_send.is_none() && state.on_redeem.is_none());
         assert!(state.on_sign_in.is_none() && state.on_sign_out.is_none());
+        assert!(state.on_follow.is_none());
+        assert_eq!(state.following.get_untracked(), None);
 
         // The Vue store shape: a JSON string. Identity crosses,
         // the token does not (the account type has no field for
@@ -7998,6 +8567,62 @@ mod tests {
             data.settings.insert("twitchAccount".into(), value);
             assert!(twitch_account_from_data(&data).is_none());
         }
+
+        // A shell status answer carries identity without a token,
+        // and a pending sign-in carries the code to show, never
+        // the device code.
+        let mut data = AppData::default();
+        let identity = twitch_account_identity(&json!({
+            "id": "12345",
+            "login": "someone",
+            "avatar": "https://example.invalid/avatar.png",
+        }))
+        .expect("identity");
+        assert_eq!(identity.login, "someone");
+        assert_eq!(identity.name, "someone");
+        assert!(twitch_account_identity(&Value::Null).is_none());
+        assert!(twitch_account_identity(&json!({ "login": "someone" })).is_none());
+        let pending = twitch_pending_from_value(&json!({
+            "userCode": "ABCD-EFGH",
+            "signInUrl": "https://www.twitch.tv/activate",
+            "interval": 5,
+        }))
+        .expect("pending");
+        assert_eq!(pending.user_code, "ABCD-EFGH");
+        assert!(twitch_pending_from_value(&json!({
+            "userCode": "ABCD-EFGH",
+            "signInUrl": "http://example.invalid/activate",
+        }))
+        .is_none());
+        assert_eq!(twitch_poll_interval_secs(&json!({ "interval": 7 })), 7.0);
+        assert_eq!(twitch_poll_interval_secs(&Value::Null), 5.0);
+
+        // Follow state reads the carrier list by id or URL login,
+        // other platforms never match, and an empty list is a
+        // known not-following.
+        data.settings.insert(
+            "followedChannels".into(),
+            json!([
+                { "platform": "twitch", "id": "Other", "name": "Other", "url": "" },
+                {
+                    "platform": "rumble",
+                    "id": "someone",
+                    "name": "Someone",
+                    "url": "https://rumble.com/c/someone",
+                },
+                {
+                    "platform": "twitch",
+                    "id": "999",
+                    "name": "Someone",
+                    "url": "https://www.twitch.tv/SomeOne",
+                },
+            ]),
+        );
+        assert_eq!(twitch_following_from_data(&data, "someone"), Some(true));
+        assert_eq!(twitch_following_from_data(&data, "other"), Some(true));
+        assert_eq!(twitch_following_from_data(&data, "nobody"), Some(false));
+        data.settings.insert("followedChannels".into(), json!([]));
+        assert_eq!(twitch_following_from_data(&data, "someone"), Some(false));
     }
 
     #[test]
@@ -8624,6 +9249,76 @@ mod tests {
         assert_eq!(NAV_ITEMS[10].1, Destination::Route(Route::RedirectRoot));
         assert_eq!(screen_for_destination(&NAV_ITEMS[10].1), Screen::Settings);
         assert_eq!(screen_for_destination(&NAV_ITEMS[11].1), Screen::About);
+    }
+
+    #[test]
+    fn platform_menu_holds_the_eight_external_platforms() {
+        // YouTube in front: the menu sits after Playlists, and
+        // no platform is a row of its own in the main list.
+        assert_eq!(NAV_ITEMS[PLATFORM_MENU_AFTER].0, "Playlists");
+        assert_eq!(PLATFORM_MENU_LABEL, "Platform lain");
+        let items = platform_nav_items();
+        let labels: Vec<&str> = items.iter().map(|(label, _)| *label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Twitch",
+                "SoundCloud",
+                "Odysee",
+                "Rumble",
+                "Dailymotion",
+                "Bilibili",
+                "media.ccc.de",
+                "PeerTube",
+            ]
+        );
+        for (_, target) in &items {
+            assert!(is_platform_destination(target));
+            assert_eq!(screen_for_destination(target), Screen::External);
+            // The landing hash round-trips.
+            assert_eq!(
+                destination_from_hash(&hash_for_destination(target)),
+                *target
+            );
+        }
+        assert_eq!(
+            destination_from_hash("#/platform/twitch"),
+            Destination::Platform("twitch".to_owned())
+        );
+        // An unknown platform is not invented into a page.
+        assert!(matches!(
+            destination_from_hash("#/platform/nope"),
+            Destination::Unknown(_)
+        ));
+        assert!(!is_platform_destination(&NAV_ITEMS[0].1));
+        assert_eq!(tab_title(&items[0].1), "Twitch");
+    }
+
+    #[test]
+    fn platform_page_lists_only_that_platforms_followed_channels() {
+        let mut data = AppData::default();
+        assert!(platform_followed_channels(&data, "twitch").is_empty());
+        data.settings.insert(
+            "followedChannels".into(),
+            json!([
+                { "platform": "twitch", "id": "7", "name": "Streamer",
+                  "url": "https://www.twitch.tv/streamer" },
+                { "platform": "odysee", "id": "chan", "name": "Chan" },
+                { "platform": "twitch", "id": "9" },
+                { "platform": "twitch", "id": " " }
+            ]),
+        );
+        assert_eq!(
+            platform_followed_channels(&data, "twitch"),
+            [
+                ("7".to_owned(), "Streamer".to_owned()),
+                ("9".to_owned(), "9".to_owned()),
+            ]
+        );
+        assert_eq!(
+            platform_followed_channels(&data, "odysee"),
+            [("chan".to_owned(), "Chan".to_owned())]
+        );
     }
 
     #[test]

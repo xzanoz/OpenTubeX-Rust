@@ -19,6 +19,31 @@ official end state, not an unfinished remainder. New logic goes in Rust
 by default; growing this surface needs a deliberate decision, recorded
 here.
 
+Current status (2026-12-24):
+
+- `bgutilsUrls` is filled locally by the Rust app, not fetched from a
+  CDN and not left for the user to configure: `bgutils_urls_config`
+  and `sabr_mint_request` in
+  `rust/crates/opentubex-web/src/app.rs` merge the watch document,
+  the settings carrier, and any host injection per key, and on plain
+  web fill each missing key with the vendored `./bgutils/<key>.js`
+  asset. Remote URLs are refused (see "PO token" below).
+- SABR decode is proven in headless Chromium, not just segment
+  fetch: real segments appended through Shaka and decoded,
+  `currentTime` 2.398 s, `playbackProven: true`,
+  `STREAM_PROTECTION_STATUS` 2 (attestation pending). That is under
+  60 seconds, not a phone, and not the packaged app.
+- External fetch is live anonymously for the paths exercised on
+  2026-12-24: Twitch home/channel, Odysee search/resolve/channel,
+  and SoundCloud, Bilibili, Dailymotion, PeerTube, and media.ccc.de
+  channel fetches (details at the end of this file). Rumble answered
+  a Cloudflare browser check and is not proven from this network.
+- Still manual-pending, unchanged by the above: the phone/browser
+  gate and its six manual items (including a real SABR video watched
+  at least 60 seconds), the external route and `loadExternal` mount
+  in the dist app, and mint plus SABR playback in the packaged
+  shell. No automated result in this file flips those.
+
 `player-bridge.js` is a plain ES module. It bundles no library: the
 caller hands it the library builds the app ships, as a host object, a
 page global, or a URL the bridge pulls in with dynamic `import()`. It
@@ -315,11 +340,12 @@ bgutils-js 4.0.3 app-local assets) only into its isolated minting
 window, and the generate payload carries the same shell-validated
 URLs, so the injection is a fallback there, not a second source. The
 shell renderer gets no `bgutilsUrls` injection, but `bgutilsUrls`
-is filled locally either way: `sabr_mint_request` in the web crate
-merges document, then settings, then any host injection per key,
+is filled locally either way: `sabr_mint_request` and
+`bgutils_urls_config` in `rust/crates/opentubex-web/src/app.rs`
+merge document, then settings, then any host injection per key,
 the watch document itself defaults all three keys to the local
 `./bgutils/<key>.js` assets when no local source survives, and on
-plain web the renderer fills each missing key from that same
+plain web `app.rs` fills each missing key from that same
 vendored `dist/bgutils/` build, so a mint request needs no remote
 source and no configuration. In the shell, the mint window's
 validation defaults missing keys to its app-local assets and

@@ -2983,8 +2983,16 @@ pub fn ExternalMediaScreen(
     // Twitch account state for a live stream's chat and rewards;
     // absent is signed out, which reads chat anonymously and
     // names the account the rest needs.
-    #[prop(default = None)] twitch_account: Option<TwitchAccount>,
-    #[prop(default = None)] twitch_rewards: Option<TwitchChannelRewards>,
+    // A signal: the shell status answer and a finished sign-in
+    // land after the screen mounts.
+    #[prop(default = RwSignal::new(None))] twitch_account: RwSignal<Option<TwitchAccount>>,
+    #[prop(default = RwSignal::new(None))] twitch_sign_in_pending: RwSignal<
+        Option<TwitchSignInPending>,
+    >,
+    // Rewards arrive after the screen mounts (the shell fetch)
+    // and change after a redeem, so they ride a signal instead
+    // of remounting the player and chat with each balance.
+    #[prop(default = RwSignal::new(None))] twitch_rewards: RwSignal<Option<TwitchChannelRewards>>,
     #[prop(default = None)] on_twitch_send: Option<Callback<String>>,
     #[prop(default = None)] on_twitch_redeem: Option<Callback<String>>,
     // Sign-in for the signed-out account row beside a live
@@ -2992,8 +3000,9 @@ pub fn ExternalMediaScreen(
     // unwired, as on the Twitch page.
     #[prop(default = None)] on_twitch_sign_in: Option<Callback<()>>,
     // Whether the shell's follow list holds this channel; `None`
-    // is unknown, never guessed as not following.
-    #[prop(default = None)] twitch_following: Option<bool>,
+    // is unknown, never guessed as not following. A signal, so
+    // toggling follow does not remount the player and chat.
+    #[prop(default = RwSignal::new(None))] twitch_following: RwSignal<Option<bool>>,
     // Follow toggle for the stream's channel: (login, follow).
     // The shell owns the list and any account sync, so following
     // works signed out, as `PlatformFollowButton` does.
@@ -3291,56 +3300,63 @@ pub fn ExternalMediaScreen(
             })}
             {bottom_link}
             {twitch_live_chat_login(&item).map(|login| {
-                let follow_block =
-                    twitch_follow_block(twitch_following, on_twitch_follow.is_some());
                 let follow_login = login.clone();
                 view! {
                     <TwitchAccountPanel
-                        account=twitch_account.clone()
+                        account=twitch_account
+                        sign_in_pending=twitch_sign_in_pending
                         on_sign_in=on_twitch_sign_in
                     />
                     <div class="twitchFollow">
-                        <button
-                            type="button"
-                            aria-pressed=twitch_following.unwrap_or(false).to_string()
-                            disabled=follow_block.is_some()
-                            on:click=move |_| {
-                                if let (Some(on_follow), Some(following)) =
-                                    (on_twitch_follow, twitch_following)
-                                {
-                                    on_follow.run((follow_login.clone(), !following));
-                                }
+                        {move || {
+                            let following = twitch_following.get();
+                            let follow_block =
+                                twitch_follow_block(following, on_twitch_follow.is_some());
+                            let follow_login = follow_login.clone();
+                            view! {
+                                <button
+                                    type="button"
+                                    aria-pressed=following.unwrap_or(false).to_string()
+                                    disabled=follow_block.is_some()
+                                    on:click=move |_| {
+                                        if let (Some(on_follow), Some(following)) =
+                                            (on_twitch_follow, twitch_following.get_untracked())
+                                        {
+                                            on_follow.run((follow_login.clone(), !following));
+                                        }
+                                    }
+                                >
+                                    {if following == Some(true) {
+                                        tr("Subscriptions.Platforms.Following", "Following")
+                                    } else {
+                                        tr("Subscriptions.Platforms.Follow", "Follow")
+                                    }}
+                                </button>
+                                {follow_block.map(|block| view! {
+                                    <p class="twitchFollowNote" role="status">
+                                        {match block {
+                                            TwitchFollowBlock::UnknownState => tr(
+                                                "Twitch Account.Follow State Unknown",
+                                                "Whether you follow this channel is not known yet.",
+                                            ),
+                                            TwitchFollowBlock::NotWired => tr(
+                                                "Twitch Account.Follow Not Wired",
+                                                "Following channels is not wired up in this build yet.",
+                                            ),
+                                        }}
+                                    </p>
+                                })}
                             }
-                        >
-                            {if twitch_following == Some(true) {
-                                tr("Subscriptions.Platforms.Following", "Following")
-                            } else {
-                                tr("Subscriptions.Platforms.Follow", "Follow")
-                            }}
-                        </button>
-                        {follow_block.map(|block| view! {
-                            <p class="twitchFollowNote" role="status">
-                                {match block {
-                                    TwitchFollowBlock::UnknownState => tr(
-                                        "Twitch Account.Follow State Unknown",
-                                        "Whether you follow this channel is not known yet.",
-                                    ),
-                                    TwitchFollowBlock::NotWired => tr(
-                                        "Twitch Account.Follow Not Wired",
-                                        "Following channels is not wired up in this build yet.",
-                                    ),
-                                }}
-                            </p>
-                        })}
+                        }}
                     </div>
                     <TwitchChatPanel
                         login=login
-                        account_name=twitch_account.as_ref().map(|account| account.name.clone())
+                        account=twitch_account
                         on_send=on_twitch_send
                     />
                     <TwitchRewardsPanel
-                        rewards=twitch_rewards.clone()
-                        signed_in=twitch_account.is_some()
+                        rewards=twitch_rewards
+                        account=twitch_account
                         on_redeem=on_twitch_redeem
                     />
                 }
@@ -3363,7 +3379,8 @@ pub fn TwitchScreen(
     #[prop(optional)] on_retry: Option<Callback<()>>,
     // Twitch account row; absent callbacks leave sign-in honestly
     // unwired instead of opening a login this build cannot finish.
-    #[prop(default = None)] account: Option<TwitchAccount>,
+    #[prop(default = RwSignal::new(None))] account: RwSignal<Option<TwitchAccount>>,
+    #[prop(default = RwSignal::new(None))] sign_in_pending: RwSignal<Option<TwitchSignInPending>>,
     #[prop(default = None)] on_sign_in: Option<Callback<()>>,
     #[prop(default = None)] on_sign_out: Option<Callback<()>>,
 ) -> impl IntoView {
@@ -3381,6 +3398,7 @@ pub fn TwitchScreen(
             <h2>{tr("Twitch Page.Title", "Twitch")}</h2>
             <TwitchAccountPanel
                 account=account
+                sign_in_pending=sign_in_pending
                 on_sign_in=on_sign_in
                 on_sign_out=on_sign_out
             />
@@ -3493,6 +3511,15 @@ pub fn TwitchScreen(
 /// it. The shell owns the token and hands this over; `None` is
 /// signed out, which still reads live chat anonymously.
 pub type TwitchAccount = opentubex_core::external_twitch_models::TwitchChannel;
+
+/// A device-code sign-in waiting for approval, as the shell
+/// hands it over: the code to show and where to enter it. The
+/// device code itself stays in the shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwitchSignInPending {
+    pub user_code: String,
+    pub sign_in_url: String,
+}
 
 /// Rows a live chat keeps; older ones drop off the top, as the
 /// replay buffer keeps its last 500.
@@ -3637,7 +3664,7 @@ pub enum TwitchChatStatus {
 #[component]
 pub fn TwitchChatPanel(
     login: String,
-    #[prop(default = None)] account_name: Option<String>,
+    #[prop(default = RwSignal::new(None))] account: RwSignal<Option<TwitchAccount>>,
     #[prop(default = None)] on_send: Option<Callback<String>>,
 ) -> impl IntoView {
     let messages = RwSignal::new(Vec::<TwitchChatMessage>::new());
@@ -3666,11 +3693,11 @@ pub fn TwitchChatPanel(
             set_draft.set(String::new());
         }
     });
-    let placeholder = match (&account_name, on_send.is_some()) {
-        (Some(name), true) => tr_format(
+    let placeholder = move || match (account.get(), on_send.is_some()) {
+        (Some(account), true) => tr_format(
             "Twitch Account.Send a Message",
             "Send a message as {name}",
-            &[("name", name)],
+            &[("name", &account.name)],
         ),
         _ => opentubex_core::external_twitch_models::account_gate(
             opentubex_core::external_twitch_models::TwitchAccountAction::SendChatMessage,
@@ -3905,45 +3932,47 @@ mod twitch_chat_socket {
 /// button that cannot spend anything.
 #[component]
 pub fn TwitchRewardsPanel(
-    #[prop(default = None)] rewards: Option<TwitchChannelRewards>,
-    #[prop(default = false)] signed_in: bool,
+    #[prop(default = RwSignal::new(None))] rewards: RwSignal<Option<TwitchChannelRewards>>,
+    #[prop(default = RwSignal::new(None))] account: RwSignal<Option<TwitchAccount>>,
     #[prop(default = None)] on_redeem: Option<Callback<String>>,
 ) -> impl IntoView {
-    let Some(rewards) = rewards else {
-        let message = if signed_in {
-            tr(
-                "Twitch Account.No Rewards",
-                "This channel offers no rewards for channel points right now.",
-            )
-        } else {
-            opentubex_core::external_twitch_models::account_gate(
-                opentubex_core::external_twitch_models::TwitchAccountAction::RedeemReward,
-                false,
-            )
-            .unwrap_err()
-            .to_owned()
-        };
-        return view! {
+    move || {
+        let signed_in = account.get().is_some();
+        let Some(rewards) = rewards.get() else {
+            let message = if signed_in {
+                tr(
+                    "Twitch Account.No Rewards",
+                    "This channel offers no rewards for channel points right now.",
+                )
+            } else {
+                opentubex_core::external_twitch_models::account_gate(
+                    opentubex_core::external_twitch_models::TwitchAccountAction::RedeemReward,
+                    false,
+                )
+                .unwrap_err()
+                .to_owned()
+            };
+            return view! {
             <section class="twitchRewards" aria-label=tr("Twitch Account.Channel Points", "Channel points")>
                 <h3>{tr("Twitch Account.Channel Points", "Channel points")}</h3>
                 <p class="twitchRewardsEmpty" role="status">{message}</p>
             </section>
         }
         .into_any();
-    };
-    let balance = rewards.balance;
-    let points_name = if rewards.points_name.is_empty() {
-        tr("Twitch Account.Channel Points", "Channel points")
-    } else {
-        rewards.points_name.clone()
-    };
-    let balance_line = tr_format(
-        "Twitch Account.Points Balance",
-        "{name}: {points}",
-        &[("name", &points_name), ("points", &format_count(balance))],
-    );
-    let now = now_ms();
-    view! {
+        };
+        let balance = rewards.balance;
+        let points_name = if rewards.points_name.is_empty() {
+            tr("Twitch Account.Channel Points", "Channel points")
+        } else {
+            rewards.points_name.clone()
+        };
+        let balance_line = tr_format(
+            "Twitch Account.Points Balance",
+            "{name}: {points}",
+            &[("name", &points_name), ("points", &format_count(balance))],
+        );
+        let now = now_ms();
+        view! {
         <section class="twitchRewards" aria-label=tr("Twitch Account.Channel Points", "Channel points")>
             <h3>{tr("Twitch Account.Channel Points", "Channel points")}</h3>
             <p class="twitchRewardsBalance">{balance_line}</p>
@@ -4018,22 +4047,25 @@ pub fn TwitchRewardsPanel(
         </section>
     }
     .into_any()
+    }
 }
 
-/// The Twitch account row: who is signed in, or the sign-in the
-/// shell has not wired yet. Without `on_sign_in` the button is
+/// The Twitch account row: who is signed in, the device code
+/// while a sign-in waits for approval, or the sign-in the shell
+/// has not wired yet. Without `on_sign_in` the button is
 /// disabled and says so; it never opens a login this build
 /// cannot finish.
 #[component]
 pub fn TwitchAccountPanel(
-    #[prop(default = None)] account: Option<TwitchAccount>,
+    #[prop(default = RwSignal::new(None))] account: RwSignal<Option<TwitchAccount>>,
+    #[prop(default = RwSignal::new(None))] sign_in_pending: RwSignal<Option<TwitchSignInPending>>,
     #[prop(default = None)] on_sign_in: Option<Callback<()>>,
     #[prop(default = None)] on_sign_out: Option<Callback<()>>,
 ) -> impl IntoView {
     view! {
         <section class="twitchAccount" aria-label=tr("Settings.Twitch Account Settings.Twitch Account Settings", "Twitch account")>
             <h3>{tr("Settings.Twitch Account Settings.Twitch Account Settings", "Twitch account")}</h3>
-            {match account {
+            {move || match account.get() {
                 Some(account) => view! {
                     <p class="twitchAccountName">
                         {tr_format(
@@ -4048,35 +4080,55 @@ pub fn TwitchAccountPanel(
                         </button>
                     })}
                 }.into_any(),
-                None => view! {
-                    <p class="twitchAccountSignedOut" role="status">
-                        {tr("Settings.Twitch Account Settings.Signed Out", "Signed out of Twitch")}
-                        {". "}
-                        {tr(
-                            "Twitch Account.Signed Out Note",
-                            "Live chat still reads anonymously. Sending messages, following channels and channel points need a Twitch account.",
-                        )}
-                    </p>
-                    <button
-                        type="button"
-                        disabled=on_sign_in.is_none()
-                        on:click=move |_| {
-                            if let Some(on_sign_in) = on_sign_in {
-                                on_sign_in.run(());
-                            }
-                        }
-                    >
-                        {tr("Settings.Twitch Account Settings.Sign In", "Sign in")}
-                    </button>
-                    {on_sign_in.is_none().then(|| view! {
-                        <p class="twitchAccountNotWired" role="status">
+                None => {
+                    let pending = sign_in_pending.get();
+                    view! {
+                        <p class="twitchAccountSignedOut" role="status">
+                            {tr("Settings.Twitch Account Settings.Signed Out", "Signed out of Twitch")}
+                            {". "}
                             {tr(
-                                "Twitch Account.Sign In Not Wired",
-                                "Twitch sign-in is not wired up in this build yet.",
+                                "Twitch Account.Signed Out Note",
+                                "Live chat still reads anonymously. Sending messages, following channels and channel points need a Twitch account.",
                             )}
                         </p>
-                    })}
-                }.into_any(),
+                        {pending.map(|pending| view! {
+                            <p class="twitchAccountPending" role="status">
+                                {tr_format(
+                                    "Twitch Account.Sign In Code",
+                                    "Enter this code at {url} to finish signing in: {code}",
+                                    &[
+                                        ("url", &pending.sign_in_url),
+                                        ("code", &pending.user_code),
+                                    ],
+                                )}
+                            </p>
+                            <p>
+                                <a href=pending.sign_in_url.clone() target="_blank" rel="noreferrer">
+                                    {pending.sign_in_url.clone()}
+                                </a>
+                            </p>
+                        })}
+                        <button
+                            type="button"
+                            disabled=on_sign_in.is_none() || sign_in_pending.get_untracked().is_some()
+                            on:click=move |_| {
+                                if let Some(on_sign_in) = on_sign_in {
+                                    on_sign_in.run(());
+                                }
+                            }
+                        >
+                            {tr("Settings.Twitch Account Settings.Sign In", "Sign in")}
+                        </button>
+                        {on_sign_in.is_none().then(|| view! {
+                            <p class="twitchAccountNotWired" role="status">
+                                {tr(
+                                    "Twitch Account.Sign In Not Wired",
+                                    "Twitch sign-in is not wired up in this build yet.",
+                                )}
+                            </p>
+                        })}
+                    }.into_any()
+                }
             }}
         </section>
     }

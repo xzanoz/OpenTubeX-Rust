@@ -160,6 +160,71 @@ input[type="checkbox"], input[type="radio"] {
   font-weight: 600;
 }
 
+/* "Platform lain": one expandable menu for the eight external
+   platforms, after the YouTube rows. Collapsed it is one row;
+   open, the platforms indent under it in the desktop column. */
+.platform-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.platform-menu-button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.platform-menu-caret { color: var(--text-muted); }
+
+.platform-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-left: 12px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+}
+
+.platform-page { max-width: 720px; margin: 0 auto; }
+
+.platform-note, .platform-empty { color: var(--text-muted); }
+
+.platform-open {
+  background: var(--accent-soft);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.6em 0.9em;
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+}
+
+.platform-channels {
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.platform-channels button {
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  padding: 0.6em 0.8em;
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+}
+
+.platform-channels button:hover { background: var(--bg-hover); }
+
 /* ---------- page containers ---------- */
 
 .home, .subscriptions, .subscribed-channels, .history, .user-playlists,
@@ -756,6 +821,34 @@ input[type="checkbox"], input[type="radio"] {
     font-size: 0.82rem;
     padding: 0.55em 0.6em;
     flex: 1;
+  }
+
+  /* The menu button keeps its slot in the bottom bar; the open
+     list is a capped panel above the bar, never a full screen
+     and never clipped by the bar's own scrolling. */
+  .platform-menu { flex: 1; }
+
+  .platform-menu-button { justify-content: center; }
+
+  .platform-menu-list {
+    position: fixed;
+    left: 8px;
+    bottom: calc(64px + env(safe-area-inset-bottom));
+    width: min(280px, calc(100vw - 16px));
+    max-height: 55dvh;
+    overflow-y: auto;
+    margin-left: 0;
+    padding: 6px;
+    background: var(--bg-raised);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    box-shadow: var(--shadow);
+    z-index: 11;
+  }
+
+  .platform-menu-list button {
+    text-align: left;
+    flex: none;
   }
 
   .video-list { grid-template-columns: minmax(0, 1fr); gap: 22px; }

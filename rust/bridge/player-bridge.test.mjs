@@ -3313,11 +3313,11 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   assert.equal(errored.passed, false)
 })
 
-// External/Twitch gate verdict tiers: an anonymous live fetch, a
-// mount, and an advancing position each prove only their own tier.
-// Render/playback stays manual-pending and passed stays false in
-// every tier, including the strongest one.
-test('externalGateVerdict: fetch/mount/playback tiers never pass', async () => {
+// External/Twitch gate verdict tiers: an anonymous live fetch,
+// render measurements, a mount, and an advancing position each
+// prove only their own tier. Render/playback stays manual-pending
+// and passed stays false in every tier, including the strongest.
+test('externalGateVerdict: fetch/render/mount/playback tiers never pass', async () => {
   const cases = [
     [{}, 'none', 'not-run',
       'external-not-run-render-manual-pending'],
@@ -3380,6 +3380,68 @@ test('externalGateVerdict: fetch/mount/playback tiers never pass', async () => {
     assert.equal(result.renderPlayback, 'manual-pending', verdict)
     assert.equal(result.countsAsRenderPlayback, false, verdict)
     assert.deepEqual(result.manualPending, ['external-route'], verdict)
+    // Tiers stay separate even when the summary label picks one:
+    // render is manual-pending in every case above (none of them
+    // supplies render evidence), whatever the other tiers say.
+    assert.deepEqual(Object.keys(result.tiers),
+      ['fetch', 'render', 'mount', 'playback'], verdict)
+    assert.equal(result.tiers.render.status, 'manual-pending', verdict)
+    assert.equal(result.tiers.render.reported, 'not-run', verdict)
+    assert.equal(result.tiers.playback.advancing,
+      result.playbackAdvancing, verdict)
+  }
+  // Contradictory tiers all stay visible at once: advancing
+  // playback does not hide a failed fetch or an errored mount,
+  // and a complete caller-reported render report neither mounts
+  // nor plays nor passes anything.
+  const mixed = externalGateVerdict({
+    passed: true,
+    fetch: { anonymous: true, live: true, status: 403 },
+    render: { visible: true, width: 390, height: 219,
+              horizontalOverflow: false, passed: true,
+              url: 'https://example.invalid/shot?sig=secret' },
+    mount: { kind: 'direct', mimeType: 'application/x-mpegurl',
+             error: { code: 1001 } },
+    playback: { advancing: true, isLive: true, readyState: 4 }
+  })
+  assert.equal(mixed.passed, false)
+  assert.equal(mixed.tiers.fetch.status, 'failed')
+  assert.deepEqual(mixed.tiers.render, {
+    status: 'manual-pending', reported: 'complete',
+    evidence: 'caller-reported', visible: true, width: 390,
+    height: 219, horizontalOverflow: false,
+    countsAsRenderPlayback: false
+  })
+  assert.equal(mixed.tiers.mount.status, 'failed')
+  assert.equal(mixed.tiers.playback.status, 'advancing-observed')
+  assert.ok(!JSON.stringify(mixed).includes('secret'))
+  // Render alone, however complete, is no mount/playback tier;
+  // hidden, unsized, or overflowing render reports are incomplete.
+  const renderOnly = externalGateVerdict({
+    render: { visible: true, width: 390, height: 219,
+              horizontalOverflow: false }
+  })
+  assert.equal(renderOnly.passed, false)
+  assert.equal(renderOnly.evidenceTier, 'none')
+  assert.equal(renderOnly.tiers.mount.status, 'not-run')
+  assert.equal(renderOnly.tiers.playback.status, 'not-run')
+  for (const render of [
+    { visible: false, width: 390, height: 219, horizontalOverflow: false },
+    { visible: true, width: 0, height: 219, horizontalOverflow: false },
+    { visible: true, width: 390, height: 219, horizontalOverflow: true },
+    { visible: true, width: 390, height: 219 }
+  ]) {
+    const result = externalGateVerdict({ render })
+    assert.equal(result.tiers.render.reported, 'incomplete')
+    assert.equal(result.tiers.render.status, 'manual-pending')
+    assert.equal(result.passed, false)
+  }
+  // A bare or kind-less mount value is not a mounted player.
+  for (const mount of [true, {}, { mimeType: 'video/mp4' }]) {
+    const result = externalGateVerdict({ mount })
+    assert.equal(result.tiers.mount.status, 'not-run')
+    assert.equal(result.evidenceTier, 'none')
+    assert.equal(result.passed, false)
   }
   assert.equal(OpenTubeXBridge.externalGateVerdict, externalGateVerdict)
   // Raw fetch evidence is never echoed (URLs can be signed).
@@ -3417,6 +3479,12 @@ test('externalGateVerdict: fetch/mount/playback tiers never pass', async () => {
     'proven')
   assert.equal(byId(proven)['external-route'].detail.renderPlayback,
     'manual-pending')
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(
+      byId(proven)['external-route'].detail.tiers)
+      .map(([tier, detail]) => [tier, detail.status])),
+    { fetch: 'proven', render: 'manual-pending',
+      mount: 'mounted-or-loaded-only', playback: 'advancing-observed' })
   setTimeout(() => { state.currentTime += 0.04 }, 10)
   const noFetch = await browserGate({
     player, sampleMs: 40, externalPlatform: 'twitch'

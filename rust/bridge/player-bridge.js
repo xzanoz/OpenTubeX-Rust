@@ -4598,19 +4598,28 @@ const GATE_MANUAL_CHECKLIST = [
  *   - a mount/load alone proves neither that fetch nor playback
  *     (an embed iframe loading is not the stream playing);
  *   - an advancing position proves playback advanced, but not that
- *     the fetch behind it was anonymous.
+ *     the fetch behind it was anonymous;
+ *   - render evidence (element visible, sized, no sideways
+ *     overflow) is caller-reported measurements only: the bridge
+ *     cannot see the screen, so a complete-looking render report
+ *     proves neither mount nor playback and stays manual-pending.
+ * The four tiers are reported separately under `tiers` so a strong
+ * tier never hides a failed or missing one; `evidenceTier` and
+ * `verdict` keep the old single-label summary for existing readers.
  * Render/playback as a human sees and hears it (the player visible
  * at phone width, video moving, audio, controls, no overflow) is
  * manual-pending in every tier, so `passed` is always false: no
- * evidence object handed to this function can close the gate. The
- * platform name is caller-reported only; the bridge keeps no
- * external URL, so it cannot prove a mount was Twitch. Raw fetch
- * evidence (URLs, headers) is never echoed back.
+ * evidence object handed to this function can close the gate, and a
+ * caller-supplied `passed` is ignored. The platform name is
+ * caller-reported only; the bridge keeps no external URL, so it
+ * cannot prove a mount was Twitch. Raw fetch/render evidence
+ * (URLs, headers) is never echoed back.
  */
 export function externalGateVerdict(evidence = {}) {
   const fetchEvidence = evidence?.fetch ?? null
   const mount = evidence?.mount ?? null
   const playback = evidence?.playback ?? null
+  const render = evidence?.render ?? null
   const status = fetchEvidence?.status
   const fetchFailed = !!fetchEvidence &&
     (fetchEvidence.ok === false ||
@@ -4626,11 +4635,31 @@ export function externalGateVerdict(evidence = {}) {
   const playbackAdvancing = playback?.advancing === true &&
     !playback?.error &&
     typeof playback?.readyState === 'number' && playback.readyState >= 3
+  // A mount counts only as the plain { kind, mimeType } the bridge
+  // itself reports, with no error riding on it; a bare truthy value
+  // or an errored mount is not a mounted player.
+  const mountFailed = !!mount && typeof mount === 'object' && !!mount.error
+  const mounted = !!mount && typeof mount === 'object' && !mountFailed &&
+    typeof mount.kind === 'string' && !!mount.kind
+  const dimension = value =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0
+      ? value : null
+  const renderView = render && typeof render === 'object' ? {
+    visible: render.visible === true,
+    width: dimension(render.width),
+    height: dimension(render.height),
+    horizontalOverflow: typeof render.horizontalOverflow === 'boolean'
+      ? render.horizontalOverflow : null
+  } : null
+  const renderReported = !renderView ? 'not-run'
+    : renderView.visible && renderView.width && renderView.height &&
+        renderView.horizontalOverflow === false
+      ? 'complete' : 'incomplete'
   const evidenceTier = playbackAdvancing
     ? 'playback-advancing-observed'
     : anonymousLiveFetchProven
       ? 'anonymous-live-fetch-observed'
-      : mount
+      : mounted
         ? 'mounted-or-loaded-only'
         : 'none'
   return {
@@ -4640,7 +4669,7 @@ export function externalGateVerdict(evidence = {}) {
       ? 'external-playback-advancing-observed-render-manual-pending'
       : anonymousLiveFetchProven
         ? 'external-anonymous-live-fetch-observed-render-manual-pending'
-        : mount
+        : mounted
           ? 'external-mounted-only-render-manual-pending'
           : fetchFailed
             ? 'external-fetch-failed-render-manual-pending'
@@ -4648,6 +4677,31 @@ export function externalGateVerdict(evidence = {}) {
               ? 'external-fetch-not-anonymous-live-render-manual-pending'
               : 'external-not-run-render-manual-pending',
     evidenceTier,
+    tiers: {
+      fetch: {
+        status: anonymousLiveFetchProven ? 'proven'
+          : fetchFailed ? 'failed'
+          : fetchEvidence ? 'not-proven' : 'not-run'
+      },
+      render: {
+        status: 'manual-pending',
+        reported: renderReported,
+        evidence: renderView ? 'caller-reported' : 'none',
+        ...(renderView ?? {}),
+        countsAsRenderPlayback: false
+      },
+      mount: {
+        status: mounted ? 'mounted-or-loaded-only'
+          : mountFailed ? 'failed' : 'not-run',
+        kind: mounted || mountFailed ? mount.kind ?? null : null,
+        mimeType: mounted || mountFailed ? mount.mimeType ?? null : null
+      },
+      playback: {
+        status: playbackAdvancing ? 'advancing-observed'
+          : playback ? 'not-advancing' : 'not-run',
+        advancing: playbackAdvancing
+      }
+    },
     platform: typeof evidence?.platform === 'string' && evidence.platform
       ? evidence.platform : null,
     platformEvidence: 'caller-reported',
@@ -4661,9 +4715,9 @@ export function externalGateVerdict(evidence = {}) {
     renderPlayback: 'manual-pending',
     countsAsRenderPlayback: false,
     manualPending: ['external-route'],
-    note: 'fetch, mount, and advancing-position evidence are ' +
-      'separate tiers; none of them is the human render/playback ' +
-      'check, so passed stays false'
+    note: 'fetch, render, mount, and advancing-position evidence ' +
+      'are separate tiers; none of them is the human ' +
+      'render/playback check, so passed stays false'
   }
 }
 

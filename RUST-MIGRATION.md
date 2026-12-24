@@ -6,21 +6,27 @@ be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
 first ported module; the application still runs the existing JavaScript/Vue
 code unchanged.
 
-## Status snapshot (2026-12-24, HEAD `9b29650`)
+## Status snapshot (2026-12-24, HEAD `56d21cc`)
 
-This is a phase report, not "full Rust done". As of HEAD `9b29650`
+This is a phase report, not "full Rust done". As of HEAD `56d21cc`
 (2026-12-24): logic and wiring keep moving, but no P0 below is closed.
 SABR decode is proven only as a short headless-Chromium run
 (`currentTime` 2.398 s, `playbackProven: true`,
 `STREAM_PROTECTION_STATUS` 2); that is not 60 seconds or more, not a
 phone, and not the packaged app, and every P0 still waits on its own
 live evidence (a mint inside the packaged app, a real phone, real
-devices, a fully attested long session). Test counts at this HEAD:
-web 354, net 153, storage 89, bridge 50. Rising test counts close logic
+devices, a fully attested long session). HEAD `56d21cc` closes code
+gaps only: SABR live wiring, `LOGIN_REQUIRED` classification with
+retry backoff, Twitch wiring, mobile `po_token_status` fallback, and
+a CI queue fix; none of that is live evidence. Test counts at this HEAD:
+web 356, net 156, storage 91, bridge 51. Rising test counts close logic
 regressions, not P0s. CI last recorded at `fc9a484`: Conflicts, web,
-rust, tvos,
-android, and shell on Ubuntu and Windows succeeded; macOS and iOS were
-still queued, so neither is claimed green here. The tvos success is the
+rust, tvos, android, and shell on Ubuntu and Windows succeeded; macOS
+and iOS were still queued, so neither is claimed green here. At
+`56d21cc` the macOS shell leg and iOS job share one FIFO queue per ref
+(`queue: max`), so a waiting job stays pending instead of being
+replaced by the next push; pending is not a pass, and no CI result
+for this HEAD is claimed here. The tvos success is the
 existing Swift workflow, not a Rust tvOS build.
 
 - **Pure logic (phase 2): done.** Every `src/` JavaScript, Vue, CSS, and
@@ -31,13 +37,13 @@ existing Swift workflow, not a Rust tvOS build.
   legacy NeDB migration, document and child-row operations, the datastore
   catalog, the unified backup format with import conversions, and desktop
   datastore open that imports a legacy NeDB file in place without losing
-  documents (89 storage tests).
+  documents (91 storage tests).
 - **Networking (phase 4): started.** `opentubex-net` holds the HTTP
   transport (ureq, fetch semantics), the Invidious client and parsers,
   the Innertube transport, the subscription RSS parser, SponsorBlock,
   SABR/UMP (including pushing a fresh PO token into the running SABR
   plugin for later segment requests), and the raw attestation producer
-  in front of PO-token minting (153 tests). The local extractor stays
+  in front of PO-token minting (156 tests). The local extractor stays
   in the JS bridge
   (phase 7).
 - **Web renderer (phase 6): started, not yet the live site.** The Leptos
@@ -53,7 +59,7 @@ existing Swift workflow, not a Rust tvOS build.
   channel-search tabs wired end to end; Settings fetches the public
   Invidious instance list for its picker with the JavaScript store's
   15-second timeout, CORS filter on plain web, and bundled
-  `static/invidious-instances.json` fallback (354 web tests). A local
+  `static/invidious-instances.json` fallback (356 web tests). A local
   release `dist` can be rebuilt without Trunk by
   `rust/crates/opentubex-web/build-dist.sh` for the real-browser
   fetch, locale, and phone-layout gate; that gate has not passed yet.
@@ -79,7 +85,7 @@ existing Swift workflow, not a Rust tvOS build.
   is the one documented bridge (Shaka Player, Innertube/youtubei.js
   extractor, PO-token/BotGuard hook); the Rust player state machine,
   queue, quality, caption, and SponsorBlock logic sits around it. The
-  bridge surface is mock-tested (50 tests)
+  bridge surface is mock-tested (51 tests)
   (`rust/bridge/player-bridge.test.mjs`). bgutils-js 4.0.3 is vendored
   under `rust/bridge/vendor/bgutils-js-4.0.3/` and synced to
   `dist/bgutils/`; minting is vendor-only everywhere (the bridge and
@@ -111,19 +117,19 @@ existing Swift workflow, not a Rust tvOS build.
   disruptive bugs and proven faster. The real-phone browser gate has
   not passed.
 
-### Platform parity (honest status, 2026-12-24, HEAD `9b29650`)
+### Platform parity (honest status, 2026-12-24, HEAD `56d21cc`)
 
 | Platform | Proven so far | Not yet proven / not done |
 | --- | --- | --- |
-| Web | Release WASM (1.2 MB) rendered in Camoucat at 390x844: Home with CSS and bottom navigation, hash routes to History and Subscriptions, no console errors. Parameterized screens fetch real Invidious documents; i18n (195 keys, locale YAML, reload), "Load more" pagination, channel community/search tabs, comments/hashtag/community pagination, and the public-instance picker fetch with timeout and bundled fallback are implemented with 354 web tests. A public DASH manifest played through the bridge with real shaka-player 5.3.7 in Camoucat. | Live-browser check on a real phone including the player; the browser-gate harness run; SABR past the proven 2.398 s headless-Chromium decode (60 seconds or more, fully attested, long session) and PO-token minting in the packaged app; yt.nazuaf.com switch-over; load measurement against the current build. |
+| Web | Release WASM (1.2 MB) rendered in Camoucat at 390x844: Home with CSS and bottom navigation, hash routes to History and Subscriptions, no console errors. Parameterized screens fetch real Invidious documents; i18n (195 keys, locale YAML, reload), "Load more" pagination, channel community/search tabs, comments/hashtag/community pagination, and the public-instance picker fetch with timeout and bundled fallback are implemented with 356 web tests. A public DASH manifest played through the bridge with real shaka-player 5.3.7 in Camoucat. | Live-browser check on a real phone including the player; the browser-gate harness run; SABR past the proven 2.398 s headless-Chromium decode (60 seconds or more, fully attested, long session) and PO-token minting in the packaged app; yt.nazuaf.com switch-over; load measurement against the current build. |
 | Desktop | Tauri shell builds green in Ubuntu CI (first green run 51177968978) with datastore and Invidious commands, a strict Invidious route allowlist, native downloads over http and https, DLNA discovery, and a local casting media proxy. CI runs shell clippy and tests on Ubuntu, Windows, and macOS with the real Trunk dist embedded; at `fc9a484` Ubuntu and Windows succeeded and macOS was still queued. | A packaged desktop app exercised end to end in a real browser/webview with the Leptos frontend and player; casting on a physical DLNA device; audio mux. |
 | Android | `rust/shell/gen/android` is committed (40 tracked files) and CI builds that project as an unsigned debug artifact (android CI succeeded at `fc9a484`), asserting the `opentubex://` scheme claim; the generated `BuildTask.kt` no longer bakes in the generation machine's Tauri CLI path (`cargo tauri` instead). The existing Java/Capacitor shell remains authoritative. | Installing that artifact on an emulator or device, and parity of downloads, casting, and playback there. |
-| iOS | CI builds a Tauri iOS artifact from a project still generated in CI (`rust/shell/gen/apple` is not committed), but the iOS job was still queued at `fc9a484` and is not claimed green here; the existing Swift shell remains authoritative. | Any simulator or device run of the Rust build, and parity of downloads, casting, and playback there. |
+| iOS | CI builds a Tauri iOS artifact from a project still generated in CI (`rust/shell/gen/apple` is not committed), but the iOS job was still queued at `fc9a484`, is not claimed green here, and at `56d21cc` only queues FIFO (`queue: max`) with evidence artifacts, which is not a pass; the existing Swift shell remains authoritative. | Any simulator or device run of the Rust build, and parity of downloads, casting, and playback there. |
 | tvOS | Nothing Rust-side yet; the tvos CI success at `fc9a484` is the existing Swift workflow, and the existing Swift tvOS shell remains authoritative. | Any Tauri tvOS target or run (Tauri has no tvOS target today), and the keep-native-or-drop decision; parity there is unproven. |
 
 ### Remaining gates
 
-Open P0s at HEAD `9b29650`, in impact order; none is closed:
+Open P0s at HEAD `56d21cc`, in impact order; none is closed:
 
 1. **PO-token mint inside the packaged app:** the code chain is wired
    (hidden incognito webview, Rust attestation producer, vendor-only
@@ -131,13 +137,20 @@ Open P0s at HEAD `9b29650`, in impact order; none is closed:
    script to run the check), but a live mint in the
    packaged app is unproven, whether the local assets' dynamic
    `import()` and the bridge fetches pass CORS from the data-page
-   origin is still a runtime question, `macos-proxy` is now
-   default-on in the shell (`default = ["macos-proxy"]` in
-   `rust/shell/Cargo.toml`, macOS 14+ guard, no opt-in needed, but
-   still no real-Mac proof), and Android rejects the
-   incognito webview.
+   origin is still a runtime question. `macos-proxy` is not an
+   inactive feature: it is default-on in the shell
+   (`default = ["macos-proxy"]` in `rust/shell/Cargo.toml`, no opt-in
+   build needed); it is inactive only where it cannot run, on
+   macOS before 14 (guard fails closed, a proxied mint is refused
+   rather than attesting the direct IP), in a
+   `--no-default-features` build, and off macOS, and there is still
+   no real-Mac proof. Android and iOS have no isolated mint window;
+   `po_token_status` now reports that up front with the
+   `play-without-po-token` fallback instead of a fabricated token.
 2. **YouTube/SABR playback end to end:** SABR segments, UMP, and
-   timeline guards are wired, and real decode is now proven in
+   timeline guards are wired, `LOGIN_REQUIRED` answers are
+   classified (bot attestation, age, sign-in) with bounded retry
+   backoff in `opentubex-net`, and real decode is now proven in
    headless Chromium (2026-12-24, harness `--browser`): real
    shaka-player through bridge `loadSabr`, real MediaSource,
    `currentTime` advanced 0 to 2.398 s when sampling stopped, 40
@@ -157,13 +170,17 @@ Open P0s at HEAD `9b29650`, in impact order; none is closed:
    yt.nazuaf.com has not been redirected.
 4. **Mobile and tvOS installable:** CI artifacts only, now built
    from the committed `rust/shell/gen/android` project (iOS still
-   generated in CI); no emulator or device install is recorded, and
-   tvOS has no Tauri target.
+   generated in CI; at `56d21cc` CI uploads that generated
+   `gen/apple` project as an evidence artifact for review, which is
+   not committing it, and macOS/iOS jobs queue FIFO instead of being
+   dropped); no emulator or device install is recorded, and tvOS
+   has no Tauri target.
 5. **External platforms and Twitch rendered:** routes, screens, and
    the Twitch model are wired (including Rumble session cookies,
    Rumble/Odysee/Twitch external paths, the anonymous live Twitch chat
    panel over the IRC WebSocket, the channel-points rewards panel, and
-   the Twitch account row), but live proof per platform in a desktop
+   the Twitch account row, with further Twitch wiring at
+   `56d21cc`), but live proof per platform in a desktop
    build is open, live external playback is unproven, and Twitch
    sending, redeeming, and sign-in itself still need the account
    wiring; without it those controls name the missing wiring.
@@ -177,7 +194,7 @@ Open P0s at HEAD `9b29650`, in impact order; none is closed:
   in Node/jsdom, and SABR segments decoded in headless Chromium
   (2.398 s, `playbackProven: true`, status 2); the packaged-app mint
   and playback, a phone, and a fully attested long session are still
-  open. Mock tests (50) do not close this.
+  open. Mock tests (51) do not close this.
 - **yt.nazuaf.com switch-over:** only after the live-browser gate above;
   it has not been pointed at the Rust build yet.
 - **README replacement:** only after the port works normally and is
@@ -239,13 +256,13 @@ below keep the app working at every point.
    document CRUD, child-row member operations, the datastore catalog
    (desktop set and separate-profile files), and the unified backup
    format with its ZIP container and the FreeTube/Invidious/LibreTube/
-   NewPipe/Takeout import conversions (89 storage tests at HEAD
-   `9b29650`, with desktop legacy datastore open since).
+   NewPipe/Takeout import conversions (91 storage tests at HEAD
+   `56d21cc`, with desktop legacy datastore open since).
 4. **Networking and API backends.** Invidious/local API clients in Rust,
    behind the same interfaces the renderer already uses.
    Started 2026-12-23: `opentubex-net` holds the HTTP transport
    (ureq, fetch semantics), the Invidious client and parsers, and the
-   subscription RSS parser (153 tests at HEAD `9b29650`, with
+   subscription RSS parser (156 tests at HEAD `56d21cc`, with
    Innertube, SponsorBlock, SABR/UMP including fresh-token push, and
    attestation since). The
    local extractor stays in the JS bridge (phase 7).
@@ -310,7 +327,7 @@ below keep the app working at every point.
    the bridge (currentTime advancing, 50 variant tracks, full event
    stream, no console errors). The extractor surface (host-global youtubei.js, getBasicInfo with
    deciphered DASH/HLS/format URLs, optional PO-token hook, coded
-   BridgeError) is implemented and mock-tested (50 tests) at HEAD `9b29650` in
+   BridgeError) is implemented and mock-tested (51 tests) at HEAD `56d21cc` in
    rust/bridge/player-bridge.test.mjs; youtubei.js/PO-token paths
    have since run anonymously against the real libraries and live
    YouTube in Node/jsdom, and SABR decoded for real in headless

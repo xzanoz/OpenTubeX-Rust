@@ -2227,6 +2227,18 @@ pub enum VodSegmentIndexKind {
     Cues,
 }
 
+impl VodSegmentIndexKind {
+    /// The `segmentIndexKind` spelling the watch document carries,
+    /// so a format without measured `segments` still names the
+    /// index its segments are derived from.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sidx => "sidx",
+            Self::Cues => "cues",
+        }
+    }
+}
+
 /// A VOD format's segment layout: where its init segment and its
 /// segment index sit in the file the SABR init request returns.
 /// The player slices both ranges out of that buffer and hands the
@@ -2453,13 +2465,33 @@ pub fn innertube_player_document(
     // direct (the route below counts only rows with a URL). Ranges
     // are normalized to numeric offsets; a format whose ranges do
     // not validate keeps no ranges instead of junk the manifest
-    // builder would only refuse later.
+    // builder would only refuse later. A format without measured
+    // `segments` keeps its layout's index kind (`sidx`/`cues`), the
+    // derivation the bridge runs over the init/index document. Live
+    // formats are self-initializing and carry neither ranges nor
+    // segments, only `targetDurationSec`; they (and the itag-387
+    // live-caption format) enter on that alone instead of dropping
+    // out of the document the live manifest is built from.
     let adaptive_rows: Vec<Value> = adaptive
         .iter()
         .filter_map(|format| {
             let url = innertube_str(format, "url");
             let layout = vod_segment_layout(format).ok();
-            if url.is_none() && layout.is_none() {
+            let target_duration = format
+                .get("targetDurationSec")
+                .and_then(Value::as_f64)
+                .filter(|secs| secs.is_finite() && *secs > 0.0);
+            let segments = format
+                .get("segments")
+                .and_then(Value::as_array)
+                .filter(|segments| !segments.is_empty())
+                .cloned();
+            if url.is_none()
+                && layout.is_none()
+                && target_duration.is_none()
+                && segments.is_none()
+                && innertube_u64(format, "itag") != Some(387)
+            {
                 return None;
             }
             Some(serde_json::json!({
@@ -2478,15 +2510,17 @@ pub fn innertube_player_document(
                 "xtags": innertube_str(format, "xtags"),
                 "initRange": layout.map(|layout| layout.init.to_json()),
                 "indexRange": layout.map(|layout| layout.index.to_json()),
+                "segmentIndexKind": layout.map(|layout| layout.kind.as_str()),
+                "segments": segments,
                 "audioSampleRate": innertube_u64(format, "audioSampleRate"),
                 "audioChannels": innertube_u64(format, "audioChannels"),
                 "language": innertube_str(format, "language"),
                 "label": format.get("audioTrack")
-                    .and_then(|track| innertube_str(track, "displayName")),
+                    .and_then(|track| innertube_str(track, "displayName"))
+                    .or_else(|| format.get("captionTrack")
+                        .and_then(|track| innertube_str(track, "displayName"))),
                 "colorInfo": format.get("colorInfo").cloned(),
-                "targetDurationSec": format.get("targetDurationSec")
-                    .and_then(Value::as_f64)
-                    .filter(|secs| secs.is_finite() && *secs > 0.0),
+                "targetDurationSec": target_duration,
             }))
         })
         .collect();
@@ -2530,6 +2564,30 @@ pub fn innertube_player_document(
         })
         .unwrap_or_default();
     let detail = |field: &str| details.and_then(|details| innertube_str(details, field));
+    // `getSabrLiveTargetDuration` (Watch.js gates it on an ongoing
+    // live stream): the largest positive format target duration,
+    // which the player turns into the manifest's
+    // `live.targetDurationSec`. A VOD/post-live answer keeps none,
+    // however its formats are paced.
+    let live_now = details
+        .and_then(|d| d.get("isLive"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let live_target_duration = live_now
+        .then(|| {
+            opentubex_core::sabr_protocol::get_sabr_live_target_duration(
+                &adaptive
+                    .iter()
+                    .map(|format| {
+                        format
+                            .get("targetDurationSec")
+                            .and_then(Value::as_f64)
+                            .filter(|secs| secs.is_finite())
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten();
     let mut doc = serde_json::json!({
         "videoId": detail("videoId").unwrap_or_default(),
         "title": detail("title").unwrap_or_default(),
@@ -2538,10 +2596,8 @@ pub fn innertube_player_document(
         "lengthSeconds": details.and_then(|d| innertube_u64(d, "lengthSeconds")),
         "viewCount": details.and_then(|d| innertube_u64(d, "viewCount")),
         "description": detail("shortDescription").unwrap_or_default(),
-        "liveNow": details
-            .and_then(|d| d.get("isLive"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        "liveNow": live_now,
+        "liveTargetDurationSec": live_target_duration,
         "videoThumbnails": innertube_thumbnails(details.and_then(|d| d.get("thumbnail"))),
         "formatStreams": format_rows,
         "adaptiveFormats": adaptive_rows,
@@ -3689,8 +3745,10 @@ pub fn merge_feed_documents(primary: &Value, fallback: &Value) -> Value {
 // which hands their answers here as JSON; screens read these
 // models, and `ExternalItem::to_video_value` flattens an item
 // to the row shape list screens already consume. Twitch is
-// one platform among them (`platform: "twitch"`); its chat,
-// rewards, and account flows are not modeled here.
+// one platform among them (`platform: "twitch"`); its account
+// flows (rewards, follow, chat send) are planned and parsed
+// below, while the shell owns the token, the socket, and every
+// actual send.
 
 /// What `routes.js` knows about one platform without its
 /// scraper module (core `find_platform_by_host`).
@@ -4502,6 +4560,374 @@ fn twitch_gql_request(query: &str, variables: Value, tv_client: bool) -> Externa
         ],
         body: serde_json::json!({ "query": query, "variables": variables }),
     })
+}
+
+/// Whether a value looks like a Twitch access token
+/// (`isTwitchAccessToken` in `src/twitchAccount.js`).
+pub fn is_twitch_access_token(token: &str) -> bool {
+    (20..=64).contains(&token.len()) && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// One Twitch account GraphQL request, planned without the token:
+/// the shell that owns the sign-in adds it through
+/// [`TwitchAccountRequest::to_external_request`], so a plan can be
+/// logged or compared without carrying the secret. The TV client
+/// is the one whose tokens work here (`postGql`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TwitchAccountRequest {
+    pub query: String,
+    pub variables: Value,
+}
+
+impl TwitchAccountRequest {
+    /// The POST spec to send, or an error when the token does not
+    /// look like one Twitch issued; nothing is sent either way.
+    pub fn to_external_request(&self, access_token: &str) -> Result<ExternalRequest, String> {
+        if !is_twitch_access_token(access_token) {
+            return Err("The Twitch sign-in is no longer valid".to_owned());
+        }
+        Ok(ExternalRequest::Post(InnertubeRequest {
+            url: "https://gql.twitch.tv/gql".to_owned(),
+            headers: vec![
+                (
+                    "Client-ID".to_owned(),
+                    "ue6666qo983tsx6so1t0vnawi233wa".to_owned(),
+                ),
+                ("Authorization".to_owned(), format!("OAuth {access_token}")),
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+            ],
+            body: serde_json::json!({ "query": self.query, "variables": self.variables }),
+        }))
+    }
+}
+
+/// GraphQL answers can carry errors beside data; the first
+/// message, when Twitch sent one.
+fn twitch_gql_error(doc: &Value) -> Option<String> {
+    let errors = doc.get("errors")?.as_array()?;
+    if errors.is_empty() {
+        return None;
+    }
+    Some(
+        errors[0]
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|message| !message.is_empty())
+            .map_or_else(
+                || "Twitch returned an error".to_owned(),
+                |message| format!("Twitch returned an error: {message}"),
+            ),
+    )
+}
+
+fn twitch_numeric_id(channel_id: &str) -> Result<(), String> {
+    if opentubex_core::twitch_urls::is_twitch_id(channel_id) {
+        Ok(())
+    } else {
+        Err(format!("\"{channel_id}\" is not a Twitch channel ID."))
+    }
+}
+
+/// The channel-points rewards request of
+/// `fetchTwitchChannelRewards`; parse its answer with
+/// [`parse_twitch_rewards_response`].
+pub fn twitch_rewards_request(login: &str) -> Result<TwitchAccountRequest, String> {
+    if !opentubex_core::twitch_urls::is_twitch_login(login) {
+        return Err(format!("\"{login}\" is not a Twitch channel."));
+    }
+    Ok(TwitchAccountRequest {
+        query: "query($login: String!) { user(login: $login) { id self { subscriptionBenefit { id } } channel { \
+            self { communityPoints { balance } } \
+            communityPointsSettings { isEnabled name image { url url2x } \
+            emoteVariants { isUnlockable emote { id token } modifications { emote { id token } modifier { id } } } \
+            automaticRewards { id type cost isEnabled isHiddenForSubs backgroundColor image { url url2x } defaultImage { url url2x } } \
+            customRewards { id title prompt cost isEnabled isPaused isInStock isSubOnly isUserInputRequired pricingType cooldownExpiresAt backgroundColor image { url url2x } defaultImage { url url2x } } } } } }"
+            .to_owned(),
+        variables: serde_json::json!({ "login": login }),
+    })
+}
+
+/// The rewards answer: `Ok(None)` only when the channel truly has
+/// no channel points; a GraphQL error or a missing document is an
+/// error, not an empty panel.
+pub fn parse_twitch_rewards_response(
+    doc: &Value,
+) -> Result<Option<crate::screens::external::TwitchChannelRewards>, String> {
+    if let Some(error) = twitch_gql_error(doc) {
+        return Err(error);
+    }
+    if !doc.get("data").is_some_and(Value::is_object) {
+        return Err("Twitch returned no data".to_owned());
+    }
+    Ok(crate::screens::external::twitch_channel_rewards_from_value(
+        doc,
+    ))
+}
+
+/// A planned reward redemption (`redeemTwitchReward`): the request
+/// plus what its answer must confirm.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TwitchRedeemRequest {
+    pub request: TwitchAccountRequest,
+    pub field: &'static str,
+    pub custom: bool,
+}
+
+/// Plans redeeming `reward` on `channel_id`. `transaction_id` is
+/// the caller's UUID without hyphens, as Twitch's website sends;
+/// it keeps a retry from spending twice, so it is required, not
+/// invented here.
+pub fn twitch_redeem_request(
+    channel_id: &str,
+    reward: &crate::screens::external::TwitchReward,
+    text: &str,
+    emote_id: &str,
+    transaction_id: &str,
+) -> Result<TwitchRedeemRequest, String> {
+    twitch_numeric_id(channel_id)?;
+    if transaction_id.len() != 32 || !transaction_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("The redemption needs a transaction ID".to_owned());
+    }
+    let plan = crate::screens::external::twitch_redeem_plan(
+        channel_id,
+        reward,
+        text,
+        emote_id,
+        transaction_id,
+    )
+    .map_err(str::to_owned)?;
+    let custom = reward.kind == "custom";
+    let query = if custom {
+        format!(
+            "mutation($input: RedeemCommunityPointsCustomRewardInput!) {{ {}(input: $input) {{ error {{ code }} redemption {{ id }} }} }}",
+            plan.field
+        )
+    } else {
+        let mut input_type = plan.field.to_owned();
+        input_type[..1].make_ascii_uppercase();
+        let emote = if reward.kind == "RANDOM_SUB_EMOTE_UNLOCK" {
+            "emote { token }"
+        } else {
+            ""
+        };
+        format!(
+            "mutation($input: {input_type}Input!) {{ {}(input: $input) {{ error {{ code }} {emote} }} }}",
+            plan.field
+        )
+    };
+    Ok(TwitchRedeemRequest {
+        request: TwitchAccountRequest {
+            query,
+            variables: serde_json::json!({ "input": plan.input }),
+        },
+        field: plan.field,
+        custom,
+    })
+}
+
+impl TwitchRedeemRequest {
+    /// The redemption answer: the random emote it unlocked, if
+    /// any. A refusal keeps Twitch's code (`TwitchRewardError`);
+    /// anything unconfirmed is an error, never a spent-points
+    /// success.
+    pub fn parse_response(&self, doc: &Value) -> Result<Option<String>, String> {
+        let result = doc.get("data").and_then(|data| data.get(self.field));
+        let code = result
+            .and_then(|result| result.get("error"))
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_str)
+            .filter(|code| !code.is_empty());
+        if let Some(code) = code {
+            return Err(format!("Twitch refused the redemption: {code}"));
+        }
+        let confirmed = result.is_some_and(|result| {
+            !self.custom
+                || result
+                    .get("redemption")
+                    .is_some_and(|redemption| !redemption.is_null())
+        });
+        if twitch_gql_error(doc).is_some() || !confirmed {
+            return Err("Twitch did not confirm the redemption".to_owned());
+        }
+        Ok(result
+            .and_then(|result| result.get("emote"))
+            .and_then(|emote| emote.get("token"))
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned))
+    }
+}
+
+/// A planned follow or unfollow (`setTwitchFollow`); Helix can
+/// only read follows, so this is the apps' GraphQL mutation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TwitchFollowRequest {
+    pub request: TwitchAccountRequest,
+    pub follow: bool,
+}
+
+pub fn twitch_follow_request(
+    channel_id: &str,
+    follow: bool,
+) -> Result<TwitchFollowRequest, String> {
+    twitch_numeric_id(channel_id)?;
+    Ok(TwitchFollowRequest {
+        request: TwitchAccountRequest {
+            query: if follow {
+                "mutation($id: ID!) { followUser(input: { targetID: $id, disableNotifications: false }) { error { code } follow { followedAt } } }"
+            } else {
+                "mutation($id: ID!) { unfollowUser(input: { targetID: $id }) { follow { followedAt } } }"
+            }
+            .to_owned(),
+            variables: serde_json::json!({ "id": channel_id }),
+        },
+        follow,
+    })
+}
+
+impl TwitchFollowRequest {
+    /// The follow answer. Without an error, a follow Twitch did
+    /// not make has no `follow` either, so that is unconfirmed,
+    /// not success; an unfollow only needs its result.
+    pub fn parse_response(&self, doc: &Value) -> Result<(), String> {
+        let result = doc.get("data").and_then(|data| {
+            data.get(if self.follow {
+                "followUser"
+            } else {
+                "unfollowUser"
+            })
+        });
+        let code = result
+            .and_then(|result| result.get("error"))
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_str)
+            .filter(|code| !code.is_empty());
+        let confirmed = result.is_some_and(|result| {
+            !result.is_null()
+                && (!self.follow || result.get("follow").is_some_and(|follow| !follow.is_null()))
+        });
+        if twitch_gql_error(doc).is_some() || !confirmed {
+            return Err(match code {
+                Some(code) => format!("Twitch refused it: {code}"),
+                None => "Twitch did not confirm it".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// One chat message ready for the IRC socket (`sendMessage` in
+/// `TwitchChat.vue`): the exact line to send, and the text and
+/// action flag Twitch will show once it confirms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwitchChatSendPlan {
+    pub line: String,
+    pub text: String,
+    pub action: bool,
+}
+
+/// Plans sending `text` to `login`'s chat, optionally as a reply.
+/// Line breaks flatten and the text caps at 500 characters
+/// (`toChatMessage`); `/me` becomes a CTCP action; a reply gains
+/// its mention unless it already starts with one or would push
+/// past the cap. `/color` is a command the app runs itself, not
+/// a message, so it is refused here instead of sent.
+pub fn twitch_chat_send_plan(
+    login: &str,
+    text: &str,
+    reply: Option<&opentubex_core::external_media_twitch_chat::ChatReply>,
+) -> Result<TwitchChatSendPlan, String> {
+    if !opentubex_core::twitch_urls::is_twitch_login(login) {
+        return Err(format!("\"{login}\" is not a Twitch channel."));
+    }
+    let typed = crate::screens::external::twitch_chat_draft(text)
+        .ok_or_else(|| "The message is empty".to_owned())?;
+    let lower = typed.to_ascii_lowercase();
+    if lower == "/color" || lower.starts_with("/color ") {
+        return Err("Changing the chat color is not a chat message".to_owned());
+    }
+    let (body, action) = opentubex_core::external_media_twitch_chat::parse_action(&typed);
+    let mut message = body;
+    let mut tag = String::new();
+    if let Some(reply) = reply {
+        let id_ok = (1..=64).contains(&reply.id.len())
+            && reply
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+        if !id_ok || !opentubex_core::twitch_urls::is_twitch_login(&reply.login) {
+            return Err("The message being answered is not known".to_owned());
+        }
+        tag = format!("@reply-parent-msg-id={} ", reply.id);
+        let mentioned = opentubex_core::external_media_twitch_chat::reply_mention_length(
+            &message,
+            &reply.login,
+            &reply.name,
+        ) > 0;
+        if !mentioned {
+            let handle = if reply.name.to_lowercase() == reply.login {
+                &reply.name
+            } else {
+                &reply.login
+            };
+            let with_mention = format!("@{handle} {message}");
+            if with_mention.chars().count() <= 500 {
+                message = with_mention;
+            }
+        }
+    }
+    let wire = if action {
+        format!("\u{1}ACTION {message}\u{1}")
+    } else {
+        message.clone()
+    };
+    Ok(TwitchChatSendPlan {
+        line: format!("{tag}PRIVMSG #{login} :{wire}\r\n"),
+        text: message,
+        action,
+    })
+}
+
+/// What one IRC line says about a message on its way
+/// (`handleChatCommand`): Twitch confirms with a `USERSTATE`
+/// carrying the message ID, refuses with a `NOTICE` whose
+/// `msg-id` names the reason, and ends a dead sign-in on the
+/// `*` channel. Anything else settles nothing yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TwitchChatSendOutcome {
+    Confirmed(String),
+    Refused(String),
+    AuthFailed,
+    Pending,
+}
+
+pub fn parse_twitch_chat_send_outcome(line: &str) -> TwitchChatSendOutcome {
+    use opentubex_core::external_media_twitch_chat::{parse_irc_command, tag_value};
+    let Some(command) = parse_irc_command(line) else {
+        return TwitchChatSendOutcome::Pending;
+    };
+    if command.command == "USERSTATE" {
+        return match tag_value(&command.tags, "id").filter(|id| !id.is_empty()) {
+            Some(id) => TwitchChatSendOutcome::Confirmed(id.to_owned()),
+            None => TwitchChatSendOutcome::Pending,
+        };
+    }
+    if command.channel == "*" {
+        let text = command.text.to_ascii_lowercase();
+        if text.contains("authentication failed") || text.contains("improperly formatted auth") {
+            return TwitchChatSendOutcome::AuthFailed;
+        }
+        return TwitchChatSendOutcome::Pending;
+    }
+    let notice_id = tag_value(&command.tags, "msg-id").unwrap_or_default();
+    if notice_id.starts_with("msg_") || notice_id == "unrecognized_cmd" {
+        return TwitchChatSendOutcome::Refused(if command.text.is_empty() {
+            notice_id.to_owned()
+        } else {
+            command.text
+        });
+    }
+    TwitchChatSendOutcome::Pending
 }
 
 const TWITCH_CHANNEL_FIELDS: &str =
@@ -9733,6 +10159,86 @@ mod tests {
         }
     }
 
+    #[test]
+    fn innertube_player_document_live_and_segment_index_parity() {
+        // Offline parity fixture, live arm: self-initializing
+        // formats with no URL, ranges, or segments, paced only by
+        // `targetDurationSec`, plus the itag-387 caption format.
+        // None of them may drop out of the watch document, and the
+        // live target is the largest format pacing
+        // (`getSabrLiveTargetDuration`).
+        let raw = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "videoId": "live1", "title": "Live", "author": "a",
+                "channelId": "UC1", "lengthSeconds": "0", "isLive": true
+            },
+            "streamingData": {
+                "serverAbrStreamingUrl":
+                    "https://rr.example/videoplayback?source=yt_live_broadcast",
+                "adaptiveFormats": [
+                    { "itag": 248, "mimeType": "video/webm; codecs=\"vp9\"",
+                      "bitrate": 2500000, "width": 1280, "height": 720,
+                      "targetDurationSec": 4 },
+                    { "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"",
+                      "bitrate": 160000, "audioSampleRate": "48000",
+                      "targetDurationSec": 5 },
+                    { "itag": 387, "mimeType": "text/vtt", "language": "en",
+                      "captionTrack": { "displayName": "English" } }
+                ]
+            }
+        });
+        let doc = innertube_player_document(&raw, None).unwrap();
+        assert_eq!(doc["playbackRoute"], "sabr");
+        assert_eq!(doc["liveNow"], true);
+        assert_eq!(doc["liveTargetDurationSec"], 5.0);
+        let rows = doc["adaptiveFormats"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["targetDurationSec"], 4.0);
+        assert!(rows[0]["initRange"].is_null());
+        assert!(rows[0]["indexRange"].is_null());
+        assert!(rows[0]["segments"].is_null());
+        assert!(rows[0]["segmentIndexKind"].is_null());
+        assert_eq!(rows[2]["label"], "English");
+
+        // VOD arm: a format without measured segments names the
+        // index they are derived from (`sidx` for MP4, cues for
+        // WebM); a measured format keeps its segments verbatim and
+        // needs no ranges; no live target is invented off-live.
+        let raw = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "videoId": "vod1", "title": "VOD", "author": "a",
+                "channelId": "UC1", "lengthSeconds": "100", "isLive": false
+            },
+            "streamingData": {
+                "serverAbrStreamingUrl": "https://rr.example/videoplayback?sabr=1",
+                "adaptiveFormats": [
+                    { "itag": 137, "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                      "initRange": { "start": "0", "end": "740" },
+                      "indexRange": { "start": "741", "end": "2000" } },
+                    { "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"",
+                      "initRange": { "start": 0, "end": 99 },
+                      "indexRange": { "start": 100, "end": 199 } },
+                    { "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                      "targetDurationSec": 10,
+                      "segments": [{ "startTime": 0, "endTime": 10 }] }
+                ]
+            }
+        });
+        let doc = innertube_player_document(&raw, None).unwrap();
+        assert!(doc["liveTargetDurationSec"].is_null());
+        let rows = doc["adaptiveFormats"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["segmentIndexKind"], "sidx");
+        assert_eq!(rows[1]["segmentIndexKind"], "cues");
+        assert_eq!(
+            rows[2]["segments"],
+            json!([{ "startTime": 0, "endTime": 10 }])
+        );
+        assert!(rows[2]["segmentIndexKind"].is_null());
+    }
+
     struct FakeShell;
 
     impl DataSource for FakeShell {
@@ -10592,6 +11098,192 @@ mod tests {
             parse_external_target("/external-media?url=https%3A%2F%2Fwww.twitch.tv%2Fchan")
                 .unwrap();
         assert!(external_fetch_requests(&target).unwrap().is_empty());
+    }
+
+    #[test]
+    fn twitch_rewards_follow_and_chat_send_plans() {
+        use crate::screens::external::TwitchReward;
+        let reward = |kind: &str, needs_text: bool, needs_emote: bool| TwitchReward {
+            kind: kind.to_owned(),
+            id: if kind == "custom" {
+                "reward-1".to_owned()
+            } else {
+                kind.to_owned()
+            },
+            title: "Hydrate".to_owned(),
+            prompt: String::new(),
+            cost: 500,
+            needs_text,
+            needs_emote,
+            image: None,
+            color: None,
+            paused: false,
+            sold_out: false,
+            cooldown_until: None,
+            sub_only: false,
+        };
+        let tx = "0123456789abcdef0123456789abcdef";
+
+        // Rewards: the plan carries no token; adding one validates
+        // it and names the TV client, as `postGql` does.
+        let plan = twitch_rewards_request("some_chan").unwrap();
+        assert!(plan.query.contains("communityPointsSettings"));
+        assert_eq!(plan.variables["login"], "some_chan");
+        assert!(twitch_rewards_request("some chan").is_err());
+        assert!(plan.to_external_request("short").is_err());
+        match plan.to_external_request(&"a".repeat(30)).unwrap() {
+            ExternalRequest::Post(request) => {
+                assert_eq!(request.url, "https://gql.twitch.tv/gql");
+                assert!(request
+                    .headers
+                    .iter()
+                    .any(|(name, value)| name == "Authorization"
+                        && value == &format!("OAuth {}", "a".repeat(30))));
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        // No channel points is `None`; an error document is not.
+        assert_eq!(
+            parse_twitch_rewards_response(&json!({ "data": { "user": null } })).unwrap(),
+            None
+        );
+        assert!(parse_twitch_rewards_response(
+            &json!({ "errors": [{ "message": "service unavailable" }] })
+        )
+        .unwrap_err()
+        .contains("service unavailable"));
+        assert!(parse_twitch_rewards_response(&json!({})).is_err());
+
+        // Redeem: custom and automatic mutations as
+        // `redeemTwitchReward` builds them, refusals keep the code.
+        let custom =
+            twitch_redeem_request("7", &reward("custom", true, false), " hi ", "", tx).unwrap();
+        assert!(custom
+            .request
+            .query
+            .contains("RedeemCommunityPointsCustomRewardInput!"));
+        assert_eq!(custom.request.variables["input"]["textInput"], "hi");
+        assert_eq!(custom.request.variables["input"]["transactionID"], tx);
+        assert_eq!(
+            custom
+                .parse_response(&json!({ "data": { "redeemCommunityPointsCustomReward": {
+                    "error": null, "redemption": { "id": "r1" } } } }))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            custom
+                .parse_response(&json!({ "data": { "redeemCommunityPointsCustomReward": {
+                    "error": { "code": "NOT_ENOUGH_POINTS" }, "redemption": null } } }))
+                .unwrap_err(),
+            "Twitch refused the redemption: NOT_ENOUGH_POINTS"
+        );
+        assert!(custom
+            .parse_response(&json!({ "data": { "redeemCommunityPointsCustomReward": {
+                "error": null, "redemption": null } } }))
+            .is_err());
+        let random = twitch_redeem_request(
+            "7",
+            &reward("RANDOM_SUB_EMOTE_UNLOCK", false, false),
+            "",
+            "",
+            tx,
+        )
+        .unwrap();
+        assert!(random
+            .request
+            .query
+            .contains("UnlockRandomSubscriberEmoteInput!"));
+        assert_eq!(
+            random
+                .parse_response(&json!({ "data": { "unlockRandomSubscriberEmote": {
+                    "error": null, "emote": { "token": "Kappa" } } } }))
+                .unwrap()
+                .as_deref(),
+            Some("Kappa")
+        );
+        assert!(
+            twitch_redeem_request("chan", &reward("custom", false, false), "", "", tx).is_err()
+        );
+        assert!(
+            twitch_redeem_request("7", &reward("custom", false, false), "", "", "tx1").is_err()
+        );
+
+        // Follow: a follow without its `follow` is unconfirmed,
+        // an unfollow needs only its result, codes stay named.
+        let follow = twitch_follow_request("7", true).unwrap();
+        assert!(follow.request.query.contains("disableNotifications: false"));
+        assert_eq!(follow.request.variables["id"], "7");
+        assert!(follow
+            .parse_response(&json!({ "data": { "followUser": {
+                "error": null, "follow": { "followedAt": "2026-12-24T00:00:00Z" } } } }))
+            .is_ok());
+        assert_eq!(
+            follow
+                .parse_response(&json!({ "data": { "followUser": {
+                    "error": { "code": "FOLLOW_LIMIT" }, "follow": null } } }))
+                .unwrap_err(),
+            "Twitch refused it: FOLLOW_LIMIT"
+        );
+        assert!(follow
+            .parse_response(&json!({ "data": { "followUser": {
+                "error": null, "follow": null } } }))
+            .is_err());
+        let unfollow = twitch_follow_request("7", false).unwrap();
+        assert!(unfollow
+            .parse_response(&json!({ "data": { "unfollowUser": { "follow": null } } }))
+            .is_ok());
+        assert!(twitch_follow_request("some_chan", true).is_err());
+
+        // Chat send: flattening, `/me`, reply mention and tag,
+        // and the outcomes Twitch answers with.
+        let plan = twitch_chat_send_plan("some_chan", "  hi\r\nthere  ", None).unwrap();
+        assert_eq!(plan.line, "PRIVMSG #some_chan :hi there\r\n");
+        assert!(!plan.action);
+        let plan = twitch_chat_send_plan("some_chan", "/me waves", None).unwrap();
+        assert_eq!(plan.line, "PRIVMSG #some_chan :\u{1}ACTION waves\u{1}\r\n");
+        assert!(plan.action && plan.text == "waves");
+        let reply = opentubex_core::external_media_twitch_chat::ChatReply {
+            id: "msg-1".to_owned(),
+            login: "viewer".to_owned(),
+            name: "Viewer".to_owned(),
+            text: "hello".to_owned(),
+            thread_id: "msg-1".to_owned(),
+        };
+        let plan = twitch_chat_send_plan("some_chan", "agreed", Some(&reply)).unwrap();
+        assert_eq!(
+            plan.line,
+            "@reply-parent-msg-id=msg-1 PRIVMSG #some_chan :@Viewer agreed\r\n"
+        );
+        let plan = twitch_chat_send_plan("some_chan", "@viewer agreed", Some(&reply)).unwrap();
+        assert_eq!(plan.text, "@viewer agreed");
+        assert!(twitch_chat_send_plan("some_chan", " \r\n ", None).is_err());
+        assert!(twitch_chat_send_plan("some_chan", "/color red", None).is_err());
+        assert!(twitch_chat_send_plan("some chan", "hi", None).is_err());
+        assert_eq!(
+            parse_twitch_chat_send_outcome("@id=msg-2 :tmi.twitch.tv USERSTATE #some_chan"),
+            TwitchChatSendOutcome::Confirmed("msg-2".to_owned())
+        );
+        assert_eq!(
+            parse_twitch_chat_send_outcome(":tmi.twitch.tv USERSTATE #some_chan"),
+            TwitchChatSendOutcome::Pending
+        );
+        assert_eq!(
+            parse_twitch_chat_send_outcome(
+                "@msg-id=msg_slowmode :tmi.twitch.tv NOTICE #some_chan :Slow down"
+            ),
+            TwitchChatSendOutcome::Refused("Slow down".to_owned())
+        );
+        assert_eq!(
+            parse_twitch_chat_send_outcome(":tmi.twitch.tv NOTICE * :Login authentication failed"),
+            TwitchChatSendOutcome::AuthFailed
+        );
+        assert_eq!(
+            parse_twitch_chat_send_outcome(
+                "@msg-id=slow_on :tmi.twitch.tv NOTICE #some_chan :Slow mode on"
+            ),
+            TwitchChatSendOutcome::Pending
+        );
     }
 
     #[test]

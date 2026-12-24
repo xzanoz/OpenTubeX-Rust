@@ -662,32 +662,67 @@ jobs:
       # rewrites the generated manifest (the committed
       # AndroidManifest.xml has no scheme), so check the
       # merged manifest inside the APK with aapt2, plus the
-      # package/SDK from badging and the arm64 .so in both
-      # APK and AAB (base/ module layout).
+      # package/SDK from badging. Every APK/AAB the upload
+      # glob below can pick up is checked, not just the first
+      # find hit, and the native library is the shell's own
+      # cdylib (lib name opentubex_shell_lib in
+      # rust/shell/Cargo.toml), not any .so a dependency
+      # happened to ship. The AAB manifest is protobuf, which
+      # aapt2 cannot read, so package and scheme are asserted
+      # in the APK only; the AAB is checked for the shell
+      # library, dex, and base manifest presence (base/
+      # module layout) and the summary says exactly that.
       - name: Verify built APK and AAB contents
+        id: verify-android
         shell: bash
         timeout-minutes: 5
         run: |
           set -euo pipefail
           out=rust/shell/gen/android/app/build/outputs
-          apk="$(find "$out/apk" -path '*/debug/*.apk' | head -1)"
-          aab="$(find "$out/bundle" -name '*.aab' | head -1)"
-          test -n "$apk" && test -s "$apk"
-          test -n "$aab" && test -s "$aab"
-          unzip -l "$apk" | grep -E 'lib/arm64-v8a/[^ ]+\.so' >/dev/null
-          unzip -l "$apk" | grep -E 'classes[0-9]*\.dex' >/dev/null
-          unzip -l "$aab" | grep -E 'base/lib/arm64-v8a/[^ ]+\.so' >/dev/null
-          unzip -l "$aab" | grep -F 'base/manifest/AndroidManifest.xml' >/dev/null
           aapt2="$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)"
           test -x "$aapt2"
-          badging="$("$aapt2" dump badging "$apk")"
-          echo "$badging" | head -5
-          grep -F "package: name='org.opentubex.app.dev'" <<<"$badging"
-          grep -F "minSdkVersion:'26'" <<<"$badging"
-          "$aapt2" dump xmltree "$apk" --file AndroidManifest.xml \
-            | grep -F '"opentubex"'
-          ls -lh "$apk" "$aab"
+          apks=()
+          while IFS= read -r -d '' f; do apks+=("$f"); done \
+            < <(find "$out/apk" -path '*/debug/*.apk' -print0 | sort -z)
+          test "${#apks[@]}" -ge 1
+          for apk in "${apks[@]}"; do
+            test -s "$apk"
+            listing="$(unzip -l "$apk")"
+            grep -F 'lib/arm64-v8a/libopentubex_shell_lib.so' \
+              <<<"$listing" >/dev/null
+            grep -Eq 'classes[0-9]*\.dex' <<<"$listing"
+            badging="$("$aapt2" dump badging "$apk")"
+            awk 'NR <= 5' <<<"$badging"
+            grep -F "package: name='org.opentubex.app.dev'" \
+              <<<"$badging" >/dev/null
+            grep -F "minSdkVersion:'26'" <<<"$badging" >/dev/null
+            grep -Eq '^application-debuggable$' <<<"$badging"
+            manifest="$("$aapt2" dump xmltree "$apk" \
+              --file AndroidManifest.xml)"
+            grep -Eq 'android:scheme\([^)]*\)="opentubex"' \
+              <<<"$manifest"
+            grep -F '"android.intent.action.VIEW"' \
+              <<<"$manifest" >/dev/null
+            grep -F '"android.intent.category.BROWSABLE"' \
+              <<<"$manifest" >/dev/null
+            ls -lh "$apk"
+          done
+          aabs=()
+          while IFS= read -r -d '' f; do aabs+=("$f"); done \
+            < <(find "$out/bundle" -name '*.aab' -print0 | sort -z)
+          test "${#aabs[@]}" -ge 1
+          for aab in "${aabs[@]}"; do
+            test -s "$aab"
+            listing="$(unzip -l "$aab")"
+            grep -F 'base/lib/arm64-v8a/libopentubex_shell_lib.so' \
+              <<<"$listing" >/dev/null
+            grep -Eq 'base/dex/classes[0-9]*\.dex' <<<"$listing"
+            grep -F 'base/manifest/AndroidManifest.xml' \
+              <<<"$listing" >/dev/null
+            ls -lh "$aab"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload-android
         with:
           name: opentubex-shell-android-debug
           path: |
@@ -699,11 +734,15 @@ jobs:
       # not an emulator/device test and not a signed release.
       - name: Summarize Android coverage honestly
         if: always()
+        env:
+          VERIFY_OUTCOME: ${{ steps.verify-android.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload-android.outcome }}
         run: |
           {
             echo "## Android (Tauri)"
-            echo "Hard gate: cargo clippy for aarch64-linux-android plus debug APK and AAB builds (aarch64, Gradle debug key) from the committed gen/android project; package id, minSdk 26, arm64 native library and the opentubex:// scheme are asserted inside the built APK/AAB, not only in source files."
-            echo "Not covered: emulator or device run, other ABIs, signed release APK/AAB (the debug AAB is not Play-uploadable), Play upload."
+            echo "Artifact verify step outcome: $VERIFY_OUTCOME; upload step outcome: $UPLOAD_OUTCOME. Only success for both proves the artifacts below exist as described; failure, skipped, or cancelled proves nothing about them."
+            echo "Hard gate when those pass: cargo clippy for aarch64-linux-android plus debug APK and AAB builds (aarch64, Gradle debug key) from the committed gen/android project. In every built debug APK: package id org.opentubex.app.dev, minSdk 26, debuggable flag, arm64 libopentubex_shell_lib.so, and a VIEW/BROWSABLE intent-filter with android:scheme opentubex. In every built debug AAB: arm64 shell library, dex, and base manifest presence only; its protobuf manifest is not re-asserted for package or scheme."
+            echo "Not covered: install, launch, or deep-link tap-through on an emulator or device, other ABIs, release build (minify/R8) or signed release APK/AAB (the debug AAB is not Play-uploadable), Play upload."
           } >> "$GITHUB_STEP_SUMMARY"
 
   ios:
@@ -828,35 +867,56 @@ jobs:
       # the plugin build script writes the custom scheme into
       # Info.plist (CFBundleURLTypes), and a bundle missing its
       # executable or carrying the wrong identifier/scheme must
-      # fail here instead of passing on a source grep.
+      # fail here instead of passing on a source grep. Every
+      # .app the upload glob below can pick up is checked, not
+      # just the first find hit; the scheme must be an exact
+      # CFBundleURLSchemes entry, and DTPlatformName must say
+      # iphonesimulator, so a device bundle (also arm64) cannot
+      # pass as the simulator build this job claims.
       - name: Verify built iOS simulator app contents
+        id: verify-ios
         shell: bash
         timeout-minutes: 5
         run: |
           set -euo pipefail
-          app="$(find rust/shell/gen/apple/build -name '*.app' -type d | head -1)"
-          test -n "$app" && test -d "$app"
-          plist="$app/Info.plist"
-          test -f "$plist"
+          apps=()
+          while IFS= read -r -d '' f; do apps+=("$f"); done \
+            < <(find rust/shell/gen/apple/build -name '*.app' \
+              -type d -print0 | sort -z)
+          test "${#apps[@]}" -ge 1
           pb=/usr/libexec/PlistBuddy
-          test "$("$pb" -c 'Print :CFBundleIdentifier' "$plist")" \
-            = "org.opentubex.app"
-          "$pb" -c 'Print :CFBundleURLTypes' "$plist" | grep -q 'opentubex'
-          exe="$("$pb" -c 'Print :CFBundleExecutable' "$plist")"
-          test -x "$app/$exe"
-          file "$app/$exe" | grep -q 'arm64'
-          echo "app: $app executable: $exe"
-      # Evidence even when the verify step above failed. warn,
-      # not error: that verify step already fails the job when
-      # no .app exists, so a green run still proves a bundle
-      # was built, and a red one leaves whatever was produced.
+          for app in "${apps[@]}"; do
+            plist="$app/Info.plist"
+            test -f "$plist"
+            test "$("$pb" -c 'Print :CFBundleIdentifier' "$plist")" \
+              = "org.opentubex.app"
+            test "$("$pb" -c 'Print :DTPlatformName' "$plist")" \
+              = "iphonesimulator"
+            url_types="$("$pb" -c 'Print :CFBundleURLTypes' "$plist")"
+            grep -Eq '^[[:space:]]*opentubex$' <<<"$url_types"
+            exe="$("$pb" -c 'Print :CFBundleExecutable' "$plist")"
+            test -n "$exe" && test -s "$app/$exe" && test -x "$app/$exe"
+            exe_type="$(file "$app/$exe")"
+            echo "$exe_type"
+            grep -Eq 'Mach-O.*arm64' <<<"$exe_type"
+            echo "app: $app executable: $exe"
+          done
+      # Evidence even when the verify step above failed, but
+      # error, not warn, when nothing matches: the summary
+      # names this artifact as evidence, so a green run must
+      # prove it was actually uploaded, not just that a .app
+      # existed somewhere the glob did not reach. On an
+      # already-red run this can add a second failure; the job
+      # was failing either way and the summary records both
+      # step outcomes separately.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload-ios-app
         if: ${{ !cancelled() }}
         timeout-minutes: 10
         with:
           name: opentubex-shell-ios-simulator
           path: rust/shell/gen/apple/build/**/*.app
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 7
       # gen/apple is not in the repo yet (only gen/android is),
       # so the project ios init generates here is discarded
@@ -864,30 +924,40 @@ jobs:
       # Upload it, build output excluded, so it can be reviewed
       # and committed like gen/android; once committed, this
       # same artifact is the record of what CI actually built.
-      # Hidden files included for its .gitignore. warn because
-      # an early failure may mean init never ran. This is a
-      # generated project, not a device build or run.
+      # Hidden files included for its .gitignore. The /** form
+      # is what the build/ exclusion negates; a bare directory
+      # pattern would upload the directory as one unit. error,
+      # not warn, for the same reason as the .app upload: the
+      # summary names this artifact, so green must prove it
+      # exists. This is a generated project, not a device
+      # build or run.
       - name: Upload gen/apple project for review and committing
+        id: upload-gen-apple
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 5
         with:
           name: opentubex-gen-apple-generated
           path: |
-            rust/shell/gen/apple
+            rust/shell/gen/apple/**
             !rust/shell/gen/apple/build/**
           include-hidden-files: true
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
       - name: Summarize iOS coverage honestly
         if: always()
+        env:
+          VERIFY_OUTCOME: ${{ steps.verify-ios.outcome }}
+          APP_UPLOAD_OUTCOME: ${{ steps.upload-ios-app.outcome }}
+          PROJECT_UPLOAD_OUTCOME: ${{ steps.upload-gen-apple.outcome }}
         run: |
           {
             echo "## iOS (Tauri)"
             echo "Hard gate on push and manual dispatch, skipped on pull requests: a green push or dispatch run means this simulator build passed; a green PR run says nothing about iOS."
-            echo "When it runs: cargo clippy for aarch64-apple-ios plus an unsigned simulator build (aarch64-sim, --no-sign); bundle identifier, opentubex:// scheme and an arm64 executable are asserted inside the built .app."
-            echo "Evidence artifacts: opentubex-shell-ios-simulator (.app) and opentubex-gen-apple-generated (gen/apple project without build output, for review and committing like gen/android)."
-            echo "Not covered: device build, signing, IPA, TestFlight/App Store, simulator or device run."
+            echo "Artifact verify step outcome: $VERIFY_OUTCOME; .app upload outcome: $APP_UPLOAD_OUTCOME; gen/apple upload outcome: $PROJECT_UPLOAD_OUTCOME. Only success for all three proves the artifacts below exist as described; failure, skipped, or cancelled proves nothing about them."
+            echo "When those pass: cargo clippy for aarch64-apple-ios plus an unsigned simulator build (aarch64-sim, --no-sign); in every built .app, bundle identifier org.opentubex.app, DTPlatformName iphonesimulator, an exact opentubex CFBundleURLSchemes entry, and an arm64 Mach-O executable are asserted."
+            echo "Evidence artifacts, when their upload outcomes above are success: opentubex-shell-ios-simulator (.app) and opentubex-gen-apple-generated (gen/apple project without build output, generated in CI and not yet committed, for review and committing like gen/android)."
+            echo "Not covered: device build, signing, IPA, TestFlight/App Store, x86_64 simulator build, install, launch, or deep-link tap-through on a simulator or device."
           } >> "$GITHUB_STEP_SUMMARY"
 
   # tvOS: documentation/check only, no build (see the mobile
@@ -984,5 +1054,6 @@ jobs:
           check android "$ANDROID_RESULT"
           check ios "$IOS_RESULT"
           check tvos "$TVOS_RESULT"
-          echo "macOS shell leg and ios share one FIFO queue per ref (queue: max, pending is not replaced); evidence: opentubex-shell-macOS, opentubex-shell-ios-simulator, opentubex-gen-apple-generated. A pending or cancelled macOS/iOS job produced no evidence and is not a pass, and neither artifact is a device run." >> "$GITHUB_STEP_SUMMARY"
+          echo "macOS shell leg and ios share one FIFO queue per ref (queue: max, pending is not replaced); evidence: opentubex-shell-macOS, opentubex-shell-android-debug, opentubex-shell-ios-simulator, opentubex-gen-apple-generated. A pending or cancelled macOS/iOS job produced no evidence and is not a pass, and neither artifact is a device run." >> "$GITHUB_STEP_SUMMARY"
+          echo "Mobile not covered by a green run: Android is a debug APK/AAB only (no install, launch, or deep-link tap-through, no other ABIs, no signed release or Play upload); iOS is an unsigned arm64 simulator .app only (no device build, signing, IPA, TestFlight/App Store, x86_64 simulator build, or run); tvOS is not built by Tauri at all (the tvos job is a check only, the native Swift app in tvos/ is the only tvOS build)." >> "$GITHUB_STEP_SUMMARY"
           exit "$fail"

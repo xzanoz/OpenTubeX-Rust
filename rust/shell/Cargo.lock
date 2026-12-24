@@ -2420,6 +2420,7 @@ dependencies = [
  "tauri-plugin-deep-link",
  "tauri-plugin-notification",
  "ureq",
+ "webpki-roots",
 ]
 
 [[package]]

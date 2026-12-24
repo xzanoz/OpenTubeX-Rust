@@ -43,8 +43,10 @@
 //! Innertube `/player` document (raw, youtubei.js-parsed, or the
 //! normalized watch document) becomes a SABR manifest source for the
 //! bridge's `loadSabr` command when it carries a host-ful
-//! `serverAbrStreamingUrl` plus adaptive formats with their segment
-//! ranges, a direct/manifest URL fallback when it does not, and an
+//! `serverAbrStreamingUrl` plus adaptive formats whose segments are
+//! measured, paced by a target duration (live), or derived from
+//! their init/index ranges' `sidx`/cues index, a
+//! direct/manifest URL fallback when it does not, and an
 //! honest error when neither can play (no host in the SABR URL, no
 //! host UMP hook, unplayable, or no streams at all). The chosen
 //! source is kept on [`Player::source`]. External media enters the
@@ -2746,9 +2748,12 @@ fn sabr_range(doc: &Value, keys: &[&str]) -> Option<Value> {
 /// `/player` field names, youtubei.js's parsed names, and the
 /// normalized watch document's. Absent fields stay absent (the JS
 /// manifest drops `undefined` the same way). `None` when the format
-/// cannot be a SABR stream: no itag/mime, a text track, or no
-/// init/index segment ranges for the parser to slice.
-fn sabr_manifest_format(format: &Value) -> Option<Value> {
+/// cannot be a SABR stream: no itag/mime, a text track, or (outside
+/// a live manifest, whose segments are self-initializing) no way
+/// to list its segments: measured `segments`, a segment-duration
+/// estimate, or init/index ranges whose `sidx` (MP4) / cues (WebM)
+/// index the bridge derives them from.
+fn sabr_manifest_format(format: &Value, live: bool) -> Option<Value> {
     let itag = first_number(format, &["itag"])? as i64;
     let mime_type = first_text(format, &["mimeType", "mime_type", "type"])?;
     if itag == SABR_LIVE_CAPTION_ITAG
@@ -2780,36 +2785,60 @@ fn sabr_manifest_format(format: &Value) -> Option<Value> {
     put("mimeType", json!(mime_type));
     put("xtags", json!(first_text(format, &["xtags"])));
     put("bitrate", json!(first_number(format, &["bitrate"])));
-    put(
-        "initRange",
-        sabr_range(format, &["initRange", "init_range", "init"])?,
-    );
-    put(
-        "indexRange",
-        sabr_range(format, &["indexRange", "index_range", "index"])?,
-    );
-    put("width", json!(first_number(format, &["width"])));
-    put("height", json!(first_number(format, &["height"])));
+    let init_range = sabr_range(format, &["initRange", "init_range", "init"]);
+    let index_range = sabr_range(format, &["indexRange", "index_range", "index"]);
     // Bridge VOD SABR needs segmentDurationSec (youtubei.js
     // targetDurationSec) or measured format.segments; pass both
     // through when the document carries them.
-    put(
-        "segmentDurationSec",
-        json!(first_number(
-            format,
-            &[
-                "segmentDurationSec",
-                "targetDurationSec",
-                "target_duration_sec"
-            ]
-        )
-        .filter(|value| value.is_finite() && *value > 0.0)),
-    );
-    if let Some(segments) = format
+    let segment_duration = first_number(
+        format,
+        &[
+            "segmentDurationSec",
+            "targetDurationSec",
+            "target_duration_sec",
+        ],
+    )
+    .filter(|value| value.is_finite() && *value > 0.0);
+    let segments = format
         .get("segments")
         .and_then(Value::as_array)
-        .filter(|segments| !segments.is_empty())
+        .filter(|segments| !segments.is_empty());
+    if !live
+        && segments.is_none()
+        && segment_duration.is_none()
+        && (init_range.is_none() || index_range.is_none())
     {
+        return None;
+    }
+    if let Some(range) = init_range {
+        put("initRange", range);
+    }
+    if let Some(range) = &index_range {
+        put("indexRange", range.clone());
+    }
+    // Without measured segments the segment list is derived from
+    // the index range: name its kind the way the watch document
+    // does (`data::vod_segment_layout`), deriving it from the
+    // container for a raw document that never went through there.
+    if segments.is_none() && index_range.is_some() {
+        let container = mime_type.split(';').next().unwrap_or_default().trim();
+        let kind = first_text(format, &["segmentIndexKind"])
+            .filter(|kind| matches!(kind.as_str(), "sidx" | "cues"))
+            .or_else(|| {
+                if container.ends_with("/mp4") {
+                    Some("sidx".to_owned())
+                } else if container.ends_with("/webm") {
+                    Some("cues".to_owned())
+                } else {
+                    None
+                }
+            });
+        put("segmentIndexKind", json!(kind));
+    }
+    put("width", json!(first_number(format, &["width"])));
+    put("height", json!(first_number(format, &["height"])));
+    put("segmentDurationSec", json!(segment_duration));
+    if let Some(segments) = segments {
         put("segments", Value::Array(segments.clone()));
     }
     put(
@@ -2966,13 +2995,49 @@ pub fn sabr_source_from_innertube(
         return Err(error);
     }
     let adaptive = innertube_list(doc, streaming, &["adaptiveFormats", "adaptive_formats"]);
+    // Live first: its formats carry no segment ranges to slice, so
+    // whether the manifest is live decides which formats can enter
+    // it. The target duration is the document's when it carries
+    // one, else `getSabrLiveTargetDuration` over the formats (the
+    // raw `/player` answer and the watch document both pace live
+    // formats with `targetDurationSec` and name no manifest target).
+    let explicit_live_target = first_number(doc, &["liveTargetDurationSec"])
+        .or_else(|| streaming.and_then(|data| first_number(data, &["liveTargetDurationSec"])))
+        .filter(|secs| secs.is_finite() && *secs > 0.0);
+    let live = explicit_live_target.is_some()
+        || flag(doc, "liveNow")
+        || doc
+            .get("videoDetails")
+            .is_some_and(|details| flag(details, "isLive"));
+    let live_target = explicit_live_target.or_else(|| {
+        live.then(|| {
+            opentubex_core::sabr_protocol::get_sabr_live_target_duration(
+                &adaptive
+                    .iter()
+                    .map(|format| {
+                        first_number(
+                            format,
+                            &[
+                                "segmentDurationSec",
+                                "targetDurationSec",
+                                "target_duration_sec",
+                            ],
+                        )
+                        .filter(|secs| secs.is_finite())
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten()
+    });
     let formats: Vec<Value> = adaptive
         .iter()
-        .filter_map(|format| sabr_manifest_format(format))
+        .filter_map(|format| sabr_manifest_format(format, live))
         .collect();
     if formats.is_empty() {
         return Err(
-            "SABR stream has no adaptive formats with segment ranges to build a manifest from"
+            "SABR stream has no adaptive formats with segment ranges, segments, \
+             or a live target duration to build a manifest from"
                 .to_owned(),
         );
     }
@@ -2997,13 +3062,6 @@ pub fn sabr_source_from_innertube(
             })
             .unwrap_or(0.0)
     };
-    let live_target = first_number(doc, &["liveTargetDurationSec"])
-        .or_else(|| streaming.and_then(|data| first_number(data, &["liveTargetDurationSec"])));
-    let live = live_target.is_some()
-        || flag(doc, "liveNow")
-        || doc
-            .get("videoDetails")
-            .is_some_and(|details| flag(details, "isLive"));
     let live_captions: Vec<Value> = if live {
         adaptive
             .iter()
@@ -7684,6 +7742,108 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("video id"), "{error}");
         assert_eq!(player.state, PlayerState::Error(error));
+    }
+
+    #[test]
+    fn sabr_live_and_sidx_cues_manifest_parity_fixture() {
+        // Offline parity fixture through the whole web chain: raw
+        // `/player` answer -> watch document (`data`) -> SABR
+        // manifest. Live formats carry no ranges or segments, only
+        // pacing; the manifest is live at the largest pacing, its
+        // formats enter rangeless, external captions stay out, and
+        // the itag-387 format rides as a live caption.
+        let raw_live = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "videoId": "live1", "lengthSeconds": "0", "isLive": true },
+            "streamingData": {
+                "serverAbrStreamingUrl":
+                    "https://rr.example/videoplayback?source=yt_live_broadcast",
+                "adaptiveFormats": [
+                    { "itag": 248, "mimeType": "video/webm; codecs=\"vp9\"",
+                      "bitrate": 2500000, "width": 1280, "height": 720,
+                      "targetDurationSec": 4 },
+                    { "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"",
+                      "bitrate": 160000, "audioSampleRate": "48000",
+                      "audioChannels": 2, "targetDurationSec": 5 },
+                    { "itag": 387, "mimeType": "text/vtt", "language": "en",
+                      "captionTrack": { "displayName": "English" } }
+                ]
+            },
+            "captions": { "playerCaptionsTracklistRenderer": { "captionTracks": [
+                { "baseUrl": "https://www.youtube.com/api/timedtext?v=live1",
+                  "name": { "simpleText": "English" }, "languageCode": "en" }
+            ] } }
+        });
+        let doc = crate::data::innertube_player_document(&raw_live, None).unwrap();
+        let PlaybackSource::Sabr(sabr) =
+            playback_source_from_innertube(&doc, SabrUmpHost::Present).unwrap()
+        else {
+            panic!("expected SABR live source");
+        };
+        assert_eq!(sabr.manifest["live"], json!({ "targetDurationSec": 5.0 }));
+        let formats = sabr.manifest["formats"].as_array().unwrap();
+        assert_eq!(formats.len(), 2);
+        assert_eq!(formats[0]["segmentDurationSec"], 4.0);
+        assert!(formats[0].get("initRange").is_none());
+        assert!(formats[0].get("segments").is_none());
+        assert_eq!(sabr.manifest["captions"], json!([]));
+        assert_eq!(sabr.manifest["liveCaptions"][0]["itag"], 387);
+        assert_eq!(sabr.manifest["liveCaptions"][0]["label"], "English");
+
+        // The raw answer alone derives the same live target: no
+        // document field has to be precomputed for the manifest.
+        let PlaybackSource::Sabr(sabr) =
+            playback_source_from_innertube(&raw_live, SabrUmpHost::Present).unwrap()
+        else {
+            panic!("expected SABR live source from the raw answer");
+        };
+        assert_eq!(sabr.manifest["live"], json!({ "targetDurationSec": 5.0 }));
+
+        // VOD arm: formats without measured segments keep their
+        // ranges and name the index the bridge derives segments
+        // from, `sidx` for MP4 and cues for WebM; a measured format
+        // needs no ranges at all. No live block is invented.
+        let raw_vod = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "videoId": "vod1", "lengthSeconds": "100", "isLive": false },
+            "streamingData": {
+                "serverAbrStreamingUrl": "https://rr.example/videoplayback?sabr=1",
+                "adaptiveFormats": [
+                    { "itag": 137, "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                      "approxDurationMs": "100000",
+                      "initRange": { "start": "0", "end": "740" },
+                      "indexRange": { "start": "741", "end": "2000" } },
+                    { "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"",
+                      "approxDurationMs": "100000",
+                      "initRange": { "start": 0, "end": 99 },
+                      "indexRange": { "start": 100, "end": 199 } },
+                    { "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                      "approxDurationMs": "100000",
+                      "segments": [{ "startTime": 0, "endTime": 10 }] }
+                ]
+            }
+        });
+        let doc = crate::data::innertube_player_document(&raw_vod, None).unwrap();
+        let PlaybackSource::Sabr(sabr) =
+            playback_source_from_innertube(&doc, SabrUmpHost::Present).unwrap()
+        else {
+            panic!("expected SABR VOD source");
+        };
+        assert!(sabr.manifest.get("live").is_none());
+        let formats = sabr.manifest["formats"].as_array().unwrap();
+        assert_eq!(formats.len(), 3);
+        assert_eq!(formats[0]["segmentIndexKind"], "sidx");
+        assert_eq!(
+            formats[0]["indexRange"],
+            json!({ "start": 741, "end": 2000 })
+        );
+        assert!(formats[0].get("segments").is_none());
+        assert_eq!(formats[1]["segmentIndexKind"], "cues");
+        assert_eq!(
+            formats[2]["segments"],
+            json!([{ "startTime": 0, "endTime": 10 }])
+        );
+        assert!(formats[2].get("initRange").is_none());
     }
 
     #[test]

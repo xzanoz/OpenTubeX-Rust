@@ -36,6 +36,7 @@ mod rumble_challenge;
 mod rumble_session;
 mod soundcloud;
 mod tray;
+mod twitch_account;
 mod ytdlp;
 use invidious_route::{check_instance, parse_route, Route, Tab};
 use native_media::{DlnaDevice, MediaProxy};
@@ -151,6 +152,38 @@ impl DownloadJob {
 
     fn status(&self) -> String {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+
+struct SettingsFollowStore {
+    data_dir: PathBuf,
+    opened: Arc<Mutex<Vec<OpenedDatastore>>>,
+}
+
+impl twitch_account::FollowedChannelsStore for SettingsFollowStore {
+    fn persist_twitch_follow(&self, channel_id:&str, login:&str, name:&str, follow:bool, sign_in_id:&str)->Result<(),String>{
+        with_datastore(&self.data_dir,&self.opened,"settings",|entry|{
+            for (key,next) in [
+                ("followedChannels", {
+                    let cur=entry.store.get(&DocId::Text("followedChannels".into())).map_err(|e|e.to_string())?
+                        .and_then(|d|serde_json::from_str::<Value>(&d.data).ok())
+                        .and_then(|v|v.get("value").cloned()).unwrap_or(Value::Null);
+                    twitch_account::followed_channels_after(&cur,channel_id,login,name,follow)
+                }),
+                ("twitchAccountSyncState", {
+                    let cur=entry.store.get(&DocId::Text("twitchAccountSyncState".into())).map_err(|e|e.to_string())?
+                        .and_then(|d|serde_json::from_str::<Value>(&d.data).ok())
+                        .and_then(|v|v.get("value").cloned()).unwrap_or(Value::Null);
+                    twitch_account::twitch_sync_state_after(&cur,sign_in_id,channel_id,follow)
+                }),
+            ]{
+                let id=DocId::Text(key.into());
+                let has_children=entry.store.get(&id).map_err(|e|e.to_string())?.map(|d|d.has_children).unwrap_or(false);
+                entry.store.upsert(&id,&Doc{data:serde_json::json!({"_id":key,"value":next}).to_string(),has_children}).map_err(|e|e.to_string())?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -3522,9 +3555,11 @@ pub fn run() {
             app.manage(soundcloud::SoundCloudState::new());
             app.manage(rumble_session::RumbleState::new());
             app.manage(rumble_challenge::RumbleChallengeState::new());
+            let opened = Arc::new(Mutex::new(Vec::new()));
+            app.manage(twitch_account::TwitchAccountState::new(&data_dir).with_follow_store(Arc::new(SettingsFollowStore{data_dir:data_dir.clone(),opened:Arc::clone(&opened)})));
             app.manage(AppState {
                 data_dir,
-                opened: Arc::new(Mutex::new(Vec::new())),
+                opened,
                 downloads: Arc::new(Mutex::new(Vec::new())),
                 next_download_id: AtomicU64::new(0),
                 cast_devices: Arc::new(Mutex::new(HashMap::new())),
@@ -3677,6 +3712,16 @@ pub fn run() {
             rumble_session::rumble_fetch,
             rumble_challenge::pass_rumble_challenge,
             rss_refresh::rss_refresh_feed,
+            twitch_account::twitch_account_status,
+            twitch_account::twitch_account_sign_in_start,
+            twitch_account::twitch_account_sign_in_poll,
+            twitch_account::twitch_account_sign_in_cancel,
+            twitch_account::twitch_account_validate,
+            twitch_account::twitch_account_sign_out,
+            twitch_account::twitch_channel_rewards,
+            twitch_account::twitch_send_chat_message,
+            twitch_account::twitch_redeem_reward,
+            twitch_account::twitch_set_follow,
         ])
         .run(context)
         .expect("error while running OpenTubeX shell");
