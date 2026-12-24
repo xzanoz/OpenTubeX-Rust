@@ -53,7 +53,11 @@ def pick_device():
         if version < MIN_OS:
             continue
         for device in group:
-            if device.get("isAvailable", True):
+            # Older simctl JSON has no isAvailable and reports
+            # availabilityError instead; defaulting that to
+            # available would pick a device that cannot boot.
+            if device.get("isAvailable", True) \
+                    and not device.get("availabilityError"):
                 candidates.append((version, device))
     if not candidates:
         sys.exit("no available iOS simulator at or above "

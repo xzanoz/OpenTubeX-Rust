@@ -5,7 +5,11 @@
 # The human parts (press play, watch >= 60 s, read the SABR status
 # line / console) are printed as a checklist before launch; this
 # script never claims the session passed. No account is used: do not
-# sign in during the session.
+# sign in during the session. Every session's app output is redacted
+# and size-capped before it reaches app.log, and the fresh profile
+# is deleted when the app exits, crash included: an anonymous
+# session can still leave platform cookies behind, and a token the
+# app logs by accident must not rest in the evidence either way.
 #
 # Usage: desktop-session.sh [--debug-devtools] [--build-only]
 #                           [--log-dir DIR] [VIDEO_ID]
@@ -18,7 +22,9 @@
 # of the Watch session: same build and fresh anonymous profile,
 # but the checklist and console snippet walk the eight external
 # platforms (landing + home/Twitch page, then one played card per
-# platform). No VIDEO_ID, and still no sign-in anywhere.
+# platform). No VIDEO_ID, and still no sign-in anywhere; app
+# output is redacted and capped into app.log and the profile is
+# deleted on exit, as in every session.
 # --twitch-account runs the optional Twitch account session:
 # watching still needs no account, but a human signs in to Twitch
 # by hand to prove chat send, channel-points redeem, and follow.
@@ -133,8 +139,10 @@ plan() {
         echo "route:      $platform #/platform/$platform then #/external-home?platform=$platform"
       fi
     done
+    echo "privacy:    app output redacted and capped into app.log; profile deleted on exit"
   else
     echo "video:      $video_id (anonymous, no sign-in)"
+    echo "privacy:    app output redacted and capped into app.log; profile deleted on exit"
   fi
   echo "mode:       $mode"
   echo "dist:       (cd $web && ./build-dist.sh && ./build-dist.sh --verify)"
@@ -157,11 +165,11 @@ plan() {
     echo "launch:     fresh profile under the log dir (XDG + HOME + APPDATA), deleted when the app exits; sign in to Twitch by hand"
     echo "record:     build.log, app.log (redacted), signals.txt, summary.txt, twitch-account-console.js (paste-ready), twitch-account-snapshot.json (skeleton, empty id placeholders), twitch-account-evidence.json (recorder verdict)"
   elif [ "$external" = 1 ]; then
-    echo "launch:     fresh profile under the log dir (XDG + HOME + APPDATA); Platform lain menu, then the routes above"
-    echo "record:     build.log, app.log, signals.txt, summary.txt, external-console.js (paste-ready)"
+    echo "launch:     fresh profile under the log dir (XDG + HOME + APPDATA), deleted when the app exits; Platform lain menu, then the routes above"
+    echo "record:     build.log, app.log (redacted, capped), signals.txt, summary.txt, external-console.js (paste-ready)"
   else
-    echo "launch:     fresh profile under the log dir (XDG + HOME + APPDATA); Watch via #/watch/$video_id"
-    echo "record:     build.log, app.log, signals.txt, summary.txt, console.js (paste-ready)"
+    echo "launch:     fresh profile under the log dir (XDG + HOME + APPDATA), deleted when the app exits; Watch via #/watch/$video_id"
+    echo "record:     build.log, app.log (redacted, capped), signals.txt, summary.txt, console.js (paste-ready)"
   fi
   echo "verdict:    manual-pending until a human records the checklist; never auto-passed"
 }
@@ -317,7 +325,9 @@ cat <<EOF
 6. Screenshot one rendered list and one playing item per
    platform where they rendered, save the console JSON (debug)
    as $log_dir/external-console.json, then close the app. This
-   script then greps the app log into signals.txt.
+   script then greps the app log into signals.txt and deletes
+   the profile, so save evidence in the log dir root, not
+   inside the profile.
 EOF
 elif [ "$cast" = 1 ]; then
 cat <<EOF
@@ -386,7 +396,9 @@ cat <<EOF
    events and streamProtectionStatus exactly.
 6. Screenshot the player with the status line visible, save the
    console JSON (debug) as $log_dir/console.json, then close the
-   app. This script then greps the app log into signals.txt.
+   app. This script then greps the app log into signals.txt and
+   deletes the profile, so save evidence in the log dir root,
+   not inside the profile.
 EOF
 fi
 
@@ -398,21 +410,24 @@ echo "== launch (close the app to finish) =="
 # anonymous. Output goes through a fifo so tee still streams it
 # live while $? stays the app's own exit status (in a pipeline
 # POSIX sh reports tee's status, which is almost always 0).
-# The Twitch account and cast sessions insert a redactor:
-# token-shaped output is stripped before it reaches the terminal
-# or app.log, so no credential is written to disk even if the
-# app logs one. Without a fifo there is no redacted stream, so
-# that session refuses to launch instead of logging raw.
-redact='s/[Bb]earer[[:space:]]+[A-Za-z0-9._~+\/=-]+/Bearer [redacted]/g; s/[Bb]asic[[:space:]]+[A-Za-z0-9._~+\/=-]+/Basic [redacted]/g; s/[Oo][Aa][Uu][Tt][Hh]:[A-Za-z0-9_-]+/oauth:[redacted]/g; s/(([Aa]ccess_[Tt]oken|[Rr]efresh_[Tt]oken|[Ii]d_[Tt]oken|[Tt]oken|[Pp]assword|[Aa]uthorization|[Ss]ecret[ _-][Kk]ey|[Pp]rivate[ _-][Kk]ey|[Ss]ecret|[Cc]ookie|[Ss]ession|[Dd]evice[ _-][Cc]ode|[Uu]ser[ _-][Cc]ode|[Aa]pi[ _-]?[Kk]ey|[Cc]lient[ _-]?[Ii]d|[Cc]redential|[A-Z_]*TOKEN|[A-Z_]*PASSWORD|[A-Z_]*SECRET|[A-Z_]*_KEY)(["'"'"' :=]+([Ii]s|[Ww]as)["'"'"' :=]+|["'"'"' :=]+))[^[:space:]",'"'"'}]+/\1[redacted]/g'
+# Every session inserts a redactor and a size cap: token-shaped
+# output is stripped before it reaches the terminal or app.log,
+# so no credential is written to disk even if the app logs one
+# (an anonymous external/Watch session can still see a platform
+# token or a signed URL), and an app flooding output cannot fill
+# the disk with app.log -- past the cap the stream is drained
+# and discarded, with a truncation marker in the log, so the
+# app never blocks on a full fifo. Without a fifo there is no
+# redacted stream, so the session refuses to launch instead of
+# logging raw.
+redact='s/[Bb]earer[[:space:]]+[A-Za-z0-9._~+\/=-]+/Bearer [redacted]/g; s/[Bb]asic[[:space:]]+[A-Za-z0-9._~+\/=-]+/Basic [redacted]/g; s/[Oo][Aa][Uu][Tt][Hh]:[A-Za-z0-9_-]+/oauth:[redacted]/g; s#([A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]"]+@#\1[redacted]@#g; s/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/[redacted]/g; s/([Aa]uthorization["'"'"' ]*[:=]["'"'"' ]*)[^[:space:]",'"'"'}]+([[:space:]]+[^[:space:]",'"'"'}]+)?/\1[redacted]/g; s/([Cc]ookie["'"'"' ]*[:=]["'"'"' ]*)[^[:space:]";]+(;[[:space:]]*[^[:space:]";]+)*/\1[redacted]/g; s/([?&](code|otp|sig|signature|auth|key)=)[^&[:space:]"]+/\1[redacted]/g; s/(([Aa]ccess_[Tt]oken|[Rr]efresh_[Tt]oken|[Ii]d_[Tt]oken|[Tt]oken|[Pp]assword|[Aa]uthorization|[Ss]ecret[ _-][Kk]ey|[Pp]rivate[ _-][Kk]ey|[Ss]ecret|[Cc]ookie|[Ss]ession|[Dd]evice[ _-][Cc]ode|[Uu]ser[ _-][Cc]ode|[Aa]pi[ _-]?[Kk]ey|[Cc]lient[ _-]?[Ii]d|[Cc]redential|[Nn]once|[A-Z_]*TOKEN|[A-Z_]*PASSWORD|[A-Z_]*SECRET|[A-Z_]*_KEY)(["'"'"' :=]+([Ii]s|[Ww]as)["'"'"' :=]+|["'"'"' :=]+))[^[:space:]",'"'"'}]+/\1[redacted]/g'
+app_log_cap='{ bytes += length($0) + 1; if (bytes <= cap) { print substr($0, 1, 8192); fflush() } else { dropped = 1 } } END { if (dropped) print "[app.log truncated at " cap " bytes; further app output discarded]" }'
 set +e
 fifo=$log_dir/.app-output.fifo
 rm -f "$fifo"
 if mkfifo "$fifo" 2>/dev/null; then
-  if [ "$twitch_account" = 1 ] || [ "$cast" = 1 ]; then
-    sed -u -E "$redact" < "$fifo" | tee "$log_dir/app.log" &
-  else
-    tee "$log_dir/app.log" < "$fifo" &
-  fi
+  sed -u -E "$redact" < "$fifo" | awk -v cap=33554432 "$app_log_cap" \
+    | tee "$log_dir/app.log" &
   tee_pid=$!
   HOME=$log_dir/profile/home \
   XDG_DATA_HOME=$log_dir/profile/data \
@@ -425,50 +440,37 @@ if mkfifo "$fifo" 2>/dev/null; then
   app_status=$?
   wait "$tee_pid"
   rm -f "$fifo"
-elif [ "$twitch_account" = 1 ] || [ "$cast" = 1 ]; then
+else
   echo "no fifo available, refusing to launch this session" >&2
   echo "with unredacted app output" >&2
   app_status=1
   : > "$log_dir/app.log"
-else
-  HOME=$log_dir/profile/home \
-  XDG_DATA_HOME=$log_dir/profile/data \
-  XDG_CONFIG_HOME=$log_dir/profile/config \
-  XDG_CACHE_HOME=$log_dir/profile/cache \
-  APPDATA=$log_dir/profile/appdata \
-  LOCALAPPDATA=$log_dir/profile/localappdata \
-  WEBVIEW2_USER_DATA_FOLDER=$log_dir/profile/webview2 \
-    "$bin" > "$log_dir/app.log" 2>&1
-  app_status=$?
-  cat "$log_dir/app.log"
 fi
 set -e
 grep -iE 'cors|mint|sabr|attestation|po-token|botguard|external|twitch|platform|cast|error' \
   "$log_dir/app.log" > "$log_dir/signals.txt" || true
-# The Twitch/cast session profile is the one place a session
-# token or cast pairing could rest, so it goes on exit -- crash included,
-# which is why this runs before the summary either way. A
-# profile that cannot be deleted fails the session below even
-# when the app itself exited cleanly.
+# The session profile is the one place a session token, cast
+# pairing, or platform cookie could rest, so it goes on exit in
+# every session -- crash included, which is why this runs before
+# the summary either way. A profile that cannot be deleted fails
+# the session below even when the app itself exited cleanly.
 cleanup_status=0
 profile_note=
-if [ "$twitch_account" = 1 ] || [ "$cast" = 1 ]; then
-  case $log_dir in
-    /*|?:*)
-      if [ -L "$log_dir/profile" ]; then
-        profile_note="profile: NOT deleted (symlink, refusing): $log_dir/profile"
-        cleanup_status=1
-      elif rm -rf "$log_dir/profile"; then
-        profile_note="profile: deleted (no session token or cast pairing kept on disk)"
-      else
-        profile_note="profile: NOT deleted (rm failed): $log_dir/profile"
-        cleanup_status=1
-      fi ;;
-    *)
-      profile_note="profile: NOT deleted (log dir not absolute): $log_dir/profile"
-      cleanup_status=1 ;;
-  esac
-fi
+case $log_dir in
+  /*|?:*)
+    if [ -L "$log_dir/profile" ]; then
+      profile_note="profile: NOT deleted (symlink, refusing): $log_dir/profile"
+      cleanup_status=1
+    elif rm -rf "$log_dir/profile"; then
+      profile_note="profile: deleted (no session token, cast pairing, or platform cookie kept on disk)"
+    else
+      profile_note="profile: NOT deleted (rm failed): $log_dir/profile"
+      cleanup_status=1
+    fi ;;
+  *)
+    profile_note="profile: NOT deleted (log dir not absolute): $log_dir/profile"
+    cleanup_status=1 ;;
+esac
 # Close the console -> recorder chain: run the recorder over
 # the snapshot skeleton the human saved (the console JSON,
 # which wraps the same skeleton, is the fallback). Its exit
@@ -486,10 +488,12 @@ if [ "$twitch_account" = 1 ]; then
   elif ! command -v node >/dev/null 2>&1; then
     recorder_note="recorder: not run (node not found); verdict stays manual-pending"
   elif node "$bridge_dir/twitch-account-recorder.mjs" "$snapshot" \
-      > "$log_dir/twitch-account-evidence.json" 2>/dev/null; then
+      > "$log_dir/twitch-account-evidence.json" 2>/dev/null \
+      && grep -q '"passed": true' "$log_dir/twitch-account-evidence.json"; then
     recorder_passed=1
     recorder_note="recorder: account-half-passed (twitch-account-evidence.json)"
-  elif [ $? -eq 1 ]; then
+  elif [ $? -eq 1 ] \
+      && grep -q '"passed": false' "$log_dir/twitch-account-evidence.json"; then
     recorder_note="recorder: manual-pending (twitch-account-evidence.json); empty identity placeholders are not evidence -- fill them from the screen and rerun the recorder"
   else
     rm -f "$log_dir/twitch-account-evidence.json"
@@ -515,7 +519,7 @@ fi
 } | tee -a "$log_dir/summary.txt"
 echo "logs: $log_dir"
 # A crashed app must not exit 0 behind a manual-pending summary,
-# and neither must a Twitch/cast profile left undeleted.
+# and neither must a session profile left undeleted.
 if [ "$app_status" -eq 0 ] && [ "$cleanup_status" -ne 0 ]; then
   exit 1
 fi

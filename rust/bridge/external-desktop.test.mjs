@@ -65,6 +65,10 @@ test('desktop-session --external dry-run lists every route, stays honest', () =>
   assert.equal(run.status, 0, run.stderr)
   assert.match(run.stdout, /anonymous, no sign-in/)
   assert.match(run.stdout, /manual-pending/)
+  // Anonymous is not unredacted: app output is redacted and
+  // capped into app.log and the profile is deleted on exit.
+  assert.match(run.stdout, /app\.log \(redacted, capped\)/)
+  assert.match(run.stdout, /profile deleted on exit/)
   assert.ok(!/passed: true/.test(run.stdout))
   for (const id of rustPlatformIds()) {
     assert.ok(run.stdout.includes(`#/platform/${id}`), id)
@@ -81,6 +85,8 @@ test('desktop-session --external dry-run lists every route, stays honest', () =>
     [join(dir, 'desktop-session.sh'), '--dry-run'], { encoding: 'utf8' })
   assert.equal(watch.status, 0, watch.stderr)
   assert.match(watch.stdout, /#\/watch\//)
+  assert.match(watch.stdout, /app\.log \(redacted, capped\)/)
+  assert.match(watch.stdout, /profile deleted on exit/)
   assert.ok(!watch.stdout.includes('#/platform/'))
 })
 
@@ -340,4 +346,35 @@ test('error flood, long text, and junk dataset values are bounded', () => {
   assert.equal(manual.homeMode, 'home')
   assert.ok(!JSON.stringify(report).includes('planted-state'))
   report.finish()
+})
+
+test('shell redacts and caps app output and deletes every profile', () => {
+  // One redacted, capped pipeline for every session, and no raw
+  // fallback when a fifo is unavailable.
+  assert.match(shell,
+    /sed -u -E "\$redact" < "\$fifo" \| awk -v cap=33554432/)
+  assert.ok(!/tee "\$log_dir\/app\.log" < "\$fifo"/.test(shell))
+  assert.ok(!/"\$bin" > "\$log_dir\/app\.log"/.test(shell))
+  assert.match(shell, /refusing to launch this session/)
+  // Profile deletion is not gated on the account/cast sessions.
+  assert.ok(!/if \[ "\$twitch_account" = 1 \] \|\| \[ "\$cast" = 1 \]; then\n  case \$log_dir/.test(shell))
+  assert.match(shell, /profile: deleted \(no session token, cast pairing, or platform cookie/)
+  // The recorder verdict needs the evidence file to back it.
+  assert.match(shell, /grep -q '"passed": true'/)
+  assert.match(shell, /grep -q '"passed": false'/)
+
+  // The cap drains instead of blocking: past it, lines are
+  // discarded, a marker is written, and later output (secret
+  // or not) never reaches the log.
+  const cap = shell.match(/^app_log_cap='(.*)'$/m)[1]
+  const input = Array.from({ length: 10 }, () => '1234567890').join('\n') +
+    '\nplanted-after-cap\n'
+  const run = spawnSync('awk', ['-v', 'cap=30', cap],
+    { input, encoding: 'utf8' })
+  assert.equal(run.status, 0, run.stderr)
+  assert.ok(!run.stdout.includes('planted-after-cap'))
+  assert.match(run.stdout, /app\.log truncated at 30 bytes/)
+  const kept = run.stdout.split('\n')
+    .filter(line => line && !line.startsWith('[app.log truncated'))
+  assert.ok(kept.join('\n').length <= 30, run.stdout)
 })

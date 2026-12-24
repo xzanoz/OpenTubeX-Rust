@@ -435,13 +435,18 @@ attached so a broken attach still reports. Its `passed` is always
 `false`, its verdict tops out at
 `live-playback-observed-manual-pending` (and only when the viewport
 check passes as a phone-sized touch viewport with no horizontal
-overflow and zoom reset, and the sampled position advances at
-roughly playback speed; a desktop window, a one-frame creep, a
-seek jump, or an unsampled single snapshot (`sampleMs: 0`,
-classified `playing-snapshot-not-sampled`) caps it at
-`ready-for-manual-check`), its SABR part is an offline
-mock labeled `countsAsLivePlayback: false`, and its six
-`manual:*` checks are listed in `manualPending` for a human,
+overflow and zoom reset, the page is visible, the sampled
+position advances at roughly playback speed, and the state
+carries a real video frame; a desktop window, a one-frame creep,
+a seek jump, an unsampled single snapshot (`sampleMs: 0`,
+classified `playing-snapshot-not-sampled`), advancing audio
+with no video frame, or a hidden page caps it at
+`ready-for-manual-check`; a page that does not report a secure
+context is `blocked`), its SABR part is an offline
+mock labeled `countsAsLivePlayback: false`, and `manualPending`
+lists the external-route item plus its six `manual:*` checks
+(the skipped opt-in `shaka-probe-support` diagnostics check is
+`not-run`, not a manual item owed),
 split by surface (`surface` per check, `surfaces` in the report):
 tap play, seek, quality/captions, fullscreen/rotate and
 background/foreground are `plain-web-phone` items, provable in a
@@ -483,10 +488,13 @@ JSON forces any console-mutated manual status back to
 pathname, no query/hash), its `environment` (user agent,
 secure-context flag, language, so an emulated desktop viewport or
 an insecure LAN origin cannot read as a real-phone run), and,
-once the dist check ran, a `dist` stamp (index size, wasm path /
-bytes / last-modified) to compare against the fresh
-`build-dist.sh --verify` output for the recorded HEAD; a mismatch
-means the evidence came from a stale dist. As does the dist-app
+once the dist check ran, a `dist` stamp (index bytes, wasm path /
+bytes / last-modified); compare the wasm name/bytes against the
+fresh `build-dist.sh --verify` output for the recorded HEAD
+(`--verify` prints wasm name/bytes, file count, and total bytes,
+not the index size or last-modified); a mismatch, or a stamp
+missing wasm bytes/last-modified (which fails the dist check),
+means the evidence cannot be bound to that HEAD. As does the dist-app
 `browserGate`
 report, so harness evidence and app evidence cannot be confused
 in a copied block. `test-harness.test.mjs` guards this shape
@@ -572,9 +580,11 @@ runbook):
    --old <old build URL> --runs 5 --out gate-load.json`. Its JSON
    also always carries `"passed": false`: Node fetch (HTML +
    same-origin assets, wasm included) is not a phone browser, and
-   different origins are flagged in the output. Report URLs are
-   origin + pathname only, so a signed asset or token query never
-   lands in the gate evidence.
+   different origins are flagged in the output, as is comparing a
+   build against itself (same origin + pathname after redirects,
+   query differences and `/dist/` vs `/dist/index.html` included).
+   Report URLs are origin + pathname only, so a signed asset or
+   token query never lands in the gate evidence.
 
 ### Checklist (what each item proves, and what it does not)
 
@@ -593,11 +603,16 @@ not-run and clears the dist/player/sabr stamps, so passes earned
 before a dist rebuild or an earlier aborted run cannot combine
 with fresh ones into an `automated-observed` verdict no single
 run earned; load problems observed since page load are kept, so
-a rerun cannot forget them either.
+a rerun cannot forget them either. The verdict also requires
+that whole run-all to have completed (`runAllCompleted` in the
+JSON) plus items 6 and 7 after it: clicking the individual
+buttons instead, or rerunning one run-all item by its own button
+afterwards, clears `runAllCompleted` and caps the verdict at
+`manual-pending` until run-all is rerun from the top.
 
 1. **Check phone viewport + overflow.** Reports inner size, pixel
    ratio, touch points, `navigator.language(s)`, and whether the page
-   scrolls sideways. Passes only at a phone width (<= 480 CSS px)
+   scrolls sideways. Passes only at a phone viewport (width <= 480 CSS px, height >= 480)
    with the single expected viewport meta, touch points, pinch zoom
    reset (`visualViewport.scale` ~1, neither zoomed in nor out),
    no horizontal overflow, and a secure context (plain LAN http is
@@ -617,7 +632,10 @@ a rerun cannot forget them either.
    (each must carry a `Locale Name:` and real content, and the two
    names must differ, so a fallback serving one file for both
    fails). Reachable
-   files only; it does not prove the app boots or renders.
+   files only; it does not prove the app boots or renders. The
+   dist stamp must be complete (one wasm, with bytes and
+   last-modified from its HEAD) or the item fails: an unbindable
+   stamp is not evidence for the recorded HEAD.
 3. **Bundled instance list.** The same button fetches
    `static/invidious-instances.json`, requires it to parse as a
    non-empty list, and requires CORS https entries in it.
@@ -684,7 +702,8 @@ a rerun cannot forget them either.
    problem list before anything loaded is a FAIL, not a pass): no
    CSP violations and no same-origin resource answering 4xx/5xx
    while the gate ran, the deliberate missing-Shaka import excluded
-   by name. If the resource-status observer is unavailable, or the
+   by its exact harness URL only (a same-named file elsewhere
+   still counts). If the resource-status observer is unavailable, or the
    browser lacks `PerformanceResourceTiming.responseStatus` (not
    Baseline, so entries would never carry a status to judge), the
    item fails (4xx/5xx were never watched), and a load problem
@@ -1096,7 +1115,11 @@ not sign in. Logs land in
 matching cors/mint/sabr/attestation/po-token/botguard/external/
 twitch/platform/cast/error; empty proves nothing either way), and
 `summary.txt` with the repo HEAD, mode, and the still-manual
-verdict.
+verdict. In every mode app output is redacted before it reaches
+the terminal or `app.log` (capped at 32 MiB), the session refuses
+to launch without the redaction fifo, and the fresh profile is
+deleted when the app exits; evidence must be saved in the log
+directory root, not inside the profile.
 
 Human checklist, exactly as the script prints it:
 

@@ -162,7 +162,7 @@
 //! `desktop-session.sh --cast` checklist, and
 //! CI checkouts without persisted credentials;
 //! no receiver run recorded and no P0 status
-//! rose), and `3e7efa6` (documentation
+//! rose), `3e7efa6` (documentation
 //! alignment only here: cast sessions hold
 //! power-save while playing or buffering for
 //! DLNA and Google Cast/FCast, resynced after
@@ -180,10 +180,25 @@
 //! `client_id` counted among the Twitch
 //! account recorder's dropped secrets; no
 //! desktop or live account run recorded and
+//! no P0 status rose), and `77b82fd`
+//! (documentation alignment only here: shell
+//! mint challenge validation mirrors the bridge
+//! caps so a deterministically refused challenge
+//! fails before the mint window opens; net SABR
+//! proto singular fields are last-one-wins and
+//! SABR_ERROR payloads charge the UMP metadata
+//! budget; the external harness verdict requires
+//! the answer to name the requested target and
+//! gate-measure flags a same-build comparison;
+//! cast and playback power-save holds are keyed
+//! apart; a stored custom-theme `isDark` wins
+//! over background luminance; and CI requires 1
+//! unsigned tvOS IPA among the release assets
+//! before publishing; no live run recorded and
 //! no P0 status rose). Test counts: bridge
-//! 123/123 in total, of which the external/
+//! 134/134 in total, of which the external/
 //! Twitch recorder and harness tests are
-//! 52/52; web 471 and net 171; in the latest
+//! 57/57; web 472 and net 175; in the latest
 //! reported CI Conflicts, rust, web, and tvos
 //! succeeded and the
 //! rest were still queued when last reported;
@@ -243,7 +258,7 @@
 //! proof (deep-link delivery, PO mint, SABR/UMP playback
 //! in a packaged shell, presentation transitions) is
 //! missing. The five live-proof P0 gates in
-//! `RUST-MIGRATION.md` all stay open at `3e7efa6`:
+//! `RUST-MIGRATION.md` all stay open at `77b82fd`:
 //! (1) a PO-token mint inside the packaged app, now
 //! blocked only by live proof, not by missing wiring;
 //! (2) YouTube/SABR playback end to end, sustained and
@@ -260,9 +275,9 @@
 //! load-more is wired in code for the non-Twitch and Twitch
 //! home/search routes (`f16d4bc`, Twitch at `9ac8078`), not yet proven
 //! live, so it closes none of the five
-//! P0 gates. Web 471 tests (net 171; bridge
-//! 123/123, external/Twitch recorder and
-//! harness 52/52) and the latest reported CI
+//! P0 gates. Web 471 tests (net 175; bridge
+//! 134/134, external/Twitch recorder and
+//! harness 57/57) and the latest reported CI
 //! (Conflicts, rust, web, and tvos succeeded,
 //! the rest still
 //! queued when last reported) close none of them.
@@ -1188,7 +1203,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// and the build-workflow keystore and release
 /// asset-count hardening, all code and
 /// harness only with no live run; test counts
-/// web 471, net 171, bridge 123/123,
+/// web 472, net 175, bridge 134/134,
 /// bridge Twitch account tests 14/14; the
 /// SoundCloud/PeerTube/Rumble trending endpoint fixes
 /// from `96dd1a3` replace the endpoints that failed the

@@ -9,6 +9,20 @@ set -euo pipefail
 package=org.opentubex.app.dev
 activity=org.opentubex.app.MainActivity
 
+# Bound every adb call: a dead emulator can leave adb waiting
+# forever, and the step timeout in CI would only report a
+# generic cancellation. timeout is GNU coreutils (present on
+# the CI runner); without it, fall back to plain adb.
+adb_t() {
+  local limit="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$limit" adb "$@"
+  else
+    adb "$@"
+  fi
+}
+
 apk="${APK_PATH:-}"
 if [ -z "$apk" ]; then
   mapfile -t apks < <(find rust/shell/gen/android/app/build/outputs/apk \
@@ -22,38 +36,46 @@ fi
 test -s "$apk"
 echo "installing $apk"
 
-adb wait-for-device
-install_out="$(adb install -r "$apk")"
+adb_t 120 wait-for-device
+install_out="$(adb_t 180 install -r "$apk")"
 echo "$install_out"
 grep -qx 'Success' <<<"$install_out"
-adb shell pm path "$package" | grep -q '^package:'
+adb_t 30 shell pm path "$package" | grep -q '^package:'
 
 wait_pid() {
   local pid=""
   for _ in $(seq 1 30); do
-    pid="$(adb shell pidof "$package" | tr -d '\r' || true)"
+    pid="$(adb_t 10 shell pidof "$package" | tr -d '\r' || true)"
     [ -n "$pid" ] && { echo "$pid"; return 0; }
     sleep 2
   done
   echo "$package did not stay running" >&2
-  adb shell dumpsys activity activities | grep -i -m 5 "$package" || true
+  adb_t 30 shell dumpsys activity activities | grep -i -m 5 "$package" || true
   return 1
 }
 
-start_out="$(adb shell am start -W -n "$package/$activity")"
+start_out="$(adb_t 60 shell am start -W -n "$package/$activity")"
 echo "$start_out"
 grep -q '^Status: ok' <<<"$start_out"
-echo "launched pid $(wait_pid)"
+launch_pid="$(wait_pid)"
+echo "launched pid $launch_pid"
 
 # Deep-link delivery, not just the manifest claim: the VIEW
 # intent must resolve to this app and leave it running.
-link_out="$(adb shell am start -W -a android.intent.action.VIEW \
+link_out="$(adb_t 60 shell am start -W -a android.intent.action.VIEW \
   -d 'opentubex://home')"
 echo "$link_out"
 grep -q '^Status: ok' <<<"$link_out"
 sleep 3
-echo "still running after deep link, pid $(wait_pid)"
-activities="$(adb shell dumpsys activity activities)"
+# Same pid, not just any pid: a crash on the deep link followed
+# by a fresh process would otherwise pass as "still running".
+link_pid="$(wait_pid)"
+if [ "$link_pid" != "$launch_pid" ]; then
+  echo "$package restarted on deep link (pid $launch_pid -> $link_pid)" >&2
+  exit 1
+fi
+echo "still running after deep link, pid $link_pid"
+activities="$(adb_t 30 shell dumpsys activity activities)"
 grep -m 1 -E "topResumedActivity|ResumedActivity" <<<"$activities" \
   | grep -q "$package"
 echo "emulator install, launch, and deep link ok"

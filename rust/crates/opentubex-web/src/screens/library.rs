@@ -14,7 +14,13 @@
 //! by name either way, with the heading count badge. Sort/search
 //! state is screen-local; the shell does not persist it yet, and
 //! History's delete-all/repair/mark-all-watched actions still need
-//! shell callbacks.
+//! shell callbacks. History paginates like the Vue view: the first
+//! [`HISTORY_PAGE_SIZE`] entries render and "Load More Videos"
+//! reveals the next page, with a separate limit for search/browse
+//! filters that resets when they change, so a large history does
+//! not mount every row (and thumbnail) at once. The browse limit
+//! is screen-local; Vue also keeps it in session storage, which
+//! the shell does not supply yet.
 //!
 //! Rows are real hash-route anchors (`#/watch/<id>`,
 //! `#/playlist/<id>`, `#/channel/<id>`) so keyboard, middle-click
@@ -170,6 +176,35 @@ pub fn group_history_by_day_sorted(
         }
     }
     days
+}
+
+/// Entries per History page (`dataLimit`/`searchDataLimit` in
+/// `History.vue`); each "Load More Videos" click adds another
+/// page to whichever limit is active.
+pub const HISTORY_PAGE_SIZE: usize = 100;
+
+/// The first `limit` entries of a day-grouped history, day order
+/// and labels kept and days emptied by the cut dropped, plus
+/// whether any entry stays hidden behind the limit. Vue slices
+/// its flat record list before rendering; slicing the groups here
+/// keeps the day headings of the entries that do render, and
+/// counts after the grouping dedupe so duplicates cannot eat a
+/// page slot or leave a dead Load More button.
+pub fn paginate_history_days(days: Vec<HistoryDay>, limit: usize) -> (Vec<HistoryDay>, bool) {
+    let total: usize = days.iter().map(|day| day.entries.len()).sum();
+    let mut remaining = limit;
+    let page = days
+        .into_iter()
+        .filter_map(|mut day| {
+            if remaining == 0 {
+                return None;
+            }
+            day.entries.truncate(remaining);
+            remaining -= day.entries.len();
+            Some(day)
+        })
+        .collect();
+    (page, total > limit)
 }
 
 /// Local `HH:MM` an entry was watched, for the row's time line
@@ -616,8 +651,14 @@ pub fn History(
     let (from_date, set_from_date) = signal(String::new());
     let (to_date, set_to_date) = signal(String::new());
     let (channel, set_channel) = signal(String::new());
+    // Vue's two limits: browsing keeps its raised limit across a
+    // search, while the search/filter limit resets to one page
+    // whenever the query or a browse filter changes.
+    let (data_limit, set_data_limit) = signal(HISTORY_PAGE_SIZE);
+    let (search_limit, set_search_limit) = signal(HISTORY_PAGE_SIZE);
     let total = entries.len();
     let channels = history_channels(&entries);
+    let busy = status == FeedStatus::Loading;
     let banner = status_banner(&status, total > 0);
     let has_browse_filters = move || {
         !from_date.get().is_empty() || !to_date.get().is_empty() || !channel.get().is_empty()
@@ -634,7 +675,10 @@ pub fn History(
                     placeholder=tr("History.Search bar placeholder", "Search in History")
                     aria-label=tr("History.Search bar placeholder", "Search in History")
                     prop:value=move || query.get()
-                    on:input=move |ev| set_query.set(event_target_value(&ev))
+                    on:input=move |ev| {
+                        set_search_limit.set(HISTORY_PAGE_SIZE);
+                        set_query.set(event_target_value(&ev));
+                    }
                 />
                 <label>
                     <input
@@ -679,7 +723,10 @@ pub fn History(
                         max=move || to_date.get()
                         aria-invalid=move || invalid_range().to_string()
                         prop:value=move || from_date.get()
-                        on:change=move |ev| set_from_date.set(event_target_value(&ev))
+                        on:change=move |ev| {
+                            set_search_limit.set(HISTORY_PAGE_SIZE);
+                            set_from_date.set(event_target_value(&ev));
+                        }
                     />
                 </label>
                 <label>
@@ -689,13 +736,19 @@ pub fn History(
                         min=move || from_date.get()
                         aria-invalid=move || invalid_range().to_string()
                         prop:value=move || to_date.get()
-                        on:change=move |ev| set_to_date.set(event_target_value(&ev))
+                        on:change=move |ev| {
+                            set_search_limit.set(HISTORY_PAGE_SIZE);
+                            set_to_date.set(event_target_value(&ev));
+                        }
                     />
                 </label>
                 <select
                     aria-label=tr("History.Channel Filter", "Channel")
                     prop:value=move || channel.get()
-                    on:change=move |ev| set_channel.set(event_target_value(&ev))
+                    on:change=move |ev| {
+                        set_search_limit.set(HISTORY_PAGE_SIZE);
+                        set_channel.set(event_target_value(&ev));
+                    }
                 >
                     <option value="">{tr("History.All Channels", "All channels")}</option>
                     {channels
@@ -707,6 +760,7 @@ pub fn History(
                     type="button"
                     disabled=move || !has_browse_filters()
                     on:click=move |_| {
+                        set_search_limit.set(HISTORY_PAGE_SIZE);
                         set_from_date.set(String::new());
                         set_to_date.set(String::new());
                         set_channel.set(String::new());
@@ -768,7 +822,15 @@ pub fn History(
             };
             return view! { <p class="feed-empty">{message}</p> }.into_any();
         }
-        days.into_iter()
+        let filtered = has_browse_filters() || !query.get().trim().is_empty();
+        let limit = if filtered {
+            search_limit.get()
+        } else {
+            data_limit.get()
+        };
+        let (days, has_more) = paginate_history_days(days, limit);
+        let list = days
+            .into_iter()
             .map(|day| {
                 let entries = day
                     .entries
@@ -860,11 +922,31 @@ pub fn History(
                     </section>
                 }
             })
-            .collect_view()
-            .into_any()
+            .collect_view();
+        view! {
+            {list}
+            {has_more.then(|| view! {
+                <button
+                    type="button"
+                    class="feed-load-more"
+                    on:click=move |_| {
+                        if filtered {
+                            set_search_limit
+                                .update(|limit| *limit += HISTORY_PAGE_SIZE);
+                        } else {
+                            set_data_limit
+                                .update(|limit| *limit += HISTORY_PAGE_SIZE);
+                        }
+                    }
+                >
+                    {tr("Subscriptions.Load More Videos", "Load More Videos")}
+                </button>
+            })}
+        }
+        .into_any()
     };
     view! {
-        <section class="history">
+        <section class="history" aria-busy=busy>
             <h2>{tr("History.History", "History")}</h2>
             {banner}
             {controls}
@@ -888,6 +970,7 @@ pub fn UserPlaylists(
         .filter(|playlist| !playlist.id.trim().is_empty() && seen.insert(playlist.id.clone()))
         .collect();
     let total = playlists.len();
+    let busy = status == FeedStatus::Loading;
     let banner = status_banner(&status, total > 0);
     let (query, set_query) = signal(String::new());
     let (sort, set_sort) = signal("latest_played_first".to_owned());
@@ -995,7 +1078,7 @@ pub fn UserPlaylists(
         .into_any()
     };
     view! {
-        <section class="user-playlists">
+        <section class="user-playlists" aria-busy=busy>
             <h2>{tr("Playlists", "Playlists")}</h2>
             {banner}
             {controls}
@@ -1017,6 +1100,7 @@ pub fn SubscribedChannels(
         .filter(|channel| !channel.id.trim().is_empty() && seen.insert(channel.id.clone()))
         .collect();
     let total = channels.len();
+    let busy = status == FeedStatus::Loading;
     let banner = status_banner(&status, total > 0);
     let (query, set_query) = signal(String::new());
     let (sort, set_sort) = signal("name_ascending".to_owned());
@@ -1113,7 +1197,7 @@ pub fn SubscribedChannels(
         .into_any()
     };
     view! {
-        <section class="subscribed-channels">
+        <section class="subscribed-channels" aria-busy=busy>
             <h2>{tr("Channels.Title", "Channel List")} {count_badge}</h2>
             {banner}
             {controls}
@@ -1462,5 +1546,46 @@ mod tests {
             .collect();
         assert_eq!(ids, ["old", "mid", "new"]);
         assert_eq!(days[2].label, "Today");
+    }
+
+    #[test]
+    fn history_pagination_cuts_across_day_groups_at_the_page_size() {
+        // 150 entries over two days, plus a duplicate of the
+        // newest that grouping collapses before the page count.
+        let now = 1_700_000_000_000;
+        let mut entries: Vec<HistoryEntry> = (0..150)
+            .map(|index| {
+                entry(
+                    &format!("v{index}"),
+                    now - i64::from(index / 80) * DAY_MS - i64::from(index),
+                )
+            })
+            .collect();
+        entries.push(entry("v0", now - 1_000));
+        let days = group_history_by_day(entries, now, 0);
+        assert_eq!(days.len(), 2);
+
+        let (page, has_more) = paginate_history_days(days.clone(), HISTORY_PAGE_SIZE);
+        assert!(has_more);
+        assert_eq!(page[0].label, "Today");
+        assert_eq!(page[0].entries.len(), 80);
+        assert_eq!(page[1].entries.len(), 20);
+
+        // The next page reveals the rest and the button goes away.
+        let (page, has_more) = paginate_history_days(days.clone(), 2 * HISTORY_PAGE_SIZE);
+        assert!(!has_more);
+        assert_eq!(page.iter().map(|day| day.entries.len()).sum::<usize>(), 150);
+
+        // A limit inside the first day drops later days whole, and
+        // an exact fit leaves nothing behind the button.
+        let (page, has_more) = paginate_history_days(days.clone(), 10);
+        assert!(has_more);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].entries.len(), 10);
+        let (_, has_more) = paginate_history_days(days, 150);
+        assert!(!has_more);
+
+        let (page, has_more) = paginate_history_days(Vec::new(), HISTORY_PAGE_SIZE);
+        assert!(page.is_empty() && !has_more);
     }
 }

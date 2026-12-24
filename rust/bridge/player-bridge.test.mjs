@@ -3717,7 +3717,14 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   assert.equal(byId(live)['player-live'].detail.stats.decodedFrames, 120)
   assert.ok(!JSON.stringify(live).includes('must-not-ride'))
   assert.equal(byId(live)['shaka'].status, 'pass')
-  assert.equal(byId(live)['shaka-probe-support'].status, 'manual')
+  // Skipped opt-in probe: not-run, never a manual item owed, so
+  // manualPending is exactly the two surface lists combined.
+  assert.equal(byId(live)['shaka-probe-support'].status, 'not-run')
+  assert.ok(!live.manualPending.includes('shaka-probe-support'))
+  assert.deepEqual(
+    [...live.surfaces.plainWebPhone.manualPending,
+     ...live.surfaces.shellOrHostHook.manualPending].sort(),
+    [...live.manualPending].sort())
   assert.equal(probeCalls, 0)
   assert.equal(byId(live)['media-source'].detail.codecProbes['video/webm; codecs="vp9"'], true)
   assert.equal(byId(live)['viewport'].detail.maxTouchPoints, 5)
@@ -3803,6 +3810,25 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   delete doc.documentElement
   win.innerWidth = 390
   win.innerHeight = 844
+
+  // Advancing without a video frame (audio-only or frameless) and
+  // advancing in a hidden page earn no live verdict.
+  state.videoWidth = 0
+  setTimeout(() => { state.currentTime += 0.04 }, 10)
+  const frameless = await gate({ sampleMs: 40 })
+  assert.equal(byId(frameless)['player-live'].status, 'warn')
+  assert.equal(byId(frameless)['player-live'].detail.classification,
+    'advancing-without-video-frame')
+  assert.equal(frameless.verdict, 'ready-for-manual-check')
+  assert.equal(frameless.passed, false)
+  state.videoWidth = 1280
+  doc.visibilityState = 'hidden'
+  setTimeout(() => { state.currentTime += 0.04 }, 10)
+  const hidden = await gate({ sampleMs: 40 })
+  assert.equal(byId(hidden)['player-live'].status, 'pass')
+  assert.equal(hidden.verdict, 'ready-for-manual-check')
+  assert.equal(hidden.passed, false)
+  doc.visibilityState = 'visible'
 
   // Paused after load, then a media error: warn, then blocked.
   state.paused = true

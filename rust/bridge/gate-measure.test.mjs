@@ -122,3 +122,46 @@ test('parseArgs rejects mistyped flags', () => {
   assert.deepEqual(parseArgs(['--new', 'a', '--old', 'b']),
     { new: 'a', old: 'b' })
 })
+
+test('index document is the same build as its directory', async () => {
+  const ok = async () => new Response('<script src="app.js"></script>')
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/dist/',
+    oldUrl: 'http://127.0.0.1:9/dist/index.html', runs: 1, fetchImpl: ok })
+  assert.equal(report.passed, false)
+  assert.match(report.warning, /same URL/)
+})
+
+test('invalid or non-http URLs are rejected before any fetch', async () => {
+  let fetches = 0
+  const fetchImpl = async () => { fetches++; return new Response('x') }
+  await assert.rejects(compareLoads({
+    newUrl: 'not-a-url', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1, fetchImpl }), /--new must be an http\(s\) URL/)
+  await assert.rejects(compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'file:///tmp/old/',
+    runs: 1, fetchImpl }), /--old must be an http\(s\) URL/)
+  assert.equal(fetches, 0)
+})
+
+test('exactly at the asset cap is complete, not truncated', async () => {
+  const page = count => Array.from({ length: count },
+    (_, i) => `<script src="a${i}.js"></script>`).join('')
+  const atCap = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1, fetchImpl: async () => new Response(page(200)) })
+  assert.equal(atCap.passed, false)
+  assert.equal(atCap.new.runs[0].assetsTruncated, false)
+  assert.equal(atCap.assetWarning, undefined)
+  const overCap = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1, fetchImpl: async () => new Response(page(201)) })
+  assert.equal(overCap.new.runs[0].assetsTruncated, true)
+  assert.match(overCap.assetWarning, /asset cap/)
+})
+
+test('parseArgs rejects duplicate flags', () => {
+  assert.throws(
+    () => parseArgs(['--new', 'a', '--old', 'b', '--runs', '1', '--runs', '20']),
+    /duplicate flag --runs/)
+})

@@ -44,18 +44,24 @@
 //   id does not count either, and duplicate ids count once. A
 //   reported error vetoes its section even beside identified
 //   items, as does a contradictory ok/success false or failed
-//   true on the section or any item in it.
-// - Input is bounded: the CLI refuses a snapshot over 2 MiB and a
-//   section over 1000 items fails closed instead of being
-//   truncated, so a huge or deeply nested snapshot cannot crash
-//   the recorder or smuggle an error past the veto.
+//   true anywhere inside the section, a second alias for the
+//   same section, a malformed (non-list) item list, or a follow
+//   whose only target is the signed-in user themself.
+// - Input is bounded: the CLI reads the snapshot as a stream and
+//   refuses it over 2 MiB (a growing file or a device such as
+//   /dev/zero cannot slip past a size check), a section over
+//   1000 items fails closed instead of being truncated, and the
+//   secret/error scans have an entry budget past which the
+//   verdict fails closed instead of passing unscanned.
 // - Token/secret values are never printed or stored. The report is
 //   built from a whitelist (ids, validated logins, allowlisted
 //   statuses, counts); raw error text and unknown fields are
-//   dropped, and secret-shaped fields are only counted.
+//   dropped, secret-shaped fields are only counted, and a
+//   whitelisted id or login that equals a secret value elsewhere
+//   in the snapshot is scrubbed rather than echoed.
 // Exit code: 0 passed, 1 recorded but not passed, 2 bad input.
 
-import { readFile, stat } from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 const SECRET_KEY =
@@ -80,26 +86,74 @@ const validId = (value) =>
 const validLogin = (value) =>
   typeof value === 'string' && LOGIN_PATTERN.test(value) ? value : null
 
-// Iterative with a node budget: a deeply nested snapshot must
-// not overflow the stack, and past the budget the count is a
-// floor, never a reason to keep walking forever.
-function countSecrets (value) {
+// Iterative with an entry budget: a deeply nested snapshot must
+// not overflow the stack, and one huge object must not bypass
+// the budget by holding every entry itself. Past the budget the
+// scan is incomplete and the verdict fails closed; the count is
+// then a floor. Secret values short enough to pose as an id or
+// login are kept (in memory only) so the whitelist scrub below
+// can refuse to echo one.
+function scanSecrets (value) {
   const seen = new WeakSet()
   const stack = [value]
+  const values = new Set()
   let count = 0
   let budget = 100_000
-  while (stack.length > 0 && budget-- > 0) {
+  let complete = true
+  while (stack.length > 0 && complete) {
     const current = stack.pop()
     if (!current || typeof current !== 'object' || seen.has(current)) {
       continue
     }
     seen.add(current)
     for (const [key, entry] of Object.entries(current)) {
-      if (SECRET_KEY.test(key) && entry != null && entry !== '') count++
-      else if (entry && typeof entry === 'object') stack.push(entry)
+      if (budget-- <= 0) {
+        complete = false
+        break
+      }
+      if (SECRET_KEY.test(key) && entry != null && entry !== '') {
+        count++
+        if ((typeof entry === 'string' && entry.length <= 64) ||
+            typeof entry === 'number') {
+          values.add(String(entry))
+        }
+      }
+      if (entry && typeof entry === 'object') stack.push(entry)
     }
   }
-  return count
+  return { count, values, complete }
+}
+
+// A contradictory failure field anywhere inside a section --
+// nested in an item's result object, a second item list, the
+// signed-in user -- vetoes the section, not only one sitting on
+// the section or an item itself. Same entry budget as the
+// secret scan; past it the section fails closed unscanned.
+function deepError (section) {
+  const seen = new WeakSet()
+  const stack = [section]
+  let budget = 100_000
+  while (stack.length > 0) {
+    const current = stack.pop()
+    if (!current || typeof current !== 'object' || seen.has(current)) {
+      continue
+    }
+    seen.add(current)
+    for (const [key, entry] of Object.entries(current)) {
+      if (budget-- <= 0) return 'overflow'
+      if ((key === 'error' && Boolean(entry)) ||
+          (key === 'errors' && (Array.isArray(entry)
+            ? entry.length > 0
+            : Boolean(entry))) ||
+          (key === 'ok' && entry === false) ||
+          (key === 'success' && entry === false) ||
+          (key === 'failed' && entry === true)) {
+        return 'error'
+      }
+      if (entry && typeof entry === 'object') stack.push(entry)
+    }
+  }
+  return null
 }
 
 const sectionOf = (snapshot, names) => {
@@ -111,34 +165,35 @@ const sectionOf = (snapshot, names) => {
   return null
 }
 
+// Two aliases for one section (chat beside chatSend) are
+// ambiguous evidence: whichever one is clean, the other may
+// carry the failure, so the section does not pass at all.
+const duplicateSection = (snapshot, names) =>
+  names.filter((name) =>
+    isObject(snapshot?.[name]) || Array.isArray(snapshot?.[name])).length > 1
+
 // A section may be a bare list, an object holding the list under
-// one of its known keys, or a single result object.
+// one of its known keys, or a single result object. Every known
+// list key present is read (an error in the second list is not
+// skipped because the first was clean), and a known list key
+// holding a non-list is malformed, not silently ignored.
 function itemsOf (section, listKeys) {
-  if (Array.isArray(section)) return section
-  if (!isObject(section)) return []
-  for (const key of listKeys) {
-    if (Array.isArray(section[key])) return section[key]
+  if (Array.isArray(section)) return { items: section, malformed: false }
+  if (!isObject(section)) return { items: [], malformed: false }
+  const present = listKeys.filter((key) =>
+    Object.prototype.hasOwnProperty.call(section, key))
+  if (present.length === 0) return { items: [section], malformed: false }
+  return {
+    items: present.flatMap((key) =>
+      Array.isArray(section[key]) ? section[key] : []),
+    malformed: present.some((key) => !Array.isArray(section[key]))
   }
-  return [section]
 }
 
 const statusOf = (section) =>
   isObject(section) && typeof section.status === 'string'
     ? section.status.toLowerCase()
     : null
-
-// errors may arrive as a string or object, not only a list, and
-// a success status beside ok/success false or failed true is a
-// contradiction: either way the section does not pass.
-const hasError = (section) =>
-  isObject(section) &&
-  (Boolean(section.error) ||
-    (Array.isArray(section.errors)
-      ? section.errors.length > 0
-      : Boolean(section.errors)) ||
-    section.ok === false ||
-    section.success === false ||
-    section.failed === true)
 
 // Count distinct identified items. An item whose own status is
 // present but not a success status is a failed attempt, not
@@ -160,12 +215,12 @@ function identified (items, idKeys, successStatuses) {
   return [...ids]
 }
 
-function verdict (section, { listKeys, idKeys, successStatuses }) {
+function verdict (section, { listKeys, idKeys, successStatuses, duplicate }) {
   if (section === null) {
     return { ok: false, items: 0, ids: [], status: null, reason: 'section missing' }
   }
   const status = statusOf(section)
-  const items = itemsOf(section, listKeys)
+  const { items, malformed } = itemsOf(section, listKeys)
   const shownStatus = status !== null && successStatuses.includes(status)
     ? status
     : status === null
@@ -181,10 +236,20 @@ function verdict (section, { listKeys, idKeys, successStatuses }) {
   }
   const ids = identified(items, idKeys, successStatuses)
   const base = { items: ids.length, ids, status: shownStatus }
-  // An error on the section or on any item in it vetoes the
-  // section, even beside identified items: a failed send that
-  // still carries an id is not evidence the send worked.
-  if (hasError(section) || items.some((item) => hasError(item))) {
+  if (duplicate) {
+    return { ...base, ok: false, reason: 'duplicate section' }
+  }
+  if (malformed) {
+    return { ...base, ok: false, reason: 'malformed item list' }
+  }
+  // An error anywhere inside the section vetoes it, even beside
+  // identified items: a failed send that still carries an id is
+  // not evidence the send worked.
+  const deep = deepError(section)
+  if (deep === 'overflow') {
+    return { ...base, ok: false, reason: 'section too large' }
+  }
+  if (deep === 'error') {
     return { ...base, ok: false, reason: 'error reported' }
   }
   if (status === null) {
@@ -197,7 +262,7 @@ function verdict (section, { listKeys, idKeys, successStatuses }) {
     // An empty-string id is the console skeleton's placeholder:
     // name it, so manual-pending reads as "a human has not
     // filled this in yet", not as a failed attempt.
-    const placeholder = itemsOf(section, listKeys).some((item) =>
+    const placeholder = items.some((item) =>
       isObject(item) && idKeys.some((key) => item[key] === ''))
     return {
       ...base, ok: false,
@@ -214,28 +279,43 @@ const SIGN_IN_SUCCESS =
 
 // Sign-in is not an item list: the signed-in user is the one
 // identified item, and only a completed device-code flow counts.
-function signInVerdict (section) {
+function signInVerdict (section, duplicate) {
   if (section === null || Array.isArray(section)) {
     return {
       ok: false, items: 0, ids: [], status: null,
       method: null, login: null, reason: 'section missing'
     }
   }
-  const user = isObject(section.user) ? section.user : section
-  const id = validId(user.id ?? section.userId)
+  // A present but malformed user is not a signed-in user, and
+  // the section-level id fallback does not rescue it.
+  const malformedUser =
+    Object.prototype.hasOwnProperty.call(section, 'user') &&
+    !isObject(section.user)
+  const user = isObject(section.user)
+    ? section.user
+    : malformedUser ? {} : section
+  const id = validId(user.id ?? (malformedUser ? undefined : section.userId))
   const status = statusOf(section)
+  const userStatus = user === section ? null : statusOf(user)
   const method = section.method === 'device-code' ? 'device-code' : null
-  const reason = hasError(section) || hasError(user)
-    ? 'error reported'
-    : method === null
-      ? 'method is not device-code'
-      : status === null || !SIGN_IN_SUCCESS.includes(status)
-        ? 'status is not a success status'
-        : id === null
-          ? (user.id === '' || section.userId === ''
-              ? 'identity placeholder empty'
-              : 'no signed-in user id')
-          : null
+  const deep = deepError(section)
+  const reason = duplicate
+    ? 'duplicate section'
+    : deep === 'overflow'
+      ? 'section too large'
+      : deep === 'error'
+        ? 'error reported'
+        : userStatus !== null && !SIGN_IN_SUCCESS.includes(userStatus)
+          ? 'status is not a success status'
+          : method === null
+            ? 'method is not device-code'
+            : status === null || !SIGN_IN_SUCCESS.includes(status)
+              ? 'status is not a success status'
+              : id === null
+                ? (user.id === '' || section.userId === ''
+                    ? 'identity placeholder empty'
+                    : 'no signed-in user id')
+                : null
   return {
     ok: reason === null,
     items: id ? 1 : 0,
@@ -297,25 +377,71 @@ export function recordTwitchAccountEvidence (snapshot) {
   const input = isObject(snapshot?.recorderSnapshot)
     ? snapshot.recorderSnapshot
     : isObject(snapshot) ? snapshot : {}
+  const signInNames = ['signIn', 'sign_in', 'deviceCodeSignIn']
+  const chatNames = ['chat', 'chatSend', 'sendChat']
+  const redeemNames = ['redeem', 'channelPointsRedeem', 'redemption']
+  const followNames = ['follow', 'follows']
   const sections = {
     signIn: signInVerdict(
-      sectionOf(input, ['signIn', 'sign_in', 'deviceCodeSignIn'])),
-    chat: verdict(sectionOf(input, ['chat', 'chatSend', 'sendChat']), {
+      sectionOf(input, signInNames), duplicateSection(input, signInNames)),
+    chat: verdict(sectionOf(input, chatNames), {
       listKeys: ['messages', 'sent', 'items'],
       idKeys: ['id', 'messageId'],
-      successStatuses: ['sent', 'delivered', 'success', 'ok']
+      successStatuses: ['sent', 'delivered', 'success', 'ok'],
+      duplicate: duplicateSection(input, chatNames)
     }),
-    redeem: verdict(
-      sectionOf(input, ['redeem', 'channelPointsRedeem', 'redemption']), {
-        listKeys: ['redemptions', 'redeemed', 'items'],
-        idKeys: ['id', 'redemptionId'],
-        successStatuses: ['redeemed', 'fulfilled', 'complete', 'completed', 'success', 'ok']
-      }),
-    follow: verdict(sectionOf(input, ['follow', 'follows']), {
+    redeem: verdict(sectionOf(input, redeemNames), {
+      listKeys: ['redemptions', 'redeemed', 'items'],
+      idKeys: ['id', 'redemptionId'],
+      successStatuses: ['redeemed', 'fulfilled', 'complete', 'completed', 'success', 'ok'],
+      duplicate: duplicateSection(input, redeemNames)
+    }),
+    follow: verdict(sectionOf(input, followNames), {
       listKeys: ['follows', 'followed', 'items'],
       idKeys: ['id', 'channelId', 'userId', 'targetId'],
-      successStatuses: ['following', 'followed', 'success', 'ok']
+      successStatuses: ['following', 'followed', 'success', 'ok'],
+      duplicate: duplicateSection(input, followNames)
     })
+  }
+  // A whitelisted id or login that equals a secret value in the
+  // same snapshot is that secret, whatever field it rode in on:
+  // scrub it instead of echoing it into the evidence.
+  const secrets = scanSecrets(input)
+  for (const section of Object.values(sections)) {
+    const kept = section.ids.filter((id) => !secrets.values.has(id))
+    if (kept.length !== section.ids.length) {
+      section.ids = kept
+      section.items = kept.length
+      if (section.ok && kept.length === 0) {
+        section.ok = false
+        section.reason = 'identity matches a secret field'
+      }
+    }
+  }
+  if (sections.signIn.login && secrets.values.has(sections.signIn.login)) {
+    sections.signIn.login = null
+  }
+  // An incomplete scan cannot clear any identity it carries: an
+  // id past the budget could be the unscanned secret itself, so
+  // no id or login is echoed from such a snapshot at all.
+  if (!secrets.complete) {
+    for (const section of Object.values(sections)) {
+      section.ids = []
+      section.items = 0
+      if (section.reason !== 'section missing') {
+        section.ok = false
+        section.reason = 'snapshot too large to verify'
+      }
+    }
+    sections.signIn.login = null
+  }
+  // Following only yourself is not the session's follow of a
+  // channel, however the id was labelled (userId included).
+  if (sections.follow.ok && sections.signIn.ids.length > 0 &&
+      sections.follow.ids.every((id) =>
+        sections.signIn.ids.includes(id))) {
+    sections.follow.ok = false
+    sections.follow.reason = 'follow target is the signed-in user'
   }
   const captured = parseCapturedAt(input.capturedAt)
   // A capture time in the future is a fixture or a forged
@@ -329,9 +455,10 @@ export function recordTwitchAccountEvidence (snapshot) {
   const allOk = Object.values(sections).every((section) => section.ok)
   const live = input.live === true
   // Complete live evidence is the only pass: a fixture snapshot,
-  // a live snapshot missing its capture time, or any section not
-  // ok all stay manual-pending.
-  const passed = live && capturedAt !== null && allOk
+  // a live snapshot missing its capture time, any section not
+  // ok, or a secret scan that ran out of budget before it could
+  // clear the snapshot all stay manual-pending.
+  const passed = live && capturedAt !== null && allOk && secrets.complete
   return {
     schemaVersion: 1,
     kind: 'opentubex-twitch-account-evidence',
@@ -340,7 +467,8 @@ export function recordTwitchAccountEvidence (snapshot) {
     verdict: passed ? 'account-half-passed' : 'manual-pending',
     evidenceTier: passed ? 'live' : live ? 'live-incomplete' : 'fixture',
     capturedAt,
-    secretsDropped: countSecrets(input),
+    secretsDropped: secrets.count,
+    secretsScanComplete: secrets.complete,
     sections,
     caveat:
       'recorded from a desktop-session snapshot; this recorder ' +
@@ -361,29 +489,24 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exitCode = 2
   } else {
     try {
-      const text = arg === '-'
-        ? await new Promise((resolve, reject) => {
-            const chunks = []
-            let bytes = 0
-            process.stdin.on('data', (chunk) => {
-              bytes += chunk.length
-              if (bytes > MAX_INPUT_BYTES) {
-                process.stdin.destroy()
-                reject(new Error('snapshot too large'))
-                return
-              }
-              chunks.push(chunk)
-            })
-            process.stdin.on('end', () =>
-              resolve(Buffer.concat(chunks).toString('utf8')))
-            process.stdin.on('error', reject)
-          })
-        : await (async () => {
-            if ((await stat(arg)).size > MAX_INPUT_BYTES) {
-              throw new Error('snapshot too large')
-            }
-            return readFile(arg, 'utf8')
-          })()
+      // Streamed with a byte cap for file and stdin alike: a
+      // size check first would race a growing file and miss a
+      // device or fifo whose stat size is 0. Throwing inside
+      // the iteration destroys the stream.
+      const text = await (async () => {
+        const stream = arg === '-' ? process.stdin : createReadStream(arg)
+        const chunks = []
+        let bytes = 0
+        for await (const chunk of stream) {
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          bytes += buffer.length
+          if (bytes > MAX_INPUT_BYTES) {
+            throw new Error('snapshot too large')
+          }
+          chunks.push(buffer)
+        }
+        return Buffer.concat(chunks).toString('utf8')
+      })()
       const report = recordTwitchAccountEvidence(JSON.parse(text))
       console.log(JSON.stringify(report, null, 2))
       process.exitCode = report.passed ? 0 : 1

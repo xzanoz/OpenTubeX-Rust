@@ -5136,9 +5136,10 @@ export async function browserGate(options = {}) {
       ? pick(nav.connection, ['effectiveType', 'downlink', 'saveData'])
       : null
   }))
-  if (win?.isSecureContext === false) {
+  if (win?.isSecureContext !== true) {
     checks.push(gateCheck('secure-context', 'fail', {
-      note: 'not a secure context: MSE/EME and service workers may be blocked'
+      note: 'not a secure context (or not reported as one): ' +
+        'MSE/EME and service workers may be blocked'
     }))
   }
   const scrollWidth = Math.max(doc?.documentElement?.scrollWidth ?? 0,
@@ -5255,7 +5256,10 @@ export async function browserGate(options = {}) {
           'Player.probeSupport()'
       }))
     } else {
-      checks.push(gateCheck('shaka-probe-support', 'manual', {
+      // not-run, not manual: the opt-in probe is diagnostics a
+      // human may choose, not a manual gate item still owed, so it
+      // must not land in manualPending (or outside both surfaces).
+      checks.push(gateCheck('shaka-probe-support', 'not-run', {
         note: 'skipped: probeSupport() queries EME and may prompt; ' +
           'rerun with { probeSupport: true } for codec/DRM diagnostics'
       }))
@@ -5352,9 +5356,10 @@ export async function browserGate(options = {}) {
       } catch (error) {
         stats = { error: gateErrorDetail(error) }
       }
+      const hasVideoFrame = state.videoWidth > 0 && state.videoHeight > 0
       const playing = state.paused === false && state.ended === false &&
         state.readyState >= 3 && Number.isFinite(state.currentTime) &&
-        !state.error
+        hasVideoFrame && !state.error
       // A single snapshot (sampleMs 0) never earns the live verdict:
       // paused === false on a frozen frame would otherwise read as
       // observed playback. Only a measured advance counts.
@@ -5382,6 +5387,8 @@ export async function browserGate(options = {}) {
               ? 'position-jumped'
               : playing && !sample.sampled ? 'playing-snapshot-not-sampled'
               : playing ? 'not-advancing'
+              : sample.sampled && sample.advancing && !hasVideoFrame
+                ? 'advancing-without-video-frame'
             : state.isBuffering ? 'buffering'
             : state.manifestType ? 'loaded-not-playing' : 'not-loaded',
           note: sample.sampled
@@ -5438,7 +5445,7 @@ export async function browserGate(options = {}) {
     // Playback advancing on a desktop window is not the phone gate:
     // the live verdict also needs the phone viewport check above.
     verdict: blocked ? 'blocked'
-      : liveObserved && viewportOk
+      : liveObserved && viewportOk && doc?.visibilityState === 'visible'
         ? 'live-playback-observed-manual-pending'
         : 'ready-for-manual-check',
     note: 'passed is always false here: the manual checklist ' +

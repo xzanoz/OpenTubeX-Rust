@@ -468,9 +468,18 @@ impl SegmentRequest {
                 bytes = bytes.saturating_add(value.as_ref().map_or(0, String::len));
             }
         }
-        // Per-entry wire overhead (tags, lengths, fixed fields).
-        let entries: usize = lists.iter().sum();
-        bytes = bytes.saturating_add(entries.saturating_mul(32));
+        // Per-entry wire overhead (tags, lengths, fixed fields):
+        // a buffered range with every varint at full width encodes
+        // 77 bytes past its counted xtags, so 32 undercounted the
+        // body and a request at the budget encoded past it. The
+        // fixed fields (client state, format wrappers, length
+        // prefixes) stay under the flat allowance.
+        let entries: usize = lists
+            .iter()
+            .fold(0usize, |total, len| total.saturating_add(*len));
+        bytes = bytes
+            .saturating_add(entries.saturating_mul(96))
+            .saturating_add(512);
         if bytes > MAX_SABR_REQUEST_BYTES {
             return Err(Error::TooLarge);
         }
@@ -1333,9 +1342,15 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 // Charge the whole payload before decode scans and
                 // copies it: charging only the cookie after the
                 // copy let an over-budget part allocate and scan up
-                // to the response cap first.
+                // to the response cap first. A malformed part
+                // decodes to nothing and leaves an earlier policy
+                // standing, as a failed decodePart does in the
+                // source; overwriting it with defaults would drop
+                // the cookie and the backoff a retry must honor.
                 charge_metadata(1, payload.len())?;
-                parsed.next_request_policy = Some(NextRequestPolicy::decode(payload));
+                if let Some(policy) = NextRequestPolicy::decode(payload) {
+                    parsed.next_request_policy = Some(policy);
+                }
             }
             part_id::SABR_REDIRECT => {
                 // Only an allowlisted target is stored at all, so
@@ -1387,8 +1402,15 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
             }
             part_id::STREAM_PROTECTION_STATUS => {
                 charge_metadata(1, payload.len())?;
-                parsed.stream_protection_status =
-                    proto_varint_field(payload, 1).and_then(proto_i32);
+                // Status 3 latches, as `invalidPoToken` does in
+                // the source: a later status part (or an empty or
+                // malformed one decoding to no status) must not
+                // read a refused token back as accepted and send
+                // the caller into handshake retries with it.
+                if parsed.stream_protection_status != Some(3) {
+                    parsed.stream_protection_status =
+                        proto_varint_field(payload, 1).and_then(proto_i32);
+                }
             }
             part_id::SABR_CONTEXT_UPDATE => {
                 // Same charge-before-decode as the playback cookie.
@@ -1403,14 +1425,19 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 // decode, so charging only the stored lists after
                 // it left that scan outside the budget.
                 charge_metadata(1, payload.len())?;
-                let policy = SabrContextSendingPolicy::decode(payload);
-                charge_metadata(
-                    policy.start.len() + policy.stop.len() + policy.discard.len(),
-                    0,
-                )?;
-                parsed
-                    .context_events
-                    .push(SabrContextEvent::SendingPolicy(policy));
+                // A malformed part applies none of its lists, as
+                // a failed decodePart does in the source; applying
+                // the prefix before the corruption could discard
+                // contexts the server never framed a discard for.
+                if let Some(policy) = SabrContextSendingPolicy::decode(payload) {
+                    charge_metadata(
+                        policy.start.len() + policy.stop.len() + policy.discard.len(),
+                        0,
+                    )?;
+                    parsed
+                        .context_events
+                        .push(SabrContextEvent::SendingPolicy(policy));
+                }
             }
             part_id::RELOAD_PLAYER_RESPONSE => {
                 charge_metadata(1, 0)?;
@@ -1499,21 +1526,36 @@ impl MediaHeader {
 }
 
 impl NextRequestPolicy {
-    fn decode(bytes: &[u8]) -> Self {
-        Self {
-            backoff_time_ms: proto_varint_field(bytes, 4)
-                .and_then(proto_i32)
-                .unwrap_or_default(),
-            playback_cookie: proto_bytes_field(bytes, 7).map(<[u8]>::to_vec),
+    /// `None` on malformed protobuf framing: the part is skipped
+    /// whole, never read as a default policy.
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut policy = Self {
+            backoff_time_ms: 0,
+            playback_cookie: None,
+        };
+        for field in ProtoFields::new(bytes) {
+            match field.ok()? {
+                (4, ProtoValue::Varint(value)) => {
+                    policy.backoff_time_ms = proto_i32(value).unwrap_or_default();
+                }
+                (7, ProtoValue::Bytes(value)) => {
+                    policy.playback_cookie = Some(value.to_vec());
+                }
+                _ => {}
+            }
         }
+        Some(policy)
     }
 }
 
 impl SabrContextSendingPolicy {
-    fn decode(bytes: &[u8]) -> Self {
+    /// `None` on malformed protobuf framing, packed runs
+    /// included: the part is skipped whole, never applied in
+    /// part.
+    fn decode(bytes: &[u8]) -> Option<Self> {
         let mut policy = Self::default();
         for field in ProtoFields::new(bytes) {
-            let Ok((number, value)) = field else { break };
+            let (number, value) = field.ok()?;
             let list = match number {
                 1 => &mut policy.start,
                 2 => &mut policy.stop,
@@ -1536,14 +1578,14 @@ impl SabrContextSendingPolicy {
                 ProtoValue::Varint(v) => capped(list, v),
                 ProtoValue::Bytes(packed) => {
                     let mut rest = ProtoFields { rest: packed };
-                    while let Some(v) = rest.take_varint() {
-                        capped(list, v);
+                    while !rest.rest.is_empty() {
+                        capped(list, rest.take_varint()?);
                     }
                 }
                 _ => {}
             }
         }
-        policy
+        Some(policy)
     }
 }
 
@@ -2635,8 +2677,12 @@ pub fn read_ump_varint(bytes: &[u8]) -> Option<(u64, usize)> {
     Some((value, length))
 }
 
-/// Inverse of [`read_ump_varint`], for building UMP parts.
+/// Inverse of [`read_ump_varint`], for building UMP parts. The
+/// five-byte form carries 32 bits, so a larger value saturates
+/// instead of wrapping onto a small part type or size (a wrapped
+/// `2^32 + 21` would frame a MEDIA part the caller never named).
 pub fn write_ump_varint(out: &mut Vec<u8>, value: u64) {
+    let value = value.min(u64::from(u32::MAX));
     // (length, value bits the first byte carries)
     let (length, first_bits) = if value < 0x80 {
         (1, 7)
@@ -2799,9 +2845,10 @@ impl<'a> Iterator for ProtoFields<'a> {
 
 // Both take the last occurrence of the field, as protobuf
 // singular fields are last-one-wins when a merged message carries
-// one twice, and stop at the first malformed field: scanning past
-// it would reinterpret payload bytes as fields and could surface
-// a value the sender never framed as one.
+// one twice. A malformed field anywhere discards the value: a
+// failed decodePart skips the part whole in the source, and
+// keeping the prefix before the corruption could surface a
+// redirect, cookie, or context the sender never framed whole.
 /// A proto `int32` on the wire: sign-extended to 64 bits when
 /// negative, so decode through `i64` and reject anything that
 /// does not fit instead of wrapping (`2^32 + 137` must not alias
@@ -2816,7 +2863,7 @@ fn proto_varint_field(bytes: &[u8], wanted: u32) -> Option<u64> {
         match field {
             Ok((number, ProtoValue::Varint(value))) if number == wanted => found = Some(value),
             Ok(_) => {}
-            Err(()) => break,
+            Err(()) => return None,
         }
     }
     found
@@ -2828,7 +2875,7 @@ fn proto_bytes_field(bytes: &[u8], wanted: u32) -> Option<&[u8]> {
         match field {
             Ok((number, ProtoValue::Bytes(value))) if number == wanted => found = Some(value),
             Ok(_) => {}
-            Err(()) => break,
+            Err(()) => return None,
         }
     }
     found
@@ -2932,6 +2979,15 @@ mod tests {
         }
         assert_eq!(read_ump_varint(&[]), None);
         assert_eq!(read_ump_varint(&[0xc0]), None);
+
+        // Past the 32 bits the five-byte form carries, writing
+        // saturates instead of wrapping onto a small part type.
+        let mut encoded = Vec::new();
+        write_ump_varint(&mut encoded, (1u64 << 32) + part_id::MEDIA);
+        assert_eq!(
+            read_ump_varint(&encoded),
+            Some((u64::from(u32::MAX), encoded.len()))
+        );
     }
 
     #[test]
@@ -3654,6 +3710,130 @@ mod tests {
         // metadata part before it is scanned for its last fields.
         let body = part(part_id::SABR_ERROR, &vec![0; MAX_UMP_METADATA_BYTES + 1]);
         assert_eq!(parse_ump_response(&body, &wanted()), Err(Error::TooLarge));
+    }
+
+    #[test]
+    fn refused_token_latches_and_malformed_parts_apply_nothing() {
+        let protection = |status: u64| {
+            let mut payload = Vec::new();
+            put_varint_field(&mut payload, 1, status);
+            part(part_id::STREAM_PROTECTION_STATUS, &payload)
+        };
+        // A later status part, and an empty one, must not read a
+        // refused token back as accepted.
+        for tail in [protection(1), part(part_id::STREAM_PROTECTION_STATUS, &[])] {
+            let mut body = protection(3);
+            body.extend(tail);
+            let parsed = parse_ump_response(&body, &wanted()).unwrap();
+            assert_eq!(parsed.stream_protection_status, Some(3));
+        }
+
+        // A malformed policy part leaves the earlier cookie and
+        // backoff standing instead of overwriting both with
+        // defaults a retry would hammer through.
+        let mut policy = Vec::new();
+        put_varint_field(&mut policy, 4, 250);
+        put_bytes_field(&mut policy, 7, b"cookie-bytes");
+        let mut body = part(part_id::NEXT_REQUEST_POLICY, &policy);
+        body.extend(part(part_id::NEXT_REQUEST_POLICY, &[0xff]));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        let policy = parsed.next_request_policy.unwrap();
+        assert_eq!(policy.backoff_time_ms, 250);
+        assert_eq!(
+            policy.playback_cookie.as_deref(),
+            Some(&b"cookie-bytes"[..])
+        );
+
+        // Malformed context parts apply nothing: a truncated
+        // packed sending-policy run, and a context update cut
+        // after its value.
+        let mut packed = Vec::new();
+        put_bytes_field(&mut packed, 1, &[0x80]);
+        let body = part(part_id::SABR_CONTEXT_SENDING_POLICY, &packed);
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert!(parsed.context_events.is_empty());
+
+        let mut update = Vec::new();
+        put_varint_field(&mut update, 1, 5);
+        put_bytes_field(&mut update, 3, b"context-value");
+        update.push(0xff);
+        let body = part(part_id::SABR_CONTEXT_UPDATE, &update);
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert!(parsed.context_events.is_empty());
+    }
+
+    #[test]
+    fn request_budget_covers_the_encoded_wire_overhead() {
+        // Buffered ranges at full varint width encode far past
+        // their counted xtags; a token filling the rest of the
+        // budget must not let the encoded body pass the cap the
+        // budget names.
+        let range = BufferedRange {
+            format_id: FormatId {
+                itag: -1,
+                last_modified: u64::MAX,
+                xtags: None,
+            },
+            start_time_ms: -1,
+            duration_ms: -1,
+            start_segment_index: -1,
+            end_segment_index: -1,
+        };
+        let mut req = request();
+        req.initialization_format_ids.clear();
+        req.buffered_ranges = vec![range; MAX_UMP_METADATA_ENTRIES];
+        req.playback_cookie = None;
+        req.client_info = None;
+        req.unsent_sabr_context_types.clear();
+        req.ustreamer_config.clear();
+        req.po_token = vec![0; MAX_SABR_REQUEST_BYTES - MAX_UMP_METADATA_ENTRIES * 32];
+        assert!(req.encode().len() > MAX_SABR_REQUEST_BYTES);
+        assert_eq!(req.check_request_budget(), Err(Error::TooLarge));
+
+        // And a request the budget accepts encodes inside it.
+        let req = request();
+        assert_eq!(req.check_request_budget(), Ok(()));
+        assert!(req.encode().len() <= MAX_SABR_REQUEST_BYTES);
+    }
+
+    #[test]
+    fn truncated_ump_prefixes_never_panic() {
+        // Every prefix of a body carrying each part kind: the
+        // parser may refuse or drop the cut part, never panic on
+        // a slice or a shift.
+        let mut body = Vec::new();
+        let mut policy = Vec::new();
+        put_varint_field(&mut policy, 4, 250);
+        put_bytes_field(&mut policy, 7, b"cookie-bytes");
+        body.extend(part(part_id::NEXT_REQUEST_POLICY, &policy));
+        let mut redirect = Vec::new();
+        put_bytes_field(
+            &mut redirect,
+            1,
+            b"https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=2",
+        );
+        body.extend(part(part_id::SABR_REDIRECT, &redirect));
+        let mut update = Vec::new();
+        put_varint_field(&mut update, 1, 5);
+        put_bytes_field(&mut update, 3, b"context-value");
+        body.extend(part(part_id::SABR_CONTEXT_UPDATE, &update));
+        let mut sending = Vec::new();
+        put_bytes_field(&mut sending, 1, &[5, 6]);
+        body.extend(part(part_id::SABR_CONTEXT_SENDING_POLICY, &sending));
+        body.extend(part(part_id::CUEPOINT_LIST, &[1, 2, 3]));
+        body.extend(part(part_id::LIVE_METADATA, &[24, 100, 32, 1]));
+        body.extend(part(part_id::RELOAD_PLAYER_RESPONSE, &[8, 1]));
+        body.extend(part(999, b"unknown"));
+        body.extend(media_header(2, &wanted().format_id, 2, false, Some(5)));
+        body.extend(media_part(part_id::MEDIA, 2, b"audio"));
+        body.extend(media_part(part_id::MEDIA_END, 2, b""));
+        for end in 0..=body.len() {
+            let _ = parse_ump_response(&body[..end], &wanted());
+        }
+        assert!(parse_ump_response(&body, &wanted())
+            .unwrap()
+            .media
+            .is_some());
     }
 
     #[test]

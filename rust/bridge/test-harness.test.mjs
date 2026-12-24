@@ -21,6 +21,7 @@ test('initial gate JSON: passed false, manual items owed, surfaces split', () =>
   assert.ok(match, 'gate-json block present')
   const gate = JSON.parse(match[1])
   assert.equal(gate.passed, false)
+  assert.equal(gate.runAllCompleted, false)
   assert.deepEqual(gate.page, { origin: null, path: null })
   assert.equal(gate.dist, null)
 
@@ -116,4 +117,27 @@ test('run-all resets stale automated passes before it runs', () => {
     'loadProblems never cleared')
   // The reset must not touch manual items or flip passed.
   assert.match(html, /Object\.defineProperty\(gate, 'passed', \{ value: false/)
+})
+
+test('no false pass: run-all coherence, exact 404, stamp, height', () => {
+  // automated-observed needs one whole run-all plus extractor and
+  // bgutils after it; rerunning a run-all check by its own button
+  // (or a late settle after a run-all timeout) clears it, so stale
+  // passes from before a rebuild cannot combine into the verdict.
+  assert.match(html, /runAllOk && gate\.checks\.extractor\.status === 'pass'/)
+  assert.match(html,
+    /if \(!inRunAll && RUN_ALL_IDS\.includes\(id\)\) runAllOk = false/)
+  assert.match(html, /gate\.runAllCompleted = runAllOk/)
+  // The deliberate missing-Shaka import is excused by exact URL
+  // only, not by any same-named file anywhere.
+  assert.ok(html.includes(
+    "new URL('./missing-shaka-player.js', location.href).href"))
+  assert.ok(!html.includes("detail.includes(EXPECTED_404)"))
+  // A stamp that cannot be bound to --verify earns no dist pass,
+  // and a second wasm makes the singular stamp ambiguous.
+  assert.match(html, /dist stamp incomplete/)
+  assert.match(html, /more than one wasm/)
+  assert.match(html, /new TextEncoder\(\)\.encode\(html\)\.length/)
+  // A short wide window is not a phone viewport.
+  assert.match(html, /innerWidth <= 480 && innerHeight >= 480/)
 })

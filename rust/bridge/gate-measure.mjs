@@ -56,7 +56,9 @@ export function assetUrls(html, pageUrl) {
     if (!/^https?:$/.test(url.protocol)) continue
     url.hash = ''
     urls.add(url.href)
-    if (urls.size >= MAX_ASSETS) break
+    // One past the cap as a sentinel: measureOnce can then tell
+    // exactly-at-cap (complete) from over-cap (truncated).
+    if (urls.size > MAX_ASSETS) break
   }
   return [...urls]
 }
@@ -110,10 +112,11 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
   if (page.status === 200) {
     const html = new TextDecoder().decode(page.body)
     const found = assetUrls(html, page.finalUrl)
-    // assetUrls caps the list; hitting the cap means the byte total
-    // is a floor, not the build size, and must say so.
-    assetsTruncated = found.length >= MAX_ASSETS
-    const queue = found.filter(url => url !== page.finalUrl)
+    // assetUrls returns one sentinel past the cap; only over-cap
+    // means the byte total is a floor, not the build size.
+    assetsTruncated = found.length > MAX_ASSETS
+    const queue = found.slice(0, MAX_ASSETS)
+      .filter(url => url !== page.finalUrl)
     const results = []
     let next = 0
     await Promise.all(Array.from(
@@ -138,6 +141,15 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
 }
 
 export async function compareLoads({ newUrl, oldUrl, runs = 5, fetchImpl = fetch }) {
+  for (const [label, url] of [['--new', newUrl], ['--old', oldUrl]]) {
+    let parsed
+    try { parsed = new URL(url) } catch {
+      throw new Error(`${label} must be an http(s) URL`)
+    }
+    if (!/^https?:$/.test(parsed.protocol)) {
+      throw new Error(`${label} must be an http(s) URL`)
+    }
+  }
   if (!Number.isInteger(runs) || runs < 1 || runs > 20) {
     throw new Error('--runs must be an integer 1..20')
   }
@@ -163,8 +175,11 @@ export async function compareLoads({ newUrl, oldUrl, runs = 5, fetchImpl = fetch
   // query, or a new URL redirecting onto the old one, produced a
   // clean verdict with no warning. Identity is origin + pathname
   // (the reportUrl form, trailing slash ignored), checked on both
-  // the requested URLs and the final URLs after redirects.
-  const identity = url => reportUrl(url).replace(/\/+$/, '')
+  // the requested URLs and the final URLs after redirects. The
+  // index document is the same build as its directory, so
+  // /dist/ vs /dist/index.html is flagged too.
+  const identity = url => reportUrl(url)
+    .replace(/\/index\.html?$/i, '').replace(/\/+$/, '')
   const sameBuild = identity(newUrl) === identity(oldUrl) ||
     summary.new.runs.some(run => summary.old.runs.some(
       other => identity(run.finalUrl) === identity(other.finalUrl)))
@@ -215,6 +230,10 @@ export function parseArgs(argv) {
     // fall back to defaults and produce evidence for other settings.
     if (!['new', 'old', 'runs', 'out'].includes(argv[i].slice(2))) {
       throw new Error(`unknown flag ${argv[i]}; usage: gate-measure.mjs ` +
+        '--new <url> --old <url> [--runs 5] [--out file.json]')
+    }
+    if (argv[i].slice(2) in args) {
+      throw new Error(`duplicate flag ${argv[i]}; usage: gate-measure.mjs ` +
         '--new <url> --old <url> [--runs 5] [--out file.json]')
     }
     args[argv[i].slice(2)] = argv[i + 1]

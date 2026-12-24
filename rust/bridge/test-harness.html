@@ -275,7 +275,7 @@
 </p>
 <button id="run-all" type="button">Run automated gate checks</button>
 <p id="run-all-verdict" aria-live="polite">Not run yet.</p>
-<pre id="gate-json">{"schemaVersion":1,"passed":false,"page":{"origin":null,"path":null},"verdict":"manual-pending","manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","manual:real-sabr-video","screenshot-home","screenshot-watch","load-comparison"],"surfaces":{"plainWebPhone":{"manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","screenshot-home","screenshot-watch"],"note":"provable in a phone browser on the plain-web dist, player items on a playable non-SABR source"},"shellOrDesktop":{"manualPending":["manual:real-sabr-video","load-comparison"],"note":"real SABR watch needs an injected sabrUmpRequest (shell/host); plain web rejects SABR segments with player/sabr-unsupported, the expected outcome there, not that item passed or failed; load comparison is a desktop script"}},"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"manual-pending"},"external-route":{"status":"manual-pending"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"},"manual-dist-app":{"status":"manual-pending"},"browser-gate-console":{"status":"manual-pending"},"manual:tap-play":{"status":"manual-pending"},"manual:seek":{"status":"manual-pending"},"manual:quality-caption":{"status":"manual-pending"},"manual:fullscreen-rotate":{"status":"manual-pending"},"manual:background-foreground":{"status":"manual-pending"},"manual:real-sabr-video":{"status":"manual-pending"},"screenshot-home":{"status":"manual-pending"},"screenshot-watch":{"status":"manual-pending"},"load-comparison":{"status":"manual-pending"}},"player":null,"sabr":null,"dist":null}</pre>
+<pre id="gate-json">{"schemaVersion":1,"passed":false,"runAllCompleted":false,"page":{"origin":null,"path":null},"verdict":"manual-pending","manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","manual:real-sabr-video","screenshot-home","screenshot-watch","load-comparison"],"surfaces":{"plainWebPhone":{"manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","screenshot-home","screenshot-watch"],"note":"provable in a phone browser on the plain-web dist, player items on a playable non-SABR source"},"shellOrDesktop":{"manualPending":["manual:real-sabr-video","load-comparison"],"note":"real SABR watch needs an injected sabrUmpRequest (shell/host); plain web rejects SABR segments with player/sabr-unsupported, the expected outcome there, not that item passed or failed; load comparison is a desktop script"}},"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"manual-pending"},"external-route":{"status":"manual-pending"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"},"manual-dist-app":{"status":"manual-pending"},"browser-gate-console":{"status":"manual-pending"},"manual:tap-play":{"status":"manual-pending"},"manual:seek":{"status":"manual-pending"},"manual:quality-caption":{"status":"manual-pending"},"manual:fullscreen-rotate":{"status":"manual-pending"},"manual:background-foreground":{"status":"manual-pending"},"manual:real-sabr-video":{"status":"manual-pending"},"screenshot-home":{"status":"manual-pending"},"screenshot-watch":{"status":"manual-pending"},"load-comparison":{"status":"manual-pending"}},"player":null,"sabr":null,"dist":null}</pre>
 
 <h2>Environment</h2>
 <pre id="env">reading...</pre>
@@ -477,6 +477,14 @@ const CHECK_IDS = ['viewport', 'dist', 'locale', 'instance', 'clean',
   'manual:quality-caption', 'manual:fullscreen-rotate',
   'manual:background-foreground', 'manual:real-sabr-video',
   'screenshot-home', 'screenshot-watch', 'load-comparison']
+const RUN_ALL_IDS = ['viewport', 'dist', 'locale', 'instance', 'clean',
+  'fetch', 'shaka', 'sabr', 'player-error']
+// automated-observed is earned only by one whole run-all (plus the
+// extractor/bgutils buttons after it), never by clicking the
+// individual buttons across a dist rebuild or viewport change:
+// any run-all check rerun outside run-all clears this again.
+let runAllOk = false
+let inRunAll = false
 const gate = {
   schemaVersion: 1,
   verdict: 'manual-pending',
@@ -558,10 +566,11 @@ function publishGate () {
   // Verdict last, after the clean downgrade above: computing it
   // earlier left automated-observed beside a clean FAIL in the
   // same copied JSON.
-  const automated = CHECK_IDS.filter(id => !MANUAL_IDS.includes(id))
+  gate.runAllCompleted = runAllOk
   gate.verdict = CHECK_IDS.some(id => gate.checks[id].status === 'fail')
     ? 'blocked-manual-pending'
-    : automated.every(id => gate.checks[id].status === 'pass')
+    : runAllOk && gate.checks.extractor.status === 'pass' &&
+        gate.checks.bgutils.status === 'pass'
       ? 'automated-observed-manual-pending'
       : 'manual-pending'
   gate.updatedAt = new Date().toISOString()
@@ -584,6 +593,7 @@ function publishGate () {
 }
 
 function setCheck (id, ok, text) {
+  if (!inRunAll && RUN_ALL_IDS.includes(id)) runAllOk = false
   if (MANUAL_IDS.includes(id)) {
     log(`refused setCheck(${id}): manual-pending items are human-only`)
     return
@@ -604,9 +614,13 @@ function setCheck (id, ok, text) {
 // failed resource loads, and same-origin resources answering 4xx/5xx.
 // The player-error check imports ./missing-shaka-player.js on
 // purpose; that one name is excluded, everything else counts.
-const EXPECTED_404 = 'missing-shaka-player.js'
+// Exact URL only: a substring match would also excuse a real 404
+// for any other file that happens to share that name (in dist/ or
+// on another origin), hiding it from clean-load.
+const EXPECTED_404_URL =
+  new URL('./missing-shaka-player.js', location.href).href
 function noteLoadProblem (kind, detail) {
-  if (detail.includes(EXPECTED_404)) return
+  if (detail.includes(EXPECTED_404_URL)) return
   gate.loadProblems.push({ kind, detail, at: new Date().toISOString() })
   log(`load problem (${kind}): ${detail}`)
   publishGate()
@@ -690,10 +704,12 @@ addEventListener('resize', () => {
   // past phone width (or rotating to landscape) after the check
   // makes it stale, so drop it back to FAIL until rerun at phone
   // width instead of letting the copied JSON claim both sizes.
-  if (gate.checks.viewport.status === 'pass' && innerWidth > 480) {
+  if (gate.checks.viewport.status === 'pass' &&
+      (innerWidth > 480 || innerHeight < 480)) {
     setCheck('viewport', false,
       `FAIL: stale viewport pass invalidated by resize to ` +
-      `${innerWidth}x${innerHeight}; rerun at a phone width (<= 480)`)
+      `${innerWidth}x${innerHeight}; rerun at a phone viewport ` +
+      '(width <= 480, height >= 480)')
   } else {
     publishGate()
   }
@@ -714,7 +730,7 @@ visualViewport?.addEventListener('resize', () => {
 
 document.getElementById('env-check').addEventListener('click', () => {
   showEnv().forEach(line => log(`env ${line}`))
-  const phoneWidth = innerWidth <= 480
+  const phoneWidth = innerWidth <= 480 && innerHeight >= 480
   const scrollWidth = Math.max(document.documentElement.scrollWidth,
     document.body?.scrollWidth ?? 0)
   const noOverflow = scrollWidth <= innerWidth
@@ -738,14 +754,15 @@ document.getElementById('env-check').addEventListener('click', () => {
   // it must not earn the viewport pass gate evidence rests on.
   const ok = phoneWidth && noOverflow && metaOk && touch && zoomReset &&
     isSecureContext
-  log(`viewport check: phoneWidth(<=480)=${phoneWidth} noOverflow=${noOverflow} ` +
+  log(`viewport check: phoneViewport(<=480x>=480)=${phoneWidth} noOverflow=${noOverflow} ` +
     `viewportMetaOk=${metaOk} (${metas.length} meta) touch=${touch} ` +
     `visualScale=${visualViewport?.scale ?? 'n/a'} ` +
     `secureContext=${isSecureContext}`)
   setCheck('viewport', ok,
     ok ? `pass at ${innerWidth}x${innerHeight}, no horizontal overflow, ` +
          `maxTouchPoints=${navigator.maxTouchPoints}`
-       : `FAIL: width=${innerWidth} scrollWidth=${scrollWidth} ` +
+       : `FAIL: width=${innerWidth} height=${innerHeight} ` +
+         `scrollWidth=${scrollWidth} ` +
          `viewportMetaOk=${metaOk} maxTouchPoints=${navigator.maxTouchPoints} ` +
          `visualScale=${visualViewport?.scale ?? 'n/a'} ` +
          `secureContext=${isSecureContext}` +
@@ -842,7 +859,7 @@ document.getElementById('dist').addEventListener('click', async (event) => {
         log(`dist index references no ${ext} file`)
       }
     }
-    stamp.indexBytes = html.length
+    stamp.indexBytes = new TextEncoder().encode(html).length
     log(`dist index local references: ${local.join(', ') || '(none)'}`)
   } catch (error) {
     assetsOk = false
@@ -853,9 +870,14 @@ document.getElementById('dist').addEventListener('click', async (event) => {
       const res = await fetchWithTimeout(DIST + asset, { method: 'HEAD' })
       if (asset.endsWith('.wasm')) {
         // Bind the JSON to the dist it actually checked: the parent
-        // compares wasm bytes/lastModified against the fresh
+        // compares wasm name/bytes against the fresh
         // build-dist.sh --verify output for HEAD; a mismatch means
-        // this evidence came from a stale dist.
+        // this evidence came from a stale dist. A second wasm would
+        // make the singular stamp ambiguous, so it fails the check.
+        if (stamp.wasm) {
+          assetsOk = false
+          log(`dist references more than one wasm: ${stamp.wasm.path}, ${asset}`)
+        }
         stamp.wasm = {
           path: asset,
           bytes: Number(res.headers.get('content-length')) || null,
@@ -869,6 +891,13 @@ document.getElementById('dist').addEventListener('click', async (event) => {
       assetsOk = false
       logError(`dist HEAD ${asset}`, error)
     }
+  }
+  // An incomplete stamp (no content-length / last-modified on the
+  // wasm HEAD) cannot be bound to the --verify output for HEAD, so
+  // it cannot earn the dist pass however reachable the assets are.
+  if (!stamp.wasm?.bytes || !stamp.wasm?.lastModified) {
+    assetsOk = false
+    log('dist stamp incomplete: wasm bytes/lastModified missing')
   }
   gate.dist = stamp
   log(`dist stamp: indexBytes=${stamp.indexBytes} ` +
@@ -1386,6 +1415,8 @@ document.getElementById('run-all').addEventListener('click', async (event) => {
     ['player', ['player-error'], 15000]
   ]
   let timedOutButton = null
+  runAllOk = false
+  inRunAll = true
   for (const id of CHECK_IDS.filter(id => !MANUAL_IDS.includes(id))) {
     gate.checks[id] = { status: 'not-run' }
     const el = document.getElementById(`check-${id}`)
@@ -1436,8 +1467,7 @@ document.getElementById('run-all').addEventListener('click', async (event) => {
     // the aborted run.
     evaluateClean()
     log(`run-all: clean -> ${gate.checks.clean.status}`)
-    const ids = ['viewport', 'dist', 'locale', 'instance', 'clean',
-      'fetch', 'shaka', 'sabr', 'player-error']
+    const ids = RUN_ALL_IDS
     const passed = ids.filter(id => gate.checks[id]?.ok).length
     const ok = passed === ids.length && !timedOutButton
     verdict.textContent = `automated checks: ${passed}/${ids.length} passed. ` +
@@ -1451,8 +1481,10 @@ document.getElementById('run-all').addEventListener('click', async (event) => {
       'is not checked at all. Copy the gate JSON above as evidence.'
     verdict.className = ok ? '' : 'fail'
     log(`run-all: done, ${passed}/${ids.length} passed`)
+    runAllOk = ok
     publishGate()
   } finally {
+    inRunAll = false
     // The timed-out check's own handler re-enables its button when
     // it finally settles; enabling it here would invite a second
     // concurrent run of the same check.

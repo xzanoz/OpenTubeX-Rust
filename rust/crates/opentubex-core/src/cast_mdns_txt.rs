@@ -58,11 +58,20 @@ fn field<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
 /// rules: `id` and `fn` must be non-empty and capability bit 0 of
 /// `ca` (video out) must be set, so audio-only devices are refused.
 /// A missing or unparsable `ca` counts as 0, as `strconv.Atoi`'s
-/// ignored error does in the helper.
+/// ignored error does in the helper; an overflowing one clamps
+/// to the nearest `i64` bound, as `Atoi` also does, so a huge
+/// positive value still reads as video-capable.
 pub fn google_cast_txt(rdata: &[u8]) -> Option<GoogleCastTxt> {
     let fields = parse_txt_fields(rdata);
-    let capabilities: i32 = field(&fields, "ca")
-        .and_then(|value| value.parse().ok())
+    let capabilities: i64 = field(&fields, "ca")
+        .and_then(|value| match value.parse::<i64>() {
+            Ok(parsed) => Some(parsed),
+            // `Atoi` clamps on range errors and the helper
+            // ignores the error, keeping the clamped value.
+            Err(error) if *error.kind() == std::num::IntErrorKind::PosOverflow => Some(i64::MAX),
+            Err(error) if *error.kind() == std::num::IntErrorKind::NegOverflow => Some(i64::MIN),
+            Err(_) => None,
+        })
         .unwrap_or(0);
     let id = field(&fields, "id").filter(|id| !id.is_empty())?;
     let name = field(&fields, "fn").filter(|name| !name.is_empty())?;
@@ -112,6 +121,15 @@ mod tests {
         assert!(google_cast_txt(&rdata(&[b"fn=TV", b"ca=1"])).is_none());
         assert!(google_cast_txt(&rdata(&[b"id=", b"fn=TV", b"ca=1"])).is_none());
         assert!(google_cast_txt(&rdata(&[b"id=a", b"ca=1"])).is_none());
+        // Overflow clamps like `Atoi`: huge positive keeps bit 0
+        // set, huge negative clamps to an even bound and refuses.
+        assert!(
+            google_cast_txt(&rdata(&[b"id=a", b"fn=TV", b"ca=99999999999999999999999",])).is_some()
+        );
+        assert!(google_cast_txt(&rdata(
+            &[b"id=a", b"fn=TV", b"ca=-99999999999999999999999",]
+        ))
+        .is_none());
         assert!(google_cast_txt(&[]).is_none());
         assert!(google_cast_txt(&[0]).is_none());
     }

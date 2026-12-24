@@ -834,21 +834,44 @@ jobs:
             exit 1
           fi
 
+          # if-no-files-found: error on upload only proves a file
+          # existed; an empty artifact would still publish green.
+          if [[ ! -s "${files[0]}" ]]; then
+            echo "Artifact file is empty: ${files[0]}" >&2
+            exit 1
+          fi
+
           cp "${files[0]}" "release-assets/$artifact_name"
         done
 
-        # Fail before publishing if a mobile artifact is missing: the
-        # notify matrix below expects 10 APKs and 1 unsigned iOS IPA in
-        # the release, and it only runs after the release exists. The
-        # tvOS IPA has no notify leg, and the pattern download above
-        # only filters by name, so without this count a missing tvOS
-        # artifact would publish a nightly silently lacking it even
-        # though the tvos job is a need of this one.
-        apk_count="$(find release-assets -maxdepth 1 -name '*.apk' | wc -l)"
-        ios_count="$(find release-assets -maxdepth 1 -name '*-ios-unsigned.ipa' | wc -l)"
-        tvos_count="$(find release-assets -maxdepth 1 -name '*-tvos-unsigned.ipa' | wc -l)"
-        if (( apk_count != 10 || ios_count != 1 || tvos_count != 1 )); then
-          echo "Expected 10 APKs, 1 unsigned iOS IPA and 1 unsigned tvOS IPA, found $apk_count APKs, $ios_count unsigned iOS IPAs and $tvos_count unsigned tvOS IPAs" >&2
+        # Fail before publishing if any artifact is missing: the
+        # pattern download above only filters by name and succeeds
+        # with fewer (or zero) matches, and the notify matrix below
+        # only runs after the release exists and only counts some
+        # extensions. Publish runs only on development, where both
+        # zsync uploads run, so the full set is exact: 26 desktop
+        # (6 zip, 6 7z, 2 each deb/AppImage/zsync/rpm/pacman/exe/dmg),
+        # 10 APKs, 1 unsigned iOS IPA and 1 unsigned tvOS IPA.
+        count() { find release-assets -mindepth 1 -maxdepth 1 -type f -name "$1" | wc -l; }
+        total_count="$(count '*')"
+        zip_count="$(count '*.zip')"
+        seven_zip_count="$(count '*.7z')"
+        deb_count="$(count '*.deb')"
+        appimage_count="$(count '*.AppImage')"
+        zsync_count="$(count '*.zsync')"
+        rpm_count="$(count '*.rpm')"
+        pacman_count="$(count '*.pacman')"
+        exe_count="$(count '*.exe')"
+        dmg_count="$(count '*.dmg')"
+        apk_count="$(count '*.apk')"
+        ios_count="$(count '*-ios-unsigned.ipa')"
+        tvos_count="$(count '*-tvos-unsigned.ipa')"
+        if (( total_count != 38 || zip_count != 6 || seven_zip_count != 6 \
+            || deb_count != 2 || appimage_count != 2 || zsync_count != 2 \
+            || rpm_count != 2 || pacman_count != 2 || exe_count != 2 \
+            || dmg_count != 2 || apk_count != 10 || ios_count != 1 \
+            || tvos_count != 1 )); then
+          echo "Expected 38 release assets (6 zip, 6 7z, 2 each deb/AppImage/zsync/rpm/pacman/exe/dmg, 10 APKs, 1 unsigned iOS IPA, 1 unsigned tvOS IPA), found total=$total_count zip=$zip_count 7z=$seven_zip_count deb=$deb_count AppImage=$appimage_count zsync=$zsync_count rpm=$rpm_count pacman=$pacman_count exe=$exe_count dmg=$dmg_count apk=$apk_count ios=$ios_count tvos=$tvos_count" >&2
           exit 1
         fi
 

@@ -85,7 +85,14 @@ test('shell redactor strips token-shaped app output', () => {
     'password is hunter2 password is: hunter3 token: is sekret9 ' +
     'secret key is sekret10 private key: sekret11 client id: sekret12 ' +
     'client_id=sekret8 device_code=ABCD-EFGH device code: WXYZ-1234 ' +
-    'api_key=sekret7 api key: sekret13 twitch chat error'
+    'api_key=sekret7 api key: sekret13 ' +
+    'https://user:planted-urlpass@example.invalid/x ' +
+    'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.planted-jwt-sig ' +
+    'Authorization: Token planted-auth-token ' +
+    'Cookie: a=planted-cookie-a; b=planted-cookie-b ' +
+    'https://example.invalid/?code=planted-code&key=planted-key' +
+    '&sig=planted-sig&next=/home nonce=planted-nonce ' +
+    'twitch chat error'
   const run = spawnSync('sed', ['-E', pattern],
     { input, encoding: 'utf8' })
   assert.equal(run.status, 0, run.stderr)
@@ -93,11 +100,16 @@ test('shell redactor strips token-shaped app output', () => {
     'abc123', 'sekret', 'sekret2', 'abc.def', 'dXNlcjpwYXNz', 'sekret3',
     'hunter2', 'hunter3', 'sekret9', 'sekret10', 'sekret11', 'sekret12',
     'sekret4', 'sekret5', 'sekret6', 'ABCD-EFGH', 'WXYZ-1234',
-    'sekret7', 'sekret13', 'sekret8'
+    'sekret7', 'sekret13', 'sekret8', 'planted-urlpass',
+    'planted-jwt-sig', 'planted-auth-token', 'planted-cookie-a',
+    'planted-cookie-b', 'planted-code', 'planted-key',
+    'planted-sig', 'planted-nonce'
   ]) {
     assert.ok(!run.stdout.includes(secret), `${secret} survived redaction`)
   }
   assert.match(run.stdout, /twitch chat error/)
+  // Non-secret query parameters survive the query redaction.
+  assert.match(run.stdout, /next=\/home/)
 })
 
 // Fake DOM: one mutable scene; buttons know their section so the

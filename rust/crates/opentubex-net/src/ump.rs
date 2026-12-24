@@ -823,7 +823,14 @@ impl UmpHost {
                         signal: UmpHostSignal::LiveHead,
                     });
                 }
-                last_head = Some((head, response.body.clone()));
+                // Only a head without the segment can be the
+                // exhausted-attempts answer; with media present
+                // the segment return below discards the clone,
+                // which is a second copy of a body up to the
+                // response cap.
+                if parsed.media.is_none() {
+                    last_head = Some((head, response.body.clone()));
+                }
             }
             if parsed.media.is_some() {
                 return Ok(UmpHostResponse {

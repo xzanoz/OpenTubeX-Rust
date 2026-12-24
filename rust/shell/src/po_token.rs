@@ -324,6 +324,9 @@ struct Attestation {
     proxy_url: Option<String>,
     started_at_ms: i64,
     expires_at_ms: i64,
+    /// Mints served from this attestation, capped by
+    /// `policy::MAX_MINTS_PER_ATTESTATION` in `mint_plan`.
+    mint_count: u32,
 }
 
 /// One armed host-timer re-mint. `failures` counts timer re-mints
@@ -361,7 +364,13 @@ fn mint_plan(
         now_ms,
         attestation.expires_at_ms,
         view_open,
-    ) {
+    ) || attestation.mint_count >= policy::MAX_MINTS_PER_ATTESTATION
+        // A mint may take the whole generation timeout, so one
+        // started inside the refresh margin could finish against
+        // an expired attestation; discard and re-attest instead,
+        // as the core state machine's `take_mint_slot` decides.
+        || attestation.expires_at_ms.saturating_sub(now_ms) <= policy::REFRESH_MARGIN_MS
+    {
         MintPlan::DiscardAndResolveNull
     } else {
         MintPlan::Mint
@@ -610,21 +619,28 @@ const MAX_ERROR_CHARS: usize = 300;
 /// by code in the mint window, so a bare token there must not
 /// reach the caller or the log either), whitespace and control
 /// characters collapse to single spaces (no forged log lines),
-/// and the result is capped. The token is never in an error to
-/// begin with; this keeps it that way for everything else.
+/// and the result is capped. URL-shaped includes the spellings
+/// without a scheme (protocol-relative, or a bare host carrying
+/// a query), and an assignment-shaped word (`name=value`) is
+/// redacted at any length, since a short session value rides
+/// one as easily as a long token rides a bare word. The token
+/// is never in an error to begin with; this keeps it that way
+/// for everything else.
 fn sanitize_mint_error(message: &str) -> String {
     let mut sanitized = String::new();
     for word in message.split_whitespace() {
         if !sanitized.is_empty() {
             sanitized.push(' ');
         }
-        sanitized.push_str(if word.contains("://") {
-            "<url>"
-        } else if word.len() > 64 {
-            "<redacted>"
-        } else {
-            word
-        });
+        sanitized.push_str(
+            if word.contains("://") || word.starts_with("//") || word.contains('?') {
+                "<url>"
+            } else if word.len() > 64 || word.contains('=') {
+                "<redacted>"
+            } else {
+                word
+            },
+        );
     }
     if sanitized.chars().count() > MAX_ERROR_CHARS {
         sanitized = sanitized.chars().take(MAX_ERROR_CHARS).collect();
@@ -1051,6 +1067,16 @@ fn validate_bgutils_urls(urls: &Value) -> Result<Value, String> {
                     .map(str::trim)
                     .filter(|url| !url.is_empty())
                     .ok_or_else(|| format!("bgutilsUrls.{key} must be a non-empty string"))?;
+                // The pinned asset URL is about forty bytes; a
+                // longer value is refused before the URL parser
+                // spends time on it, since the generate payload
+                // cap does not count this value.
+                if raw.len() > 512 {
+                    return Err(format!(
+                        "bgutilsUrls.{key} must be the app-local bgutils-js \
+                         {BGUTILS_VERSION} asset"
+                    ));
+                }
                 // Errors never echo the URL: a refused one can
                 // carry a password, and it must not ride back
                 // to the renderer. Comparing the parsed,
@@ -1213,6 +1239,23 @@ impl std::fmt::Debug for MintPoll {
     }
 }
 
+/// Whether a slot token has the websafe-base64 shape the
+/// bridge's `isPoToken` requires (`[A-Za-z0-9_-]+` plus at
+/// most two `=` padding). The slot is written by code in the
+/// mint window, BotGuard's interpreter included, so the host
+/// judges the shape itself instead of forwarding whatever
+/// string is there into the renderer and segment requests.
+fn valid_po_token(token: &str) -> bool {
+    let body = token
+        .strip_suffix("==")
+        .or_else(|| token.strip_suffix('='))
+        .unwrap_or(token);
+    !body.is_empty()
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 /// Parses what `eval_with_callback` hands back for
 /// `JSON.stringify(window.__poTokenResult||null)`: the result is
 /// JSON-serialized once by the webview, so a string payload is
@@ -1220,10 +1263,11 @@ impl std::fmt::Debug for MintPoll {
 /// whose generation id is not `expected_id` is a stale slot
 /// from another mint and reads as pending, never as this
 /// mint's token. An empty token is no token, an oversized one
-/// is a failure (never forwarded), a token carrying whitespace
-/// or control characters is not a token and fails the same
-/// way, an oversized raw reply fails before it is parsed, and
-/// the lifetime is capped at [`MAX_VALID_FOR_SECS`].
+/// is a failure (never forwarded), a token without the
+/// websafe shape [`valid_po_token`] requires is not a token
+/// and fails the same way, an oversized raw reply fails
+/// before it is parsed, and the lifetime is capped at
+/// [`MAX_VALID_FOR_SECS`].
 fn parse_mint_result(raw: &str, expected_id: u64) -> MintPoll {
     if raw.len() > MAX_RESULT_SLOT_BYTES {
         return MintPoll::Failed("PO token minting returned an oversized result".to_string());
@@ -1255,9 +1299,7 @@ fn parse_mint_result(raw: &str, expected_id: u64) -> MintPoll {
             if value
                 .get("token")
                 .and_then(Value::as_str)
-                .is_some_and(|token| {
-                    token.chars().any(|c| c.is_whitespace() || c.is_control())
-                }) =>
+                .is_some_and(|token| !token.is_empty() && !valid_po_token(token)) =>
         {
             MintPoll::Failed("PO token minting returned a malformed token".to_string())
         }
@@ -1550,6 +1592,12 @@ impl Host {
                 None
             }
             MintPlan::Mint => {
+                // The slot is consumed by the attempt, as in
+                // the core's `take_mint_slot`; a failure below
+                // discards the attestation anyway.
+                if let Some(attestation) = &mut self.attestation {
+                    attestation.mint_count += 1;
+                }
                 let id = self.next_id();
                 match self.eval_mint(&mint_from_attestation_script(video_id, id), id) {
                     Ok(MintPoll::Done { token, .. }) => {
@@ -1751,6 +1799,7 @@ impl Host {
                         proxy_url: args.proxy_url.clone(),
                         started_at_ms: started_at,
                         expires_at_ms: expires_at,
+                        mint_count: 0,
                     });
                     self.attested.store(true, Ordering::Relaxed);
                 } else {
@@ -2033,6 +2082,7 @@ mod tests {
             proxy_url: proxy_url.map(str::to_string),
             started_at_ms: 0,
             expires_at_ms,
+            mint_count: 0,
         }
     }
 
@@ -2061,7 +2111,7 @@ mod tests {
 
     #[test]
     fn mint_plan_mirrors_the_source() {
-        let live = attestation(None, 1_000);
+        let live = attestation(None, 3_600_000);
         // Nothing attested yet resolves null at once.
         assert_eq!(
             mint_plan(true, Some(&live), None, 0, true),
@@ -2074,15 +2124,49 @@ mod tests {
             MintPlan::DiscardAndResolveNull
         );
         assert_eq!(
-            mint_plan(false, Some(&live), None, 1_000, true),
+            mint_plan(false, Some(&live), None, 3_600_000, true),
             MintPlan::DiscardAndResolveNull
         );
         assert_eq!(
-            mint_plan(false, Some(&live), None, 999, false),
+            mint_plan(false, Some(&live), None, 0, false),
+            MintPlan::DiscardAndResolveNull
+        );
+        assert_eq!(mint_plan(false, Some(&live), None, 0, true), MintPlan::Mint);
+        // Inside the refresh margin a mint could finish against
+        // an expired attestation, so it discards and re-attests;
+        // just outside it still mints.
+        assert_eq!(
+            mint_plan(
+                false,
+                Some(&live),
+                None,
+                3_600_000 - policy::REFRESH_MARGIN_MS,
+                true
+            ),
             MintPlan::DiscardAndResolveNull
         );
         assert_eq!(
-            mint_plan(false, Some(&live), None, 999, true),
+            mint_plan(
+                false,
+                Some(&live),
+                None,
+                3_600_000 - policy::REFRESH_MARGIN_MS - 1,
+                true
+            ),
+            MintPlan::Mint
+        );
+        // The per-attestation mint cap discards instead of
+        // serving one BotGuard run without limit; one below the
+        // cap still mints.
+        let mut capped = attestation(None, 3_600_000);
+        capped.mint_count = policy::MAX_MINTS_PER_ATTESTATION;
+        assert_eq!(
+            mint_plan(false, Some(&capped), None, 0, true),
+            MintPlan::DiscardAndResolveNull
+        );
+        capped.mint_count -= 1;
+        assert_eq!(
+            mint_plan(false, Some(&capped), None, 0, true),
             MintPlan::Mint
         );
     }
@@ -2151,6 +2235,7 @@ mod tests {
             proxy_url: None,
             started_at_ms: 100_000,
             expires_at_ms: 700_000,
+            mint_count: 0,
         };
         assert_eq!(
             arm_remint(&shifted, 100_000).map(|r| r.due_at_ms),
@@ -2827,6 +2912,10 @@ mod tests {
         }
         assert!(validate_bgutils_urls(&Value::Object(many)).is_err());
         assert!(validate_bgutils_urls(&serde_json::json!({"botguard": 1})).is_err());
+        // An overlong value is refused before URL parsing; the
+        // pinned asset is about forty bytes and the generate
+        // payload cap does not count this value.
+        assert!(validate_bgutils_urls(&urls(&"x".repeat(513))).is_err());
         // The refusal never echoes the credential-bearing URL,
         // remote or local.
         for credentialed in [
@@ -2961,7 +3050,14 @@ mod tests {
                 valid_for_secs: 0.0,
             }
         );
-        for malformed in ["  ", "abc def", "abc\ndef"] {
+        // Not websafe-base64 shaped is not a token either, the
+        // bridge's `isPoToken` rule judged again at the slot:
+        // standard-base64 characters, padding in the middle or
+        // past two, a path, and non-ASCII all fail instead of
+        // crossing IPC as a fabricated token.
+        for malformed in [
+            "  ", "abc def", "abc\ndef", "abc+def", "abc/def", "abc=def", "abc===", "../etc", "é",
+        ] {
             let raw = serde_json::json!({"status": "ok", "id": 1, "token": malformed}).to_string();
             assert_eq!(
                 parse_mint_result(&raw, 1),
@@ -3057,6 +3153,22 @@ mod tests {
         assert_eq!(
             sanitize_mint_error(&format!("mint failed {bare}")),
             "mint failed <redacted>"
+        );
+        // The schemeless spellings leak the same session
+        // parameters: protocol-relative and bare-host query
+        // words read as URLs, and a short assignment value is
+        // redacted at any length.
+        assert_eq!(
+            sanitize_mint_error("failed //www.youtube.com/s/x?k=secret"),
+            "failed <url>"
+        );
+        assert_eq!(
+            sanitize_mint_error("failed www.youtube.com/s/x?k=secret"),
+            "failed <url>"
+        );
+        assert_eq!(
+            sanitize_mint_error("failed eacrToken=secret"),
+            "failed <redacted>"
         );
         // Debug output never carries the token.
         let done = MintPoll::Done {

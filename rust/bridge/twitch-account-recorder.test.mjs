@@ -5,7 +5,7 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
@@ -441,4 +441,123 @@ test('CLI refuses an oversized snapshot without echoing it', () => {
   assert.equal(fromFile.status, 2)
   assert.match(fromFile.stderr, /snapshot too large/)
   assert.ok(!fromFile.stderr.includes(planted))
+})
+
+test('duplicate aliases, second lists, and nested errors do not pass', () => {
+  // A clean first alias beside a failed second alias is ambiguous
+  // evidence, not a pass.
+  const duplicate = complete({ live: true })
+  duplicate.chatSend = { status: 'failed', error: 'send failed' }
+  const dupReport = recordTwitchAccountEvidence(duplicate)
+  assert.deepEqual(
+    [dupReport.passed, dupReport.sections.chat.ok,
+      dupReport.sections.chat.reason],
+    [false, false, 'duplicate section'])
+
+  // An error in the second item list, nested in an item result,
+  // or behind a malformed (non-list) list key vetoes its section.
+  const secondList = recordTwitchAccountEvidence(complete({
+    live: true,
+    chat: {
+      status: 'sent',
+      messages: [{ id: 'msg-1' }],
+      sent: [{ id: 'msg-2', error: 'send failed' }]
+    }
+  }))
+  assert.deepEqual(
+    [secondList.passed, secondList.sections.chat.reason],
+    [false, 'error reported'])
+
+  const nested = recordTwitchAccountEvidence(complete({
+    live: true,
+    redeem: {
+      status: 'redeemed',
+      redemptions: [{ id: 'red-1', result: { error: 'denied' } }]
+    }
+  }))
+  assert.deepEqual(
+    [nested.passed, nested.sections.redeem.reason],
+    [false, 'error reported'])
+
+  const malformed = recordTwitchAccountEvidence(complete({
+    live: true,
+    chat: { status: 'sent', id: 'msg-1', messages: { id: 'msg-9' } }
+  }))
+  assert.deepEqual(
+    [malformed.passed, malformed.sections.chat.reason],
+    [false, 'malformed item list'])
+
+  // The signed-in user's own failed status, a malformed user,
+  // and following only yourself are not evidence either.
+  const userFailed = recordTwitchAccountEvidence(complete({
+    live: true,
+    signIn: {
+      method: 'device-code', status: 'signed-in',
+      user: { id: '123', login: 'someuser', status: 'failed' }
+    }
+  }))
+  assert.deepEqual(
+    [userFailed.passed, userFailed.sections.signIn.ok], [false, false])
+
+  const malformedUser = recordTwitchAccountEvidence(complete({
+    live: true,
+    signIn: {
+      method: 'device-code', status: 'signed-in',
+      user: 'someuser', userId: '123'
+    }
+  }))
+  assert.deepEqual(
+    [malformedUser.passed, malformedUser.sections.signIn.reason],
+    [false, 'no signed-in user id'])
+
+  const followSelf = recordTwitchAccountEvidence(complete({
+    live: true,
+    follow: { status: 'following', follows: [{ userId: '123' }] }
+  }))
+  assert.deepEqual(
+    [followSelf.passed, followSelf.sections.follow.reason],
+    [false, 'follow target is the signed-in user'])
+})
+
+test('a secret value posing as an id or login is scrubbed, not echoed', () => {
+  const snapshot = complete({ live: true })
+  snapshot.accessToken = 'planted-secret-as-id'
+  snapshot.chat.messages[0].id = 'planted-secret-as-id'
+  snapshot.refreshToken = 'someuser'
+  const report = recordTwitchAccountEvidence(snapshot)
+  assert.equal(report.passed, false)
+  assert.deepEqual(
+    [report.sections.chat.ok, report.sections.chat.ids,
+      report.sections.chat.reason],
+    [false, [], 'identity matches a secret field'])
+  assert.equal(report.sections.signIn.login, null)
+  assert.ok(!JSON.stringify(report).includes('planted-secret-as-id'))
+})
+
+test('an unscannable snapshot fails closed; CLI caps a device stream', () => {
+  // One huge object must not bypass the scan entry budget: past
+  // it the secret scan is incomplete and nothing passes.
+  const snapshot = complete({ live: true })
+  snapshot.pad = Object.fromEntries(
+    Array.from({ length: 100_001 }, (_, i) => [`k${i}`, i]))
+  const report = recordTwitchAccountEvidence(snapshot)
+  assert.deepEqual(
+    [report.passed, report.secretsScanComplete], [false, false])
+  // No identity is echoed from a snapshot the scan could not
+  // clear, however clean the sections looked.
+  for (const section of Object.values(report.sections)) {
+    assert.deepEqual([section.ok, section.ids, section.reason],
+      [false, [], 'snapshot too large to verify'])
+  }
+  assert.equal(report.sections.signIn.login, null)
+  assert.ok(!JSON.stringify(report).includes('someuser'))
+
+  // A device whose stat size is 0 is still capped by the
+  // streamed read, instead of being read without bound.
+  if (existsSync('/dev/zero')) {
+    const run = spawnSync(process.execPath, [recorder, '/dev/zero'],
+      { encoding: 'utf8', timeout: 10_000 })
+    assert.equal(run.status, 2)
+    assert.match(run.stderr, /snapshot too large/)
+  }
 })

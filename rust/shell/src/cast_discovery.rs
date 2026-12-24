@@ -465,7 +465,10 @@ impl Drop for SessionCall {
 
 /// The host's own fixed session error messages, the only error
 /// text a session reply may carry to the renderer.
-const SESSION_ERROR_MESSAGES: [&str; 16] = [
+const SESSION_ERROR_MESSAGES: [&str; 19] = [
+    "Another window is already casting",
+    "Invalid Cast device or media",
+    "Invalid Cast subtitles",
     "Cast session is unavailable",
     "FCast session is unavailable",
     "Invalid Cast seek position",
@@ -486,7 +489,8 @@ const SESSION_ERROR_MESSAGES: [&str; 16] = [
 
 /// The error codes a session reply may carry; anything else
 /// is dropped rather than passed through.
-const SESSION_ERROR_CODES: [&str; 6] = [
+const SESSION_ERROR_CODES: [&str; 7] = [
+    "CAST_BUSY",
     "CAST_DISCONNECTED",
     "CAST_INVALID_REQUEST",
     "CAST_INVALID_SUBTITLES",
@@ -552,6 +556,40 @@ fn sanitize_session_reply(reply: Value) -> Value {
     }
     if let Some(code) = code {
         clean.insert("errorCode".to_string(), json!(code));
+    }
+    Value::Object(clean)
+}
+
+/// A start reply as the renderer may see it: the session
+/// error discipline above (a receiver load error can echo the
+/// media proxy URL and its token, exactly as in a status
+/// reply), plus the issued cast id, the remembered device
+/// name, and the sanitized initial status. Anything else the
+/// host put in the reply stays in the shell.
+fn sanitize_start_reply(reply: Value) -> Value {
+    let Value::Object(fields) = &reply else {
+        return json!({"error": "Cast session failed"});
+    };
+    let mut clean = match sanitize_session_reply(reply.clone()) {
+        Value::Object(clean) => clean,
+        _ => serde_json::Map::new(),
+    };
+    if let Some(cast_id) = fields
+        .get("castId")
+        .and_then(Value::as_str)
+        .filter(|id| id.len() <= 128 && clean_field(id))
+    {
+        clean.insert("castId".to_string(), json!(cast_id));
+    }
+    if let Some(name) = fields
+        .get("deviceName")
+        .and_then(Value::as_str)
+        .filter(|name| clean_field(name))
+    {
+        clean.insert("deviceName".to_string(), json!(name));
+    }
+    if let Some(status) = fields.get("status") {
+        clean.insert("status".to_string(), sanitize_session_reply(status.clone()));
     }
     Value::Object(clean)
 }
@@ -740,7 +778,8 @@ pub async fn remote_cast_start(
         reply
     })
     .await
-    .map_err(|_| "cast start failed".to_string())?
+    .map_err(|_| "cast start failed".to_string())
+    .map(sanitize_start_reply)
 }
 
 /// The media state of this window's `protocol` session, or
@@ -1200,6 +1239,38 @@ mod tests {
             sanitize_session_reply(json!("nope")),
             json!({"connected": false})
         );
+    }
+
+    #[test]
+    fn start_replies_keep_id_name_status_and_fixed_errors() {
+        // Success keeps the issued id, device name and a
+        // sanitized status; junk fields stay in the shell.
+        let reply = sanitize_start_reply(json!({
+            "castId": "cast-1",
+            "deviceName": "Living room TV",
+            "status": {"connected": true, "proxyUrl": "http://192.168.1.20:9000/t"},
+            "proxyUrl": "http://192.168.1.20:9000/secret-token",
+        }));
+        assert_eq!(reply["castId"], "cast-1");
+        assert_eq!(reply["deviceName"], "Living room TV");
+        assert_eq!(reply["status"]["connected"], true);
+        assert!(reply["status"].get("proxyUrl").is_none());
+        assert!(reply.get("proxyUrl").is_none());
+        // The busy refusal the renderer shows passes as-is.
+        let reply = sanitize_start_reply(json!({
+            "error": "Another window is already casting",
+            "errorCode": "CAST_BUSY",
+        }));
+        assert_eq!(reply["error"], "Another window is already casting");
+        assert_eq!(reply["errorCode"], "CAST_BUSY");
+        // A receiver load error echoing the proxy URL collapses
+        // like a status reply's, never reaching the renderer.
+        let reply = sanitize_start_reply(json!({
+            "error": "failed http://192.168.1.20:9000/secret-token",
+            "errorCode": "CAST_LOAD_FAILED",
+        }));
+        assert_eq!(reply["error"], "Cast playback failed");
+        assert!(reply.get("castId").is_none());
     }
 
     #[test]
