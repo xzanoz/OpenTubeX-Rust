@@ -650,7 +650,7 @@ jobs:
           badging="$("$aapt2" dump badging "$apk")"
           echo "$badging" | head -5
           grep -F "package: name='org.opentubex.app.dev'" <<<"$badging"
-          grep -F "sdkVersion:'26'" <<<"$badging"
+          grep -F "minSdkVersion:'26'" <<<"$badging"
           "$aapt2" dump xmltree "$apk" --file AndroidManifest.xml \
             | grep -F '"opentubex"'
           ls -lh "$apk" "$aab"
