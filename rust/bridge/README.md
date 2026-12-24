@@ -587,7 +587,13 @@ Run-all disables every other button while it runs, refuses to
 start while a manually started check is still running, and a
 step timeout aborts the remaining steps as FAIL instead of racing
 them against the still-running check; rerun it from the top once
-that check settles.
+that check settles. Starting run-all first resets every automated
+check (items 6 and 7 included, so run them again after it) to
+not-run and clears the dist/player/sabr stamps, so passes earned
+before a dist rebuild or an earlier aborted run cannot combine
+with fresh ones into an `automated-observed` verdict no single
+run earned; load problems observed since page load are kept, so
+a rerun cannot forget them either.
 
 1. **Check phone viewport + overflow.** Reports inner size, pixel
    ratio, touch points, `navigator.language(s)`, and whether the page

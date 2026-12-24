@@ -284,7 +284,9 @@ test('secret-shaped text and hash queries never reach the report', () => {
     '#/external-home?platform=rumble&access_token=planted-r'
   Object.assign(scene, {
     cards: 3, heading: 'Results password is planted-pw client_id=planted-cid password=planted-u',
-    alert: 'failed token=planted-s Authorization: Bearer planted-t'
+    alert: 'failed token=planted-s Authorization: Bearer planted-t ' +
+      'Authorization: Basic planted-basic api key: planted-key ' +
+      'token: is planted-tok secret key is planted-secret'
   })
   tick()
   const manual = report.steps.at(-1)

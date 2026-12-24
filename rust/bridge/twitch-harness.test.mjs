@@ -101,13 +101,25 @@ test('empty nodes and GraphQL errors are not a clean page', async () => {
   assert.deepEqual([result.ok, result.items, result.nextCursor], [false, 0, null])
 
   const errored = mockFetch(page(true, ['x']), undefined, {
-    errors: [{ message: 'integrity check failed token=planted-value' }]
+    errors: [{ message: 'integrity check failed token=planted-value ' +
+      'password is planted-pw client_id=planted-cid ' +
+      'Authorization: Basic planted-basic api key: planted-key ' +
+      'token: is planted-tok secret key is planted-secret' }]
   })
   const failed = await checkChannelLoadMore(
     'somechannel', 'prev', errored.fetchImpl)
   assert.deepEqual([failed.ok, failed.nextCursor], [false, null])
   assert.match(failed.graphqlErrors[0], /integrity/)
-  assert.ok(!failed.graphqlErrors[0].includes('planted-value'))
+  assert.ok(!failed.graphqlErrors[0].includes('planted'),
+    failed.graphqlErrors[0])
+
+  // A malformed errors field beside a clean page still vetoes.
+  const malformed = mockFetch(page(true, ['x']), undefined, {
+    errors: 'integrity check failed'
+  })
+  const vetoed = await checkChannelLoadMore(
+    'somechannel', 'prev', malformed.fetchImpl)
+  assert.deepEqual([vetoed.ok, vetoed.nextCursor], [false, null])
 
   // A clean page for a different user is not this channel's proof.
   const wrongUser = async () => Response.json({ data: { user: {
@@ -126,6 +138,16 @@ test('verdict requires the channel route; bad arguments exit 2 offline', () => {
   ]
   // Home lists alone never pass: the channel route was skipped.
   assert.equal(harnessOk(home), false)
+  // A channel answer alone never passes either: the home lists
+  // are part of the verdict, not optional decoration.
+  assert.equal(harnessOk([{
+    name: 'channel:somechannel', httpStatus: 200, items: 0,
+    found: true, graphqlErrors: []
+  }]), false)
+  assert.equal(harnessOk([home[0], {
+    name: 'channel:somechannel', httpStatus: 200, items: 0,
+    found: true, graphqlErrors: []
+  }]), false)
   assert.equal(harnessOk([...home, {
     name: 'channel:somechannel', httpStatus: 200, items: 0,
     found: true, graphqlErrors: []

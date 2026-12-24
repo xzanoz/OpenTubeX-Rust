@@ -72,7 +72,7 @@
 //! ureq-backed implementation belongs in `http.rs` next to
 //! `UreqTransport` (coordinator wiring).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -760,6 +760,15 @@ impl SabrSession {
         {
             self.playback_cookie = Some(cookie.clone());
         }
+        // Membership and byte totals are tracked once, not rescanned
+        // per event: at the entry cap, linear scans would make one
+        // small response cost entries-squared comparisons.
+        let mut stored_bytes: usize = self
+            .contexts
+            .values()
+            .map(Vec::len)
+            .fold(0usize, usize::saturating_add);
+        let mut active: HashSet<i32> = self.active_context_types.iter().copied().collect();
         for event in &response.context_events {
             match event {
                 SabrContextEvent::Update(update) => {
@@ -775,7 +784,6 @@ impl SabrSession {
                     // entries-times-cap bytes and clone them into
                     // every later request.
                     let known = self.contexts.get(&update.context_type);
-                    let stored_bytes: usize = self.contexts.values().map(Vec::len).sum();
                     let replaced_bytes = known.map_or(0, Vec::len);
                     if !(update.keep_existing && known.is_some())
                         && (known.is_some() || self.contexts.len() < MAX_UMP_METADATA_ENTRIES)
@@ -784,6 +792,9 @@ impl SabrSession {
                             .saturating_add(update.value.len())
                             <= MAX_UMP_METADATA_BYTES
                     {
+                        stored_bytes = stored_bytes
+                            .saturating_sub(replaced_bytes)
+                            .saturating_add(update.value.len());
                         self.contexts
                             .insert(update.context_type, update.value.clone());
                     }
@@ -791,7 +802,7 @@ impl SabrSession {
                     // retains the value, as in the source.
                     if update.send_by_default
                         && self.active_context_types.len() < MAX_UMP_METADATA_ENTRIES
-                        && !self.active_context_types.contains(&update.context_type)
+                        && active.insert(update.context_type)
                     {
                         self.active_context_types.push(update.context_type);
                     }
@@ -799,18 +810,22 @@ impl SabrSession {
                 SabrContextEvent::SendingPolicy(policy) => {
                     for context_type in &policy.start {
                         if self.active_context_types.len() < MAX_UMP_METADATA_ENTRIES
-                            && !self.active_context_types.contains(context_type)
+                            && active.insert(*context_type)
                         {
                             self.active_context_types.push(*context_type);
                         }
                     }
+                    let stop: HashSet<i32> = policy.stop.iter().copied().collect();
                     self.active_context_types
-                        .retain(|context_type| !policy.stop.contains(context_type));
+                        .retain(|context_type| !stop.contains(context_type));
+                    active.retain(|context_type| !stop.contains(context_type));
                     for context_type in &policy.discard {
                         // The source discards only the value; the
                         // type stays active, so a later update for
                         // it is sent without send_by_default.
-                        self.contexts.remove(context_type);
+                        if let Some(value) = self.contexts.remove(context_type) {
+                            stored_bytes = stored_bytes.saturating_sub(value.len());
+                        }
                     }
                 }
             }
@@ -820,10 +835,11 @@ impl SabrSession {
     /// `(contexts to send, types held back)` for the next request,
     /// `prepareSabrContexts` in the source.
     pub fn request_contexts(&self) -> (Vec<SabrContext>, Vec<i32>) {
+        let active: HashSet<i32> = self.active_context_types.iter().copied().collect();
         let mut send = Vec::new();
         let mut unsent = Vec::new();
         for (context_type, value) in &self.contexts {
-            if self.active_context_types.contains(context_type) {
+            if active.contains(context_type) {
                 send.push(SabrContext {
                     context_type: *context_type,
                     value: value.clone(),
@@ -1495,7 +1511,8 @@ impl SabrFormat {
     pub fn from_innertube(format: &Format, ranges: Option<&SabrFormatRanges>) -> Self {
         let ranges = ranges.filter(|ranges| ranges.itag == format.itag);
         Self {
-            format_id: FormatId::new(format.itag as i32),
+            // Saturate, never wrap: 2^32 + 251 must not alias itag 251.
+            format_id: FormatId::new(i32::try_from(format.itag).unwrap_or(i32::MAX)),
             mime_type: format.mime_type.clone(),
             bitrate: format.bitrate,
             width: format.width,
@@ -3490,6 +3507,31 @@ mod tests {
         session.apply(&update(2, 100));
         assert_eq!(session.contexts[&1].len(), 10);
         assert_eq!(session.contexts[&2].len(), 100);
+        // A discard earlier in the same response frees its bytes
+        // for an update later in that response.
+        session.apply(&ParsedResponse {
+            context_events: vec![
+                SabrContextEvent::SendingPolicy(SabrContextSendingPolicy {
+                    discard: vec![1],
+                    ..SabrContextSendingPolicy::default()
+                }),
+                SabrContextEvent::Update(SabrContextUpdate {
+                    context_type: 3,
+                    value: vec![1; MAX_UMP_METADATA_BYTES - 100],
+                    send_by_default: true,
+                    keep_existing: false,
+                }),
+            ],
+            ..ParsedResponse::default()
+        });
+        assert!(!session.contexts.contains_key(&1));
+        assert_eq!(session.contexts[&3].len(), MAX_UMP_METADATA_BYTES - 100);
+        let (send, unsent) = session.request_contexts();
+        assert_eq!(
+            send.iter().map(|c| c.context_type).collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert!(unsent.is_empty());
     }
 
     #[test]
@@ -3757,6 +3799,14 @@ mod tests {
         assert_eq!(sabr.index_range, None);
         assert_eq!(sabr.segment_duration_sec, Some(5.0));
         assert!(sabr.segments.is_empty());
+        // A server itag one 2^32 turn above a real one saturates
+        // instead of wrapping onto that format.
+        let mut wrapped = format.clone();
+        wrapped.itag = (1u64 << 32) + 251;
+        assert_eq!(
+            SabrFormat::from_innertube(&wrapped, None).format_id.itag,
+            i32::MAX
+        );
     }
 
     #[test]

@@ -97,3 +97,23 @@ test('no false pass: secure context, clean downgrade, dist stamp', () => {
     html.indexOf('gate.verdict ='),
   'verdict computed after clean downgrade')
 })
+
+test('run-all resets stale automated passes before it runs', () => {
+  // Passes from before a dist rebuild or an earlier aborted run
+  // must not combine with a fresh run-all (or a late settle
+  // overwriting a timeout FAIL) into automated-observed: run-all
+  // resets every automated check, extractor/bgutils included, and
+  // clears the stamps, before its first step. loadProblems is
+  // kept, so a rerun cannot forget a load problem since page load.
+  const reset = html.indexOf(
+    'for (const id of CHECK_IDS.filter(id => !MANUAL_IDS.includes(id)))')
+  assert.ok(reset > -1, 'run-all reset loop present')
+  assert.ok(reset < html.indexOf('for (const [buttonId, checkIds, timeoutMs] of steps)'),
+    'reset happens before the first run-all step')
+  assert.match(html, /gate\.checks\[id\] = \{ status: 'not-run' \}/)
+  assert.match(html, /gate\.dist = null/)
+  assert.ok(!html.includes('gate.loadProblems = []'),
+    'loadProblems never cleared')
+  // The reset must not touch manual items or flip passed.
+  assert.match(html, /Object\.defineProperty\(gate, 'passed', \{ value: false/)
+})

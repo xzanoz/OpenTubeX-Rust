@@ -26,7 +26,10 @@
 //! `{ protocol, castId }` (control adds `{ action, value }`)
 //! and answer the host's media-state or error shape. A
 //! session belongs to the window that started it, so another
-//! window's status/control/stop sees it as disconnected.
+//! window's status/control/stop sees it as disconnected, and
+//! destroying that window stops its sessions (the host's
+//! `stop_owner`, as `castIpc.js` does on `destroyed`) instead
+//! of leaving the protocol busy for every other window.
 //!
 //! Only shell windows may ask (`main` / `window-<n>`, checked
 //! like the `po_token` commands), so the isolated mint window
@@ -89,12 +92,16 @@ fn host() -> &'static Mutex<PresentationHost> {
 
 /// Shell windows a renderer command may come from, mirroring
 /// `renderer_window` in `attestation_command.rs`; the
-/// `po-token` mint window is not one.
+/// `po-token` mint window is not one. The numbered form must
+/// be canonical (no leading zeros), so `window-01` cannot
+/// alias `window-1`'s session owner below.
 fn renderer_window(label: &str) -> bool {
     label == "main"
-        || label
-            .strip_prefix("window-")
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        || label.strip_prefix("window-").is_some_and(|n| {
+            !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && (n == "0" || !n.starts_with('0'))
+        })
 }
 
 /// The picker's protocol id as a receiver kind. DLNA is refused
@@ -282,9 +289,11 @@ fn owner_id(label: &str) -> Option<u64> {
     if label == "main" {
         return Some(0);
     }
+    if !renderer_window(label) {
+        return None;
+    }
     label
         .strip_prefix("window-")
-        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|n| n.parse::<u64>().ok())
         .and_then(|n| n.checked_add(1))
 }
@@ -371,6 +380,57 @@ fn with_host<T>(call: impl FnOnce(&mut PresentationHost) -> T) -> Result<T, Stri
     Ok(call(&mut host))
 }
 
+/// Window labels already carrying the destroy hook below, so
+/// repeated starts from one window register it once. A label
+/// leaves the set when its window is destroyed, so a later
+/// window reusing the label is watched again.
+fn watched() -> &'static Mutex<Vec<String>> {
+    static WATCHED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    WATCHED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Claims the destroy hook for `label`: true only for the
+/// first claim until [`release_watch`] runs.
+fn claim_watch(label: &str) -> bool {
+    let Ok(mut watched) = watched().lock() else {
+        return false;
+    };
+    if watched.iter().any(|known| known == label) {
+        return false;
+    }
+    watched.push(label.to_string());
+    true
+}
+
+fn release_watch(label: &str) {
+    if let Ok(mut watched) = watched().lock() {
+        watched.retain(|known| known != label);
+    }
+}
+
+/// Stops `owner`'s sessions when its window is destroyed, as
+/// `castIpc.js` does on `destroyed`; without this the host
+/// keeps the protocol busy for every other window until the
+/// receiver itself closes. Registered before the start runs,
+/// so a window destroyed mid-start still stops the session
+/// the start goes on to create: the stop waits on the host
+/// lock the start holds, then finds it. The stop itself runs
+/// off the event thread, since it talks to the receiver.
+fn watch_window(window: &tauri::WebviewWindow, owner: u64) {
+    let label = window.label().to_string();
+    if !claim_watch(&label) {
+        return;
+    }
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            release_watch(&label);
+            std::thread::spawn(move || {
+                let _ = with_host(|host| host.stop_owner(owner));
+            });
+        }
+    });
+}
+
 /// Starts casting `media_url` to a receiver `remote_cast_discover`
 /// remembered for `protocol` (`google`/`fcast`). Answers
 /// `{castId, deviceName, status}`, or the host's
@@ -387,6 +447,7 @@ pub async fn remote_cast_start(
     let owner = owner_id(window.label()).ok_or_else(|| "unknown window".to_string())?;
     let kind = parse_session_protocol(&protocol)?;
     let request = start_request(device_id, media_url, title)?;
+    watch_window(&window, owner);
     tauri::async_runtime::spawn_blocking(move || {
         with_host(|host| host.start(owner, kind, &request, &mut |_| {}))
     })
@@ -475,9 +536,12 @@ mod tests {
     fn only_shell_windows_may_ask() {
         assert!(renderer_window("main"));
         assert!(renderer_window("window-2"));
+        assert!(renderer_window("window-0"));
         assert!(!renderer_window("po-token"));
         assert!(!renderer_window("window-"));
         assert!(!renderer_window("window-x"));
+        // A leading zero would alias another window's owner.
+        assert!(!renderer_window("window-01"));
         assert!(!renderer_window(""));
     }
 
@@ -653,8 +717,9 @@ mod tests {
         assert_eq!(owner_id("main"), Some(0));
         assert_eq!(owner_id("window-0"), Some(1));
         assert_eq!(owner_id("window-2"), Some(3));
-        // The mint window and junk labels own nothing.
-        for label in ["po-token", "window-", "window-x", ""] {
+        // The mint window and junk labels own nothing, and a
+        // leading zero does not alias `window-1`'s owner.
+        for label in ["po-token", "window-", "window-x", "window-01", ""] {
             assert_eq!(owner_id(label), None, "{label}");
         }
         // DLNA sessions keep their own commands, by name.
@@ -667,6 +732,22 @@ mod tests {
             CastKind::Chromecast
         );
         assert_eq!(parse_session_protocol("fcast").unwrap(), CastKind::Fcast);
+    }
+
+    #[test]
+    fn destroy_hook_is_claimed_once_per_window_label() {
+        // A label no other test claims, since the set is
+        // process-wide like the host.
+        let label = "window-987654";
+        assert!(claim_watch(label));
+        // Repeated starts from the same window do not stack
+        // another hook on it.
+        assert!(!claim_watch(label));
+        release_watch(label);
+        // After destruction the label can be reused by a new
+        // window, which must be watched again.
+        assert!(claim_watch(label));
+        release_watch(label);
     }
 
     #[test]

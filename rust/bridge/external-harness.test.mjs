@@ -90,7 +90,7 @@ test('run keeps the Rumble cookie across the redirect and never prints it', asyn
     if (url.includes('m=resolve')) {
       return Response.json({ result: { 'lbry://@Odysee': { claim_id: 'a'.repeat(40), value_type: 'channel', name: '@Odysee' } } })
     }
-    return Response.json({ result: { items: [{ claim_id: 'c'.repeat(40), name: 'one', value: { title: 'One' } }] } })
+    return Response.json({ result: { items: [{ claim_id: 'c'.repeat(40), signing_channel: { claim_id: 'a'.repeat(40) }, name: 'one', value: { title: 'One token=planted-title' } }] } })
   }
   const report = await run(parseArgs([]), fetchImpl)
   assert.equal(report.tier, 'fetch')
@@ -101,6 +101,7 @@ test('run keeps the Rumble cookie across the redirect and never prints it', asyn
   assert.equal(report.verdict.odysee.channelItems, 1)
   assert.ok(seen.some(call => call.cookie === 'session=secret-value'))
   assert.ok(!JSON.stringify(report).includes('secret-value'))
+  assert.ok(!JSON.stringify(report).includes('planted-title'))
   const rpc = seen.filter(call => call.body).map(call => JSON.parse(call.body).method)
   assert.deepEqual(rpc, ['resolve', 'claim_search'])
 })
@@ -120,9 +121,12 @@ test('challenge, stream claim, and RPC error never read as ok', async () => {
     }
     if (url.includes('lighthouse')) return Response.json([{}, { claimId: 'nope' }])
     if (url.includes('m=resolve')) {
-      // A stream claim is not the channel, however valid its id.
+      // A stream claim is not the channel, however valid its id,
+      // and a secret-shaped value_type is never echoed back.
       return Response.json({ result: { 'lbry://@Odysee': {
-        claim_id: 'a'.repeat(40), value_type: 'stream', name: 'some-video'
+        claim_id: 'a'.repeat(40),
+        value_type: 'stream token=planted-type',
+        name: 'some-video'
       } } })
     }
     throw new Error('channel page must not run without a channel claim')
@@ -135,6 +139,7 @@ test('challenge, stream claim, and RPC error never read as ok', async () => {
   assert.equal(report.verdict.odysee.searchOk, false)
   assert.equal(report.verdict.odysee.resolveOk, false)
   assert.equal(report.verdict.odysee.channelPageOk, null)
+  assert.ok(!JSON.stringify(report).includes('planted-type'))
   assert.ok(!seen.some(url => url.includes('claim_search')))
 
   // An RPC error vetoes even a valid channel claim riding along.
@@ -177,4 +182,34 @@ test('challenge, stream claim, and RPC error never read as ok', async () => {
   const third = await run(parseArgs([]), wrongChannel)
   assert.equal(third.verdict.odysee.resolveOk, false)
   assert.equal(third.verdict.odysee.channelPageOk, null)
+
+  // A channel page whose items are signed by another channel is
+  // not this channel's page, however valid their claim ids, and
+  // a secret-shaped value_type is dropped, never echoed.
+  const wrongOwner = async (url) => {
+    if (url.includes('rumble.com')) {
+      return new Response('', {
+        status: 403,
+        headers: { server: 'token=planted-server' }
+      })
+    }
+    if (url.includes('lighthouse')) {
+      return Response.json([{ claimId: 'b'.repeat(40) }])
+    }
+    if (url.includes('m=resolve')) {
+      return Response.json({ result: { 'lbry://@Odysee': {
+        claim_id: 'a'.repeat(40), value_type: 'channel', name: '@Odysee'
+      } } })
+    }
+    return Response.json({ result: { items: [{
+      claim_id: 'c'.repeat(40),
+      signing_channel: { claim_id: 'd'.repeat(40) },
+      value: { title: 'Other channel video' }
+    }] } })
+  }
+  const fourth = await run(parseArgs([]), wrongOwner)
+  assert.equal(fourth.verdict.odysee.resolveOk, true)
+  assert.equal(fourth.verdict.odysee.channelPageOk, false)
+  assert.equal(fourth.verdict.odysee.channelItems, 0)
+  assert.ok(!JSON.stringify(fourth).includes('planted-server'))
 })

@@ -1350,7 +1350,15 @@ document.getElementById('bgutils').addEventListener('click', async (event) => {
 // their setCheck/loadProblems writes. Extractor, bgutils,
 // load-external (never sent by this page, stays manual-pending),
 // the manual dist-app screenshot, and the manual external-route
-// mount stay outside it, as the page text says.
+// mount stay outside it, as the page text says. Starting run-all
+// first resets every automated check (extractor/bgutils included)
+// to not-run and clears the dist/player/sabr stamps: without that,
+// passes earned before a dist rebuild, a viewport change, or an
+// earlier aborted run would combine with this run's fresh passes
+// into an automated-observed verdict no single run earned, and a
+// late settle overwriting a timeout FAIL could complete that mix.
+// loadProblems is deliberately kept: a CSP violation or same-origin
+// 404 observed since page load must not be forgotten by a rerun.
 document.getElementById('run-all').addEventListener('click', async (event) => {
   const button = event.currentTarget
   const verdict = document.getElementById('run-all-verdict')
@@ -1378,6 +1386,17 @@ document.getElementById('run-all').addEventListener('click', async (event) => {
     ['player', ['player-error'], 15000]
   ]
   let timedOutButton = null
+  for (const id of CHECK_IDS.filter(id => !MANUAL_IDS.includes(id))) {
+    gate.checks[id] = { status: 'not-run' }
+    const el = document.getElementById(`check-${id}`)
+    el.textContent = 'not run'
+    el.className = 'todo'
+  }
+  gate.dist = null
+  gate.player = null
+  gate.sabr = null
+  delete gate.shakaLoaded
+  publishGate()
   for (const other of allButtons) other.disabled = true
   verdict.textContent = 'Running automated gate checks...'
   verdict.className = ''

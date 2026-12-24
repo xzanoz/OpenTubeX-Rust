@@ -95,8 +95,20 @@ function errorText (error) {
   return cause ? `${error.name} (${cause})` : String(error?.name ?? 'Error')
 }
 
+// Server free text kept for diagnosis (titles, header values)
+// is redacted first, as in the desktop console recorders:
+// Basic as well as Bearer, or the scheme word is eaten and the
+// credential behind it survives.
+const redact = (value) => String(value)
+  .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
+  .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
+  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
+    '$1$2[redacted]')
+const headerText = (value) =>
+  value == null ? null : redact(value).slice(0, 80)
+
 function shortTitle (value) {
-  const text = String(value ?? '').replace(/\s+/g, ' ').trim()
+  const text = redact(String(value ?? '')).replace(/\s+/g, ' ').trim()
   return text ? text.slice(0, 80) : null
 }
 
@@ -155,8 +167,8 @@ class RumbleSession {
           ok: false,
           status: response.status,
           browserCheck: isBrowserCheck(response.status, response.headers, ''),
-          cfMitigated: response.headers.get('cf-mitigated'),
-          server: response.headers.get('server'),
+          cfMitigated: headerText(response.headers.get('cf-mitigated')),
+          server: headerText(response.headers.get('server')),
           error: `body read failed: ${errorText(error)}`,
           hops: this.hops
         }
@@ -165,8 +177,8 @@ class RumbleSession {
         ok: response.ok,
         status: response.status,
         browserCheck: isBrowserCheck(response.status, response.headers, body),
-        cfMitigated: response.headers.get('cf-mitigated'),
-        server: response.headers.get('server'),
+        cfMitigated: headerText(response.headers.get('cf-mitigated')),
+        server: headerText(response.headers.get('server')),
         bytes: body.length,
         body,
         hops: this.hops
@@ -366,7 +378,13 @@ async function odyseeSteps (config, fetchImpl) {
       !claim.error
     claimId = isChannel && !rpcError(doc) ? claim.claim_id : null
     resolveStep.claimFound = Boolean(isChannel)
-    resolveStep.claimType = claim?.value_type ?? null
+    // value_type is server free text: only a claim-type-shaped
+    // word is diagnostic, anything else is dropped, not echoed.
+    resolveStep.claimType =
+      typeof claim?.value_type === 'string' &&
+      /^[a-z][a-z_-]{0,31}$/.test(claim.value_type)
+        ? claim.value_type
+        : null
     resolveStep.error = rpcError(doc) ??
       (claim?.error ? 'resolve error' : null)
     resolveStep.ok = status === 200 && resolveStep.claimFound &&
@@ -393,8 +411,12 @@ async function odyseeSteps (config, fetchImpl) {
       const items = doc?.result?.items
       pageStep.error = rpcError(doc)
       if (Array.isArray(items)) {
+        // Only this channel's own claims count (signing_channel,
+        // as odysee_author reads it): another channel's page
+        // riding in the answer is not this channel's proof.
         const valid = [...new Map(
-          items.filter(item => isClaimId(item?.claim_id))
+          items.filter(item => isClaimId(item?.claim_id) &&
+            item?.signing_channel?.claim_id === claimId)
             .map(item => [item.claim_id, item])).values()]
         pageStep.items = valid.length
         pageStep.firstTitle = shortTitle(

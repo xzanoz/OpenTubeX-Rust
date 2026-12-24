@@ -148,14 +148,18 @@ const edges = (node) =>
           (n.id ?? n.slug).trim() !== ''
       )
     : []
-// Server free text (GraphQL messages, a non-JSON body head) is
-// kept for diagnosis, but anything secret-shaped in it is
-// redacted first, as in the desktop console recorders.
+// Server free text (GraphQL messages, a non-JSON body head,
+// sample titles and names) is kept for diagnosis, but anything
+// secret-shaped in it is redacted first, as in the desktop
+// console recorders. Basic as well as Bearer: an authorization
+// pattern alone eats the scheme word and leaves the credential.
 const redact = (value) => String(value)
-  .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+  .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
   .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
-  .replace(/\b[\w-]*(token|password|authorization|cookie|secret|user_code|device_code|api_key|session|credential)(["' :=]+)[^\s"',}]+/gi,
+  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
     '$1$2[redacted]')
+const redactText = (value) =>
+  typeof value === 'string' ? redact(value) : value
 const present = (obj, keys) => keys.filter((k) => obj?.[k] != null && obj[k] !== '')
 
 function summarize(name, data) {
@@ -246,15 +250,25 @@ async function run(request, fetchImpl = fetch) {
       // Non-JSON answer (proxy block page, integrity wall): report the
       // status and a short plain-text head, never the whole body.
     }
+    const summary = doc
+      ? summarize(request.name, doc.data)
+      : { items: 0, nonJsonBodyHead: redact(text.slice(0, 200)) }
+    if (summary.sample) {
+      for (const key of Object.keys(summary.sample)) {
+        summary.sample[key] = redactText(summary.sample[key])
+      }
+    }
     return {
       name: request.name,
       client: request.client,
       httpStatus: response.status,
       ms: Date.now() - started,
-      graphqlErrors: (doc?.errors ?? []).map((e) => redact(e?.message ?? String(e))),
-      ...(doc
-        ? summarize(request.name, doc.data)
-        : { items: 0, nonJsonBodyHead: redact(text.slice(0, 200)) }),
+      // A malformed errors field is still an error, never a pass.
+      graphqlErrors: !doc?.errors
+        ? []
+        : (Array.isArray(doc.errors) ? doc.errors : [doc.errors])
+            .map((e) => redact(e?.message ?? String(e))),
+      ...summary,
       data: doc?.data ?? null
     }
   } catch (error) {
@@ -314,12 +328,15 @@ export async function checkChannelLoadMore (login, cursor, fetchImpl = fetch, cl
   }
 }
 
-// The CLI verdict: every request clean, and the channel plan
-// actually ran and found its channel. A home page whose first
-// stream carries no broadcaster login must not skip the channel
-// route and still pass on the home lists alone.
+// The CLI verdict: both home lists and the channel plan ran,
+// every request clean, and the channel was found. A home page
+// whose first stream carries no broadcaster login must not skip
+// the channel route and still pass on the home lists alone, and
+// a channel answer alone must not pass without the home lists.
 export function harnessOk (results) {
   return (
+    results.some((r) => r.name === 'home-streams') &&
+    results.some((r) => r.name === 'home-games') &&
     results.some((r) => r.name.startsWith('channel:')) &&
     results.every(
       (r) =>

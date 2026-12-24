@@ -255,7 +255,9 @@ fn parse_format(format: Option<&Value>, format_id: Option<&Value>) -> Option<For
         let itag = format.get("itag").and_then(Value::as_i64)?;
         let last_modified = match format.get("lastModified") {
             Some(Value::String(text)) => text.parse().ok()?,
-            Some(value) => value.as_u64().unwrap_or_default(),
+            // A float/negative number is not the unset 0: aliasing
+            // it there could match a header that omits the field.
+            Some(value) => value.as_u64()?,
             None => 0,
         };
         let xtags = format
@@ -1318,6 +1320,14 @@ mod tests {
         let segment = host().segment_request(&request).unwrap();
         assert_eq!(segment.player_time_ms, 0);
         assert_eq!(segment.sticky_resolution, None);
+
+        // A numeric lastModified that is not a u64 is refused, not
+        // aliased to the unset 0 a live header omits.
+        for last_modified in [json!(-1), json!(1.5)] {
+            let mut odd = bridge_request();
+            odd["format"]["lastModified"] = last_modified;
+            assert!(UmpHostRequest::from_bridge_json(&odd).is_err());
+        }
 
         // A hand-built request with an off-allowlist URL cannot
         // start a session through segment_request either.

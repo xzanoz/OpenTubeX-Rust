@@ -3950,6 +3950,13 @@ const PO_MAX_INTERPRETER_CHARS = 4 * 1024 * 1024
 const PO_MAX_PROGRAM_CHARS = 1024 * 1024
 const PO_MAX_INTEGRITY_TOKEN_CHARS = 64 * 1024
 const PO_MAX_TOKEN_CHARS = 16 * 1024
+// Response-body budgets, enforced while reading (see poRequest),
+// not after an unbounded json()/text() has already taken the
+// whole answer into memory: att/get matches the net producer's
+// cap, and GenerateIT only carries the integrity token above
+// plus two numbers, so half a mebibyte is generous headroom.
+const PO_MAX_ATT_GET_BYTES = 1024 * 1024
+const PO_MAX_GENERATE_IT_BYTES = 512 * 1024
 // BotGuard returns a longer token when it does not trust the
 // attestation: YouTube serves such a session about a minute of
 // media, then withholds the rest pending attestation (SABR status
@@ -3972,7 +3979,17 @@ const isPoToken = token => typeof token === 'string' &&
   token.length <= PO_MAX_TOKEN_CHARS &&
   /^[A-Za-z0-9_-]+={0,2}$/.test(token)
 
-async function poRequest(deadline, url, init, read) {
+// One mint request, answered as { ok, status, text } with the
+// body capped at maxBytes while it is read: a hostile or broken
+// endpoint (the interpreter URL names any https host) must not
+// stream an unbounded answer into the mint window inside the
+// request timeout, only for a length check to refuse it after
+// the fact. An error answer's body is never read at all; the
+// caller reports the status only.
+async function poRequest(deadline, url, init, maxBytes) {
+  if (Date.now() >= deadline) {
+    throw new Error(`BotGuard request to ${new URL(url).host} timed out`)
+  }
   const controller = new AbortController()
   let timer
   const timeout = new Promise((_resolve, reject) => {
@@ -3981,6 +3998,52 @@ async function poRequest(deadline, url, init, read) {
       reject(new Error(`BotGuard request to ${new URL(url).host} timed out`))
     }, Math.max(0, Math.min(PO_REQUEST_TIMEOUT_MS, deadline - Date.now())))
   })
+  const read = async response => {
+    if (!response.ok) {
+      try { await response.body?.cancel() } catch { /* already gone */ }
+      return { ok: false, status: response.status, text: '' }
+    }
+    const declared = Number(response.headers?.get?.('content-length'))
+    const reader = response.body?.getReader?.()
+    if (!reader) {
+      // No stream to cap (older WebView, test doubles): the
+      // answer is already whole, so the cap can only refuse it.
+      const text = typeof response.text === 'function'
+        ? await response.text()
+        : JSON.stringify(await response.json())
+      if (new TextEncoder().encode(text).length > maxBytes) {
+        throw new Error('BotGuard response exceeds the size limit')
+      }
+      return { ok: true, status: response.status, text }
+    }
+    if (declared > maxBytes) {
+      try { await reader.cancel() } catch { /* already gone */ }
+      throw new Error('BotGuard response exceeds the size limit')
+    }
+    const chunks = []
+    let total = 0
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.length
+      if (total > maxBytes) {
+        try { await reader.cancel() } catch { /* already gone */ }
+        controller.abort()
+        throw new Error('BotGuard response exceeds the size limit')
+      }
+      chunks.push(value)
+    }
+    const bytes = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset)
+      offset += chunk.length
+    }
+    return {
+      ok: true, status: response.status,
+      text: new TextDecoder().decode(bytes)
+    }
+  }
   try {
     // Anonymous and redirect-free, whatever the caller passed: a
     // followed 307/308 would re-send the att/get eacrToken (or the
@@ -4045,7 +4108,7 @@ function isLocalBgutilsUrl(key, url) {
  * @param {object} options.ytConfig watch page yt config (BotGuard reads EVENT_ID)
  * @returns {Promise<string>} the PO token; later tokens via mintFromAttestation()
  */
-async function mintPoTokenInner(options = {}) {
+async function mintPoTokenInner(options = {}, deadline) {
   const { videoId, context, initialAttestationData, ytConfig } = options ?? {}
   const poInvalid = message => invalidArgument(message, 'po-token/invalid-argument')
   requirePoVideoId(videoId)
@@ -4089,7 +4152,6 @@ async function mintPoTokenInner(options = {}) {
     throw bridgeFail('po-token/library-invalid',
       'bgutils-js modules are missing BotGuardClient, buildURL/GOOG_API_KEY or WebPoMinter')
   }
-  const deadline = Date.now() + PO_RUN_BUDGET_MS
   const requestKey = 'O43z0dpjhgX20SCx4KAo'
 
   let challengeData = initialAttestationData.R
@@ -4122,7 +4184,7 @@ async function mintPoTokenInner(options = {}) {
       ? context.client.visitorData
       : null
     try {
-      challengeData = await poRequest(deadline,
+      const answer = await poRequest(deadline,
         'https://www.youtube.com/youtubei/v1/att/get?prettyPrint=false&alt=json',
         {
           method: 'POST',
@@ -4134,13 +4196,11 @@ async function mintPoTokenInner(options = {}) {
             'X-Youtube-Client-Name': '1'
           },
           body: JSON.stringify({ engagementType: 'ENGAGEMENT_TYPE_UNBOUND', eacrToken: initialAttestationData.T, context })
-        },
-        async response => {
-          // Status only: the URL and body can echo session tokens and
-          // must never ride an error back to the host or a log.
-          if (!response.ok) throw new Error(`att/get failed with status ${response.status}`)
-          return response.json()
-        })
+        }, PO_MAX_ATT_GET_BYTES)
+      // Status only: the URL and body can echo session tokens and
+      // must never ride an error back to the host or a log.
+      if (!answer.ok) throw new Error(`att/get failed with status ${answer.status}`)
+      challengeData = JSON.parse(answer.text)
     } catch (error) {
       throw bridgeFail('po-token/challenge-failed', 'Failed to get BotGuard challenge', error)
     }
@@ -4182,12 +4242,14 @@ async function mintPoTokenInner(options = {}) {
 
   let interpreterJavascript
   try {
-    interpreterJavascript = await poRequest(deadline, interpreterUrl, {}, async response => {
-      // An error page is not interpreter code; evaluating it
-      // would only fail later and less honestly.
-      if (!response.ok) throw new Error(`interpreter failed with status ${response.status}`)
-      return response.text()
-    })
+    const answer = await poRequest(
+      deadline, interpreterUrl, {}, PO_MAX_INTERPRETER_CHARS)
+    // An error page is not interpreter code; evaluating it
+    // would only fail later and less honestly.
+    if (!answer.ok) {
+      throw new Error(`interpreter failed with status ${answer.status}`)
+    }
+    interpreterJavascript = answer.text
   } catch (error) {
     throw bridgeFail('po-token/challenge-failed', 'Could not load BotGuard interpreter', error)
   }
@@ -4208,9 +4270,13 @@ async function mintPoTokenInner(options = {}) {
     globalObject: window[challengeData.bgChallenge.globalName] ? window : globalThis
   })
   const webPoSignalOutput = []
-  const botGuardResponse = await botGuard.snapshot({ webPoSignalOutput }, 10_000)
+  // The snapshot shares the run budget instead of adding its own
+  // 10s past it: three attested attempts under one deadline must
+  // still settle inside the shell host's 30s poll.
+  const botGuardResponse = await botGuard.snapshot({ webPoSignalOutput },
+    Math.max(1, Math.min(10_000, deadline - Date.now())))
 
-  const response = await poRequest(deadline, buildURL('GenerateIT', true), {
+  const answer = await poRequest(deadline, buildURL('GenerateIT', true), {
     method: 'POST',
     credentials: 'omit',
     headers: {
@@ -4219,10 +4285,9 @@ async function mintPoTokenInner(options = {}) {
       'x-user-agent': 'grpc-web-javascript/0.1'
     },
     body: JSON.stringify([requestKey, botGuardResponse])
-  }, async r => {
-    if (!r.ok) throw new Error(`GenerateIT failed with status ${r.status}`)
-    return r.json()
-  })
+  }, PO_MAX_GENERATE_IT_BYTES)
+  if (!answer.ok) throw new Error(`GenerateIT failed with status ${answer.status}`)
+  const response = JSON.parse(answer.text)
   if (typeof response?.[0] !== 'string' || !response[0] ||
       response[0].length > PO_MAX_INTEGRITY_TOKEN_CHARS) {
     throw bridgeFail('po-token/mint-failed', 'Could not get integrity token')
@@ -4267,15 +4332,26 @@ async function mintPoTokenInner(options = {}) {
  * token retries a fresh BotGuard run, up to PO_MAX_ATTEST_ATTEMPTS
  * in total, as the Electron host does; a failed retry keeps the
  * long token, which still serves about a minute pending
- * attestation, rather than failing playback outright.
+ * attestation, rather than failing playback outright. All
+ * attempts share one PO_RUN_BUDGET_MS deadline: a fresh budget
+ * per attempt let three slow runs stack to 75s, past the shell
+ * host's 30s result poll, which then discarded the window and
+ * retried on the other origin instead of ever seeing the token.
+ * A discard during a retry is the one failure that does not
+ * keep the long token: it attests the route just discarded.
  */
 export async function mintPoToken(options = {}) {
+  const deadline = Date.now() + PO_RUN_BUDGET_MS
   let token
   for (let attempt = 1; attempt <= PO_MAX_ATTEST_ATTEMPTS; attempt++) {
+    if (token && Date.now() >= deadline) return token
     try {
-      token = await mintPoTokenInner(options)
+      token = await mintPoTokenInner(options, deadline)
     } catch (error) {
-      if (token) return token
+      if (token &&
+          !String(error?.message).includes('discarded during minting')) {
+        return token
+      }
       if (error instanceof BridgeError) throw error
       throw bridgeFail('po-token/mint-failed', 'PO-token minting failed', error)
     }
@@ -4288,8 +4364,11 @@ export async function mintPoToken(options = {}) {
 export async function mintFromAttestation(videoId) {
   requirePoVideoId(videoId)
   if (!poMinter) return null
+  const discardSeq = poDiscardSeq
   try {
     const token = await poMinter.mintAsWebsafeString(videoId)
+    // Discarded while minting: the token attests the old route.
+    if (discardSeq !== poDiscardSeq) return null
     if (!isPoToken(token)) {
       throw bridgeFail('po-token/mint-failed', 'Minting from attestation returned no token')
     }

@@ -64,12 +64,12 @@
 
   // Same belt and braces as the Twitch account recorder: a kept
   // error or alert line must not smuggle a credential into the
-  // evidence. Bearer first, so the authorization pattern cannot
-  // eat the word Bearer as its value and leave the token behind.
+  // evidence. Bearer/Basic first, so the authorization pattern
+  // cannot eat the scheme word and leave the credential behind.
   const redact = value => value == null ? null : value
-    .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
     .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
-    .replace(/\b[\w-]*(token|password|authorization|cookie|secret|user_code|device_code|api_key|client[-_]?id|session|credential)(["' :=]+(?:is|was)\s+|["' :=]+)[^\s"',}]+/gi,
+    .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
       '$1$2[redacted]')
   // Recorded hash is the path only; the full hash stays internal
   // for step matching, where the platform query matters.

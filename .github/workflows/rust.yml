@@ -362,7 +362,13 @@ jobs:
         timeout-minutes: 30
         # Signing secrets live only in this step's environment,
         # not in GITHUB_ENV where every later step (verify,
-        # upload) would inherit them. Apple secrets go only to
+        # upload) would inherit them, and never on pull_request:
+        # a same-repository PR branch does receive repository
+        # secrets (only fork PRs are denied them), and this step
+        # executes that branch's build scripts and bundler config,
+        # so PR bundles stay unsigned and updater artifacts are
+        # skipped there; push and manual runs sign as before.
+        # Apple secrets go only to
         # the macOS leg, the one leg that can use them; the env
         # expressions yield an empty value off macOS instead of
         # placing the secret in that leg at all. The updater key
@@ -371,16 +377,16 @@ jobs:
         # of the script: the bundler treats a set-but-empty
         # APPLE_CERTIFICATE as a certificate to import.
         env:
-          APPLE_CERTIFICATE: ${{ matrix.os == 'macos-latest' && secrets.APPLE_CERTIFICATE || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ matrix.os == 'macos-latest' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
-          APPLE_SIGNING_IDENTITY: ${{ matrix.os == 'macos-latest' && secrets.APPLE_SIGNING_IDENTITY || '' }}
-          APPLE_ID: ${{ matrix.os == 'macos-latest' && secrets.APPLE_ID || '' }}
-          APPLE_PASSWORD: ${{ matrix.os == 'macos-latest' && secrets.APPLE_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ matrix.os == 'macos-latest' && secrets.APPLE_TEAM_ID || '' }}
-          APPLE_API_KEY: ${{ matrix.os == 'macos-latest' && secrets.APPLE_API_KEY || '' }}
-          APPLE_API_ISSUER: ${{ matrix.os == 'macos-latest' && secrets.APPLE_API_ISSUER || '' }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ github.event_name != 'pull_request' && matrix.os == 'macos-latest' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ github.event_name != 'pull_request' && matrix.os == 'macos-latest' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ github.event_name != 'pull_request' && matrix.os == 'macos-latest' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ github.event_name != 'pull_request' && matrix.os == 'macos-latest' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ github.event_name != 'pull_request' && matrix.os == 'macos-latest' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ github.event_name != 'pull_request' && matrix.os == 'macos-latest' && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_API_KEY: ${{ github.event_name != 'pull_request' && matrix.os == 'macos-latest' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_ISSUER: ${{ github.event_name != 'pull_request' && matrix.os == 'macos-latest' && secrets.APPLE_API_ISSUER || '' }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name != 'pull_request' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         run: |
           for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD \
               APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD \
@@ -1371,7 +1377,7 @@ jobs:
           check ios "$IOS_RESULT"
           check tvos "$TVOS_RESULT"
           echo "macOS shell leg and ios share one FIFO queue per ref (queue: max, cancel-in-progress: false), so on push and manual runs a pending macOS/iOS job is not replaced or cancelled by a newer run; a superseded pull-request run is cancelled whole by workflow concurrency by design. Evidence artifacts, only when their jobs above succeeded: opentubex-shell-Linux, opentubex-shell-Windows, opentubex-shell-macOS, opentubex-shell-android-debug, opentubex-shell-ios-simulator (7 days each), opentubex-gen-apple-generated (14 days); a skipped iOS job on a pull request uploaded neither iOS artifact. A pending or cancelled macOS/iOS job produced no evidence and is not a pass, and an artifact alone is not an install; the Android emulator and iOS simulator steps in their jobs are the install evidence, and neither is a device run." >> "$GITHUB_STEP_SUMMARY"
-          echo "Desktop shell not covered by a green run: the macOS leg builds on macos-latest (Apple silicon), so it is an arm64 .app/.dmg only, with no Intel or universal build, and signing/notarization happen only when the Apple secrets are set; no leg installs or launches the app." >> "$GITHUB_STEP_SUMMARY"
+          echo "Desktop shell not covered by a green run: the macOS leg builds on macos-latest (Apple silicon), so it is an arm64 .app/.dmg only, with no Intel or universal build, and signing/notarization happen only on push/manual runs when the Apple secrets are set (pull-request bundles are unsigned by design); no leg installs or launches the app." >> "$GITHUB_STEP_SUMMARY"
           if [ "$EVENT_NAME" = "pull_request" ]; then
             echo "Mobile covered by a green pull-request run: the x86_64 Android debug APK installed, launched, and took an opentubex:// intent on an API 35 emulator. iOS did not run on this pull request, so a green run here is not iOS install or launch evidence; that comes only from a green push or manual run. Mobile not covered: arm64 Android install on a device, other ABIs, signed release or Play upload; iOS device build, signing, IPA, TestFlight/App Store, or x86_64 simulator build; tvOS is not built by Tauri at all (the tvos job is a check only, the native Swift app in tvos/ is the only tvOS build, and its tvos.yml simulator tests are gated to upstream or manual dispatch, so this fork's pushes do not run them)." >> "$GITHUB_STEP_SUMMARY"
           else

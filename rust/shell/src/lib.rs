@@ -31,6 +31,7 @@ mod bilibili_proxy;
 mod cast_discovery;
 mod invidious_route;
 pub mod native_media;
+pub mod pairing;
 pub mod parity_audit;
 mod po_token;
 mod rss_refresh;

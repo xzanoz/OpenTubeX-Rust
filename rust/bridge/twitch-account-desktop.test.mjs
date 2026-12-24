@@ -79,15 +79,21 @@ test('shell redactor strips token-shaped app output', () => {
   const pattern = shell.match(/^redact='(.*)'$/m)[1]
     .replaceAll(`'"'"'`, `'`)
   const input = 'oauth:abc123 token=sekret "access_token": "sekret2" ' +
-    'Authorization: Bearer abc.def ACCESS_TOKEN=sekret3 ' +
+    'Authorization: Bearer abc.def Authorization: Basic dXNlcjpwYXNz ' +
+    'ACCESS_TOKEN=sekret3 ' +
     'password=hunter2 secret=sekret4 cookie=sekret5 session=sekret6 ' +
-    'password is hunter2 client_id=sekret8 device_code=ABCD-EFGH api_key=sekret7 twitch chat error'
+    'password is hunter2 password is: hunter3 token: is sekret9 ' +
+    'secret key is sekret10 private key: sekret11 client id: sekret12 ' +
+    'client_id=sekret8 device_code=ABCD-EFGH device code: WXYZ-1234 ' +
+    'api_key=sekret7 api key: sekret13 twitch chat error'
   const run = spawnSync('sed', ['-E', pattern],
     { input, encoding: 'utf8' })
   assert.equal(run.status, 0, run.stderr)
   for (const secret of [
-    'abc123', 'sekret', 'sekret2', 'abc.def', 'sekret3', 'hunter2',
-    'sekret4', 'sekret5', 'sekret6', 'ABCD-EFGH', 'sekret7', 'sekret8'
+    'abc123', 'sekret', 'sekret2', 'abc.def', 'dXNlcjpwYXNz', 'sekret3',
+    'hunter2', 'hunter3', 'sekret9', 'sekret10', 'sekret11', 'sekret12',
+    'sekret4', 'sekret5', 'sekret6', 'ABCD-EFGH', 'WXYZ-1234',
+    'sekret7', 'sekret13', 'sekret8'
   ]) {
     assert.ok(!run.stdout.includes(secret), `${secret} survived redaction`)
   }
@@ -230,7 +236,7 @@ test('recorder tracks sign-in/chat/redeem/follow state, no secrets', () => {
   tick()
 
   // An error line carrying credentials is redacted, not kept raw.
-  scene.chatError = 'failed Authorization: Bearer abc.def token=xyz password is hunter2 client_id=sekret8'
+  scene.chatError = 'failed Authorization: Bearer abc.def Authorization: Basic dXNlcjpwYXNz token=xyz password is hunter2 client_id=sekret8 api key: sekret13 token: is sekret9'
   tick()
 
   const done = report.finish()
@@ -247,6 +253,9 @@ test('recorder tracks sign-in/chat/redeem/follow state, no secrets', () => {
   assert.ok(!states.at(-1).chatError.includes('xyz'))
   assert.ok(!states.at(-1).chatError.includes('hunter2'))
   assert.ok(!states.at(-1).chatError.includes('sekret8'))
+  assert.ok(!states.at(-1).chatError.includes('dXNlcjpwYXNz'))
+  assert.ok(!states.at(-1).chatError.includes('sekret13'))
+  assert.ok(!states.at(-1).chatError.includes('sekret9'))
   const json = JSON.stringify(done)
   for (const secret of [
     'SecretName', 'ABCD-EFGH', 'secret chat text', '12345', 'someone'

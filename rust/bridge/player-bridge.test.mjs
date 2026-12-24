@@ -3063,6 +3063,124 @@ test('po-token: long untrusted token retries BotGuard, minter not kept', async (
   }
 })
 
+// Mint answers are capped while streaming, not after an unbounded
+// text()/json() has taken them whole; the attested retries share
+// one run budget instead of stacking a fresh one per attempt; and
+// a discard during a retry does not hand back the earlier long
+// token, which attests the discarded route.
+test('po-token: capped answers, one retry budget, discard wins', async () => {
+  const longToken = 'a'.repeat(121)
+  const bgutilsUrls = mockBgutilsUrls({
+    botguard: `
+      export const BotGuardClient = {
+        async create() {
+          globalThis.__poAttempts = (globalThis.__poAttempts ?? 0) + 1
+          return { async snapshot() {
+            globalThis.__poSnapshotHook?.(globalThis.__poAttempts)
+            await globalThis.__poSnapshotGate
+            return 'botguard-response'
+          } }
+        }
+      }`,
+    utils: `
+      export const GOOG_API_KEY = 'mock-key'
+      export const buildURL = () => 'https://example.invalid/GenerateIT'`,
+    webpo: `
+      export const WebPoMinter = {
+        async create() {
+          return { mintAsWebsafeString: async () => {
+            globalThis.__poMintHook?.()
+            return 'a'.repeat(121)
+          } }
+        }
+      }`
+  })
+  const base = {
+    bgutilsUrls, videoId: 'vid1',
+    context: { client: { visitorData: 'visitor-1', clientVersion: 'mock' } },
+    ytConfig: {},
+    initialAttestationData: { R: { bgChallenge: {
+      program: 'p', globalName: 'MockBgVm',
+      interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
+        'https://example.invalid/interpreter.js' }
+    } } }
+  }
+  const realFetch = globalThis.fetch
+  const realNow = Date.now
+  globalThis.window = {}
+  try {
+    // Interpreter stream past the 4 MiB cap: cancelled mid-read,
+    // coded challenge-failed, GenerateIT never reached.
+    let cancelled = false
+    let fetches = 0
+    globalThis.fetch = async () => {
+      fetches++
+      let chunks = 0
+      return {
+        ok: true, status: 200,
+        headers: { get: () => null },
+        body: {
+          cancel: async () => { cancelled = true },
+          getReader: () => ({
+            cancel: async () => { cancelled = true },
+            read: async () => chunks++ < 5
+              ? { done: false, value: new Uint8Array(1024 * 1024) }
+              : { done: true }
+          })
+        }
+      }
+    }
+    await rejectsWithCode(mintPoToken(base), 'po-token/challenge-failed')
+    assert.equal(fetches, 1)
+    assert.equal(cancelled, true)
+
+    globalThis.fetch = async url => url.includes('interpreter')
+      ? { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
+      : { ok: true, status: 200, json: async () => ['integrity-token', 3700, 100] }
+
+    // First attempt long but slow: the shared budget is spent, so
+    // no second BotGuard run starts and the long token is kept.
+    let offset = 0
+    Date.now = () => realNow() + offset
+    globalThis.__poAttempts = 0
+    globalThis.__poMintHook = () => { offset = 30_000 }
+    assert.equal(await mintPoToken(base), longToken)
+    assert.equal(globalThis.__poAttempts, 1)
+    Date.now = realNow
+    delete globalThis.__poMintHook
+    discardAttestation()
+
+    // Discard during the retry: the earlier long token attests
+    // the discarded route and must not be handed back.
+    globalThis.__poAttempts = 0
+    let release
+    let entered
+    const gate = new Promise(resolve => { release = resolve })
+    const secondEntered = new Promise(resolve => { entered = resolve })
+    globalThis.__poSnapshotHook = attempt => {
+      if (attempt === 2) {
+        globalThis.__poSnapshotGate = gate
+        entered()
+      }
+    }
+    const minting = mintPoToken(base)
+    await secondEntered
+    discardAttestation()
+    release()
+    await rejectsWithCode(minting, 'po-token/mint-failed')
+    assert.equal(await mintFromAttestation('vid1'), null)
+  } finally {
+    Date.now = realNow
+    globalThis.fetch = realFetch
+    delete globalThis.window
+    delete globalThis.__poAttempts
+    delete globalThis.__poSnapshotHook
+    delete globalThis.__poSnapshotGate
+    delete globalThis.__poMintHook
+    discardAttestation()
+  }
+})
+
 // youtubei-harness.mjs --json is the structured mode a Rust consumer
 // parses: one line, versioned, with a derived verdict. Exercised here
 // against a mock library in the pinned dist layout (no network, no

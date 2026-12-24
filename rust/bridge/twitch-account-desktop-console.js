@@ -47,12 +47,12 @@
 
   // Belt and braces for the few free-text fields kept below: an
   // error line must not smuggle a credential into the evidence.
-  // Bearer first: otherwise the authorization pattern eats the
-  // word Bearer as its value and leaves the token behind.
+  // Bearer/Basic first: otherwise the authorization pattern eats
+  // the scheme word and leaves the credential behind.
   const redact = value => value == null ? null : value
-    .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
     .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
-    .replace(/\b[\w-]*(token|password|authorization|cookie|secret|user_code|device_code|api_key|client[-_]?id|session|credential)(["' :=]+(?:is|was)\s+|["' :=]+)[^\s"',}]+/gi,
+    .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
       '$1$2[redacted]')
   const text = selector =>
     redact(document.querySelector(selector)?.textContent.trim() || null)
