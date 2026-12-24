@@ -1776,6 +1776,13 @@ fn parse_ump_response_inner(
                             // before any media is buffered for it.
                             // A negative start or duration is the
                             // same class: no timeline can place it.
+                            // An absent header id is too: it is
+                            // not id 0, because the bridge keys
+                            // the extracted segment by a null id
+                            // no MEDIA frame can name, so id-0
+                            // chunks completing it here would
+                            // report a segment extraction there
+                            // never finds.
                             // Recorded, not returned, like a
                             // SABR_ERROR: failing the parse here
                             // swallowed a reload, live head, refused
@@ -1786,14 +1793,16 @@ fn parse_ump_response_inner(
                             // (first match wins, as in the source)
                             // so its media is counted, never copied
                             // or delivered.
-                            if candidate.sequence_number < 0
+                            if candidate.header_id.is_none()
+                                || candidate.sequence_number < 0
                                 || !(0..=MAX_SAFE_INTEGER).contains(&candidate.start_ms)
                                 || candidate
                                     .duration_ms
                                     .is_some_and(|ms| !(0..=MAX_SAFE_INTEGER).contains(&ms))
                             {
                                 parsed.segment_error = Some(Error::Protocol(
-                                    "segment sequence, start or duration is out of range".into(),
+                                    "segment header id, sequence, start or duration is out of range"
+                                        .into(),
                                 ));
                             } else {
                                 match candidate.segment_length_bytes {
@@ -1809,7 +1818,9 @@ fn parse_ump_response_inner(
                                 }
                             }
                             if parsed.segment_error.is_none()
-                                && stray_media_ids.contains(&u64::from(candidate.header_id))
+                                && candidate.header_id.is_some_and(|header_id| {
+                                    stray_media_ids.contains(&u64::from(header_id))
+                                })
                             {
                                 parsed.segment_error = Some(Error::Protocol(
                                     "media arrived before its MEDIA_HEADER".into(),
@@ -1878,7 +1889,7 @@ fn parse_ump_response_inner(
                 // they carry.
                 let contributes = match &header {
                     Some(selected) => read_ump_varint(payload).is_some_and(|(header_id, used)| {
-                        header_id == u64::from(selected.header_id) && used < payload.len()
+                        selected.names(header_id) && used < payload.len()
                     }),
                     None => false,
                 };
@@ -1887,7 +1898,7 @@ fn parse_ump_response_inner(
                     if let Some((header_id, _)) = read_ump_varint(payload) {
                         if header
                             .as_ref()
-                            .is_none_or(|selected| header_id != u64::from(selected.header_id))
+                            .is_none_or(|selected| !selected.names(header_id))
                         {
                             stray_media_ids.push(header_id);
                         }
@@ -1899,8 +1910,8 @@ fn parse_ump_response_inner(
                     // parts: it was charged above, and one stray
                     // empty frame must not kill a segment the
                     // rest of the response still carries.
-                    if let Some((_, used)) = read_ump_varint(payload)
-                        .filter(|(header_id, _)| *header_id == u64::from(selected.header_id))
+                    if let Some((_, used)) =
+                        read_ump_varint(payload).filter(|(header_id, _)| selected.names(*header_id))
                     {
                         // Contributing chunks charge no metadata
                         // entry; cap their count like the bridge
@@ -1955,7 +1966,7 @@ fn parse_ump_response_inner(
                 if let Some((header_id, _)) = read_ump_varint(payload) {
                     if header
                         .as_ref()
-                        .is_none_or(|selected| header_id != u64::from(selected.header_id))
+                        .is_none_or(|selected| !selected.names(header_id))
                     {
                         stray_media_ids.push(header_id);
                     }
@@ -1969,7 +1980,7 @@ fn parse_ump_response_inner(
                     // bytes are a marker the sender never framed,
                     // so they complete nothing either.
                     if read_ump_varint(payload).is_some_and(|(header_id, used)| {
-                        header_id == u64::from(selected.header_id) && used == payload.len()
+                        selected.names(header_id) && used == payload.len()
                     }) {
                         complete = true;
                         // Later parts in the same response are ignored,
@@ -2176,7 +2187,9 @@ fn parse_ump_response_inner(
 
 #[derive(Debug, Default)]
 struct MediaHeader {
-    header_id: u32,
+    /// Present only when field 1 arrived: an absent id is not
+    /// id 0 (see the selection check in the parser).
+    header_id: Option<u32>,
     sequence_number: i32,
     start_ms: i64,
     duration_ms: Option<i64>,
@@ -2186,6 +2199,13 @@ struct MediaHeader {
 }
 
 impl MediaHeader {
+    /// A MEDIA/MEDIA_END frame names this header only when the
+    /// header carried an id and the frame carries the same one.
+    fn names(&self, header_id: u64) -> bool {
+        self.header_id
+            .is_some_and(|own| u64::from(own) == header_id)
+    }
+
     fn decode(bytes: &[u8]) -> Option<Self> {
         let mut header = MediaHeader::default();
         // A malformed FormatId occurrence poisons the identity:
@@ -2197,7 +2217,7 @@ impl MediaHeader {
         for field in ProtoFields::new(bytes) {
             let (number, value) = field.ok()?;
             match (number, value) {
-                (1, ProtoValue::Varint(v)) => header.header_id = u32::try_from(v).ok()?,
+                (1, ProtoValue::Varint(v)) => header.header_id = Some(u32::try_from(v).ok()?),
                 (8, ProtoValue::Varint(v)) => header.is_initialization = v != 0,
                 (9, ProtoValue::Varint(v)) => header.sequence_number = proto_i32(v)?,
                 (11, ProtoValue::Varint(v)) => header.start_ms = v as i64,
@@ -4376,6 +4396,57 @@ mod tests {
         body.extend(media_header(3, &FormatId::new(137), 2, false, Some(3)));
         body.extend(media_part(part_id::MEDIA, 2, b"audio"));
         body.extend(media_part(part_id::MEDIA_END, 2, b""));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media.unwrap().data, b"audio");
+        assert_eq!(parsed.segment_error, None);
+    }
+
+    #[test]
+    fn absent_header_id_does_not_alias_id_zero() {
+        // The bridge keys the extracted segment by the header id
+        // it read, null when field 1 is absent, so no MEDIA frame
+        // can land on such a segment there. Reading the absent
+        // id as 0 here let id-0 chunks complete a segment the
+        // bridge extraction never finds, and the host returned
+        // the raw answer as a delivered segment. Recorded like
+        // the other unusable-segment errors, so a reload in the
+        // same answer still outranks it.
+        let header_without_id = |format_id: &FormatId| {
+            let mut payload = Vec::new();
+            put_varint_field(&mut payload, 9, 2);
+            put_varint_field(&mut payload, 11, 10_000);
+            put_varint_field(&mut payload, 12, 5_000);
+            put_bytes_field(&mut payload, 13, &format_id.encode());
+            put_varint_field(&mut payload, 14, 5);
+            part(part_id::MEDIA_HEADER, &payload)
+        };
+        let mut body = header_without_id(&wanted().format_id);
+        body.extend(part(part_id::RELOAD_PLAYER_RESPONSE, &[]));
+        body.extend(media_part(part_id::MEDIA, 0, b"audio"));
+        body.extend(media_part(part_id::MEDIA_END, 0, b""));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        assert!(matches!(
+            parsed.segment_error,
+            Some(Error::Protocol(message)) if message.contains("header id")
+        ));
+        assert!(parsed.reload_player);
+
+        // An explicit id 0 is a real id both parsers key alike.
+        let mut body = media_header(0, &wanted().format_id, 2, false, Some(5));
+        body.extend(media_part(part_id::MEDIA, 0, b"audio"));
+        body.extend(media_part(part_id::MEDIA_END, 0, b""));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media.unwrap().data, b"audio");
+        assert_eq!(parsed.segment_error, None);
+
+        // A later header with no id does not reuse the selected
+        // explicit 0 either: in the bridge it keys under null
+        // and the selected segment's chunks still land on it.
+        let mut body = media_header(0, &wanted().format_id, 2, false, Some(5));
+        body.extend(header_without_id(&FormatId::new(137)));
+        body.extend(media_part(part_id::MEDIA, 0, b"audio"));
+        body.extend(media_part(part_id::MEDIA_END, 0, b""));
         let parsed = parse_ump_response(&body, &wanted()).unwrap();
         assert_eq!(parsed.media.unwrap().data, b"audio");
         assert_eq!(parsed.segment_error, None);

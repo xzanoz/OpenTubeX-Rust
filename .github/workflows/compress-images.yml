@@ -35,9 +35,13 @@ jobs:
         timeout-minutes: 10
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
 
+      # Pinned like every action above: this job holds contents and
+      # pull-requests write, so a floating tool release must not be
+      # what decides what runs in it or rewrites the images. Bump
+      # deliberately, in its own change.
       - name: Install Oxipng
         timeout-minutes: 15
-        run: cargo install oxipng
+        run: cargo install --locked oxipng --version 10.2.1
         shell: bash
 
       - name: Use Node.js 24.x
@@ -56,8 +60,8 @@ jobs:
       - name: Compress SVG Images
         timeout-minutes: 20
         run: |
-          pnpm dlx svgo --multipass -r -f ./_icons -o ./_icons
-          pnpm dlx svgo --multipass -r -f ./src/renderer/assets/img -o ./src/renderer/assets/img
+          pnpm dlx svgo@4.1.0 --multipass -r -f ./_icons -o ./_icons
+          pnpm dlx svgo@4.1.0 --multipass -r -f ./src/renderer/assets/img -o ./src/renderer/assets/img
         shell: bash
       - name: Compress PNG Images
         timeout-minutes: 20

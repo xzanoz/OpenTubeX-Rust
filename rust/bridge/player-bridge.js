@@ -5268,7 +5268,11 @@ export function schedulePoTokenRemint(options = {}) {
   const invalid = message => invalidArgument(message, 'po-token/invalid-argument')
   const { videoId, onToken, onError, mint, intervalMs, delayMs, leadSecs = 60 } =
     options ?? {}
-  requireNonEmptyString(videoId, 'videoId', 'po-token/invalid-argument')
+  // Same videoId shape the mint entry points require: a bad id
+  // refused here fails fast, instead of arming a timer whose
+  // default mint only rejects it at fire time (or whose onToken
+  // info echoes it back unvalidated).
+  requirePoVideoId(videoId)
   if (typeof onToken !== 'function') throw invalid('onToken must be a function')
   if (onError != null && typeof onError !== 'function') {
     throw invalid('onError must be a function')
@@ -5336,7 +5340,11 @@ export function schedulePoTokenRemint(options = {}) {
       return
     }
     if (stopped) return // cancelled mid-mint: drop the token
-    if (typeof token !== 'string' || !token) {
+    // Same token shape mintPoToken/mintFromAttestation enforce: a
+    // custom mint's oversized or non-websafe answer is not a token
+    // to hand the host, which copies it into every segment
+    // request. The token itself never rides the error.
+    if (!isPoToken(token)) {
       fail(bridgeFail('po-token/mint-failed',
         'PO-token re-mint returned no token (attestation gone?)'))
       return

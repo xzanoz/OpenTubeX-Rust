@@ -2446,7 +2446,7 @@ fn pairing_action_with<T: PairingTransport>(
             // device would wait on a session nobody can
             // approve. Anything else replaces the old flow.
             let replaced = state.begin()?;
-            let (mut approval, via_invite) = match replaced {
+            let (mut approval, invite_account_id) = match replaced {
                 Some(PairingFlow::Approver(flow))
                     if flow.bound.request == request
                         && flow.approving_device_id == approving_device_id
@@ -2455,19 +2455,44 @@ fn pairing_action_with<T: PairingTransport>(
                             .filter(|id| !id.is_empty())
                             .is_none_or(|id| id == flow.bound.account_id) =>
                 {
-                    (Some(flow), false)
+                    (Some(flow), None)
                 }
                 other => {
                     // Approving the session this device's own
-                    // invite registered keeps that session;
-                    // any other replaced flow is cancelled.
-                    let via_invite = matches!(
-                        &other,
+                    // invite registered keeps that session and
+                    // seals the comparison code, but only when
+                    // the request is that invite's: same
+                    // origin, session, and pairing secret, for
+                    // the invite's account. A scanned code that
+                    // merely reuses the session id (learned
+                    // from the invite code itself) is a scanned
+                    // code like any other: the invite session
+                    // is cancelled as replaced, and the sealed
+                    // code is the fresh random one, not the
+                    // comparison code derivable from the QR
+                    // payload.
+                    let invite_account_id = match &other {
                         Some(PairingFlow::Inviter { invite, .. })
-                            if invite.session_id == request.session_id
+                            if invite.origin == request.origin
+                                && invite.session_id == request.session_id
+                                && invite.pairing_secret == request.pairing_secret
+                                && account_id
+                                    .map(str::trim)
+                                    .filter(|id| !id.is_empty())
+                                    .is_none_or(|id| id == invite.account_id) =>
+                        {
+                            Some(invite.account_id.clone())
+                        }
+                        _ => None,
+                    };
+                    cancel_replaced(
+                        other,
+                        invite_account_id
+                            .as_ref()
+                            .map(|_| request.session_id.as_str()),
+                        &mut make_transport,
                     );
-                    cancel_replaced(other, Some(&request.session_id), &mut make_transport);
-                    (None, via_invite)
+                    (None, invite_account_id)
                 }
             };
             let approved = (|| {
@@ -2498,6 +2523,18 @@ fn pairing_action_with<T: PairingTransport>(
                     {
                         return Err("The pairing request changed on the sync server.".to_owned());
                     }
+                    // An invite approval binds to the invite's
+                    // account even when the renderer named no
+                    // account: the recipient redeemed an invite
+                    // into that account, so a claim under any
+                    // other account (the approver signed in
+                    // elsewhere since minting it) seals nothing.
+                    if invite_account_id
+                        .as_deref()
+                        .is_some_and(|id| id != claimed_account_id)
+                    {
+                        return Err("The pairing request changed on the sync server.".to_owned());
+                    }
                     let bound =
                         bind_pairing_request_to_account(request.clone(), claimed_account_id)
                             .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
@@ -2507,7 +2544,7 @@ fn pairing_action_with<T: PairingTransport>(
                     approval = Some(Box::new(ApproverFlow {
                         bound,
                         approving_device_id: approving_device_id.to_owned(),
-                        verification_code: if via_invite {
+                        verification_code: if invite_account_id.is_some() {
                             comparison_code.clone()
                         } else {
                             random_code.clone()
@@ -4607,6 +4644,110 @@ mod tests {
         let requests = fake.requests();
         let methods: Vec<&str> = requests.iter().map(|(method, _)| method.as_str()).collect();
         assert_eq!(methods, ["GET", "POST", "PUT"], "no DELETE before approve");
+    }
+
+    #[test]
+    fn approver_invite_match_needs_the_invite_secret_and_account() {
+        // A scanned code reusing the invite's session id
+        // but carrying another pairing secret is not the
+        // invite's request: the invite session is cancelled
+        // as replaced (a DELETE goes out before the claim)
+        // instead of being kept and sealed under the
+        // comparison code derivable from the QR payload.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        let created = flow_action(
+            &state,
+            &fake,
+            "createPairingCode",
+            None,
+            Some(ORIGIN),
+            None,
+            Some(ACCOUNT_ID),
+        )
+        .expect("created");
+        let invite =
+            parse_pairing_invite_payload(created["code"].as_str().expect("code")).expect("invite");
+        let mut scanned = vector_request().request;
+        assert_ne!(scanned.pairing_secret, invite.pairing_secret);
+        scanned.session_id = invite.session_id.clone();
+        let scanned_code = create_pairing_qr_payload(&scanned).expect("scanned code");
+        let claim = format!(
+            r#"{{"session":{},"jwt":"fresh.pairing.token"}}"#,
+            invite_session_body(&invite.session_id, Some(ACCOUNT_ID))
+        );
+        fake.queue(vec![
+            FlowResponse::Fixed(200, "{}".to_owned()),
+            FlowResponse::Fixed(200, claim),
+            FlowResponse::Fixed(200, "{}".to_owned()),
+        ]);
+        let approved = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&scanned_code),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect("approved as a scanned code");
+        assert_eq!(approved["state"], "approved");
+        let methods: Vec<String> = fake
+            .requests()
+            .into_iter()
+            .map(|(method, _)| method)
+            .collect();
+        assert_eq!(methods, ["DELETE", "POST", "PUT"]);
+
+        // The invite's own request claimed under another
+        // account than the invite named seals and approves
+        // nothing, even when the renderer named no account.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        let created = flow_action(
+            &state,
+            &fake,
+            "createPairingCode",
+            None,
+            Some(ORIGIN),
+            None,
+            Some(ACCOUNT_ID),
+        )
+        .expect("created");
+        let invite =
+            parse_pairing_invite_payload(created["code"].as_str().expect("code")).expect("invite");
+        fake.queue(vec![FlowResponse::Fixed(
+            200,
+            invite_session_body(&invite.session_id, None),
+        )]);
+        let confirm = flow_status(&state, &fake).expect("confirm");
+        let claim = format!(
+            r#"{{"session":{},"jwt":"fresh.pairing.token"}}"#,
+            invite_session_body(
+                &invite.session_id,
+                Some("0198e2d4-8ad2-7f73-8d6e-4f076707ce26"),
+            )
+        );
+        fake.queue(vec![FlowResponse::Fixed(200, claim)]);
+        let refused = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            confirm["code"].as_str(),
+            Some(ORIGIN),
+            Some(false),
+            None,
+            approver_inputs(),
+        )
+        .expect_err("claimed for another account");
+        assert!(refused.contains("changed"), "{refused}");
+        let methods: Vec<String> = fake
+            .requests()
+            .into_iter()
+            .map(|(method, _)| method)
+            .collect();
+        assert_eq!(methods, ["GET", "POST"], "no approve PUT");
     }
 
     #[test]

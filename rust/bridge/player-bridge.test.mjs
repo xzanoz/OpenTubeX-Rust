@@ -3996,6 +3996,13 @@ test('po-token remint timer: repeats, replaces, cancels, coded failures', async 
   throwsCode(() => schedulePoTokenRemint(
     { videoId: 'vid1', onToken: () => {}, intervalMs: -1 }),
     'po-token/invalid-argument')
+  // The videoId shape the mint entry points require, refused at
+  // schedule time instead of at fire time.
+  for (const videoId of ['bad id!', 'x'.repeat(65)]) {
+    throwsCode(() => schedulePoTokenRemint(
+      { videoId, onToken: () => {}, intervalMs: 5 }),
+      'po-token/invalid-argument')
+  }
 
   try {
     // Repeats on the host interval; token only via onToken.
@@ -4078,6 +4085,23 @@ test('po-token remint timer: repeats, replaces, cancels, coded failures', async 
     retrying.cancel()
     assert.equal(emptyErrors.length, 1)
     assert.equal(emptyErrors[0].code, 'po-token/mint-failed')
+
+    // A custom mint's oversized or non-websafe answer is not a
+    // token to hand the host: coded failure, onToken never called,
+    // and the answer itself never rides the error.
+    for (const badToken of ['A'.repeat(16_385), 'bad token!']) {
+      const badErrors = []
+      schedulePoTokenRemint({
+        videoId: 'vid1', delayMs: 1, validForSecs: 3600,
+        mint: async () => badToken,
+        onToken: () => assert.fail('no delivery of a bad token'),
+        onError: error => badErrors.push(error)
+      })
+      await waitFor(() => badErrors.length === 1)
+      assert.equal(badErrors[0].code, 'po-token/mint-failed')
+      assert.ok(!JSON.stringify(badErrors[0]).includes('bad token'))
+      assert.ok(!JSON.stringify(badErrors[0]).includes('AAAA'))
+    }
   } finally {
     cancelPoTokenRemint()
     discardAttestation()

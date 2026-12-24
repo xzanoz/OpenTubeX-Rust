@@ -1796,3 +1796,87 @@ test('ROT13 labels scrub; ROT13 claims veto', () => {
   })
   assert.equal(recordTwitchAccountEvidence(neighbours).passed, true)
 })
+
+test('Atbash labels scrub; Atbash claims veto', () => {
+  // An Atbash spelling names the same credential as its
+  // plain form, as a secret key and in a neutral field:
+  // whole, short, spaced, separator-joined, and as one
+  // half of a compound.
+  for (const extra of [
+    { glpvm: 'planted-secret-9' },
+    { kzhhdliw: 'planted-secret-9' },
+    { pvb: 'planted-secret-9' },
+    { krm: 'planted-secret-9' },
+    { 'zkr-pvb': 'planted-secret-9' },
+    { 'g-l-p-v-m': 'planted-secret-9' },
+    { accessGlpvm: 'planted-secret-9' },
+    { zxxvhhToken: 'planted-secret-9' },
+    { pvbValue: 'planted-secret-9' },
+    { note: 'glpvm=planted-secret-9' },
+    { note: 'hvxivg=planted-secret-9' },
+    { note: 'yvzivi planted-secret-9' },
+    { note: 'g l p v m = planted-secret-9' },
+    { note: 'accessGlpvm=planted-secret-9' }
+  ]) {
+    const snapshot = complete({ live: true, ...extra })
+    snapshot.chat.messages = [{ id: 'planted-secret-9' }]
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual([report.passed, report.sections.chat.ids],
+      [false, []], JSON.stringify(extra))
+    assert.ok(!JSON.stringify(report).includes('planted-secret-9'),
+      JSON.stringify(extra))
+  }
+  // The secret itself in Atbash posing as an id or login
+  // is scrubbed the same way its reversal already was.
+  const byId = complete({ live: true, token: 'planted-secret-9' })
+  byId.chat.messages = [{ id: 'kozmgvw-hvxivg-9' }]
+  assert.deepEqual(
+    [recordTwitchAccountEvidence(byId).passed,
+      recordTwitchAccountEvidence(byId).sections.chat.ids],
+    [false, []])
+  const byLogin = complete({ live: true, token: 'plantedsecret' })
+  byLogin.signIn.user.login = 'kozmgvwhvxivg'
+  const loginReport = recordTwitchAccountEvidence(byLogin)
+  assert.equal(loginReport.sections.signIn.login, null)
+  assert.ok(!JSON.stringify(loginReport).includes('kozmgvwhvxivg'))
+  // The same spelling on a failure claim vetoes beside
+  // clean sections, as a field name, a compound half, a
+  // spaced name, and a claim value.
+  for (const extra of [
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      viili: 'boom' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      uzrovw: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      chatUzrovw: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      szhuzrovw: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      'u z r o v w': true } },
+    { chat: { hgzgfh: 'uzrovw', messages: [{ id: 'msg-1' }] } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: 'uzohv' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'uzro' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      kind: 'urcgfiv' } }
+  ]) {
+    assert.equal(
+      recordTwitchAccountEvidence(complete({ live: true, ...extra }))
+        .passed,
+      false, JSON.stringify(extra))
+  }
+  // Ordinary words whose Atbash is no known label or
+  // claim keep their spelling: the clean snapshot still
+  // passes, even with the kept value posing as the chat
+  // id.
+  const neighbours = complete({
+    live: true,
+    note: 'bar one fur gel over live author=keepme ' +
+      'keyboard=keepme generated=keepme sign-in ' +
+      'channel-points',
+    authorship: 'keepme',
+    chat: { status: 'sent', messages: [{ id: 'keepme' }] }
+  })
+  assert.equal(recordTwitchAccountEvidence(neighbours).passed, true)
+})

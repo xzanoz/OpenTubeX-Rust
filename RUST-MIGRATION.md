@@ -700,19 +700,19 @@ workflow, not a Rust tvOS build.
   disruptive bugs and proven faster. The real-phone browser gate has
   not passed.
 
-### Platform parity (honest status, 2026-12-25, HEAD `2cbab159`)
+### Platform parity (honest status, 2026-12-25, HEAD `68ceeae3`)
 
 | Platform | Proven so far | Not yet proven / not done |
 | --- | --- | --- |
 | Web | Release WASM (1.2 MB) rendered in Camoucat at 390x844: Home with CSS and bottom navigation, hash routes to History and Subscriptions, no console errors. Parameterized screens fetch real Invidious documents; i18n (195 keys, locale YAML, reload), "Load more" pagination, channel community/search tabs, comments/hashtag/community pagination, and the public-instance picker fetch with timeout and bundled fallback are implemented with 476 web tests (coordinator brief count). Navigation puts YouTube first with the eight external platforms behind one expandable "Platform lain" menu (Zan, 2026-12-24), and each non-Twitch platform has a generic external home/search screen; Twitch keeps its own live/categories/search screen. A public DASH manifest played through the bridge with real shaka-player 5.3.7 in Camoucat. | Live-browser check on a real phone including the player; the browser-gate harness run; SABR past the proven 2.398 s headless-Chromium decode (60 seconds or more, fully attested, long session) and PO-token minting in the packaged app; yt.nazuaf.com switch-over; load measurement against the current build. |
-| Desktop | Tauri shell built green in an earlier Ubuntu CI run (first green run 51177968978; no CI result for `2cbab159` recorded here) with datastore and Invidious commands, a strict Invidious route allowlist, native downloads over http and https, DLNA discovery, and a local casting media proxy. CI is configured to run shell clippy and tests on Ubuntu, Windows, and macOS with the real Trunk dist embedded; the rust workflow succeeded in the latest CI reported before `b6270b9`, which is neither a result for `2cbab159` nor a packaged desktop run. | A packaged desktop app exercised end to end in a real browser/webview with the Leptos frontend and player; casting on a physical DLNA device; cast FFmpeg mux exercised on a physical receiver (wired in code at `d54e7023`, unproven live). |
+| Desktop | Tauri shell built green in an earlier Ubuntu CI run (first green run 51177968978; no CI result for `68ceeae3` recorded here) with datastore and Invidious commands, a strict Invidious route allowlist, native downloads over http and https, DLNA discovery, and a local casting media proxy. CI is configured to run shell clippy and tests on Ubuntu, Windows, and macOS with the real Trunk dist embedded; the rust workflow succeeded in the latest CI reported before `b6270b9`, which is neither a result for `68ceeae3` nor a packaged desktop run. | A packaged desktop app exercised end to end in a real browser/webview with the Leptos frontend and player; casting on a physical DLNA device; cast FFmpeg mux exercised on a physical receiver (wired in code at `d54e7023`, unproven live). |
 | Android | `rust/shell/gen/android` is committed (40 tracked files) and CI is configured to build that project as an unsigned debug artifact (the rust workflow succeeded in the latest CI reported before `b6270b9`; the emulator smoke script added at `908110d` is CI harness, and no device install is recorded here), asserting the `opentubex://` scheme claim; the generated `BuildTask.kt` no longer bakes in the generation machine's Tauri CLI path (`cargo tauri` instead). The existing Java/Capacitor shell remains authoritative. | Installing that artifact on an emulator or device, and parity of downloads, casting, and playback there. |
 | iOS | CI is configured to build a Tauri iOS artifact from a project still generated in CI (`rust/shell/gen/apple` is not committed), and the rust workflow succeeded in the latest CI reported before `b6270b9`, with FIFO queueing (`queue: max`) and evidence artifacts; the simulator smoke script added at `908110d` is CI harness, and no device run is recorded here; the existing Swift shell remains authoritative. | Any simulator or device run of the Rust build, and parity of downloads, casting, and playback there. |
 | tvOS | Nothing Rust-side yet; the tvos CI success reported before `b6270b9` is the existing Swift workflow, and the existing Swift tvOS shell remains authoritative. | Any Tauri tvOS target or run (Tauri has no tvOS target today), and the keep-native-or-drop decision; parity there is unproven. |
 
 ### Remaining gates
 
-Open P0s at HEAD `2cbab159`, in impact order; all five stay open, none is closed:
+Open P0s at HEAD `68ceeae3`, in impact order; all five stay open, none is closed:
 
 External trending live check (once, anonymous, 24 Dec 2026,
 `rust/bridge/external-trending-live.mjs`): Odysee, Dailymotion,
@@ -945,7 +945,7 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    P0 stays open.
 
 Next code gaps, largest first (last audited at `8aabf6d`,
-carried forward at `2cbab159` without a fresh audit; code
+carried forward at `68ceeae3` without a fresh audit; code
 gaps, separate from the live evidence each P0 waits on):
 
 1. Plain web has a UMP fetch transport, but its CORS
@@ -981,7 +981,7 @@ gaps, separate from the live evidence each P0 waits on):
   in Node/jsdom, and SABR segments decoded in headless Chromium
   (2.398 s, `playbackProven: true`, status 2); the packaged-app mint
   and playback, a phone, and a fully attested long session are still
-  open. Mock tests (243/243 bridge, coordinator brief count) do not close this.
+  open. Mock tests (245/245 bridge, coordinator brief count) do not close this.
 - **yt.nazuaf.com switch-over:** only after the live-browser gate above;
   it has not been pointed at the Rust build yet.
 - **README replacement:** only after the port works normally and is

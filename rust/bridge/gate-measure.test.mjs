@@ -1134,3 +1134,39 @@ test('XHR-loaded code assets are flagged like fetch-loaded ones', async () => {
   assert.equal(data.new.runs[0].externalAssetCount, 0)
   assert.equal(data.verdict, 'measured-manual-pending')
 })
+
+test('computed element-src loads are flagged like computed imports', async () => {
+  // Literal element loads (s.src = 'https://cdn/...') are flagged
+  // by codeRefs and computed imports by countDynamicLoads, but
+  // the lazy-load spelling between them was neither: a heavy
+  // image named only in data-src (loads nothing by itself) and
+  // assigned from a variable, plus setAttribute('src', url),
+  // read as a self-contained build under the clean verdict.
+  // location.href is navigation and a == comparison loads
+  // nothing; neither may inflate the count.
+  const base = {
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 5, head: 'abcdef0' }
+  const report = await compareLoads({ ...base,
+    fetchImpl: async url => url.endsWith('.wasm')
+      ? new Response('\0asm' + 'x'.repeat(70000),
+          { headers: { 'content-type': 'application/wasm' } })
+      : url.includes('app.js')
+        ? new Response(url.includes('/old/')
+            ? 'y'
+            : "const i=document.querySelector('img');" +
+              'i.src=i.dataset.src;' +
+              "el.setAttribute('src',bundleUrl);" +
+              'location.href=nextPage;' +
+              'if (i.src == current) {}')
+        : htmlRes('<script src="app.js"></script>' +
+            "<script>init('./app_bg.wasm')</script>" +
+            '<img data-src="https://cdn.example/heavy.png">') })
+  assert.equal(report.passed, false)
+  assert.equal(report.new.runs[0].dynamicLoadCount, 2)
+  assert.equal(report.new.runs[0].externalAssetCount, 0)
+  assert.equal(report.new.runs[0].unmeasuredAssetCount, 0)
+  assert.equal(report.old.runs[0].dynamicLoadCount, 0)
+  assert.match(report.dynamicWarning, /element src\/href/)
+  assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
+})

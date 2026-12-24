@@ -404,14 +404,22 @@ function codeRefs(text, isCss) {
 
 // Computed load addresses in a script, inline or fetched: a
 // template/concatenated import, an import/worker/service-worker
-// registration from a variable. Literal spellings are measured or
-// flagged by the reference scans; computed ones name no file any
-// scan can fetch or count, so they are flagged instead. An empty
-// import() (the usual comment spelling) loads nothing and is not
-// counted.
+// registration from a variable, an element src/href/srcset/poster
+// assigned from a variable (the lazy-load spelling
+// img.src = img.dataset.src, or setAttribute('src', url)).
+// Literal spellings are measured or flagged by the reference
+// scans; computed ones name no file any scan can fetch or count,
+// so they are flagged instead. An empty import() (the usual
+// comment spelling) loads nothing and is not counted, and
+// neither is location.href navigation or a == comparison.
 function countDynamicLoads(text) {
-  return [...text.matchAll(
-    /\b(?:import|importScripts)\s*\(\s*(?:`[^`]*\$\{|["'][^"']*["']\s*\+|(?![\s"'`)]))|\bnew\s+(?:Worker|SharedWorker)\s*\(\s*(?:`[^`]*\$\{|(?![\s"'`)]))|\bserviceWorker\s*\.\s*register\s*\(\s*(?:`[^`]*\$\{|(?![\s"'`)]))/g)].length
+  const calls = [...text.matchAll(
+    /\b(?:import|importScripts)\s*\(\s*(?:`[^`]*\$\{|["'][^"']*["']\s*\+|(?![\s"'`)]))|\bnew\s+(?:Worker|SharedWorker)\s*\(\s*(?:`[^`]*\$\{|(?![\s"'`)]))|\bserviceWorker\s*\.\s*register\s*\(\s*(?:`[^`]*\$\{|(?![\s"'`)]))|\bsetAttribute\s*\(\s*["'`](?:src|href|srcset|poster)["'`]\s*,\s*(?![\s"'`])/g)].length
+  const assignments = [...text.matchAll(
+    /\.(?:src|href|srcset|poster)\s*\+?=(?![=>])\s*(?![\s"'`])/g)]
+    .filter(match => !text.slice(Math.max(0, match.index - 8),
+      match.index).endsWith('location')).length
+  return calls + assignments
 }
 
 export function median(values) {
@@ -989,7 +997,8 @@ export async function compareLoads(
     ...(dynamicLoads ? {
       dynamicWarning: 'a build script (inline or fetched) ' +
         'loads through a computed address (template/concatenated ' +
-        'import, import/worker from a variable; see ' +
+        'import, import/worker or element src/href from a ' +
+        'variable; see ' +
         'dynamicLoadCount per run): that ' +
         'load names no file this script can count, so the total ' +
         'understates that build'

@@ -119,10 +119,11 @@ const isId = (value) =>
 // its owner/channel/result object excludes that item; a
 // document-level call stays shallow, so one bad item beside
 // clean ones excludes only itself.
-// A leetspeak or reversed spelling names the same label or
-// failure as its plain form: t0k3n, p@ssw0rd, and nekot are
-// the token and password labels, f41led and deliaf the
-// failure. Fold a word only when the folded form is a known
+// A leetspeak, reversed, ROT13, or Atbash spelling names
+// the same label or failure as its plain form: t0k3n,
+// p@ssw0rd, nekot, gbxra, and glpvm are the token and
+// password labels, f41led, deliaf, snvyrq, and uzrovw
+// the failure. Fold a word only when the folded form is a known
 // label, claim, or failure word (or carries one inside a
 // compound), so ordinary numbers and titles (2024, h264,
 // error404, Top 10) keep their spelling.
@@ -148,6 +149,10 @@ const LEET_COMPOUND = new RegExp([...LEET_WORDS]
   .filter((word) => word.length >= 5).join('|'));
 const LEET = { 0: 'o', 1: 'il', 3: 'e', 4: 'a', 5: 's', 6: 'g', 7: 't',
   8: 'b', 9: 'g', '@': 'a', $: 's', '!': 'i', '+': 't' };
+const rot13 = (word) => word.replace(/[a-z]/g, (ch) =>
+  String.fromCharCode((ch.charCodeAt(0) - 84) % 26 + 97));
+const atbash = (word) => word.replace(/[a-z]/g, (ch) =>
+  String.fromCharCode(219 - ch.charCodeAt(0)));
 const leetForms = (word) => {
   let forms = [''];
   for (const ch of word) {
@@ -168,6 +173,11 @@ const foldWord = (lower, exactOnly) => {
   if (lower.length >= 4) {
     const reversed = [...lower].reverse().join('');
     candidates.push(reversed, ...leetForms(reversed));
+  }
+  // Three letters minimum, as in the recorder: pvb and
+  // xrl are key, but a two-letter word stays unfolded.
+  if (lower.length >= 3) {
+    candidates.push(rot13(lower), atbash(lower));
   }
   return candidates.find((candidate) =>
     LEET_WORDS.has(candidate) ||

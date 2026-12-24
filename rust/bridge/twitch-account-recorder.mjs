@@ -77,7 +77,9 @@
 //   leet or reversed spelling (t 0 k 3 n, d e l i a f), and
 //   a ROT13 spelling whole, spaced, separator-joined, or as
 //   one half of a compound (gbxra, g b x r a, accessGbxra,
-//   chatSnvyrq, result: 'snvyrq').
+//   chatSnvyrq, result: 'snvyrq'), and an Atbash spelling
+//   the same ways (glpvm, g l p v m, accessGlpvm,
+//   chatUzrovw, result: 'uzrovw').
 // - Input is bounded: the CLI reads the snapshot as a stream and
 //   refuses it over 2 MiB (a growing file or a device such as
 //   /dev/zero cannot slip past a size check), a section over
@@ -92,7 +94,8 @@
 //   in the snapshot is scrubbed rather than echoed, as is one
 //   that is a substring, a separator-free joining, or a
 //   base64 spelling of that secret, one embedding the whole
-//   secret between padding or separators, or its reversal;
+//   secret between padding or separators, its reversal, or
+//   its Atbash spelling;
 //   a credential shape (Bearer/Basic/oauth, a JWT, a
 //   labelled or query value)
 //   sitting in a neutral field is collected the same way
@@ -240,10 +243,11 @@ const collapseLabels = (value) => value
 // marks go, then NFC recomposes what is left, Hangul
 // included): a combining or precomposed spelling of a label
 // or failure (tóken, f\u0301ailed) compares as the plain one.
-// A leetspeak, reversed, or ROT13 spelling names the same
-// label or failure as its plain form: t0k3n, p@ssw0rd,
-// nekot, and gbxra are the token and password labels,
-// f41led, deliaf, and snvyrq the failure. Fold a word only
+// A leetspeak, reversed, ROT13, or Atbash spelling names
+// the same label or failure as its plain form: t0k3n,
+// p@ssw0rd, nekot, gbxra, and glpvm are the token and
+// password labels, f41led, deliaf, snvyrq, and uzrovw
+// the failure. Fold a word only
 // when the folded form is a known label, claim, or failure
 // word (or carries one inside a
 // compound), so ordinary numbers and titles (2024, h264,
@@ -272,6 +276,8 @@ const LEET = { 0: 'o', 1: 'il', 3: 'e', 4: 'a', 5: 's', 6: 'g', 7: 't',
   8: 'b', 9: 'g', '@': 'a', $: 's', '!': 'i', '+': 't', '€': 'e' }
 const rot13 = (word) => word.replace(/[a-z]/g, (ch) =>
   String.fromCharCode((ch.charCodeAt(0) - 84) % 26 + 97))
+const atbash = (word) => word.replace(/[a-z]/g, (ch) =>
+  String.fromCharCode(219 - ch.charCodeAt(0)))
 const leetForms = (word) => {
   let forms = ['']
   for (const ch of word) {
@@ -296,15 +302,17 @@ const foldWord = (lower, exactOnly) => {
     candidates.push(reversed, ...leetForms(reversed))
     // ROT13 (gbxra, snvyrq) likewise; three letters minimum
     // for the same reason ko stays unfolded (bx is not ok).
-    candidates.push(rot13(lower))
+    // Atbash (glpvm, uzrovw, pvb for key) the same way.
+    candidates.push(rot13(lower), atbash(lower))
   }
   // The whole word first: drowssap is password backwards,
   // not a compound ending in a reversed pass.
   const exact = candidates.find((candidate) =>
     LEET_WORDS.has(candidate))
   if (exact) return exact
-  // A compound with one half reversed or ROT13 (nekotAccess,
-  // accessNekot, hasDeliaf, yekValue, accessGbxra, xrlValue)
+  // A compound with one half reversed, ROT13, or Atbash
+  // (nekotAccess, accessNekot, hasDeliaf, yekValue,
+  // accessGbxra, xrlValue, accessGlpvm, pvbValue)
   // names the same label or claim as its plain compound.
   // Fold only when the transformed half is exactly a known
   // word, so author,
@@ -319,7 +327,9 @@ const foldWord = (lower, exactOnly) => {
         [[...lower.slice(i)].reverse().join(''),
           lower.slice(0, i), false],
         [rot13(lower.slice(0, i)), lower.slice(i), true],
-        [rot13(lower.slice(i)), lower.slice(0, i), false]
+        [rot13(lower.slice(i)), lower.slice(0, i), false],
+        [atbash(lower.slice(0, i)), lower.slice(i), true],
+        [atbash(lower.slice(i)), lower.slice(0, i), false]
       ]
       for (const [knownSide, rest, knownFirst] of sides) {
         if (knownSide.length < 3) continue
@@ -529,6 +539,14 @@ function scanSecrets (value) {
       if (joined.length >= 4) {
         values.add([...joined].reverse().join('')
           .slice(0, 64).toLowerCase())
+      }
+      // An Atbash secret posing as an id is still that
+      // secret, readable with the alphabet flipped.
+      if (trimmed.length >= 4 && trimmed.length <= 64) {
+        values.add(atbash(trimmed.toLowerCase()))
+      }
+      if (joined.length >= 4) {
+        values.add(atbash(joined.toLowerCase()).slice(0, 64))
       }
       if (trimmed.length >= 8) {
         longs.push(trimmed.slice(0, 10_000).toLowerCase())

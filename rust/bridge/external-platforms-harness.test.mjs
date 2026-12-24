@@ -256,6 +256,11 @@ test('normalized claim spellings veto like their plain forms', async () => {
     { ok: 'f41se' },
     { f41led: true },
     { deliaf: true },
+    { reebe: 'gone' },
+    { viili: 'gone' },
+    { uzrovw: true },
+    { hgzgfh: 'uzrovw' },
+    { ok: 'uzohv' },
   ]) {
     mockFetch([['api.media.ccc.de', {
       acronym: '38c3', events: [{ guid: 'g1' }], ...extra,

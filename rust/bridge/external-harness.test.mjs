@@ -396,7 +396,12 @@ test('console-shaped secrets and normalized claims fail closed', async () => {
     't0k3n=planted-leet',
     'nekot=planted-reversed',
     'p@ssw0rd=planted-leet-pass',
-    'drowssap=planted-reversed-pass'
+    'drowssap=planted-reversed-pass',
+    'gbxra=planted-rot13',
+    'glpvm=planted-atbash',
+    'pvb=planted-atbash-key',
+    'zkr-pvb=planted-atbash-api',
+    'yvzivi planted-atbash-bearer'
   ]) {
     const html = '<article class="video-item ">' +
       '<a href="/v1abc-x.html"></a>' +
@@ -415,7 +420,10 @@ test('console-shaped secrets and normalized claims fail closed', async () => {
     { '3rr0r': 'gone' },
     { rorre: 'gone' },
     { st4tus: 'f41led' },
-    { sutats: 'deliaf' }
+    { sutats: 'deliaf' },
+    { reebe: 'gone' },
+    { viili: 'gone' },
+    { hgzgfh: 'uzrovw' }
   ]) {
     const fetchImpl = async (url) => {
       url = String(url)

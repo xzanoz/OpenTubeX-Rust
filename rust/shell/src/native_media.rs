@@ -3569,6 +3569,18 @@ pub struct CastDevice {
     pub model: Option<String>,
 }
 
+/// Most receivers one browse collects. The picker boundary in
+/// `cast_discovery` scans at most this many answers and keeps
+/// 64, but that cleaning runs only after the browse ends:
+/// without a cap here, a LAN flood of unique ids grows the
+/// collected list (and the per-answer duplicate scan) for the
+/// whole browse window before the boundary ever sees it.
+const MAX_DISCOVERED_DEVICES: usize = 512;
+/// Most receivers remembered and listed per protocol, the same
+/// cap the picker boundary applies, so a caller registering a
+/// round directly cannot remember or list an unbounded flood
+/// either.
+const MAX_REGISTERED_DEVICES: usize = 64;
 const MDNS_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 const MDNS_PORT: u16 = 5353;
 const DNS_TYPE_A: u16 = 1;
@@ -3613,11 +3625,11 @@ pub fn discover_cast_devices(kind: CastKind, timeout: Duration) -> Result<Vec<Ca
         }
         match socket.recv_from(&mut buffer) {
             Ok((len, SocketAddr::V4(sender))) => {
-                for device in parse_mdns_response(&buffer[..len], *sender.ip()) {
-                    if device.kind == kind && !devices.iter().any(|known| known.id == device.id) {
-                        devices.push(device);
-                    }
-                }
+                collect_discovered(
+                    &mut devices,
+                    kind,
+                    parse_mdns_response(&buffer[..len], *sender.ip()),
+                );
             }
             Ok(_) => {}
             // A timeout ends the browse; other errors end it too,
@@ -3628,6 +3640,25 @@ pub fn discover_cast_devices(kind: CastKind, timeout: Duration) -> Result<Vec<Ca
     }
     devices.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(devices)
+}
+
+/// Adds one packet's receivers to the browse collection: this
+/// protocol only, first answer per id, and never past
+/// [`MAX_DISCOVERED_DEVICES`], so a flood costs bounded memory
+/// and bounded duplicate scanning however long it runs.
+fn collect_discovered(
+    devices: &mut Vec<CastDevice>,
+    kind: CastKind,
+    found: impl IntoIterator<Item = CastDevice>,
+) {
+    for device in found {
+        if devices.len() >= MAX_DISCOVERED_DEVICES {
+            return;
+        }
+        if device.kind == kind && !devices.iter().any(|known| known.id == device.id) {
+            devices.push(device);
+        }
+    }
 }
 
 /// Reads one DNS name at `offset`: length-prefixed labels, with
@@ -5454,6 +5485,15 @@ impl PresentationHost {
         self.devices.retain(|(known, _), _| *known != kind);
         devices.retain(|device| device.kind == kind);
         devices.sort_by(|a, b| a.name.cmp(&b.name));
+        // One entry per id (the first in name order, as the
+        // picker boundary's cleaning of a sorted browse keeps)
+        // and at most the picker's cap: a duplicate id must not
+        // list twice with the later address silently winning
+        // the remembered map, and a flood must not be
+        // remembered or listed whole.
+        let mut seen = std::collections::HashSet::new();
+        devices.retain(|device| seen.insert(device.id.clone()));
+        devices.truncate(MAX_REGISTERED_DEVICES);
         let list: Vec<Value> = devices
             .iter()
             .map(|device| json!({"id": device.id, "name": device.name}))
@@ -6816,6 +6856,68 @@ mod presentation_tests {
             json!({"connected": false})
         );
         assert!(!host.power_save_wanted());
+    }
+
+    #[test]
+    fn discovery_flood_is_capped_before_it_is_remembered_or_listed() {
+        let named = |kind: CastKind, id: usize, name: String, port: u16| CastDevice {
+            kind,
+            id: format!("receiver-{id}"),
+            name,
+            address: Ipv4Addr::LOCALHOST,
+            port,
+            model: None,
+        };
+
+        // The browse collection itself stops at its cap, however
+        // many unique ids the LAN floods it with, and still
+        // dedupes and filters by protocol below the cap.
+        let mut collected = Vec::new();
+        collect_discovered(
+            &mut collected,
+            CastKind::Fcast,
+            (0..MAX_DISCOVERED_DEVICES * 3)
+                .map(|id| named(CastKind::Fcast, id, format!("Receiver {id:04}"), 46899)),
+        );
+        assert_eq!(collected.len(), MAX_DISCOVERED_DEVICES);
+        collect_discovered(
+            &mut collected,
+            CastKind::Fcast,
+            [
+                named(CastKind::Fcast, 0, "Duplicate".to_string(), 1),
+                named(CastKind::Chromecast, 9999, "Other".to_string(), 2),
+            ],
+        );
+        assert_eq!(collected.len(), MAX_DISCOVERED_DEVICES);
+
+        // Registering a round directly (past the picker
+        // boundary's cleaning) still lists and remembers at
+        // most the picker's cap, once per id, with the first
+        // answer in name order winning a duplicate id instead
+        // of the later address silently replacing it.
+        let mut host = PresentationHost::default();
+        let mut flood: Vec<CastDevice> = (0..MAX_REGISTERED_DEVICES * 3)
+            .map(|id| named(CastKind::Fcast, id, format!("Receiver {id:04}"), 46899))
+            .collect();
+        flood.push(named(CastKind::Fcast, 0, "Aardvark".to_string(), 1111));
+        flood.push(named(CastKind::Fcast, 0, "Zebra".to_string(), 2222));
+        let list = host.register_devices(CastKind::Fcast, flood);
+        let entries = list.as_array().expect("picker list");
+        assert_eq!(entries.len(), MAX_REGISTERED_DEVICES);
+        assert_eq!(entries[0], json!({"id": "receiver-0", "name": "Aardvark"}));
+        let ids: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry["id"].as_str().expect("id"))
+            .collect();
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len());
+        assert_eq!(host.devices.len(), MAX_REGISTERED_DEVICES);
+        assert_eq!(
+            host.devices[&(CastKind::Fcast, "receiver-0".to_string())].port,
+            1111
+        );
     }
 
     /// A fake FCast receiver on loopback: answers the version
