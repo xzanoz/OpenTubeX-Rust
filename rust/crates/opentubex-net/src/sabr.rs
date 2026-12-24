@@ -722,7 +722,7 @@ impl SabrErrorPart {
 /// is skipped whole, as a failed `decodePart` is in the source:
 /// framing garbage must not reset the session and latch a player
 /// reload the server never framed. The token itself is not kept.
-fn reload_payload_decodes(bytes: &[u8]) -> bool {
+pub(crate) fn reload_payload_decodes(bytes: &[u8]) -> bool {
     for field in ProtoFields::new(bytes) {
         match field {
             Ok((1, ProtoValue::Bytes(params))) => {

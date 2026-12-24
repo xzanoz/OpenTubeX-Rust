@@ -6,9 +6,9 @@ be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
 first ported module; the application still runs the existing JavaScript/Vue
 code unchanged.
 
-## Status snapshot (2026-12-24, HEAD `21ef57c`)
+## Status snapshot (2026-12-24, HEAD `557f4b9`)
 
-This is a phase report, not "full Rust done". As of HEAD `21ef57c`
+This is a phase report, not "full Rust done". As of HEAD `557f4b9`
 (2026-12-24): logic and wiring keep moving, but no P0 below is closed.
 SABR decode is proven only as a short headless-Chromium run
 (`currentTime` 2.398 s, `playbackProven: true`,
@@ -400,17 +400,46 @@ desktop, or Twitch account run is recorded,
 watching still needs no account, YouTube stays in
 front with the external platforms behind the one
 "Platform lain" menu, and all five P0s below stay
-open; no P0 status rises.
-Latest known test counts: web 472, net 185, and
-bridge 183/183 in total; storage 91 is last known,
+open; no P0 status rises. At `557f4b9` the proof
+paths were hardened further, in code, harness, and
+CI configuration only: mint attests once, SABR error
+precedence is pinned, gate and recorder vetoes
+tightened further, downloads caps tightened, and CI
+steps gain further timeout bounds. The pairing
+sync-server exchange client is now real code
+(`PairingClient` in `rust/shell/src/pairing.rs`:
+capabilities and create/get/claim/approve/consume/
+cancel on `/v1/pairing` over ureq, validated through
+core, no redirects, capped body, normalized HTTPS
+origins only, stricter than the source's HTTP LAN
+allowance), and in the batch after `557f4b9` it gained its
+caller: shell commands `pairing_action` and
+`pairing_status` own the flow state (invite minting
+from the stored sync origin/account, recipient
+session creation from an invite code, poll, consume,
+and HPKE open returning the transfer for the renderer
+to save as sync settings), and the renderer invokes
+them in the Tauri shell and polls while waiting;
+plain web still reports pairing unavailable honestly.
+The approver side (entering the other device's QR
+code to claim and approve with the account token and
+privacy transfer) is still a gap and refuses by name,
+and none of it is proven live or on a desktop. No live mint, SABR, phone, device,
+downloads, pairing, external desktop, or Twitch
+account run is recorded, watching still needs no
+account, YouTube stays in front with the external
+platforms behind the one "Platform lain" menu, and
+all five P0s below stay open; no P0 status rises.
+Latest known test counts: web 472, net 188, and
+bridge 194/194 in total; storage 91 is last known,
 not recounted here. Rising test counts close logic
-regressions, not P0s. No CI result for `21ef57c` is
+regressions, not P0s. No CI result for `557f4b9` is
 recorded here. The latest CI reported before it had
 Conflicts, rust, web, and tvos succeeded and the rest
 still running or queued when reported, so nothing
 else is claimed green here; running or queued is
 not a pass, and that report is not a result for
-`21ef57c`. The tvos success is the existing Swift
+`557f4b9`. The tvos success is the existing Swift
 workflow, not a Rust tvOS build.
 
 - **Pure logic (phase 2): ported in code, not the shipped
@@ -427,7 +456,7 @@ workflow, not a Rust tvOS build.
   the Innertube transport, the subscription RSS parser, SponsorBlock,
   SABR/UMP (including pushing a fresh PO token into the running SABR
   plugin for later segment requests), and the raw attestation producer
-  in front of PO-token minting (185 tests). The local extractor stays
+  in front of PO-token minting (188 tests). The local extractor stays
   in the JS bridge
   (phase 7).
 - **Web renderer (phase 6): started, not yet the live site.** The Leptos
@@ -488,7 +517,7 @@ workflow, not a Rust tvOS build.
   is the one documented bridge (Shaka Player, Innertube/youtubei.js
   extractor, PO-token/BotGuard hook); the Rust player state machine,
   queue, quality, caption, and SponsorBlock logic sits around it. The
-  bridge surface is mock-tested (183/183 bridge tests in
+  bridge surface is mock-tested (194/194 bridge tests in
   total across `rust/bridge/*.test.mjs`). bgutils-js 4.0.3 is vendored
   under `rust/bridge/vendor/bgutils-js-4.0.3/` and synced to
   `dist/bgutils/`; minting is vendor-only everywhere (the bridge and
@@ -520,7 +549,7 @@ workflow, not a Rust tvOS build.
   disruptive bugs and proven faster. The real-phone browser gate has
   not passed.
 
-### Platform parity (honest status, 2026-12-24, HEAD `b6270b9`)
+### Platform parity (honest status, 2026-12-24, HEAD `557f4b9`)
 
 | Platform | Proven so far | Not yet proven / not done |
 | --- | --- | --- |
@@ -532,7 +561,7 @@ workflow, not a Rust tvOS build.
 
 ### Remaining gates
 
-Open P0s at HEAD `21ef57c`, in impact order; all five stay open, none is closed:
+Open P0s at HEAD `557f4b9`, in impact order; all five stay open, none is closed:
 
 External trending live check (once, anonymous, 24 Dec 2026,
 `rust/bridge/external-trending-live.mjs`): Odysee, Dailymotion,
@@ -773,7 +802,7 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
   in Node/jsdom, and SABR segments decoded in headless Chromium
   (2.398 s, `playbackProven: true`, status 2); the packaged-app mint
   and playback, a phone, and a fully attested long session are still
-  open. Mock tests (183/183 bridge) do not close this.
+  open. Mock tests (194/194 bridge) do not close this.
 - **yt.nazuaf.com switch-over:** only after the live-browser gate above;
   it has not been pointed at the Rust build yet.
 - **README replacement:** only after the port works normally and is

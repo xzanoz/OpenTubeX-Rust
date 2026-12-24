@@ -1013,3 +1013,60 @@ test('wrapper ending and nested claims veto; phrase words scrub', () => {
     [scrubbed.passed, scrubbed.sections.chat.ids], [false, []])
   assert.ok(!JSON.stringify(scrubbed).includes('hunter2'))
 })
+
+test('failure status phrases veto; secret segments scrub', () => {
+  // A failure status with words around it is still that
+  // failure, nested in a section or beside the skeleton in
+  // the wrapper: it vetoes beside otherwise clean evidence.
+  for (const mutate of [
+    (s) => {
+      s.chat.messages.push(
+        { id: 'msg-2', result: { status: 'denied by server' } })
+    },
+    (s) => { s.redeem.redemptions[0].outcome = 'unsuccessful attempt' },
+    (s) => { s.signIn.user.state = 'expired token' },
+    (s) => { s.follow.follows[0].result = { status: 'pending confirmation' } }
+  ]) {
+    const snapshot = complete({ live: true })
+    mutate(snapshot)
+    assert.equal(recordTwitchAccountEvidence(snapshot).passed, false)
+  }
+  const wrapped = recordTwitchAccountEvidence({
+    passed: false, verdict: 'manual-pending', errors: [],
+    session: { status: 'denied by server' },
+    recorderSnapshot: complete({ live: true })
+  })
+  assert.equal(wrapped.passed, false)
+  // A status merely containing a failure word inside another
+  // word is not that failure.
+  const clean = complete({ live: true })
+  clean.chat.messages[0].result = { status: 'unblocked' }
+  assert.equal(recordTwitchAccountEvidence(clean).passed, true)
+
+  // One hyphen or underscore segment of a joined secret
+  // posing as an id or login is that secret's fragment:
+  // scrubbed, never echoed.
+  const byId = complete({ live: true })
+  byId.accessToken = 'live-plantedsecret9-tail'
+  byId.chat.messages = [{ id: 'plantedsecret9' }]
+  const idReport = recordTwitchAccountEvidence(byId)
+  assert.deepEqual(
+    [idReport.passed, idReport.sections.chat.ids], [false, []])
+  assert.ok(!JSON.stringify(idReport).includes('plantedsecret9'))
+
+  const byLogin = complete({ live: true })
+  byLogin.accessToken = 'live_plantedsecret9_tail'
+  byLogin.signIn.user.login = 'plantedsecret9'
+  const loginReport = recordTwitchAccountEvidence(byLogin)
+  assert.equal(loginReport.sections.signIn.login, null)
+  assert.ok(!JSON.stringify(loginReport).includes('plantedsecret9'))
+
+  // Second-factor names are secret-shaped in any spelling.
+  for (const key of ['2faCode', 'twoFactor', 'mfacode']) {
+    const snapshot = complete({ live: true })
+    snapshot[key] = 'msg-1'
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual(
+      [report.passed, report.sections.chat.ids], [false, []], key)
+  }
+})

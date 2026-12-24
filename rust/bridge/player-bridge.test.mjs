@@ -2667,6 +2667,21 @@ test('po-token: host bgutilsUrls, coded challenge errors, empty token', async ()
       error.code === 'po-token/challenge-failed' &&
       error.message.includes('403') &&
       !error.message.includes('eacr-secret'))
+    // Malformed JSON: the parser's own message quotes a body
+    // excerpt, so it must not ride the coded error either (the
+    // GenerateIT body starts with the integrity token).
+    globalThis.fetch = async () => ({
+      ok: true, status: 200, text: async () => '["att-secret",@]'
+    })
+    await assert.rejects(mintPoToken(noInterpreter), error =>
+      error.code === 'po-token/challenge-failed' &&
+      !error.message.includes('att-secret'))
+    globalThis.fetch = async url => url.includes('interpreter')
+      ? { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
+      : { ok: true, status: 200, text: async () => '["it-secret",@]' }
+    await assert.rejects(mintPoToken(base), error =>
+      error.code === 'po-token/mint-failed' &&
+      !error.message.includes('it-secret'))
     // A fetched challenge without an interpreter is challenge-failed,
     // not a raw TypeError dressed as mint-failed.
     globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) })

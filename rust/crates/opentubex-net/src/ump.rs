@@ -69,8 +69,8 @@ use serde_json::Value;
 
 use crate::sabr::{
     parse_ump_response_without_media_data, part_id, post_segment, read_ump_varint,
-    validate_sabr_url, write_ump_varint, BufferedRange, BytesTransport, ClientInfo, Error,
-    FormatId, SabrLiveHead, SabrSession, SegmentRequest, WantedSegment,
+    reload_payload_decodes, validate_sabr_url, write_ump_varint, BufferedRange, BytesTransport,
+    ClientInfo, Error, FormatId, SabrLiveHead, SabrSession, SegmentRequest, WantedSegment,
 };
 
 /// Attempts per segment request, handshake retries included (the
@@ -915,17 +915,18 @@ impl UmpHost {
                     signal: UmpHostSignal::Segment,
                 });
             }
-            if protection_status == Some(3) {
-                return Err(Error::InvalidPoToken);
-            }
-            // A recorded SABR error is terminal, not a handshake:
-            // the session state beside it is applied above (the
-            // redirect/policy a retry would have echoed), a
-            // segment or head in the same answer already
-            // delivered, and re-POSTing would only repeat the
-            // error. A head retained from an earlier handshake
-            // answer still answers instead of being lost to it.
-            if let Some(error) = &parsed.sabr_error {
+            // A refused token and a recorded SABR error are both
+            // terminal, not handshakes: the session state beside
+            // them is applied above (the redirect/policy a retry
+            // would have echoed), a segment or head in the same
+            // answer already delivered, and re-POSTing would only
+            // repeat them. A head retained from an earlier
+            // handshake answer still answers instead of being
+            // lost to either, with status 3 reported in the
+            // response as when it rides beside the head itself;
+            // without a head, the refused token outranks the
+            // recorded error.
+            if protection_status == Some(3) || parsed.sabr_error.is_some() {
                 if let Some((head, ump)) = last_head.take() {
                     return Ok(UmpHostResponse {
                         ump,
@@ -935,10 +936,15 @@ impl UmpHost {
                         signal: UmpHostSignal::LiveHead,
                     });
                 }
-                return Err(Error::Sabr {
-                    kind: error.kind.clone(),
-                    code: error.code,
-                });
+                if protection_status == Some(3) {
+                    return Err(Error::InvalidPoToken);
+                }
+                if let Some(error) = &parsed.sabr_error {
+                    return Err(Error::Sabr {
+                        kind: error.kind.clone(),
+                        code: error.code,
+                    });
+                }
             }
             // Handshake answer (redirect, policy, context update, or
             // an empty segment): session state is applied above, so
@@ -972,10 +978,15 @@ impl UmpHost {
 }
 
 /// The framed `RELOAD_PLAYER_RESPONSE` part of an answer, for
-/// the latch: judged against [`MAX_RELOAD_LATCH_BYTES`] before
-/// the copy, empty when the part frames past it (the structured
-/// signal still latches; only the raw re-return is dropped).
-/// The body already parsed, so the walk only re-reads framing.
+/// the latch: the first part that both frames inside
+/// [`MAX_RELOAD_LATCH_BYTES`] (judged before the copy and before
+/// any decode scan) and decodes as the reload the parser
+/// signaled on. A malformed or oversized reload part before it
+/// must not be retained instead (the bridge would fail to decode
+/// the re-return, or get nothing) while a usable part sits later
+/// in the same answer; empty only when no part qualifies (the
+/// structured signal still latches). The body already parsed, so
+/// the walk only re-reads framing.
 fn reload_latch_bytes(body: &[u8]) -> Vec<u8> {
     let mut rest = body;
     while !rest.is_empty() {
@@ -991,12 +1002,11 @@ fn reload_latch_bytes(body: &[u8]) -> Vec<u8> {
         let Some(framed) = framed.filter(|framed| *framed <= rest.len()) else {
             return Vec::new();
         };
-        if part_type == part_id::RELOAD_PLAYER_RESPONSE {
-            return if framed <= MAX_RELOAD_LATCH_BYTES {
-                rest[..framed].to_vec()
-            } else {
-                Vec::new()
-            };
+        if part_type == part_id::RELOAD_PLAYER_RESPONSE
+            && framed <= MAX_RELOAD_LATCH_BYTES
+            && reload_payload_decodes(&rest[used + size_used..framed])
+        {
+            return rest[..framed].to_vec();
         }
         rest = &rest[framed..];
     }
@@ -1420,7 +1430,15 @@ mod tests {
             part_id::RELOAD_PLAYER_RESPONSE,
             &oversized_payload,
         );
-        let transport = QueueTransport::new(vec![both.clone(), oversized.clone()]);
+        // A malformed reload part and an oversized one before a
+        // usable part: the latch retains the usable part, not
+        // the malformed first part the parser skipped whole nor
+        // nothing for the oversized one it dropped.
+        let mut mixed = Vec::new();
+        encode_ump_part(&mut mixed, part_id::RELOAD_PLAYER_RESPONSE, &[8, 1]);
+        mixed.extend_from_slice(&oversized);
+        mixed.extend_from_slice(&reload);
+        let transport = QueueTransport::new(vec![both.clone(), oversized.clone(), mixed.clone()]);
         let mut host = host();
 
         let response = host.handle(&transport, &bridge_request()).unwrap();
@@ -1438,7 +1456,16 @@ mod tests {
         assert!(response.ump.is_empty());
         assert_eq!(response.signal, UmpHostSignal::ReloadPlayer);
         assert_eq!(response.attempts, 0);
-        assert_eq!(transport.seen.borrow().len(), 2);
+
+        host.reset_session();
+        let response = host.handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.ump, mixed);
+        assert_eq!(response.signal, UmpHostSignal::ReloadPlayer);
+        let response = host.handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.ump, reload);
+        assert_eq!(response.signal, UmpHostSignal::ReloadPlayer);
+        assert_eq!(response.attempts, 0);
+        assert_eq!(transport.seen.borrow().len(), 3);
     }
 
     #[test]
@@ -1604,11 +1631,32 @@ mod tests {
         varint_field(&mut protection, 1, 3);
         let mut body = Vec::new();
         encode_ump_part(&mut body, part_id::STREAM_PROTECTION_STATUS, &protection);
-        let transport = QueueTransport::new(vec![body]);
+        let transport = QueueTransport::new(vec![body.clone()]);
         assert_eq!(
             host().handle(&transport, &bridge_request()),
             Err(Error::InvalidPoToken)
         );
+
+        // A head retained from an earlier handshake answer is
+        // not swallowed by a refused token on a later attempt:
+        // it answers with status 3 reported, as when the status
+        // rides beside the head in one answer.
+        let mut redirect = Vec::new();
+        bytes_field(
+            &mut redirect,
+            1,
+            b"https://rr2---sn-def.googlevideo.com/videoplayback?sabr=2",
+        );
+        let mut handshake_head = Vec::new();
+        encode_ump_part(&mut handshake_head, part_id::SABR_REDIRECT, &redirect);
+        handshake_head.extend_from_slice(&live_head_ump());
+        let transport = QueueTransport::new(vec![handshake_head, body]);
+        let response = host().handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.signal, UmpHostSignal::LiveHead);
+        assert_eq!(response.attempts, 2);
+        assert_eq!(response.stream_protection_status, Some(3));
+        assert_eq!(response.ump, live_head_ump());
+        assert_eq!(response.live_head.unwrap().sequence_number, 100);
 
         // Endless handshake answers stop at the attempt cap.
         let mut redirect = Vec::new();

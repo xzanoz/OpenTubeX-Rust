@@ -20,8 +20,6 @@ jobs:
     if: github.repository == 'OpenTubeX/OpenTubeX'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
     defaults:
       run:
         shell: bash
@@ -67,6 +65,10 @@ jobs:
       - name: Select release milestone
         id: milestone
         if: steps.update.outputs.changes
+        # Only this step talks to the GitHub API; checkout and the
+        # digest update above run without the sync token.
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
         run: |
           milestone=$(gh api --paginate "repos/$GITHUB_REPOSITORY/milestones?state=open&per_page=100" |
             jq -s '[.[][] | select(.title | test("[0-9]+\\.[0-9]+"))] |

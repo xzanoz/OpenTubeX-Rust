@@ -72,7 +72,7 @@ import { createReadStream } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 const SECRET_KEY =
-  /token|secret|passkey|keystore|hmac|password|passwd|passphrase|passcode|pincode|authorization|cookie|device[-_]?code|user[-_]?code|verification[-_]?code|auth[-_]?code|api[-_]?key|client[-_]?id|credential|session|bearer|private[-_]?key|one[-_]?time[-_]?code|oauth|jwt|otp|totp|csrf|xsrf|signature|signing|encryption[-_]?key|master[-_]?key|access[-_]?key|(?:confirmation|activation|login|security|recovery|backup|authentication)[-_]?code|(?:recovery|backup)[-_]?phrase|(^|[-_])(?:auth|pass|pwd|pin|salt)($|[-_])/i
+  /token|secret|passkey|keystore|hmac|password|passwd|passphrase|passcode|pincode|authorization|cookie|device[-_]?code|user[-_]?code|verification[-_]?code|auth[-_]?code|api[-_]?key|client[-_]?id|credential|session|bearer|private[-_]?key|one[-_]?time[-_]?code|oauth|jwt|otp|totp|mfa|2fa|two[-_]?factor|csrf|xsrf|signature|signing|encryption[-_]?key|master[-_]?key|access[-_]?key|(?:confirmation|activation|login|security|recovery|backup|authentication)[-_]?code|(?:recovery|backup)[-_]?phrase|(^|[-_])(?:auth|pass|pwd|pin|salt)($|[-_])/i
 // The short names a device-code snapshot actually uses (code,
 // passcode, pinCode, authValue, key, mfa, seed) at a word edge
 // or camel boundary, without matching author, monkey,
@@ -143,8 +143,11 @@ function scanSecrets (value) {
       // A passphrase's words are the secret too: one word of
       // it posing as an id or login is scrubbed, not echoed
       // as the whole phrase's harmless-looking fragment.
+      // Hyphen and underscore separate fragments the same
+      // way spaces do: one segment of a joined token is
+      // still that token's fragment.
       for (const word of trimmed.slice(0, 10_000)
-        .split(/[^A-Za-z0-9_-]+/)) {
+        .split(/[^A-Za-z0-9]+/)) {
         if (word.length >= 4 && word.length <= 64) {
           values.add(word.toLowerCase())
         }
@@ -208,6 +211,21 @@ const FAILURE_STATUSES = new Set([
   'not-success', 'non-success', 'unavailable', 'gone',
   'internal-error', 'service-unavailable', 'too-many-requests'
 ])
+// A failure status with words around it ('denied by server',
+// 'unsuccessful attempt', 'expired token') is still that
+// failure: match a known status as a hyphen-bounded part of
+// the normalized phrase, not only as the whole string. The
+// boundary keeps 'unblocked' from reading as 'blocked'.
+const isFailureStatus = (value) => {
+  if (typeof value !== 'string') return false
+  const normalized = value.toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  return [...FAILURE_STATUSES].some((status) =>
+    normalized === status ||
+    normalized.startsWith(`${status}-`) ||
+    normalized.endsWith(`-${status}`) ||
+    normalized.includes(`-${status}-`))
+}
 // Boolean claim fields: false (or the string 'false') under any
 // of these names contradicts a success status in the section.
 // Boolean failure flags: true (or 'true'/'yes'/1) under any of
@@ -284,13 +302,7 @@ function deepError (section) {
           ((name === 'status' || name === 'state' ||
               name === 'result' || name === 'outcome' ||
               name === 'verdict') &&
-            typeof entry === 'string' &&
-            (FAILURE_STATUSES.has(entry.toLowerCase()
-              .replace(/[^a-z0-9]+/g, '-')
-              .replace(/^-|-$/g, '')) ||
-              /(^|-)(error|failed|failure|unavailable)(-|$)/
-                .test(entry.toLowerCase()
-                  .replace(/[^a-z0-9]+/g, '-')))) ||
+            isFailureStatus(entry)) ||
           // A section (or the snapshot) labelling its own
           // evidence anything but live contradicts a live pass.
           ((name === 'evidencetier' || name === 'tier') &&
@@ -784,10 +796,7 @@ export function recordTwitchAccountEvidence (snapshot) {
       (name === 'verdict' && typeof value === 'string' &&
         value.toLowerCase() !== (top ? 'manual-pending' : 'passed')) ||
       ((name === 'result' || name === 'outcome') &&
-        typeof value === 'string' &&
-        FAILURE_STATUSES.has(value.toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-|-$/g, ''))) ||
+        isFailureStatus(value)) ||
       (FAILURE_FIELDS.has(name) &&
         (value === true || value === 1 ||
           (typeof value === 'string' &&
@@ -800,10 +809,7 @@ export function recordTwitchAccountEvidence (snapshot) {
             ['false', 'no', 'off', '0'].includes(
               value.trim().toLowerCase())))) ||
       ((name === 'status' || name === 'state') &&
-        typeof value === 'string' &&
-        FAILURE_STATUSES.has(value.toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-|-$/g, '')))
+        isFailureStatus(value))
   }
   const wrapperClaim = (() => {
     if (!hasWrapper || ambiguousWrapper) return false

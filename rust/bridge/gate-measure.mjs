@@ -98,7 +98,19 @@ function assetRefs(html) {
     // build (and hides the cross-origin load) exactly like
     // missing the wasm.
     ...[...html.matchAll(/["'`]((?:(?:https?:)?\/\/[\w\-./@%~+:\[\]]+|(?:\.\.?\/|\/)?[\w@~][\w\-./@%~+]*)\.(?:m?js|css|wasm|json)(?:[?#][^"'`]*)?)["'`]/gi)]
+      .map(match => match[1]),
+    // Extensionless import specifiers are loads too:
+    // import 'https://esm.sh/lit' and import('./lazy-chunk')
+    // name no .js, so the quoted-path pattern above missed both,
+    // and a CDN bundle read as no external load at all. Only
+    // path/URL spellings count; a bare specifier ('lit') resolves
+    // through the import map, not against the page URL, and a
+    // template with ${} names no single file to fetch.
+    ...[...html.matchAll(/\b(?:from|import|importScripts)\s*\(?\s*["'`]([^"'`]+)["'`]/g)]
       .map(match => match[1])
+      .filter(ref => !ref.includes('${') &&
+        (/^(?:https?:)?\/\//i.test(ref) || /^\.\.?\//.test(ref) ||
+          ref.startsWith('/')))
   ]
 }
 

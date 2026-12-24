@@ -47,6 +47,7 @@ jobs:
       # The analysis job can't do this itself: Scorecard rejects results from
       # jobs with `run` steps.
       - name: Wait until the latest commit is listed as validated
+        timeout-minutes: 235
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -73,6 +74,7 @@ jobs:
     needs: wait-for-validation
     name: Scorecard analysis
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     permissions:
       # Upload the results to code scanning
@@ -82,11 +84,13 @@ jobs:
 
     steps:
       - name: Checkout repository
+        timeout-minutes: 10
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Run analysis
+        timeout-minutes: 20
         # Pinned to v2.5.0 because the v2.6.0 image can't be pulled from GHCR:
         # https://github.com/ossf/scorecard-action/issues/1752
         uses: ossf/scorecard-action@fa7117db83c52d787ae5a89f350999701505d78e # v2.5.0
@@ -98,13 +102,18 @@ jobs:
           publish_results: true
 
       - name: Upload artifact
+        timeout-minutes: 10
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: SARIF file
           path: results.sarif
+          # error, not the warn default: a missing SARIF means the
+          # analysis produced nothing to publish.
+          if-no-files-found: error
           retention-days: 5
 
       - name: Upload to code scanning
+        timeout-minutes: 10
         uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: results.sarif

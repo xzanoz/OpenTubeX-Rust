@@ -117,9 +117,12 @@
 //! session, the closed stack, or watch history. Settings
 //! theme changes apply to the document root at once (the
 //! resolved light/dark palette plus `data-theme` attributes);
-//! pairing requests land in a shell-owned state signal and
-//! report that no sync pairing handler exists in this build
-//! yet, instead of pending forever. Shell
+//! pairing requests land in a shell-owned state signal: in
+//! the Tauri shell they run through the shell's
+//! `pairing_action` command and, after a used invite, poll
+//! `pairing_status` until the transfer lands in the sync
+//! settings; on the plain web they report honestly that
+//! pairing needs the shell, instead of pending forever. Shell
 //! deep links land the same way: at startup the renderer
 //! takes the queued link through `deep_link_take` and then
 //! listens for `deep-link` events, mapping each YouTube URL
@@ -226,9 +229,10 @@ use crate::screens::extra::{
 use crate::screens::home::{FeedStatus, Home, HomeRecommendations, Subscriptions};
 use crate::screens::library::{History, HistoryEntry, SubscribedChannels, UserPlaylists};
 use crate::screens::misc::{
-    playlist_from_value, search_results_from_value, ChannelHeader, ChannelInfo,
-    InvidiousInstancesState, PairingAction, PairingState, PlaylistHeader, PlaylistList, SearchKind,
-    SearchResults, SettingDef, Settings, ThemeChange, VideoRow, WatchInfo, WatchShell,
+    pairing_state_from_reply, playlist_from_value, search_results_from_value, ChannelHeader,
+    ChannelInfo, InvidiousInstancesState, PairingAction, PairingState, PlaylistHeader,
+    PlaylistList, SearchKind, SearchResults, SettingDef, Settings, ThemeChange, VideoRow,
+    WatchInfo, WatchShell,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::screens::misc::{INVIDIOUS_INSTANCES_STATIC_PATH, INVIDIOUS_INSTANCES_URL};
@@ -1549,15 +1553,258 @@ fn apply_theme(data: &AppData) {
     let _ = data;
 }
 
-/// The pairing outcome this renderer can honestly report:
-/// no shell command runs the sync pairing exchange yet, so
-/// a request ends in this error in the shell-owned
-/// [`PairingState`] instead of pending forever. The typed
-/// request is the seam the shell handler replaces.
+/// The pairing outcome the plain web can honestly report:
+/// the exchange runs in the Tauri shell, so a web request
+/// ends in this error in the shell-owned [`PairingState`]
+/// instead of pending forever, and no invoke is attempted.
 fn pairing_unavailable(_action: &PairingAction) -> PairingState {
     PairingState::Error(
-        "Pairing needs the sync shell handler, which this build does not have yet.".to_owned(),
+        "Pairing needs the Tauri shell; the web build cannot pair devices.".to_owned(),
     )
+}
+
+/// Which pairing request is current: a new request bumps the
+/// generation, so a late reply or poll from the previous one
+/// is dropped instead of overwriting the newer state.
+static PAIRING_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn pairing_generation_current(generation: u64) -> bool {
+    PAIRING_GENERATION.load(std::sync::atomic::Ordering::Relaxed) == generation
+}
+
+/// How often a used invite asks the shell whether the other
+/// device approved, and how many asks before giving up
+/// (about five minutes at this interval).
+const PAIRING_POLL_SECS: f64 = 5.0;
+const PAIRING_POLL_ATTEMPTS: u32 = 60;
+
+/// The shell's `pairing_action` arguments for one request,
+/// camelCase keys per Tauri's command macro; the side the
+/// request does not carry stays null.
+fn pairing_action_args(action: &PairingAction) -> Value {
+    match action {
+        PairingAction::Create {
+            device_name,
+            origin,
+            account_id,
+            device_id,
+        } => json!({
+            "action": "createPairingCode",
+            "deviceName": device_name,
+            "code": Value::Null,
+            "origin": origin,
+            "invite": false,
+            "accountId": account_id,
+            "deviceId": device_id,
+        }),
+        PairingAction::Use {
+            code,
+            origin,
+            invite,
+            device_name,
+            device_id,
+        } => json!({
+            "action": "usePairingCode",
+            "deviceName": device_name,
+            "code": code,
+            "origin": origin,
+            "invite": invite,
+            "accountId": Value::Null,
+            "deviceId": device_id,
+        }),
+    }
+}
+
+/// One non-empty string field of a shell pairing reply. The
+/// error names no value: replies carry codes and secrets.
+fn pairing_reply_str<'a>(reply: &'a Value, key: &str) -> Result<&'a str, String> {
+    reply
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "The shell returned an unexpected pairing reply.".to_owned())
+}
+
+/// A `pairing_action` reply as the state Settings renders:
+/// only the created code (and its comparison code, when the
+/// shell minted one) is a success. The screen's reply parser
+/// validates the shape; a paired or waiting reply here
+/// carries no transfer to save, so it is an error, never a
+/// faked pairing.
+fn pairing_created_state(reply: &Value) -> Result<PairingState, String> {
+    match pairing_state_from_reply(reply) {
+        Ok(state @ PairingState::Created { .. }) => Ok(state),
+        Ok(_) => Err("The shell returned an unexpected pairing reply.".to_owned()),
+        Err(message) => Err(message),
+    }
+}
+
+/// What one `pairing_status` reply means: keep waiting, or
+/// the transfer landed and these sync settings are saved
+/// through the same settings data `on_change` writes.
+#[derive(Debug, PartialEq, Eq)]
+enum PairingStatus {
+    Waiting,
+    Paired {
+        origin: String,
+        settings: Vec<(&'static str, String)>,
+    },
+}
+
+fn pairing_status_outcome(reply: &Value) -> Result<PairingStatus, String> {
+    match reply.get("state").and_then(Value::as_str) {
+        Some("waiting") => Ok(PairingStatus::Waiting),
+        Some("paired") => {
+            let origin = pairing_reply_str(reply, "origin")?;
+            let transfer = reply
+                .get("transfer")
+                .ok_or_else(|| "The shell returned an unexpected pairing reply.".to_owned())?;
+            // The verification code proves the transfer is the
+            // one this device asked for; it is checked for
+            // presence and never stored or logged.
+            pairing_reply_str(transfer, "verificationCode")?;
+            Ok(PairingStatus::Paired {
+                origin: origin.to_owned(),
+                settings: vec![
+                    ("syncServerUrl", origin.to_owned()),
+                    (
+                        "syncServerUsername",
+                        pairing_reply_str(transfer, "username")?.to_owned(),
+                    ),
+                    (
+                        "syncServerToken",
+                        pairing_reply_str(transfer, "token")?.to_owned(),
+                    ),
+                    (
+                        "syncServerPrivacyKey",
+                        pairing_reply_str(transfer, "key")?.to_owned(),
+                    ),
+                    (
+                        "syncServerPrivacySalt",
+                        pairing_reply_str(transfer, "salt")?.to_owned(),
+                    ),
+                    (
+                        "syncServerDeviceId",
+                        pairing_reply_str(reply, "recipientDeviceId")?.to_owned(),
+                    ),
+                    (
+                        "syncServerDeviceName",
+                        // A device may honestly have no name yet;
+                        // the field must still be a string.
+                        reply
+                            .get("recipientDeviceName")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                "The shell returned an unexpected pairing reply.".to_owned()
+                            })?
+                            .to_owned(),
+                    ),
+                ],
+            })
+        }
+        _ => Err("The shell returned an unexpected pairing reply.".to_owned()),
+    }
+}
+
+/// Runs one pairing request: pending at once, the shell's
+/// `pairing_action` in the Tauri shell, the honest
+/// unavailable error on the plain web. A used invite then
+/// polls for the approval; a created invite waits on the
+/// other device, so this side never polls for it.
+fn start_pairing(
+    action: PairingAction,
+    data: RwSignal<AppData>,
+    pairing_state: RwSignal<PairingState>,
+) {
+    let generation = PAIRING_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !in_tauri_shell() {
+        pairing_state.set(pairing_unavailable(&action));
+        return;
+    }
+    pairing_state.set(PairingState::pending(&action));
+    let poll_after = matches!(&action, PairingAction::Use { invite: true, .. });
+    invoke_shell(
+        "pairing_action",
+        pairing_action_args(&action),
+        Box::new(move |reply| {
+            if !pairing_generation_current(generation) {
+                return;
+            }
+            match reply {
+                Ok(reply) => match pairing_created_state(&reply) {
+                    Ok(state) => {
+                        pairing_state.set(state);
+                        if poll_after {
+                            poll_pairing_status(
+                                data,
+                                pairing_state,
+                                generation,
+                                PAIRING_POLL_ATTEMPTS,
+                            );
+                        }
+                    }
+                    Err(message) => pairing_state.set(PairingState::Error(message)),
+                },
+                Err(message) => pairing_state.set(PairingState::Error(message)),
+            }
+        }),
+    );
+}
+
+/// Asks the shell for the used invite's outcome until it
+/// pairs, fails, or the attempts run out. Off wasm
+/// `after_secs` never fires, so nothing polls there.
+fn poll_pairing_status(
+    data: RwSignal<AppData>,
+    pairing_state: RwSignal<PairingState>,
+    generation: u64,
+    attempts_left: u32,
+) {
+    if attempts_left == 0 {
+        if pairing_generation_current(generation) {
+            pairing_state.set(PairingState::Error(
+                "Pairing timed out waiting for the other device. Try again.".to_owned(),
+            ));
+        }
+        return;
+    }
+    after_secs(
+        PAIRING_POLL_SECS,
+        Box::new(move || {
+            if !pairing_generation_current(generation) {
+                return;
+            }
+            invoke_shell(
+                "pairing_status",
+                json!({}),
+                Box::new(move |reply| {
+                    if !pairing_generation_current(generation) {
+                        return;
+                    }
+                    match reply {
+                        Ok(reply) => match pairing_status_outcome(&reply) {
+                            Ok(PairingStatus::Waiting) => poll_pairing_status(
+                                data,
+                                pairing_state,
+                                generation,
+                                attempts_left - 1,
+                            ),
+                            Ok(PairingStatus::Paired { origin, settings }) => {
+                                data.update(|data| {
+                                    for (key, value) in settings {
+                                        data.settings.insert(key.to_owned(), json!(value));
+                                    }
+                                });
+                                pairing_state.set(PairingState::Paired { origin });
+                            }
+                            Err(message) => pairing_state.set(PairingState::Error(message)),
+                        },
+                        Err(message) => pairing_state.set(PairingState::Error(message)),
+                    }
+                }),
+            );
+        }),
+    );
 }
 
 /// Settings rows from the stored settings map: booleans toggle,
@@ -9251,7 +9498,7 @@ fn render_destination(
                     })
                     applied_theme=applied_theme
                     on_pairing=Callback::new(move |action: PairingAction| {
-                        pairing_state.set(pairing_unavailable(&action));
+                        start_pairing(action, data, pairing_state);
                     })
                     pairing_state=pairing_state
                 />
@@ -13288,12 +13535,161 @@ mod tests {
         data.settings.insert("baseTheme".into(), json!("myTheme"));
         assert_eq!(resolved_theme(&data, true), ("myTheme".to_owned(), false));
         assert_eq!(resolved_theme(&data, false), ("myTheme".to_owned(), true));
-        // Pairing ends in a named error, never pending.
+        // Pairing on the plain web ends in a named error,
+        // never pending.
         let state = pairing_unavailable(&PairingAction::Create {
             device_name: "desk".into(),
+            origin: "https://sync.example".into(),
+            account_id: "acct".into(),
+            device_id: "dev-1".into(),
         });
         assert!(!state.is_pending());
         assert!(matches!(state, PairingState::Error(_)));
+    }
+
+    #[test]
+    fn pairing_replies_map_to_state_and_sync_settings() {
+        // The invoke arguments carry the whole contract shape,
+        // null on the side the request does not have.
+        assert_eq!(
+            pairing_action_args(&PairingAction::Create {
+                device_name: "desk".into(),
+                origin: "https://sync.example".into(),
+                account_id: "acct".into(),
+                device_id: "dev-1".into(),
+            }),
+            json!({
+                "action": "createPairingCode",
+                "deviceName": "desk",
+                "code": Value::Null,
+                "origin": "https://sync.example",
+                "invite": false,
+                "accountId": "acct",
+                "deviceId": "dev-1",
+            })
+        );
+        assert_eq!(
+            pairing_action_args(&PairingAction::Use {
+                code: "opentubex-pairing-invite:abc".into(),
+                origin: "https://sync.example".into(),
+                invite: true,
+                device_name: "phone".into(),
+                device_id: "dev-2".into(),
+            }),
+            json!({
+                "action": "usePairingCode",
+                "deviceName": "phone",
+                "code": "opentubex-pairing-invite:abc",
+                "origin": "https://sync.example",
+                "invite": true,
+                "accountId": Value::Null,
+                "deviceId": "dev-2",
+            })
+        );
+        // A created reply is the code Settings shows; the
+        // comparison code is optional, anything else errors
+        // without echoing the reply.
+        assert_eq!(
+            pairing_created_state(&json!({
+                "state": "created",
+                "code": "opentubex-pairing-invite:xyz",
+                "comparisonCode": "123456",
+            })),
+            Ok(PairingState::Created {
+                code: "opentubex-pairing-invite:xyz".into(),
+                comparison_code: Some("123456".into()),
+            })
+        );
+        assert_eq!(
+            pairing_created_state(&json!({ "state": "created", "code": "abc" })),
+            Ok(PairingState::Created {
+                code: "abc".into(),
+                comparison_code: None,
+            })
+        );
+        assert!(pairing_created_state(&json!({ "state": "waiting" })).is_err());
+        // Paired from `pairing_action` carries no transfer to
+        // save, so it is never shown as a finished pairing.
+        assert!(pairing_created_state(&json!({
+            "state": "paired",
+            "origin": "https://sync.example",
+        }))
+        .is_err());
+        assert!(pairing_created_state(&json!({ "state": "created", "code": "" })).is_err());
+        // Waiting keeps polling; paired maps the transfer onto
+        // the sync settings, verification code excluded.
+        assert_eq!(
+            pairing_status_outcome(&json!({
+                "state": "waiting",
+                "origin": "https://sync.example",
+            })),
+            Ok(PairingStatus::Waiting)
+        );
+        assert_eq!(
+            pairing_status_outcome(&json!({
+                "state": "paired",
+                "origin": "https://sync.example",
+                "recipientDeviceId": "dev-2",
+                "recipientDeviceName": "phone",
+                "transfer": {
+                    "username": "zan",
+                    "token": "tok",
+                    "key": "privacy-key",
+                    "salt": "privacy-salt",
+                    "verificationCode": "123456",
+                },
+            })),
+            Ok(PairingStatus::Paired {
+                origin: "https://sync.example".into(),
+                settings: vec![
+                    ("syncServerUrl", "https://sync.example".into()),
+                    ("syncServerUsername", "zan".into()),
+                    ("syncServerToken", "tok".into()),
+                    ("syncServerPrivacyKey", "privacy-key".into()),
+                    ("syncServerPrivacySalt", "privacy-salt".into()),
+                    ("syncServerDeviceId", "dev-2".into()),
+                    ("syncServerDeviceName", "phone".into()),
+                ],
+            })
+        );
+        // A paired reply missing a secret is an error, and the
+        // error carries none of the values it did carry.
+        let error = pairing_status_outcome(&json!({
+            "state": "paired",
+            "origin": "https://sync.example",
+            "recipientDeviceId": "dev-2",
+            "recipientDeviceName": "phone",
+            "transfer": {
+                "username": "zan",
+                "key": "privacy-key",
+                "salt": "privacy-salt",
+                "verificationCode": "123456",
+            },
+        }))
+        .unwrap_err();
+        assert!(!error.contains("privacy-key"));
+        assert!(pairing_status_outcome(&json!({ "state": "mystery" })).is_err());
+        // An unnamed recipient device still pairs; only the
+        // name setting lands empty.
+        let unnamed = pairing_status_outcome(&json!({
+            "state": "paired",
+            "origin": "https://sync.example",
+            "recipientDeviceId": "dev-2",
+            "recipientDeviceName": "",
+            "transfer": {
+                "username": "zan",
+                "token": "tok",
+                "key": "privacy-key",
+                "salt": "privacy-salt",
+                "verificationCode": "123456",
+            },
+        }))
+        .expect("paired");
+        assert!(matches!(
+            unnamed,
+            PairingStatus::Paired { settings, .. }
+                if settings.contains(&("syncServerDeviceName", String::new()))
+        ));
     }
 
     #[test]

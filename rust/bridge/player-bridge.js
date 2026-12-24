@@ -3979,6 +3979,17 @@ const isPoToken = token => typeof token === 'string' &&
   token.length <= PO_MAX_TOKEN_CHARS &&
   /^[A-Za-z0-9_-]+={0,2}$/.test(token)
 
+// Parse a mint answer without letting the parser's error ride
+// back: V8's JSON.parse message quotes an excerpt of the body,
+// and these bodies carry challenge data and the integrity token.
+function poParseJson(text) {
+  try {
+    return JSON.parse(text)
+  } catch {
+    throw new Error('BotGuard response is not valid JSON')
+  }
+}
+
 // One mint request, answered as { ok, status, text } with the
 // body capped at maxBytes while it is read: a hostile or broken
 // endpoint (the interpreter URL names any https host) must not
@@ -4008,9 +4019,18 @@ async function poRequest(deadline, url, init, maxBytes) {
     if (!reader) {
       // No stream to cap (older WebView, test doubles): the
       // answer is already whole, so the cap can only refuse it.
-      const text = typeof response.text === 'function'
-        ? await response.text()
-        : JSON.stringify(await response.json())
+      let text
+      if (typeof response.text === 'function') {
+        text = await response.text()
+      } else {
+        // Same excerpt rule as poParseJson: a json() SyntaxError
+        // quotes the body it failed on.
+        try {
+          text = JSON.stringify(await response.json())
+        } catch {
+          throw new Error('BotGuard response is not valid JSON')
+        }
+      }
       if (new TextEncoder().encode(text).length > maxBytes) {
         throw new Error('BotGuard response exceeds the size limit')
       }
@@ -4200,7 +4220,7 @@ async function mintPoTokenInner(options = {}, deadline) {
       // Status only: the URL and body can echo session tokens and
       // must never ride an error back to the host or a log.
       if (!answer.ok) throw new Error(`att/get failed with status ${answer.status}`)
-      challengeData = JSON.parse(answer.text)
+      challengeData = poParseJson(answer.text)
     } catch (error) {
       throw bridgeFail('po-token/challenge-failed', 'Failed to get BotGuard challenge', error)
     }
@@ -4287,7 +4307,7 @@ async function mintPoTokenInner(options = {}, deadline) {
     body: JSON.stringify([requestKey, botGuardResponse])
   }, PO_MAX_GENERATE_IT_BYTES)
   if (!answer.ok) throw new Error(`GenerateIT failed with status ${answer.status}`)
-  const response = JSON.parse(answer.text)
+  const response = poParseJson(answer.text)
   if (typeof response?.[0] !== 'string' || !response[0] ||
       response[0].length > PO_MAX_INTEGRITY_TOKEN_CHARS) {
     throw bridgeFail('po-token/mint-failed', 'Could not get integrity token')

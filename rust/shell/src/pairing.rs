@@ -37,37 +37,51 @@
 //! HTTP LAN server; the recipient token and the account
 //! token must not cross a plaintext hop from this shell.
 //!
-//! What is not real yet: the wiring. The renderer's
-//! `pairing_unavailable` in `app.rs` stays the honest
-//! outcome until a Tauri command owns the flow state
-//! (recipient private key, invite, privacy transfer) and
-//! drives [`PairingClient`] plus [`ShellHpke`] through it,
-//! so [`pairing_handler`] still refuses the exchange by
-//! name and no Tauri command is exposed: an invite code
-//! carries the pairing secret, so it must not reach the
-//! renderer before that state exists, and the exchange
-//! actions must not look wired while they refuse. Next
-//! step: that command and its state, in `lib.rs` and the
-//! renderer, which are outside this module.
+//! The wiring is real for two of the three flows:
+//! [`pairing_action`] mints an invite for a connected
+//! device (`createPairingCode`) and registers a recipient
+//! from a pasted invite (`usePairingCode` with
+//! `invite: true`), and [`pairing_status`] polls that
+//! recipient session, then consumes and opens the sealed
+//! transfer once it is approved. [`PairingFlowState`]
+//! holds the one active flow shell-side, so the recipient
+//! private key and pairing secret never cross to the
+//! renderer; only the codes meant to be shown and, after
+//! approval, the transfer the renderer stores in settings
+//! do. The approver flow (`usePairingCode` with
+//! `invite: false`, approving a scanned QR request) is
+//! still a gap: it needs the account token and the privacy
+//! transfer, which the renderer does not pass to the
+//! command yet, so that action refuses by name instead of
+//! pretending. Pairing is therefore not end-to-end in
+//! this build: a device can be added from an invite, but
+//! this device cannot yet approve another device's QR
+//! request. [`pairing_handler`] is the legacy synchronous
+//! entry point and refuses everything; the commands are
+//! the real path.
 //!
-//! Caller boundary: `lib.rs` registers `mod pairing;` (the
+//! Caller boundary: `lib.rs` registers `mod pairing;`,
+//! manages [`PairingFlowState::default()`], and registers
+//! [`pairing_action`] and [`pairing_status`] (the
 //! coordinator's file, not edited here).
 
 use hpke::rand_core::{Infallible, TryCryptoRng, TryRng};
 use hpke::{Deserializable, Kem as _, OpModeR, OpModeS, PskBundle, Serializable};
 use opentubex_core::sync_pairing_payload::{
-    create_pairing_invite_payload, is_valid_pairing_qr_request, BoundPairingQrRequest,
-    PairingInvite, PairingQrRequest,
+    bind_pairing_request_to_account, create_pairing_invite_payload, create_pairing_qr_payload,
+    is_valid_pairing_qr_request, pairing_comparison_code, parse_pairing_invite_payload,
+    BoundPairingQrRequest, PairingInvite, PairingQrRequest,
 };
 use opentubex_core::sync_pairing_transfer::{
-    create_pairing_invite, EntropySource, PairingHpke, PairingRecipient,
+    create_pairing_invite, create_pairing_recipient, create_pairing_request, decrypt_pairing_key,
+    EntropySource, PairingHpke, PairingRecipient,
 };
 use opentubex_core::sync_server_pairing::{
     base64_url_to_bytes, has_exact_fields, is_canonical_base64_url, is_normalized_pairing_origin,
     is_valid_account_id, is_valid_token, pairing_session_matches_request, parse_encrypted_payload,
-    PairingRequest, PairingSession, DEVICE_ID_BYTES, HPKE_INFO, MAX_ENCRYPTED_PAYLOAD_BYTES,
-    PAIRING_PROTOCOL_VERSION, PAIRING_SECRET_BYTES, RECIPIENT_TOKEN_BYTES, SESSION_FIELDS,
-    SESSION_ID_BYTES, X25519_PUBLIC_KEY_BYTES,
+    PairingRequest, PairingSession, DEVICE_ID_BYTES, HPKE_INFO, INVALID_PAIRING_CODE_MESSAGE,
+    MAX_ENCRYPTED_PAYLOAD_BYTES, PAIRING_PROTOCOL_VERSION, PAIRING_SECRET_BYTES,
+    RECIPIENT_TOKEN_BYTES, SESSION_FIELDS, SESSION_ID_BYTES, X25519_PUBLIC_KEY_BYTES,
 };
 
 /// The one suite this adapter runs, named once so seal and
@@ -92,12 +106,14 @@ const MAX_CIPHERTEXT_BYTES: usize = MAX_ENCRYPTED_PAYLOAD_BYTES - 1 - X25519_PUB
 /// base64url, 43 characters.
 const PSK_ID_BYTES: usize = 43;
 
-/// Why the pairing exchange refuses, in words the renderer can
-/// show as-is. It names the missing piece instead of a generic
-/// failure, so a user (and the next worker) can tell this is a
-/// missing server exchange, not a rejected code.
-pub const PAIRING_UNAVAILABLE: &str = "Pairing is not available in this build yet: \
-    it still needs its shell command.";
+/// Why approving a scanned QR request refuses, in words the
+/// renderer can show as-is. It names the missing pieces
+/// instead of a generic failure, so a user (and the next
+/// worker) can tell this is missing renderer input, not a
+/// rejected code.
+pub const PAIRING_UNAVAILABLE: &str = "Approving a pairing code is not available \
+    in this build yet: it still needs the account token and privacy transfer \
+    from the renderer.";
 
 /// The shell's CSPRNG: `getrandom::fill` is the OS source
 /// (BCryptGenRandom on Windows, where `/dev/urandom` does not
@@ -360,11 +376,12 @@ impl PairingHpke for ShellHpke {
 /// `pairing_invite_code` but with a native entropy source
 /// (the renderer's `BrowserEntropy` fails off wasm). `origin`
 /// must already be normalized and `account_id` a valid
-/// account id, or this returns `None`. The caller must
-/// register the session with the sync server before showing
-/// the code; until that exchange exists this stays
-/// shell-internal and is not a Tauri command. Both return
-/// values carry the pairing secret: neither may be logged.
+/// account id, or this returns `None`. The session registers
+/// with the sync server only when the other device redeems
+/// the invite, as in the source. Both return values carry
+/// the pairing secret: neither may be logged; the code
+/// reaches the renderer only as the value the user is meant
+/// to carry to the other device.
 pub fn create_invite(origin: &str, account_id: &str) -> Option<(PairingInvite, String)> {
     let invite = create_pairing_invite(&mut OsEntropy, origin, account_id)?;
     let code = create_pairing_invite_payload(&invite)?;
@@ -944,18 +961,409 @@ impl<T: PairingTransport> PairingClient<T> {
     }
 }
 
-/// The pairing exchange handler, by the renderer's legacy
-/// action ids (`createPairingCode` / `usePairingCode`, the
-/// `PairingAction::action_payload` spellings in `misc.rs`).
-/// The HPKE adapter and the exchange client are real now,
-/// but both actions also need the command and flow state
-/// that drive them, so both refuse with
-/// [`PAIRING_UNAVAILABLE`] rather than pending forever or
-/// pretending. Unknown actions refuse without echoing the
-/// input back.
+/// One active pairing flow, held shell-side. The recipient
+/// variant owns the private key; it never leaves this
+/// module, and neither variant is `Debug`-printed anywhere
+/// (the core types redact their secrets regardless).
+enum PairingFlow {
+    /// A command step is running against the server. The
+    /// placeholder makes the flow single-flight: a second
+    /// command that arrives mid-step refuses instead of
+    /// racing the first one's state.
+    Busy,
+    /// This device minted an invite for another device.
+    /// Nothing is registered with the server until that
+    /// device redeems it, so there is nothing to poll or
+    /// cancel here; the invite is held so a later approver
+    /// step can bind to it, and so replacing it is explicit.
+    #[allow(dead_code)]
+    Inviter { invite: PairingInvite },
+    /// This device redeemed an invite and waits for the
+    /// inviting account to approve its session.
+    Recipient(Box<RecipientFlow>),
+}
+
+struct RecipientFlow {
+    origin: String,
+    account_id: String,
+    recipient: PairingRecipient<PairingPrivateKey>,
+    request: PairingQrRequest,
+    comparison_code: String,
+}
+
+/// The managed pairing state: at most one flow at a time.
+/// A new valid action replaces the active flow explicitly
+/// (cancelling a replaced recipient session with the
+/// server, best-effort) rather than being refused, because
+/// the renderer has no cancel action to clear an abandoned
+/// flow with; an action that fails validation leaves the
+/// active flow untouched, and a step already running
+/// refuses concurrent commands. Cloning shares the same
+/// flow, which is how the async commands hand it to
+/// `spawn_blocking`.
+#[derive(Clone, Default)]
+pub struct PairingFlowState {
+    inner: std::sync::Arc<std::sync::Mutex<Option<PairingFlow>>>,
+}
+
+impl PairingFlowState {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<PairingFlow>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Starts a step: takes the active flow out and marks
+    /// the state busy. Refuses while another step runs.
+    fn begin(&self) -> Result<Option<PairingFlow>, String> {
+        let mut slot = self.lock();
+        if matches!(*slot, Some(PairingFlow::Busy)) {
+            return Err("A pairing step is already in progress.".to_owned());
+        }
+        Ok(slot.replace(PairingFlow::Busy))
+    }
+
+    fn finish(&self, flow: Option<PairingFlow>) {
+        *self.lock() = flow;
+    }
+
+    /// Takes the recipient flow out for a status step,
+    /// marking the state busy. An inviter flow stays put:
+    /// it has no session to poll, which is reported as no
+    /// waiting session rather than clearing the invite.
+    fn take_recipient(&self) -> Result<Box<RecipientFlow>, String> {
+        let mut slot = self.lock();
+        match slot.as_ref() {
+            Some(PairingFlow::Busy) => Err("A pairing step is already in progress.".to_owned()),
+            Some(PairingFlow::Recipient(_)) => match slot.replace(PairingFlow::Busy) {
+                Some(PairingFlow::Recipient(flow)) => Ok(flow),
+                _ => unreachable!("checked recipient above"),
+            },
+            _ => Err("No pairing session is waiting for approval.".to_owned()),
+        }
+    }
+}
+
+/// An exchange failure in words the renderer can show
+/// as-is. No server text, token, or code is ever included;
+/// the HTTP status is the only detail, because the flow
+/// (and the user) branch on it.
+fn exchange_error(error: PairingExchangeError) -> String {
+    match error {
+        PairingExchangeError::Unsupported => {
+            "This sync server does not support key pairing.".to_owned()
+        }
+        PairingExchangeError::Http(409) => {
+            "This pairing code was already used by another device.".to_owned()
+        }
+        PairingExchangeError::Http(status) => {
+            format!("The sync server refused the pairing request (HTTP {status}).")
+        }
+        PairingExchangeError::Transport => {
+            "Could not reach the sync server. Check the server URL and connection.".to_owned()
+        }
+        PairingExchangeError::InvalidResponse => {
+            "The sync server sent an invalid pairing response.".to_owned()
+        }
+        PairingExchangeError::InvalidInput => "The pairing request was invalid.".to_owned(),
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Best-effort cancel of a flow a new action replaces, so
+/// a replaced recipient session cannot still be approved.
+/// Failure is ignored: the replacement proceeds either
+/// way, and the old session expires on its own.
+fn cancel_replaced<T: PairingTransport>(
+    replaced: Option<PairingFlow>,
+    make_transport: &mut impl FnMut(&str) -> T,
+) {
+    if let Some(PairingFlow::Recipient(flow)) = replaced {
+        if let Some(mut client) =
+            PairingClient::with_transport(&flow.origin, None, make_transport(&flow.origin))
+        {
+            let _ =
+                client.cancel_session(&flow.recipient.session_id, &flow.recipient.recipient_token);
+        }
+    }
+}
+
+/// The `pairing_action` command body, generic over the
+/// transport so tests drive it against a fake. Validation
+/// runs before the active flow is touched, so a rejected
+/// action never destroys a waiting session; once a valid
+/// action starts, it replaces the old flow even if the
+/// server then refuses it.
+#[allow(clippy::too_many_arguments)]
+fn pairing_action_with<T: PairingTransport>(
+    state: &PairingFlowState,
+    action: &str,
+    device_name: &str,
+    code: Option<&str>,
+    origin: Option<&str>,
+    invite: Option<bool>,
+    account_id: Option<&str>,
+    device_id: Option<&str>,
+    mut make_transport: impl FnMut(&str) -> T,
+) -> Result<serde_json::Value, String> {
+    match action {
+        "createPairingCode" => {
+            // The renderer passes the settings sync server
+            // URL and the signed-in account id; without both,
+            // valid and normalized, there is no account to
+            // invite into and nothing is minted.
+            let minted = origin
+                .map(str::trim)
+                .filter(|origin| !origin.is_empty())
+                .zip(account_id.map(str::trim).filter(|id| !id.is_empty()))
+                .and_then(|(origin, account_id)| create_invite(origin, account_id));
+            let Some((invite, code)) = minted else {
+                return Err(
+                    "Pairing needs a sync account: set the sync server URL and sign in first."
+                        .to_owned(),
+                );
+            };
+            let replaced = state.begin()?;
+            cancel_replaced(replaced, &mut make_transport);
+            state.finish(Some(PairingFlow::Inviter { invite }));
+            Ok(serde_json::json!({
+                "state": "created",
+                "code": code,
+                "comparisonCode": null,
+            }))
+        }
+        "usePairingCode" if invite == Some(true) => {
+            let invite = code
+                .and_then(|code| parse_pairing_invite_payload(code.trim()))
+                .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+            // The invite carries the origin and account;
+            // the renderer's origin argument is not trusted
+            // over it.
+            let mut hpke = ShellHpke;
+            let recipient = create_pairing_recipient(
+                &mut hpke,
+                &mut OsEntropy,
+                device_name.trim(),
+                device_id,
+                Some(&invite),
+            )
+            .ok_or_else(|| "A device name is required to pair this device.".to_owned())?;
+            let request = create_pairing_request(&recipient, &invite.origin)
+                .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+            let qr_code = create_pairing_qr_payload(&request)
+                .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+            let comparison_code = pairing_comparison_code(&request)
+                .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+
+            let replaced = state.begin()?;
+            cancel_replaced(replaced, &mut make_transport);
+            let registered = (|| {
+                let mut client = PairingClient::with_transport(
+                    &invite.origin,
+                    None,
+                    make_transport(&invite.origin),
+                )
+                .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+                client.supports_pairing().map_err(exchange_error)?;
+                let session = client.create_session(&recipient).map_err(exchange_error)?;
+                // The echo must be this request, unclaimed
+                // and unexpired, as in the source; anything
+                // else is not the session we registered.
+                if !session.matches_unclaimed_request(&request, false, now_ms()) {
+                    let _ =
+                        client.cancel_session(&recipient.session_id, &recipient.recipient_token);
+                    return Err("The sync server sent an invalid pairing response.".to_owned());
+                }
+                Ok(())
+            })();
+            if let Err(error) = registered {
+                state.finish(None);
+                return Err(error);
+            }
+            state.finish(Some(PairingFlow::Recipient(Box::new(RecipientFlow {
+                origin: invite.origin,
+                account_id: invite.account_id,
+                recipient,
+                request,
+                comparison_code: comparison_code.clone(),
+            }))));
+            Ok(serde_json::json!({
+                "state": "created",
+                "code": qr_code,
+                "comparisonCode": comparison_code,
+            }))
+        }
+        "usePairingCode" => Err(PAIRING_UNAVAILABLE.to_owned()),
+        _ => Err("unknown pairing action".to_owned()),
+    }
+}
+
+/// The `pairing_status` command body, generic over the
+/// transport so tests drive it against a fake. A waiting
+/// or failed poll restores the recipient flow for the
+/// next poll; only a completed pairing (or a transfer
+/// that does not authenticate, after the one-shot consume)
+/// clears it.
+fn pairing_status_with<T: PairingTransport>(
+    state: &PairingFlowState,
+    mut make_transport: impl FnMut(&str) -> T,
+) -> Result<serde_json::Value, String> {
+    let flow = state.take_recipient()?;
+    let origin = flow.origin.clone();
+    let outcome = (|| {
+        let mut client =
+            PairingClient::with_transport(&flow.origin, None, make_transport(&flow.origin))
+                .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+        let session = client
+            .get_session(&flow.recipient.session_id, &flow.recipient.recipient_token)
+            .map_err(exchange_error)?;
+        // Only the inviting account may claim this session,
+        // as in the source poll; unclaimed is the waiting
+        // shape, claimed binds the request to that account.
+        if session
+            .account_id
+            .as_deref()
+            .is_some_and(|account_id| account_id != flow.account_id)
+        {
+            return Err("The pairing request changed on the sync server.".to_owned());
+        }
+        let bound = bind_pairing_request_to_account(flow.request.clone(), flow.account_id.clone())
+            .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+        let matches = if session.account_id.is_none() {
+            session.matches_unclaimed_request(&flow.request, session.approved, now_ms())
+        } else {
+            session.matches_bound_request(&bound, session.approved, now_ms())
+        };
+        if !matches {
+            return Err("The pairing request changed on the sync server.".to_owned());
+        }
+        if !session.approved {
+            return Ok(None);
+        }
+        let consumed = client
+            .consume_session(&flow.recipient.session_id, &flow.recipient.recipient_token)
+            .map_err(exchange_error)?;
+        let mut hpke = ShellHpke;
+        let transfer = decrypt_pairing_key(
+            &mut hpke,
+            &bound,
+            &consumed.approving_device_id,
+            &flow.recipient.recipient_key,
+            &consumed.encrypted_payload,
+        )
+        .map_err(|_| "The pairing response could not be verified.".to_owned())?;
+        // The code inside the transfer is the comparison
+        // code both devices showed; a mismatch means the
+        // approval was not for the request this device
+        // displayed, as in the source.
+        if transfer.verification_code != flow.comparison_code {
+            return Err("The pairing request changed on the sync server.".to_owned());
+        }
+        Ok(Some(transfer))
+    })();
+    match outcome {
+        Ok(None) => {
+            state.finish(Some(PairingFlow::Recipient(flow)));
+            Ok(serde_json::json!({ "state": "waiting", "origin": origin }))
+        }
+        Ok(Some(transfer)) => {
+            let value = serde_json::json!({
+                "state": "paired",
+                "origin": origin,
+                "recipientDeviceId": flow.recipient.recipient_device_id,
+                "recipientDeviceName": flow.recipient.recipient_device_name,
+                "transfer": {
+                    "username": transfer.username,
+                    "token": transfer.token,
+                    "key": transfer.key,
+                    "salt": transfer.salt,
+                    "verificationCode": transfer.verification_code,
+                },
+            });
+            state.finish(None);
+            Ok(value)
+        }
+        Err(error) => {
+            // A consume may already have spent the session
+            // before a verification failure; restoring then
+            // only lets the next poll report the server's
+            // refusal instead of inventing a state here.
+            state.finish(Some(PairingFlow::Recipient(flow)));
+            Err(error)
+        }
+    }
+}
+
+/// Runs one pairing action for the renderer, by the legacy
+/// action ids (`createPairingCode` / `usePairingCode`).
+/// `origin` and `account_id` come from the settings sync
+/// server URL and signed-in account; `code`, `invite`, and
+/// `device_id` describe a pasted code and this device.
+/// The blocking exchange runs on `spawn_blocking`; the
+/// flow state (and the recipient private key in it) stays
+/// shell-side.
+#[tauri::command]
+pub async fn pairing_action(
+    state: tauri::State<'_, PairingFlowState>,
+    action: String,
+    device_name: String,
+    code: Option<String>,
+    origin: Option<String>,
+    invite: Option<bool>,
+    account_id: Option<String>,
+    device_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let flow_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        pairing_action_with(
+            &flow_state,
+            &action,
+            &device_name,
+            code.as_deref(),
+            origin.as_deref(),
+            invite,
+            account_id.as_deref(),
+            device_id.as_deref(),
+            |_| UreqPairingTransport,
+        )
+    })
+    .await
+    .map_err(|_| "The pairing step failed.".to_owned())?
+}
+
+/// Polls the waiting recipient session once: `waiting`
+/// until the inviting account approves, then `paired`
+/// with the transfer for the renderer to store. Without a
+/// recipient session this refuses instead of inventing a
+/// state.
+#[tauri::command]
+pub async fn pairing_status(
+    state: tauri::State<'_, PairingFlowState>,
+) -> Result<serde_json::Value, String> {
+    let flow_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        pairing_status_with(&flow_state, |_| UreqPairingTransport)
+    })
+    .await
+    .map_err(|_| "The pairing step failed.".to_owned())?
+}
+
+/// The legacy synchronous pairing handler, by the same
+/// action ids. It has no flow state and cannot run the
+/// exchange, so it refuses and names the real path rather
+/// than pretending; unknown actions refuse without echoing
+/// the input back.
 pub fn pairing_handler(action: &str) -> Result<(), String> {
     match action {
-        "createPairingCode" | "usePairingCode" => Err(PAIRING_UNAVAILABLE.to_owned()),
+        "createPairingCode" | "usePairingCode" => {
+            Err("Pairing actions run through the pairing_action command.".to_owned())
+        }
         _ => Err("unknown pairing action".to_owned()),
     }
 }
@@ -964,8 +1372,8 @@ pub fn pairing_handler(action: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use opentubex_core::sync_pairing_payload::{
-        bind_pairing_request_to_account, parse_pairing_invite_payload, BoundPairingQrRequest,
-        PairingQrRequest,
+        bind_pairing_request_to_account, parse_pairing_invite_payload, parse_pairing_qr_payload,
+        BoundPairingQrRequest, PairingQrRequest,
     };
     use opentubex_core::sync_pairing_transfer::{
         create_pairing_recipient, decrypt_pairing_key, encrypt_pairing_key, PairingPrivacyTransfer,
@@ -1519,8 +1927,13 @@ mod tests {
 
     #[test]
     fn handler_refuses_the_exchange_by_name() {
+        // The legacy synchronous handler has no flow state;
+        // it names the command instead of pretending.
         for action in ["createPairingCode", "usePairingCode"] {
-            assert_eq!(pairing_handler(action), Err(PAIRING_UNAVAILABLE.to_owned()));
+            assert_eq!(
+                pairing_handler(action),
+                Err("Pairing actions run through the pairing_action command.".to_owned())
+            );
         }
         // Unknown input is refused without echoing it back.
         let refused = pairing_handler("createPairingCode; rm -rf").expect_err("refused");
@@ -1813,6 +2226,397 @@ mod tests {
             Err(PairingExchangeError::InvalidInput)
         );
         assert!(anonymous.transport.requests.is_empty());
+    }
+
+    /// A shareable fake for the command flow: one queue
+    /// across every client the flow builds (cancel, create,
+    /// poll, consume), echoing the registered recipient
+    /// back as session records like the server does.
+    #[derive(Clone, Default)]
+    struct FlowTransport {
+        inner: std::sync::Arc<std::sync::Mutex<FlowFake>>,
+    }
+
+    #[derive(Default)]
+    struct FlowFake {
+        requests: Vec<(String, String)>,
+        responses: std::collections::VecDeque<FlowResponse>,
+        created: Option<serde_json::Value>,
+    }
+
+    enum FlowResponse {
+        Fixed(u16, String),
+        CreatedSession,
+        Session(Option<String>, bool),
+    }
+
+    const HEALTH_OK: &str =
+        r#"{"capabilities":{"key_pairing":1,"encrypted_sync":1,"live_sync":1}}"#;
+
+    impl FlowTransport {
+        fn queue(&self, responses: Vec<FlowResponse>) {
+            self.inner.lock().expect("fake").responses.extend(responses);
+        }
+
+        fn requests(&self) -> Vec<(String, String)> {
+            self.inner.lock().expect("fake").requests.clone()
+        }
+
+        fn session_body(&self, account_id: Option<&str>, approved: bool) -> String {
+            let fake = self.inner.lock().expect("fake");
+            let created = fake.created.as_ref().expect("created session");
+            serde_json::json!({
+                "version": 1,
+                "id": created["id"],
+                "account_id": account_id,
+                "recipient_public_key": created["recipient_public_key"],
+                "recipient_device_id": created["recipient_device_id"],
+                "recipient_device_name": created["recipient_device_name"],
+                "approving_device_id": approved.then_some(VECTOR_APPROVING_DEVICE_ID),
+                "expires_at": 4_102_444_800_000i64,
+                "approved": approved,
+            })
+            .to_string()
+        }
+    }
+
+    impl PairingTransport for FlowTransport {
+        fn send(
+            &mut self,
+            request: &PairingHttpRequest,
+        ) -> Result<PairingHttpResponse, PairingExchangeError> {
+            {
+                let mut fake = self.inner.lock().expect("fake");
+                fake.requests
+                    .push((request.method.to_owned(), request.url.clone()));
+                if request.method == "POST" && request.url.ends_with("/v1/pairing") {
+                    fake.created = request
+                        .body
+                        .as_deref()
+                        .and_then(|body| serde_json::from_str(body).ok());
+                }
+            }
+            let response = self
+                .inner
+                .lock()
+                .expect("fake")
+                .responses
+                .pop_front()
+                .ok_or(PairingExchangeError::Transport)?;
+            Ok(match response {
+                FlowResponse::Fixed(status, body) => PairingHttpResponse { status, body },
+                FlowResponse::CreatedSession => PairingHttpResponse {
+                    status: 201,
+                    body: self.session_body(None, false),
+                },
+                FlowResponse::Session(account_id, approved) => PairingHttpResponse {
+                    status: 200,
+                    body: self.session_body(account_id.as_deref(), approved),
+                },
+            })
+        }
+    }
+
+    fn flow_action(
+        state: &PairingFlowState,
+        fake: &FlowTransport,
+        action: &str,
+        code: Option<&str>,
+        origin: Option<&str>,
+        invite: Option<bool>,
+        account_id: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let fake = fake.clone();
+        pairing_action_with(
+            state,
+            action,
+            "Phone",
+            code,
+            origin,
+            invite,
+            account_id,
+            Some("MDEyMzQ1Njc4OTo7PD0-Pw"),
+            move |_| fake.clone(),
+        )
+    }
+
+    fn flow_status(
+        state: &PairingFlowState,
+        fake: &FlowTransport,
+    ) -> Result<serde_json::Value, String> {
+        let fake = fake.clone();
+        pairing_status_with(state, move |_| fake.clone())
+    }
+
+    /// Registers a recipient from a fresh invite against
+    /// the fake; returns the created value.
+    fn register_recipient(state: &PairingFlowState, fake: &FlowTransport) -> serde_json::Value {
+        let (_, invite_code) = create_invite(ORIGIN, ACCOUNT_ID).expect("invite");
+        fake.queue(vec![
+            FlowResponse::Fixed(200, HEALTH_OK.to_owned()),
+            FlowResponse::CreatedSession,
+        ]);
+        flow_action(
+            state,
+            fake,
+            "usePairingCode",
+            Some(&invite_code),
+            None,
+            Some(true),
+            None,
+        )
+        .expect("registered")
+    }
+
+    #[test]
+    fn create_code_needs_a_sync_account() {
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        for (origin, account_id) in [
+            (None, None),
+            (Some(""), Some(ACCOUNT_ID)),
+            (Some(ORIGIN), Some("")),
+            (Some("http://sync.example.com"), Some(ACCOUNT_ID)),
+            (Some(ORIGIN), Some("not-an-account")),
+        ] {
+            let refused = flow_action(
+                &state,
+                &fake,
+                "createPairingCode",
+                None,
+                origin,
+                None,
+                account_id,
+            )
+            .expect_err("refused");
+            assert!(refused.contains("sync account"), "{refused}");
+        }
+        assert!(fake.requests().is_empty());
+        // With both, an invite code the core codec reads
+        // back, and no comparison code on this side.
+        let created = flow_action(
+            &state,
+            &fake,
+            "createPairingCode",
+            None,
+            Some(ORIGIN),
+            None,
+            Some(ACCOUNT_ID),
+        )
+        .expect("created");
+        assert_eq!(created["state"], "created");
+        assert_eq!(created["comparisonCode"], serde_json::Value::Null);
+        let invite =
+            parse_pairing_invite_payload(created["code"].as_str().expect("code")).expect("invite");
+        assert_eq!(invite.origin, ORIGIN);
+        assert_eq!(invite.account_id, ACCOUNT_ID);
+        // An inviter has no session to poll.
+        assert!(flow_status(&state, &fake)
+            .expect_err("no session")
+            .contains("No pairing session"));
+    }
+
+    #[test]
+    fn invite_recipient_waits_then_pairs() {
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        // No session yet: status refuses honestly.
+        assert!(flow_status(&state, &fake).is_err());
+
+        let created = register_recipient(&state, &fake);
+        assert_eq!(created["state"], "created");
+        let comparison = created["comparisonCode"].as_str().expect("comparison");
+        assert_eq!(comparison.len(), 6);
+        let request =
+            parse_pairing_qr_payload(created["code"].as_str().expect("code")).expect("qr");
+        assert_eq!(request.origin, ORIGIN);
+        assert_eq!(request.recipient_device_name, "Phone");
+        assert_eq!(
+            fake.requests(),
+            [
+                ("GET".to_owned(), format!("{ORIGIN}/health")),
+                ("POST".to_owned(), format!("{ORIGIN}/v1/pairing")),
+            ]
+        );
+
+        fake.queue(vec![FlowResponse::Session(None, false)]);
+        let waiting = flow_status(&state, &fake).expect("waiting");
+        assert_eq!(
+            waiting,
+            serde_json::json!({"state": "waiting", "origin": ORIGIN})
+        );
+
+        // Approve: seal the transfer to the QR request with
+        // the comparison code inside, as the approver does.
+        let bound = bind_pairing_request_to_account(request, ACCOUNT_ID.to_owned()).expect("bound");
+        let mut privacy = transfer();
+        privacy.verification_code = comparison.to_owned();
+        let payload = encrypt_pairing_key(
+            &mut ShellHpke,
+            &mut FixedEntropy(7),
+            &bound,
+            VECTOR_APPROVING_DEVICE_ID,
+            &privacy,
+        )
+        .expect("sealed");
+        fake.queue(vec![
+            FlowResponse::Session(Some(ACCOUNT_ID.to_owned()), true),
+            FlowResponse::Fixed(
+                200,
+                serde_json::json!({
+                    "approving_device_id": VECTOR_APPROVING_DEVICE_ID,
+                    "encrypted_payload": payload,
+                })
+                .to_string(),
+            ),
+        ]);
+        let paired = flow_status(&state, &fake).expect("paired");
+        assert_eq!(paired["state"], "paired");
+        assert_eq!(paired["origin"], ORIGIN);
+        assert_eq!(paired["recipientDeviceId"], "MDEyMzQ1Njc4OTo7PD0-Pw");
+        assert_eq!(paired["recipientDeviceName"], "Phone");
+        assert_eq!(paired["transfer"]["username"], privacy.username);
+        assert_eq!(paired["transfer"]["token"], privacy.token);
+        assert_eq!(paired["transfer"]["key"], privacy.key);
+        assert_eq!(paired["transfer"]["salt"], privacy.salt);
+        assert_eq!(paired["transfer"]["verificationCode"], comparison);
+        // The flow is cleared after pairing.
+        assert!(flow_status(&state, &fake).is_err());
+    }
+
+    #[test]
+    fn approver_unknown_and_bad_code_refuse_without_touching_the_flow() {
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        register_recipient(&state, &fake);
+        // The approver gap refuses by name, unknown actions
+        // without echoing input, a bad invite as invalid.
+        assert_eq!(
+            flow_action(
+                &state,
+                &fake,
+                "usePairingCode",
+                Some("x"),
+                None,
+                Some(false),
+                None
+            ),
+            Err(PAIRING_UNAVAILABLE.to_owned())
+        );
+        assert_eq!(
+            flow_action(&state, &fake, "usePairingCode", Some("x"), None, None, None),
+            Err(PAIRING_UNAVAILABLE.to_owned())
+        );
+        assert_eq!(
+            flow_action(&state, &fake, "dropTables", None, None, None, None),
+            Err("unknown pairing action".to_owned())
+        );
+        assert_eq!(
+            flow_action(
+                &state,
+                &fake,
+                "usePairingCode",
+                Some("not a code"),
+                None,
+                Some(true),
+                None
+            ),
+            Err(INVALID_PAIRING_CODE_MESSAGE.to_owned())
+        );
+        // The waiting recipient survived every refusal.
+        fake.queue(vec![FlowResponse::Session(None, false)]);
+        assert_eq!(
+            flow_status(&state, &fake).expect("waiting")["state"],
+            "waiting"
+        );
+    }
+
+    #[test]
+    fn new_action_replaces_the_old_flow_and_cancels_it() {
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        register_recipient(&state, &fake);
+        // A valid new action replaces the recipient flow;
+        // the old session is cancelled best-effort first.
+        fake.queue(vec![FlowResponse::Fixed(204, String::new())]);
+        let created = flow_action(
+            &state,
+            &fake,
+            "createPairingCode",
+            None,
+            Some(ORIGIN),
+            None,
+            Some(ACCOUNT_ID),
+        )
+        .expect("created");
+        assert_eq!(created["state"], "created");
+        assert!(fake
+            .requests()
+            .iter()
+            .any(|(method, url)| method == "DELETE"
+                && url.starts_with(&format!("{ORIGIN}/v1/pairing/"))));
+        assert!(flow_status(&state, &fake).is_err());
+
+        // While a step runs, concurrent commands refuse.
+        *state.inner.lock().expect("state") = Some(PairingFlow::Busy);
+        assert!(flow_action(
+            &state,
+            &fake,
+            "createPairingCode",
+            None,
+            Some(ORIGIN),
+            None,
+            Some(ACCOUNT_ID),
+        )
+        .expect_err("busy")
+        .contains("already in progress"));
+        assert!(flow_status(&state, &fake)
+            .expect_err("busy")
+            .contains("already in progress"));
+    }
+
+    #[test]
+    fn server_refusal_reports_without_leaking_the_code() {
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        let (_, invite_code) = create_invite(ORIGIN, ACCOUNT_ID).expect("invite");
+        // Unsupported server: no session is kept.
+        fake.queue(vec![FlowResponse::Fixed(
+            200,
+            r#"{"capabilities":{"key_pairing":0,"encrypted_sync":1,"live_sync":1}}"#.to_owned(),
+        )]);
+        let refused = flow_action(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&invite_code),
+            None,
+            Some(true),
+            None,
+        )
+        .expect_err("unsupported");
+        assert!(refused.contains("does not support key pairing"));
+        assert!(!refused.contains(&invite_code));
+        assert!(flow_status(&state, &fake).is_err());
+        // A used invite (409 on create) says so, still
+        // without the code, and keeps no session.
+        fake.queue(vec![
+            FlowResponse::Fixed(200, HEALTH_OK.to_owned()),
+            FlowResponse::Fixed(409, "{}".to_owned()),
+        ]);
+        let refused = flow_action(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&invite_code),
+            None,
+            Some(true),
+            None,
+        )
+        .expect_err("used");
+        assert!(refused.contains("already used"));
+        assert!(!refused.contains(&invite_code));
+        assert!(flow_status(&state, &fake).is_err());
     }
 
     #[test]

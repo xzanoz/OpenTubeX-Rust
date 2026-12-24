@@ -2233,19 +2233,32 @@ pub fn pairing_open<H: opentubex_core::sync_pairing_transfer::PairingHpke>(
     Ok((transfer, confirmation))
 }
 
-/// Pairing request for the `on_pairing` prop. `Use` carries a
-/// code [`parse_pairing_code`] already accepted; the pairing
-/// cryptography and network exchange stay with the shell.
+/// Pairing request for the `on_pairing` prop, carrying every
+/// non-secret input the shell's pairing exchange needs.
+/// Settings fills `Create` from the `syncServerUrl`,
+/// `syncServerTokenAccountId`, and `syncServerDeviceId` defs
+/// (and `Use.device_id` from `syncServerDeviceId`); a value
+/// the shell never supplied stays empty and the shell rejects
+/// the request honestly instead of Settings guessing. The
+/// sync token and privacy key never enter this request or
+/// its payload: the shell reads those from its own storage.
+/// `Use` carries a code [`parse_pairing_code`] already
+/// accepted; the pairing cryptography and network exchange
+/// stay with the shell.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PairingAction {
     Create {
         device_name: String,
+        origin: String,
+        account_id: String,
+        device_id: String,
     },
     Use {
         code: String,
         origin: String,
         invite: bool,
         device_name: String,
+        device_id: String,
     },
 }
 
@@ -2254,15 +2267,26 @@ impl PairingAction {
     /// the shell wired only the generic callback.
     pub fn action_payload(&self) -> (String, Value) {
         match self {
-            Self::Create { device_name } => (
+            Self::Create {
+                device_name,
+                origin,
+                account_id,
+                device_id,
+            } => (
                 "createPairingCode".to_owned(),
-                serde_json::json!({ "deviceName": device_name }),
+                serde_json::json!({
+                    "deviceName": device_name,
+                    "origin": origin,
+                    "accountId": account_id,
+                    "deviceId": device_id,
+                }),
             ),
             Self::Use {
                 code,
                 origin,
                 invite,
                 device_name,
+                device_id,
             } => (
                 "usePairingCode".to_owned(),
                 serde_json::json!({
@@ -2270,6 +2294,7 @@ impl PairingAction {
                     "origin": origin,
                     "invite": invite,
                     "deviceName": device_name,
+                    "deviceId": device_id,
                 }),
             ),
         }
@@ -2311,7 +2336,7 @@ impl PairingState {
     /// Pending state for a request Settings is about to fire.
     pub fn pending(action: &PairingAction) -> Self {
         match action {
-            PairingAction::Create { device_name } => Self::Creating {
+            PairingAction::Create { device_name, .. } => Self::Creating {
                 device_name: device_name.clone(),
             },
             PairingAction::Use { origin, .. } => Self::Using {
@@ -2337,6 +2362,78 @@ impl PairingState {
             Self::Paired { origin } => Some(format!("Paired with {origin}.")),
             Self::Error(message) => Some(message.clone()),
         }
+    }
+}
+
+/// Longest pairing code a shell reply may carry. Real invite
+/// and QR codes are a few hundred characters; the cap only
+/// stops a broken or hostile reply from parking a huge string
+/// in the panel.
+const PAIRING_REPLY_CODE_MAX: usize = 4096;
+
+/// Longest origin a shell reply may carry, same reasoning.
+const PAIRING_REPLY_ORIGIN_MAX: usize = 2048;
+
+/// A reply field that must be one non-empty, whitespace-free
+/// token within `max` bytes: pairing codes and origins never
+/// contain spaces or controls, so anything else is malformed
+/// rather than something to trim into shape.
+fn pairing_reply_token(reply: &Value, key: &str, max: usize) -> Result<String, String> {
+    let value = reply
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= max
+                && !value
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
+        })
+        .ok_or_else(|| "Invalid pairing reply.".to_owned())?;
+    Ok(value.to_owned())
+}
+
+/// Parses the shell's pairing reply into the state the Sync
+/// panel renders:
+///
+/// - `{state: "created", code, comparisonCode}` becomes
+///   [`PairingState::Created`]; `comparisonCode` may be absent
+///   or null, otherwise it must be exactly six digits.
+/// - `{state: "paired", origin}` becomes
+///   [`PairingState::Paired`].
+/// - `{state: "waiting", ..}` is `Err`: approval is still
+///   outstanding and the reply carries nothing the panel can
+///   render as a new state, so the caller keeps its pending
+///   state and polls again instead of showing a failure. The
+///   message says so, for callers that only log it.
+///
+/// Anything else (not an object, a missing or unknown
+/// `state`, an empty, oversized, or whitespace-bearing code
+/// or origin, a malformed comparison code) is `Err` with a
+/// generic message that echoes nothing from the reply.
+pub fn pairing_state_from_reply(reply: &Value) -> Result<PairingState, String> {
+    match reply.get("state").and_then(Value::as_str) {
+        Some("created") => {
+            let code = pairing_reply_token(reply, "code", PAIRING_REPLY_CODE_MAX)?;
+            let comparison_code = match reply.get("comparisonCode") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(code))
+                    if code.len() == 6 && code.bytes().all(|byte| byte.is_ascii_digit()) =>
+                {
+                    Some(code.clone())
+                }
+                Some(_) => return Err("Invalid pairing reply.".to_owned()),
+            };
+            Ok(PairingState::Created {
+                code,
+                comparison_code,
+            })
+        }
+        Some("paired") => Ok(PairingState::Paired {
+            origin: pairing_reply_token(reply, "origin", PAIRING_REPLY_ORIGIN_MAX)?,
+        }),
+        Some("waiting") => Err("Pairing is still waiting for approval.".to_owned()),
+        _ => Err("Invalid pairing reply.".to_owned()),
     }
 }
 
@@ -2793,10 +2890,13 @@ pub fn Settings(
     /// Custom-control actions the web screen cannot finish alone:
     /// `createCustomTheme` / `editCustomTheme` /
     /// `deleteCustomTheme` (`{id}`),
-    /// `createPairingCode` (`{deviceName}`) and `usePairingCode`
-    /// (`{code, origin, invite, deviceName}`). Without it (and
-    /// without the typed props above) the theme buttons open the
-    /// in-screen editor, and pairing reports that the shell has
+    /// `createPairingCode`
+    /// (`{deviceName, origin, accountId, deviceId}`) and
+    /// `usePairingCode`
+    /// (`{code, origin, invite, deviceName, deviceId}`).
+    /// Without it (and without the typed props above) the
+    /// theme buttons open the in-screen editor, and pairing
+    /// reports that the shell has
     /// not wired it, instead of pretending the action happened.
     #[prop(optional)]
     on_action: Option<Callback<(String, Value)>>,
@@ -4001,12 +4101,13 @@ pub fn Settings(
                                             );
                                             return;
                                         }
-                                        let name = defs
-                                            .get_untracked()
-                                            .iter()
-                                            .find(|def| def.key == "syncServerDeviceName")
-                                            .and_then(|def| def.value.as_str().map(str::to_owned))
-                                            .unwrap_or_default();
+                                        let current = defs.get_untracked();
+                                        let name = setting_text(
+                                            &current,
+                                            "syncServerDeviceName",
+                                            "",
+                                        )
+                                        .to_owned();
                                         if name.trim().is_empty() {
                                             set_pairing_status.set(tr(
                                                 "Settings.Sync Settings.Device Name Required",
@@ -4014,8 +4115,31 @@ pub fn Settings(
                                             ));
                                             return;
                                         }
+                                        // Non-secret shell inputs from
+                                        // the defs; unset ones stay
+                                        // empty for the shell to
+                                        // reject. The token and
+                                        // privacy key never ride along.
                                         let request = PairingAction::Create {
                                             device_name: name,
+                                            origin: setting_text(
+                                                &current,
+                                                "syncServerUrl",
+                                                "",
+                                            )
+                                            .to_owned(),
+                                            account_id: setting_text(
+                                                &current,
+                                                "syncServerTokenAccountId",
+                                                "",
+                                            )
+                                            .to_owned(),
+                                            device_id: setting_text(
+                                                &current,
+                                                "syncServerDeviceId",
+                                                "",
+                                            )
+                                            .to_owned(),
                                         };
                                         pairing_state.set(PairingState::pending(&request));
                                         set_pairing_status.set(String::new());
@@ -4066,21 +4190,23 @@ pub fn Settings(
                                                         parsed.origin
                                                     ));
                                                 } else {
-                                                    let name = defs
-                                                        .get_untracked()
-                                                        .iter()
-                                                        .find(|def| {
-                                                            def.key == "syncServerDeviceName"
-                                                        })
-                                                        .and_then(|def| {
-                                                            def.value.as_str().map(str::to_owned)
-                                                        })
-                                                        .unwrap_or_default();
+                                                    let current = defs.get_untracked();
                                                     let request = PairingAction::Use {
                                                         code: code.trim().to_owned(),
                                                         origin: parsed.origin.clone(),
                                                         invite: parsed.invite,
-                                                        device_name: name,
+                                                        device_name: setting_text(
+                                                            &current,
+                                                            "syncServerDeviceName",
+                                                            "",
+                                                        )
+                                                        .to_owned(),
+                                                        device_id: setting_text(
+                                                            &current,
+                                                            "syncServerDeviceId",
+                                                            "",
+                                                        )
+                                                        .to_owned(),
                                                     };
                                                     pairing_state
                                                         .set(PairingState::pending(&request));
@@ -6472,34 +6598,59 @@ mod tests {
             .action_payload(),
             ("deleteCustomTheme".to_owned(), json!({ "id": "mine" }))
         );
+        // Pairing payloads carry the shell's non-secret inputs
+        // and nothing else: no token, no privacy key.
+        let (create_name, create) = PairingAction::Create {
+            device_name: "phone".to_owned(),
+            origin: "https://sync.example.com".to_owned(),
+            account_id: "account-1".to_owned(),
+            device_id: "device-1".to_owned(),
+        }
+        .action_payload();
         assert_eq!(
-            PairingAction::Create {
-                device_name: "phone".to_owned()
-            }
-            .action_payload(),
-            (
-                "createPairingCode".to_owned(),
-                json!({ "deviceName": "phone" })
-            )
+            create,
+            json!({
+                "deviceName": "phone",
+                "origin": "https://sync.example.com",
+                "accountId": "account-1",
+                "deviceId": "device-1",
+            })
         );
+        assert_eq!(create_name, "createPairingCode");
+        let (use_name, use_code) = PairingAction::Use {
+            code: "opentubex-pairing-invite:abc".to_owned(),
+            origin: "https://sync.example.com".to_owned(),
+            invite: true,
+            device_name: "phone".to_owned(),
+            device_id: "device-1".to_owned(),
+        }
+        .action_payload();
         assert_eq!(
-            PairingAction::Use {
-                code: "opentubex-pairing-invite:abc".to_owned(),
-                origin: "https://sync.example.com".to_owned(),
-                invite: true,
-                device_name: "phone".to_owned(),
-            }
-            .action_payload(),
-            (
-                "usePairingCode".to_owned(),
-                json!({
-                    "code": "opentubex-pairing-invite:abc",
-                    "origin": "https://sync.example.com",
-                    "invite": true,
-                    "deviceName": "phone",
-                })
-            )
+            use_code,
+            json!({
+                "code": "opentubex-pairing-invite:abc",
+                "origin": "https://sync.example.com",
+                "invite": true,
+                "deviceName": "phone",
+                "deviceId": "device-1",
+            })
         );
+        assert_eq!(use_name, "usePairingCode");
+        for payload in [&create, &use_code] {
+            let keys: Vec<&str> = payload
+                .as_object()
+                .expect("object payload")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert!(
+                !keys.iter().any(|key| {
+                    let key = key.to_lowercase();
+                    key.contains("token") || key.contains("privacy")
+                }),
+                "{keys:?}"
+            );
+        }
     }
 
     #[test]
@@ -6510,6 +6661,9 @@ mod tests {
 
         let creating = PairingState::pending(&PairingAction::Create {
             device_name: "phone".to_owned(),
+            origin: "https://sync.example.com".to_owned(),
+            account_id: "account-1".to_owned(),
+            device_id: "device-1".to_owned(),
         });
         assert_eq!(
             creating,
@@ -6528,6 +6682,7 @@ mod tests {
             origin: "https://sync.example.com".to_owned(),
             invite: true,
             device_name: "phone".to_owned(),
+            device_id: "device-1".to_owned(),
         });
         assert_eq!(
             using,
@@ -6560,6 +6715,91 @@ mod tests {
         ] {
             assert!(!state.is_pending(), "{state:?}");
             assert_eq!(state.status_text().as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn pairing_reply_parses_created_paired_and_waiting() {
+        assert_eq!(
+            pairing_state_from_reply(&json!({
+                "state": "created",
+                "code": "opentubex-pairing-invite:abc",
+                "comparisonCode": "042731",
+            })),
+            Ok(PairingState::Created {
+                code: "opentubex-pairing-invite:abc".to_owned(),
+                comparison_code: Some("042731".to_owned()),
+            })
+        );
+        // Absent and null comparison codes both mean none shown.
+        for reply in [
+            json!({ "state": "created", "code": "opentubex-pairing:abc" }),
+            json!({
+                "state": "created",
+                "code": "opentubex-pairing:abc",
+                "comparisonCode": null,
+            }),
+        ] {
+            assert_eq!(
+                pairing_state_from_reply(&reply),
+                Ok(PairingState::Created {
+                    code: "opentubex-pairing:abc".to_owned(),
+                    comparison_code: None,
+                }),
+                "{reply}"
+            );
+        }
+        assert_eq!(
+            pairing_state_from_reply(&json!({
+                "state": "paired",
+                "origin": "https://sync.example.com",
+            })),
+            Ok(PairingState::Paired {
+                origin: "https://sync.example.com".to_owned(),
+            })
+        );
+        // Waiting is not a renderable state: the caller keeps
+        // its pending state and polls again.
+        assert_eq!(
+            pairing_state_from_reply(&json!({ "state": "waiting" })),
+            Err("Pairing is still waiting for approval.".to_owned())
+        );
+
+        // Malformed replies fail closed with a generic message.
+        let oversized = "x".repeat(PAIRING_REPLY_CODE_MAX + 1);
+        for reply in [
+            json!(null),
+            json!("created"),
+            json!({}),
+            json!({ "state": "done", "code": "opentubex-pairing:abc" }),
+            json!({ "state": "created" }),
+            json!({ "state": "created", "code": "" }),
+            json!({ "state": "created", "code": "has space" }),
+            json!({ "state": "created", "code": oversized }),
+            json!({
+                "state": "created",
+                "code": "opentubex-pairing:abc",
+                "comparisonCode": "42731",
+            }),
+            json!({
+                "state": "created",
+                "code": "opentubex-pairing:abc",
+                "comparisonCode": "04273a",
+            }),
+            json!({
+                "state": "created",
+                "code": "opentubex-pairing:abc",
+                "comparisonCode": 42731,
+            }),
+            json!({ "state": "paired" }),
+            json!({ "state": "paired", "origin": "" }),
+            json!({ "state": "paired", "origin": "https://sync.example.com " }),
+        ] {
+            assert_eq!(
+                pairing_state_from_reply(&reply),
+                Err("Invalid pairing reply.".to_owned()),
+                "{reply}"
+            );
         }
     }
 

@@ -3596,6 +3596,7 @@ pub fn run() {
             }
             app.manage(po_token::PoTokenState::new());
             app.manage(soundcloud::SoundCloudState::new());
+            app.manage(pairing::PairingFlowState::default());
             app.manage(rumble_session::RumbleState::new());
             app.manage(rumble_challenge::RumbleChallengeState::new());
             let opened = Arc::new(Mutex::new(Vec::new()));
@@ -3796,6 +3797,8 @@ pub fn run() {
             twitch_account::twitch_set_follow,
             twitch_account::twitch_account_follows,
             attestation_command::attestation_produce,
+            pairing::pairing_action,
+            pairing::pairing_status,
         ])
         .run(context)
         .expect("error while running OpenTubeX shell");

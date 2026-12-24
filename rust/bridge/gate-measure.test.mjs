@@ -597,6 +597,37 @@ test('loads named inside JS/CSS are flagged, not silently uncounted', async () =
   assert.equal(clean.unmeasuredWarning, undefined)
 })
 
+test('extensionless inline imports are measured or counted external', async () => {
+  // import 'https://esm.sh/lit' and import('./lazy-chunk') name
+  // no .js, so the quoted-path pattern missed both: a CDN bundle
+  // read as no external load and the clean verdict stood. A bare
+  // specifier resolves through the import map, not the page URL,
+  // and a ${} template names no single file; neither is fetched.
+  const html = "<script type=module>import 'https://esm.sh/lit';" +
+    "import('./lazy-chunk'); import { x } from '../shared';" +
+    "import 'lit'; import(`./chunk-${name}.js`)</script>"
+  assert.deepEqual(assetUrls(html, 'http://127.0.0.1:9/app/'),
+    ['http://127.0.0.1:9/app/lazy-chunk', 'http://127.0.0.1:9/shared'])
+  assert.equal(externalAssetCount(html, 'http://127.0.0.1:9/app/'), 1)
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 5, head: 'abcdef0',
+    fetchImpl: async url => url.endsWith('.wasm')
+      ? new Response('\0asm' + 'x'.repeat(96),
+          { headers: { 'content-type': 'application/wasm' } })
+      : url.includes('app.js')
+        ? new Response('x')
+        : htmlRes('<script src="app.js"></script>' +
+            "<script>init('./app_bg.wasm')</script>" +
+            (url.includes('/new/')
+              ? "<script type=module>import 'https://esm.sh/lit'</script>"
+              : '')) })
+  assert.equal(report.passed, false)
+  assert.equal(report.new.runs[0].externalAssetCount, 1)
+  assert.match(report.externalWarning, /cross-origin assets/)
+  assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
+})
+
 test('oversized body without a reader is a recorded failure', async () => {
   const fetchImpl = async url => ({
     status: 200, url, body: null,

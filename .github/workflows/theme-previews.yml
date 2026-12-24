@@ -109,4 +109,7 @@ jobs:
       with:
         name: theme-preview-diagnostics
         path: e2e/results/theme-previews/
+        # ignore, not error: a failure before capture leaves no
+        # diagnostics, and this upload must not mask that failure.
+        if-no-files-found: ignore
         retention-days: 7
