@@ -2,7 +2,15 @@
 //
 //   node rust/bridge/gate-measure.mjs \
 //     --new http://127.0.0.1:8765/rust/crates/opentubex-web/dist/ \
-//     --old https://yt.nazuaf.com/ [--runs 5] [--out gate-load.json]
+//     --old https://yt.nazuaf.com/ [--runs 5] [--out gate-load.json] \
+//     [--head <git-sha>]
+//
+// Pass --head with the recorded `git rev-parse HEAD` the dist was
+// built from: without it the report carries a stampWarning, because
+// numbers alone bind to no commit. Each run also stamps the SHA-256
+// of the page and of the whole measured asset set, so a dist
+// rebuilt between runs (or swapped after) cannot hide behind the
+// same URLs and byte counts.
 //
 // This measures, it does not judge: Node fetch from this machine is
 // not a phone browser (no rendering, no WASM compile, no radio), so
@@ -13,8 +21,12 @@
 // Exit code is nonzero when any fetch failed, so a dead build cannot
 // look fast by returning nothing.
 
+import { createHash } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
+
+const sha256 = bytes =>
+  createHash('sha256').update(new Uint8Array(bytes)).digest('hex')
 
 const MAX_ASSETS = 200
 const CONCURRENCY = 6
@@ -94,6 +106,7 @@ async function fetchBytes(url, fetchImpl, keepBody = false) {
     const body = await response.arrayBuffer()
     return {
       url, status: response.status, bytes: body.byteLength,
+      sha256: sha256(body),
       contentType: response.headers?.get?.('content-type') ?? null,
       // After a redirect the assets belong to the final URL, not
       // the requested one; record it so the pair is auditable.
@@ -157,6 +170,23 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
   return {
     pageUrl: reportUrl(pageUrl),
     finalUrl: reportUrl(page.finalUrl),
+    // Content stamps: page hash, per-wasm hash, and one hash over
+    // the page plus every measured asset (URL + body hash, sorted).
+    // Same URLs and byte counts with different bytes (a rebuilt or
+    // swapped dist) change these; a failed page fetch stamps null,
+    // never the hash of an empty body.
+    pageSha256: page.status ? page.sha256 : null,
+    wasmAssets: assets
+      .filter(asset => /\.wasm$/i.test(new URL(asset.url).pathname))
+      .map(asset => ({
+        url: reportUrl(asset.url), bytes: asset.bytes,
+        sha256: asset.status ? asset.sha256 : null
+      })),
+    contentSha256: sha256(new TextEncoder().encode([
+      `${reportUrl(page.finalUrl)} ${page.status ? page.sha256 : 'fetch-failed'}`,
+      ...assets.map(asset =>
+        `${reportUrl(asset.url)} ${asset.status ? asset.sha256 : 'fetch-failed'}`)
+    ].join('\n'))),
     totalMs: Math.round(performance.now() - start),
     html: { status: page.status, bytes: page.bytes, headersMs: page.headersMs },
     assetCount: assets.length,
@@ -168,7 +198,8 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
   }
 }
 
-export async function compareLoads({ newUrl, oldUrl, runs = 5, fetchImpl = fetch }) {
+export async function compareLoads(
+  { newUrl, oldUrl, runs = 5, head = null, fetchImpl = fetch }) {
   for (const [label, url] of [['--new', newUrl], ['--old', oldUrl]]) {
     let parsed
     try { parsed = new URL(url) } catch {
@@ -177,6 +208,21 @@ export async function compareLoads({ newUrl, oldUrl, runs = 5, fetchImpl = fetch
     if (!/^https?:$/.test(parsed.protocol)) {
       throw new Error(`${label} must be an http(s) URL`)
     }
+    // Credentials in the URL would be sent on every fetch and then
+    // stripped from the report, so the evidence would describe a
+    // different request than the one measured. A fragment is never
+    // sent at all: a hash-route URL measures only the shell while
+    // reading like the routed page. Both fail before any fetch.
+    if (parsed.username || parsed.password) {
+      throw new Error(`${label} must not carry userinfo (user:pass@)`)
+    }
+    if (parsed.hash) {
+      throw new Error(`${label} must not carry a #fragment; ` +
+        'fragments are never fetched, so it would measure the shell')
+    }
+  }
+  if (head !== null && !/^[0-9a-f]{7,40}$/i.test(head)) {
+    throw new Error('--head must be a git commit hash (7-40 hex chars)')
   }
   if (!Number.isInteger(runs) || runs < 1 || runs > 20) {
     throw new Error('--runs must be an integer 1..20')
@@ -221,6 +267,17 @@ export async function compareLoads({ newUrl, oldUrl, runs = 5, fetchImpl = fetch
   const sameBuild = identity(newUrl) === identity(oldUrl) ||
     summary.new.runs.some(run => summary.old.runs.some(
       other => identity(run.finalUrl) === identity(other.finalUrl)))
+  // A dist rebuilt (or a server swapped) between runs makes the
+  // median a mix of two builds under one label; the per-run
+  // content stamp makes that visible instead of silent.
+  const contentChanged = ['new', 'old'].some(label =>
+    new Set(summary[label].runs.map(run => run.contentSha256)).size > 1)
+  // A redirect to another origin means the numbers describe the
+  // redirect target, not the requested build; sameOrigin above is
+  // computed from the requested URLs and would hide that.
+  const redirected = [['new', newUrl], ['old', oldUrl]].some(
+    ([label, url]) => summary[label].runs.some(run =>
+      new URL(run.finalUrl).origin !== new URL(url).origin))
   return {
     schemaVersion: 1,
     kind: 'opentubex-gate-load-comparison',
@@ -235,6 +292,22 @@ export async function compareLoads({ newUrl, oldUrl, runs = 5, fetchImpl = fetch
       'compile/phone radio. Compare medians only when both builds ' +
       'were served the same way; the phone session still decides.',
     sameOrigin,
+    head: head?.toLowerCase() ?? null,
+    ...(head ? {} : {
+      stampWarning: 'no --head stamp: this report is not bound to ' +
+        'a commit; rerun with --head <git rev-parse HEAD> for the ' +
+        'dist that was measured'
+    }),
+    ...(contentChanged ? {
+      contentWarning: 'content changed between runs of the same ' +
+        'build (per-run contentSha256 differs): a rebuild or swap ' +
+        'mid-measurement mixes two builds into one median'
+    } : {}),
+    ...(redirected ? {
+      redirectWarning: 'a build redirected to a different origin ' +
+        'than requested: the numbers describe the redirect target, ' +
+        'not the requested URL'
+    } : {}),
     ...(sameBuild ? {
       warning: 'new and old resolve to the same URL (origin + ' +
         'pathname, after any redirect): this compares a build ' +
@@ -258,25 +331,38 @@ export async function compareLoads({ newUrl, oldUrl, runs = 5, fetchImpl = fetch
   }
 }
 
+const USAGE = 'usage: gate-measure.mjs --new <url> --old <url> ' +
+  '[--runs 5] [--out file.json] [--head <git-sha>]'
+
 export function parseArgs(argv) {
   const args = {}
   for (let i = 0; i < argv.length; i += 2) {
-    if (!argv[i]?.startsWith('--') || argv[i + 1] === undefined) {
-      throw new Error('usage: gate-measure.mjs --new <url> --old <url> [--runs 5] [--out file.json]')
+    // A flag where the value belongs (--new --old <url>) is a
+    // missing value, not a URL named "--old" that fails later
+    // with a confusing message or, for --out, a file to write.
+    if (!argv[i]?.startsWith('--') || argv[i + 1] === undefined ||
+        argv[i + 1].startsWith('--')) {
+      throw new Error(USAGE)
     }
     // A mistyped flag (--run, --outt) must fail loudly, not silently
     // fall back to defaults and produce evidence for other settings.
-    if (!['new', 'old', 'runs', 'out'].includes(argv[i].slice(2))) {
-      throw new Error(`unknown flag ${argv[i]}; usage: gate-measure.mjs ` +
-        '--new <url> --old <url> [--runs 5] [--out file.json]')
+    if (!['new', 'old', 'runs', 'out', 'head'].includes(argv[i].slice(2))) {
+      throw new Error(`unknown flag ${argv[i]}; ${USAGE}`)
     }
     if (argv[i].slice(2) in args) {
-      throw new Error(`duplicate flag ${argv[i]}; usage: gate-measure.mjs ` +
-        '--new <url> --old <url> [--runs 5] [--out file.json]')
+      throw new Error(`duplicate flag ${argv[i]}; ${USAGE}`)
     }
     args[argv[i].slice(2)] = argv[i + 1]
   }
   if (!args.new || !args.old) throw new Error('--new and --old URLs are required')
+  // Number() would quietly accept 0x5, 5.0, and ' 5 ' as run counts
+  // nobody typed on purpose; evidence settings are decimal digits.
+  if (args.runs !== undefined && !/^[0-9]+$/.test(args.runs)) {
+    throw new Error('--runs must be an integer 1..20')
+  }
+  if (args.head !== undefined && !/^[0-9a-f]{7,40}$/i.test(args.head)) {
+    throw new Error('--head must be a git commit hash (7-40 hex chars)')
+  }
   return args
 }
 
@@ -285,7 +371,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const args = parseArgs(process.argv.slice(2))
     const report = await compareLoads({
       newUrl: args.new, oldUrl: args.old,
-      runs: args.runs === undefined ? 5 : Number(args.runs)
+      runs: args.runs === undefined ? 5 : Number(args.runs),
+      head: args.head ?? null
     })
     const json = JSON.stringify(report, null, 2)
     if (args.out) await writeFile(args.out, json + '\n')

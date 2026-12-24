@@ -13,7 +13,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 
-import { platforms } from './external-platforms-harness.mjs'
+import { parseArgs, platforms } from './external-platforms-harness.mjs'
 
 const dir = dirname(fileURLToPath(import.meta.url))
 const repo = join(dir, '..', '..')
@@ -389,13 +389,15 @@ test('shell redacts and caps app output and deletes every profile', () => {
 async function runPlatform (name, target, handler) {
   const original = globalThis.fetch
   const urls = []
-  globalThis.fetch = async (url) => {
+  const options = []
+  globalThis.fetch = async (url, opts) => {
     urls.push(String(url))
+    options.push(opts)
     return handler(String(url))
   }
   try {
     const run = platforms.find(([platform]) => platform === name)[1]
-    return { result: await run(target), urls }
+    return { result: await run(target), urls, options }
   } finally {
     globalThis.fetch = original
   }
@@ -508,4 +510,76 @@ test('harness CLI runs from a path with a space', () => {
     { encoding: 'utf8' })
   assert.equal(run.status, 0, run.stderr)
   assert.match(run.stdout, /"anonymous": true/)
+})
+
+test('harness nested errors, bad codes, and duplicate items do not pass', async () => {
+  // An error inside the Bilibili live entry, or a non-success
+  // code beside items, vetoes however clean the rest reads.
+  const bilibili = await runPlatform('bilibili', '2',
+    (url) => jsonResponse(url.includes('live')
+      ? { code: 0, data: { 2: { error: 'no such uid', liveStatus: 0 } } }
+      : {
+          code: 0,
+          data: { card: { mid: 2 }, archive: { item: [{ bvid: 'BV1' }] } }
+        }))
+  assert.equal(bilibili.result.ok, false)
+
+  const mediaccc = await runPlatform('mediaccc', '38c3',
+    () => jsonResponse({ acronym: '38c3', code: 500, events: [{ guid: 'g1' }] }))
+  assert.equal(mediaccc.result.ok, false)
+
+  // The same item repeated is one item, and an item carrying
+  // its own error, or a non-track kind, is not a track.
+  const dupes = await runPlatform('mediaccc', '38c3',
+    () => jsonResponse({
+      acronym: '38c3',
+      events: [{ guid: 'g1' }, { guid: 'g1' }, { guid: 'g2', error: 'x' }]
+    }))
+  assert.deepEqual([dupes.result.ok, dupes.result.items], [true, 1])
+
+  const playlist = await runPlatform('soundcloud', 'someone',
+    soundcloudHandler(
+      { id: 7, kind: 'user', permalink: 'someone' },
+      { collection: [{ id: 1, kind: 'playlist' }, { id: 2, error: 'x' }] }))
+  assert.deepEqual([playlist.result.ok, playlist.result.items], [false, 0])
+})
+
+test('harness never follows redirects or fetches a smuggled target', async () => {
+  // Every fetch, scrape included, refuses redirects: a platform
+  // must not bounce the anonymous request to another host.
+  const peertube = await runPlatform('peertube', 'chan@example.com',
+    (url) => jsonResponse(url.includes('/videos')
+      ? { data: [{ uuid: 'x' }], total: 1 }
+      : { id: 3, name: 'chan', host: 'example.com' }))
+  assert.equal(peertube.result.ok, true)
+  assert.ok(peertube.options.every((opts) => opts.redirect === 'manual'))
+
+  const soundcloud = await runPlatform('soundcloud', 'someone',
+    soundcloudHandler(
+      { id: 7, kind: 'user', permalink: 'someone' },
+      { collection: [{ id: 1, kind: 'track' }] }))
+  assert.equal(soundcloud.result.ok, true)
+  assert.ok(soundcloud.options.every((opts) => opts.redirect === 'manual'))
+
+  // A 3xx answer is judged as the non-200 it is.
+  const redirected = await runPlatform('mediaccc', '38c3',
+    () => new Response(null, { status: 302 }))
+  assert.equal(redirected.result.ok, false)
+
+  // Targets carrying URL punctuation fetch nothing at all, and
+  // an unknown CLI argument is never echoed back.
+  for (const [name, target] of [
+    ['soundcloud', 'someone?client_id=planted'],
+    ['dailymotion', 'someone/videos'],
+    ['mediaccc', '38c3&token=planted'],
+    ['peertube', 'chan name@example.com']
+  ]) {
+    const { result, urls } = await runPlatform(name, target,
+      () => { throw new Error('must not fetch') })
+    assert.deepEqual([result.ok, urls.length], [false, 0], target)
+    assert.ok(!result.note.includes('planted'), target)
+  }
+  assert.throws(
+    () => parseArgs(['--token=planted-secret']),
+    (error) => !error.message.includes('planted'))
 })

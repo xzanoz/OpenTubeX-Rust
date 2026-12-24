@@ -1330,9 +1330,14 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                     charge_metadata(1, 0)?;
                 }
                 if let Some(selected) = &header {
-                    let (header_id, used) = read_ump_varint(payload)
-                        .ok_or_else(|| Error::Protocol("MEDIA part without header id".into()))?;
-                    if header_id == u64::from(selected.header_id) {
+                    // A part too short to name its header is
+                    // skipped whole, like the other malformed
+                    // parts: it was charged above, and one stray
+                    // empty frame must not kill a segment the
+                    // rest of the response still carries.
+                    if let Some((_, used)) = read_ump_varint(payload)
+                        .filter(|(header_id, _)| *header_id == u64::from(selected.header_id))
+                    {
                         // Contributing chunks charge no metadata
                         // entry; cap their count like the bridge
                         // parser caps its chunk list, judged before
@@ -1360,10 +1365,13 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 // otherwise loop unbounded inside the media cap.
                 charge_metadata(1, 0)?;
                 if let Some(selected) = &header {
-                    let (header_id, _) = read_ump_varint(payload).ok_or_else(|| {
-                        Error::Protocol("MEDIA_END part without header id".into())
-                    })?;
-                    if header_id == u64::from(selected.header_id) {
+                    // As with MEDIA: a marker too short to name
+                    // its header completes nothing and is skipped,
+                    // leaving the segment honestly incomplete
+                    // rather than failing the whole response.
+                    if read_ump_varint(payload)
+                        .is_some_and(|(header_id, _)| header_id == u64::from(selected.header_id))
+                    {
                         complete = true;
                         // Later parts in the same response are ignored,
                         // as the source aborts the response here.
@@ -1912,14 +1920,25 @@ impl InitIndex {
         if raw.len() > MAX_SABR_RESPONSE_BYTES {
             return Err(Error::TooLarge);
         }
-        let init_data = init_range
+        let init_slice = init_range
             .slice(raw)
-            .ok_or_else(|| Error::Protocol("init range outside the init response".into()))?
-            .to_vec();
-        let index_data = index_range
+            .ok_or_else(|| Error::Protocol("init range outside the init response".into()))?;
+        let index_slice = index_range
             .slice(raw)
-            .ok_or_else(|| Error::Protocol("index range outside the init response".into()))?
-            .to_vec();
+            .ok_or_else(|| Error::Protocol("index range outside the init response".into()))?;
+        // Caller-named ranges may overlap: two ranges each spanning
+        // the whole response would copy twice the response cap
+        // out of one capped buffer. Judge the combined copy
+        // before either `to_vec`, as the media copy is judged.
+        if init_slice
+            .len()
+            .checked_add(index_slice.len())
+            .is_none_or(|total| total > MAX_SABR_RESPONSE_BYTES)
+        {
+            return Err(Error::TooLarge);
+        }
+        let init_data = init_slice.to_vec();
+        let index_data = index_slice.to_vec();
         if index_data.starts_with(&EBML_CUES_ID) {
             let webm = parse_webm_cues(&init_data, init_range.start, &index_data)?;
             return Ok(Self {
@@ -2268,8 +2287,23 @@ fn ebml_element(raw: &[u8], offset: usize) -> Result<(EbmlElement<'_>, usize), E
     ))
 }
 
+/// An element whose declared size reaches past the buffer it was
+/// read from is truncated: `data` is clamped, so reading it as
+/// whole would invent the missing tail (a cut CueClusterPosition
+/// read as a smaller offset). Unknown size is incomplete too;
+/// only the Segment element, whose children are walked in place,
+/// may carry it, and its callers never ask here.
+fn ebml_complete(element: &EbmlElement<'_>) -> Result<(), Error> {
+    if element.declared_size == Some(element.data.len() as u64) {
+        Ok(())
+    } else {
+        Err(Error::Protocol("truncated EBML element".into()))
+    }
+}
+
 /// `EbmlElement.getUint`: big-endian, at most 8 bytes.
 fn ebml_uint(element: &EbmlElement<'_>) -> Result<u64, Error> {
+    ebml_complete(element)?;
     if element.data.len() > 8 {
         return Err(Error::Protocol(
             "EBML unsigned integer wider than 8 bytes".into(),
@@ -2283,6 +2317,7 @@ fn ebml_uint(element: &EbmlElement<'_>) -> Result<u64, Error> {
 
 /// `EbmlElement.getFloat`: 32- or 64-bit big-endian only.
 fn ebml_float(element: &EbmlElement<'_>) -> Result<f64, Error> {
+    ebml_complete(element)?;
     match element.data.len() {
         4 => Ok(f64::from(f32::from_be_bytes(
             element.data.try_into().unwrap(),
@@ -2298,9 +2333,10 @@ fn ebml_float(element: &EbmlElement<'_>) -> Result<f64, Error> {
 /// ranges; here that is a protocol error naming the blocker.
 fn webm_byte_ranges(raw: &[u8]) -> Result<(ByteRange, ByteRange), Error> {
     let (header, next) = ebml_element(raw, 0)?;
-    if header.id != 0x1a45_dfa3 || header.declared_size.is_none() {
+    if header.id != 0x1a45_dfa3 {
         return Err(Error::Protocol("WebM EBML header element missing".into()));
     }
+    ebml_complete(&header)?;
     let (segment, _) = ebml_element(raw, next)?;
     if segment.id != EBML_SEGMENT_ID {
         return Err(Error::Protocol("WebM Segment element missing".into()));
@@ -2342,6 +2378,9 @@ fn webm_byte_ranges(raw: &[u8]) -> Result<(ByteRange, ByteRange), Error> {
                 "no Cues element before the first WebM Cluster".into(),
             ));
         }
+        // A child reaching past the buffer cannot have the Cues
+        // after it; its clamped end is not a real next offset.
+        ebml_complete(&element)?;
         offset = next;
     }
 }
@@ -2354,6 +2393,7 @@ fn webm_container(init_data: &[u8]) -> Result<(usize, u64, f64), Error> {
     if header.id != 0x1a45_dfa3 {
         return Err(Error::Protocol("WebM EBML header element missing".into()));
     }
+    ebml_complete(&header)?;
     let (segment, _) = ebml_element(init_data, next)?;
     if segment.id != EBML_SEGMENT_ID {
         return Err(Error::Protocol("WebM Segment element missing".into()));
@@ -2370,11 +2410,13 @@ fn webm_container(init_data: &[u8]) -> Result<(usize, u64, f64), Error> {
         charge_init_element(&mut walked)?;
         let (element, next) = ebml_element(init_data, offset)?;
         if element.id == EBML_INFO_ID {
+            ebml_complete(&element)?;
             break element;
         }
         if element.declared_size.is_none() {
             return Err(Error::Protocol("WebM Info element missing".into()));
         }
+        ebml_complete(&element)?;
         offset = next;
     };
     let mut timecode_scale_ns = 1_000_000u64;
@@ -2383,6 +2425,7 @@ fn webm_container(init_data: &[u8]) -> Result<(usize, u64, f64), Error> {
     while offset < info.data.len() {
         charge_init_element(&mut walked)?;
         let (element, next) = ebml_element(info.data, offset)?;
+        ebml_complete(&element)?;
         match element.id {
             EBML_TIMECODE_SCALE_ID => timecode_scale_ns = ebml_uint(&element)?,
             EBML_DURATION_ID => duration_ticks = Some(ebml_float(&element)?),
@@ -2423,14 +2466,21 @@ fn parse_webm_cues(
     if cues.id != EBML_CUES_ID_VALUE {
         return Err(Error::Protocol("WebM Cues element missing".into()));
     }
-    if let Some(size) = cues.declared_size {
-        if size > cues.data.len() as u64 {
+    match cues.declared_size {
+        Some(size) if size > cues.data.len() as u64 => {
             return Err(Error::Protocol(format!(
                 "truncated Cues element: need {} bytes, have {}",
                 (cues.data_offset as u64).saturating_add(size),
                 index_data.len()
             )));
         }
+        // The range-discovery walk refuses an unknown-size Cues;
+        // caller-named ranges must not accept what it rejects,
+        // or trailing bytes past the cues read as cue points.
+        None => {
+            return Err(Error::Protocol("WebM Cues element has unknown size".into()));
+        }
+        Some(_) => {}
     }
     // (cue time ticks, absolute cluster byte offset) per CuePoint.
     let mut points: Vec<(u64, u64)> = Vec::new();
@@ -2442,6 +2492,7 @@ fn parse_webm_cues(
         charge_init_element(&mut walked)?;
         let (point, next) = ebml_element(cues.data, offset)?;
         offset = next;
+        ebml_complete(&point)?;
         if point.id != EBML_CUE_POINT_ID {
             continue;
         }
@@ -2450,6 +2501,7 @@ fn parse_webm_cues(
         if cue_time.id != EBML_CUE_TIME_ID {
             return Err(Error::Protocol("WebM CueTime element missing".into()));
         }
+        ebml_complete(&cue_time)?;
         let (positions, _) = ebml_element(point.data, after_time)
             .map_err(|_| Error::Protocol("WebM CueTrackPositions element missing".into()))?;
         if positions.id != EBML_CUE_TRACK_POSITIONS_ID {
@@ -2457,12 +2509,14 @@ fn parse_webm_cues(
                 "WebM CueTrackPositions element missing".into(),
             ));
         }
+        ebml_complete(&positions)?;
         let mut relative_offset = 0u64;
         let mut inner = 0;
         while inner < positions.data.len() {
             charge_init_element(&mut walked)?;
             let (element, next) = ebml_element(positions.data, inner)?;
             inner = next;
+            ebml_complete(&element)?;
             if element.id == EBML_CUE_CLUSTER_POSITION_ID {
                 relative_offset = ebml_uint(&element)?;
                 break;
@@ -3317,6 +3371,32 @@ mod tests {
             parse_ump_response(&[20, 10, 1], &wanted()),
             Err(Error::Protocol(_))
         ));
+    }
+
+    #[test]
+    fn malformed_media_frames_do_not_kill_the_segment() {
+        // Empty and varint-truncated MEDIA/MEDIA_END parts name no
+        // header: skipped (and charged) like the other malformed
+        // parts, not fatal to a segment the rest of the response
+        // still carries whole.
+        let mut body = media_header(1, &wanted().format_id, 2, false, Some(3));
+        body.extend(part(part_id::MEDIA, &[]));
+        body.extend(part(part_id::MEDIA, &[0x80]));
+        body.extend(part(part_id::MEDIA_END, &[]));
+        body.extend(media_part(part_id::MEDIA, 1, b"aud"));
+        body.extend(media_part(part_id::MEDIA_END, 1, b""));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media.unwrap().data, b"aud");
+
+        // A malformed end marker alone completes nothing: the
+        // segment stays honestly incomplete.
+        let mut body = media_header(1, &wanted().format_id, 2, false, Some(3));
+        body.extend(media_part(part_id::MEDIA, 1, b"aud"));
+        body.extend(part(part_id::MEDIA_END, &[0x80]));
+        assert_eq!(
+            parse_ump_response(&body, &wanted()),
+            Err(Error::IncompleteSegment)
+        );
     }
 
     #[test]
@@ -4943,6 +5023,56 @@ mod tests {
             parse_init_index(&raw),
             Err(Error::Protocol(message)) if message.contains("backwards")
         ));
+    }
+
+    #[test]
+    fn truncated_ebml_values_and_overlapping_ranges_are_refused() {
+        let info = ebml(&[0x44, 0x89], &10_000f64.to_be_bytes());
+
+        // A CueClusterPosition declaring eight bytes with one
+        // present must not read as that one byte's offset.
+        let mut positions = ebml(&[0xf7], &[1]);
+        positions.extend_from_slice(&[0xf1, 0x88, 0x01]);
+        let mut point = ebml(&[0xb3], &0u64.to_be_bytes());
+        point.extend(ebml(&[0xb7], &positions));
+        let (raw, _, _) = webm_raw(&info, &ebml(&[0xbb], &point));
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("truncated EBML")
+        ));
+
+        // Caller-named ranges refuse the unknown-size Cues the
+        // discovery walk refuses.
+        let (raw, _, cues_at) = webm_raw(&info, &cue_point(0, Some(100)));
+        let mut unknown = raw.clone();
+        unknown[cues_at + EBML_CUES_ID.len()] = 0xff;
+        assert!(matches!(
+            InitIndex::from_ranges(
+                &unknown,
+                ByteRange {
+                    start: 0,
+                    end: cues_at as u64 - 1
+                },
+                ByteRange {
+                    start: cues_at as u64,
+                    end: unknown.len() as u64 - 1
+                },
+            ),
+            Err(Error::Protocol(message)) if message.contains("unknown size")
+        ));
+
+        // Overlapping ranges each spanning most of the response
+        // would copy past the response cap out of one capped
+        // buffer; judged before either copy.
+        let raw = vec![0u8; MAX_SABR_RESPONSE_BYTES / 2 + 1];
+        let whole = ByteRange {
+            start: 0,
+            end: raw.len() as u64 - 1,
+        };
+        assert_eq!(
+            InitIndex::from_ranges(&raw, whole, whole),
+            Err(Error::TooLarge)
+        );
     }
 
     #[test]

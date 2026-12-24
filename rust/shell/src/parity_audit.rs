@@ -222,7 +222,25 @@
 //! calls with the same pid after the deep
 //! link, and available iOS simulators only;
 //! no live run recorded and no P0 status
-//! rose). Test counts: bridge
+//! rose), and `3cfb678` (documentation
+//! alignment only here: downloads now run
+//! into a per-job temporary folder in code
+//! (`--paths temp:<folder>` beside the
+//! finished file, system-temp fallback,
+//! owner-marked, reused on restore, stale
+//! folders swept, only validated folders
+//! removed), shell mint challenge parity
+//! with wider mint-error redaction, net
+//! SABR media-chunk and init-index walk
+//! caps with wrong-wire-type and
+//! negative-sequence refusal, gate and
+//! recorder verdict hardening, pairing
+//! secret redaction and wiping in core,
+//! and CI permission scopes with an
+//! iPhone-only simulator pick; no live or
+//! desktop run recorded and no P0 status
+//! rose). Last known test counts, not
+//! recounted at `3cfb678`: bridge
 //! 134/134 in total, of which the external/
 //! Twitch recorder and harness tests are
 //! 57/57; web 472 and net 175; in the latest
@@ -284,7 +302,7 @@
 //! proof (deep-link delivery, PO mint, SABR/UMP playback
 //! in a packaged shell, presentation transitions) is
 //! missing. The five live-proof P0 gates in
-//! `RUST-MIGRATION.md` all stay open at `fed41db`:
+//! `RUST-MIGRATION.md` all stay open at `3cfb678`:
 //! (1) a PO-token mint inside the packaged app, now
 //! blocked only by live proof, not by missing wiring;
 //! (2) YouTube/SABR playback end to end, sustained and
@@ -301,7 +319,8 @@
 //! load-more is wired in code for the non-Twitch and Twitch
 //! home/search routes (`f16d4bc`, Twitch at `9ac8078`), not yet proven
 //! live, so it closes none of the five
-//! P0 gates. Web 472 tests (net 175; bridge
+//! P0 gates. Last known counts, not
+//! recounted at `3cfb678`: web 472 tests (net 175; bridge
 //! 134/134, external/Twitch recorder and
 //! harness 57/57) and the latest reported CI
 //! (Conflicts, tvos, and web succeeded, rust
@@ -726,13 +745,24 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      launch with yt-dlp --continue so a \
                      partial file resumes where that is \
                      safe and a refused resume staying \
-                     paused, not proven on a desktop. No \
-                     downloadmedia:// scheme.",
+                     paused, not proven on a desktop. \
+                     Partial files go to a per-job \
+                     temporary folder in code \
+                     (prepare_temporary_folder in \
+                     ytdlp.rs: `--paths temp:<folder>` \
+                     beside the finished file, \
+                     system-temp fallback, owner-marked, \
+                     reused on restore, stale folders \
+                     swept, only validated folders \
+                     removed), also not proven on a \
+                     desktop. No downloadmedia:// scheme.",
         status: ParityStatus::Partial,
         next_step: "Verify the shell queue, move drain order, \
-                    and persisted restore/resume across \
-                    restarts on a real desktop; scheme only \
-                    if the renderer requests those URLs.",
+                    persisted restore/resume, and \
+                    temporary-folder reuse and cleanup \
+                    across restarts on a real desktop; \
+                    scheme only if the renderer requests \
+                    those URLs.",
     },
     ParityItem {
         area: "Cast and external playback",
@@ -763,11 +793,11 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      returns fixed error categories without \
                      OS detail.",
         status: ParityStatus::Partial,
-        next_step: "Add remote start/control/stop commands so \
-                    discovered receivers can be cast to; \
-                    needs physical DLNA/Chromecast/FCast \
-                    receivers to claim parity; CI cannot \
-                    prove discovery or playback on a LAN.",
+        next_step: "Remote start/status/control/stop commands \
+                    exist in shell; prove discovery and \
+                    playback on physical DLNA/Chromecast/\
+                    FCast receivers to claim parity; CI \
+                    cannot prove either on a LAN.",
     },
     ParityItem {
         area: "Innertube and SABR data path",
@@ -1160,7 +1190,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     },
 ];
 
-/// The remaining gaps at HEAD `fed41db`, ranked P0 (SABR
+/// The remaining gaps at HEAD `3cfb678`, ranked P0 (SABR
 /// playback cannot start in a shipped build) through P3
 /// (polish and dedupe). Each entry is (priority, area in
 /// `PARITY_AUDIT`, file evidence), in priority order. The
@@ -1237,8 +1267,19 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// History pagination, and the exact
 /// release-asset and emulator/simulator CI
 /// checks, documentation alignment only with
-/// no live run and no P0 status rose; test counts
-/// web 472, net 175, bridge 134/134,
+/// no live run and no P0 status rose, and at
+/// `3cfb678` for the downloads temporary
+/// folder in code, mint challenge parity and
+/// wider mint-error redaction, SABR
+/// media-chunk/init-index caps, gate and
+/// recorder verdict hardening, pairing
+/// secret redaction and wiping, and CI
+/// permission scopes with an iPhone-only
+/// simulator pick, documentation alignment
+/// only with no live or desktop run and no
+/// P0 status rose; last known test counts,
+/// not recounted at `3cfb678`, web 472,
+/// net 175, bridge 134/134,
 /// bridge Twitch account tests 14/14; the
 /// SoundCloud/PeerTube/Rumble trending endpoint fixes
 /// from `96dd1a3` replace the endpoints that failed the
@@ -1301,7 +1342,7 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P1", "Mobile (Android/iOS)",
      "CI builds only (live-proof P0 gate 4): Android debug APK from the tracked rust/shell/gen/android project and unsigned iOS simulator app with gen/apple generated in-job on macOS, not yet committed (CI uploads the generated gen/apple project as a review artifact and queues the macOS shell leg and iOS job FIFO per ref with queue: max, .github/workflows/rust.yml; at e6e67a4 android succeeded and iOS and macOS were still pending, and a pending job is not a pass), no emulator/simulator/device run and no signed release; mobile window takes no session proxy, PO webview refuses Android and iOS and po_token_status reports the play-without-po-token fallback and the watch renderer now calls it once on mount and gates minting on it (rust/shell/src/po_token.rs), not yet proven on a device, deep-link delivery unproven, tvOS has no Tauri target."),
     ("P2", "Downloads and yt-dlp",
-     "The shell downloads queue is real in code (rust/shell/src/ytdlp.rs: start_download queues past 4 active, drain follows queuePosition, ytdlp_download_move changes start order) with shell log/open/remove-file commands the renderer invokes, and the downloads screen shows queued rank; unfinished jobs persist to yt-dlp-download-queue.json in the app data folder and restore after a restart (a job running at close returns paused as interrupted), and a paused or interrupted job resumes in code (a waiting job rebuilds its launch with yt-dlp --continue so a partial file resumes where that is safe, and a resume validation refuses stays paused), but no desktop run proves the queue, the restore, or the resume."),
+     "The shell downloads queue is real in code (rust/shell/src/ytdlp.rs: start_download queues past 4 active, drain follows queuePosition, ytdlp_download_move changes start order) with shell log/open/remove-file commands the renderer invokes, and the downloads screen shows queued rank; unfinished jobs persist to yt-dlp-download-queue.json in the app data folder and restore after a restart (a job running at close returns paused as interrupted), and a paused or interrupted job resumes in code (a waiting job rebuilds its launch with yt-dlp --continue so a partial file resumes where that is safe, and a resume validation refuses stays paused), and partial files go to a per-job temporary folder in code (prepare_temporary_folder/add_temporary_paths in rust/shell/src/ytdlp.rs: --paths temp:<folder> beside the finished file, system-temp fallback, owner-marked, reused on restore, stale folders swept, only validated folders removed), but no desktop run proves the queue, the restore, the resume, or the temporary-folder reuse and cleanup."),
     ("P2", "Datastore and settings data",
      "The custom theme editor edits and deletes customThemes (rust/crates/opentubex-web/src/screens/misc.rs) and apply_theme in rust/crates/opentubex-web/src/app.rs applies the background, accent, and the remaining custom tokens (text, surfaces, border, error, shadow) when present and valid in code, with missing or broken fields keeping the built-in palette value, and no live run proves it."),
     ("P2", "Datastore and settings data",
@@ -2113,6 +2154,98 @@ mod tests {
             .find(|item| item.area == "Session, permissions, proxy, and request hooks")
             .expect("session audited");
         assert_eq!(session.status, ParityStatus::Partial);
+        // Hardened at 3cfb678: every gap names file evidence,
+        // no evidence repeats, and no P1 live-proof entry may
+        // drop its unproven limit (that would overclaim a P0
+        // gate as closed while it stays open).
+        let mut evidences: Vec<&str> = NEXT_GAPS.iter().map(|gap| gap.2).collect();
+        evidences.sort_unstable();
+        evidences.dedup();
+        assert_eq!(
+            evidences.len(),
+            NEXT_GAPS.len(),
+            "duplicate NEXT_GAPS evidence"
+        );
+        for (priority, area, evidence) in NEXT_GAPS {
+            assert!(
+                evidence.contains(".rs")
+                    || evidence.contains(".mjs")
+                    || evidence.contains(".json")
+                    || evidence.contains("rust/"),
+                "{priority} {area} evidence names no file"
+            );
+            for overclaim in [
+                "P0 is closed",
+                "P0 gates are closed",
+                "gate 5 is closed",
+                "mint is proven",
+                "playback is proven live",
+                "is proven on a desktop",
+                "is proven on a device",
+            ] {
+                assert!(
+                    !evidence.contains(overclaim),
+                    "{priority} {area} overclaims: {overclaim}"
+                );
+            }
+            if *priority == "P1" {
+                assert!(
+                    evidence.contains("unproven")
+                        || evidence.contains("not proven")
+                        || evidence.contains("not live proof")
+                        || evidence.contains("no live")
+                        || evidence.contains("no real-Mac proof")
+                        || evidence.contains("no emulator")
+                        || evidence.contains("neither path is proven live"),
+                    "P1 {area} dropped its unproven limit"
+                );
+            }
+        }
+        // Downloads temporary folder landed in code at
+        // 3cfb678: item and gap must name it, keep the
+        // no-desktop-proof limit, and never claim it absent.
+        // Same for the cast remote commands, which exist.
+        let downloads = PARITY_AUDIT
+            .iter()
+            .find(|item| item.area == "Downloads and yt-dlp")
+            .expect("downloads audited");
+        assert_eq!(downloads.status, ParityStatus::Partial);
+        assert!(
+            downloads.shell_rust.contains("temporary folder")
+                && downloads.shell_rust.contains("not proven on a"),
+            "downloads item must name the temporary folder and its limit"
+        );
+        let downloads_gap = NEXT_GAPS
+            .iter()
+            .find(|gap| gap.1 == "Downloads and yt-dlp")
+            .expect("downloads gap listed");
+        assert!(
+            downloads_gap.2.contains("temporary folder")
+                && downloads_gap.2.contains("no desktop run proves"),
+            "downloads gap must name the temporary folder without desktop proof"
+        );
+        for item in PARITY_AUDIT {
+            assert!(
+                !item.shell_rust.contains("no temporary folder")
+                    && !item.next_step.contains("Add remote start/control/stop"),
+                "{} still claims landed work is missing",
+                item.area
+            );
+        }
+        // Wired is reserved for proven parity; these stay
+        // Partial until a desktop/physical/live run exists.
+        for area in [
+            "Cast and external playback",
+            "Datastore and settings data",
+            "Deep links (opentubex://)",
+            "Power save blocker",
+        ] {
+            let item = PARITY_AUDIT
+                .iter()
+                .find(|item| item.area == area)
+                .unwrap_or_else(|| panic!("{area} audited"));
+            assert_eq!(item.status, ParityStatus::Partial, "{area}");
+        }
     }
 
     #[test]

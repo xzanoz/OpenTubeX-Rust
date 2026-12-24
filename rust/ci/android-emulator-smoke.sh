@@ -37,7 +37,13 @@ test -s "$apk"
 echo "installing $apk"
 
 adb_t 120 wait-for-device
-install_out="$(adb_t 180 install -r "$apk")"
+# Print captured output on failure too: under set -e a failed
+# command substitution would otherwise exit with adb's reason
+# trapped in the variable.
+if ! install_out="$(adb_t 180 install -r "$apk")"; then
+  echo "$install_out" >&2
+  exit 1
+fi
 echo "$install_out"
 grep -qx 'Success' <<<"$install_out"
 adb_t 30 shell pm path "$package" | grep -q '^package:'
@@ -54,7 +60,10 @@ wait_pid() {
   return 1
 }
 
-start_out="$(adb_t 60 shell am start -W -n "$package/$activity")"
+if ! start_out="$(adb_t 60 shell am start -W -n "$package/$activity")"; then
+  echo "$start_out" >&2
+  exit 1
+fi
 echo "$start_out"
 grep -q '^Status: ok' <<<"$start_out"
 launch_pid="$(wait_pid)"
@@ -62,8 +71,11 @@ echo "launched pid $launch_pid"
 
 # Deep-link delivery, not just the manifest claim: the VIEW
 # intent must resolve to this app and leave it running.
-link_out="$(adb_t 60 shell am start -W -a android.intent.action.VIEW \
-  -d 'opentubex://home')"
+if ! link_out="$(adb_t 60 shell am start -W -a android.intent.action.VIEW \
+  -d 'opentubex://home')"; then
+  echo "$link_out" >&2
+  exit 1
+fi
 echo "$link_out"
 grep -q '^Status: ok' <<<"$link_out"
 sleep 3
@@ -75,7 +87,10 @@ if [ "$link_pid" != "$launch_pid" ]; then
   exit 1
 fi
 echo "still running after deep link, pid $link_pid"
-activities="$(adb_t 30 shell dumpsys activity activities)"
+if ! activities="$(adb_t 30 shell dumpsys activity activities)"; then
+  echo "$activities" >&2
+  exit 1
+fi
 grep -m 1 -E "topResumedActivity|ResumedActivity" <<<"$activities" \
   | grep -q "$package"
 echo "emulator install, launch, and deep link ok"

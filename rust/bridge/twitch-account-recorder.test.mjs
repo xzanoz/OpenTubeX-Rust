@@ -17,7 +17,7 @@ const recorder = join(
   dirname(fileURLToPath(import.meta.url)), 'twitch-account-recorder.mjs')
 
 const complete = (extra = {}) => ({
-  capturedAt: '2026-12-24T06:00:00Z',
+  capturedAt: new Date().toISOString(),
   signIn: {
     method: 'device-code',
     status: 'signed-in',
@@ -293,7 +293,7 @@ test('console skeleton placeholders stay manual-pending until filled', () => {
   // statuses from state, identity ids empty, no secret fields.
   const skeleton = {
     live: true,
-    capturedAt: '2026-12-24T06:00:00Z',
+    capturedAt: new Date().toISOString(),
     signIn: { method: 'device-code', status: 'signed-in', user: { id: '' } },
     chat: { status: 'sent', messages: [{ id: '' }] },
     redeem: { status: 'redeemed', redemptions: [{ id: '' }] },
@@ -380,7 +380,15 @@ test('capturedAt must be strict ISO 8601 with a timezone', () => {
   for (const capturedAt of [
     '2026-12-24', 'Dec 24 2026', '2026-12-24T06:00:00',
     '2026-02-30T00:00:00Z', '2026-12-24T25:00:00Z',
-    '2026-12-24T06:00:00+08:99', 1766553600000
+    '2026-12-24T06:00:00+08:99', 1766553600000,
+    // A fraction longer than toISOString emits would be
+    // truncated by the parser, and no timezone has these
+    // offsets.
+    new Date().toISOString().replace(/Z$/, '123456Z'),
+    '2026-12-24T06:00:00+14:01', '2026-12-24T06:00:00-12:01',
+    // A stale capture is a replay of an old session.
+    new Date(Date.now() - 31 * 24 * 60 * 60_000).toISOString(),
+    '1970-01-01T00:00:00Z'
   ]) {
     const report = recordTwitchAccountEvidence(
       complete({ live: true, capturedAt }))
@@ -389,10 +397,13 @@ test('capturedAt must be strict ISO 8601 with a timezone', () => {
   }
   // The same instant with a numeric offset is the console shape
   // written from another timezone, and still passes.
+  const now = new Date()
+  const shifted = new Date(now.getTime() + 8 * 60 * 60_000)
+    .toISOString().replace(/Z$/, '+08:00')
   const offset = recordTwitchAccountEvidence(
-    complete({ live: true, capturedAt: '2026-12-24T14:00:00+08:00' }))
+    complete({ live: true, capturedAt: shifted }))
   assert.deepEqual([offset.passed, offset.capturedAt],
-    [true, '2026-12-24T06:00:00.000Z'])
+    [true, now.toISOString()])
 })
 
 test('oversized sections and deep nesting fail closed, never crash', () => {
@@ -691,4 +702,97 @@ test('CLI refuses duplicate JSON keys instead of overwriting', () => {
     { encoding: 'utf8', input: JSON.stringify(tricky) })
   assert.equal(run.status, 0, run.stderr)
   assert.equal(JSON.parse(run.stdout).passed, true)
+})
+
+test('a contradictory top-level claim vetoes four clean sections', () => {
+  for (const mutate of [
+    (s) => { s.error = 'session failed' },
+    (s) => { s.passed = false },
+    (s) => { s.verdict = 'manual-pending' },
+    (s) => { s.state = 'signed-out' }
+  ]) {
+    const snapshot = complete({ live: true })
+    mutate(snapshot)
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.equal(report.passed, false)
+    assert.equal(report.verdict, 'manual-pending')
+    // The sections themselves stay ok; the claim above them is
+    // what blocks the pass.
+    assert.ok(Object.values(report.sections).every((x) => x.ok))
+  }
+  // The console wrapper legitimately carries passed false and
+  // manual-pending around the skeleton; that still passes once
+  // the skeleton is complete.
+  const wrapped = recordTwitchAccountEvidence({
+    passed: false,
+    verdict: 'manual-pending',
+    errors: [],
+    recorderSnapshot: complete({ live: true })
+  })
+  assert.equal(wrapped.passed, true)
+})
+
+test('derived failure fields veto beside a success status', () => {
+  for (const mutate of [
+    (s) => { s.chat.errorMessage = 'send failed' },
+    (s) => { s.chat.hasError = true },
+    (s) => { s.chat.errorCount = 1 },
+    (s) => { s.chat.success = 'false' },
+    (s) => { s.signIn.signedIn = false },
+    (s) => { s.follow.following = false },
+    (s) => { s.redeem.redemptions[0].complete = false },
+    (s) => { s.chat.messages[0].state = 'send-not-confirmed' },
+    (s) => { s.follow.follows[0].status = 'already-following' }
+  ]) {
+    const snapshot = complete({ live: true })
+    mutate(snapshot)
+    assert.equal(recordTwitchAccountEvidence(snapshot).passed, false)
+  }
+  // Clean denials are not failure claims.
+  const clean = complete({ live: true })
+  clean.chat.hasError = false
+  clean.chat.errorCount = 0
+  clean.chat.errorCode = 'ok'
+  assert.equal(recordTwitchAccountEvidence(clean).passed, true)
+})
+
+test('signing, csrf, code, and pass secrets are scrubbed as ids', () => {
+  for (const key of [
+    'signingKey', 'csrf', 'confirmationCode', 'pass', 'signature'
+  ]) {
+    const snapshot = complete({ live: true })
+    snapshot[key] = 'msg-1'
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual(
+      [report.passed, report.sections.chat.ids], [false, []], key)
+    assert.ok(!JSON.stringify(report).includes('msg-1'), key)
+  }
+})
+
+test('conflicting logins are ambiguous identity, case is not', () => {
+  const signIn = complete({ live: true })
+  signIn.signIn.login = 'otheruser'
+  const report = recordTwitchAccountEvidence(signIn)
+  assert.deepEqual(
+    [report.passed, report.sections.signIn.reason, report.sections.signIn.login],
+    [false, 'conflicting user login', null])
+
+  const follow = complete({ live: true })
+  follow.follow.follows = [{
+    id: '456', login: 'somechannel', channelLogin: 'otherchan'
+  }]
+  const followReport = recordTwitchAccountEvidence(follow)
+  assert.deepEqual(
+    [followReport.passed, followReport.sections.follow.items],
+    [false, 0])
+
+  // The same login in another case is one identity.
+  const cased = complete({ live: true })
+  cased.signIn.login = 'SomeUser'
+  cased.follow.follows = [{
+    id: '456', login: 'SomeChannel', channelLogin: 'somechannel'
+  }]
+  const casedReport = recordTwitchAccountEvidence(cased)
+  assert.equal(casedReport.passed, true)
+  assert.deepEqual(casedReport.sections.follow.logins, ['SomeChannel'])
 })

@@ -6,9 +6,9 @@ be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
 first ported module; the application still runs the existing JavaScript/Vue
 code unchanged.
 
-## Status snapshot (2026-12-24, HEAD `fed41db`)
+## Status snapshot (2026-12-24, HEAD `3cfb678`)
 
-This is a phase report, not "full Rust done". As of HEAD `fed41db`
+This is a phase report, not "full Rust done". As of HEAD `3cfb678`
 (2026-12-24): logic and wiring keep moving, but no P0 below is closed.
 SABR decode is proven only as a short headless-Chromium run
 (`currentTime` 2.398 s, `playbackProven: true`,
@@ -241,16 +241,61 @@ reporting an availability error. No live cast, mint, SABR,
 phone, device, external desktop, or Twitch account run is
 recorded, watching still needs no account, YouTube stays in
 front with the external platforms behind the one "Platform
-lain" menu, and no P0 status rises. Test
-counts: bridge 134/134 in total, of which the external/
-Twitch recorder and harness tests are 57/57; web 472 and
-net 175, and storage 91 is last known, not recounted here.
-Rising test counts close logic
-regressions, not P0s. Latest reported CI: Conflicts, tvos,
-and web succeeded and rust was still running when last
-reported, so nothing else is claimed green here; running
-is not a pass. The tvos success is
-the existing Swift workflow, not a Rust tvOS build.
+lain" menu, and no P0 status rises. At `3cfb678`
+the P0 proof paths were hardened further, in code,
+harness, and CI configuration only: shell mint challenge
+validation matches the bridge on empty `program` and
+`globalName` values, mint errors also redact userinfo,
+`host:port` endpoints, colon assignments, path-shaped
+words, and control characters, and an over-long bridge
+error code is dropped instead of forwarded; net SABR
+caps contributing MEDIA chunks and the init-index walk,
+a known proto field with a foreign wire type malforms
+its part whole instead of keeping the earlier value, a
+later unusable part replaces neither a decoded live
+head nor its raw payload, and an over-long or non-string
+`xtags` or a non-positive itag is refused rather than
+dropped; the external harness lets an error payload
+veto in any shape, checks item id shapes and
+owner/channel identity, refuses a PeerTube IP or local
+name and a non-digit Bilibili `mid`, and the gate
+harness and gate-measure treat an HTML fallback or
+empty 200 as no asset, excuse only the exact expected
+404, fail clean-load when the resource-timing buffer
+overflows, and read the CSP the way browsers do (first
+directive wins, `script-src-elem`/`attr` included); the
+Twitch account recorder refuses duplicate JSON keys,
+lets failure fields veto in any casing, nesting, or
+alias shape, taints secret values held in containers,
+and refuses conflicting ids and a follow of only the
+signed-in user by login as well as by id; downloads run
+in a per-job temporary folder beside the finished files
+(system temporary folder as fallback), persisted with
+the queue and owner-marked so a resume continues the
+partial files, stale folders are cleaned up while
+queued and paused jobs keep theirs, and only a
+validated folder path is ever reused or removed;
+pairing types redact secrets in `Debug` output, the
+transfer validates origin, account, and BOM edges
+before drawing secrets and refuses an unframeable
+payload before sealing or decoding, and pairing still
+reports unavailable for want of an HPKE adapter; and
+CI build jobs drop to `contents: read` only, artifact
+uploads gain timeouts and fail when no files are found,
+and the iOS simulator smoke picks an iPhone, not an
+iPad-only runtime. No live cast, mint, SABR, phone,
+device, downloads, pairing, external desktop, or Twitch
+account run is recorded, watching still needs no
+account, YouTube stays in front with the external
+platforms behind the one "Platform lain" menu, and no
+P0 status rises. Test counts: bridge 146/146 in total;
+web 472 and net 179, and storage 91 is last known, not
+recounted here. Rising test counts close logic
+regressions, not P0s. Latest reported CI: Conflicts and
+tvos succeeded and rust and web were still running when
+last reported, so nothing else is claimed green here;
+running is not a pass. The tvos success is the existing
+Swift workflow, not a Rust tvOS build.
 
 - **Pure logic (phase 2): done.** Every `src/` JavaScript, Vue, CSS, and
   SCSS file has a Rust module in `opentubex-core`: 1,908 modules,
@@ -266,7 +311,7 @@ the existing Swift workflow, not a Rust tvOS build.
   the Innertube transport, the subscription RSS parser, SponsorBlock,
   SABR/UMP (including pushing a fresh PO token into the running SABR
   plugin for later segment requests), and the raw attestation producer
-  in front of PO-token minting (175 tests). The local extractor stays
+  in front of PO-token minting (179 tests). The local extractor stays
   in the JS bridge
   (phase 7).
 - **Web renderer (phase 6): started, not yet the live site.** The Leptos
@@ -310,7 +355,9 @@ the existing Swift workflow, not a Rust tvOS build.
   the shell queue drains in `queuePosition` order and
   persists unfinished jobs for restore after a restart, and
   paused or interrupted jobs resume with yt-dlp `--continue`
-  where a partial file can safely continue, in
+  where a partial file can safely continue, in a per-job
+  temporary folder persisted with the queue (stale folders
+  cleaned up, queued and paused jobs keep theirs), in
   code (not proven on a desktop). Cast sessions hold
   power-save while playing or buffering, in code (no physical
   receiver run recorded). CI runs shell
@@ -325,7 +372,7 @@ the existing Swift workflow, not a Rust tvOS build.
   is the one documented bridge (Shaka Player, Innertube/youtubei.js
   extractor, PO-token/BotGuard hook); the Rust player state machine,
   queue, quality, caption, and SponsorBlock logic sits around it. The
-  bridge surface is mock-tested (134/134 bridge tests in
+  bridge surface is mock-tested (146/146 bridge tests in
   total across `rust/bridge/*.test.mjs`). bgutils-js 4.0.3 is vendored
   under `rust/bridge/vendor/bgutils-js-4.0.3/` and synced to
   `dist/bgutils/`; minting is vendor-only everywhere (the bridge and
@@ -357,7 +404,7 @@ the existing Swift workflow, not a Rust tvOS build.
   disruptive bugs and proven faster. The real-phone browser gate has
   not passed.
 
-### Platform parity (honest status, 2026-12-24, HEAD `fed41db`)
+### Platform parity (honest status, 2026-12-24, HEAD `3cfb678`)
 
 | Platform | Proven so far | Not yet proven / not done |
 | --- | --- | --- |
@@ -369,7 +416,7 @@ the existing Swift workflow, not a Rust tvOS build.
 
 ### Remaining gates
 
-Open P0s at HEAD `fed41db`, in impact order; none is closed:
+Open P0s at HEAD `3cfb678`, in impact order; none is closed:
 
 External trending live check (once, anonymous, 24 Dec 2026,
 `rust/bridge/external-trending-live.mjs`): Odysee, Dailymotion,
@@ -416,7 +463,11 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    still code only, no live packaged mint, so this P0 stays
    open. At `d4671ce` bridge mint requests refuse redirects
    and cookies and validate their headers before sending;
-   that guard is code, not a live packaged mint.
+   that guard is code, not a live packaged mint. At
+   `3cfb678` shell challenge validation also refuses an
+   empty `program` or `globalName` like the bridge, and
+   mint error redaction and the bridge error-code cap
+   were tightened; still no live packaged mint.
 2. **YouTube/SABR playback end to end:** SABR segments, UMP, and
    timeline guards are wired, `LOGIN_REQUIRED` answers are
    classified (bot attestation, age, sign-in) with bounded retry
@@ -442,7 +493,13 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    not playback evidence. At `d4671ce` the bridge UMP
    parser mirrors that budget, including MEDIA bytes after
    MEDIA_END never joining the finished segment; still
-   parser hardening, not a 60-second attested session. The earlier
+   parser hardening, not a 60-second attested session. At
+   `3cfb678` net SABR caps contributing MEDIA chunks and
+   the init-index walk, malforms a part whose known field
+   carries a foreign wire type, keeps a decoded live head
+   and its raw payload against later unusable parts, and
+   refuses an over-long or non-string `xtags`; parser
+   hardening only, no new playback evidence. The earlier
    jsdom run appended 7 real segments (532,943 bytes) into a labeled
    MSE stub that decodes nothing; the Chromium run supersedes it as
    decode evidence, within the limits above.
@@ -459,7 +516,12 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    copied output. At `d4671ce` its clean-load item fails
    where `PerformanceResourceTiming.responseStatus` is
    unsupported (4xx/5xx were never watched there) and the
-   verdict is computed after that downgrade.
+   verdict is computed after that downgrade. At `3cfb678`
+   clean-load also fails when the resource-timing buffer
+   overflows, only the exact expected 404 is excused, an
+   HTML fallback or empty 200 is not a reachable asset,
+   and the CSP is read first-directive-wins including
+   `script-src-elem`/`attr`; harness only, no phone run.
    `passed` stays `false`,
    and yt.nazuaf.com has not been redirected.
 4. **Mobile and tvOS installable:** CI artifacts only, now built
@@ -478,7 +540,11 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    device run. At `d4671ce` CI also triggers on `tvos/**`
    and `tvos.yml` changes and fails early without an
    available iOS simulator runtime at or above 17.4; still
-   CI configuration, not an install.
+   CI configuration, not an install. At `3cfb678` CI
+   build jobs drop to `contents: read` only, artifact
+   uploads gain timeouts and fail when no files are
+   found, and the iOS simulator smoke picks an iPhone
+   rather than an iPad-only runtime; configuration only.
 5. **External platforms and Twitch rendered:** routes, screens, and
    the Twitch model are wired (including Rumble session cookies,
    Rumble/Odysee/Twitch external paths, the anonymous live Twitch chat
@@ -535,7 +601,13 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    failure field anywhere in a section veto it, and refuses
    duplicate section aliases, a follow of only the signed-in
    user, and echoing an id or login that equals a secret
-   value. Recorder
+   value; at `3cfb678` the external harness lets an error
+   payload veto in any shape and checks item id shapes and
+   owner/channel identity, and the Twitch recorder refuses
+   duplicate JSON keys, failure fields in any casing,
+   nesting, or alias shape, secret values held in
+   containers, conflicting ids, and a follow of only the
+   signed-in user by login. Recorder
    and harness hardening only: no desktop render/playback
    run and no live Twitch account run is recorded, so this
    P0 stays open.
@@ -549,7 +621,7 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
   in Node/jsdom, and SABR segments decoded in headless Chromium
   (2.398 s, `playbackProven: true`, status 2); the packaged-app mint
   and playback, a phone, and a fully attested long session are still
-  open. Mock tests (134/134 bridge) do not close this.
+  open. Mock tests (146/146 bridge) do not close this.
 - **yt.nazuaf.com switch-over:** only after the live-browser gate above;
   it has not been pointed at the Rust build yet.
 - **README replacement:** only after the port works normally and is

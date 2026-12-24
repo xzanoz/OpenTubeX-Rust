@@ -107,9 +107,13 @@
     <code>manualPending</code>; a full automated count is not a
     gate pass. Compare the JSON <code>dist.wasm.bytes</code> and
     <code>dist.wasm.lastModified</code> against the fresh
-    <code>--verify</code> output for the recorded HEAD: a mismatch
-    means the evidence came from a stale dist and proves nothing
-    about HEAD, however green the checks look.</li>
+    <code>--verify</code> output for the recorded HEAD, and the
+    <code>dist.indexSha256</code> / <code>dist.wasm.sha256</code>
+    stamps against <code>sha256sum</code> of the dist
+    <code>index.html</code> and wasm on disk: a mismatch means the
+    evidence came from a stale dist and proves nothing about HEAD,
+    however green the checks look. Byte counts and timestamps
+    alone can match a different build; the hashes cannot.</li>
   <li>In the dist app at the same phone viewport, open a watch page,
     let the player load, tap play, then in the remote DevTools
     console attached to that phone page (previous step) run
@@ -133,7 +137,8 @@
   <li>Measure load against the old build with the script, never by
     claim: <code>node rust/bridge/gate-measure.mjs --new
     &lt;dist URL&gt; --old &lt;old build URL&gt; --runs 5 --out
-    gate-load.json</code>. Keep its JSON with the evidence; its
+    gate-load.json --head &lt;recorded HEAD&gt;</code>. Keep its
+    JSON with the evidence; its
     <code>passed</code> is also always <code>false</code> (Node fetch
     is not the phone), and different origins are flagged in it.</li>
 </ol>
@@ -275,7 +280,7 @@
 </p>
 <button id="run-all" type="button">Run automated gate checks</button>
 <p id="run-all-verdict" aria-live="polite">Not run yet.</p>
-<pre id="gate-json">{"schemaVersion":1,"passed":false,"runAllCompleted":false,"page":{"origin":null,"path":null},"verdict":"manual-pending","manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","manual:real-sabr-video","screenshot-home","screenshot-watch","load-comparison"],"surfaces":{"plainWebPhone":{"manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","screenshot-home","screenshot-watch"],"note":"provable in a phone browser on the plain-web dist, player items on a playable non-SABR source"},"shellOrDesktop":{"manualPending":["manual:real-sabr-video","load-comparison"],"note":"real SABR watch needs an injected sabrUmpRequest (shell/host); plain web rejects SABR segments with player/sabr-unsupported, the expected outcome there, not that item passed or failed; load comparison is a desktop script"}},"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"manual-pending"},"external-route":{"status":"manual-pending"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"},"manual-dist-app":{"status":"manual-pending"},"browser-gate-console":{"status":"manual-pending"},"manual:tap-play":{"status":"manual-pending"},"manual:seek":{"status":"manual-pending"},"manual:quality-caption":{"status":"manual-pending"},"manual:fullscreen-rotate":{"status":"manual-pending"},"manual:background-foreground":{"status":"manual-pending"},"manual:real-sabr-video":{"status":"manual-pending"},"screenshot-home":{"status":"manual-pending"},"screenshot-watch":{"status":"manual-pending"},"load-comparison":{"status":"manual-pending"}},"player":null,"sabr":null,"dist":null}</pre>
+<pre id="gate-json">{"schemaVersion":1,"passed":false,"runAllCompleted":false,"page":{"origin":null,"path":null,"queryOrHashPresent":null},"verdict":"manual-pending","manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","manual:real-sabr-video","screenshot-home","screenshot-watch","load-comparison"],"surfaces":{"plainWebPhone":{"manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","screenshot-home","screenshot-watch"],"note":"provable in a phone browser on the plain-web dist, player items on a playable non-SABR source"},"shellOrDesktop":{"manualPending":["manual:real-sabr-video","load-comparison"],"note":"real SABR watch needs an injected sabrUmpRequest (shell/host); plain web rejects SABR segments with player/sabr-unsupported, the expected outcome there, not that item passed or failed; load comparison is a desktop script"}},"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"manual-pending"},"external-route":{"status":"manual-pending"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"},"manual-dist-app":{"status":"manual-pending"},"browser-gate-console":{"status":"manual-pending"},"manual:tap-play":{"status":"manual-pending"},"manual:seek":{"status":"manual-pending"},"manual:quality-caption":{"status":"manual-pending"},"manual:fullscreen-rotate":{"status":"manual-pending"},"manual:background-foreground":{"status":"manual-pending"},"manual:real-sabr-video":{"status":"manual-pending"},"screenshot-home":{"status":"manual-pending"},"screenshot-watch":{"status":"manual-pending"},"load-comparison":{"status":"manual-pending"}},"player":null,"sabr":null,"dist":null}</pre>
 
 <h2>Environment</h2>
 <pre id="env">reading...</pre>
@@ -513,8 +518,13 @@ Object.defineProperty(window, '__bridgeGate', {
 
 function publishGate () {
   // Which page/origin produced the evidence; pathname only, so a
-  // query or hash value never rides into the copied JSON.
-  gate.page = { origin: location.origin, path: location.pathname }
+  // query or hash value never rides into the copied JSON. Their
+  // presence is recorded, though: this page takes no URL flags, so
+  // a copied JSON from a flagged URL must not read as a plain run.
+  gate.page = {
+    origin: location.origin, path: location.pathname,
+    queryOrHashPresent: Boolean(location.search || location.hash)
+  }
   // Manual items can never be earned on this page, so force them back
   // even if the console mutated gate.checks directly: a copied JSON
   // must always list every manual item as still owed.
@@ -566,10 +576,20 @@ function publishGate () {
   // Verdict last, after the clean downgrade above: computing it
   // earlier left automated-observed beside a clean FAIL in the
   // same copied JSON.
+  // Observer state rides in the JSON: automated-observed earned
+  // while the resource-status observer was dead (clean unwatched)
+  // or beside a recorded load problem must be impossible to read
+  // as earned, even if a check status was somehow left at pass.
+  gate.observer = {
+    resourceStatus: resourceObserverOk,
+    loadProblems: gate.loadProblems.length
+  }
   gate.runAllCompleted = runAllOk
   gate.verdict = CHECK_IDS.some(id => gate.checks[id].status === 'fail')
     ? 'blocked-manual-pending'
-    : runAllOk && gate.checks.extractor.status === 'pass' &&
+    : runAllOk && resourceObserverOk &&
+        gate.loadProblems.length === 0 &&
+        gate.checks.extractor.status === 'pass' &&
         gate.checks.bgutils.status === 'pass'
       ? 'automated-observed-manual-pending'
       : 'manual-pending'
@@ -619,13 +639,28 @@ function setCheck (id, ok, text) {
 // on another origin), hiding it from clean-load.
 const EXPECTED_404_URL =
   new URL('./missing-shaka-player.js', location.href).href
+// Load-problem details carry full resource URLs (CSP blockedURI,
+// element src, resource-timing name); a query string or userinfo
+// in one (signed asset, token) must not ride into the copied gate
+// JSON. Origin + pathname is enough to identify the resource.
+function redactUrls (text) {
+  return String(text)
+    .replace(/\b(?:data|blob):[^\s'"]+/gi, '[redacted-url]')
+    .replace(/https?:\/\/[^\s'"]+/gi, match => {
+      try {
+        const url = new URL(match)
+        return url.origin + url.pathname
+      } catch { return '[redacted-url]' }
+    })
+}
 function noteLoadProblem (kind, detail) {
   // Exact final token only: a substring match also excused
   // missing-shaka-player.js-malicious and query variants, whose
   // 404 is a real load problem, not the deliberate import.
   if (detail.split(' ').at(-1) === EXPECTED_404_URL) return
-  gate.loadProblems.push({ kind, detail, at: new Date().toISOString() })
-  log(`load problem (${kind}): ${detail}`)
+  const safe = redactUrls(detail)
+  gate.loadProblems.push({ kind, detail: safe, at: new Date().toISOString() })
+  log(`load problem (${kind}): ${safe}`)
   publishGate()
 }
 addEventListener('securitypolicyviolation', event => {
@@ -640,6 +675,11 @@ addEventListener('error', event => {
   }
 }, true)
 let resourceObserverOk = false
+// Held for the page lifetime: an unreferenced observer is at the
+// mercy of GC in some engines, and a silently collected observer
+// would leave clean-load unwatched while resourceObserverOk
+// still reads true.
+let resourceObserver = null
 // The default resource-timing buffer holds 150 entries; the
 // extractor's CDN modules alone can fill it, after which a
 // same-origin 404 is dropped before the observer sees it and
@@ -659,14 +699,15 @@ try {
   if (!('responseStatus' in PerformanceResourceTiming.prototype)) {
     throw new Error('PerformanceResourceTiming.responseStatus unsupported')
   }
-  new PerformanceObserver(list => {
+  resourceObserver = new PerformanceObserver(list => {
     for (const entry of list.getEntries()) {
       if (entry.responseStatus >= 400 &&
           entry.name.startsWith(location.origin)) {
         noteLoadProblem('http-status', `${entry.responseStatus} ${entry.name}`)
       }
     }
-  }).observe({ type: 'resource', buffered: true })
+  })
+  resourceObserver.observe({ type: 'resource', buffered: true })
   resourceObserverOk = true
 } catch (error) {
   log(`resource status observer unavailable: ${error.message}; ` +
@@ -784,6 +825,17 @@ document.getElementById('env-check').addEventListener('click', () => {
          'secure context: loopback or trusted HTTPS, not LAN http)')
 })
 
+// SHA-256 stamp for the dist evidence. crypto.subtle needs a
+// secure context; without it the stamp is null and the dist check
+// fails as incomplete instead of passing on bytes + timestamp,
+// which a different build can share.
+async function sha256Hex (bytes) {
+  if (!crypto?.subtle) return null
+  const digest = await crypto.subtle.digest('SHA-256', bytes)
+  return [...new Uint8Array(digest)]
+    .map(byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
 async function fetchWithTimeout (url, options = {}, ms = 15000) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), ms)
@@ -806,7 +858,10 @@ document.getElementById('dist').addEventListener('click', async (event) => {
   // here: HEAD 200s alone would pass an index that references
   // nothing or ships a wildcard script-src.
   let assetsOk = true
-  const stamp = { indexBytes: null, wasm: null, at: new Date().toISOString() }
+  const stamp = {
+    indexBytes: null, indexSha256: null, wasm: null,
+    at: new Date().toISOString()
+  }
   const assets = ['player-bridge.js', 'shaka-player.js',
     'static/invidious-instances.json']
   try {
@@ -814,6 +869,14 @@ document.getElementById('dist').addEventListener('click', async (event) => {
     const html = await indexRes.text()
     log(`dist GET index.html: HTTP ${indexRes.status}, ${html.length} chars`)
     if (!indexRes.ok) assetsOk = false
+    // A 200 index served as anything but HTML (JSON error body,
+    // text/plain from a misconfigured static server) is not the
+    // app shell a browser would run, however parseable its text.
+    const indexType = indexRes.headers.get('content-type') ?? ''
+    if (indexRes.ok && !/text\/html/i.test(indexType)) {
+      assetsOk = false
+      log(`dist index content-type ${indexType || '(none)'} is not text/html`)
+    }
     const metas = name => (html.match(/<meta\b[^>]*>/gi) ?? [])
       .filter(tag => new RegExp(
         `(?:name|http-equiv)\\s*=\\s*["']${name}["']`, 'i').test(tag))
@@ -901,6 +964,7 @@ document.getElementById('dist').addEventListener('click', async (event) => {
       }
     }
     stamp.indexBytes = new TextEncoder().encode(html).length
+    stamp.indexSha256 = await sha256Hex(new TextEncoder().encode(html))
     log(`dist index local references: ${local.join(', ') || '(none)'}`)
   } catch (error) {
     assetsOk = false
@@ -908,21 +972,42 @@ document.getElementById('dist').addEventListener('click', async (event) => {
   }
   for (const asset of assets) {
     try {
-      const res = await fetchWithTimeout(DIST + asset, { method: 'HEAD' })
-      if (asset.endsWith('.wasm')) {
+      const isWasm = asset.endsWith('.wasm')
+      // The wasm is GET, not HEAD: its stamp hashes the actual
+      // bytes and checks the \0asm magic, so a same-size,
+      // same-timestamp different build (or an HTML fallback with
+      // a forged content-type) cannot pass as the dist for HEAD.
+      const res = await fetchWithTimeout(DIST + asset,
+        isWasm ? {} : { method: 'HEAD' }, isWasm ? 30000 : 15000)
+      if (isWasm) {
         // Bind the JSON to the dist it actually checked: the parent
-        // compares wasm name/bytes against the fresh
-        // build-dist.sh --verify output for HEAD; a mismatch means
-        // this evidence came from a stale dist. A second wasm would
-        // make the singular stamp ambiguous, so it fails the check.
+        // compares wasm name/bytes/hash against the fresh
+        // build-dist.sh --verify output and sha256sum for HEAD; a
+        // mismatch means this evidence came from a stale dist. A
+        // second wasm would make the singular stamp ambiguous, so
+        // it fails the check.
         if (stamp.wasm) {
           assetsOk = false
           log(`dist references more than one wasm: ${stamp.wasm.path}, ${asset}`)
         }
+        const body = await res.arrayBuffer()
+        const head = new Uint8Array(body.slice(0, 4))
+        if (!(head[0] === 0 && head[1] === 0x61 &&
+              head[2] === 0x73 && head[3] === 0x6d)) {
+          assetsOk = false
+          log(`dist wasm ${asset}: missing \\0asm magic bytes`)
+        }
+        const declared = Number(res.headers.get('content-length'))
+        if (declared && declared !== body.byteLength) {
+          assetsOk = false
+          log(`dist wasm ${asset}: content-length ${declared} != ` +
+            `${body.byteLength} bytes received`)
+        }
         stamp.wasm = {
           path: asset,
-          bytes: Number(res.headers.get('content-length')) || null,
-          lastModified: res.headers.get('last-modified')
+          bytes: body.byteLength || null,
+          lastModified: res.headers.get('last-modified'),
+          sha256: await sha256Hex(body)
         }
       }
       log(`dist HEAD ${asset}: HTTP ${res.status}` +
@@ -943,16 +1028,21 @@ document.getElementById('dist').addEventListener('click', async (event) => {
       logError(`dist HEAD ${asset}`, error)
     }
   }
-  // An incomplete stamp (no content-length / last-modified on the
-  // wasm HEAD) cannot be bound to the --verify output for HEAD, so
+  // An incomplete stamp (no last-modified on the wasm, or no
+  // SHA-256 because crypto.subtle is unavailable outside a secure
+  // context) cannot be bound to the --verify output for HEAD, so
   // it cannot earn the dist pass however reachable the assets are.
-  if (!stamp.wasm?.bytes || !stamp.wasm?.lastModified) {
+  if (!stamp.wasm?.bytes || !stamp.wasm?.lastModified ||
+      !stamp.wasm?.sha256 || !stamp.indexSha256) {
     assetsOk = false
-    log('dist stamp incomplete: wasm bytes/lastModified missing')
+    log('dist stamp incomplete: wasm bytes/lastModified/sha256 or ' +
+      'indexSha256 missing')
   }
   gate.dist = stamp
   log(`dist stamp: indexBytes=${stamp.indexBytes} ` +
-    `wasm=${JSON.stringify(stamp.wasm)} (compare with --verify for HEAD)`)
+    `indexSha256=${stamp.indexSha256} ` +
+    `wasm=${JSON.stringify(stamp.wasm)} (compare with --verify and ` +
+    'sha256sum for HEAD)')
   setCheck('dist', assetsOk)
   let localesOk = true
   const localeNames = []

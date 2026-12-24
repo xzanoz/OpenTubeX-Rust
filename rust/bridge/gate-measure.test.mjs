@@ -212,3 +212,105 @@ test('parseArgs rejects duplicate flags', () => {
     () => parseArgs(['--new', 'a', '--old', 'b', '--runs', '1', '--runs', '20']),
     /duplicate flag --runs/)
 })
+
+test('head stamp binds the report; missing or bad head is flagged', async () => {
+  const ok = async () => new Response('<script src="app.js"></script>')
+  const stamped = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1, head: 'ABCDEF0123456789', fetchImpl: ok })
+  assert.equal(stamped.passed, false)
+  assert.equal(stamped.head, 'abcdef0123456789')
+  assert.equal(stamped.stampWarning, undefined)
+  const unstamped = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1, fetchImpl: ok })
+  assert.equal(unstamped.head, null)
+  assert.match(unstamped.stampWarning, /no --head stamp/)
+  let fetches = 0
+  await assert.rejects(compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1, head: 'not-a-sha!',
+    fetchImpl: async () => { fetches++; return new Response('x') } }),
+  /--head must be a git commit hash/)
+  assert.equal(fetches, 0)
+  assert.throws(() => parseArgs(
+    ['--new', 'a', '--old', 'b', '--head', 'xyz']), /--head/)
+})
+
+test('content stamp changes with bytes, flags a mid-run rebuild', async () => {
+  let body = 'a'.repeat(100)
+  const fetchImpl = async url => url.endsWith('/')
+    ? new Response("<script>init('./app_bg.wasm')</script>")
+    : new Response(body, { headers: { 'content-type': 'application/wasm' } })
+  const stable = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 2, fetchImpl })
+  assert.equal(stable.passed, false)
+  assert.equal(stable.contentWarning, undefined)
+  assert.match(stable.new.runs[0].pageSha256, /^[0-9a-f]{64}$/)
+  assert.equal(stable.new.runs[0].wasmAssets.length, 1)
+  assert.equal(stable.new.runs[0].wasmAssets[0].bytes, 100)
+  assert.match(stable.new.runs[0].wasmAssets[0].sha256, /^[0-9a-f]{64}$/)
+  assert.equal(stable.new.runs[0].contentSha256,
+    stable.new.runs[1].contentSha256)
+  // Same URL, same byte count, different bytes after the first
+  // pair: the median would mix two builds, so it is flagged.
+  let calls = 0
+  const swapping = async url => {
+    if (++calls > 4) body = 'b'.repeat(100)
+    return fetchImpl(url)
+  }
+  const swapped = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 2, fetchImpl: swapping })
+  assert.match(swapped.contentWarning, /content changed between runs/)
+})
+
+test('userinfo and fragment URLs are rejected before any fetch', async () => {
+  let fetches = 0
+  const fetchImpl = async () => { fetches++; return new Response('x') }
+  await assert.rejects(compareLoads({
+    newUrl: 'http://user:pass@127.0.0.1:9/new/',
+    oldUrl: 'http://127.0.0.1:9/old/', runs: 1, fetchImpl }),
+  /--new must not carry userinfo/)
+  await assert.rejects(compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/',
+    oldUrl: 'http://127.0.0.1:9/old/#/watch', runs: 1, fetchImpl }),
+  /--old must not carry a #fragment/)
+  assert.equal(fetches, 0)
+})
+
+test('cross-origin redirect is flagged, passed stays false', async () => {
+  const target = createServer((req, res) => {
+    res.end('<script src="app.js"></script>')
+  })
+  await new Promise(resolve => target.listen(0, '127.0.0.1', resolve))
+  const source = createServer((req, res) => {
+    if (req.url === '/new/') {
+      res.statusCode = 302
+      res.setHeader('location',
+        `http://127.0.0.1:${target.address().port}/elsewhere/`)
+      res.end()
+    } else res.end('<script src="app.js"></script>')
+  })
+  await new Promise(resolve => source.listen(0, '127.0.0.1', resolve))
+  try {
+    const report = await compareLoads({
+      newUrl: `http://127.0.0.1:${source.address().port}/new/`,
+      oldUrl: `http://127.0.0.1:${source.address().port}/old/`,
+      runs: 1 })
+    assert.equal(report.passed, false)
+    assert.match(report.redirectWarning, /different origin/)
+  } finally { source.close(); target.close() }
+})
+
+test('parseArgs rejects missing values and non-decimal runs', () => {
+  assert.throws(() => parseArgs(['--new', '--old', 'b']), /usage:/)
+  assert.throws(() => parseArgs(
+    ['--new', 'a', '--old', 'b', '--runs', '0x5']), /--runs/)
+  assert.throws(() => parseArgs(
+    ['--new', 'a', '--old', 'b', '--runs', '5.0']), /--runs/)
+  assert.deepEqual(parseArgs(
+    ['--new', 'a', '--old', 'b', '--runs', '5', '--head', 'abcdef0']),
+  { new: 'a', old: 'b', runs: '5', head: 'abcdef0' })
+})

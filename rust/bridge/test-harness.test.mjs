@@ -22,7 +22,8 @@ test('initial gate JSON: passed false, manual items owed, surfaces split', () =>
   const gate = JSON.parse(match[1])
   assert.equal(gate.passed, false)
   assert.equal(gate.runAllCompleted, false)
-  assert.deepEqual(gate.page, { origin: null, path: null })
+  assert.deepEqual(gate.page,
+    { origin: null, path: null, queryOrHashPresent: null })
   assert.equal(gate.dist, null)
 
   const manualIds = idList('MANUAL_IDS')
@@ -124,7 +125,8 @@ test('no false pass: run-all coherence, exact 404, stamp, height', () => {
   // bgutils after it; rerunning a run-all check by its own button
   // (or a late settle after a run-all timeout) clears it, so stale
   // passes from before a rebuild cannot combine into the verdict.
-  assert.match(html, /runAllOk && gate\.checks\.extractor\.status === 'pass'/)
+  assert.match(html,
+    /runAllOk && resourceObserverOk &&\s*gate\.loadProblems\.length === 0 &&\s*gate\.checks\.extractor\.status === 'pass'/)
   assert.match(html,
     /if \(!inRunAll && RUN_ALL_IDS\.includes\(id\)\) runAllOk = false/)
   assert.match(html, /gate\.runAllCompleted = runAllOk/)
@@ -168,4 +170,38 @@ test('no false pass: CSP first-wins, fallback HEAD, 404 token, buffer', () => {
   assert.match(html, /performance\.setResourceTimingBufferSize\?\.\(1000\)/)
   assert.match(html, /resourcetimingbufferfull/)
   assert.match(html, /noteLoadProblem\('resource-buffer-full'/)
+})
+
+test('no false pass: hash stamp, URL redaction, observer held', () => {
+  // Dist evidence binds to content, not just size + timestamp: the
+  // index and the wasm are SHA-256 stamped, the wasm is GET and
+  // magic-checked, and a missing hash (no crypto.subtle outside a
+  // secure context) fails the dist check as an incomplete stamp.
+  assert.match(html, /crypto\.subtle\.digest\('SHA-256', bytes\)/)
+  assert.match(html, /stamp\.indexSha256 = await sha256Hex\(/)
+  assert.match(html, /sha256: await sha256Hex\(body\)/)
+  assert.match(html, /missing \\\\0asm magic bytes/)
+  assert.match(html, /!stamp\.wasm\?\.sha256 \|\| !stamp\.indexSha256/)
+  assert.match(html, /sha256sum/)
+  // The index itself must be served as HTML, not a 200 JSON/text
+  // body that merely parses like a shell.
+  assert.match(html, /is not text\/html/)
+  // Load-problem details are redacted to origin + pathname before
+  // they enter the copied JSON; query/userinfo/data payloads stay
+  // out. The deliberate-404 excuse still compares the raw detail.
+  assert.match(html, /function redactUrls \(text\)/)
+  assert.match(html, /const safe = redactUrls\(detail\)/)
+  assert.match(html, /detail: safe/)
+  assert.ok(!html.includes('gate.loadProblems.push({ kind, detail,'),
+    'raw load-problem detail is never stored')
+  // The resource observer is held in a variable for the page
+  // lifetime and its state is published; a flagged harness URL is
+  // recorded as such instead of reading as a plain run.
+  assert.match(html, /let resourceObserver = null/)
+  assert.match(html, /resourceObserver = new PerformanceObserver\(/)
+  assert.match(html, /resourceObserver\.observe\(\{ type: 'resource', buffered: true \}\)/)
+  assert.match(html, /gate\.observer = \{/)
+  assert.match(html, /queryOrHashPresent: Boolean\(location\.search \|\| location\.hash\)/)
+  // gate-measure runbook command carries the HEAD stamp.
+  assert.match(html, /--head &lt;recorded HEAD&gt;/)
 })

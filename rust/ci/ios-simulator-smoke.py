@@ -21,8 +21,21 @@ MIN_OS = (17, 4)  # bundle.iOS.minimumSystemVersion in tauri.conf.json
 
 def run(*args, timeout=120):
     print("+", " ".join(args), flush=True)
-    out = subprocess.run(args, check=True, text=True,
-                         capture_output=True, timeout=timeout)
+    try:
+        out = subprocess.run(args, check=True, text=True,
+                             capture_output=True, timeout=timeout)
+    except subprocess.CalledProcessError as error:
+        # Captured output is the only diagnosis simctl gives;
+        # a bare traceback would throw it away.
+        print(error.stdout or "", end="")
+        print(error.stderr or "", end="", file=sys.stderr)
+        sys.exit(f"command failed ({error.returncode}): "
+                 + " ".join(args))
+    except subprocess.TimeoutExpired as error:
+        print(error.stdout or "", end="")
+        print(error.stderr or "", end="", file=sys.stderr)
+        sys.exit(f"command timed out after {timeout}s: "
+                 + " ".join(args))
     print(out.stdout, end="")
     return out.stdout
 
@@ -76,15 +89,32 @@ def pick_device():
     return device["udid"]
 
 
+def running_pid(udid):
+    # launchctl list rows are "PID Status Label"; the app row's
+    # label carries the bundle id. No row, or a "-" pid, means
+    # the app is not running.
+    out = run("xcrun", "simctl", "spawn", udid, "launchctl", "list")
+    for line in out.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) == 3 and BUNDLE_ID in fields[2] \
+                and fields[0].isdigit():
+            return int(fields[0])
+    return None
+
+
 def launch_and_check_alive(udid):
     out = run("xcrun", "simctl", "launch", udid, BUNDLE_ID)
-    if not re.search(rf"{re.escape(BUNDLE_ID)}: \d+", out):
+    match = re.search(rf"{re.escape(BUNDLE_ID)}: (\d+)", out)
+    if not match:
         sys.exit(f"launch did not report a pid: {out!r}")
+    pid = int(match.group(1))
     time.sleep(5)
-    # terminate fails when nothing is running, so success here
-    # means the app was still alive after the wait, not merely
-    # that launch spawned a process that crashed at once.
-    run("xcrun", "simctl", "terminate", udid, BUNDLE_ID)
+    # Same pid, not just any process: terminate alone would
+    # also succeed on a fresh process after a crash, which is
+    # the failure this check exists to catch.
+    if running_pid(udid) != pid:
+        sys.exit(f"app did not stay running as pid {pid}")
+    return pid
 
 
 def main():
@@ -95,12 +125,19 @@ def main():
     run("xcrun", "simctl", "bootstatus", udid, "-b", timeout=420)
     run("xcrun", "simctl", "install", udid, str(app), timeout=180)
     listed = run("xcrun", "simctl", "listapps", udid)
-    if BUNDLE_ID not in listed:
+    # Exact quoted key: a substring match would also pass on
+    # another bundle id that merely contains this one.
+    if not re.search(rf'"{re.escape(BUNDLE_ID)}"\s*=', listed):
         sys.exit("installed app not listed by simctl listapps")
-    launch_and_check_alive(udid)
-    # Deep-link delivery, not just the Info.plist claim.
+    pid = launch_and_check_alive(udid)
+    # Deep-link delivery to the running app, not just the
+    # Info.plist claim. Same pid afterwards: a crash on the
+    # URL followed by a relaunch would otherwise pass, since
+    # terminate succeeds on any running process.
     run("xcrun", "simctl", "openurl", udid, "opentubex://home")
     time.sleep(3)
+    if running_pid(udid) != pid:
+        sys.exit(f"app restarted or died on deep link (pid {pid})")
     run("xcrun", "simctl", "terminate", udid, BUNDLE_ID)
     print("simulator install, launch, and deep link ok")
 

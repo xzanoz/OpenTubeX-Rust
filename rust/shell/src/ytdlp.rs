@@ -1067,8 +1067,10 @@ fn redact_credential_values(text: &str) -> String {
         "auth",
         "password",
         "passwd",
+        "set-cookie",
         "cookie",
         "api_key",
+        "api-key",
         "apikey",
         "bearer",
     ];
@@ -1092,14 +1094,25 @@ fn redact_credential_values(text: &str) -> String {
         };
         let after_key = index + key.len();
         let rest = &text[after_key..];
+        // Quoted keys and values (`"token": "…"`, `token='…'`)
+        // redact like plain ones; the quotes stay, the value
+        // between them goes.
+        let skip = |text: &str, chars: &[char]| text.len() - text.trim_start_matches(chars).len();
         let separator = if *key == "bearer" {
-            rest.len() - rest.trim_start_matches([' ', '\t']).len()
+            let spaces = skip(rest, &[' ', '\t']);
+            if spaces == 0 {
+                0
+            } else {
+                spaces + skip(&rest[spaces..], &['"', '\''])
+            }
         } else {
-            let trimmed = rest.trim_start_matches([' ', '\t']);
-            let skipped = rest.len() - trimmed.len();
-            match trimmed.strip_prefix(['=', ':']) {
+            let mut at = skip(rest, &[' ', '\t', '"', '\'']);
+            at += skip(&rest[at..], &[' ', '\t']);
+            match rest[at..].strip_prefix(['=', ':']) {
                 Some(value) => {
-                    skipped + 1 + (value.len() - value.trim_start_matches([' ', '\t']).len())
+                    at + 1
+                        + skip(value, &[' ', '\t'])
+                        + skip(&value[skip(value, &[' ', '\t'])..], &['"', '\''])
                 }
                 None => 0,
             }
@@ -1110,9 +1123,15 @@ fn redact_credential_values(text: &str) -> String {
             continue;
         }
         let value_start = after_key + separator;
-        let value_len = text[value_start..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';'))
-            .unwrap_or(text.len() - value_start);
+        // A cookie header carries every cookie after the first
+        // `;` too, so its value runs to the end of the line.
+        let value_len = if matches!(*key, "cookie" | "set-cookie") {
+            text.len() - value_start
+        } else {
+            text[value_start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';'))
+                .unwrap_or(text.len() - value_start)
+        };
         out.push_str(&text[index..value_start]);
         out.push_str("[redacted]");
         index = value_start + value_len;
@@ -1136,7 +1155,14 @@ fn redact_absolute_paths(text: &str) -> String {
             && (index == 0
                 || matches!(chars[index - 1], ' ' | '\t' | '"' | '\'' | '=' | '(' | ':'))
             && chars.get(index + 1).is_some_and(|c| *c != '/');
-        if windows || posix {
+        // A UNC share and a `file://` URL name a local path too.
+        let unc = chars[index] == '\\' && chars.get(index + 1) == Some(&'\\');
+        let file_url = chars[index..]
+            .iter()
+            .take(7)
+            .collect::<String>()
+            .eq_ignore_ascii_case("file://");
+        if windows || posix || unc || file_url {
             let mut end = index;
             while end < chars.len()
                 && !chars[end].is_whitespace()
@@ -1663,9 +1689,17 @@ fn discard_temporary_folder(job: &Job, temp_dir: &Path) {
 /// from their partial files. Ported from
 /// `removeStaleTemporaryDownloadFolders`.
 fn remove_stale_temporary_folders(download_dirs: &[PathBuf], temp_dir: &Path, kept: &[PathBuf]) {
+    // Canonical where the folder exists: the kept record names
+    // the real folder, while a parent below may be reached
+    // through a symbolic link, and the two spellings of one
+    // folder must still match or its partial files are removed.
     let kept: Vec<PathBuf> = kept
         .iter()
-        .filter_map(|folder| normalized_absolute(folder))
+        .filter_map(|folder| {
+            std::fs::canonicalize(folder)
+                .ok()
+                .or_else(|| normalized_absolute(folder))
+        })
         .collect();
     let parents = download_dirs
         .iter()
@@ -1688,7 +1722,7 @@ fn remove_stale_temporary_folders(download_dirs: &[PathBuf], temp_dir: &Path, ke
             }
             let folder = entry.path();
             if kept.contains(&folder)
-                || normalized_absolute(&folder).is_some_and(|folder| kept.contains(&folder))
+                || std::fs::canonicalize(&folder).is_ok_and(|canonical| kept.contains(&canonical))
                 || temporary_folder_in_use(&folder)
             {
                 continue;
@@ -2020,6 +2054,13 @@ fn parse_queue_file(bytes: &[u8]) -> Option<Vec<PersistedJob>> {
                 }
                 _ => None,
             };
+            // Two jobs cannot share one folder: the first to
+            // finish would discard the other's partial files.
+            let temporary_folder = temporary_folder.filter(|folder| {
+                !jobs
+                    .iter()
+                    .any(|job| job.temporary_folder.as_ref() == Some(folder))
+            });
             Some(PersistedJob {
                 id,
                 queue_position: entry
@@ -2065,10 +2106,13 @@ fn write_queue_file(path: &Path, body: &str) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let temp = dir.join(format!(".{QUEUE_FILE}.tmp-{}", std::process::id()));
+    // Unpredictable and created exclusively: a symbolic link
+    // planted at a guessable temp name must not steer the queue
+    // (which holds request URLs) onto another file.
+    let temp = dir.join(format!(".{QUEUE_FILE}.tmp-{}", random_token()));
     let write = (|| -> std::io::Result<()> {
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -2083,6 +2127,11 @@ fn write_queue_file(path: &Path, body: &str) -> std::io::Result<()> {
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            // The rename itself is only durable once the folder
+            // is synced; best effort, the file is already saved.
+            if let Ok(folder) = std::fs::File::open(dir) {
+                let _ = folder.sync_all();
+            }
         }
         Ok(())
     })();
@@ -2097,24 +2146,40 @@ fn write_queue_file(path: &Path, body: &str) -> std::io::Result<()> {
 /// a missing file is an empty queue. Failures log one generic
 /// line: never the path, never file contents.
 fn read_queue_file(path: &Path) -> Option<Vec<PersistedJob>> {
-    let bytes = match std::fs::metadata(path) {
-        Ok(metadata) if metadata.len() > MAX_QUEUE_FILE_BYTES => {
-            eprintln!("OpenTubeX: ignoring an oversized download queue file");
-            return None;
-        }
-        Ok(_) => match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                eprintln!("OpenTubeX: could not read the saved download queue");
-                return None;
-            }
-        },
+    use std::io::Read;
+    // Size and contents come from the opened file, and the read
+    // itself is capped: a file swapped or grown between a stat
+    // and a read must not be loaded without bound.
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
         Err(_) => {
             eprintln!("OpenTubeX: could not read the saved download queue");
             return None;
         }
     };
+    match file.metadata() {
+        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_QUEUE_FILE_BYTES => {}
+        Ok(metadata) if metadata.is_file() => {
+            eprintln!("OpenTubeX: ignoring an oversized download queue file");
+            return None;
+        }
+        _ => {
+            eprintln!("OpenTubeX: could not read the saved download queue");
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    if file
+        .by_ref()
+        .take(MAX_QUEUE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_QUEUE_FILE_BYTES
+    {
+        eprintln!("OpenTubeX: ignoring an oversized download queue file");
+        return None;
+    }
     match parse_queue_file(&bytes) {
         Some(jobs) => Some(jobs),
         None => {
@@ -2273,7 +2338,13 @@ fn random_token() -> String {
     // The OS RNG failing is not recoverable here; a zero token would
     // still work, just without the anti-spoofing property.
     let _ = getrandom::fill(&mut bytes);
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    use std::fmt::Write;
+    bytes
+        .iter()
+        .fold(String::with_capacity(32), |mut token, byte| {
+            let _ = write!(token, "{byte:02x}");
+            token
+        })
 }
 
 /// Spawns yt-dlp directly with the argument vector: no shell ever
@@ -2888,9 +2959,12 @@ fn pause_in(registry: &Registry, id: u64) -> bool {
     if job.cancel.load(Ordering::Relaxed) {
         return false;
     }
-    // Claim a waiting job under the status lock, against the
-    // drain claiming it to run.
-    let status = {
+    // Claim under the status lock, against the drain claiming a
+    // waiting job and against the worker finishing a running
+    // one while its parts are being signalled: a running job is
+    // `pausing` until the signal lands, so a finish or cancel in
+    // between is seen instead of overwritten back to `paused`.
+    {
         let Ok(mut status) = job.status.lock() else {
             return false;
         };
@@ -2904,19 +2978,46 @@ fn pause_in(registry: &Registry, id: u64) -> bool {
             persist_queue(registry);
             return true;
         }
-        status.clone()
-    };
-    if !matches!(status.as_str(), "downloading" | "processing") {
-        return false;
+        if !matches!(status.as_str(), "downloading" | "processing") {
+            return false;
+        }
+        if let Ok(mut slot) = job.resume_status.lock() {
+            *slot = status.clone();
+        }
+        *status = "pausing".to_string();
     }
-    if let Ok(mut slot) = job.resume_status.lock() {
-        *slot = status;
+    if cfg!(windows) {
+        persist_queue(registry);
+        return true;
     }
-    if !cfg!(windows) && job.signal_parts("STOP") {
-        job.paused.store(true, Ordering::Relaxed);
-        job.set_status("paused");
-    } else {
-        job.set_status("pausing");
+    // Set before signalling: a part that spawns after this
+    // checks the flag and stops itself, so no pid yet (the
+    // worker has not spawned, or is between parts) still
+    // pauses instead of only marking `pausing`.
+    job.paused.store(true, Ordering::Relaxed);
+    let no_pids = job.pids.lock().map(|pids| pids.is_empty()).unwrap_or(false);
+    let stopped = no_pids || job.signal_parts("STOP");
+    {
+        let Ok(mut status) = job.status.lock() else {
+            return false;
+        };
+        if *status != "pausing" || job.cancel.load(Ordering::Relaxed) {
+            // It finished, or a cancel landed whose `CONT` this
+            // `STOP` may have followed: undo the stop so the
+            // cancel can act, and do not claim the pause.
+            job.paused.store(false, Ordering::Relaxed);
+            drop(status);
+            if job.cancel.load(Ordering::Relaxed) {
+                job.signal_parts("CONT");
+            }
+            persist_queue(registry);
+            return false;
+        }
+        if stopped {
+            *status = "paused".to_string();
+        } else {
+            job.paused.store(false, Ordering::Relaxed);
+        }
     }
     persist_queue(registry);
     true
@@ -3173,10 +3274,21 @@ fn move_locked(registry: &Registry, id: u64, delta: i64) -> bool {
     else {
         return false;
     };
-    let (mine, theirs) = (peers[at].queue_position(), other.queue_position());
-    if mine == theirs {
-        return false;
+    // A restored queue can carry duplicate positions (a
+    // hand-edited file, two jobs queued in one tick); swapping
+    // equal positions would move nothing, forever. Renumber the
+    // peers in their current order first, then swap.
+    let mut positions: Vec<u64> = peers.iter().map(|job| job.queue_position()).collect();
+    positions.sort_unstable();
+    if positions.windows(2).any(|pair| pair[0] == pair[1]) {
+        let base = peers[0].queue_position().min(u64::MAX - peers.len() as u64);
+        for (index, job) in peers.iter().enumerate() {
+            if let Ok(mut slot) = job.queue_position.lock() {
+                *slot = base + index as u64;
+            }
+        }
     }
+    let (mine, theirs) = (peers[at].queue_position(), other.queue_position());
     if let Ok(mut slot) = peers[at].queue_position.lock() {
         *slot = theirs;
     }
@@ -4299,6 +4411,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn move_renumbers_duplicate_queue_positions() {
+        // A restored queue can carry the same position twice;
+        // moving must still swap the neighbors, not stick.
+        let registry = Registry::new();
+        let make = |id: u64| {
+            let job = Arc::new(Job::new(id));
+            job.set_status("queued");
+            *job.queue_position.lock().unwrap() = 5;
+            registry.jobs.lock().unwrap().insert(id, Arc::clone(&job));
+            job
+        };
+        let first = make(1);
+        let second = make(2);
+        let third = make(3);
+        assert!(move_in(&registry, 3, -1));
+        let mut order = [&first, &second, &third];
+        order.sort_by_key(|job| (job.queue_position(), job.id));
+        assert_eq!(
+            order.iter().map(|job| job.id).collect::<Vec<_>>(),
+            [1, 3, 2]
+        );
+        assert!(move_in(&registry, 3, -1));
+        order.sort_by_key(|job| (job.queue_position(), job.id));
+        assert_eq!(
+            order.iter().map(|job| job.id).collect::<Vec<_>>(),
+            [3, 1, 2]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pause_before_any_pid_pauses_instead_of_only_marking() {
+        // Claimed and started, but no part has spawned yet: the
+        // part stops itself when it spawns, so this is a real
+        // pause, not the Windows-style `pausing` mark.
+        let registry = Registry::new();
+        let job = Arc::new(Job::new(1));
+        job.set_status("downloading");
+        job.started.store(true, Ordering::Relaxed);
+        registry.jobs.lock().unwrap().insert(1, Arc::clone(&job));
+        assert!(pause_in(&registry, 1));
+        assert_eq!(job.status(), "paused");
+        assert!(job.paused.load(Ordering::Relaxed));
+    }
+
     /// A split local playlist runs its parts in parallel and
     /// collects every finished file.
     #[cfg(unix)]
@@ -4855,6 +5013,30 @@ mod tests {
             ),
             (format!("Authorization: Bearer {token}"), token),
             (format!("session {token} rotated"), token),
+            // Quoted keys and values, and every cookie in the
+            // header, not only the first.
+            (
+                "{\"token\": \"quotedsecret\", \"ok\": 1}".to_string(),
+                "quotedsecret",
+            ),
+            ("token='quotedsecret' retry".to_string(), "quotedsecret"),
+            (
+                "Cookie: session=firstsecret; theme=secondsecret".to_string(),
+                "secondsecret",
+            ),
+            (
+                "Set-Cookie: session=firstsecret; Path=/".to_string(),
+                "firstsecret",
+            ),
+            // A file URL and a UNC share name a local path too.
+            (
+                "saved to file:///home/user/Downloads/title.mp4".to_string(),
+                "title.mp4",
+            ),
+            (
+                "saved to \\\\server\\share\\title.mp4".to_string(),
+                "title.mp4",
+            ),
         ] {
             let clean = sanitize_log_line(&line, &[token], dir);
             assert!(!clean.contains(forbidden), "{line} -> {clean}");
@@ -5258,6 +5440,44 @@ mod tests {
         file.set_len(MAX_QUEUE_FILE_BYTES + 1).unwrap();
         drop(file);
         assert!(read_queue_file(&path).is_none());
+        // A directory where the file belongs is unusable, not a
+        // hang or a panic.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(read_queue_file(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_queue_file_replaces_a_symlink_instead_of_following_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-queue-write-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target");
+        std::fs::write(&target, "keep").unwrap();
+        let path = dir.join(QUEUE_FILE);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        write_queue_file(&path, "{\"version\":1,\"jobs\":[]}").unwrap();
+        // The link was replaced by a regular queue file; the
+        // file it pointed at was never written through, and no
+        // temp file is left behind.
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        assert!(!std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(read_queue_file(&path).map(|jobs| jobs.len()), Some(0));
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5520,10 +5740,16 @@ mod tests {
         std::fs::write(target.join("file"), "keep").unwrap();
         std::os::unix::fs::symlink(&target, downloads.join(".opentubex-download-link")).unwrap();
 
+        // The download folder reached through a symbolic link,
+        // the kept record naming the real folder: the kept
+        // folder is still the same folder and stays.
+        let downloads_link = root.join("downloads-link");
+        std::os::unix::fs::symlink(&downloads, &downloads_link).unwrap();
+        let kept_canonical = std::fs::canonicalize(&kept).unwrap();
         remove_stale_temporary_folders(
-            std::slice::from_ref(&downloads),
+            std::slice::from_ref(&downloads_link),
             &temp,
-            std::slice::from_ref(&kept),
+            std::slice::from_ref(&kept_canonical),
         );
 
         assert!(!stale_downloads.exists());
@@ -5566,6 +5792,17 @@ mod tests {
         let parsed = parse_queue_file(body.as_bytes()).unwrap();
         assert_eq!(parsed.len(), 1);
         assert!(parsed[0].temporary_folder.is_none());
+
+        // Two jobs naming one folder: only the first keeps it,
+        // so finishing one cannot discard the other's partials.
+        let mut first = queue_entry(3, "paused", false);
+        first["temporaryFolder"] = serde_json::json!("/dl/.opentubex-download-abc");
+        let mut second = queue_entry(4, "paused", false);
+        second["temporaryFolder"] = serde_json::json!("/dl/.opentubex-download-abc");
+        let body = serde_json::json!({ "version": 1, "jobs": [first, second] }).to_string();
+        let parsed = parse_queue_file(body.as_bytes()).unwrap();
+        assert!(parsed[0].temporary_folder.is_some());
+        assert!(parsed[1].temporary_folder.is_none());
     }
 
     #[cfg(unix)]

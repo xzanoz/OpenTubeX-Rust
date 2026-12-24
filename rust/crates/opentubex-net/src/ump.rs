@@ -68,9 +68,9 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::sabr::{
-    parse_ump_response, post_segment, validate_sabr_url, write_ump_varint, BufferedRange,
-    BytesTransport, ClientInfo, Error, FormatId, SabrLiveHead, SabrSession, SegmentRequest,
-    WantedSegment,
+    parse_ump_response, part_id, post_segment, read_ump_varint, validate_sabr_url,
+    write_ump_varint, BufferedRange, BytesTransport, ClientInfo, Error, FormatId, SabrLiveHead,
+    SabrSession, SegmentRequest, WantedSegment,
 };
 
 /// Attempts per segment request, handshake retries included (the
@@ -89,6 +89,15 @@ const MAX_SESSION_BYTES: usize = 64 * 1024;
 
 /// Longest bridge-supplied string kept (xtags, client-info fields).
 const MAX_BRIDGE_STRING_BYTES: usize = 256;
+
+/// Longest latched reload answer kept for repeat requests. Only
+/// the `RELOAD_PLAYER_RESPONSE` part itself is retained (the
+/// first return still carries the whole answer), and a part
+/// framing past this is dropped rather than pinned: the latch
+/// lives until the caller reloads, so retaining the full body
+/// would let one answer hold the whole response cap, cloned on
+/// every repeat request.
+const MAX_RELOAD_LATCH_BYTES: usize = 64 * 1024;
 
 /// `SABR_LIVE_HEAD_TIME_MS`: the live head is asked for with
 /// `Number.MAX_SAFE_INTEGER` player time in the source.
@@ -427,7 +436,8 @@ pub enum UmpHostSignal {
     /// emits `reload`. The session is already reset, so the
     /// reloaded stream starts at `rn` 0, and the signal stays
     /// latched for the retired URL (repeat requests re-return it
-    /// with `attempts` 0 instead of POSTing again) until the new
+    /// with `attempts` 0 and only the retained reload part as
+    /// raw bytes, instead of POSTing again) until the new
     /// stream URL arrives or [`UmpHost::reset_session`] is called.
     ReloadPlayer,
 }
@@ -730,9 +740,10 @@ impl UmpHost {
         let request = UmpHostRequest::from_bridge_json(request_json)?;
         match &self.reload_retired_url {
             // Reload already signaled for this retired URL: hand
-            // the same signal (and raw answer, so the bridge still
-            // sees it) back without POSTing the stale session
-            // again. One reload per retired stream, no retry loop.
+            // the same signal (and the retained reload part, so
+            // the bridge still sees it) back without POSTing the
+            // stale session again. One reload per retired stream,
+            // no retry loop.
             Some(retired) if *retired == request.url => {
                 return Ok(UmpHostResponse {
                     ump: self.reload_ump.clone(),
@@ -796,7 +807,7 @@ impl UmpHost {
                 // a reload loop.
                 self.reset_session();
                 self.reload_retired_url = Some(request.url.clone());
-                self.reload_ump = response.body.clone();
+                self.reload_ump = reload_latch_bytes(&response.body);
                 return Ok(UmpHostResponse {
                     ump: response.body,
                     attempts: attempt,
@@ -879,6 +890,38 @@ impl UmpHost {
             max_attempts
         )))
     }
+}
+
+/// The framed `RELOAD_PLAYER_RESPONSE` part of an answer, for
+/// the latch: judged against [`MAX_RELOAD_LATCH_BYTES`] before
+/// the copy, empty when the part frames past it (the structured
+/// signal still latches; only the raw re-return is dropped).
+/// The body already parsed, so the walk only re-reads framing.
+fn reload_latch_bytes(body: &[u8]) -> Vec<u8> {
+    let mut rest = body;
+    while !rest.is_empty() {
+        let Some((part_type, used)) = read_ump_varint(rest) else {
+            return Vec::new();
+        };
+        let Some((size, size_used)) = read_ump_varint(&rest[used..]) else {
+            return Vec::new();
+        };
+        let framed = used
+            .checked_add(size_used)
+            .and_then(|header| usize::try_from(size).ok()?.checked_add(header));
+        let Some(framed) = framed.filter(|framed| *framed <= rest.len()) else {
+            return Vec::new();
+        };
+        if part_type == part_id::RELOAD_PLAYER_RESPONSE {
+            return if framed <= MAX_RELOAD_LATCH_BYTES {
+                rest[..framed].to_vec()
+            } else {
+                Vec::new()
+            };
+        }
+        rest = &rest[framed..];
+    }
+    Vec::new()
 }
 
 /// Backoff actually waited: the policy value, floored at zero and
@@ -1242,6 +1285,51 @@ mod tests {
             "{}",
             transport.seen.borrow()[3].0
         );
+    }
+
+    #[test]
+    fn reload_latch_retains_only_the_capped_reload_part() {
+        // The first return carries the whole answer, segment
+        // included; the latch must not pin that body (up to the
+        // response cap) until the caller reloads, cloned on
+        // every repeat. Only the reload part is retained.
+        let mut reload = Vec::new();
+        encode_ump_part(&mut reload, part_id::RELOAD_PLAYER_RESPONSE, &[8, 1]);
+        let mut both = reload.clone();
+        both.extend(segment_ump(
+            248,
+            1_700_000_000_000,
+            1,
+            false,
+            &vec![7; MAX_RELOAD_LATCH_BYTES],
+        ));
+        // A reload part framing past the latch cap is dropped
+        // whole; the structured signal still latches.
+        let mut oversized = Vec::new();
+        encode_ump_part(
+            &mut oversized,
+            part_id::RELOAD_PLAYER_RESPONSE,
+            &vec![0; MAX_RELOAD_LATCH_BYTES],
+        );
+        let transport = QueueTransport::new(vec![both.clone(), oversized.clone()]);
+        let mut host = host();
+
+        let response = host.handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.ump, both);
+        assert_eq!(response.signal, UmpHostSignal::ReloadPlayer);
+        let response = host.handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.ump, reload);
+        assert_eq!(response.attempts, 0);
+
+        host.reset_session();
+        let response = host.handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.ump, oversized);
+        assert_eq!(response.signal, UmpHostSignal::ReloadPlayer);
+        let response = host.handle(&transport, &bridge_request()).unwrap();
+        assert!(response.ump.is_empty());
+        assert_eq!(response.signal, UmpHostSignal::ReloadPlayer);
+        assert_eq!(response.attempts, 0);
+        assert_eq!(transport.seen.borrow().len(), 2);
     }
 
     /// One `LIVE_METADATA` part alone, the bridge test's

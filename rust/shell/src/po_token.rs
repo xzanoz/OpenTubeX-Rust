@@ -48,8 +48,10 @@
 //! already in flight survives the expiry discard), and a
 //! generate the caller saw fail arms no hidden retry.
 //!
-//! Result handling never trusts the webview slot blindly: each
-//! mint carries a generation id the poll must match, so a stale
+//! Result handling never trusts the webview slot blindly: the
+//! poll script caps the slot's size in the mint window before
+//! it crosses to the shell, and each mint carries a generation
+//! id the poll must match, so a stale
 //! result from an earlier mint cannot satisfy a later request,
 //! a synchronous bridge throw settles as an error instead of a
 //! 30-second timeout, and the slot is cleared once read so the
@@ -191,14 +193,15 @@ const MAX_GENERATE_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 /// token is a few hundred characters; a slot carrying more is
 /// not a token and must not cross IPC to the renderer.
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
-/// Cap on one raw result-slot reply, checked before parsing.
-/// The slot is written by code running in the mint window
-/// (BotGuard's interpreter included), so its size is not
-/// trusted: a legitimate reply is a token under
+/// Cap on one raw result-slot reply, enforced in the poll
+/// script before the reply crosses to the shell and again here
+/// before parsing. The slot is written by code running in the
+/// mint window (BotGuard's interpreter included), so its size
+/// is not trusted: a legitimate reply is a token under
 /// [`MAX_TOKEN_BYTES`] (six bytes per character once JSON
 /// escaping is counted twice over) plus a short message, and
-/// anything past this is refused instead of parsed into memory
-/// on every poll.
+/// anything past this is refused instead of transferred and
+/// parsed into memory on every poll.
 const MAX_RESULT_SLOT_BYTES: usize = 256 * 1024;
 /// Longest proxy URL accepted. A proxy URL is scheme, host,
 /// port, and maybe credentials; anything longer is not one and
@@ -981,6 +984,33 @@ fn validate_challenge(initial: &Value, context: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Serialized length of `value` when it fits `cap`, judged by
+/// serializing into a counting writer that refuses past the cap
+/// instead of materializing the whole string to measure it:
+/// the payload cap must bite before the copy it exists to
+/// prevent, not after a renderer-sized `to_string()`.
+fn serialized_len_capped(value: &Value, cap: usize) -> Option<usize> {
+    struct CapWriter {
+        written: usize,
+        cap: usize,
+    }
+    impl std::io::Write for CapWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.len() > self.cap - self.written {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+            }
+            self.written += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = CapWriter { written: 0, cap };
+    serde_json::to_writer(&mut writer, value).ok()?;
+    Some(writer.written)
+}
+
 /// The bridge's own argument checks, done before enqueueing so a
 /// bad call never starts a BotGuard run or opens the window.
 fn validate_generate(
@@ -994,12 +1024,14 @@ fn validate_generate(
     validate_video_id(&video_id)?;
     require_object(&context, "context")?;
     require_object(&yt_config, "ytConfig")?;
-    let payload_bytes = [&context, &initial_attestation_data, &yt_config]
-        .iter()
-        .map(|value| value.to_string().len())
-        .sum::<usize>();
-    if payload_bytes > MAX_GENERATE_PAYLOAD_BYTES {
-        return Err("PO token generate payload exceeds the size limit".to_string());
+    let mut remaining = MAX_GENERATE_PAYLOAD_BYTES;
+    for value in [&context, &initial_attestation_data, &yt_config] {
+        match serialized_len_capped(value, remaining) {
+            Some(len) => remaining -= len,
+            None => {
+                return Err("PO token generate payload exceeds the size limit".to_string());
+            }
+        }
     }
     if !initial_attestation_data
         .get("R")
@@ -1276,8 +1308,24 @@ fn valid_po_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+/// Poll script for the result slot. The size cap is judged in
+/// the mint window, before the reply crosses to the shell:
+/// checking only in [`parse_mint_result`] would still transfer
+/// and allocate a slot of any size on every 100ms poll for the
+/// whole generation timeout. An oversized slot answers the
+/// fixed sentinel `oversized` instead (a legitimate slot
+/// stringifies to `null` or an object, never that word); the
+/// shell-side byte cap in `parse_mint_result` stays as the
+/// second line, since JS length counts UTF-16 units.
+fn result_slot_script() -> String {
+    format!(
+        "(function(){{var s=JSON.stringify(window.__poTokenResult||null);\
+         return s.length>{MAX_RESULT_SLOT_BYTES}?'oversized':s;}})()"
+    )
+}
+
 /// Parses what `eval_with_callback` hands back for
-/// `JSON.stringify(window.__poTokenResult||null)`: the result is
+/// [`result_slot_script`]: the result is
 /// JSON-serialized once by the webview, so a string payload is
 /// parsed again; a direct object is accepted as-is. A result
 /// whose generation id is not `expected_id` is a stale slot
@@ -1289,7 +1337,7 @@ fn valid_po_token(token: &str) -> bool {
 /// before it is parsed, and the lifetime is capped at
 /// [`MAX_VALID_FOR_SECS`].
 fn parse_mint_result(raw: &str, expected_id: u64) -> MintPoll {
-    if raw.len() > MAX_RESULT_SLOT_BYTES {
+    if raw.len() > MAX_RESULT_SLOT_BYTES || matches!(raw.trim(), "oversized" | "\"oversized\"") {
         return MintPoll::Failed("PO token minting returned an oversized result".to_string());
     }
     let outer: Value = match serde_json::from_str(raw) {
@@ -1909,12 +1957,9 @@ impl Host {
                 .ok_or_else(|| "PO token window is gone".to_string())?;
             let (sender, receiver) = std::sync::mpsc::channel::<String>();
             window
-                .eval_with_callback(
-                    "JSON.stringify(window.__poTokenResult||null)",
-                    move |result| {
-                        let _ = sender.send(result);
-                    },
-                )
+                .eval_with_callback(result_slot_script(), move |result| {
+                    let _ = sender.send(result);
+                })
                 .map_err(|_| "PO token webview could not be evaluated".to_string())?;
             if let Ok(raw) = receiver.recv_timeout(POLL_INTERVAL) {
                 match parse_mint_result(&raw, id) {
@@ -2613,6 +2658,27 @@ mod tests {
                 .expect_err("oversized payload refused"),
             "PO token generate payload exceeds the size limit"
         );
+        // The cap is cumulative across the three values and is
+        // judged without materializing the serialization: at
+        // the cap fits, one byte past it does not.
+        let value = serde_json::json!({"pad": "xxxx"});
+        let len = value.to_string().len();
+        assert_eq!(serialized_len_capped(&value, len), Some(len));
+        assert_eq!(serialized_len_capped(&value, len - 1), None);
+        let half = serde_json::json!({"pad": "x".repeat(MAX_GENERATE_PAYLOAD_BYTES / 2)});
+        assert_eq!(
+            validate_generate(
+                "v".to_string(),
+                half.clone(),
+                initial.clone(),
+                half,
+                urls.clone(),
+                None,
+            )
+            .map(|_| ())
+            .expect_err("cumulative payload refused"),
+            "PO token generate payload exceeds the size limit"
+        );
         assert!(bad("v", serde_json::json!([]), initial.clone(), urls.clone()).is_err());
         assert!(bad(
             "v",
@@ -3178,6 +3244,19 @@ mod tests {
             parse_mint_result(&oversized_raw, 1),
             MintPoll::Failed("PO token minting returned an oversized result".to_string())
         );
+        // The poll script judges that cap in the mint window and
+        // answers a fixed sentinel, so an oversized slot never
+        // crosses to the shell at all; the sentinel settles as
+        // the same failure, quoted or bare.
+        let script = result_slot_script();
+        assert!(script.contains(&format!("s.length>{MAX_RESULT_SLOT_BYTES}")));
+        assert!(script.contains("'oversized'"));
+        for sentinel in ["oversized", "\"oversized\""] {
+            assert_eq!(
+                parse_mint_result(sentinel, 1),
+                MintPoll::Failed("PO token minting returned an oversized result".to_string())
+            );
+        }
         // A bare token-shaped word in a cause message is
         // redacted, not only URL-shaped words.
         let bare = "s".repeat(100);

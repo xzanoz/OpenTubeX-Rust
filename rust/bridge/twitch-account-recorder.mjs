@@ -34,8 +34,11 @@
 //
 // Rules, same as the anonymous harnesses beside this file:
 // - passed is true only with complete live evidence: live === true,
-//   a strict ISO 8601 capturedAt with a timezone that is not in
-//   the future, and all four sections ok. A fixture, however
+//   a strict ISO 8601 capturedAt with a timezone that is neither
+//   in the future nor stale (the recorder runs when the session
+//   ends, so a capture older than 30 days is a replay, not this
+//   session), no contradictory failure claim at the top level of
+//   the snapshot, and all four sections ok. A fixture, however
 //   clean, records passed false and stays manual-pending.
 // - Every section must claim a success status itself: a bare item
 //   list, or a list whose section carries no status, is not
@@ -69,7 +72,7 @@ import { createReadStream } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 const SECRET_KEY =
-  /token|secret|password|passwd|passphrase|authorization|cookie|device[-_]?code|user[-_]?code|verification[-_]?code|auth[-_]?code|api[-_]?key|client[-_]?id|credential|session|bearer|private[-_]?key|one[-_]?time[-_]?code|oauth|jwt|otp|totp|(^|[-_])auth($|[-_])/i
+  /token|secret|password|passwd|passphrase|authorization|cookie|device[-_]?code|user[-_]?code|verification[-_]?code|auth[-_]?code|api[-_]?key|client[-_]?id|credential|session|bearer|private[-_]?key|one[-_]?time[-_]?code|oauth|jwt|otp|totp|csrf|xsrf|signature|signing|encryption[-_]?key|master[-_]?key|access[-_]?key|(?:confirmation|activation|login|security|recovery|backup|authentication)[-_]?code|(^|[-_])(?:auth|pass|pwd|pin|salt)($|[-_])/i
 const ID_PATTERN = /^[\w-]{1,64}$/
 const LOGIN_PATTERN = /^[A-Za-z0-9_]{1,25}$/
 const MAX_ITEMS = 1000
@@ -149,7 +152,22 @@ function scanSecrets (value) {
 const FAILURE_STATUSES = new Set([
   'failed', 'failure', 'error', 'denied', 'rejected', 'cancelled',
   'canceled', 'expired', 'timeout', 'timed-out', 'unauthorized',
-  'forbidden', 'not-found'
+  'forbidden', 'not-found', 'pending', 'blocked', 'revoked',
+  'invalid', 'declined', 'aborted', 'skipped', 'partial',
+  'unknown', 'disconnected', 'offline', 'rate-limited',
+  'not-sent', 'unsent', 'unfollowed',
+  // The desktop console's own non-success statuses: one nested
+  // beside a success claim contradicts it, wherever it sits.
+  'signed-out', 'not-signed-in', 'code-pending', 'not-wired',
+  'send-not-confirmed', 'not-attempted', 'already-following',
+  'not-following'
+])
+// Boolean claim fields: false (or the string 'false') under any
+// of these names contradicts a success status in the section.
+const CLAIM_FIELDS = new Set([
+  'ok', 'success', 'succeeded', 'passed', 'complete', 'completed',
+  'done', 'signedin', 'authorized', 'sent', 'redeemed',
+  'following', 'followed'
 ])
 
 function deepError (section) {
@@ -171,15 +189,23 @@ function deepError (section) {
       const present = Array.isArray(entry)
         ? entry.length > 0
         : Boolean(entry)
-      if (((name === 'error' || name === 'errors' ||
-            name === 'failure' || name === 'failures') && present) ||
+      if (((name.startsWith('error') || name.startsWith('failure') ||
+            name === 'haserror' || name === 'iserror' ||
+            name === 'err' || name === 'exception' ||
+            name === 'fault') && present &&
+            name !== 'errorfree' && name !== 'errorcode' &&
+            // A zero error count is a clean count, and a false
+            // hasError is a denial, not a failure claim.
+            !((name === 'errorcount' || name === 'errorscount') &&
+              Number(entry) === 0)) ||
           (name === 'errorcode' && present &&
             !['0', 'ok', 'success', 'none'].includes(
               String(entry).toLowerCase())) ||
-          ((name === 'ok' || name === 'success' ||
-            name === 'succeeded') && entry === false) ||
+          (CLAIM_FIELDS.has(name) &&
+            (entry === false || entry === 'false')) ||
           (name === 'failed' &&
-            (entry === true || entry === 'true')) ||
+            (entry === true || entry === 'true' ||
+              entry === 1 || entry === 'yes')) ||
           ((name === 'status' || name === 'state') &&
             typeof entry === 'string' &&
             FAILURE_STATUSES.has(
@@ -250,12 +276,20 @@ function identified (items, idKeys, successStatuses, loginKeys = []) {
     const candidates = [...new Set(
       idKeys.map((key) => validId(item[key])).filter(Boolean))]
     if (candidates.length !== 1 || seen.has(candidates[0])) continue
+    // Two different logins for one item are ambiguous identity
+    // the same way two ids are; the same login in another case
+    // is one identity (Twitch logins are case-insensitive).
+    const logins = []
+    for (const login of loginKeys
+      .map((key) => validLogin(item[key])).filter(Boolean)) {
+      if (!logins.some((kept) =>
+        kept.toLowerCase() === login.toLowerCase())) {
+        logins.push(login)
+      }
+    }
+    if (logins.length > 1) continue
     seen.add(candidates[0])
-    entries.push({
-      id: candidates[0],
-      logins: [...new Set(
-        loginKeys.map((key) => validLogin(item[key])).filter(Boolean))]
-    })
+    entries.push({ id: candidates[0], logins })
   }
   return entries
 }
@@ -359,10 +393,16 @@ function signInVerdict (section, duplicate) {
     malformedUser ? null : validId(section.userId)
   ].filter(Boolean))]
   const id = candidates.length === 1 ? candidates[0] : null
-  const logins = [...new Set([
+  const logins = []
+  for (const login of [
     validLogin(user.login),
     user === section ? null : validLogin(section.login)
-  ].filter(Boolean))]
+  ].filter(Boolean)) {
+    if (!logins.some((kept) =>
+      kept.toLowerCase() === login.toLowerCase())) {
+      logins.push(login)
+    }
+  }
   const status = statusOf(section)
   const userStatus = user === section ? null : statusOf(user)
   const method = section.method === 'device-code' ? 'device-code' : null
@@ -381,11 +421,13 @@ function signInVerdict (section, duplicate) {
               ? 'status is not a success status'
               : candidates.length > 1
                 ? 'conflicting user id'
-                : id === null
-                  ? (user.id === '' || section.userId === ''
-                      ? 'identity placeholder empty'
-                      : 'no signed-in user id')
-                  : null
+                : logins.length > 1
+                  ? 'conflicting user login'
+                  : id === null
+                    ? (user.id === '' || section.userId === ''
+                        ? 'identity placeholder empty'
+                        : 'no signed-in user id')
+                    : null
   return {
     ok: reason === null,
     items: id ? 1 : 0,
@@ -405,13 +447,15 @@ function signInVerdict (section, duplicate) {
   }
 }
 
-// Only the shape the desktop console emits (toISOString) or the
-// same instant written with a numeric offset. Loose strings the
-// Date parser would guess at, a missing timezone, and rolled-
-// over components (2026-02-30 silently becoming March) are not
-// a capture time.
+// Only the shape the desktop console emits (toISOString, three
+// fraction digits) or the same instant written with a numeric
+// offset. Loose strings the Date parser would guess at, a
+// missing timezone, a longer fraction the parser would silently
+// truncate, an offset no timezone has, and rolled-over
+// components (2026-02-30 silently becoming March) are not a
+// capture time.
 const CAPTURED_AT_PATTERN =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{3}))?(Z|[+-]\d{2}:\d{2})$/
 
 function parseCapturedAt (value) {
   const match = typeof value === 'string'
@@ -419,11 +463,16 @@ function parseCapturedAt (value) {
     : null
   if (!match) return null
   const [, year, month, day, hour, minute, second, fraction, zone] = match
-  const millis = fraction ? Number(fraction.slice(0, 3).padEnd(3, '0')) : 0
+  const millis = fraction ? Number(fraction) : 0
   const offsetMinutes = zone === 'Z'
     ? 0
     : (zone[0] === '-' ? -1 : 1) *
       (Number(zone.slice(1, 3)) * 60 + Number(zone.slice(4, 6)))
+  // Real offsets run -12:00 to +14:00 with minutes under 60.
+  if (Number(zone.slice(4, 6)) > 59 ||
+      offsetMinutes < -12 * 60 || offsetMinutes > 14 * 60) {
+    return null
+  }
   const epoch = Date.UTC(
     Number(year), Number(month) - 1, Number(day),
     Number(hour), Number(minute), Number(second), millis) -
@@ -569,18 +618,34 @@ export function recordTwitchAccountEvidence (snapshot) {
   // A capture time in the future is a fixture or a forged
   // snapshot, not a session that already happened; a small
   // clock skew between the session machine and this one is
-  // the only allowance.
+  // the only allowance. A stale capture is a replay of an old
+  // session: the recorder runs when the app exits and a human
+  // fills the placeholders from that screen, so 30 days is
+  // already generous.
+  const now = Date.now()
   const capturedAt =
-    captured && captured.getTime() <= Date.now() + 5 * 60_000
+    captured && captured.getTime() <= now + 5 * 60_000 &&
+    captured.getTime() >= now - 30 * 24 * 60 * 60_000
       ? captured.toISOString()
       : null
   const allOk = Object.values(sections).every((section) => section.ok)
   const live = input.live === true
+  // A contradictory claim at the snapshot's top level -- an
+  // error, passed false, a non-success verdict -- vetoes the
+  // pass even beside four clean sections. The console wrapper
+  // is not read this way: it legitimately carries passed false
+  // and manual-pending around the skeleton.
+  const topLevelClaim =
+    deepError(input) !== null ||
+    (typeof input.verdict === 'string' &&
+      !['account-half-passed', 'passed', 'ok', 'success']
+        .includes(input.verdict.toLowerCase()))
   // Complete live evidence is the only pass: a fixture snapshot,
   // a live snapshot missing its capture time, any section not
   // ok, or a secret scan that ran out of budget before it could
   // clear the snapshot all stay manual-pending.
-  const passed = live && capturedAt !== null && allOk && secrets.complete
+  const passed = live && capturedAt !== null && allOk &&
+    secrets.complete && !topLevelClaim
   return {
     schemaVersion: 1,
     kind: 'opentubex-twitch-account-evidence',

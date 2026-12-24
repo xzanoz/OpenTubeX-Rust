@@ -77,7 +77,9 @@ export function parseArgs(argv) {
         throw new Error(`${arg} needs a value`);
       }
       opts[arg.slice(2)] = value;
-    } else throw new Error(`unknown argument: ${arg}`);
+    // Never echo the argument: a pasted credential in place of
+    // an option must not reach the terminal or a log.
+    } else throw new Error('unknown argument');
   }
   return opts;
 }
@@ -89,30 +91,58 @@ export function parseArgs(argv) {
 const isId = (value) =>
   (typeof value === 'string' && value !== '' && !/\s/.test(value)) ||
   (typeof value === 'number' && Number.isSafeInteger(value) && value > 0);
-const countWith = (list, keys) =>
-  Array.isArray(list)
-    ? list.filter((item) => keys.some((k) => isId(item?.[k]))).length
-    : 0;
 // An error payload vetoes in any shape and spelling the APIs
-// use: error beside items, an errors list, or a detail message
-// is not a clean answer however many items ride along.
+// use: error beside items, an errors list, a detail message, or
+// a non-success code is not a clean answer however many items
+// ride along. The same check runs on nested documents and on
+// each item, not only the top level.
 const hasErrors = (json) =>
   Boolean(json?.error) || Boolean(json?.detail) ||
-  (Array.isArray(json?.errors) ? json.errors.length > 0 : Boolean(json?.errors));
+  (Array.isArray(json?.errors) ? json.errors.length > 0 : Boolean(json?.errors)) ||
+  (json?.code != null &&
+    !['0', '200', 'ok', 'success'].includes(String(json.code).toLowerCase()));
+// Distinct identities only: the same item listed twice is one
+// item of evidence, however often the page repeats it.
+const countWith = (list, keys) =>
+  Array.isArray(list)
+    ? new Set(list
+        .filter((item) => !hasErrors(item))
+        .map((item) => keys.map((k) => item?.[k]).find(isId))
+        .filter((id) => id !== undefined)
+        .map(String)).size
+    : 0;
+const countDistinct = (items, idOf) =>
+  new Set(items.map(idOf).filter((id) => id != null).map(String)).size;
 // The answer must name the target that was asked for: a clean
 // page for another user or conference is not this target's
 // proof, however many items it carries.
 const sameTarget = (value, target) =>
   typeof value === 'string' &&
   value.toLowerCase() === String(target).toLowerCase();
+// A target is a plain platform name, never a URL or a query:
+// anything carrying whitespace or URL punctuation could smuggle
+// credentials into the request or the report, so it fetches
+// nothing and is never echoed back as-is.
+const isPlainTarget = (value) =>
+  typeof value === 'string' && /^@?[A-Za-z0-9._-]+$/.test(value);
+const shownTarget = (value) =>
+  isPlainTarget(value) || /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$/.test(value)
+    ? value
+    : '[redacted]';
+const badTarget = (note) => ({ ok: false, steps: [], items: 0, note });
 
 // One anonymous GET. Returns { status, json } or throws with a
 // message that carries no URL query (signatures stay unprinted).
+// Redirects are never followed: a platform (or a PeerTube
+// instance a target names) must not bounce the anonymous fetch
+// to another host, let alone a local one, and a 3xx answer is
+// judged as the non-200 it is.
 async function getJson(url, label) {
   let response;
   try {
     response = await fetch(url, {
       headers: HEADERS,
+      redirect: 'manual',
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (error) {
@@ -147,6 +177,7 @@ async function scrapeSoundCloudClientId() {
   try {
     home = await fetch('https://soundcloud.com/', {
       headers: HEADERS,
+      redirect: 'manual',
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (error) {
@@ -171,6 +202,7 @@ async function scrapeSoundCloudClientId() {
     try {
       const script = await fetch(url, {
         headers: HEADERS,
+        redirect: 'manual',
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
       if (!script.ok) continue;
@@ -186,6 +218,9 @@ async function scrapeSoundCloudClientId() {
 }
 
 async function soundcloud(permalink) {
+  if (!isPlainTarget(permalink)) {
+    return badTarget('target must be a plain permalink');
+  }
   const clientId = await scrapeSoundCloudClientId();
   const resolveUrl =
     'https://api-v2.soundcloud.com/resolve?url=' +
@@ -210,12 +245,15 @@ async function soundcloud(permalink) {
   steps.push({ request: pathOf(tracksUrl), status: tracks.status });
   // A track naming another owner is not this user's track,
   // however the page was scoped; an unnamed owner still counts.
+  // A playlist or user in the collection is not a track, and an
+  // item carrying its own error is not a clean track either.
   const items = Array.isArray(tracks.json?.collection)
-    ? tracks.json.collection.filter((item) =>
-        isId(item?.id) &&
+    ? countDistinct(tracks.json.collection.filter((item) =>
+        isId(item?.id) && !hasErrors(item) &&
+        (item.kind == null || item.kind === 'track') &&
         (item.user_id == null || String(item.user_id) === String(userId)) &&
         (item.user?.id == null || String(item.user.id) === String(userId)),
-      ).length
+      ), (item) => item.id)
     : 0;
   return {
     ok: tracks.status === 200 && items > 0 && !hasErrors(tracks.json),
@@ -274,7 +312,9 @@ async function bilibili(mid) {
       space.status === 200 &&
       space.json?.code === 0 &&
       !hasErrors(space.json) &&
+      !hasErrors(space.json?.data) &&
       !hasErrors(live.json) &&
+      !hasErrors(liveEntry) &&
       sameTarget(
         space.json?.data?.card?.mid == null
           ? null
@@ -302,6 +342,9 @@ const DM_VIDEO_FIELDS =
   'id,title,owner,owner.screenname,owner.username,owner.avatar_80_url,thumbnail_360_url,created_time,start_time,duration,views_total,mode,onair,private,published';
 
 async function dailymotion(user) {
+  if (!isPlainTarget(user)) {
+    return badTarget('target must be a plain username');
+  }
   const channelUrl =
     `https://api.dailymotion.com/user/${encodeURIComponent(user)}` +
     `?fields=${encodeURIComponent(DM_USER_FIELDS)}`;
@@ -318,19 +361,20 @@ async function dailymotion(user) {
   // naming another owner (by id or username) is not this
   // channel's video; an unnamed owner still counts.
   const items = Array.isArray(page.json?.list)
-    ? page.json.list.filter((item) => {
+    ? countDistinct(page.json.list.filter((item) => {
         const ownerId = item?.owner != null &&
           typeof item.owner === 'object' ? item.owner.id : item?.owner;
         const ownerName = item?.['owner.username'] ??
           (item?.owner != null && typeof item.owner === 'object'
             ? item.owner.username
             : undefined);
-        return isId(item?.id) && item.private !== true &&
+        return isId(item?.id) && !hasErrors(item) &&
+          item.private !== true &&
           item.published !== false &&
           (ownerId == null || channel.json?.id == null ||
             String(ownerId) === String(channel.json.id)) &&
           (ownerName == null || sameTarget(ownerName, user));
-      }).length
+      }), (item) => item.id)
     : 0;
   return {
     ok:
@@ -355,7 +399,8 @@ async function peertube(id) {
   // A PeerTube instance is a public hostname; an IP literal or
   // a local name would point the anonymous fetch at the local
   // network instead of an instance.
-  if (!name || !/^[A-Za-z0-9.-]+$/.test(host) || !host.includes('.') ||
+  if (!isPlainTarget(name) || name.startsWith('@') ||
+      !/^[A-Za-z0-9.-]+$/.test(host) || !host.includes('.') ||
       /^[0-9.]+$/.test(host) ||
       /(^|\.)(localhost|local|internal)$/i.test(host)) {
     return { ok: false, steps: [], items: 0, note: 'target must be name@host' };
@@ -369,7 +414,7 @@ async function peertube(id) {
   // A video naming another channel (by id or name@host) is not
   // this channel's video; an unnamed channel still counts.
   const items = Array.isArray(page.json?.data)
-    ? page.json.data.filter((item) => {
+    ? countDistinct(page.json.data.filter((item) => {
         const itemChannel = item?.channel;
         const channelName = itemChannel != null &&
           typeof itemChannel.name === 'string' &&
@@ -377,12 +422,14 @@ async function peertube(id) {
           ? `${itemChannel.name}@${itemChannel.host}`
           : null;
         return ['uuid', 'shortUUID', 'id'].some((k) => isId(item?.[k])) &&
+          !hasErrors(item) &&
           (item.channelId == null || channel.json?.id == null ||
             String(item.channelId) === String(channel.json.id)) &&
           (itemChannel?.id == null || channel.json?.id == null ||
             String(itemChannel.id) === String(channel.json.id)) &&
           (channelName === null || sameTarget(channelName, id));
-      }).length
+      }), (item) => ['uuid', 'shortUUID', 'id']
+        .map((k) => item[k]).find(isId))
     : 0;
   return {
     ok:
@@ -410,6 +457,9 @@ async function peertube(id) {
 // document carrying its talks.
 
 async function mediaccc(acronym) {
+  if (!isPlainTarget(acronym)) {
+    return badTarget('target must be a plain acronym');
+  }
   const url = `https://api.media.ccc.de/public/conferences/${encodeURIComponent(acronym)}`;
   const conference = await getJson(url, 'conference');
   const steps = [{ request: pathOf(url), status: conference.status }];
@@ -448,7 +498,7 @@ async function main() {
         {
           anonymous: true,
           targets: Object.fromEntries(
-            platforms.map(([name]) => [name, opts[name]]),
+            platforms.map(([name]) => [name, shownTarget(opts[name])]),
           ),
           note: 'planned requests are built per platform at run time; ' +
             'SoundCloud client_id and the Bilibili signature are ' +
@@ -465,11 +515,13 @@ async function main() {
   for (const [name, run] of platforms) {
     try {
       const result = await run(opts[name]);
-      results.push({ platform: name, target: opts[name], ...result });
+      results.push({
+        platform: name, target: shownTarget(opts[name]), ...result
+      });
     } catch (error) {
       results.push({
         platform: name,
-        target: opts[name],
+        target: shownTarget(opts[name]),
         ok: false,
         steps: [],
         items: 0,
@@ -486,6 +538,7 @@ async function main() {
           tier: 'fetch',
           passed: false,
           anonymous: true,
+          capturedAt: new Date().toISOString(),
           results,
         },
         null,
