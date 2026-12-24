@@ -162,9 +162,17 @@
 //! `desktop-session.sh --cast` checklist, and
 //! CI checkouts without persisted credentials;
 //! no receiver run recorded and no P0 status
-//! rose), plus this batch on top of `8dd408b`
-//! (external/Twitch bridge recorder and
-//! harness hardening only: capped response
+//! rose), and `3e7efa6` (documentation
+//! alignment only here: cast sessions hold
+//! power-save while playing or buffering for
+//! DLNA and Google Cast/FCast, resynced after
+//! start/stop/control; paused or interrupted
+//! downloads resume in code, a waiting job
+//! rebuilding its launch with yt-dlp
+//! `--continue` so a partial file resumes
+//! where that is safe and a refused resume
+//! staying paused; and external/Twitch bridge
+//! recorder and harness hardening: capped response
 //! bodies refused past the cap, the Rumble
 //! harness cookie jar mirroring the Rust caps
 //! and Domain/Path/expiry scoping, bounded
@@ -175,10 +183,9 @@
 //! no P0 status rose). Test counts: bridge
 //! 123/123 in total, of which the external/
 //! Twitch recorder and harness tests are
-//! 52/52 (both run for this batch); web 469
-//! and net 168 are last known, not recounted
-//! here; in CI run 51554573848
-//! Conflicts, tvos, and web succeeded and the
+//! 52/52; web 471 and net 171; in the latest
+//! reported CI Conflicts, rust, web, and tvos
+//! succeeded and the
 //! rest were still queued when last reported;
 //! queued is not a pass, and none of that closes
 //! a P0 below.
@@ -227,7 +234,7 @@
 //! fallback stream when one plays), tray media
 //! items/new-window/selectable icons/quit confirmation, menu
 //! locale/shortcut overrides/blocked-window rule, session
-//! user-agent/webRequest/spellchecker, cast power-save hold,
+//! user-agent/webRequest/spellchecker,
 //! RSS conditional refresh is wired in the renderer (in
 //! the Tauri shell it invokes the shell `rss_refresh_feed`
 //! command; on the plain web it fetches conditionally
@@ -236,7 +243,7 @@
 //! proof (deep-link delivery, PO mint, SABR/UMP playback
 //! in a packaged shell, presentation transitions) is
 //! missing. The five live-proof P0 gates in
-//! `RUST-MIGRATION.md` all stay open at `8dd408b`:
+//! `RUST-MIGRATION.md` all stay open at `3e7efa6`:
 //! (1) a PO-token mint inside the packaged app, now
 //! blocked only by live proof, not by missing wiring;
 //! (2) YouTube/SABR playback end to end, sustained and
@@ -253,11 +260,11 @@
 //! load-more is wired in code for the non-Twitch and Twitch
 //! home/search routes (`f16d4bc`, Twitch at `9ac8078`), not yet proven
 //! live, so it closes none of the five
-//! P0 gates. Web 469 tests (net 168 last
-//! known; bridge 123/123, external/Twitch
-//! recorder and harness 52/52) and CI run
-//! 51554573848 (Conflicts,
-//! tvos, and web succeeded, the rest still
+//! P0 gates. Web 471 tests (net 171; bridge
+//! 123/123, external/Twitch recorder and
+//! harness 52/52) and the latest reported CI
+//! (Conflicts, rust, web, and tvos succeeded,
+//! the rest still
 //! queued when last reported) close none of them.
 //! A headless-Chromium harness run did decode
 //! real SABR segments (`currentTime` 2.398 s,
@@ -672,8 +679,13 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      persists unfinished jobs to \
                      yt-dlp-download-queue.json in the app data \
                      folder and restores them (a job running \
-                     at close returns paused as interrupted), \
-                     in code and not proven on a desktop. No \
+                     at close returns paused as interrupted); \
+                     a paused or interrupted job resumes in \
+                     code, a waiting job rebuilding its \
+                     launch with yt-dlp --continue so a \
+                     partial file resumes where that is \
+                     safe and a refused resume staying \
+                     paused, not proven on a desktop. No \
                      downloadmedia:// scheme.",
         status: ParityStatus::Partial,
         next_step: "Verify the shell queue, move drain order, \
@@ -1176,7 +1188,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// and the build-workflow keystore and release
 /// asset-count hardening, all code and
 /// harness only with no live run; test counts
-/// last known web 469, net 168, bridge 89/89,
+/// web 471, net 171, bridge 123/123,
 /// bridge Twitch account tests 14/14; the
 /// SoundCloud/PeerTube/Rumble trending endpoint fixes
 /// from `96dd1a3` replace the endpoints that failed the
@@ -1184,8 +1196,9 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// proof claimed, and continuation load-more is
 /// wired in code for the non-Twitch home/search
 /// route and Twitch live/search, not yet proven live;
-/// in CI run 51554573848 Conflicts, tvos, and
-/// web succeeded and the rest were still queued
+/// in the latest reported CI Conflicts, rust,
+/// web, and tvos succeeded and the rest were
+/// still queued
 /// when last reported, which is not a pass); the
 /// rest stand
 /// as last audited. Closed and therefore absent: the
@@ -1238,7 +1251,7 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P1", "Mobile (Android/iOS)",
      "CI builds only (live-proof P0 gate 4): Android debug APK from the tracked rust/shell/gen/android project and unsigned iOS simulator app with gen/apple generated in-job on macOS, not yet committed (CI uploads the generated gen/apple project as a review artifact and queues the macOS shell leg and iOS job FIFO per ref with queue: max, .github/workflows/rust.yml; at e6e67a4 android succeeded and iOS and macOS were still pending, and a pending job is not a pass), no emulator/simulator/device run and no signed release; mobile window takes no session proxy, PO webview refuses Android and iOS and po_token_status reports the play-without-po-token fallback and the watch renderer now calls it once on mount and gates minting on it (rust/shell/src/po_token.rs), not yet proven on a device, deep-link delivery unproven, tvOS has no Tauri target."),
     ("P2", "Downloads and yt-dlp",
-     "The shell downloads queue is real in code (rust/shell/src/ytdlp.rs: start_download queues past 4 active, drain follows queuePosition, ytdlp_download_move changes start order) with shell log/open/remove-file commands the renderer invokes, and the downloads screen shows queued rank; unfinished jobs persist to yt-dlp-download-queue.json in the app data folder and restore after a restart (a job running at close returns paused as interrupted), but no desktop run proves the queue or the restore."),
+     "The shell downloads queue is real in code (rust/shell/src/ytdlp.rs: start_download queues past 4 active, drain follows queuePosition, ytdlp_download_move changes start order) with shell log/open/remove-file commands the renderer invokes, and the downloads screen shows queued rank; unfinished jobs persist to yt-dlp-download-queue.json in the app data folder and restore after a restart (a job running at close returns paused as interrupted), and a paused or interrupted job resumes in code (a waiting job rebuilds its launch with yt-dlp --continue so a partial file resumes where that is safe, and a resume validation refuses stays paused), but no desktop run proves the queue, the restore, or the resume."),
     ("P2", "Datastore and settings data",
      "The custom theme editor edits and deletes customThemes (rust/crates/opentubex-web/src/screens/misc.rs) and apply_theme in rust/crates/opentubex-web/src/app.rs applies the background, accent, and the remaining custom tokens (text, surfaces, border, error, shadow) when present and valid in code, with missing or broken fields keeping the built-in palette value, and no live run proves it."),
     ("P2", "Datastore and settings data",

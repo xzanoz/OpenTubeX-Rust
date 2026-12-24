@@ -1207,9 +1207,11 @@ fn css_hex_color((red, green, blue, alpha): (u8, u8, u8, u8)) -> String {
 /// or its JSON spelling, as in
 /// `screens::misc::custom_theme_seed`), as inline custom
 /// properties over the built-in light/dark palette, plus
-/// whether the background luminance reads as light (the same
-/// weighted luminance `upsert_custom_theme` stores as
-/// `isDark`). Background and accent are required; the other
+/// whether the theme is light: its stored `isDark` when it
+/// carries one (the editor's Dark Theme toggle, which
+/// `getThemeAppearance` reads as `data-custom-theme`), else
+/// the background luminance `upsert_custom_theme` stores as
+/// `isDark`. Background and accent are required; the other
 /// `src/customTheme.js` fields that map onto a renderer token
 /// (text, surfaces, border, error, shadow) apply only when
 /// present and valid, so a missing or broken field keeps the
@@ -1253,7 +1255,14 @@ fn custom_theme_palette(
     let luminance = 0.2126 * f64::from(background.0)
         + 0.7152 * f64::from(background.1)
         + 0.0722 * f64::from(background.2);
-    let light = luminance >= 128.0;
+    // A synced or imported theme can carry an `isDark` that
+    // disagrees with its background; the toggle wins, as in
+    // the original renderer, or its light/dark base palette
+    // and `color-scheme` paint against the author's choice.
+    let light = theme
+        .get("isDark")
+        .and_then(Value::as_bool)
+        .map_or(luminance >= 128.0, |is_dark| !is_dark);
     let hex = |(red, green, blue): (u8, u8, u8)| format!("#{red:02x}{green:02x}{blue:02x}");
     let mut properties = vec![
         (
@@ -13445,6 +13454,27 @@ mod tests {
                 custom_theme_palette(Some(&stored), "custom:mid").map(|(light, _)| light),
                 Some(light),
                 "{background}"
+            );
+        }
+        // A stored `isDark` wins over the background
+        // luminance, both ways: it is the editor's Dark Theme
+        // toggle, and a synced theme keeps the author's
+        // light/dark base palette and `color-scheme`.
+        for (background, is_dark, light, scheme) in [
+            ("#101418", false, true, "light"),
+            ("#fafafa", true, false, "dark"),
+        ] {
+            let stored = json!([{
+                "id": "toggled",
+                "isDark": is_dark,
+                "colors": { "background": background, "accent": "#ff8800" }
+            }]);
+            let (actual_light, properties) =
+                custom_theme_palette(Some(&stored), "custom:toggled").expect("valid");
+            assert_eq!(actual_light, light, "{background} isDark={is_dark}");
+            assert!(
+                properties.contains(&("color-scheme", scheme.to_owned())),
+                "{properties:?}"
             );
         }
         // Broken or injecting colors are rejected whole, so

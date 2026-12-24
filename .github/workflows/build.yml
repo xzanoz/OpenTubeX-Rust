@@ -839,11 +839,16 @@ jobs:
 
         # Fail before publishing if a mobile artifact is missing: the
         # notify matrix below expects 10 APKs and 1 unsigned iOS IPA in
-        # the release, and it only runs after the release exists.
+        # the release, and it only runs after the release exists. The
+        # tvOS IPA has no notify leg, and the pattern download above
+        # only filters by name, so without this count a missing tvOS
+        # artifact would publish a nightly silently lacking it even
+        # though the tvos job is a need of this one.
         apk_count="$(find release-assets -maxdepth 1 -name '*.apk' | wc -l)"
         ios_count="$(find release-assets -maxdepth 1 -name '*-ios-unsigned.ipa' | wc -l)"
-        if (( apk_count != 10 || ios_count != 1 )); then
-          echo "Expected 10 APKs and 1 unsigned iOS IPA, found $apk_count APKs and $ios_count unsigned iOS IPAs" >&2
+        tvos_count="$(find release-assets -maxdepth 1 -name '*-tvos-unsigned.ipa' | wc -l)"
+        if (( apk_count != 10 || ios_count != 1 || tvos_count != 1 )); then
+          echo "Expected 10 APKs, 1 unsigned iOS IPA and 1 unsigned tvOS IPA, found $apk_count APKs, $ios_count unsigned iOS IPAs and $tvos_count unsigned tvOS IPAs" >&2
           exit 1
         fi
 

@@ -158,6 +158,16 @@ export async function compareLoads({ newUrl, oldUrl, runs = 5, fetchImpl = fetch
   })
   const summary = { new: summarize(samples.new), old: summarize(samples.old) }
   const sameOrigin = new URL(newUrl).origin === new URL(oldUrl).origin
+  // Comparing a build against itself proves nothing, and the exact
+  // string check alone was evadable: the same page with a different
+  // query, or a new URL redirecting onto the old one, produced a
+  // clean verdict with no warning. Identity is origin + pathname
+  // (the reportUrl form, trailing slash ignored), checked on both
+  // the requested URLs and the final URLs after redirects.
+  const identity = url => reportUrl(url).replace(/\/+$/, '')
+  const sameBuild = identity(newUrl) === identity(oldUrl) ||
+    summary.new.runs.some(run => summary.old.runs.some(
+      other => identity(run.finalUrl) === identity(other.finalUrl)))
   return {
     schemaVersion: 1,
     kind: 'opentubex-gate-load-comparison',
@@ -172,12 +182,13 @@ export async function compareLoads({ newUrl, oldUrl, runs = 5, fetchImpl = fetch
       'compile/phone radio. Compare medians only when both builds ' +
       'were served the same way; the phone session still decides.',
     sameOrigin,
-    ...(!sameOrigin ? {
+    ...(sameBuild ? {
+      warning: 'new and old resolve to the same URL (origin + ' +
+        'pathname, after any redirect): this compares a build ' +
+        'against itself and proves nothing'
+    } : !sameOrigin ? {
       warning: 'new and old are different origins: network/host ' +
         'differences are inside these numbers'
-    } : newUrl === oldUrl ? {
-      warning: 'new and old are the same URL: this compares a build ' +
-        'against itself and proves nothing'
     } : {}),
     // A run that found no assets (JS-bootstrapped shell) or hit the
     // asset cap understates that build; flag it instead of letting

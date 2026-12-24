@@ -111,3 +111,60 @@ test('oversized answers fail closed, never parse truncated', async () => {
   await assert.rejects(run.soundcloud('example'),
     /home page response too large/);
 });
+
+test('a clean answer for another target is not this target proof', async () => {
+  mockFetch([
+    ['https://soundcloud.com/', '<script src="https://a-v2.sndcdn.com/assets/app.js"></script>'],
+    ['a-v2.sndcdn.com', `client_id:"${CLIENT_ID}"`],
+    ['api-v2.soundcloud.com/resolve',
+      { id: 42, kind: 'user', permalink: 'someoneelse' }],
+  ]);
+  assert.deepEqual(
+    [(await run.soundcloud('example')).ok], [false]);
+
+  mockFetch([
+    ['app.bilibili.com', {
+      code: 0,
+      data: {
+        card: { mid: '999' },
+        archive: { item: [{ bvid: 'BV1xx411cAAA' }] },
+      },
+    }],
+    ['api.live.bilibili.com', { code: 0, data: { 123456: {} } }],
+  ]);
+  const bilibili = await run.bilibili('123456');
+  assert.deepEqual([bilibili.ok, bilibili.items], [false, 1]);
+
+  mockFetch([
+    ['api.dailymotion.com/user/example/videos', { list: [{ id: 'x1' }] }],
+    ['api.dailymotion.com/user/example',
+      { id: 'u1', username: 'someoneelse' }],
+  ]);
+  const dm = await run.dailymotion('example');
+  assert.deepEqual([dm.ok, dm.items], [false, 1]);
+
+  mockFetch([
+    ['example.com/api/v1/video-channels/chan/videos',
+      { data: [{ uuid: 'u-1' }] }],
+    ['example.com/api/v1/video-channels/chan',
+      { id: 1, name: 'other', host: 'example.com' }],
+  ]);
+  const peertube = await run.peertube('chan@example.com');
+  assert.deepEqual([peertube.ok, peertube.items], [false, 1]);
+
+  mockFetch([['api.media.ccc.de',
+    { acronym: '37c3', events: [{ guid: 'g1' }] }]]);
+  const ccc = await run.mediaccc('38c3');
+  assert.deepEqual([ccc.ok, ccc.items], [false, 1]);
+
+  // The same target, differing only in case, still passes.
+  mockFetch([
+    ['api.dailymotion.com/user/example/videos', { list: [{ id: 'x1' }] }],
+    ['api.dailymotion.com/user/example',
+      { id: 'u1', username: 'Example' }],
+  ]);
+  assert.equal((await run.dailymotion('example')).ok, true);
+  mockFetch([['api.media.ccc.de',
+    { acronym: '38C3', events: [{ guid: 'g1' }] }]]);
+  assert.equal((await run.mediaccc('38c3')).ok, true);
+});

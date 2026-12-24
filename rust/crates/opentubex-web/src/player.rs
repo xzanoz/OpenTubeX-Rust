@@ -6102,7 +6102,13 @@ pub mod bridge {
         };
         if let Ok(invoke) = Reflect::get(&core, &JsValue::from_str("invoke")) {
             if let Ok(invoke) = invoke.dyn_into::<Function>() {
-                let _ = invoke.call2(&core, &JsValue::from_str(command), &detail(&[]));
+                // No holder name: playback holds under the
+                // window label, apart from the cast hold.
+                let _ = invoke.call2(
+                    &core,
+                    &JsValue::from_str(command),
+                    &detail(&[("holder", JsValue::NULL)]),
+                );
             }
         }
     }

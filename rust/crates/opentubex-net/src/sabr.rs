@@ -1359,6 +1359,10 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 }
             }
             part_id::SABR_ERROR => {
+                // Charged like the other metadata parts: finding
+                // the last kind/code fields scans the whole
+                // payload, so the scan stays inside the budget.
+                charge_metadata(1, payload.len())?;
                 // The type string is server input echoed in the
                 // error: keep only the short identifier shape the
                 // server actually sends, never arbitrary text, and
@@ -2793,9 +2797,11 @@ impl<'a> Iterator for ProtoFields<'a> {
     }
 }
 
-// Both stop at the first malformed field: scanning past it would
-// reinterpret payload bytes as fields and could surface a value
-// the sender never framed as one.
+// Both take the last occurrence of the field, as protobuf
+// singular fields are last-one-wins when a merged message carries
+// one twice, and stop at the first malformed field: scanning past
+// it would reinterpret payload bytes as fields and could surface
+// a value the sender never framed as one.
 /// A proto `int32` on the wire: sign-extended to 64 bits when
 /// negative, so decode through `i64` and reject anything that
 /// does not fit instead of wrapping (`2^32 + 137` must not alias
@@ -2805,25 +2811,27 @@ fn proto_i32(value: u64) -> Option<i32> {
 }
 
 fn proto_varint_field(bytes: &[u8], wanted: u32) -> Option<u64> {
+    let mut found = None;
     for field in ProtoFields::new(bytes) {
         match field {
-            Ok((number, ProtoValue::Varint(value))) if number == wanted => return Some(value),
+            Ok((number, ProtoValue::Varint(value))) if number == wanted => found = Some(value),
             Ok(_) => {}
-            Err(()) => return None,
+            Err(()) => break,
         }
     }
-    None
+    found
 }
 
 fn proto_bytes_field(bytes: &[u8], wanted: u32) -> Option<&[u8]> {
+    let mut found = None;
     for field in ProtoFields::new(bytes) {
         match field {
-            Ok((number, ProtoValue::Bytes(value))) if number == wanted => return Some(value),
+            Ok((number, ProtoValue::Bytes(value))) if number == wanted => found = Some(value),
             Ok(_) => {}
-            Err(()) => return None,
+            Err(()) => break,
         }
     }
-    None
+    found
 }
 
 #[cfg(test)]
@@ -3603,6 +3611,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.stream_protection_status, None);
+    }
+
+    #[test]
+    fn duplicate_singular_proto_fields_take_the_last_value() {
+        // Protobuf singular fields are last-one-wins (a merged
+        // message may carry a field twice). First-one-wins read a
+        // refused token (status 3) as attested, and an attested
+        // one as refused, depending on field order.
+        for (first, last) in [(1u64, 3u64), (3, 1)] {
+            let mut protection = Vec::new();
+            put_varint_field(&mut protection, 1, first);
+            put_varint_field(&mut protection, 1, last);
+            let parsed = parse_ump_response(
+                &part(part_id::STREAM_PROTECTION_STATUS, &protection),
+                &wanted(),
+            )
+            .unwrap();
+            assert_eq!(parsed.stream_protection_status, Some(last as i32));
+        }
+
+        // Same rule for a bytes field: the redirect target is the
+        // last URL in the part, judged by the allowlist as usual.
+        let valid = b"https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=2";
+        let invalid = b"https://evil.example/videoplayback";
+        for (first, last, stored) in [
+            (invalid.as_slice(), valid.as_slice(), Some(valid.as_slice())),
+            (valid.as_slice(), invalid.as_slice(), None),
+        ] {
+            let mut redirect = Vec::new();
+            put_bytes_field(&mut redirect, 1, first);
+            put_bytes_field(&mut redirect, 1, last);
+            let parsed =
+                parse_ump_response(&part(part_id::SABR_REDIRECT, &redirect), &wanted()).unwrap();
+            assert_eq!(
+                parsed.redirect_url.as_deref(),
+                stored.map(|url| std::str::from_utf8(url).unwrap())
+            );
+        }
+
+        // A SABR_ERROR payload is charged like every other
+        // metadata part before it is scanned for its last fields.
+        let body = part(part_id::SABR_ERROR, &vec![0; MAX_UMP_METADATA_BYTES + 1]);
+        assert_eq!(parse_ump_response(&body, &wanted()), Err(Error::TooLarge));
     }
 
     #[test]

@@ -96,6 +96,12 @@ const countWith = (list, keys) =>
 // An errors field vetoes in any shape, not only as a list.
 const hasErrors = (json) =>
   Array.isArray(json?.errors) ? json.errors.length > 0 : Boolean(json?.errors);
+// The answer must name the target that was asked for: a clean
+// page for another user or conference is not this target's
+// proof, however many items it carries.
+const sameTarget = (value, target) =>
+  typeof value === 'string' &&
+  value.toLowerCase() === String(target).toLowerCase();
 
 // One anonymous GET. Returns { status, json } or throws with a
 // message that carries no URL query (signatures stay unprinted).
@@ -182,7 +188,9 @@ async function soundcloud(permalink) {
   // drive the /users/<id>/tracks page, or its id could name an
   // unrelated user whose tracks would read as this permalink's.
   if (resolved.status !== 200 || !isId(userId) ||
-      resolved.json?.kind !== 'user' || hasErrors(resolved.json)) {
+      resolved.json?.kind !== 'user' ||
+      !sameTarget(resolved.json?.permalink, permalink.replace(/^@/, '')) ||
+      hasErrors(resolved.json)) {
     return { ok: false, steps, items: 0, note: 'resolve gave no user' };
   }
   const tracksUrl =
@@ -237,6 +245,11 @@ async function bilibili(mid) {
     ok:
       space.status === 200 &&
       space.json?.code === 0 &&
+      sameTarget(
+        space.json?.data?.card?.mid == null
+          ? null
+          : String(space.json.data.card.mid),
+        mid) &&
       items > 0 &&
       live.status === 200 &&
       liveKnown,
@@ -281,6 +294,7 @@ async function dailymotion(user) {
   return {
     ok:
       channel.status === 200 && isId(channel.json?.id) &&
+      sameTarget(channel.json?.username, user) &&
       !channel.json?.error && page.status === 200 && items > 0 &&
       !page.json?.error,
     steps,
@@ -310,6 +324,12 @@ async function peertube(id) {
   return {
     ok:
       channel.status === 200 && isId(channel.json?.id) &&
+      sameTarget(
+        typeof channel.json?.name === 'string' &&
+          typeof channel.json?.host === 'string'
+          ? `${channel.json.name}@${channel.json.host}`
+          : null,
+        id) &&
       !channel.json?.detail && !channel.json?.error &&
       page.status === 200 && items > 0 &&
       !page.json?.detail && !page.json?.error,
@@ -332,7 +352,9 @@ async function mediaccc(acronym) {
   const steps = [{ request: pathOf(url), status: conference.status }];
   const items = countWith(conference.json?.events, ['guid']);
   return {
-    ok: conference.status === 200 && items > 0 && !conference.json?.error,
+    ok: conference.status === 200 && items > 0 &&
+      sameTarget(conference.json?.acronym, acronym) &&
+      !conference.json?.error,
     steps,
     items,
     note: `${items} talks in the conference document`,

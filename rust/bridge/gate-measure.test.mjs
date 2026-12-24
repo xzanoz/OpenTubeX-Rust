@@ -77,6 +77,33 @@ test('zero assets, truncation, and same URL are flagged', async () => {
   assert.match(shell.assetWarning, /zero assets/)
 })
 
+test('same build via query or redirect is flagged, passed stays false', async () => {
+  const ok = async () => new Response('<script src="app.js"></script>')
+  const byQuery = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/dist/?a=1',
+    oldUrl: 'http://127.0.0.1:9/dist/?b=2', runs: 1, fetchImpl: ok })
+  assert.equal(byQuery.passed, false)
+  assert.match(byQuery.warning, /same URL/)
+  const server = createServer((req, res) => {
+    if (req.url === '/new/') {
+      res.statusCode = 302
+      res.setHeader('location', '/old/')
+      res.end()
+    } else res.end('<script src="app.js"></script>')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`
+    const byRedirect = await compareLoads({
+      newUrl: `${base}/new/`, oldUrl: `${base}/old/`, runs: 1 })
+    assert.equal(byRedirect.passed, false)
+    assert.match(byRedirect.warning, /same URL/)
+    const distinct = await compareLoads({
+      newUrl: `${base}/old/`, oldUrl: `${base}/other/`, runs: 1 })
+    assert.equal(distinct.warning, undefined)
+  } finally { server.close() }
+})
+
 test('report URLs carry no query string', async () => {
   const fetchImpl = async url => url.includes('app.js')
     ? new Response('no', { status: 404 })

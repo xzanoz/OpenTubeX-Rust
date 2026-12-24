@@ -544,6 +544,26 @@ fn renderer_window(label: &str) -> bool {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Holder key for one renderer power-save request. Local
+/// playback holds under the window label; the watch page's
+/// cast hold asks for `cast` and gets its own key under the
+/// same window, so a cast stop cannot drop playback's hold
+/// and a playback pause cannot drop the cast's (the DLNA
+/// session has no shell-side holder yet, so the renderer's
+/// is the only one it has). Any other holder name is
+/// refused: a renderer must not name another window or a
+/// shell cast holder (`cast:remote` / `cast:dlna`).
+fn renderer_power_save_holder(window_label: &str, holder: Option<&str>) -> Result<String, String> {
+    if !renderer_window(window_label) {
+        return Err(format!("unknown window label {window_label:?}"));
+    }
+    match holder {
+        None => Ok(window_label.to_owned()),
+        Some("cast") => Ok(format!("{window_label}:cast")),
+        Some(other) => Err(format!("unknown power save holder {other:?}")),
+    }
+}
+
 /// The proxy settings in force, Electron's `useProxy` /
 /// `proxyProtocol` / `proxyHostname` / `proxyPort` /
 /// `proxyUsername` / `proxyPassword`. Missing or empty fields
@@ -1122,35 +1142,38 @@ pub fn tray_toggle(
 }
 
 /// Starts holding the display awake for the calling window,
-/// Electron's `start-power-save-blocker` IPC. The window label
-/// is the holder key, so one window cannot release another's
-/// hold, and repeats do nothing. Returns the status in force;
-/// a renderer that ignores it sees the old behavior.
+/// Electron's `start-power-save-blocker` IPC. The holder key
+/// is the window label, or its `:cast` sibling when the
+/// renderer passes `holder: "cast"` (see
+/// `renderer_power_save_holder`), so one window cannot
+/// release another's hold and playback and cast holds in
+/// one window cannot release each other's. Repeats do
+/// nothing. Returns the status in force; a renderer that
+/// ignores it sees the old behavior.
 #[tauri::command]
 pub fn power_save_blocker_start(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
+    holder: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    if !renderer_window(window.label()) {
-        return Err(format!("unknown window label {:?}", window.label()));
-    }
-    Ok(power_save_acquire(&app, window.label())?.to_value())
+    let holder = renderer_power_save_holder(window.label(), holder.as_deref())?;
+    Ok(power_save_acquire(&app, &holder)?.to_value())
 }
 
-/// Releases the calling window's power-save hold, Electron's
+/// Releases the calling window's power-save hold (the cast
+/// sibling with `holder: "cast"`), Electron's
 /// `stop-power-save-blocker` IPC; the OS inhibitor goes with
 /// the last holder. Releasing a hold that was never taken is
-/// a no-op. A destroyed window releases its hold in
-/// `attach_window` even if the renderer never sends this.
+/// a no-op. A destroyed window releases both of its holds
+/// in `attach_window` even if the renderer never sends this.
 #[tauri::command]
 pub fn power_save_blocker_stop(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
+    holder: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    if !renderer_window(window.label()) {
-        return Err(format!("unknown window label {:?}", window.label()));
-    }
-    Ok(power_save_release(&app, window.label())?.to_value())
+    let holder = renderer_power_save_holder(window.label(), holder.as_deref())?;
+    Ok(power_save_release(&app, &holder)?.to_value())
 }
 
 /// The power save status for the calling window, without
@@ -1466,6 +1489,9 @@ pub fn attach_window(app: &tauri::AppHandle, window: &WebviewWindow) {
                 inner.closing.cancel(&label);
             });
             let _ = power_save_release(&handle, &label);
+            // The window's cast hold goes with it too; the
+            // renderer may never get to send its release.
+            let _ = power_save_release(&handle, &format!("{label}:cast"));
             refresh(&handle);
         }
         _ => {}
@@ -1851,9 +1877,9 @@ pub fn power_save_stop(app: &tauri::AppHandle, label: &str) -> Result<(), String
 }
 
 /// Holder label for the Google Cast/FCast sessions in
-/// `cast_discovery.rs`. Not a window label, so no renderer
-/// command (which holds under its own window label) can
-/// take or release the cast hold.
+/// `cast_discovery.rs`. Not a window label or a window's
+/// `:cast` sibling, so no renderer command can take or
+/// release the shell's cast hold.
 pub const REMOTE_CAST_POWER_SAVE_HOLDER: &str = "cast:remote";
 
 /// Holder label for the DLNA cast slot in `lib.rs`, kept
@@ -2406,6 +2432,38 @@ mod tests {
         assert!(holders.release(DLNA_CAST_POWER_SAVE_HOLDER));
         assert!(holders.release(DLNA_CAST_POWER_SAVE_HOLDER));
         assert_eq!(holders.status(false, None).holder_count(), 0);
+
+        // The renderer's cast hold is its own key under the
+        // window, apart from playback's: releasing one leaves
+        // the other holding. A renderer cannot name another
+        // window, a shell cast holder, or anything else.
+        assert_eq!(renderer_power_save_holder("main", None).unwrap(), "main");
+        assert_eq!(
+            renderer_power_save_holder("main", Some("cast")).unwrap(),
+            "main:cast"
+        );
+        assert_eq!(
+            renderer_power_save_holder("window-2", Some("cast")).unwrap(),
+            "window-2:cast"
+        );
+        for (window, holder) in [
+            ("main", Some("window-2")),
+            ("main", Some(REMOTE_CAST_POWER_SAVE_HOLDER)),
+            ("main", Some(DLNA_CAST_POWER_SAVE_HOLDER)),
+            ("po-token", Some("cast")),
+            ("po-token", None),
+        ] {
+            assert!(
+                renderer_power_save_holder(window, holder).is_err(),
+                "{window} {holder:?}"
+            );
+        }
+        let mut holders = PowerSaveHolders::default();
+        holders.acquire("main", false);
+        holders.acquire("main:cast", true);
+        assert!(!holders.release("main:cast"));
+        assert!(!holders.release("main:cast"));
+        assert!(holders.release("main"));
     }
 
     #[test]

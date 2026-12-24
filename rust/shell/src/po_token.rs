@@ -854,9 +854,14 @@ fn require_object(value: &Value, name: &str) -> Result<(), String> {
 /// host and no userinfo, whitespace, control byte, or backslash,
 /// because the bridge fetches it and evaluates the answer in the
 /// mint window; without one, the bridge's `/att/get` fallback
-/// needs the `T` eacrToken and a `context.client` object. Errors
-/// name the field, never its value: the URL can carry session
-/// parameters.
+/// needs the `T` eacrToken and a `context.client` object whose
+/// `clientVersion` it sends as a header. The bridge's own caps
+/// apply here too (program within the whole-attestation budget,
+/// `globalName` a short visible name, a parseable interpreter
+/// URL): a challenge the bridge would refuse deterministically
+/// must fail before enqueueing, not after opening the mint
+/// window and again on the fallback origin. Errors name the
+/// field, never its value: the URL can carry session parameters.
 fn validate_challenge(initial: &Value, context: &Value) -> Result<(), String> {
     let challenge = &initial["R"]["bgChallenge"];
     if !challenge.is_object() {
@@ -883,15 +888,29 @@ fn validate_challenge(initial: &Value, context: &Value) -> Result<(), String> {
         if !context.get("client").is_some_and(Value::is_object) {
             return Err("context.client must be an object".to_string());
         }
+        // The bridge sends this as the X-Youtube-Client-Version
+        // header and refuses a missing or line-broken one; judge
+        // it here so that refusal does not cost a mint window.
+        if !context["client"]["clientVersion"]
+            .as_str()
+            .is_some_and(|value| {
+                value.len() <= 256 && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+            })
+        {
+            return Err("context.client.clientVersion is missing".to_string());
+        }
         return Ok(());
     };
-    for field in ["program", "globalName"] {
-        if !challenge[field]
-            .as_str()
-            .is_some_and(|value| !value.is_empty())
-        {
-            return Err(format!("bgChallenge {field} is missing"));
-        }
+    if !challenge["program"]
+        .as_str()
+        .is_some_and(|value| !value.is_empty() && value.len() <= 1024 * 1024)
+    {
+        return Err("bgChallenge program is missing".to_string());
+    }
+    if !challenge["globalName"].as_str().is_some_and(|value| {
+        value.len() <= 256 && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    }) {
+        return Err("bgChallenge globalName is missing".to_string());
     }
     let pinned;
     let url = match url.strip_prefix("//") {
@@ -904,8 +923,19 @@ fn validate_challenge(initial: &Value, context: &Value) -> Result<(), String> {
     let authority = url
         .strip_prefix("https://")
         .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default());
+    // Parseable, as the bridge's `new URL` judges it: an
+    // authority like `:443`, `host:99999`, or `[::1` passes the
+    // shape check alone, then fails deterministically in the
+    // bridge as challenge-failed and burns the fallback origin.
+    let parsed = tauri::Url::parse(url).ok();
     let valid = url.len() <= 8 * 1024
         && authority.is_some_and(|host| !host.is_empty() && !host.contains('@'))
+        && parsed.is_some_and(|parsed| {
+            parsed.scheme() == "https"
+                && parsed.host_str().is_some_and(|host| !host.is_empty())
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+        })
         && url
             .bytes()
             .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b'\\');
@@ -2523,6 +2553,12 @@ mod tests {
             serde_json::json!("data:text/javascript,evil()"),
             serde_json::json!("https://user:secret@example.invalid/i.js"),
             serde_json::json!("https://example.invalid\\@evil.invalid/i.js"),
+            // Shape-valid but unparseable authorities the
+            // bridge's `new URL` refuses deterministically.
+            serde_json::json!("https://:443/i.js"),
+            serde_json::json!("https://example.invalid:99999/i.js"),
+            serde_json::json!("https://example.invalid:abc/i.js"),
+            serde_json::json!("https://[::1/i.js"),
             serde_json::json!(123),
         ] {
             let error = bad("v", serde_json::json!({}), challenge(url), urls.clone())
@@ -2551,8 +2587,40 @@ mod tests {
             urls.clone()
         )
         .is_err());
-        // Without an interpreter the /att/get fallback needs T
-        // and context.client; with both it queues.
+        // Program/globalName past the bridge's caps are refused
+        // here, not as a deterministic challenge-failed in the
+        // mint window (which would also burn the fallback origin).
+        for challenge in [
+            serde_json::json!({"R": {"bgChallenge": {
+                "program": "x".repeat(1024 * 1024 + 1),
+                "globalName": "BgVm",
+                "interpreterUrl": {
+                    "privateDoNotAccessOrElseTrustedResourceUrlWrappedValue":
+                        "https://example.invalid/i.js"
+                }
+            }}}),
+            serde_json::json!({"R": {"bgChallenge": {
+                "program": "p",
+                "globalName": "Bg Vm",
+                "interpreterUrl": {
+                    "privateDoNotAccessOrElseTrustedResourceUrlWrappedValue":
+                        "https://example.invalid/i.js"
+                }
+            }}}),
+            serde_json::json!({"R": {"bgChallenge": {
+                "program": "p",
+                "globalName": "x".repeat(257),
+                "interpreterUrl": {
+                    "privateDoNotAccessOrElseTrustedResourceUrlWrappedValue":
+                        "https://example.invalid/i.js"
+                }
+            }}}),
+        ] {
+            assert!(bad("v", serde_json::json!({}), challenge, urls.clone()).is_err());
+        }
+        // Without an interpreter the /att/get fallback needs T,
+        // context.client, and the clientVersion header value the
+        // bridge sends; with all three it queues.
         let no_interpreter = serde_json::json!({
             "R": {"bgChallenge": {"program": "p", "globalName": "BgVm"}},
             "T": "eacr"
@@ -2571,7 +2639,30 @@ mod tests {
             urls.clone()
         )
         .is_err());
-        assert!(bad("v", serde_json::json!({"client": {}}), no_interpreter, urls).is_ok());
+        // A client object without a usable clientVersion is
+        // refused here; the bridge would only refuse it after
+        // the mint window opened and bgutils imported.
+        for client in [
+            serde_json::json!({}),
+            serde_json::json!({"clientVersion": ""}),
+            serde_json::json!({"clientVersion": "2.0\nInjected: x"}),
+            serde_json::json!({"clientVersion": "x".repeat(257)}),
+        ] {
+            assert!(bad(
+                "v",
+                serde_json::json!({ "client": client }),
+                no_interpreter.clone(),
+                urls.clone()
+            )
+            .is_err());
+        }
+        assert!(bad(
+            "v",
+            serde_json::json!({"client": {"clientVersion": "2.20260101.00.00"}}),
+            no_interpreter,
+            urls
+        )
+        .is_ok());
     }
 
     #[test]

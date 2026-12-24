@@ -3628,6 +3628,15 @@ pub fn cast_power_save_command(acquire: bool) -> &'static str {
     }
 }
 
+/// The arguments for one cast power-save transition: the
+/// `cast` holder, which the shell keys apart from the
+/// window's playback hold, so stopping a cast never drops
+/// a hold local playback still wants and pausing playback
+/// never drops the cast's.
+pub fn cast_power_save_args() -> Value {
+    serde_json::json!({ "holder": "cast" })
+}
+
 /// The renderer's cast power-save hold: while a cast session is
 /// live the machine relaying it must stay awake, the hold
 /// Electron's cast managers took with `prevent-app-suspension`
@@ -3708,10 +3717,9 @@ impl CastPowerSaveHold {
 /// line, never swallowed and never dressed up as held: on the
 /// plain web build the invoke itself answers that there is no
 /// shell, and a mobile shell answers that the blocker is
-/// desktop only. The shell keys its holder by window label,
-/// the same hold local playback takes, so this release can
-/// drop a hold playback still wants (and a pause can drop
-/// this one) until the shell grows a second holder kind.
+/// desktop only. The shell keys this hold apart from the
+/// window's playback hold (`cast_power_save_args`), so the
+/// two never release each other.
 pub fn watch_cast_power_save(states: RwSignal<Vec<CastProtocolState>>, error: RwSignal<String>) {
     use std::sync::{Arc, Mutex};
 
@@ -3719,7 +3727,7 @@ pub fn watch_cast_power_save(states: RwSignal<Vec<CastProtocolState>>, error: Rw
         let hold = hold.clone();
         invoke_shell_command(
             cast_power_save_command(acquire),
-            serde_json::json!({}),
+            cast_power_save_args(),
             Box::new(move |reply| {
                 let next = hold
                     .lock()
@@ -9685,6 +9693,9 @@ mod tests {
         ]));
         assert_eq!(cast_power_save_command(true), "power_save_blocker_start");
         assert_eq!(cast_power_save_command(false), "power_save_blocker_stop");
+        // The cast hold names its own holder, apart from the
+        // window's playback hold.
+        assert_eq!(cast_power_save_args(), json!({ "holder": "cast" }));
 
         let mut hold = CastPowerSaveHold::default();
         // Idle and unmount without a hold ask nothing, so the
