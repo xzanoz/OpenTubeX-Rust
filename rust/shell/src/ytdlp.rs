@@ -1019,6 +1019,13 @@ pub struct Job {
     pids: Mutex<Vec<u32>>,
     cancel: AtomicBool,
     paused: AtomicBool,
+    /// Queue order among waiting downloads, as `queuePosition` in
+    /// the source; a new job queues behind every earlier one.
+    queue_position: Mutex<u64>,
+    /// Whether the worker has picked the job up. A paused job that
+    /// never started is still waiting in the queue; one that
+    /// started is not, as in the source's move action.
+    started: AtomicBool,
 }
 
 impl Job {
@@ -1035,7 +1042,23 @@ impl Job {
             pids: Mutex::new(Vec::new()),
             cancel: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            queue_position: Mutex::new(id),
+            started: AtomicBool::new(false),
         }
+    }
+
+    fn queue_position(&self) -> u64 {
+        self.queue_position
+            .lock()
+            .map(|position| *position)
+            .unwrap_or(self.id)
+    }
+
+    /// Waiting in the queue, so it can move earlier or later:
+    /// `queued`, or `paused` before it ever started.
+    fn is_queue_pending(&self) -> bool {
+        matches!(self.status().as_str(), "queued" | "paused")
+            && !self.started.load(Ordering::Relaxed)
     }
 
     fn is_active(&self) -> bool {
@@ -1057,6 +1080,8 @@ impl Job {
             "id": self.id,
             "status": self.status.lock().map(|s| s.clone()).unwrap_or_default(),
             "paused": self.paused.load(Ordering::Relaxed),
+            "started": self.started.load(Ordering::Relaxed),
+            "queuePosition": self.queue_position(),
             "percent": self.percent.lock().map(|p| *p).unwrap_or_default(),
             "speed": self.speed.lock().ok().and_then(|s| s.clone()),
             "eta": self.eta.lock().ok().and_then(|e| e.clone()),
@@ -1196,6 +1221,7 @@ fn run(
     line_token: &str,
     notify: &Notify,
 ) {
+    job.started.store(true, Ordering::Relaxed);
     let percents = Arc::new(Mutex::new(vec![0.0_f64; parts.len()]));
     let results: Vec<(bool, Vec<String>)> = std::thread::scope(|scope| {
         let handles: Vec<_> = parts
@@ -1545,6 +1571,54 @@ pub fn resume_download(id: u64) -> bool {
     true
 }
 
+/// Moves a waiting download one place earlier (`delta` -1) or
+/// later (`delta` 1) in the queue, swapping `queuePosition` with
+/// the neighboring waiting download, as the `move` action in
+/// `src/main/ytDlpDownloads.js` does. Peers are the downloads
+/// still waiting (`queued`, or `paused` before they ever started),
+/// ordered by `compareQueuedDownloads`. A download at the edge,
+/// one already running or finished, an unknown id, and any other
+/// `delta` do not move. Returns whether it moved.
+///
+/// No shell path queues a job yet: `start_download` runs at once
+/// or refuses past `MAX_ACTIVE`, so today this only reorders jobs
+/// a future queue leaves waiting, and never a running download.
+pub fn move_download(id: u64, delta: i64) -> bool {
+    if delta != -1 && delta != 1 {
+        return false;
+    }
+    let registry = registry();
+    let Ok(jobs) = registry.jobs.lock() else {
+        return false;
+    };
+    let mut peers: Vec<Arc<Job>> = jobs
+        .values()
+        .filter(|job| job.is_queue_pending())
+        .cloned()
+        .collect();
+    peers.sort_by_key(|job| (job.queue_position(), job.id));
+    let Some(at) = peers.iter().position(|job| job.id == id) else {
+        return false;
+    };
+    let Some(other) = at
+        .checked_add_signed(delta as isize)
+        .and_then(|index| peers.get(index))
+    else {
+        return false;
+    };
+    let (mine, theirs) = (peers[at].queue_position(), other.queue_position());
+    if mine == theirs {
+        return false;
+    }
+    if let Ok(mut slot) = peers[at].queue_position.lock() {
+        *slot = theirs;
+    }
+    if let Ok(mut slot) = other.queue_position.lock() {
+        *slot = mine;
+    }
+    true
+}
+
 /// Starts a yt-dlp download into the user's Downloads folder.
 /// `binary_source` is `managed` (the app-data `yt-dlp` folder) or
 /// `system` (the custom `executable` path, else `yt-dlp` on
@@ -1655,6 +1729,14 @@ pub fn ytdlp_download_pause(id: u64) -> bool {
 #[tauri::command]
 pub fn ytdlp_download_resume(id: u64) -> bool {
     resume_download(id)
+}
+
+/// Moves a waiting yt-dlp download one place earlier (`delta`
+/// -1) or later (`delta` 1) in the queue. Returns whether it
+/// moved.
+#[tauri::command]
+pub fn ytdlp_download_move(id: u64, delta: i64) -> bool {
+    move_download(id, delta)
 }
 
 #[cfg(test)]
@@ -2277,6 +2359,71 @@ mod tests {
         assert_eq!(job.snapshot()["status"], "cancelled");
         registry.jobs.lock().unwrap().remove(&job.id);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_swaps_queue_position_with_the_waiting_neighbor() {
+        // Register like start_download does, so move_download
+        // finds the jobs. Three wait in the queue; a running and
+        // a started-paused download are not peers and never move.
+        let registry = registry();
+        let make = |status: &str, started: bool| {
+            let job = Arc::new(Job::new(
+                registry.next_id.fetch_add(1, Ordering::Relaxed) + 1,
+            ));
+            job.set_status(status);
+            job.started.store(started, Ordering::Relaxed);
+            registry
+                .jobs
+                .lock()
+                .unwrap()
+                .insert(job.id, Arc::clone(&job));
+            job
+        };
+        let first = make("queued", false);
+        let second = make("paused", false);
+        let third = make("queued", false);
+        let running = make("downloading", true);
+        let started_pause = make("paused", true);
+        let positions = |jobs: &[&Arc<Job>]| {
+            jobs.iter()
+                .map(|job| job.snapshot()["queuePosition"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let waiting = [&first, &second, &third];
+        assert_eq!(
+            positions(&waiting),
+            [first.id, second.id, third.id],
+            "a new job queues behind the earlier ones"
+        );
+
+        // Edges, non-peers, unknown ids, and other deltas refuse.
+        assert!(!move_download(first.id, -1));
+        assert!(!move_download(third.id, 1));
+        assert!(!move_download(running.id, -1));
+        assert!(!move_download(started_pause.id, -1));
+        assert!(!move_download(u64::MAX, -1));
+        assert!(!move_download(second.id, 0));
+        assert!(!move_download(second.id, 2));
+        assert_eq!(positions(&waiting), [first.id, second.id, third.id]);
+
+        // Earlier swaps with the waiting neighbor ahead, later
+        // swaps back, and later again passes the next one; the
+        // running downloads keep their positions throughout.
+        assert!(move_download(second.id, -1));
+        assert_eq!(positions(&waiting), [second.id, first.id, third.id]);
+        assert!(move_download(second.id, 1));
+        assert_eq!(positions(&waiting), [first.id, second.id, third.id]);
+        assert!(move_download(second.id, 1));
+        assert_eq!(positions(&waiting), [first.id, third.id, second.id]);
+        assert_eq!(running.queue_position(), running.id);
+        assert_eq!(started_pause.queue_position(), started_pause.id);
+        assert_eq!(second.snapshot()["started"], false);
+
+        let mut jobs = registry.jobs.lock().unwrap();
+        for job in [&first, &second, &third, &running, &started_pause] {
+            jobs.remove(&job.id);
+        }
     }
 
     /// A split local playlist runs its parts in parallel and

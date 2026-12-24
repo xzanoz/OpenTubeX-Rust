@@ -132,6 +132,100 @@ test('token and secret values never reach the report', () => {
   assert.equal(report.passed, false)
 })
 
+test('secret-shaped fields anywhere are dropped, never echoed', () => {
+  const snapshot = complete({ live: true })
+  // Alternate spellings, nested containers, and item-level fields:
+  // the whitelist report must carry none of them, only the count.
+  snapshot.auth = {
+    access_token: 'planted-a',
+    nested: [{ Authorization: 'Bearer planted-b' }],
+    cookie: 'planted-c'
+  }
+  snapshot.chat.messages[0].refresh_token = 'planted-d'
+  snapshot.chat.token = ''
+  snapshot.redeem.redemptions[0].password = 'planted-e'
+  snapshot.follow.follows[0].user_code = 'planted-f'
+  snapshot.signIn.user.device_code = 'planted-g'
+  snapshot.client_secret = { value: 'planted-h' }
+  snapshot.self = snapshot
+  const report = recordTwitchAccountEvidence(snapshot)
+  const text = JSON.stringify(report)
+  assert.ok(!text.includes('planted-'), text)
+  assert.equal(report.secretsDropped, 8)
+  // Dropping secrets is not a veto: the evidence itself is clean.
+  assert.equal(report.passed, true)
+
+  // A secret smuggled through a whitelisted field fails validation
+  // instead of riding into the report.
+  const smuggled = recordTwitchAccountEvidence(complete({
+    live: true,
+    signIn: {
+      method: 'device-code', status: 'signed-in',
+      user: { id: '123', login: 'planted login!' }
+    },
+    chat: {
+      status: 'sent token=planted-i',
+      messages: [{ id: 'planted.token.value' }]
+    }
+  }))
+  assert.ok(!JSON.stringify(smuggled).includes('planted'))
+  assert.equal(smuggled.sections.signIn.login, null)
+  assert.deepEqual(
+    [smuggled.sections.chat.ok, smuggled.sections.chat.status,
+      smuggled.sections.chat.items],
+    [false, 'not-success', 0])
+  assert.equal(smuggled.passed, false)
+})
+
+test('malformed ids are no id; truthy live is not live evidence', () => {
+  const badIds = [null, 0, -1, 1.5, 2 ** 53, true, {}, [],
+    'a b', 'a.b.c', 'x'.repeat(65)]
+  const report = recordTwitchAccountEvidence(complete({
+    live: true,
+    signIn: {
+      method: 'device-code', status: 'signed-in',
+      user: { login: 'someuser' }
+    },
+    chat: {
+      status: 'sent',
+      messages: [...badIds.map(id => ({ id })), 'msg-9', null]
+    },
+    redeem: { status: 'redeemed', redemptions: badIds.map(id => ({ id })) },
+    follow: { status: 'following', follows: badIds.map(id => ({ id })) }
+  }))
+  assert.equal(report.passed, false)
+  for (const section of Object.values(report.sections)) {
+    assert.deepEqual([section.ok, section.items], [false, 0])
+  }
+  assert.equal(report.sections.chat.reason, 'no item with an id')
+  assert.equal(report.sections.signIn.reason, 'no signed-in user id')
+
+  // A valid fallback id key still counts when the primary is junk.
+  const fallback = recordTwitchAccountEvidence(complete({
+    chat: {
+      status: 'sent',
+      messages: [{ id: 'bad id!', messageId: 'msg-2' }, { messageId: 'msg-2' }]
+    }
+  }))
+  assert.deepEqual(
+    [fallback.sections.chat.ok, fallback.sections.chat.ids],
+    [true, ['msg-2']])
+
+  // Only boolean true is a live capture; a clean fixture with a
+  // truthy stand-in stays fixture-tier and passed false.
+  for (const live of ['true', 1, 'yes']) {
+    const fixture = recordTwitchAccountEvidence(complete({ live }))
+    assert.deepEqual(
+      [fixture.passed, fixture.verdict, fixture.evidenceTier],
+      [false, 'manual-pending', 'fixture'], String(live))
+  }
+  for (const snapshot of [null, [], 'planted-token', 42]) {
+    const empty = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual([empty.passed, empty.secretsDropped], [false, 0])
+    assert.ok(!JSON.stringify(empty).includes('planted'))
+  }
+})
+
 test('CLI records a snapshot file and stdin; bad input exits 2', () => {
   const dir = mkdtempSync(join(tmpdir(), 'twitch-recorder-'))
   const file = join(dir, 'snapshot.json')

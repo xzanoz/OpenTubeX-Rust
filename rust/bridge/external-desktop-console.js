@@ -24,8 +24,12 @@
 // outside this anonymous session. The "Platform lain" menu click
 // itself is a human checklist item; this snippet navigates by
 // hash to the same destinations the menu lands on and says so in
-// the report. It reads no token, cookie, or storage. The verdict
-// is always manual-pending: a human closes the session, not this.
+// the report. It reads no token, cookie, or storage; free text
+// it keeps (heading, empty, alert, errors) is redacted for
+// anything token-shaped first, and hashes are recorded without
+// their query string, which can name the item or carry a
+// credential. The verdict is always manual-pending: a human
+// closes the session, not this.
 (() => {
   if (window.__externalDesktop) return 'already recording'
   // Platform ids in PLATFORM_METADATA order
@@ -58,15 +62,33 @@
   }
   window.__externalDesktop = report
 
+  // Same belt and braces as the Twitch account recorder: a kept
+  // error or alert line must not smuggle a credential into the
+  // evidence. Bearer first, so the authorization pattern cannot
+  // eat the word Bearer as its value and leave the token behind.
+  const redact = value => value == null ? null : value
+    .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
+    .replace(/\b[\w-]*(token|password|authorization|cookie|secret|user_code|device_code)(["' :=]+)[^\s"',}]+/gi,
+      '$1$2[redacted]')
+  // Recorded hash is the path only; the full hash stays internal
+  // for step matching, where the platform query matters.
+  const recordedHash = hash => hash.split('?')[0]
+
   addEventListener('error', e =>
-    report.errors.push({ t: at(), message: String(e.message || e.type) }))
+    report.errors.push({ t: at(), message: redact(String(e.message || e.type)) }))
   addEventListener('unhandledrejection', e =>
-    report.errors.push({ t: at(), message: String(e.reason?.message || e.reason) }))
+    report.errors.push({
+      t: at(), message: redact(String(e.reason?.message || e.reason))
+    }))
   document.addEventListener('securitypolicyviolation', e =>
-    report.errors.push({ t: at(), message: `CSP ${e.violatedDirective} ${e.blockedURI}` }))
+    report.errors.push({
+      t: at(),
+      message: redact(`CSP ${e.violatedDirective} ${e.blockedURI}`)
+    }))
 
   const text = selector =>
-    document.querySelector(selector)?.textContent.trim() || null
+    redact(document.querySelector(selector)?.textContent.trim() || null)
   const snapshot = () => {
     const home = document.querySelector('.externalHomePage')
     const loadMore = document.querySelector('.externalLoadMore')
@@ -114,6 +136,7 @@
   let lastHash = null
   let lastSignature = null
   let media = null
+  let mediaHash = null
   let lastTime = null
   const advance = snap => {
     stepIndex += 1
@@ -145,9 +168,10 @@
     const snap = snapshot()
     // Media the human opened by hand, on any platform.
     if (document.querySelector('.externalMediaPage')) {
-      if (!media || media.hash !== snap.hash) {
+      if (!media || mediaHash !== snap.hash) {
+        mediaHash = snap.hash
         media = {
-          t: at(), hash: snap.hash, heading: snap.heading,
+          t: at(), hash: recordedHash(snap.hash), heading: snap.heading,
           platform: text('.externalMediaPage .externalPlatform'),
           playButton: Boolean(document.querySelector('.externalPlayButton')),
           // An embed iframe (Twitch) exposes no clock to this
@@ -170,6 +194,7 @@
       lastTime = mediaEl?.currentTime ?? null
     } else {
       media = null
+      mediaHash = null
       lastTime = null
     }
     if (stepIndex >= 0 && stepIndex < steps.length) {
@@ -179,6 +204,7 @@
       if (!settled(step.page, snap) && !timedOut) return
       report.steps.push({
         t: at(), ...step, timedOut, ...snap,
+        hash: recordedHash(snap.hash),
         rendered: !timedOut && rendered(step.page, snap)
       })
       console.log('[external-desktop] recorded', step.platform,
@@ -197,7 +223,8 @@
         lastHash = snap.hash
         report.steps.push({
           t: at(), platform: null, page: 'manual', timedOut: false,
-          ...snap, rendered: rendered('manual', snap)
+          ...snap, hash: recordedHash(snap.hash),
+          rendered: rendered('manual', snap)
         })
       }
     }

@@ -534,8 +534,10 @@ pub fn theme_change(key: &str, value: &Value) -> Option<ThemeChange> {
     })
 }
 
-/// Custom-theme editor request, for `on_custom_theme`. The
-/// editor itself lives in the shell, like the Vue dialog.
+/// Custom-theme editor request, for `on_custom_theme`. A shell
+/// that wires it owns the editor, like the Vue dialog; without
+/// it (and without `on_action`) Settings opens its own
+/// background/accent editor instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CustomThemeAction {
     Create,
@@ -1014,31 +1016,159 @@ pub fn setting_panel_for_key(key: &str) -> Option<&'static str> {
         .or_else(|| setting_slider_spec(key).map(|(panel, _)| panel))
 }
 
-/// Custom themes from a `customThemes` value: `[{id, name}]`, or
-/// its JSON spelling. Returns `(custom:<id>, name)` options.
-pub fn custom_theme_options(value: &Value) -> Vec<(String, String)> {
+/// The theme objects of a `customThemes` value: the array itself,
+/// or its JSON spelling (the web shell carries arrays as JSON text).
+fn custom_themes_list(value: &Value) -> Vec<Value> {
     let doc = match value {
         Value::String(raw) => serde_json::from_str(raw).unwrap_or(Value::Null),
         other => other.clone(),
     };
-    doc.as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let id = text(item, "id");
-                    if id.is_empty() {
-                        return None;
-                    }
-                    let name = text(item, "name");
-                    Some((
-                        format!("custom:{id}"),
-                        if name.is_empty() { id } else { name },
-                    ))
-                })
-                .collect()
+    doc.as_array().cloned().unwrap_or_default()
+}
+
+/// Custom themes from a `customThemes` value: `[{id, name}]`, or
+/// its JSON spelling. Returns `(custom:<id>, name)` options.
+pub fn custom_theme_options(value: &Value) -> Vec<(String, String)> {
+    custom_themes_list(value)
+        .iter()
+        .filter_map(|item| {
+            let id = text(item, "id");
+            if id.is_empty() {
+                return None;
+            }
+            let name = text(item, "name");
+            Some((
+                format!("custom:{id}"),
+                if name.is_empty() { id } else { name },
+            ))
         })
-        .unwrap_or_default()
+        .collect()
+}
+
+/// `DEFAULT_CUSTOM_THEME` from `src/customTheme.js`, the base a
+/// newly created theme starts from so the saved object carries
+/// every color `normalizeCustomTheme` requires.
+const DEFAULT_CUSTOM_THEME_JSON: &str = r##"{"version":2,"id":"","name":"Custom Theme","basedOn":"dark","mainColor":"Red","secondaryColor":"Blue","isDark":true,"blurs":{"cardBackground":0,"secondaryCardBackground":0,"searchBar":0,"settingsSearchBar":0,"primaryInput":0,"thumbnailBadgeBackground":0},"colors":{"primaryText":"#eeeeee","secondaryText":"#dddddd","tertiaryText":"#999999","border":"#999999","subtleSurface":"#999999","title":"#eeeeee","selectionBackground":"#f44336","selectionText":"#ffffff","logoPrimary":"#eeeeee","logoSecondary":"#eeeeee","logoTertiary":"#eeeeee","logoPressed":"#eeeeee","background":"#121212","cardBackground":"#242424","secondaryCardBackground":"#181818","watchedThumbnailOverlay":"#121212b3","thumbnailBadgeBackground":"#242424d9","favoriteIcon":"#6eaa73","error":"#f44336","scrollbar":"#515151","scrollbarHover":"#757575","scrollbarActive":"#919191","scrollbarTextHover":"#eeeeee","dropdownHover":"#757575","dropdownHoverText":"#eeeeee","sideNav":"#181818","sideNavHover":"#242424","sideNavHoverText":"#eeeeee","sideNavActive":"#303030","sideNavActiveText":"#eeeeee","headerHover":"#242424","headerHoverText":"#eeeeee","headerPressed":"#999999","headerPressedText":"#eeeeee","coloredHeaderHover":"#e53935","coloredHeaderHoverText":"#ffffff","coloredHeaderPressed":"#c62828","coloredHeaderPressedText":"#ffffff","searchBar":"#262626","settingsSearchBar":"#242424","instanceMenu":"#262626","primaryInput":"#7f7f7f","primaryShadow":"#000000","primary":"#f44336","primaryHover":"#e53935","primaryActive":"#c62828","textWithPrimary":"#ffffff","accent":"#2196f3","accentHover":"#1e88e5","accentActive":"#1565c0","accentLight":"#90caf9","accentVisited":"#7e57c2","textWithAccent":"#ffffff","link":"#2196f3","linkVisited":"#7e57c2","destructive":"#f44336","destructiveHover":"#e53935","destructiveActive":"#c62828","destructiveText":"#000000"}}"##;
+
+/// Whether a color is the `#rrggbb` a color input produces.
+fn valid_hex_color(color: &str) -> bool {
+    color.len() == 7
+        && color.starts_with('#')
+        && color[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Whether a `#rrggbb` background reads as a dark theme.
+fn hex_is_dark(color: &str) -> bool {
+    let channel = |range: std::ops::Range<usize>| {
+        u8::from_str_radix(color.get(range).unwrap_or("0"), 16).unwrap_or(0) as f64
+    };
+    // Relative luminance, linearized roughly like the Vue
+    // classification of a custom theme by its background.
+    0.2126 * channel(1..3) + 0.7152 * channel(3..5) + 0.0722 * channel(5..7) < 128.0
+}
+
+/// A stored color as the `#rrggbb` a color input accepts (an
+/// alpha suffix drops), or `fallback` when it is not a hex color.
+fn seed_hex(color: &str, fallback: &str) -> String {
+    let head = color.get(..7).unwrap_or_default();
+    if valid_hex_color(head) {
+        head.to_lowercase()
+    } else {
+        fallback.to_owned()
+    }
+}
+
+/// Editor seed `(name, background, accent)` for a stored custom
+/// theme, or `None` when no theme has that id.
+pub fn custom_theme_seed(value: &Value, id: &str) -> Option<(String, String, String)> {
+    let theme = custom_themes_list(value)
+        .into_iter()
+        .find(|theme| text(theme, "id") == id)?;
+    let colors = theme.get("colors").cloned().unwrap_or(Value::Null);
+    let name = text(&theme, "name");
+    Some((
+        if name.is_empty() { id.to_owned() } else { name },
+        seed_hex(&text(&colors, "background"), "#121212"),
+        seed_hex(
+            &text(&colors, "accent"),
+            &seed_hex(&text(&colors, "primary"), "#2196f3"),
+        ),
+    ))
+}
+
+/// Saves a background/accent edit into a `customThemes` value:
+/// creates a theme from the Vue default palette, or edits the
+/// theme `edit_id` names in place, keeping its other colors.
+/// The one accent picker drives both `primary` and `accent`, the
+/// two highlight colors. Returns the new `customThemes` JSON
+/// text and the `baseTheme` value that selects the theme, or
+/// `None` for a non-hex color or a missing edit target.
+pub fn upsert_custom_theme(
+    value: &Value,
+    edit_id: Option<&str>,
+    name: &str,
+    background: &str,
+    accent: &str,
+) -> Option<(String, String)> {
+    if !valid_hex_color(background) || !valid_hex_color(accent) {
+        return None;
+    }
+    let name: String = name.trim().chars().take(80).collect();
+    let name = if name.is_empty() {
+        "Custom Theme".to_owned()
+    } else {
+        name
+    };
+    let mut themes = custom_themes_list(value);
+    let index = match edit_id {
+        Some(id) => themes.iter().position(|theme| text(theme, "id") == id)?,
+        None => {
+            let mut slug = String::new();
+            for ch in name.chars() {
+                if ch.is_ascii_alphanumeric() {
+                    slug.push(ch.to_ascii_lowercase());
+                } else if !slug.is_empty() && !slug.ends_with('-') {
+                    slug.push('-');
+                }
+            }
+            let slug = slug.trim_end_matches('-');
+            let base = if slug.is_empty() {
+                "custom-theme"
+            } else {
+                slug
+            };
+            let mut id = base.to_owned();
+            let mut suffix = 2;
+            while themes.iter().any(|theme| text(theme, "id") == id) {
+                id = format!("{base}-{suffix}");
+                suffix += 1;
+            }
+            let mut theme: Value = serde_json::from_str(DEFAULT_CUSTOM_THEME_JSON).ok()?;
+            theme["id"] = Value::String(id);
+            themes.push(theme);
+            themes.len() - 1
+        }
+    };
+    let theme = themes[index].as_object_mut()?;
+    let id = theme.get("id")?.as_str()?.to_owned();
+    if id.is_empty() {
+        return None;
+    }
+    theme.insert("name".to_owned(), Value::String(name));
+    theme.insert("isDark".to_owned(), Value::Bool(hex_is_dark(background)));
+    if !theme.get("colors").is_some_and(Value::is_object) {
+        let default: Value = serde_json::from_str(DEFAULT_CUSTOM_THEME_JSON).ok()?;
+        theme.insert("colors".to_owned(), default["colors"].clone());
+    }
+    let colors = theme.get_mut("colors")?.as_object_mut()?;
+    colors.insert(
+        "background".to_owned(),
+        Value::String(background.to_lowercase()),
+    );
+    for key in ["primary", "accent"] {
+        colors.insert(key.to_owned(), Value::String(accent.to_lowercase()));
+    }
+    Some((serde_json::to_string(&themes).ok()?, format!("custom:{id}")))
 }
 
 /// Turns a text row for a known select into a select in its Vue
@@ -2456,7 +2586,9 @@ pub fn Settings(
     applied_theme: Option<RwSignal<Option<ThemeChange>>>,
     /// Custom-theme editor requests from the Appearance panel.
     /// Falls back to `on_action` (`createCustomTheme` /
-    /// `editCustomTheme`) when only that is wired.
+    /// `editCustomTheme`) when only that is wired, and to the
+    /// in-screen background/accent editor (saving through
+    /// `on_change` like every row) when neither is.
     #[prop(optional)]
     on_custom_theme: Option<Callback<CustomThemeAction>>,
     /// Pairing requests from the Sync panel: create a code for
@@ -2475,9 +2607,9 @@ pub fn Settings(
     /// `createCustomTheme` / `editCustomTheme` (`{id}`),
     /// `createPairingCode` (`{deviceName}`) and `usePairingCode`
     /// (`{code, origin, invite, deviceName}`). Without it (and
-    /// without the typed props above) those buttons report that
-    /// the shell has not wired them, instead of pretending the
-    /// action happened.
+    /// without the typed props above) the theme buttons open the
+    /// in-screen editor, and pairing reports that the shell has
+    /// not wired it, instead of pretending the action happened.
     #[prop(optional)]
     on_action: Option<Callback<(String, Value)>>,
 ) -> impl IntoView {
@@ -2532,6 +2664,9 @@ pub fn Settings(
         ),
         ("mainColor", "Main Color Theme", "appearance", "Red"),
         ("secColor", "Secondary Color Theme", "appearance", "Blue"),
+        // The custom-theme editor writes this carrier through
+        // `apply` even when the shell never supplied it.
+        ("customThemes", "Custom Themes", "appearance", "[]"),
         ("syncServerDeviceName", "Device Name", "sync", ""),
     ] {
         if !defs.iter().any(|def| def.key == key) {
@@ -2615,6 +2750,12 @@ pub fn Settings(
     let (pairing_code, set_pairing_code) = signal(String::new());
     let (pairing_status, set_pairing_status) = signal(String::new());
     let (theme_status, set_theme_status) = signal(String::new());
+    // In-screen custom-theme editor draft, seeded on open.
+    let (editor_open, set_editor_open) = signal(false);
+    let (editor_edit_id, set_editor_edit_id) = signal(None::<String>);
+    let (editor_name, set_editor_name) = signal(String::new());
+    let (editor_background, set_editor_background) = signal("#121212".to_owned());
+    let (editor_accent, set_editor_accent) = signal("#2196f3".to_owned());
     let (instance_error, set_instance_error) = signal(false);
     let (panel, set_panel) = signal(SETTINGS_PANELS[0].0.to_owned());
     let (query, set_query) = signal(String::new());
@@ -3029,6 +3170,16 @@ pub fn Settings(
                         let custom_id = base_theme
                             .strip_prefix("custom:")
                             .map(|id| id.to_owned());
+                        // Seed for editing the selected custom theme
+                        // in-screen when no shell editor is wired.
+                        let edit_seed = custom_id.as_deref().and_then(|id| {
+                            let stored = all
+                                .iter()
+                                .find(|def| def.key == "customThemes")
+                                .map(|def| def.value.clone())
+                                .unwrap_or(Value::Null);
+                            custom_theme_seed(&stored, id)
+                        });
                         view! {
                             <div class="settings-custom theme-controls">
                                 <h3>{tr("Settings.Theme Settings.Theme and Colors", "Theme and Colors")}</h3>
@@ -3071,10 +3222,11 @@ pub fn Settings(
                                         } else if let Some(action) = on_action {
                                             action.run(request.action_payload());
                                         } else {
-                                            set_theme_status.set(
-                                                "Custom theme creation is not wired in this build."
-                                                    .to_owned(),
-                                            );
+                                            set_editor_edit_id.set(None);
+                                            set_editor_name.set("Custom Theme".to_owned());
+                                            set_editor_background.set("#121212".to_owned());
+                                            set_editor_accent.set("#2196f3".to_owned());
+                                            set_editor_open.set(true);
                                         }
                                     }
                                 >
@@ -3084,6 +3236,7 @@ pub fn Settings(
                                     )}
                                 </button>
                                 {custom_id.map(|id| {
+                                    let seed = edit_seed.clone();
                                     view! {
                                         <button
                                             type="button"
@@ -3094,11 +3247,19 @@ pub fn Settings(
                                                     on_custom_theme.run(request);
                                                 } else if let Some(action) = on_action {
                                                     action.run(request.action_payload());
+                                                } else if let Some((name, background, accent)) =
+                                                    seed.clone()
+                                                {
+                                                    set_editor_edit_id.set(Some(id.clone()));
+                                                    set_editor_name.set(name);
+                                                    set_editor_background.set(background);
+                                                    set_editor_accent.set(accent);
+                                                    set_editor_open.set(true);
                                                 } else {
-                                                    set_theme_status.set(
-                                                        "Custom theme editing is not wired in this build."
-                                                            .to_owned(),
-                                                    );
+                                                    set_theme_status.set(tr(
+                                                        "Settings.Theme Settings.Custom Theme.Unable to Load",
+                                                        "Unable to load the custom theme",
+                                                    ));
                                                 }
                                             }
                                         >
@@ -3109,6 +3270,206 @@ pub fn Settings(
                                         </button>
                                     }
                                 })}
+                                {move || {
+                                    editor_open.get().then(|| {
+                                        view! {
+                                            <div class="custom-theme-editor">
+                                                <h4>
+                                                    {tr(
+                                                        "Settings.Theme Settings.Custom Theme.Custom Theme Creator",
+                                                        "Custom theme creator",
+                                                    )}
+                                                </h4>
+                                                <label class="setting-row">
+                                                    <span class="setting-label">
+                                                        {tr(
+                                                            "Settings.Theme Settings.Custom Theme.Theme Name",
+                                                            "Theme name",
+                                                        )}
+                                                    </span>
+                                                    <input
+                                                        type="text"
+                                                        maxlength="80"
+                                                        aria-label=tr(
+                                                            "Settings.Theme Settings.Custom Theme.Theme Name",
+                                                            "Theme name",
+                                                        )
+                                                        prop:value=move || editor_name.get()
+                                                        on:input=move |ev| {
+                                                            set_editor_name
+                                                                .set(event_target_value(&ev))
+                                                        }
+                                                    />
+                                                </label>
+                                                <label class="setting-row">
+                                                    <span class="setting-label">
+                                                        {tr(
+                                                            "Settings.Theme Settings.Custom Theme.Colors.Page background",
+                                                            "Page background",
+                                                        )}
+                                                    </span>
+                                                    <input
+                                                        type="color"
+                                                        aria-label=tr(
+                                                            "Settings.Theme Settings.Custom Theme.Colors.Page background",
+                                                            "Page background",
+                                                        )
+                                                        prop:value=move || {
+                                                            editor_background.get()
+                                                        }
+                                                        on:input=move |ev| {
+                                                            set_editor_background
+                                                                .set(event_target_value(&ev))
+                                                        }
+                                                    />
+                                                    <span>{move || editor_background.get()}</span>
+                                                </label>
+                                                <label class="setting-row">
+                                                    <span class="setting-label">
+                                                        {tr(
+                                                            "Settings.Theme Settings.Custom Theme.Colors.Secondary controls and highlights",
+                                                            "Accent color",
+                                                        )}
+                                                    </span>
+                                                    <input
+                                                        type="color"
+                                                        aria-label=tr(
+                                                            "Settings.Theme Settings.Custom Theme.Colors.Secondary controls and highlights",
+                                                            "Accent color",
+                                                        )
+                                                        prop:value=move || editor_accent.get()
+                                                        on:input=move |ev| {
+                                                            set_editor_accent
+                                                                .set(event_target_value(&ev))
+                                                        }
+                                                    />
+                                                    <span>{move || editor_accent.get()}</span>
+                                                </label>
+                                                <div
+                                                    class="custom-theme-preview"
+                                                    style=move || {
+                                                        let background = editor_background.get();
+                                                        let text = if hex_is_dark(&background) {
+                                                            "#eeeeee"
+                                                        } else {
+                                                            "#111111"
+                                                        };
+                                                        format!(
+                                                            "background:{background};color:{text};padding:12px;border-radius:8px"
+                                                        )
+                                                    }
+                                                >
+                                                    <strong>{move || editor_name.get()}</strong>
+                                                    <span
+                                                        style=move || {
+                                                            format!(
+                                                                "background:{};color:#ffffff;padding:2px 10px;border-radius:999px;margin-left:8px",
+                                                                editor_accent.get()
+                                                            )
+                                                        }
+                                                    >
+                                                        {tr(
+                                                            "Settings.Theme Settings.Custom Theme.Colors.Secondary controls and highlights",
+                                                            "Accent color",
+                                                        )}
+                                                    </span>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    on:click=move |_| {
+                                                        let stored = defs
+                                                            .get_untracked()
+                                                            .iter()
+                                                            .find(|def| def.key == "customThemes")
+                                                            .map(|def| def.value.clone())
+                                                            .unwrap_or(Value::Null);
+                                                        let saved = upsert_custom_theme(
+                                                            &stored,
+                                                            editor_edit_id
+                                                                .get_untracked()
+                                                                .as_deref(),
+                                                            &editor_name.get_untracked(),
+                                                            &editor_background.get_untracked(),
+                                                            &editor_accent.get_untracked(),
+                                                        );
+                                                        let applied = saved.and_then(
+                                                            |(json_text, base)| {
+                                                                apply(
+                                                                    "customThemes".to_owned(),
+                                                                    Value::String(json_text),
+                                                                )
+                                                                .then_some(base)
+                                                            },
+                                                        );
+                                                        match applied {
+                                                            Some(base) => {
+                                                                // The new theme joins the
+                                                                // base-theme select before
+                                                                // it is applied, or the
+                                                                // select rejects the value.
+                                                                let label =
+                                                                    editor_name.get_untracked();
+                                                                set_defs.update(|defs| {
+                                                                    if let Some(def) = defs
+                                                                        .iter_mut()
+                                                                        .find(|def| {
+                                                                            def.key == "baseTheme"
+                                                                        })
+                                                                    {
+                                                                        if let SettingKind::Select(
+                                                                            options,
+                                                                        ) = &mut def.kind
+                                                                        {
+                                                                            if !options.iter().any(
+                                                                                |(value, _)| {
+                                                                                    value == &base
+                                                                                },
+                                                                            ) {
+                                                                                options.push((
+                                                                                    base.clone(),
+                                                                                    label,
+                                                                                ));
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                });
+                                                                apply(
+                                                                    "baseTheme".to_owned(),
+                                                                    Value::String(base),
+                                                                );
+                                                                set_editor_open.set(false);
+                                                                set_theme_status.set(tr(
+                                                                    "Settings.Theme Settings.Custom Theme.Theme Saved",
+                                                                    "Custom theme saved and applied",
+                                                                ));
+                                                            }
+                                                            None => {
+                                                                set_theme_status.set(tr(
+                                                                    "Settings.Theme Settings.Custom Theme.Unable to Save",
+                                                                    "Unable to save the custom theme",
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                >
+                                                    {tr(
+                                                        "Settings.Theme Settings.Custom Theme.Save and Apply",
+                                                        "Save and apply",
+                                                    )}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    on:click=move |_| set_editor_open.set(false)
+                                                >
+                                                    {tr(
+                                                        "Settings.Theme Settings.Custom Theme.Discard Changes",
+                                                        "Discard changes",
+                                                    )}
+                                                </button>
+                                            </div>
+                                        }
+                                    })
+                                }}
                                 {move || {
                                     (!theme_status.get().is_empty()).then(|| {
                                         view! {
@@ -5668,6 +6029,63 @@ mod tests {
         };
         assert!(options.contains(&("custom:mine".into(), "My Theme".into())));
         assert!(options.iter().any(|(value, _)| value == "system"));
+    }
+
+    #[test]
+    fn custom_theme_editor_creates_and_edits_through_custom_themes() {
+        // Create from nothing: a full Vue-shaped theme (every
+        // default color present) with the picked background and
+        // accent, selectable as `custom:<slug>`.
+        let (json_text, base) =
+            upsert_custom_theme(&json!("[]"), None, "My Theme", "#101418", "#ff8800")
+                .expect("create");
+        assert_eq!(base, "custom:my-theme");
+        let themes: Value = serde_json::from_str(&json_text).expect("json text");
+        let theme = &themes[0];
+        assert_eq!(theme["name"], json!("My Theme"));
+        assert_eq!(theme["isDark"], json!(true));
+        assert_eq!(theme["colors"]["background"], json!("#101418"));
+        assert_eq!(theme["colors"]["accent"], json!("#ff8800"));
+        assert_eq!(theme["colors"]["primary"], json!("#ff8800"));
+        assert_eq!(theme["colors"]["primaryText"], json!("#eeeeee"));
+        assert_eq!(
+            theme["colors"].as_object().map(|colors| colors.len()),
+            Some(59)
+        );
+        assert_eq!(
+            custom_theme_seed(&themes, "my-theme"),
+            Some((
+                "My Theme".to_owned(),
+                "#101418".to_owned(),
+                "#ff8800".to_owned()
+            ))
+        );
+
+        // A second create with the same name gets a fresh id, and
+        // editing keeps the theme's other colors and id.
+        let (json_text, base) =
+            upsert_custom_theme(&themes, None, "My Theme", "#ffffff", "#0055ff").expect("again");
+        assert_eq!(base, "custom:my-theme-2");
+        let themes: Value = serde_json::from_str(&json_text).expect("json text");
+        assert_eq!(themes[1]["isDark"], json!(false));
+        let (json_text, base) =
+            upsert_custom_theme(&themes, Some("my-theme"), "Renamed", "#000000", "#00ff00")
+                .expect("edit");
+        assert_eq!(base, "custom:my-theme");
+        let themes: Value = serde_json::from_str(&json_text).expect("json text");
+        assert_eq!(themes.as_array().map(Vec::len), Some(2));
+        assert_eq!(themes[0]["name"], json!("Renamed"));
+        assert_eq!(themes[0]["colors"]["cardBackground"], json!("#242424"));
+
+        // Bad colors and a missing edit target save nothing.
+        assert_eq!(
+            upsert_custom_theme(&themes, None, "X", "red", "#00ff00"),
+            None
+        );
+        assert_eq!(
+            upsert_custom_theme(&themes, Some("gone"), "X", "#000000", "#00ff00"),
+            None
+        );
     }
 
     #[test]

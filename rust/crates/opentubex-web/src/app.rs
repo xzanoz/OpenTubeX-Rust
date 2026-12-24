@@ -1716,6 +1716,8 @@ fn download_shell_command(action: &str, id: i64) -> Option<(&'static str, Value)
         "cancel" | "stop" if id > 0 => Some(("ytdlp_download_cancel", json!({ "id": id }))),
         "pause" if id > 0 => Some(("ytdlp_download_pause", json!({ "id": id }))),
         "resume" if id > 0 => Some(("ytdlp_download_resume", json!({ "id": id }))),
+        "move-earlier" if id > 0 => Some(("ytdlp_download_move", json!({ "id": id, "delta": -1 }))),
+        "move-later" if id > 0 => Some(("ytdlp_download_move", json!({ "id": id, "delta": 1 }))),
         _ => None,
     }
 }
@@ -5030,15 +5032,57 @@ fn poll_twitch_sign_in(signals: TwitchSignals, login: Option<String>) {
     );
 }
 
+/// What one `twitch_account_validate` answer means for the
+/// panel. The shell answers the same status shape as
+/// `twitch_account_status` and drops a refused sign-in itself,
+/// so an account the status check just saw and validate no
+/// longer names has ended; never having one is plain signed
+/// out, and a pending device code is neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TwitchValidateOutcome {
+    Verified,
+    Ended,
+    SignedOut,
+    Pending,
+}
+
+fn twitch_validate_outcome(had_account: bool, reply: &Value) -> TwitchValidateOutcome {
+    if reply
+        .get("account")
+        .and_then(twitch_account_identity)
+        .is_some()
+    {
+        TwitchValidateOutcome::Verified
+    } else if reply
+        .get("pending")
+        .and_then(twitch_pending_from_value)
+        .is_some()
+    {
+        TwitchValidateOutcome::Pending
+    } else if had_account {
+        TwitchValidateOutcome::Ended
+    } else {
+        TwitchValidateOutcome::SignedOut
+    }
+}
+
+/// Shown when validate ends a sign-in; the panel's Retry and
+/// its sign-in button both start sign-in again from here.
+const TWITCH_SIGN_IN_ENDED: &str =
+    "Your Twitch sign-in has ended. Sign in again to send chat messages and use channel points.";
+
 /// What `external_view` hands the Twitch screens. The account
 /// identity and the follow state show from the carrier on the
 /// plain web too, labeled saved and not verified live;
 /// everything that acts goes through the shell's Twitch
 /// commands, so on the plain web the callbacks stay `None` and
 /// the screens render their honest not-wired states instead of
-/// pretending. In the shell the account is the shell's own
-/// (`twitch_account_status`, refreshed on mount; the token never
-/// reaches the renderer), sign-in is its device-code flow
+/// pretending. In the shell the account is the shell's own:
+/// on mount `twitch_account_status` names it, then
+/// `twitch_account_validate` checks it with Twitch once, so a
+/// sign-in Twitch has ended shows as ended with sign-in offered
+/// again instead of a stale signed-in row (the token never
+/// reaches the renderer). Sign-in is its device-code flow
 /// (`twitch_account_sign_in_start`, then polling
 /// `twitch_account_sign_in_poll` while the panel shows the
 /// code), and sign-out is `twitch_account_sign_out`. The
@@ -5105,9 +5149,14 @@ fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShe
     }
     let login_owned = login.map(str::to_owned);
     // The shell's account is the truth in the shell; the carrier
-    // identity only covers the moment before this answers, and
-    // only this answer (or a finished sign-in) marks it verified
-    // live.
+    // identity only covers the moment before this answers. The
+    // status answer names the account but does not verify it:
+    // validate runs once right after, and only its answer (or a
+    // finished sign-in) marks the account verified live. A
+    // validate failure (offline, Twitch error) keeps the account
+    // unverified rather than claiming the sign-in ended; only
+    // validate naming no account after status named one is
+    // ended, and then Retry offers sign-in again.
     let check_status = {
         let login = login_owned.clone();
         Callback::new(move |()| {
@@ -5122,26 +5171,92 @@ fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShe
                         signals
                             .account
                             .set(reply.get("account").and_then(twitch_account_identity));
+                        signals.live_verified.set(false);
                         signals
-                            .live_verified
-                            .set(signals.account.get_untracked().is_some());
-                        signals.account_action.update(|action| action.succeed());
-                        if let Some(next) = reply.get("pending").and_then(twitch_pending_from_value)
-                        {
-                            signals.pending.set(Some(next));
-                            let interval = reply
-                                .get("pending")
-                                .map(twitch_poll_interval_secs)
-                                .unwrap_or(5.0);
-                            after_secs(
-                                interval,
-                                Box::new(move || poll_twitch_sign_in(signals, login)),
-                            );
-                        } else if signals.account.get_untracked().is_some() {
-                            if let Some(login) = login {
-                                refresh_twitch_rewards(login, signals);
-                            }
-                        }
+                            .pending
+                            .set(reply.get("pending").and_then(twitch_pending_from_value));
+                        let had_account = signals.account.get_untracked().is_some();
+                        invoke_shell(
+                            "twitch_account_validate",
+                            json!({}),
+                            Box::new(move |reply| match reply {
+                                Ok(reply) => match twitch_validate_outcome(had_account, &reply) {
+                                    TwitchValidateOutcome::Verified => {
+                                        signals.account.set(
+                                            reply.get("account").and_then(twitch_account_identity),
+                                        );
+                                        signals.pending.set(None);
+                                        signals.live_verified.set(true);
+                                        signals.account_action.update(|action| action.succeed());
+                                        if let Some(login) = login {
+                                            refresh_twitch_rewards(login, signals);
+                                        }
+                                    }
+                                    TwitchValidateOutcome::Pending => {
+                                        signals.account.set(None);
+                                        signals.live_verified.set(false);
+                                        if let Some(next) =
+                                            reply.get("pending").and_then(twitch_pending_from_value)
+                                        {
+                                            signals.pending.set(Some(next));
+                                        }
+                                        signals.account_action.update(|action| action.succeed());
+                                        let interval = reply
+                                            .get("pending")
+                                            .map(twitch_poll_interval_secs)
+                                            .unwrap_or(5.0);
+                                        after_secs(
+                                            interval,
+                                            Box::new(move || poll_twitch_sign_in(signals, login)),
+                                        );
+                                    }
+                                    TwitchValidateOutcome::Ended => {
+                                        signals.account.set(None);
+                                        signals.pending.set(None);
+                                        signals.rewards.set(None);
+                                        signals.live_verified.set(false);
+                                        // Retry starts sign-in again,
+                                        // like a denied or expired code.
+                                        signals.account_retry.set(Some("sign_in"));
+                                        signals.account_action.update(|action| {
+                                            action.fail(
+                                                "Checking the Twitch account",
+                                                TWITCH_SIGN_IN_ENDED,
+                                            )
+                                        });
+                                        // Drop any legacy carrier
+                                        // account too, so the plain
+                                        // web does not resurrect it.
+                                        data.update(|data| {
+                                            data.settings
+                                                .insert("twitchAccount".into(), Value::Null);
+                                        });
+                                    }
+                                    TwitchValidateOutcome::SignedOut => {
+                                        signals.account.set(None);
+                                        signals.pending.set(None);
+                                        signals.live_verified.set(false);
+                                        signals.account_action.update(|action| action.succeed());
+                                    }
+                                },
+                                Err(message) => {
+                                    signals.live_verified.set(false);
+                                    signals.account_retry.set(None);
+                                    signals.account_action.update(|action| {
+                                        action.fail("Checking the Twitch account", &message)
+                                    });
+                                    // A pending sign-in still polls;
+                                    // validate failing says nothing
+                                    // about the code.
+                                    if signals.pending.get_untracked().is_some() {
+                                        after_secs(
+                                            5.0,
+                                            Box::new(move || poll_twitch_sign_in(signals, login)),
+                                        );
+                                    }
+                                }
+                            }),
+                        );
                     }
                     Err(message) => signals
                         .account_action
@@ -9828,6 +9943,49 @@ mod tests {
         assert_eq!(twitch_poll_interval_secs(&json!({ "interval": 7 })), 7.0);
         assert_eq!(twitch_poll_interval_secs(&Value::Null), 5.0);
 
+        // Validate on panel open: an account in the answer is
+        // verified, an account status saw and validate no longer
+        // names has ended (and says sign-in is offered again),
+        // never having one is plain signed out, and a pending
+        // code is neither ended nor signed out.
+        let verified = json!({
+            "signedIn": true,
+            "account": { "id": "12345", "login": "someone", "name": "Some One" },
+            "pending": null,
+        });
+        assert_eq!(
+            twitch_validate_outcome(true, &verified),
+            TwitchValidateOutcome::Verified
+        );
+        assert_eq!(
+            twitch_validate_outcome(false, &verified),
+            TwitchValidateOutcome::Verified
+        );
+        let signed_out = json!({ "signedIn": false, "account": null, "pending": null });
+        assert_eq!(
+            twitch_validate_outcome(true, &signed_out),
+            TwitchValidateOutcome::Ended
+        );
+        assert_eq!(
+            twitch_validate_outcome(false, &signed_out),
+            TwitchValidateOutcome::SignedOut
+        );
+        assert!(TWITCH_SIGN_IN_ENDED.contains("sign-in has ended"));
+        assert!(TWITCH_SIGN_IN_ENDED.contains("Sign in again"));
+        let pending_reply = json!({
+            "signedIn": false,
+            "account": null,
+            "pending": {
+                "userCode": "ABCD-EFGH",
+                "signInUrl": "https://www.twitch.tv/activate",
+                "interval": 5,
+            },
+        });
+        assert_eq!(
+            twitch_validate_outcome(true, &pending_reply),
+            TwitchValidateOutcome::Pending
+        );
+
         // Follow state reads the carrier list by id or URL login,
         // other platforms never match, and an empty list is a
         // known not-following.
@@ -11266,7 +11424,15 @@ mod tests {
             download_shell_command("resume", 7).map(|(command, _)| command),
             Some("ytdlp_download_resume")
         );
-        for action in ["retry", "clear", "log", "remove-file", "move-earlier"] {
+        assert_eq!(
+            download_shell_command("move-earlier", 7),
+            Some(("ytdlp_download_move", json!({ "id": 7, "delta": -1 })))
+        );
+        assert_eq!(
+            download_shell_command("move-later", 7),
+            Some(("ytdlp_download_move", json!({ "id": 7, "delta": 1 })))
+        );
+        for action in ["retry", "clear", "log", "remove-file"] {
             assert_eq!(download_shell_command(action, 7), None, "{action}");
         }
         assert_eq!(download_shell_command("cancel", 0), None);

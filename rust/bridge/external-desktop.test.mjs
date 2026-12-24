@@ -137,11 +137,12 @@ function runSnippet () {
         ? Array.from({ length: scene.cards }) : []
     }
   }
+  const listeners = {}
   const context = {
     console: { log () {} },
     document,
     location: { hash: '' },
-    addEventListener () {},
+    addEventListener (name, handler) { listeners[name] = handler },
     setInterval: callback => { tick = callback; return 1 },
     clearInterval () {},
     Date: class extends Date { static now () { return now } }
@@ -150,15 +151,14 @@ function runSnippet () {
   vm.createContext(context)
   const greeting = vm.runInContext(snippet, context)
   return {
-    context, scene, greeting,
+    context, scene, greeting, listeners,
     tick: () => tick(),
     advanceClock: ms => { now += ms }
   }
 }
 
-test('recorder walks landing and home per platform, then media', () => {
-  const { context, scene, greeting, tick } = runSnippet()
-  assert.match(greeting, /do not sign in/)
+// Drive the 16-step walk with a clean scene per step.
+function walkClean ({ context, scene, tick }) {
   for (let i = 0; i < 16; i++) {
     const hash = context.location.hash
     Object.assign(scene, {
@@ -177,6 +177,12 @@ test('recorder walks landing and home per platform, then media', () => {
     }
     tick()
   }
+}
+
+test('recorder walks landing and home per platform, then media', () => {
+  const { context, scene, greeting, tick } = runSnippet()
+  assert.match(greeting, /do not sign in/)
+  walkClean({ context, scene, tick })
   const report = context.__externalDesktop
   assert.equal(report.steps.length, 16)
   assert.ok(report.steps.every(step => step.rendered && !step.timedOut))
@@ -262,4 +268,49 @@ test('stale DOM cannot settle the next step; empty is not rendered', () => {
   assert.deepEqual([landing.platform, landing.page, landing.rendered],
     ['soundcloud', 'landing', true])
   context.__externalDesktop.finish()
+})
+
+test('secret-shaped text and hash queries never reach the report', () => {
+  const { context, scene, tick, listeners } = runSnippet()
+  walkClean({ context, scene, tick })
+  const report = context.__externalDesktop
+  // A clean complete walk is still not a pass.
+  assert.deepEqual(
+    [report.passed, report.verdict, report.walkComplete],
+    [false, 'manual-pending', true])
+
+  // Manual screen: secret-shaped heading, alert, and hash query.
+  context.location.hash =
+    '#/external-home?platform=rumble&access_token=planted-r'
+  Object.assign(scene, {
+    cards: 3, heading: 'Results password=planted-u',
+    alert: 'failed token=planted-s Authorization: Bearer planted-t'
+  })
+  tick()
+  const manual = report.steps.at(-1)
+  assert.deepEqual([manual.page, manual.rendered, manual.hash],
+    ['manual', false, '#/external-home'])
+
+  // Media opened by hand: the query names the item and can carry
+  // credentials; only the path is evidence. Two ticks, one entry.
+  context.location.hash = '#/external-media?url=' +
+    'https%3A%2F%2Fexample.invalid%2Fv%3Ftoken%3Dplanted-v&cookie=planted-w'
+  Object.assign(scene, {
+    media: 'Twitch', cards: 0, alert: null, heading: 'Watch',
+    video: { paused: false, currentTime: 10 }
+  })
+  tick()
+  scene.video.currentTime = 11
+  tick()
+  assert.equal(report.media.length, 1)
+  assert.equal(report.media[0].hash, '#/external-media')
+
+  listeners.error({ message: 'boom oauth:planted-x', type: 'error' })
+  listeners.unhandledrejection(
+    { reason: new Error('refresh_token=planted-y') })
+
+  const done = report.finish()
+  const json = JSON.stringify(done)
+  assert.ok(!json.includes('planted'), json)
+  assert.deepEqual([done.passed, done.verdict], [false, 'manual-pending'])
 })
