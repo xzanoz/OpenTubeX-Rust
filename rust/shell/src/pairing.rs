@@ -96,7 +96,15 @@
 //! returns, seals the privacy transfer (carrying the
 //! fresh session token the claim mints for the new
 //! device, as the source does, never this device's own
-//! token) under the comparison code, and approves. The
+//! token) under a fresh random verification code, and
+//! approves; approving a session this device's own
+//! invite registered seals the comparison code both
+//! devices already showed instead, as the source's
+//! `approveComparisonCode || randomPairingVerificationCode`
+//! does. The comparison code is derivable from the QR
+//! payload itself, so sealing it for a scanned code
+//! would let whoever saw the code predict what the
+//! receiver confirm stage shows. The
 //! claim's encrypted device info is the real thing: the
 //! recipient's name sealed AES-256-GCM under the privacy
 //! key exactly as the source's
@@ -128,7 +136,8 @@ use opentubex_core::sync_pairing_payload::{
 };
 use opentubex_core::sync_pairing_transfer::{
     create_pairing_invite, create_pairing_recipient, create_pairing_request, decrypt_pairing_key,
-    encrypt_pairing_key, EntropySource, PairingHpke, PairingPrivacyTransfer, PairingRecipient,
+    encrypt_pairing_key, random_pairing_verification_code, EntropySource, PairingHpke,
+    PairingPrivacyTransfer, PairingRecipient,
 };
 use opentubex_core::sync_server_pairing::{
     base64_url_to_bytes, is_canonical_base64_url, is_normalized_pairing_origin,
@@ -1454,7 +1463,12 @@ enum PairingFlow {
 struct ApproverFlow {
     bound: BoundPairingQrRequest,
     approving_device_id: String,
-    comparison_code: String,
+    /// The code sealed into the transfer: the comparison
+    /// code for a session this device's invite
+    /// registered, a fresh random code for a scanned QR
+    /// request. Kept across a retry so the code the
+    /// approver showed stays the code inside.
+    verification_code: String,
     token: String,
     encrypted_payload: Option<String>,
 }
@@ -2104,8 +2118,13 @@ fn verify_sync_payload(
 /// create echo must be this request, unclaimed and
 /// unexpired, as in the source; anything else is not
 /// the session we registered and is cancelled. The
-/// reply is the code to show (the QR payload) with the
-/// comparison code both devices display.
+/// reply is the code to show (the QR payload) with, for
+/// an invite recipient, the comparison code both
+/// devices display; a receiver showing its own code
+/// displays no comparison code (the source's
+/// `receiveComparisonCode` stays null there), because
+/// its confirm stage shows the random code inside the
+/// sealed transfer instead.
 fn register_recipient<T: PairingTransport>(
     state: &PairingFlowState,
     recipient: PairingRecipient<PairingPrivateKey>,
@@ -2148,7 +2167,7 @@ fn register_recipient<T: PairingTransport>(
     Ok(serde_json::json!({
         "state": "created",
         "code": qr_code,
-        "comparisonCode": comparison_code,
+        "comparisonCode": if receiver_qr { None } else { Some(comparison_code) },
     }))
 }
 
@@ -2351,8 +2370,10 @@ fn pairing_action_with<T: PairingTransport>(
             // it names this device's sync server, claim the
             // session with the account token, bind the
             // request to the claimed account, seal the
-            // privacy transfer under the comparison code,
-            // and approve. Every input is validated before
+            // privacy transfer under the verification code
+            // (comparison for an invite session, fresh
+            // random for a scanned code), and approve.
+            // Every input is validated before
             // the active flow is touched or anything is sent,
             // so a refused approval destroys nothing.
             let request = code
@@ -2404,6 +2425,20 @@ fn pairing_action_with<T: PairingTransport>(
             )
             .ok_or_else(|| "The pairing approval could not be prepared.".to_owned())?;
 
+            // The code sealed into the transfer, as in the
+            // source: the comparison code only when this
+            // device's invite registered the session (both
+            // devices already showed it), otherwise a fresh
+            // random code, because the comparison code is
+            // derivable from the scanned QR payload itself
+            // and whoever saw it could predict the receiver
+            // confirm stage. Drawn before the flow is
+            // touched, so an entropy failure refuses
+            // without destroying a waiting session; a retry
+            // keeps the code its kept claim already chose.
+            let random_code = random_pairing_verification_code(&mut OsEntropy)
+                .ok_or_else(|| "The pairing approval could not be prepared.".to_owned())?;
+
             // A retry of the same code after a failed seal
             // or approve reuses the kept claim, as in the
             // source: the session is already claimed, so
@@ -2411,7 +2446,7 @@ fn pairing_action_with<T: PairingTransport>(
             // device would wait on a session nobody can
             // approve. Anything else replaces the old flow.
             let replaced = state.begin()?;
-            let mut approval = match replaced {
+            let (mut approval, via_invite) = match replaced {
                 Some(PairingFlow::Approver(flow))
                     if flow.bound.request == request
                         && flow.approving_device_id == approving_device_id
@@ -2420,14 +2455,19 @@ fn pairing_action_with<T: PairingTransport>(
                             .filter(|id| !id.is_empty())
                             .is_none_or(|id| id == flow.bound.account_id) =>
                 {
-                    Some(flow)
+                    (Some(flow), false)
                 }
                 other => {
                     // Approving the session this device's own
                     // invite registered keeps that session;
                     // any other replaced flow is cancelled.
+                    let via_invite = matches!(
+                        &other,
+                        Some(PairingFlow::Inviter { invite, .. })
+                            if invite.session_id == request.session_id
+                    );
                     cancel_replaced(other, Some(&request.session_id), &mut make_transport);
-                    None
+                    (None, via_invite)
                 }
             };
             let approved = (|| {
@@ -2467,7 +2507,11 @@ fn pairing_action_with<T: PairingTransport>(
                     approval = Some(Box::new(ApproverFlow {
                         bound,
                         approving_device_id: approving_device_id.to_owned(),
-                        comparison_code: comparison_code.clone(),
+                        verification_code: if via_invite {
+                            comparison_code.clone()
+                        } else {
+                            random_code.clone()
+                        },
                         token: std::mem::take(&mut claim.jwt),
                         encrypted_payload: None,
                     }));
@@ -2483,7 +2527,7 @@ fn pairing_action_with<T: PairingTransport>(
                         key: privacy_key.to_owned(),
                         salt: privacy_salt.to_owned(),
                         version: PRIVACY_FORMAT_VERSION,
-                        verification_code: flow.comparison_code.clone(),
+                        verification_code: flow.verification_code.clone(),
                     };
                     let sealed = encrypt_pairing_key(
                         &mut ShellHpke,
@@ -2504,19 +2548,20 @@ fn pairing_action_with<T: PairingTransport>(
                 let encrypted_payload = flow.encrypted_payload.as_deref().expect("sealed above");
                 client
                     .approve_session(&request.session_id, approving_device_id, encrypted_payload)
-                    .map_err(exchange_error)
+                    .map_err(exchange_error)?;
+                Ok(flow.verification_code.clone())
             })();
             // Success clears the claim; a failure after the
             // claim keeps it so the same code can retry
             // without claiming again.
             state.finish(match approved {
-                Ok(()) => None,
+                Ok(_) => None,
                 Err(_) => approval.map(PairingFlow::Approver),
             });
-            approved?;
+            let verification_code = approved?;
             Ok(serde_json::json!({
                 "state": "approved",
-                "comparisonCode": comparison_code,
+                "comparisonCode": verification_code,
             }))
         }
         _ => Err("unknown pairing action".to_owned()),
@@ -2609,11 +2654,17 @@ fn pairing_status_at<T: PairingTransport>(
             &consumed.encrypted_payload,
         )
         .map_err(|_| "The pairing response could not be verified.".to_owned())?;
-        // The code inside the transfer is the comparison
-        // code both devices showed; a mismatch means the
-        // approval was not for the request this device
-        // displayed, as in the source.
-        if transfer.verification_code != flow.comparison_code {
+        // An invite recipient already showed the
+        // comparison code, so the code inside the
+        // transfer must be that code; a mismatch means
+        // the approval was not for the request this
+        // device displayed, as in the source. A receiver
+        // showing its own code showed no comparison
+        // code: the transfer carries the approver's
+        // fresh random code, and the user confirms it
+        // against the approving device at the verify
+        // stage instead.
+        if !flow.receiver_qr && transfer.verification_code != flow.comparison_code {
             return Err("The pairing request changed on the sync server.".to_owned());
         }
         // The source's `verifyPrivacyKey`, before anything
@@ -5083,18 +5134,18 @@ mod tests {
     }
 
     /// Queues an approved receiver session whose sealed
-    /// transfer carries `comparison`, plus the
+    /// transfer carries `verification`, plus the
     /// `verifyPrivacyKey` collection that opens under it.
     fn queue_approved_receiver(
         fake: &FlowTransport,
         created: &serde_json::Value,
-        comparison: &str,
+        verification: &str,
     ) {
         let request =
             parse_pairing_qr_payload(created["code"].as_str().expect("code")).expect("qr");
         let bound = bind_pairing_request_to_account(request, ACCOUNT_ID.to_owned()).expect("bound");
         let mut privacy = transfer();
-        privacy.verification_code = comparison.to_owned();
+        privacy.verification_code = verification.to_owned();
         let payload = encrypt_pairing_key(
             &mut ShellHpke,
             &mut FixedEntropy(7),
@@ -5148,8 +5199,20 @@ mod tests {
 
         let created = register_receiver(&state, &fake);
         assert_eq!(created["state"], "created");
-        let comparison = created["comparisonCode"].as_str().expect("comparison");
-        assert_eq!(comparison.len(), 6);
+        // A receiver showing its own code displays no
+        // comparison code, as in the source; the code to
+        // confirm arrives inside the sealed transfer.
+        assert_eq!(created["comparisonCode"], serde_json::Value::Null);
+        let request =
+            parse_pairing_qr_payload(created["code"].as_str().expect("code")).expect("qr");
+        let comparison = pairing_comparison_code(&request).expect("comparison");
+        // The approver's fresh random code, deliberately
+        // not the code derivable from the QR payload.
+        let verification = if comparison == "042731" {
+            "042732"
+        } else {
+            "042731"
+        };
         // Confirming before approval refuses and keeps
         // the waiting session.
         assert!(flow_action(
@@ -5181,11 +5244,11 @@ mod tests {
         // key verifies, but pairing does not complete
         // until the user confirms the code; the verify
         // reply carries no transfer secret.
-        queue_approved_receiver(&fake, &created, comparison);
+        queue_approved_receiver(&fake, &created, verification);
         let verify = flow_status(&state, &fake).expect("verify");
         assert_eq!(verify["state"], "verify");
         assert_eq!(verify["origin"], ORIGIN);
-        assert_eq!(verify["comparisonCode"], comparison);
+        assert_eq!(verify["comparisonCode"], verification);
         assert!(verify.get("transfer").is_none());
         // A confirm for another origin refuses and keeps
         // the held transfer.
@@ -5210,7 +5273,7 @@ mod tests {
         )
         .expect("paired");
         assert_eq!(paired["state"], "paired");
-        assert_eq!(paired["transfer"]["verificationCode"], comparison);
+        assert_eq!(paired["transfer"]["verificationCode"], verification);
         assert_eq!(paired["transfer"]["key"], transfer().key);
         assert!(flow_status(&state, &fake).is_err());
     }
@@ -5245,8 +5308,7 @@ mod tests {
         let state = PairingFlowState::default();
         let fake = FlowTransport::default();
         let created = register_receiver(&state, &fake);
-        let comparison = created["comparisonCode"].as_str().expect("comparison");
-        queue_approved_receiver(&fake, &created, comparison);
+        queue_approved_receiver(&fake, &created, "042731");
         assert_eq!(
             flow_status(&state, &fake).expect("verify")["state"],
             "verify"
@@ -5433,11 +5495,14 @@ mod tests {
             approver_inputs(),
         )
         .expect("approved");
-        let comparison = pairing_comparison_code(&vector_request().request).expect("comparison");
-        assert_eq!(
-            approved,
-            serde_json::json!({"state": "approved", "comparisonCode": comparison})
-        );
+        // A scanned code seals a fresh random verification
+        // code, not the comparison code derivable from
+        // the QR payload; the reply shows that same code
+        // for the user to compare with the receiver.
+        assert_eq!(approved["state"], "approved");
+        let verification = approved["comparisonCode"].as_str().expect("verification");
+        assert_eq!(verification.len(), 6);
+        assert!(verification.bytes().all(|byte| byte.is_ascii_digit()));
         let sent = fake.sent();
         assert_eq!(sent.len(), 2);
         // Claim first, with the account token; approve
@@ -5494,7 +5559,7 @@ mod tests {
         }
         // The sealed payload opens under the recipient key
         // to the transfer with the claim's fresh token and
-        // the comparison code inside.
+        // the shown verification code inside.
         let mut hpke = ShellHpke;
         let (_, recipient_key) = hpke
             .generate_recipient_key_pair(&mut VectorEntropy)
@@ -5511,7 +5576,7 @@ mod tests {
         assert_eq!(opened.token, "fresh.pairing.token");
         assert_eq!(opened.key, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
         assert_eq!(opened.salt, "AAECAwQFBgcICQoLDA0ODw==");
-        assert_eq!(opened.verification_code, comparison);
+        assert_eq!(opened.verification_code, verification);
         // Approver inputs stay out of Debug.
         assert!(!format!("{:?}", approver_inputs()).contains("header.payload"));
     }

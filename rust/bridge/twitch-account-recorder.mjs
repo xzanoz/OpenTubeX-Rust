@@ -74,7 +74,10 @@
 //   fail, exception, or false veto or scrub the same way, as
 //   do a short reversed label (yek, nip), a compound with one
 //   half reversed (nekotAccess, hasDeliaf), and a spaced
-//   leet or reversed spelling (t 0 k 3 n, d e l i a f).
+//   leet or reversed spelling (t 0 k 3 n, d e l i a f), and
+//   a ROT13 spelling whole, spaced, separator-joined, or as
+//   one half of a compound (gbxra, g b x r a, accessGbxra,
+//   chatSnvyrq, result: 'snvyrq').
 // - Input is bounded: the CLI reads the snapshot as a stream and
 //   refuses it over 2 MiB (a growing file or a device such as
 //   /dev/zero cannot slip past a size check), a section over
@@ -237,11 +240,12 @@ const collapseLabels = (value) => value
 // marks go, then NFC recomposes what is left, Hangul
 // included): a combining or precomposed spelling of a label
 // or failure (tóken, f\u0301ailed) compares as the plain one.
-// A leetspeak or reversed spelling names the same label or
-// failure as its plain form: t0k3n, p@ssw0rd, and nekot are
-// the token and password labels, f41led and deliaf the
-// failure. Fold a word only when the folded form is a known
-// label, claim, or failure word (or carries one inside a
+// A leetspeak, reversed, or ROT13 spelling names the same
+// label or failure as its plain form: t0k3n, p@ssw0rd,
+// nekot, and gbxra are the token and password labels,
+// f41led, deliaf, and snvyrq the failure. Fold a word only
+// when the folded form is a known label, claim, or failure
+// word (or carries one inside a
 // compound), so ordinary numbers and titles (2024, h264,
 // error404, Top 10) keep their spelling.
 const LEET_WORDS = new Set(('token secret password passphrase passcode passwd ' +
@@ -266,6 +270,8 @@ const LEET_COMPOUND = new RegExp([...LEET_WORDS]
   .filter((word) => word.length >= 5).join('|'))
 const LEET = { 0: 'o', 1: 'il', 3: 'e', 4: 'a', 5: 's', 6: 'g', 7: 't',
   8: 'b', 9: 'g', '@': 'a', $: 's', '!': 'i', '+': 't', '€': 'e' }
+const rot13 = (word) => word.replace(/[a-z]/g, (ch) =>
+  String.fromCharCode((ch.charCodeAt(0) - 84) % 26 + 97))
 const leetForms = (word) => {
   let forms = ['']
   for (const ch of word) {
@@ -288,16 +294,20 @@ const foldWord = (lower, exactOnly) => {
   if (lower.length >= 3) {
     const reversed = [...lower].reverse().join('')
     candidates.push(reversed, ...leetForms(reversed))
+    // ROT13 (gbxra, snvyrq) likewise; three letters minimum
+    // for the same reason ko stays unfolded (bx is not ok).
+    candidates.push(rot13(lower))
   }
   // The whole word first: drowssap is password backwards,
   // not a compound ending in a reversed pass.
   const exact = candidates.find((candidate) =>
     LEET_WORDS.has(candidate))
   if (exact) return exact
-  // A compound with one half reversed (nekotAccess,
-  // accessNekot, hasDeliaf, yekValue) names the same label
-  // or claim as its plain compound. Fold only when the
-  // reversed half is exactly a known word, so author,
+  // A compound with one half reversed or ROT13 (nekotAccess,
+  // accessNekot, hasDeliaf, yekValue, accessGbxra, xrlValue)
+  // names the same label or claim as its plain compound.
+  // Fold only when the transformed half is exactly a known
+  // word, so author,
   // seedling, and nipple keep their spelling; a short label
   // keeps its camel boundary (yekValue folds to keyValue,
   // not keyvalue) only before a field word.
@@ -307,7 +317,9 @@ const foldWord = (lower, exactOnly) => {
         [[...lower.slice(0, i)].reverse().join(''),
           lower.slice(i), true],
         [[...lower.slice(i)].reverse().join(''),
-          lower.slice(0, i), false]
+          lower.slice(0, i), false],
+        [rot13(lower.slice(0, i)), lower.slice(i), true],
+        [rot13(lower.slice(i)), lower.slice(0, i), false]
       ]
       for (const [knownSide, rest, knownFirst] of sides) {
         if (knownSide.length < 3) continue

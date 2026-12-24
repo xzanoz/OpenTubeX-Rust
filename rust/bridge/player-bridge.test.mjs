@@ -4621,10 +4621,29 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   video.currentTime = state.currentTime
   setTimeout(() => { state.currentTime += 0.04; video.currentTime += 0.04 }, 10)
   const hidden = await gate({ sampleMs: 40 })
-  assert.equal(byId(hidden)['player-live'].status, 'pass')
+  assert.equal(byId(hidden)['player-live'].status, 'warn')
+  assert.equal(byId(hidden)['player-live'].detail.classification,
+    'page-hidden-during-sample')
   assert.equal(hidden.verdict, 'ready-for-manual-check')
   assert.equal(hidden.passed, false)
-  doc.visibilityState = 'visible'
+  // Hidden for the sample window but visible again at the final
+  // moment is the same unobserved playback: visibility judged
+  // only at verdict time let it earn the live verdict.
+  video.currentTime = state.currentTime
+  setTimeout(() => {
+    state.currentTime += 0.04
+    video.currentTime += 0.04
+    doc.visibilityState = 'visible'
+  }, 10)
+  const hiddenThenVisible = await gate({ sampleMs: 40 })
+  assert.equal(byId(hiddenThenVisible)['player-live'].status, 'warn')
+  assert.equal(byId(hiddenThenVisible)['player-live'].detail.classification,
+    'page-hidden-during-sample')
+  assert.equal(
+    byId(hiddenThenVisible)['player-live'].detail.sample.visibleAtSampleEnds,
+    false)
+  assert.equal(hiddenThenVisible.verdict, 'ready-for-manual-check')
+  assert.equal(hiddenThenVisible.passed, false)
 
   // A seek in progress moves currentTime to its target without
   // playing through the sample window: a playback-shaped delta

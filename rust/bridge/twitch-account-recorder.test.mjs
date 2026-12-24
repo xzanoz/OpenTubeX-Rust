@@ -1727,3 +1727,72 @@ test('leetspeak and reversed labels scrub; leet claims veto', () => {
   })
   assert.equal(recordTwitchAccountEvidence(neighbours).passed, true)
 })
+
+test('ROT13 labels scrub; ROT13 claims veto', () => {
+  // A ROT13 spelling names the same credential as its plain
+  // form, as a secret key and in a neutral field: whole,
+  // short, spaced, separator-joined, and as one half of a
+  // compound.
+  for (const extra of [
+    { gbxra: 'planted-secret-9' },
+    { cnffjbeq: 'planted-secret-9' },
+    { xrl: 'planted-secret-9' },
+    { cva: 'planted-secret-9' },
+    { 'ncv-xrl': 'planted-secret-9' },
+    { 'g-b-x-r-a': 'planted-secret-9' },
+    { accessGbxra: 'planted-secret-9' },
+    { npprffToken: 'planted-secret-9' },
+    { xrlValue: 'planted-secret-9' },
+    { note: 'gbxra=planted-secret-9' },
+    { note: 'frperg=planted-secret-9' },
+    { note: 'ornere planted-secret-9' },
+    { note: 'g b x r a = planted-secret-9' },
+    { note: 'accessGbxra=planted-secret-9' }
+  ]) {
+    const snapshot = complete({ live: true, ...extra })
+    snapshot.chat.messages = [{ id: 'planted-secret-9' }]
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual([report.passed, report.sections.chat.ids],
+      [false, []], JSON.stringify(extra))
+    assert.ok(!JSON.stringify(report).includes('planted-secret-9'),
+      JSON.stringify(extra))
+  }
+  // The same spelling on a failure claim vetoes beside clean
+  // sections, as a field name, a compound half, a spaced
+  // name, and a claim value.
+  for (const extra of [
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      reebe: 'boom' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      snvyrq: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      chatSnvyrq: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      unfSnvyrq: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      's n v y r q': true } },
+    { chat: { fgnghf: 'snvyrq', messages: [{ id: 'msg-1' }] } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: 'snyfr' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'snvy' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      kind: 'svkgher' } }
+  ]) {
+    assert.equal(
+      recordTwitchAccountEvidence(complete({ live: true, ...extra }))
+        .passed,
+      false, JSON.stringify(extra))
+  }
+  // Ordinary words whose ROT13 is no known label or claim
+  // keep their spelling: the clean snapshot still passes,
+  // even with the kept value posing as the chat id.
+  const neighbours = complete({
+    live: true,
+    note: 'bar one fur gel author=keepme keyboard=keepme ' +
+      'generated=keepme sign-in channel-points',
+    authorship: 'keepme',
+    chat: { status: 'sent', messages: [{ id: 'keepme' }] }
+  })
+  assert.equal(recordTwitchAccountEvidence(neighbours).passed, true)
+})

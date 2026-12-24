@@ -19,7 +19,9 @@
 //!   the POST target must pass [`validate_sabr_url`] (https
 //!   `*.googlevideo.com`), and an unanswered/502 node switches once
 //!   to the backup node (`googleVideoFallback.js`
-//!   `fetchGoogleVideo`/`getGoogleVideoFallbackUrl`).
+//!   `fetchGoogleVideo`/`getGoogleVideoFallbackUrl`); the UMP host
+//!   then pins its session to that backup, as `unreachableHosts`
+//!   does there, instead of retrying the dead node per segment.
 //! - `src/renderer/helpers/player/sabrProtocol.js`: the 128 MiB
 //!   response budget, the UMP varint that prefixes `MEDIA`/`MEDIA_END`
 //!   payloads, and the `itag-lastModified-xtags` format-id string
@@ -1554,9 +1556,26 @@ pub fn post_segment(
     transport: &dyn BytesTransport,
     request: &SegmentRequest,
 ) -> Result<BytesResponse, Error> {
+    post_segment_reporting_backup(transport, request).0
+}
+
+/// [`post_segment`], also reporting whether the backup node was
+/// used: the assigned node failed to answer (or answered 502) and
+/// the POST went to the backup instead. The session owner pins
+/// itself to the backup on that report, as `unreachableHosts`
+/// does in the source, so later segment requests do not pay the
+/// dead node's timeout again on every segment. Reported even
+/// when the backup attempt itself fails, as the source marks the
+/// assigned node unreachable before fetching the backup.
+pub(crate) fn post_segment_reporting_backup(
+    transport: &dyn BytesTransport,
+    request: &SegmentRequest,
+) -> (Result<BytesResponse, Error>, bool) {
     // Validate before `url()` clones the query into pairs, and
     // budget the body before `encode()` copies it.
-    validate_sabr_url(&request.server_abr_url)?;
+    if let Err(error) = validate_sabr_url(&request.server_abr_url) {
+        return (Err(error), false);
+    }
     // The UMP host filters these on its way in; a hand-built
     // request must not wrap them onto the wire either (a negative
     // player time encodes as a near-2^64 varint, itag 0 names no
@@ -1585,13 +1604,17 @@ pub fn post_segment(
                 || range.end_segment_index < 0
         })
     {
-        return Err(Error::Protocol(
-            "SABR segment request fields are out of range".into(),
-        ));
+        return (
+            Err(Error::Protocol(
+                "SABR segment request fields are out of range".into(),
+            )),
+            false,
+        );
     }
     let url = request.url();
-    validate_sabr_url(&url)?;
-    request.check_request_budget()?;
+    if let Err(error) = validate_sabr_url(&url).and_then(|()| request.check_request_budget()) {
+        return (Err(error), false);
+    }
     let body = request.encode();
     let attempt = |target: &str| -> Result<BytesResponse, Error> {
         validate_sabr_url(target)?;
@@ -1602,16 +1625,16 @@ pub fn post_segment(
         Ok(response)
     };
     match attempt(&url) {
-        Ok(response) if response.status != 502 => Ok(response),
+        Ok(response) if response.status != 502 => (Ok(response), false),
         Ok(response) => match googlevideo_fallback_url(&url) {
-            Some(fallback) => attempt(&fallback),
-            None => Ok(response),
+            Some(fallback) => (attempt(&fallback), true),
+            None => (Ok(response), false),
         },
         Err(error @ (Error::Network(_) | Error::Timeout)) => match googlevideo_fallback_url(&url) {
-            Some(fallback) => attempt(&fallback),
-            None => Err(error),
+            Some(fallback) => (attempt(&fallback), true),
+            None => (Err(error), false),
         },
-        Err(error) => Err(error),
+        Err(error) => (Err(error), false),
     }
 }
 

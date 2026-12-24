@@ -513,10 +513,24 @@ fn preserved_retry(
     }
 }
 
+/// Longest the worker sleeps in one `recv_timeout` while an
+/// attestation or re-mint is armed. The delay is computed once
+/// from the wall clock but the wait itself runs on a monotonic
+/// clock, so a wall-clock jump forward, a long suspend, or a
+/// rollback before arming would otherwise stretch one sleep
+/// far past expiry (or the re-mint due moment), keeping the
+/// expired attestation, its window, and its session directory
+/// alive until the next job. Capping the sleep makes the
+/// worker re-read the wall clock at least this often and act
+/// within one cap of the real due moment; a wake that finds
+/// nothing due is `WakeAction::Wait` and sleeps again.
+const MAX_WAKE_DELAY_MS: i64 = 60_000;
+
 /// Delay until the worker must wake on its own: whichever comes
 /// first, the timer re-mint or releasing an expired attestation
 /// even if no other video needs a token (the source's expiry
-/// timer). `None` waits for the next job instead.
+/// timer), capped at [`MAX_WAKE_DELAY_MS`]. `None` waits for
+/// the next job instead.
 fn wake_delay_ms(
     attestation: Option<&Attestation>,
     remint: Option<&Remint>,
@@ -531,6 +545,7 @@ fn wake_delay_ms(
         (None, Some(remint)) => Some(remint),
         (None, None) => None,
     }
+    .map(|delay| delay.min(MAX_WAKE_DELAY_MS))
 }
 
 /// What a timer wake does, decided purely.
@@ -2681,6 +2696,35 @@ mod tests {
         assert_eq!(
             wake_delay_ms(Some(&attestation(None, 1_500)), Some(&late), 1_000),
             Some(500)
+        );
+        // One sleep is capped however far expiry or the re-mint
+        // sits: the wait runs on a monotonic clock, so a
+        // wall-clock jump or suspend during an uncapped sleep
+        // would keep the expired attestation (and its window)
+        // alive until the next job instead of releasing it at
+        // expiry. The capped wake re-reads the wall clock and
+        // waits again while nothing is due.
+        let hour = attestation(None, 3_600_000);
+        assert_eq!(wake_delay_ms(Some(&hour), None, 0), Some(MAX_WAKE_DELAY_MS));
+        let far = Remint {
+            due_at_ms: 3_600_000,
+            failures: 1,
+        };
+        assert_eq!(wake_delay_ms(None, Some(&far), 0), Some(MAX_WAKE_DELAY_MS));
+        // A rolled-back clock cannot stretch the sleep either:
+        // expiry a day past the (rolled-back) now still caps.
+        assert_eq!(
+            wake_delay_ms(Some(&hour), None, -86_400_000),
+            Some(MAX_WAKE_DELAY_MS)
+        );
+        // Inside the cap the exact delay stands.
+        assert_eq!(
+            wake_delay_ms(Some(&hour), None, 3_600_000 - MAX_WAKE_DELAY_MS),
+            Some(MAX_WAKE_DELAY_MS)
+        );
+        assert_eq!(
+            wake_delay_ms(Some(&hour), None, 3_600_000 - MAX_WAKE_DELAY_MS + 1),
+            Some(MAX_WAKE_DELAY_MS - 1)
         );
     }
 

@@ -78,10 +78,10 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::sabr::{
-    parse_ump_response_without_media_data, part_id, post_segment, read_ump_varint,
-    reload_payload_decodes, validate_sabr_url, write_ump_varint, BufferedRange, BytesTransport,
-    ClientInfo, Error, FormatId, NeighborSegment, SabrLiveHead, SabrSession, SegmentRequest,
-    WantedSegment,
+    googlevideo_fallback_url, parse_ump_response_without_media_data, part_id,
+    post_segment_reporting_backup, read_ump_varint, reload_payload_decodes, validate_sabr_url,
+    write_ump_varint, BufferedRange, BytesTransport, ClientInfo, Error, FormatId, NeighborSegment,
+    SabrLiveHead, SabrSession, SegmentRequest, WantedSegment,
 };
 
 /// Attempts per segment request, handshake retries included (the
@@ -909,7 +909,24 @@ impl UmpHost {
             // Allowlist, header allowlist, response cap, and the
             // backup-node switch live in `post_segment`, shared
             // with `fetch_segment`.
-            let response = post_segment(transport, &segment)?;
+            let (response, used_backup) = post_segment_reporting_backup(transport, &segment);
+            if used_backup {
+                // The assigned node did not answer: pin the
+                // session to the backup node the POST just used,
+                // as `unreachableHosts` does in the source, so
+                // the next attempt and every later segment skip
+                // the dead node's timeout instead of paying it
+                // per segment. Pinned before the answer is
+                // applied, so a redirect the answer carries
+                // still wins; `reset_session` or a new stream
+                // URL gives the assigned node another chance.
+                if let Some(session) = &mut self.session {
+                    if let Some(backup) = googlevideo_fallback_url(&session.url) {
+                        session.url = backup;
+                    }
+                }
+            }
+            let response = response?;
             if !response.ok() {
                 return Err(Error::Http {
                     status: response.status,
@@ -1328,11 +1345,15 @@ mod tests {
 
     impl QueueTransport {
         fn new(bodies: Vec<Vec<u8>>) -> Self {
+            Self::with_statuses(bodies.into_iter().map(|body| (200, body)).collect())
+        }
+
+        fn with_statuses(responses: Vec<(u16, Vec<u8>)>) -> Self {
             Self {
                 responses: RefCell::new(
-                    bodies
+                    responses
                         .into_iter()
-                        .map(|body| BytesResponse { status: 200, body })
+                        .map(|(status, body)| BytesResponse { status, body })
                         .collect(),
                 ),
                 seen: RefCell::new(Vec::new()),
@@ -1428,6 +1449,77 @@ mod tests {
         let mut request = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
         request.sequence_number = Some(-1);
         assert_eq!(request.wanted().sequence_number, None);
+    }
+
+    #[test]
+    fn dead_assigned_node_pins_the_session_to_the_backup() {
+        // `unreachableHosts` in the source: once the assigned node
+        // fails to answer and the backup serves the segment, later
+        // segment requests go straight to the backup instead of
+        // paying the dead node's timeout on every segment.
+        let mut request = bridge_request();
+        let url = "https://rr1---sn-abc.googlevideo.com/videoplayback?mn=sn-abc,sn-def&fvip=2";
+        request["url"] = json!(url);
+        request["sabrData"]["url"] = json!(url);
+        let segment = || segment_ump(248, 1_700_000_000_000, 1, false, b"media");
+        let hosts = |transport: &QueueTransport| {
+            transport
+                .seen
+                .borrow()
+                .iter()
+                .map(|(seen, _)| seen.split('/').nth(2).unwrap_or_default().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let transport = QueueTransport::with_statuses(vec![
+            (502, Vec::new()),
+            (200, segment()),
+            (200, segment()),
+        ]);
+        let mut ump_host = host();
+        assert_eq!(
+            ump_host.handle(&transport, &request).unwrap().signal,
+            UmpHostSignal::Segment
+        );
+        assert_eq!(
+            ump_host.handle(&transport, &request).unwrap().signal,
+            UmpHostSignal::Segment
+        );
+        assert_eq!(
+            hosts(&transport),
+            [
+                "rr1---sn-abc.googlevideo.com",
+                "rr2---sn-def.googlevideo.com",
+                "rr2---sn-def.googlevideo.com"
+            ]
+        );
+
+        // The pin stands even when the backup attempt itself
+        // fails, as the source marks the assigned node before
+        // fetching the backup: the retry does not re-POST the
+        // dead node first.
+        let transport = QueueTransport::with_statuses(vec![
+            (502, Vec::new()),
+            (502, Vec::new()),
+            (200, segment()),
+        ]);
+        let mut ump_host = host();
+        assert!(matches!(
+            ump_host.handle(&transport, &request),
+            Err(Error::Http { status: 502 })
+        ));
+        assert_eq!(
+            ump_host.handle(&transport, &request).unwrap().signal,
+            UmpHostSignal::Segment
+        );
+        assert_eq!(
+            hosts(&transport),
+            [
+                "rr1---sn-abc.googlevideo.com",
+                "rr2---sn-def.googlevideo.com",
+                "rr2---sn-def.googlevideo.com"
+            ]
+        );
     }
 
     #[test]

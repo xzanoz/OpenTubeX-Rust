@@ -129,15 +129,40 @@ jobs:
         DEVICE_FAMILY: ${{ matrix.device }}
       run: |
         python3 - <<'PY'
-        import json, os, subprocess
-        data = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devices', 'available', '--json']))
-        devices = [device for runtime, group in data['devices'].items() if '.iOS-' in runtime
-                   for device in group if device['name'].startswith(os.environ['DEVICE_FAMILY'])]
-        if not devices:
-            raise SystemExit('No matching iOS simulator installed')
-        device = devices[-1]
+        import json, os, re, subprocess
+        # Runner images also ship newer runtimes than the selected Xcode
+        # can run (see tvos.yml), and dict order is not version order, so
+        # taking the last iOS device could pick a runtime this Xcode
+        # cannot boot, or a different one after an image update. Pick
+        # the newest runtime at or below the selected SDK, by name and
+        # UDID within it, so the choice is the same on every run.
+        sdk = subprocess.check_output(['xcrun', '--sdk', 'iphonesimulator', '--show-sdk-version'], text=True).strip()
+        sdk_version = tuple(int(part) for part in sdk.split('.')[:2])
+        def devices():
+            data = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devices', 'available', '--json']))
+            found = []
+            for runtime, group in data['devices'].items():
+                match = re.search(r'\.iOS-(\d+)-(\d+)(?:-(\d+))?$', runtime)
+                if not match:
+                    continue
+                version = tuple(int(part) for part in match.groups() if part is not None)
+                if version[:2] > sdk_version:
+                    continue
+                found += [(version, device) for device in group
+                          if device['name'].startswith(os.environ['DEVICE_FAMILY'])]
+            return sorted(found, key=lambda item: (item[0], item[1]['name'], item[1]['udid']))
+        found = devices()
+        if not found:
+            raise SystemExit(f'No {os.environ["DEVICE_FAMILY"]} simulator at or below iOS SDK {sdk} installed')
+        version, device = found[-1]
         # bootstatus -b boots if needed and also waits for an ongoing boot.
         subprocess.run(['xcrun', 'simctl', 'bootstatus', device['udid'], '-b'], check=True, timeout=420)
+        # bootstatus exiting zero is not the claim the test step needs:
+        # the same UDID must still be listed, available, and Booted.
+        booted = [candidate for _, candidate in devices() if candidate['udid'] == device['udid']]
+        if len(booted) != 1 or booted[0].get('state') != 'Booted' or booted[0].get('isAvailable') is False:
+            raise SystemExit(f'Simulator {device["udid"]} is not Booted after bootstatus: {booted}')
+        print(f'Simulator: {device["name"]} iOS {".".join(map(str, version))} (SDK {sdk}), state Booted')
         with open(os.environ['GITHUB_ENV'], 'a') as output:
             output.write('SIMULATOR_ID=' + device['udid'] + '\n')
         PY

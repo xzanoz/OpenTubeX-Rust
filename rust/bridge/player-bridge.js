@@ -6207,6 +6207,7 @@ export async function browserGate(options = {}) {
       let state = first
       let sample = { sampleMs, sampled: false }
       if (sampleMs > 0) {
+        const firstVisibility = doc?.visibilityState ?? null
         await new Promise(resolve => setTimeout(resolve, sampleMs))
         state = player.getState()
         const delta = Number.isFinite(state.currentTime) &&
@@ -6283,6 +6284,13 @@ export async function browserGate(options = {}) {
           // however playback-shaped its size is.
           seeking: first.seeking === true || state.seeking === true ||
             videoFirstSeeking || video?.seeking === true,
+          // Visibility is judged at both sample ends, like seeking:
+          // the verdict-time check alone lets a page hidden for the
+          // whole window earn the live verdict by becoming visible
+          // again at the final moment, though nobody observed the
+          // playback it measured.
+          visibleAtSampleEnds: firstVisibility === 'visible' &&
+            doc?.visibilityState === 'visible',
           currentTimeDeltaSec: delta,
           expectedDeltaSec,
           advancing: delta != null &&
@@ -6335,7 +6343,8 @@ export async function browserGate(options = {}) {
       // paused === false on a frozen frame would otherwise read as
       // observed playback. Only a measured advance counts.
       liveObserved = playing && sample.sampled && sample.advancing &&
-        sample.seeking !== true && sample.element?.agrees === true
+        sample.seeking !== true && sample.visibleAtSampleEnds === true &&
+        sample.element?.agrees === true
       // External evidence for the tiered verdict below: the loaded
       // external source (kind/mimeType only, never the URL) and an
       // advancing position measured over the sample window. A
@@ -6362,6 +6371,9 @@ export async function browserGate(options = {}) {
               : playing && sample.sampled && sample.advancing &&
                   sample.seeking
                 ? 'seeking-not-playback'
+              : playing && sample.sampled && sample.advancing &&
+                  sample.visibleAtSampleEnds !== true
+                ? 'page-hidden-during-sample'
               : playing && sample.sampled && sample.advancing &&
                   sample.element?.advancing &&
                   sample.element?.rendered?.ok === false
