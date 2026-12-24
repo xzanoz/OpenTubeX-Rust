@@ -80,12 +80,14 @@ test('shell redactor strips token-shaped app output', () => {
     .replaceAll(`'"'"'`, `'`)
   const input = 'oauth:abc123 token=sekret "access_token": "sekret2" ' +
     'Authorization: Bearer abc.def ACCESS_TOKEN=sekret3 ' +
-    'password=hunter2 twitch chat error'
+    'password=hunter2 secret=sekret4 cookie=sekret5 session=sekret6 ' +
+    'device_code=ABCD-EFGH api_key=sekret7 twitch chat error'
   const run = spawnSync('sed', ['-E', pattern],
     { input, encoding: 'utf8' })
   assert.equal(run.status, 0, run.stderr)
   for (const secret of [
-    'abc123', 'sekret', 'sekret2', 'abc.def', 'sekret3', 'hunter2'
+    'abc123', 'sekret', 'sekret2', 'abc.def', 'sekret3', 'hunter2',
+    'sekret4', 'sekret5', 'sekret6', 'ABCD-EFGH', 'sekret7'
   ]) {
     assert.ok(!run.stdout.includes(secret), `${secret} survived redaction`)
   }
@@ -332,4 +334,13 @@ test('skeleton claims no success the state did not bracket', () => {
   const evidence = recordTwitchAccountEvidence(skeleton)
   assert.deepEqual([evidence.passed, evidence.verdict],
     [false, 'manual-pending'])
+
+  // Already following before the session is state, not the
+  // session's follow: the skeleton must not claim it.
+  const already = runSnippet()
+  Object.assign(already.scene, { follow: true, followPressed: true })
+  already.tick()
+  const alreadySkeleton = already.context.__twitchAccountDesktop
+    .finish().recorderSnapshot
+  assert.equal(alreadySkeleton.follow.status, 'already-following')
 })

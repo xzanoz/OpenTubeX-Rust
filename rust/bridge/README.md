@@ -572,7 +572,9 @@ runbook):
    --old <old build URL> --runs 5 --out gate-load.json`. Its JSON
    also always carries `"passed": false`: Node fetch (HTML +
    same-origin assets, wasm included) is not a phone browser, and
-   different origins are flagged in the output.
+   different origins are flagged in the output. Report URLs are
+   origin + pathname only, so a signed asset or token query never
+   lands in the gate evidence.
 
 ### Checklist (what each item proves, and what it does not)
 
@@ -1020,8 +1022,13 @@ the plan and touches no network. Behind a proxy Node must honor, run
 with `NODE_USE_ENV_PROXY=1` (Node 24+); the app relies on the
 browser/shell transport for that instead. Exit code 0 requires every
 request to answer HTTP 200 with no GraphQL errors and non-empty home
-lists; a found channel with zero VODs still passes, with the zero
-reported.
+lists, and the channel plan to have run and found its channel; a
+found channel with zero VODs still passes the fetch check, with the
+zero reported. The report is fetch-tier evidence either way:
+`tier: "fetch"` and `passed: false`, however clean the run.
+`checkChannelLoadMore` (exported for the offline test, not yet
+chained by the CLI) applies the same rule to one cursor page and
+verifies the page belongs to the requested login.
 
 Live result on the VM, 2026-12-24, anonymous, one run
 (`NODE_USE_ENV_PROXY=1`):
@@ -1069,15 +1076,17 @@ One run does, in order: build and verify the web dist
 otherwise a plain `cargo build --release` binary, which embeds the
 same dist but is not an installer bundle; the summary says which),
 generate a paste-ready `console.js` in the log directory, print the
-checklist, and launch the binary on a fresh anonymous profile (XDG
-data/config/cache under the log directory on Linux; on macOS and
-Windows use a throwaway OS user or clear the app data first, and say
-which). Do not sign in. Logs land in
+checklist, and launch the binary on a fresh anonymous profile under
+the log directory (`HOME`, XDG data/config/cache, `APPDATA`,
+`LOCALAPPDATA`, and the WebView2 user-data folder all point there,
+so no existing signed-in profile is reused on any desktop OS). Do
+not sign in. Logs land in
 `${TMPDIR:-/tmp}/opentubex-desktop-session-<timestamp>/` (or
 `--log-dir`): `build.log`, `app.log`, `signals.txt` (app-log lines
-matching cors/mint/sabr/attestation/botguard/error; empty proves
-nothing either way), and `summary.txt` with the repo HEAD, mode, and
-the still-manual verdict.
+matching cors/mint/sabr/attestation/po-token/botguard/external/
+twitch/platform/error; empty proves nothing either way), and
+`summary.txt` with the repo HEAD, mode, and the still-manual
+verdict.
 
 Human checklist, exactly as the script prints it:
 
@@ -1337,7 +1346,10 @@ ran (steps may have failed and say so); exit 2 means bad arguments.
 Cookie values and tokens are never printed, only cookie names and
 counts; the JSON verdict is `rumble.searchOk` / `browserCheck` /
 `channelOk` and `odysee.searchOk` / `resolveOk` / `channelPageOk`
-with their counts.
+with their counts. Fetch tier only: the report and its verdict
+carry `tier: "fetch"` and `passed: false` however clean the run,
+and an RPC error body is reported as a fixed `RPC error`, never
+echoed.
 
 Run anonymously on the VM on 2026-12-24 with Zan's approval for
 anonymous harnesses (defaults: query `lofi`, channel `@Odysee`).
@@ -1423,7 +1435,10 @@ node rust/bridge/external-platforms-harness.mjs [--json] [--dry-run]
 answered as the app expects; exit 1 means at least one did not,
 and the per-platform line says which step and status. Only host +
 path, HTTP status, and item counts are reported: no `client_id`,
-no Bilibili signature, no cookie or token values.
+no Bilibili signature, no cookie or token values. Fetch tier
+only: `passed` stays `false` however clean the run, items count
+only with a real identity (a non-empty string or positive number
+id), and an error payload vetoes `ok` even beside items.
 
 Run anonymously on the VM on 2026-12-24 with Zan's approval for
 anonymous harnesses (defaults: SoundCloud `marshmello`, Bilibili
@@ -1448,3 +1463,28 @@ run the same day used the PeerTube handle
 that is the account name, not the channel handle, and the instance
 search API names the channel `thelinuxexperiment_channel`. The
 default above is the corrected handle, and the table is the rerun.
+
+## External trending/home fetch check (`external-trending-live.mjs`, 2026-12-24)
+
+`external-trending-live.mjs` is the trending/home counterpart of
+the channel harnesses above: one anonymous first-page request per
+non-Twitch platform `external_home_requests` plans (SoundCloud,
+Odysee, Rumble, Dailymotion, Bilibili, media.ccc.de, PeerTube),
+sent the way the shell sends it, no account and no retries. The
+SoundCloud `client_id` scrape is the only extra traffic and the
+value is never printed; a Rumble Cloudflare challenge is recorded
+as a browser-check error, never worked around.
+
+```sh
+node rust/bridge/external-trending-live.mjs [--json] [--dry-run]
+  [--only soundcloud,peertube,rumble]
+node --test rust/bridge/external-trending-live.test.mjs  # offline
+```
+
+`--dry-run` touches no network. A live run exits 0 when every
+checked platform answered HTTP 200 with at least one identified
+item and no error payload; the exit code judges the fetch only.
+Every result and the report carry `tier: "fetch"` and
+`passed: false`: render and playback stay manual-pending, so no
+platform passes the external gate from this script. The last live
+run is recorded in the file header.

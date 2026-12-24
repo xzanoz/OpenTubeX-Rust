@@ -56,12 +56,19 @@ export function parseArgs(argv) {
 }
 
 // Items count only with the identity their parser keys on, and an
-// error payload vetoes ok even beside items.
+// error payload vetoes ok even beside items. An identity is a
+// non-empty string or a positive number; 0, false, and an object
+// in the id slot are schema drift, not an item.
+const isId = (value) =>
+  (typeof value === 'string' && value.trim() !== '') ||
+  (typeof value === 'number' && Number.isFinite(value) && value > 0);
 const countWith = (list, keys) =>
   Array.isArray(list)
-    ? list.filter((item) => keys.some((k) => item?.[k] != null && item[k] !== ''))
-        .length
+    ? list.filter((item) => keys.some((k) => isId(item?.[k]))).length
     : 0;
+// An errors field vetoes in any shape, not only as a list.
+const hasErrors = (json) =>
+  Array.isArray(json?.errors) ? json.errors.length > 0 : Boolean(json?.errors);
 
 // One anonymous GET. Returns { status, json } or throws with a
 // message that carries no URL query (signatures stay unprinted).
@@ -144,18 +151,18 @@ async function soundcloud(permalink) {
   // A track or playlist permalink resolves too; only a user may
   // drive the /users/<id>/tracks page, or its id could name an
   // unrelated user whose tracks would read as this permalink's.
-  if (resolved.status !== 200 || userId == null ||
-      resolved.json?.kind !== 'user' || resolved.json?.errors?.length) {
+  if (resolved.status !== 200 || !isId(userId) ||
+      resolved.json?.kind !== 'user' || hasErrors(resolved.json)) {
     return { ok: false, steps, items: 0, note: 'resolve gave no user' };
   }
   const tracksUrl =
-    `https://api-v2.soundcloud.com/users/${userId}/tracks` +
+    `https://api-v2.soundcloud.com/users/${encodeURIComponent(userId)}/tracks` +
     `?limit=${PAGE_SIZE}&linked_partitioning=1&client_id=${clientId}`;
   const tracks = await getJson(tracksUrl, 'tracks');
   steps.push({ request: pathOf(tracksUrl), status: tracks.status });
   const items = countWith(tracks.json?.collection, ['id']);
   return {
-    ok: tracks.status === 200 && items > 0 && !tracks.json?.errors?.length,
+    ok: tracks.status === 200 && items > 0 && !hasErrors(tracks.json),
     steps,
     items,
     note: `user id resolved, ${items} tracks on first page`,
@@ -206,8 +213,9 @@ async function bilibili(mid) {
     steps,
     items,
     note:
-      `space code ${space.json?.code}, ${items} uploads on first page, ` +
-      `live status code ${live.json?.code}`,
+      `space code ${typeof space.json?.code === 'number' ? space.json.code : 'unknown'}, ` +
+      `${items} uploads on first page, live status code ` +
+      `${typeof live.json?.code === 'number' ? live.json.code : 'unknown'}`,
   };
 }
 
@@ -236,13 +244,13 @@ async function dailymotion(user) {
   // same list the app would render, not the raw page.
   const items = Array.isArray(page.json?.list)
     ? page.json.list.filter(
-        (item) => item?.id != null && item.private !== true &&
+        (item) => isId(item?.id) && item.private !== true &&
           item.published !== false,
       ).length
     : 0;
   return {
     ok:
-      channel.status === 200 && channel.json?.id != null &&
+      channel.status === 200 && isId(channel.json?.id) &&
       !channel.json?.error && page.status === 200 && items > 0 &&
       !page.json?.error,
     steps,
@@ -271,14 +279,15 @@ async function peertube(id) {
   const items = countWith(page.json?.data, ['uuid', 'shortUUID', 'id']);
   return {
     ok:
-      channel.status === 200 && channel.json?.id != null &&
-      !channel.json?.detail && page.status === 200 && items > 0 &&
-      !page.json?.detail,
+      channel.status === 200 && isId(channel.json?.id) &&
+      !channel.json?.detail && !channel.json?.error &&
+      page.status === 200 && items > 0 &&
+      !page.json?.detail && !page.json?.error,
     steps,
     items,
     note:
-      channel.json?.id != null
-        ? `channel resolved, ${items} videos on first page (total ${page.json?.total})`
+      isId(channel.json?.id)
+        ? `channel resolved, ${items} videos on first page (total ${typeof page.json?.total === 'number' ? page.json.total : 'unknown'})`
         : 'channel not resolved',
   };
 }

@@ -3465,7 +3465,11 @@ pub fn cast_device_rows(states: &[CastProtocolState]) -> Vec<CastDeviceRow> {
                     protocol: state.protocol,
                     label: option.label.clone(),
                     value: option.value.clone(),
-                    disabled: option.disabled || protocol_disabled,
+                    // A starting session (`busy`) locks its own
+                    // rows too, so a second device cannot race the
+                    // first start; the active row stays clickable
+                    // while casting, which is how it stops.
+                    disabled: option.disabled || protocol_disabled || state.busy,
                     active: option.active,
                 })
         })
@@ -4121,60 +4125,250 @@ pub fn dlna_discovery_error_message(code: Option<&str>, message: &str) -> String
     }
 }
 
+/// What the picker can honestly show, in precedence order: the
+/// plain web has no shell to discover with, a running search beats
+/// a stale error, an error beats the empty list, and only then is
+/// "nothing listed yet" the whole story.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastPickerStatus {
+    Unavailable,
+    Loading,
+    Error,
+    Empty,
+    Ready,
+}
+
+pub fn cast_picker_status(
+    states: &[CastProtocolState],
+    error: &str,
+    shell_available: bool,
+) -> CastPickerStatus {
+    if !shell_available {
+        CastPickerStatus::Unavailable
+    } else if states.iter().any(|state| state.loading) {
+        CastPickerStatus::Loading
+    } else if !error.is_empty() {
+        CastPickerStatus::Error
+    } else if cast_device_rows(states).is_empty() {
+        CastPickerStatus::Empty
+    } else {
+        CastPickerStatus::Ready
+    }
+}
+
+/// Protocols a picker refresh may actually ask the shell about.
+/// The shell registers DLNA discovery only (`cast_discover`, with
+/// `cast_start`/`cast_stop` for the session); its Chromecast/FCast
+/// host (`PresentationHost::discover`/`start`) has no Tauri
+/// command yet, so refreshing those would only manufacture an
+/// error. They are named unavailable instead, until the shell
+/// registers a command for them.
+pub fn cast_picker_refresh_targets(states: &[CastProtocolState]) -> Vec<CastProtocol> {
+    cast_refresh_targets(states)
+        .into_iter()
+        .filter(|protocol| *protocol == CastProtocol::Dlna)
+        .collect()
+}
+
+/// Enabled protocols with no shell command behind them yet.
+pub fn cast_picker_unavailable_protocols(states: &[CastProtocolState]) -> Vec<CastProtocol> {
+    states
+        .iter()
+        .map(|state| state.protocol)
+        .filter(|protocol| *protocol != CastProtocol::Dlna)
+        .collect()
+}
+
+/// Decorative icon beside a labeled picker button, drawn as the
+/// inline stroke icons elsewhere in the web screens.
+pub fn cast_picker_icon_path(action: &str) -> Option<&'static str> {
+    match action {
+        "device" => Some("M2 3.5h12v8H2zM5.5 14h5M8 11.5V14"),
+        "refresh" | "retry" => Some("M13 8a5 5 0 1 1-1.5-3.5M13 2v3h-3"),
+        _ => None,
+    }
+}
+
 /// Cast device picker: every enabled protocol's rows in one list,
 /// a refresh choice, and the last error when the shell reports one.
 /// Choosing reports `(protocol id, value)`; discovery and the
-/// session itself are the shell's.
+/// session itself are the shell's. The plain web build says casting
+/// is unavailable up front instead of failing on click, a running
+/// search and a starting session say so, an error offers retry
+/// through the same refresh path, and an unsearched list is empty,
+/// never dressed up as "no devices found".
 #[component]
 pub fn CastMenu(
     #[prop(default = Vec::new())] states: Vec<CastProtocolState>,
     #[prop(default = String::new())] error: String,
     #[prop(optional)] on_choose: Option<Callback<(String, String)>>,
 ) -> impl IntoView {
+    // Same shell probe the download file actions use; its absence
+    // is the plain web build.
+    let status = cast_picker_status(&states, &error, download_shell_available());
     let rows = cast_device_rows(&states);
     let refreshing = states.iter().any(|state| state.loading);
-    let refresh_targets = cast_refresh_targets(&states);
+    let starting = states.iter().any(|state| state.busy);
+    let refresh_targets = cast_picker_refresh_targets(&states);
+    let unavailable = cast_picker_unavailable_protocols(&states);
+    let retry = status == CastPickerStatus::Error && !refresh_targets.is_empty();
+    let icon = |action: &'static str| {
+        cast_picker_icon_path(action).map(|path| {
+            view! {
+                <svg
+                    aria-hidden="true"
+                    focusable="false"
+                    width="16"
+                    height="16"
+                    viewBox="0 0 16 16"
+                >
+                    <path
+                        d=path
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.6"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                    />
+                </svg>
+            }
+        })
+    };
     view! {
         <section class="castMenu">
             <h3>{tr("Video.Player.Cast", "Cast")}</h3>
-            {(!error.is_empty()).then(|| view! { <p role="alert">{error}</p> })}
-            <ul>
-                {rows
-                    .into_iter()
-                    .map(|row| {
-                        let protocol = row.protocol.id().to_owned();
-                        let value = row.value.clone();
-                        view! {
-                            <li>
-                                <button
-                                    disabled=row.disabled || row.value.is_empty()
-                                        || on_choose.is_none()
-                                    aria-pressed=row.active
-                                    on:click=move |_| {
-                                        if let Some(on_choose) = on_choose {
-                                            on_choose.run((protocol.clone(), value.clone()));
-                                        }
-                                    }
-                                >
-                                    {row.label}
-                                </button>
-                            </li>
-                        }
-                    })
-                    .collect_view()}
-            </ul>
-            <button
-                disabled=refreshing || refresh_targets.is_empty() || on_choose.is_none()
-                on:click=move |_| {
-                    if let Some(on_choose) = on_choose {
-                        for protocol in &refresh_targets {
-                            on_choose.run((protocol.id().to_owned(), "refresh".to_owned()));
-                        }
-                    }
+            {if status == CastPickerStatus::Unavailable {
+                view! {
+                    <p role="status">
+                        {tr(
+                            "Video.Player.Cast Unavailable",
+                            "Casting is not available in the web build. \
+                             Use the desktop app to cast to a device on \
+                             your network.",
+                        )}
+                    </p>
                 }
-            >
-                {tr("Theme Discovery.Refresh", "Refresh")}
-            </button>
+                    .into_any()
+            } else {
+                view! {
+                    <div>
+                        {unavailable
+                            .into_iter()
+                            .map(|protocol| {
+                                view! {
+                                    <p role="status">
+                                        {tr_format(
+                                            "Video.Player.Cast Protocol Unavailable",
+                                            "{protocol} casting is not available \
+                                             in this shell yet.",
+                                            &[("protocol", protocol.name())],
+                                        )}
+                                    </p>
+                                }
+                            })
+                            .collect_view()}
+                        {(status == CastPickerStatus::Loading)
+                            .then(|| {
+                                view! {
+                                    <p role="status" aria-live="polite">
+                                        {tr(
+                                            "Video.Player.Cast Searching",
+                                            "Searching for devices…",
+                                        )}
+                                    </p>
+                                }
+                            })}
+                        {starting
+                            .then(|| {
+                                view! {
+                                    <p role="status" aria-live="polite">
+                                        {tr(
+                                            "Video.Player.Cast Starting",
+                                            "Starting cast…",
+                                        )}
+                                    </p>
+                                }
+                            })}
+                        {(!error.is_empty())
+                            .then(|| view! { <p role="alert">{error}</p> })}
+                        {(status == CastPickerStatus::Empty
+                            && !refresh_targets.is_empty())
+                        .then(|| {
+                            view! {
+                                <p role="status">
+                                    {tr(
+                                        "Video.Player.Cast Empty",
+                                        "No devices listed yet. Refresh to \
+                                         search your network.",
+                                    )}
+                                </p>
+                            }
+                        })}
+                        <ul>
+                            {rows
+                                .into_iter()
+                                .map(|row| {
+                                    let protocol = row.protocol.id().to_owned();
+                                    let value = row.value.clone();
+                                    view! {
+                                        <li>
+                                            <button
+                                                disabled=row.disabled
+                                                    || row.value.is_empty()
+                                                    || on_choose.is_none()
+                                                aria-pressed=row.active
+                                                on:click=move |_| {
+                                                    if let Some(on_choose) = on_choose {
+                                                        on_choose.run((
+                                                            protocol.clone(),
+                                                            value.clone(),
+                                                        ));
+                                                    }
+                                                }
+                                            >
+                                                {icon("device")}
+                                                {row.label}
+                                                {row.active.then(|| {
+                                                    view! {
+                                                        <span>
+                                                            {tr(
+                                                                "Video.Player.DLNA.Stop",
+                                                                "Stop casting",
+                                                            )}
+                                                        </span>
+                                                    }
+                                                })}
+                                            </button>
+                                        </li>
+                                    }
+                                })
+                                .collect_view()}
+                        </ul>
+                        <button
+                            disabled=refreshing || refresh_targets.is_empty()
+                                || on_choose.is_none()
+                            on:click=move |_| {
+                                if let Some(on_choose) = on_choose {
+                                    for protocol in &refresh_targets {
+                                        on_choose.run((
+                                            protocol.id().to_owned(),
+                                            "refresh".to_owned(),
+                                        ));
+                                    }
+                                }
+                            }
+                        >
+                            {icon(if retry { "retry" } else { "refresh" })}
+                            {if retry {
+                                tr("Global.Retry", "Retry")
+                            } else {
+                                tr("Theme Discovery.Refresh", "Refresh")
+                            }}
+                        </button>
+                    </div>
+                }
+                    .into_any()
+            }}
         </section>
     }
 }
@@ -8433,6 +8627,65 @@ mod tests {
             "Buffering on TV…"
         );
         assert_eq!(cast_progress_label(None, true, false, "TV"), "");
+    }
+
+    #[test]
+    fn cast_picker_status_and_targets_are_honest() {
+        let state = |protocol, loading, busy, options| CastProtocolState {
+            protocol,
+            busy,
+            casting: false,
+            loading,
+            options,
+        };
+        let device = vec![CastOption {
+            label: "TV".to_owned(),
+            value: "tv1".to_owned(),
+            ..Default::default()
+        }];
+        let idle = vec![
+            state(CastProtocol::Google, false, false, Vec::new()),
+            state(CastProtocol::Fcast, false, false, Vec::new()),
+            state(CastProtocol::Dlna, false, false, Vec::new()),
+        ];
+        // Plain web wins over everything; then loading, error,
+        // empty, and only a listed device is ready.
+        assert_eq!(
+            cast_picker_status(&idle, "boom", false),
+            CastPickerStatus::Unavailable
+        );
+        assert_eq!(cast_picker_status(&idle, "", true), CastPickerStatus::Empty);
+        assert_eq!(
+            cast_picker_status(&idle, "boom", true),
+            CastPickerStatus::Error
+        );
+        let searching = vec![state(CastProtocol::Dlna, true, false, Vec::new())];
+        assert_eq!(
+            cast_picker_status(&searching, "stale", true),
+            CastPickerStatus::Loading
+        );
+        let listed = vec![state(CastProtocol::Dlna, false, false, device.clone())];
+        assert_eq!(
+            cast_picker_status(&listed, "", true),
+            CastPickerStatus::Ready
+        );
+        // Only DLNA has a shell discovery command; Google Cast and
+        // FCast are named unavailable, never refreshed into an
+        // error, and a Google-only picker refreshes nothing.
+        assert_eq!(cast_picker_refresh_targets(&idle), [CastProtocol::Dlna]);
+        assert_eq!(
+            cast_picker_unavailable_protocols(&idle),
+            [CastProtocol::Google, CastProtocol::Fcast]
+        );
+        assert!(cast_picker_refresh_targets(&idle[..1]).is_empty());
+        // A starting session locks its own device rows.
+        let starting = vec![state(CastProtocol::Dlna, false, true, device)];
+        assert!(cast_device_rows(&starting)[0].disabled);
+        // Every labeled picker button has an icon.
+        for action in ["device", "refresh", "retry"] {
+            assert!(cast_picker_icon_path(action).is_some(), "{action}");
+        }
+        assert_eq!(cast_picker_icon_path("stop"), None);
     }
 
     #[test]

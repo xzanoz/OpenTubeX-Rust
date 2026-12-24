@@ -69,7 +69,12 @@
 //! (the source's `queueGuardian`), so attestations never overlap
 //! and the one session is reused until expiry, proxy change, or
 //! discard. The queue is bounded; a full queue is an error, not
-//! unbounded waiting.
+//! unbounded waiting, and a command's wait for the worker is
+//! bounded too, so a worker stuck in a synchronous webview call
+//! fails its caller instead of hanging it forever. The worker
+//! clears any stale mint session on startup, so a data
+//! directory a crashed previous process left behind does not
+//! sit in the cache until the next mint.
 //!
 //! Honest limits, not hidden: the scanned bgutils-js 4.0.3 build
 //! is vendored at `rust/bridge/vendor/bgutils-js-4.0.3/` (origin
@@ -186,6 +191,32 @@ const MAX_GENERATE_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 /// token is a few hundred characters; a slot carrying more is
 /// not a token and must not cross IPC to the renderer.
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
+/// Cap on one raw result-slot reply, checked before parsing.
+/// The slot is written by code running in the mint window
+/// (BotGuard's interpreter included), so its size is not
+/// trusted: a legitimate reply is a token under
+/// [`MAX_TOKEN_BYTES`] (six bytes per character once JSON
+/// escaping is counted twice over) plus a short message, and
+/// anything past this is refused instead of parsed into memory
+/// on every poll.
+const MAX_RESULT_SLOT_BYTES: usize = 256 * 1024;
+/// Longest proxy URL accepted. A proxy URL is scheme, host,
+/// port, and maybe credentials; anything longer is not one and
+/// must not be parsed, stored, or compared as the attestation's
+/// proxy identity.
+const MAX_PROXY_URL_BYTES: usize = 2 * 1024;
+/// Longest a command waits for the worker's reply. Every stage
+/// a job can legitimately spend time in is bounded (bridge
+/// load, the generation timeout, at most three attested
+/// attempts over at most two mint pages, a bounded queue), and
+/// even a full queue of worst-case generates answers well
+/// inside this; the bound exists for a worker stuck in a
+/// synchronous webview or filesystem call, which no poll
+/// deadline can interrupt, so the caller fails instead of
+/// waiting (and holding a blocking thread) forever. The job
+/// itself is not cancelled: if the worker recovers, its result
+/// is dropped with the reply channel.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// How long a fresh minting window gets to load the bridge
 /// initialization script before the mint script is evaluated.
 /// Evaluating first would throw on the missing `__poBridge`
@@ -211,7 +242,10 @@ impl PoTokenState {
     }
 
     fn enqueue(&self, app: &tauri::AppHandle, job: Job) -> Result<(), String> {
-        let mut queue = self.queue.lock().map_err(|e| e.to_string())?;
+        let mut queue = self
+            .queue
+            .lock()
+            .map_err(|_| "PO token queue is unavailable".to_string())?;
         if queue.is_none() {
             let (sender, receiver) = std::sync::mpsc::sync_channel(QUEUE_CAPACITY);
             let app = app.clone();
@@ -220,13 +254,6 @@ impl PoTokenState {
             *queue = Some(sender);
         }
         try_enqueue(queue.as_ref().expect("just spawned"), job)
-    }
-
-    fn has_worker(&self) -> bool {
-        self.queue
-            .lock()
-            .map(|queue| queue.is_some())
-            .unwrap_or(false)
     }
 }
 
@@ -578,17 +605,26 @@ const MAX_ERROR_CHARS: usize = 300;
 /// appends the cause's message, and a dynamic-import or fetch
 /// failure there can carry the module or interpreter URL
 /// (which can ride session parameters), so URL-shaped words
-/// are dropped, whitespace and control characters collapse to
-/// single spaces (no forged log lines), and the result is
-/// capped. The token is never in an error to begin with; this
-/// keeps it that way for everything else.
+/// are dropped, as is any word long enough to be a token or
+/// session value rather than error prose (the slot is written
+/// by code in the mint window, so a bare token there must not
+/// reach the caller or the log either), whitespace and control
+/// characters collapse to single spaces (no forged log lines),
+/// and the result is capped. The token is never in an error to
+/// begin with; this keeps it that way for everything else.
 fn sanitize_mint_error(message: &str) -> String {
     let mut sanitized = String::new();
     for word in message.split_whitespace() {
         if !sanitized.is_empty() {
             sanitized.push(' ');
         }
-        sanitized.push_str(if word.contains("://") { "<url>" } else { word });
+        sanitized.push_str(if word.contains("://") {
+            "<url>"
+        } else if word.len() > 64 {
+            "<redacted>"
+        } else {
+            word
+        });
     }
     if sanitized.chars().count() > MAX_ERROR_CHARS {
         sanitized = sanitized.chars().take(MAX_ERROR_CHARS).collect();
@@ -662,6 +698,7 @@ pub(crate) fn proxy_url_supported() -> bool {
                 .args(["-n", "kern.osproductversion"])
                 .output()
                 .ok()
+                .filter(|output| output.status.success())
                 .and_then(|output| String::from_utf8(output.stdout).ok())
                 .and_then(|version| parse_macos_major(&version));
             macos_proxy_supported_for(cfg!(feature = "macos-proxy"), major)
@@ -763,6 +800,9 @@ fn validate_proxy(proxy_url: Option<String>) -> Result<Option<String>, String> {
     let Some(proxy_url) = proxy_url.filter(|url| !url.trim().is_empty()) else {
         return Ok(None);
     };
+    if proxy_url.len() > MAX_PROXY_URL_BYTES {
+        return Err("invalid PO token proxy URL".to_string());
+    }
     let parsed = tauri::Url::parse(proxy_url.trim())
         .map_err(|_| "invalid PO token proxy URL".to_string())?;
     if !matches!(parsed.scheme(), "http" | "socks5") {
@@ -965,6 +1005,12 @@ fn validate_bgutils_urls(urls: &Value) -> Result<Value, String> {
     if !urls.is_object() && !urls.is_null() {
         return Err("bgutilsUrls must be an object".to_string());
     }
+    // Extra keys are dropped below, but an object carrying
+    // unbounded extras is not a module map; the generate
+    // payload cap does not count this value, so bound it here.
+    if urls.as_object().is_some_and(|object| object.len() > 16) {
+        return Err("bgutilsUrls must be an object".to_string());
+    }
     let mut validated = serde_json::Map::new();
     for key in BGUTILS_KEYS {
         let url = match urls.get(key) {
@@ -1144,9 +1190,14 @@ impl std::fmt::Debug for MintPoll {
 /// whose generation id is not `expected_id` is a stale slot
 /// from another mint and reads as pending, never as this
 /// mint's token. An empty token is no token, an oversized one
-/// is a failure (never forwarded), and the lifetime is capped
-/// at [`MAX_VALID_FOR_SECS`].
+/// is a failure (never forwarded), a token carrying whitespace
+/// or control characters is not a token and fails the same
+/// way, an oversized raw reply fails before it is parsed, and
+/// the lifetime is capped at [`MAX_VALID_FOR_SECS`].
 fn parse_mint_result(raw: &str, expected_id: u64) -> MintPoll {
+    if raw.len() > MAX_RESULT_SLOT_BYTES {
+        return MintPoll::Failed("PO token minting returned an oversized result".to_string());
+    }
     let outer: Value = match serde_json::from_str(raw) {
         Ok(value) => value,
         Err(_) => return MintPoll::Pending,
@@ -1169,6 +1220,16 @@ fn parse_mint_result(raw: &str, expected_id: u64) -> MintPoll {
                 .is_some_and(|token| token.len() > MAX_TOKEN_BYTES) =>
         {
             MintPoll::Failed("PO token minting returned an oversized token".to_string())
+        }
+        Some("ok")
+            if value
+                .get("token")
+                .and_then(Value::as_str)
+                .is_some_and(|token| {
+                    token.chars().any(|c| c.is_whitespace() || c.is_control())
+                }) =>
+        {
+            MintPoll::Failed("PO token minting returned a malformed token".to_string())
         }
         Some("ok") => MintPoll::Done {
             token: value
@@ -1245,6 +1306,12 @@ fn job_reply(job: &Job) -> Reply {
 /// expiry to release the window, and keeps the shared `attested`
 /// flag in step with the attestation it holds.
 fn worker(app: tauri::AppHandle, receiver: Receiver<Job>, attested: Arc<AtomicBool>) {
+    // A previous process may have died with the mint window's
+    // data directory on disk (crash, kill); no attestation
+    // exists yet in this process, so clear any stale session
+    // before the first job instead of leaving it in the cache
+    // until a mint happens to run.
+    clear_and_close(&app);
     let mut host = Host {
         app,
         attested,
@@ -1575,11 +1642,13 @@ impl Host {
         }
         let data_dir = po_token_data_dir(&self.app)?;
         let _ = std::fs::remove_dir_all(&data_dir);
-        std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|_| "PO token webview data directory could not be created".to_string())?;
         let webview_url = match page {
             MintPage::AppLocal => tauri::WebviewUrl::App("index.html".into()),
             MintPage::Data => tauri::WebviewUrl::External(
-                tauri::Url::parse(policy::VIEW_DATA_URL).map_err(|e| e.to_string())?,
+                tauri::Url::parse(policy::VIEW_DATA_URL)
+                    .map_err(|_| "PO token mint page URL is invalid".to_string())?,
             ),
         };
         let mut builder = tauri::WebviewWindowBuilder::new(&self.app, WINDOW_LABEL, webview_url)
@@ -1612,10 +1681,23 @@ impl Host {
                 }
             });
         if let Some(proxy_url) = &args.proxy_url {
-            let proxy = tauri::Url::parse(proxy_url).map_err(|e| e.to_string())?;
+            let proxy = tauri::Url::parse(proxy_url)
+                .map_err(|_| "invalid PO token proxy URL".to_string())?;
             builder = builder.proxy_url(proxy);
         }
-        let window = builder.build().map_err(|e| e.to_string())?;
+        // A failed build can leave a partially created window
+        // (or the previous one still closing under the same
+        // label); discard so no mint session outlives the error.
+        // The error itself is fixed text: Tauri's can carry the
+        // data-directory path, and the proxy must never ride an
+        // error back to the renderer or the log.
+        let window = match builder.build() {
+            Ok(window) => window,
+            Err(_) => {
+                self.discard();
+                return Err("PO token webview could not be created".to_string());
+            }
+        };
         if let Err(message) = self.wait_for_bridge(&window) {
             self.discard();
             return Err(message);
@@ -1626,7 +1708,7 @@ impl Host {
         let id = self.next_id();
         let outcome = window
             .eval(generate_script(args, id))
-            .map_err(|e| e.to_string())
+            .map_err(|_| "PO token mint script could not be evaluated".to_string())
             .and_then(|()| self.poll_result(id));
         match outcome {
             Ok(MintPoll::Done {
@@ -1684,7 +1766,7 @@ impl Host {
                 .eval_with_callback("typeof window.__poBridge?.mintPoToken", move |result| {
                     let _ = sender.send(result);
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(|_| "PO token webview could not be evaluated".to_string())?;
             if let Ok(raw) = receiver.recv_timeout(POLL_INTERVAL) {
                 if bridge_ready(&raw) {
                     return Ok(());
@@ -1706,7 +1788,9 @@ impl Host {
             .app
             .get_webview_window(WINDOW_LABEL)
             .ok_or_else(|| "PO token window is gone".to_string())?;
-        window.eval(script).map_err(|e| e.to_string())?;
+        window
+            .eval(script)
+            .map_err(|_| "PO token mint script could not be evaluated".to_string())?;
         self.poll_result(id)
     }
 
@@ -1732,7 +1816,7 @@ impl Host {
                         let _ = sender.send(result);
                     },
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|_| "PO token webview could not be evaluated".to_string())?;
             if let Ok(raw) = receiver.recv_timeout(POLL_INTERVAL) {
                 match parse_mint_result(&raw, id) {
                     MintPoll::Pending => {}
@@ -1758,7 +1842,7 @@ fn po_token_data_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Strin
     app.path()
         .app_cache_dir()
         .map(|dir| dir.join("po-token-webview"))
-        .map_err(|e| e.to_string())
+        .map_err(|_| "PO token webview data directory is unavailable".to_string())
 }
 
 /// Clears browsing data, closes the minting window, and removes
@@ -1772,6 +1856,31 @@ fn clear_and_close(app: &tauri::AppHandle) {
     if let Ok(data_dir) = po_token_data_dir(app) {
         let _ = std::fs::remove_dir_all(data_dir);
     }
+}
+
+/// Why a reply wait ended without a reply, as fixed text.
+fn reply_wait_error(error: RecvTimeoutError) -> String {
+    match error {
+        RecvTimeoutError::Timeout => "PO token worker did not answer in time".to_string(),
+        RecvTimeoutError::Disconnected => "PO token worker is gone".to_string(),
+    }
+}
+
+/// Waits for one job's reply off the async runtime, bounded by
+/// [`REPLY_TIMEOUT`] so a worker stuck in a synchronous call
+/// fails the command instead of hanging it forever. A dropped
+/// reply channel (the worker died) is its own error, and the
+/// join error is fixed text: it can carry a panic payload.
+async fn await_reply<T: Send + 'static>(
+    receiver: Receiver<Result<T, String>>,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        receiver
+            .recv_timeout(REPLY_TIMEOUT)
+            .map_err(reply_wait_error)?
+    })
+    .await
+    .map_err(|_| "PO token worker is gone".to_string())?
 }
 
 /// Structured mint availability (see [`po_token_status_for`]).
@@ -1833,13 +1942,7 @@ pub async fn po_token_generate(
                 reply,
             },
         )?;
-        tauri::async_runtime::spawn_blocking(move || {
-            receiver
-                .recv()
-                .map_err(|_| "PO token worker is gone".to_string())?
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        await_reply(receiver).await
     }
 }
 
@@ -1869,17 +1972,16 @@ pub async fn po_token_mint_from_attestation(
             reply,
         },
     )?;
-    tauri::async_runtime::spawn_blocking(move || {
-        receiver
-            .recv()
-            .map_err(|_| "PO token worker is gone".to_string())?
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    await_reply(receiver).await
 }
 
 /// Discards the current attestation, queued so one still in
 /// progress is discarded too (after a proxy/IP change, say).
+/// Always enqueued, even before any generate: spawning the
+/// worker is what clears a stale mint session a crashed
+/// previous process left in the cache, so an early discard
+/// must not report success while that session is still on
+/// disk.
 #[tauri::command]
 pub async fn po_token_discard_attestation(
     app: tauri::AppHandle,
@@ -1887,18 +1989,9 @@ pub async fn po_token_discard_attestation(
     state: tauri::State<'_, PoTokenState>,
 ) -> Result<(), String> {
     require_renderer_window(&window)?;
-    if !state.has_worker() {
-        return Ok(());
-    }
     let (reply, receiver) = std::sync::mpsc::channel();
     state.enqueue(&app, Job::Discard { reply })?;
-    tauri::async_runtime::spawn_blocking(move || {
-        receiver
-            .recv()
-            .map_err(|_| "PO token worker is gone".to_string())?
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    await_reply(receiver).await
 }
 
 #[cfg(test)]
@@ -2295,6 +2388,13 @@ mod tests {
         assert!(validate_proxy(Some("http://127.0.0.1:8080/path".to_string())).is_err());
         assert!(validate_proxy(Some("http://127.0.0.1:8080/?x=1".to_string())).is_err());
         assert!(validate_proxy(Some("socks5://127.0.0.1:1080#x".to_string())).is_err());
+        // An overlong proxy value is refused before parsing or
+        // storage, without echoing it.
+        let overlong = format!("http://127.0.0.1:8080/{}", "x".repeat(MAX_PROXY_URL_BYTES));
+        assert_eq!(
+            validate_proxy(Some(overlong)),
+            Err("invalid PO token proxy URL".to_string())
+        );
         // Errors never echo the URL: it can carry a password.
         let error = validate_proxy(Some("https://user:secret@127.0.0.1:8080".to_string()))
             .expect_err("https proxy refused");
@@ -2628,6 +2728,13 @@ mod tests {
             assert!(validate_bgutils_urls(&urls(bad)).is_err(), "{bad}");
         }
         assert!(validate_bgutils_urls(&serde_json::json!([])).is_err());
+        // Unbounded extra keys are not a module map, even though
+        // a few extras are dropped above.
+        let mut many = serde_json::Map::new();
+        for index in 0..17 {
+            many.insert(format!("extra{index}"), Value::Null);
+        }
+        assert!(validate_bgutils_urls(&Value::Object(many)).is_err());
         assert!(validate_bgutils_urls(&serde_json::json!({"botguard": 1})).is_err());
         // The refusal never echoes the credential-bearing URL,
         // remote or local.
@@ -2746,7 +2853,9 @@ mod tests {
             MintPoll::Pending
         );
         // No attestation in the bridge resolves a null token, and
-        // an empty token is no token, not a successful mint.
+        // an empty token is no token, not a successful mint. A
+        // token carrying whitespace or control characters is not
+        // a token at all and fails instead of crossing IPC.
         assert_eq!(
             parse_mint_result("{\"status\":\"ok\",\"id\":1,\"token\":null}", 1),
             MintPoll::Done {
@@ -2755,12 +2864,20 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_mint_result("{\"status\":\"ok\",\"id\":1,\"token\":\"  \"}", 1),
+            parse_mint_result("{\"status\":\"ok\",\"id\":1,\"token\":\"\"}", 1),
             MintPoll::Done {
                 token: None,
                 valid_for_secs: 0.0,
             }
         );
+        for malformed in ["  ", "abc def", "abc\ndef"] {
+            let raw = serde_json::json!({"status": "ok", "id": 1, "token": malformed}).to_string();
+            assert_eq!(
+                parse_mint_result(&raw, 1),
+                MintPoll::Failed("PO token minting returned a malformed token".to_string()),
+                "{malformed:?}"
+            );
+        }
         assert_eq!(
             parse_mint_result(
                 "{\"status\":\"error\",\"id\":1,\"code\":\"po-token/mint-failed\",\"message\":\"boom\"}",
@@ -2831,6 +2948,24 @@ mod tests {
         assert_eq!(
             parse_mint_result(&oversized, 1),
             MintPoll::Failed("PO token minting returned an oversized token".to_string())
+        );
+        // An oversized raw reply fails before parsing, however
+        // valid its prefix: the slot is written by code in the
+        // mint window, so its size is not trusted on every poll.
+        let oversized_raw = format!(
+            "{{\"status\":\"ok\",\"id\":1,\"token\":\"{}\"}}",
+            "t".repeat(MAX_RESULT_SLOT_BYTES)
+        );
+        assert_eq!(
+            parse_mint_result(&oversized_raw, 1),
+            MintPoll::Failed("PO token minting returned an oversized result".to_string())
+        );
+        // A bare token-shaped word in a cause message is
+        // redacted, not only URL-shaped words.
+        let bare = "s".repeat(100);
+        assert_eq!(
+            sanitize_mint_error(&format!("mint failed {bare}")),
+            "mint failed <redacted>"
         );
         // Debug output never carries the token.
         let done = MintPoll::Done {
@@ -2924,5 +3059,18 @@ mod tests {
         })
         .send_error("boom".to_string());
         assert_eq!(answer.recv(), Ok(Err("boom".to_string())));
+
+        // A reply wait that times out (worker stuck in a
+        // synchronous call) and one whose channel dropped
+        // (worker gone) are distinct fixed errors, so a command
+        // never hangs waiting for either.
+        assert_eq!(
+            reply_wait_error(RecvTimeoutError::Timeout),
+            "PO token worker did not answer in time"
+        );
+        assert_eq!(
+            reply_wait_error(RecvTimeoutError::Disconnected),
+            "PO token worker is gone"
+        );
     }
 }

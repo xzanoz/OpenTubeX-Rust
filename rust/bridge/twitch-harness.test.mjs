@@ -23,7 +23,7 @@ function mockFetch (connection, init, extra = {}) {
   const fetchImpl = async (url, options = {}) => {
     seen.push({ url, options })
     return Response.json(
-      { data: { user: { videos: connection, clips: connection } }, ...extra },
+      { data: { user: { login: 'somechannel', videos: connection, clips: connection } }, ...extra },
       init
     )
   }
@@ -101,12 +101,22 @@ test('empty nodes and GraphQL errors are not a clean page', async () => {
   assert.deepEqual([result.ok, result.items, result.nextCursor], [false, 0, null])
 
   const errored = mockFetch(page(true, ['x']), undefined, {
-    errors: [{ message: 'integrity check failed' }]
+    errors: [{ message: 'integrity check failed token=planted-value' }]
   })
   const failed = await checkChannelLoadMore(
     'somechannel', 'prev', errored.fetchImpl)
   assert.deepEqual([failed.ok, failed.nextCursor], [false, null])
   assert.match(failed.graphqlErrors[0], /integrity/)
+  assert.ok(!failed.graphqlErrors[0].includes('planted-value'))
+
+  // A clean page for a different user is not this channel's proof.
+  const wrongUser = async () => Response.json({ data: { user: {
+    login: 'someoneelse',
+    videos: page(false, ['x'])
+  } } })
+  const wrong = await checkChannelLoadMore('somechannel', 'prev', wrongUser)
+  assert.deepEqual([wrong.ok, wrong.passed, wrong.nextCursor],
+    [false, false, null])
 })
 
 test('verdict requires the channel route; bad arguments exit 2 offline', () => {

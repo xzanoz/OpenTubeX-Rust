@@ -81,3 +81,24 @@ test('private Dailymotion videos and error payloads do not count', async () => {
   assert.equal(badTarget.ok, false);
   assert.match(badTarget.note, /name@host/);
 });
+
+test('junk identities and PeerTube error fields do not count', async () => {
+  mockFetch([
+    ['example.com/api/v1/video-channels/chan/videos',
+      { error: 'gone', data: [{ uuid: {} }] }],
+    ['example.com/api/v1/video-channels/chan', { id: {}, error: 'gone' }],
+  ]);
+  const peertube = await run.peertube('chan@example.com');
+  assert.deepEqual([peertube.ok, peertube.items], [false, 0]);
+
+  mockFetch([['api.media.ccc.de', { events: [{ guid: 0 }, { guid: false }] }]]);
+  const ccc = await run.mediaccc('38c3');
+  assert.deepEqual([ccc.ok, ccc.items], [false, 0]);
+
+  mockFetch([
+    ['api.dailymotion.com/user/example/videos', { list: [{ id: 0 }] }],
+    ['api.dailymotion.com/user/example', { id: false }],
+  ]);
+  const dm = await run.dailymotion('example');
+  assert.deepEqual([dm.ok, dm.items], [false, 0]);
+});

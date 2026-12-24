@@ -95,7 +95,7 @@ jobs:
         if-no-files-found: ignore
 
   device:
-    name: Package device IPA
+    name: Package unsigned Apple TV IPA (not a device test)
     if: github.event_name == 'workflow_dispatch'
     needs: simulator
     permissions:

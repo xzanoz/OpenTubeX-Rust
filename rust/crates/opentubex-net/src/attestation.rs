@@ -532,9 +532,11 @@ fn extract_ytcfg(html: &str) -> Option<&str> {
         let object_start = search_from + found + "ytcfg.set(".len();
         // `.+?` needs at least one character before the `}`.
         if let Some(rest) = html.get(object_start + 2..) {
-            if let Some(end) = rest.find("});") {
-                return Some(&html[object_start..object_start + 2 + end + 1]);
-            }
+            // No `});` after this candidate means none after any
+            // later one either; rescanning from each repeated
+            // `ytcfg.set({` would be quadratic in the page size.
+            let end = rest.find("});")?;
+            return Some(&html[object_start..object_start + 2 + end + 1]);
         }
         search_from = object_start;
     }
@@ -558,6 +560,11 @@ fn extract_attestation(html: &str) -> Option<&str> {
                     return Some(&html[object_start..object_end]);
                 }
             }
+            // No closing `}` for this candidate means none for a
+            // later one either (its close would close this one);
+            // rescanning from each repeated `window.ytAtN({`
+            // would be quadratic in the page size.
+            return None;
         }
         search_from = after;
     }
@@ -1183,6 +1190,34 @@ mod tests {
             assert!(!error.to_string().contains("secret"), "{error}");
             assert!(transport.seen.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn extractors_do_not_rescan_repeated_unclosed_candidates() {
+        // Thousands of unclosed candidates and no closer anywhere:
+        // each extractor answers from its first candidate instead
+        // of rescanning the page tail per candidate (quadratic).
+        let page = "ytcfg.set({".repeat(2_000);
+        let error = parse_watch_page(&page).unwrap_err();
+        assert!(error.to_string().contains("ytcfg"), "{error}");
+
+        let page = format!(
+            "ytcfg.set({{\"INNERTUBE_CONTEXT\":{{}}}});{}",
+            "window.ytAtN({".repeat(2_000)
+        );
+        let error = parse_watch_page(&page).unwrap_err();
+        assert!(
+            error.to_string().contains("attestation challenge"),
+            "{error}"
+        );
+
+        // A skipped candidate still yields to a later real one: a
+        // non-object ytAtN call, and a ytcfg object whose second
+        // byte splits a multibyte character.
+        let page = format!("window.ytAtN(null);{WATCH_PAGE}");
+        assert!(parse_watch_page(&page).is_ok());
+        let page = format!("ytcfg.set({{é}});{WATCH_PAGE}");
+        assert!(parse_watch_page(&page).is_ok());
     }
 
     #[test]

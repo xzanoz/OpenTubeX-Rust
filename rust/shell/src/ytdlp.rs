@@ -18,9 +18,24 @@
 //! process every Nth entry, local playlists consecutive videos. A
 //! cookie file is checked out per process and merged back on exit
 //! (`src/main/ytDlpCookieFile.js`), so parallel parts cannot discard
-//! each other's rotated cookies. The temporary-folder dance and the
-//! persisted queue records are not ported here; the in-memory queue
-//! is.
+//! each other's rotated cookies. The temporary-folder dance is not
+//! ported here. The queue itself persists: every unfinished job is
+//! written to `yt-dlp-download-queue.json` in the app data folder
+//! (mode `0600` on Unix, replaced atomically) on each state change,
+//! so waiting downloads survive the app closing. On restore a
+//! queued job queues again, a paused one stays paused, and one that
+//! was running when the app closed comes back paused with an
+//! "interrupted" error instead of pretending it kept running;
+//! resuming it restarts the download. The file holds the request
+//! (including any external URL) because restoring needs it, so it
+//! is never logged; a corrupt or oversized file is ignored, never
+//! a startup failure.
+//!
+//! The Tauri commands at the bottom are the only part that needs
+//! Tauri. `rustc --edition 2021 --test --cfg ytdlp_standalone`
+//! removes them so the queue logic and its tests build without the
+//! platform webview libraries, like the other shell modules. The
+//! standalone test cfg below is not a Cargo feature.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
@@ -51,6 +66,27 @@ const MAX_ERROR_LINES: usize = 5;
 const MAX_LOG_LINES: usize = 200;
 /// One log line is cut to this many characters.
 const MAX_LOG_LINE_CHARS: usize = 500;
+/// The persisted queue file in the app data folder.
+const QUEUE_FILE: &str = "yt-dlp-download-queue.json";
+/// A queue file larger than this is ignored on restore instead of
+/// being read into memory; the per-field caps below keep a real
+/// queue far under it.
+const MAX_QUEUE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Unfinished jobs that can exist at once: every run slot plus a
+/// full waiting queue. Restore keeps at most this many.
+const MAX_PERSISTED_JOBS: usize = MAX_ACTIVE + MAX_QUEUED;
+/// Caps for persisted fields, applied on save and restore alike. A
+/// job past a cap still runs; it just is not persisted, because a
+/// truncated copy would restore as a different download.
+const MAX_PERSISTED_CUSTOM_ARGS: usize = 128;
+const MAX_PERSISTED_ARG_CHARS: usize = 2048;
+const MAX_PERSISTED_URL_CHARS: usize = 8192;
+const MAX_PERSISTED_PATH_CHARS: usize = 4096;
+const MAX_PERSISTED_TITLE_CHARS: usize = 512;
+const MAX_PERSISTED_DESTINATIONS: usize = 500;
+/// Error shown on a job that was running when the app closed.
+const INTERRUPTED_ERROR: &str =
+    "interrupted: the app closed before this download finished; resume to restart it";
 
 /// Where yt-dlp gets signed-in cookies, as in
 /// `pushYtDlpPlaybackAuthenticationArguments`: a Netscape cookie
@@ -1206,6 +1242,11 @@ pub struct Job {
     /// Everything needed to run the job, held while it waits in the
     /// queue and taken when it starts.
     launch: Mutex<Option<Launch>>,
+    /// The request and executable, kept after the launch is taken
+    /// so an unfinished job can be persisted and restored after
+    /// the app closes. `None` only for jobs built by hand in tests.
+    request: Mutex<Option<DownloadRequest>>,
+    executable: Mutex<Option<PathBuf>>,
 }
 
 impl Job {
@@ -1227,6 +1268,8 @@ impl Job {
             queue_position: Mutex::new(id),
             started: AtomicBool::new(false),
             launch: Mutex::new(None),
+            request: Mutex::new(None),
+            executable: Mutex::new(None),
         }
     }
 
@@ -1272,7 +1315,8 @@ impl Job {
         if let Ok(mut log) = self.log.lock() {
             log.push(line);
             if log.len() > MAX_LOG_LINES {
-                log.drain(..log.len() - MAX_LOG_LINES);
+                let excess = log.len() - MAX_LOG_LINES;
+                log.drain(..excess);
             }
         }
     }
@@ -1347,6 +1391,16 @@ struct Registry {
     jobs: Mutex<HashMap<u64, Arc<Job>>>,
     order: Mutex<Vec<u64>>,
     next_id: AtomicU64,
+    /// Where the queue persists, set by the first restore. `None`
+    /// (tests, or before the shell hands over its data folder)
+    /// keeps the queue in memory only.
+    persist_path: Mutex<Option<PathBuf>>,
+    /// Serializes queue-file writes so a slower older snapshot can
+    /// never rename over a newer one.
+    persist_lock: Mutex<()>,
+    /// Whether the persisted queue was already restored into this
+    /// registry; restoring twice would duplicate every job.
+    restored: AtomicBool,
 }
 
 impl Registry {
@@ -1355,6 +1409,9 @@ impl Registry {
             jobs: Mutex::new(HashMap::new()),
             order: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(0),
+            persist_path: Mutex::new(None),
+            persist_lock: Mutex::new(()),
+            restored: AtomicBool::new(false),
         })
     }
 }
@@ -1364,6 +1421,467 @@ impl Registry {
 fn registry() -> &'static Arc<Registry> {
     static REGISTRY: OnceLock<Arc<Registry>> = OnceLock::new();
     REGISTRY.get_or_init(Registry::new)
+}
+
+/// One unfinished job as stored in the queue file: everything
+/// needed to rebuild its launch after the app restarts. The line
+/// token is not stored; a restored job gets a fresh one.
+struct PersistedJob {
+    id: u64,
+    queue_position: u64,
+    status: String,
+    started: bool,
+    executable: PathBuf,
+    download_dir: PathBuf,
+    destinations: Vec<String>,
+    request: DownloadRequest,
+}
+
+/// Whether a job fits the persisted-field caps. Checked on save
+/// and on restore, so a hand-edited file cannot restore a job the
+/// shell would never have written.
+fn within_persist_caps(
+    request: &DownloadRequest,
+    executable: &Path,
+    download_dir: &Path,
+    destinations: &[String],
+) -> bool {
+    let path_ok = |path: &Path| {
+        let text = path.to_string_lossy();
+        !text.trim().is_empty()
+            && text.chars().count() <= MAX_PERSISTED_PATH_CHARS
+            && !text.chars().any(char::is_control)
+    };
+    path_ok(executable)
+        && path_ok(download_dir)
+        && destinations.len() <= MAX_PERSISTED_DESTINATIONS
+        && destinations
+            .iter()
+            .all(|path| path.chars().count() <= MAX_PERSISTED_PATH_CHARS)
+        && request.custom_args.len() <= MAX_PERSISTED_CUSTOM_ARGS
+        && request
+            .custom_args
+            .iter()
+            .all(|arg| arg.chars().count() <= MAX_PERSISTED_ARG_CHARS)
+        && request
+            .external_url
+            .as_deref()
+            .is_none_or(|url| url.chars().count() <= MAX_PERSISTED_URL_CHARS)
+        && request
+            .playlist_title
+            .as_deref()
+            .is_none_or(|title| title.chars().count() <= MAX_PERSISTED_TITLE_CHARS)
+        && match &request.cookies {
+            Some(CookieSource::File(path)) => path_ok(path),
+            Some(CookieSource::Browser { profile, .. }) => profile
+                .as_deref()
+                .is_none_or(|profile| profile.chars().count() <= MAX_PERSISTED_PATH_CHARS),
+            None => true,
+        }
+}
+
+fn cookies_to_json(cookies: &Option<CookieSource>) -> Value {
+    match cookies {
+        Some(CookieSource::File(path)) => serde_json::json!({
+            "kind": "file",
+            "path": path.to_string_lossy(),
+        }),
+        Some(CookieSource::Browser { browser, profile }) => serde_json::json!({
+            "kind": "browser",
+            "browser": browser,
+            "profile": profile,
+        }),
+        None => Value::Null,
+    }
+}
+
+/// The queue-file entry for one job, or `None` when the job is
+/// finished, cancelled, built without a request, or past a cap:
+/// only unfinished jobs persist.
+fn persisted_entry(job: &Job) -> Option<Value> {
+    if job.is_finished() || job.cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let request = job.request.lock().ok()?.clone()?;
+    let executable = job.executable.lock().ok()?.clone()?;
+    let download_dir = job.download_dir();
+    let destinations = job
+        .destinations
+        .lock()
+        .map(|destinations| destinations.clone())
+        .unwrap_or_default();
+    if !within_persist_caps(&request, &executable, &download_dir, &destinations) {
+        return None;
+    }
+    Some(serde_json::json!({
+        "id": job.id,
+        "queuePosition": job.queue_position(),
+        "status": job.status(),
+        "started": job.started.load(Ordering::Relaxed),
+        "executable": executable.to_string_lossy(),
+        "downloadDir": download_dir.to_string_lossy(),
+        "destinations": destinations,
+        "request": {
+            "videoId": request.video_id,
+            "externalUrl": request.external_url,
+            "playlistId": request.playlist_id,
+            "videoIds": request.video_ids,
+            "playlistIndexes": request.playlist_indexes,
+            "playlistTitle": request.playlist_title,
+            "videoCount": request.video_count,
+            "mode": request.mode,
+            "quality": request.quality,
+            "format": request.format,
+            "customArgs": request.custom_args,
+            "cookies": cookies_to_json(&request.cookies),
+        },
+    }))
+}
+
+/// Parses and validates queue-file contents. A wrong top-level
+/// shape or version rejects the whole file; a bad entry (invalid
+/// request, denied custom argument, duplicate id, past a cap)
+/// drops only itself. Nothing from the file is logged: entries
+/// can hold URLs the user would not want in a log.
+fn parse_queue_file(bytes: &[u8]) -> Option<Vec<PersistedJob>> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    if value.get("version").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let entries = value.get("jobs").and_then(Value::as_array)?;
+    // An optional string field: absent or null is `Some(None)`, a
+    // wrong type or an over-cap string invalidates the entry.
+    let opt_string = |object: &Value, key: &str, cap: usize| -> Option<Option<String>> {
+        match object.get(key) {
+            None | Some(Value::Null) => Some(None),
+            Some(Value::String(text)) if text.chars().count() <= cap => Some(Some(text.clone())),
+            Some(_) => None,
+        }
+    };
+    let string_list = |object: &Value, key: &str, cap: usize, item_cap: usize| match object.get(key)
+    {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::Array(items)) if items.len() <= cap => items
+            .iter()
+            .map(|item| match item {
+                Value::String(text) if text.chars().count() <= item_cap => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Option<Vec<String>>>(),
+        Some(_) => None,
+    };
+    let mut jobs: Vec<PersistedJob> = Vec::new();
+    for entry in entries.iter().take(MAX_PERSISTED_JOBS) {
+        let parsed = (|| -> Option<PersistedJob> {
+            let id = entry
+                .get("id")
+                .and_then(Value::as_u64)
+                .filter(|id| *id > 0)?;
+            if jobs.iter().any(|job| job.id == id) {
+                return None;
+            }
+            let status = entry.get("status").and_then(Value::as_str)?;
+            if !matches!(
+                status,
+                "queued" | "paused" | "downloading" | "processing" | "pausing"
+            ) {
+                return None;
+            }
+            let request_value = entry.get("request")?;
+            let cookies = match request_value.get("cookies") {
+                None | Some(Value::Null) => None,
+                Some(cookies) => match cookies.get("kind").and_then(Value::as_str) {
+                    Some("file") => Some(CookieSource::File(PathBuf::from(opt_string(
+                        cookies,
+                        "path",
+                        MAX_PERSISTED_PATH_CHARS,
+                    )??))),
+                    Some("browser") => Some(CookieSource::Browser {
+                        browser: opt_string(cookies, "browser", 64)??,
+                        profile: opt_string(cookies, "profile", MAX_PERSISTED_PATH_CHARS)?,
+                    }),
+                    _ => return None,
+                },
+            };
+            let playlist_indexes = match request_value.get("playlistIndexes") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) if items.len() <= MAX_LOCAL_PLAYLIST_VIDEOS => items
+                    .iter()
+                    .map(|item| item.as_u64().and_then(|index| u32::try_from(index).ok()))
+                    .collect::<Option<Vec<u32>>>()?,
+                Some(_) => return None,
+            };
+            let request = DownloadRequest {
+                video_id: opt_string(request_value, "videoId", 64)?,
+                external_url: opt_string(request_value, "externalUrl", MAX_PERSISTED_URL_CHARS)?,
+                playlist_id: opt_string(request_value, "playlistId", 128)?,
+                video_ids: string_list(request_value, "videoIds", MAX_LOCAL_PLAYLIST_VIDEOS, 64)?,
+                playlist_indexes,
+                playlist_title: opt_string(
+                    request_value,
+                    "playlistTitle",
+                    MAX_PERSISTED_TITLE_CHARS,
+                )?,
+                video_count: match request_value.get("videoCount") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(u32::try_from(value.as_u64()?).ok()?),
+                },
+                mode: opt_string(request_value, "mode", 32)??,
+                quality: opt_string(request_value, "quality", 8)?,
+                format: opt_string(request_value, "format", 8)?,
+                custom_args: string_list(
+                    request_value,
+                    "customArgs",
+                    MAX_PERSISTED_CUSTOM_ARGS,
+                    MAX_PERSISTED_ARG_CHARS,
+                )?,
+                cookies,
+            };
+            let executable =
+                PathBuf::from(opt_string(entry, "executable", MAX_PERSISTED_PATH_CHARS)??);
+            let download_dir =
+                PathBuf::from(opt_string(entry, "downloadDir", MAX_PERSISTED_PATH_CHARS)??);
+            let destinations = string_list(
+                entry,
+                "destinations",
+                MAX_PERSISTED_DESTINATIONS,
+                MAX_PERSISTED_PATH_CHARS,
+            )?;
+            if !within_persist_caps(&request, &executable, &download_dir, &destinations) {
+                return None;
+            }
+            // Rebuilding the argument vector re-runs every request
+            // validation the start command applies, including the
+            // denied-custom-argument and media-URL rules, so a
+            // tampered file cannot smuggle in a request the shell
+            // would have refused.
+            build_download_args(&request, &download_dir, "restore-check").ok()?;
+            Some(PersistedJob {
+                id,
+                queue_position: entry
+                    .get("queuePosition")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(id),
+                status: status.to_string(),
+                started: entry
+                    .get("started")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                executable,
+                download_dir,
+                destinations,
+                request,
+            })
+        })();
+        if let Some(job) = parsed {
+            jobs.push(job);
+        }
+    }
+    Some(jobs)
+}
+
+/// The status a restored job comes back with, and whether it was
+/// interrupted: waiting jobs keep waiting, a job that was running
+/// (or paused after starting, its processes gone) comes back
+/// paused so the user resumes it explicitly.
+fn restored_status(status: &str, started: bool) -> (&'static str, bool) {
+    match (status, started) {
+        ("queued", _) => ("queued", false),
+        ("paused", false) => ("paused", false),
+        _ => ("paused", true),
+    }
+}
+
+/// Writes the queue file atomically, like the Twitch account file:
+/// a temp file in the same directory, `0600` on Unix from the
+/// moment it exists, renamed over the old file so a crash cannot
+/// leave a half-written queue.
+fn write_queue_file(path: &Path, body: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let temp = dir.join(format!(".{QUEUE_FILE}.tmp-{}", std::process::id()));
+    let write = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    write
+}
+
+/// Reads the queue file. `None` means it exists but could not be
+/// used (unreadable, oversized, or corrupt) and was left alone;
+/// a missing file is an empty queue. Failures log one generic
+/// line: never the path, never file contents.
+fn read_queue_file(path: &Path) -> Option<Vec<PersistedJob>> {
+    let bytes = match std::fs::metadata(path) {
+        Ok(metadata) if metadata.len() > MAX_QUEUE_FILE_BYTES => {
+            eprintln!("OpenTubeX: ignoring an oversized download queue file");
+            return None;
+        }
+        Ok(_) => match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                eprintln!("OpenTubeX: could not read the saved download queue");
+                return None;
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => {
+            eprintln!("OpenTubeX: could not read the saved download queue");
+            return None;
+        }
+    };
+    match parse_queue_file(&bytes) {
+        Some(jobs) => Some(jobs),
+        None => {
+            eprintln!("OpenTubeX: ignoring a corrupt download queue file");
+            None
+        }
+    }
+}
+
+/// Saves every unfinished job to the queue file. A no-op until a
+/// restore set the path. Called after each state change, never
+/// while holding the registry or a job status lock; the snapshot
+/// is taken under `persist_lock` so writes stay in order. A failed
+/// save logs one generic line and the queue keeps working in
+/// memory.
+fn persist_queue(registry: &Registry) {
+    let Ok(_guard) = registry.persist_lock.lock() else {
+        return;
+    };
+    let Some(path) = registry
+        .persist_path
+        .lock()
+        .ok()
+        .and_then(|path| path.clone())
+    else {
+        return;
+    };
+    let entries: Vec<Value> = {
+        let (Ok(jobs), Ok(order)) = (registry.jobs.lock(), registry.order.lock()) else {
+            return;
+        };
+        order
+            .iter()
+            .filter_map(|id| jobs.get(id))
+            .filter_map(|job| persisted_entry(job))
+            .collect()
+    };
+    let body = serde_json::json!({ "version": 1, "jobs": entries }).to_string();
+    if write_queue_file(&path, &body).is_err() {
+        eprintln!("OpenTubeX: could not save the download queue");
+    }
+}
+
+/// Restores the persisted queue from the app data folder into the
+/// registry, once: waiting jobs queue again (and drain into free
+/// slots), paused jobs stay paused, and jobs that were running
+/// when the app closed come back paused with the interrupted
+/// error. Returns how many jobs were restored. The shell calls
+/// this at startup; the download commands also call it so a queue
+/// still restores if startup wiring is missing, and later calls
+/// do nothing.
+pub fn restore_persisted_queue(app_data_dir: &Path, notify: Notify) -> usize {
+    restore_in(registry(), app_data_dir, notify)
+}
+
+fn restore_in(registry: &Arc<Registry>, app_data_dir: &Path, notify: Notify) -> usize {
+    if registry.restored.swap(true, Ordering::Relaxed) {
+        return 0;
+    }
+    let path = app_data_dir.join(QUEUE_FILE);
+    if let Ok(mut slot) = registry.persist_path.lock() {
+        *slot = Some(path.clone());
+    }
+    let Some(entries) = read_queue_file(&path) else {
+        // Unusable file: left untouched until a real state change
+        // overwrites it, and the shell starts with an empty queue.
+        return 0;
+    };
+    let mut restored = 0;
+    {
+        let (Ok(mut jobs), Ok(mut order)) = (registry.jobs.lock(), registry.order.lock()) else {
+            return 0;
+        };
+        for entry in entries {
+            if jobs.contains_key(&entry.id) {
+                continue;
+            }
+            let line_token = random_token();
+            let Ok(args) = build_download_args(&entry.request, &entry.download_dir, &line_token)
+            else {
+                continue;
+            };
+            let parts = split_download_args(&entry.request, &args, MAX_ACTIVE);
+            let job = Arc::new(Job::new(entry.id));
+            if let Ok(mut slot) = job.queue_position.lock() {
+                *slot = entry.queue_position;
+            }
+            if let Ok(mut slot) = job.download_dir.lock() {
+                *slot = entry.download_dir.clone();
+            }
+            if let Ok(mut slot) = job.destinations.lock() {
+                *slot = entry.destinations.clone();
+            }
+            if let Ok(mut slot) = job.request.lock() {
+                *slot = Some(entry.request.clone());
+            }
+            if let Ok(mut slot) = job.executable.lock() {
+                *slot = Some(entry.executable.clone());
+            }
+            if let Ok(mut slot) = job.launch.lock() {
+                *slot = Some(Launch {
+                    executable: entry.executable.clone(),
+                    parts,
+                    line_token,
+                    notify: Arc::clone(&notify),
+                });
+            }
+            let (status, interrupted) = restored_status(&entry.status, entry.started);
+            job.set_status(status);
+            if status == "paused" {
+                job.paused.store(true, Ordering::Relaxed);
+                if let Ok(mut slot) = job.resume_status.lock() {
+                    *slot = "queued".to_string();
+                }
+            }
+            if interrupted {
+                if let Ok(mut slot) = job.error.lock() {
+                    *slot = Some(INTERRUPTED_ERROR.to_string());
+                }
+                job.push_log(INTERRUPTED_ERROR.to_string());
+            }
+            registry.next_id.fetch_max(entry.id, Ordering::Relaxed);
+            order.push(entry.id);
+            jobs.insert(entry.id, job);
+            restored += 1;
+        }
+    }
+    // Rewrite the normalized queue (interrupted jobs now paused,
+    // dropped entries gone), then let waiting jobs take free slots.
+    persist_queue(registry);
+    drain_queue(registry);
+    restored
 }
 
 fn random_token() -> String {
@@ -1616,7 +2134,8 @@ fn run_part(
         if !stdout && !text.is_empty() && !text.starts_with("__OPENTUBEX_") {
             error_lines.push(text);
             if error_lines.len() > MAX_ERROR_LINES {
-                error_lines.drain(..error_lines.len() - MAX_ERROR_LINES);
+                let excess = error_lines.len() - MAX_ERROR_LINES;
+                error_lines.drain(..excess);
             }
         }
     };
@@ -1684,6 +2203,8 @@ fn spawn_launch(registry: &Arc<Registry>, job: &Arc<Job>, launch: Launch) {
             &launch.line_token,
             &launch.notify,
         );
+        // Finished jobs leave the persisted queue.
+        persist_queue(&registry);
         drain_queue(&registry);
     });
 }
@@ -1726,6 +2247,11 @@ fn drain_queue(registry: &Arc<Registry>) {
                 }
                 *status = "downloading".to_string();
             }
+            // A restarted interrupted job no longer carries its
+            // interrupted error once it is running again.
+            if let Ok(mut slot) = job.error.lock() {
+                *slot = None;
+            }
             let launch = job.launch.lock().ok().and_then(|mut slot| slot.take());
             match launch {
                 Some(launch) => (job, launch),
@@ -1740,6 +2266,9 @@ fn drain_queue(registry: &Arc<Registry>) {
                 }
             }
         };
+        // The claimed job persists as running, so closing the app
+        // now restores it as interrupted instead of queued.
+        persist_queue(registry);
         spawn_launch(registry, &claimed.0, claimed.1);
     }
 }
@@ -1779,6 +2308,12 @@ fn start_in(
     ));
     if let Ok(mut slot) = job.download_dir.lock() {
         *slot = download_dir.to_path_buf();
+    }
+    if let Ok(mut slot) = job.request.lock() {
+        *slot = Some(request.clone());
+    }
+    if let Ok(mut slot) = job.executable.lock() {
+        *slot = Some(executable.to_path_buf());
     }
     if let Ok(mut slot) = job.launch.lock() {
         *slot = Some(Launch {
@@ -1824,6 +2359,7 @@ fn start_in(
         queued
     };
     let snapshot = job.snapshot();
+    persist_queue(registry);
     if queued {
         // Normally every slot is taken and this does nothing; if
         // one freed in the meantime, the earliest waiting download
@@ -1899,11 +2435,15 @@ fn cancel_in(registry: &Arc<Registry>, id: u64) -> bool {
         }
         // No slot freed; this only self-heals if one was idle.
         drain_queue(registry);
+        persist_queue(registry);
         return true;
     }
     // A stopped process cannot act on TERM.
     job.signal_parts("CONT");
     job.signal_parts("TERM");
+    // The cancel flag keeps it out of the persisted queue, so
+    // closing the app now cannot resurrect it as interrupted.
+    persist_queue(registry);
     true
 }
 
@@ -1935,6 +2475,8 @@ fn pause_in(registry: &Registry, id: u64) -> bool {
             }
             job.paused.store(true, Ordering::Relaxed);
             *status = "paused".to_string();
+            drop(status);
+            persist_queue(registry);
             return true;
         }
         status.clone()
@@ -1951,6 +2493,7 @@ fn pause_in(registry: &Registry, id: u64) -> bool {
     } else {
         job.set_status("pausing");
     }
+    persist_queue(registry);
     true
 }
 
@@ -1977,6 +2520,7 @@ fn resume_in(registry: &Arc<Registry>, id: u64) -> bool {
         *status = "queued".to_string();
         drop(status);
         drain_queue(registry);
+        persist_queue(registry);
         return true;
     }
     match job.status().as_str() {
@@ -1993,6 +2537,7 @@ fn resume_in(registry: &Arc<Registry>, id: u64) -> bool {
         .map(|status| status.clone())
         .unwrap_or_else(|_| "downloading".to_string());
     job.set_status(&resume);
+    persist_queue(registry);
     true
 }
 
@@ -2014,6 +2559,16 @@ fn move_in(registry: &Registry, id: u64, delta: i64) -> bool {
     if delta != -1 && delta != 1 {
         return false;
     }
+    // The swap happens under the jobs lock; persisting waits until
+    // it is dropped, since persist_queue takes that lock itself.
+    let moved = move_locked(registry, id, delta);
+    if moved {
+        persist_queue(registry);
+    }
+    moved
+}
+
+fn move_locked(registry: &Registry, id: u64, delta: i64) -> bool {
     let Ok(jobs) = registry.jobs.lock() else {
         return false;
     };
@@ -2287,6 +2842,25 @@ fn remove_file_in(registry: &Registry, id: u64, index: Option<usize>) -> Result<
     }))
 }
 
+/// Restores the persisted queue on first use, with the same
+/// progress events a fresh download gets. The shell may also call
+/// `restore_persisted_queue` from its setup; whichever runs first
+/// wins and the other does nothing.
+#[cfg(not(ytdlp_standalone))]
+fn ensure_queue_restored(app: &tauri::AppHandle) {
+    use tauri::{Emitter, Manager};
+    if registry().restored.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(dir) = app.path().app_data_dir() {
+        let notify_app = app.clone();
+        let notify: Notify = Arc::new(move |snapshot| {
+            let _ = notify_app.emit("yt-dlp-download", snapshot);
+        });
+        restore_persisted_queue(&dir, notify);
+    }
+}
+
 /// Starts a yt-dlp download into the user's Downloads folder.
 /// `binary_source` is `managed` (the app-data `yt-dlp` folder) or
 /// `system` (the custom `executable` path, else `yt-dlp` on
@@ -2294,6 +2868,7 @@ fn remove_file_in(registry: &Registry, id: u64, index: Option<usize>) -> Result<
 /// `cookies_browser`/`cookies_browser_profile`. Progress is
 /// emitted as `yt-dlp-download` events and listed by
 /// `ytdlp_download_list`.
+#[cfg(not(ytdlp_standalone))]
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // flat Tauri command arguments
 pub fn ytdlp_download_start(
@@ -2316,6 +2891,7 @@ pub fn ytdlp_download_start(
     cookies_browser_profile: Option<String>,
 ) -> Result<Value, String> {
     use tauri::{Emitter, Manager};
+    ensure_queue_restored(&app);
     let dir = app
         .path()
         .download_dir()
@@ -2374,14 +2950,19 @@ pub fn ytdlp_download_start(
     start_download(&resolved, &dir, &request, notify)
 }
 
-/// Snapshots of remembered yt-dlp downloads, oldest first.
+/// Snapshots of remembered yt-dlp downloads, oldest first,
+/// restoring the persisted queue first if that has not happened
+/// yet this run.
+#[cfg(not(ytdlp_standalone))]
 #[tauri::command]
-pub fn ytdlp_download_list() -> Vec<Value> {
+pub fn ytdlp_download_list(app: tauri::AppHandle) -> Vec<Value> {
+    ensure_queue_restored(&app);
     list_downloads()
 }
 
 /// Cancels a waiting or running yt-dlp download. Returns whether
 /// one was found.
+#[cfg(not(ytdlp_standalone))]
 #[tauri::command]
 pub fn ytdlp_download_cancel(id: u64) -> bool {
     cancel_download(id)
@@ -2389,12 +2970,14 @@ pub fn ytdlp_download_cancel(id: u64) -> bool {
 
 /// Pauses a waiting or running yt-dlp download. Returns whether
 /// it paused.
+#[cfg(not(ytdlp_standalone))]
 #[tauri::command]
 pub fn ytdlp_download_pause(id: u64) -> bool {
     pause_download(id)
 }
 
 /// Resumes a paused yt-dlp download. Returns whether it resumed.
+#[cfg(not(ytdlp_standalone))]
 #[tauri::command]
 pub fn ytdlp_download_resume(id: u64) -> bool {
     resume_download(id)
@@ -2403,6 +2986,7 @@ pub fn ytdlp_download_resume(id: u64) -> bool {
 /// Moves a waiting yt-dlp download one place earlier (`delta`
 /// -1) or later (`delta` 1) in the queue. Returns whether it
 /// moved.
+#[cfg(not(ytdlp_standalone))]
 #[tauri::command]
 pub fn ytdlp_download_move(id: u64, delta: i64) -> bool {
     move_download(id, delta)
@@ -2410,6 +2994,7 @@ pub fn ytdlp_download_move(id: u64, delta: i64) -> bool {
 
 /// Sanitized yt-dlp log of one download, capped at 200 lines;
 /// no file path or token appears in it.
+#[cfg(not(ytdlp_standalone))]
 #[tauri::command]
 pub fn ytdlp_download_log(id: u64, limit: Option<usize>) -> Result<Value, String> {
     download_log(id, limit)
@@ -2418,6 +3003,7 @@ pub fn ytdlp_download_log(id: u64, limit: Option<usize>) -> Result<Value, String
 /// Opens a finished download's file (`index`, default its last
 /// file) or, with `folder`, the folder holding it. Destinations
 /// resolving outside the job's download folder are refused.
+#[cfg(not(ytdlp_standalone))]
 #[tauri::command]
 pub fn ytdlp_download_open(id: u64, index: Option<usize>, folder: Option<bool>) -> Result<bool, String> {
     open_download(id, index, folder.unwrap_or(false))
@@ -2427,6 +3013,7 @@ pub fn ytdlp_download_open(id: u64, index: Option<usize>, folder: Option<bool>) 
 /// its last file) and drops it from the list; the job leaves
 /// the download list when its last file is removed. Active and
 /// queued downloads are refused.
+#[cfg(not(ytdlp_standalone))]
 #[tauri::command]
 pub fn ytdlp_download_remove_file(id: u64, index: Option<usize>) -> Result<Value, String> {
     remove_download_file(id, index)
@@ -3741,6 +4328,213 @@ mod tests {
             "download-file-outside-folder"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn queue_entry(id: u64, status: &str, started: bool) -> Value {
+        serde_json::json!({
+            "id": id,
+            "queuePosition": id,
+            "status": status,
+            "started": started,
+            "executable": "/usr/bin/yt-dlp",
+            "downloadDir": "/dl",
+            "destinations": [],
+            "request": {
+                "videoId": "dQw4w9WgXcQ",
+                "mode": "video",
+                "quality": "1080",
+                "format": "mp4",
+                "customArgs": [],
+                "cookies": null,
+            },
+        })
+    }
+
+    #[test]
+    fn persisted_entry_round_trips_through_the_queue_file() {
+        let job = Job::new(7);
+        job.set_status("queued");
+        *job.download_dir.lock().unwrap() = PathBuf::from("/dl");
+        *job.request.lock().unwrap() = Some(DownloadRequest {
+            cookies: Some(CookieSource::Browser {
+                browser: "firefox".to_string(),
+                profile: Some("default".to_string()),
+            }),
+            custom_args: vec!["--write-thumbnail".to_string()],
+            ..video_request()
+        });
+        *job.executable.lock().unwrap() = Some(PathBuf::from("/usr/bin/yt-dlp"));
+        let entry = persisted_entry(&job).expect("unfinished job persists");
+        let body = serde_json::json!({ "version": 1, "jobs": [entry] }).to_string();
+        let parsed = parse_queue_file(body.as_bytes()).expect("own file parses");
+        assert_eq!(parsed.len(), 1);
+        let restored = &parsed[0];
+        assert_eq!(restored.id, 7);
+        assert_eq!(restored.status, "queued");
+        assert!(!restored.started);
+        assert_eq!(restored.request.video_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(restored.request.custom_args, ["--write-thumbnail"]);
+        assert_eq!(
+            restored.request.cookies,
+            Some(CookieSource::Browser {
+                browser: "firefox".to_string(),
+                profile: Some("default".to_string()),
+            })
+        );
+
+        // Finished and cancelled jobs never persist.
+        job.set_status("completed");
+        assert!(persisted_entry(&job).is_none());
+        job.set_status("downloading");
+        job.cancel.store(true, Ordering::Relaxed);
+        assert!(persisted_entry(&job).is_none());
+    }
+
+    #[test]
+    fn parse_queue_file_drops_bad_entries_and_rejects_bad_files() {
+        assert!(parse_queue_file(b"not json").is_none());
+        assert!(parse_queue_file(b"{\"version\":2,\"jobs\":[]}").is_none());
+        assert!(parse_queue_file(b"{\"version\":1}").is_none());
+
+        let mut denied = queue_entry(2, "queued", false);
+        denied["request"]["customArgs"] = serde_json::json!(["--exec", "rm -rf /"]);
+        let mut bad_mode = queue_entry(3, "queued", false);
+        bad_mode["request"]["mode"] = serde_json::json!("everything");
+        let mut too_many_args = queue_entry(4, "queued", false);
+        too_many_args["request"]["customArgs"] =
+            serde_json::json!(vec!["--quiet"; MAX_PERSISTED_CUSTOM_ARGS + 1]);
+        let body = serde_json::json!({
+            "version": 1,
+            "jobs": [
+                queue_entry(1, "queued", false),
+                denied,
+                bad_mode,
+                too_many_args,
+                queue_entry(1, "paused", false),
+                queue_entry(5, "completed", true),
+                queue_entry(0, "queued", false),
+            ],
+        })
+        .to_string();
+        let parsed = parse_queue_file(body.as_bytes()).expect("file shape is valid");
+        assert_eq!(parsed.len(), 1, "only the one valid entry survives");
+        assert_eq!(parsed[0].id, 1);
+
+        // Restore is capped however many entries the file claims.
+        let many: Vec<Value> = (1..=MAX_PERSISTED_JOBS as u64 + 10)
+            .map(|id| queue_entry(id, "paused", false))
+            .collect();
+        let body = serde_json::json!({ "version": 1, "jobs": many }).to_string();
+        assert_eq!(
+            parse_queue_file(body.as_bytes()).unwrap().len(),
+            MAX_PERSISTED_JOBS
+        );
+    }
+
+    #[test]
+    fn restored_status_keeps_waiting_and_pauses_interrupted() {
+        assert_eq!(restored_status("queued", false), ("queued", false));
+        assert_eq!(restored_status("paused", false), ("paused", false));
+        assert_eq!(restored_status("paused", true), ("paused", true));
+        assert_eq!(restored_status("downloading", true), ("paused", true));
+        assert_eq!(restored_status("processing", true), ("paused", true));
+        assert_eq!(restored_status("pausing", true), ("paused", true));
+    }
+
+    #[test]
+    fn read_queue_file_ignores_corrupt_and_oversized_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-queue-read-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(QUEUE_FILE);
+        // Missing is an empty queue, not an error.
+        assert_eq!(read_queue_file(&path).map(|jobs| jobs.len()), Some(0));
+        std::fs::write(&path, b"{broken").unwrap();
+        assert!(read_queue_file(&path).is_none());
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_QUEUE_FILE_BYTES + 1).unwrap();
+        drop(file);
+        assert!(read_queue_file(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_requeues_waiting_pauses_interrupted_and_persists_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-queue-restore-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A stand-in yt-dlp that succeeds at once.
+        let script = dir.join("yt-dlp");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let entry = |id: u64, status: &str, started: bool| {
+            let mut entry = queue_entry(id, status, started);
+            entry["executable"] = serde_json::json!(script.to_string_lossy());
+            entry["downloadDir"] = serde_json::json!(dir.to_string_lossy());
+            entry
+        };
+        let body = serde_json::json!({
+            "version": 1,
+            "jobs": [
+                entry(1, "queued", false),
+                entry(2, "paused", false),
+                entry(3, "downloading", true),
+            ],
+        })
+        .to_string();
+        std::fs::write(dir.join(QUEUE_FILE), body).unwrap();
+
+        let registry = Registry::new();
+        let notify: Notify = Arc::new(|_| {});
+        assert_eq!(restore_in(&registry, &dir, notify.clone()), 3);
+        // Restoring again must not duplicate the queue.
+        assert_eq!(restore_in(&registry, &dir, notify), 0);
+
+        let status = |id: u64| find_job(&registry, id).unwrap().status();
+        assert_eq!(status(2), "paused");
+        assert_eq!(status(3), "paused", "interrupted, not still running");
+        let interrupted = find_job(&registry, 3).unwrap().snapshot();
+        assert_eq!(interrupted["error"], INTERRUPTED_ERROR);
+        assert_eq!(interrupted["started"], false);
+
+        // The queued job drains into a free slot and completes;
+        // the rewritten queue file is owner-only and then holds
+        // only the two paused jobs.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while status(1) != "completed" {
+            assert!(Instant::now() < deadline, "queued job never drained");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mode = std::fs::metadata(dir.join(QUEUE_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let saved = read_queue_file(&dir.join(QUEUE_FILE)).unwrap();
+        let saved_ids: Vec<u64> = saved.iter().map(|job| job.id).collect();
+        assert_eq!(saved_ids, [2, 3]);
+
+        // Resuming the interrupted job restarts it for real.
+        assert!(resume_in(&registry, 3));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while status(3) != "completed" {
+            assert!(Instant::now() < deadline, "interrupted job never restarted");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            find_job(&registry, 3).unwrap().snapshot()["error"],
+            Value::Null
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

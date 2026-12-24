@@ -203,9 +203,9 @@ fn attestation_error_text(error: &opentubex_net::attestation::Error) -> String {
 /// The blocking half: anonymous producer fetch (watch page, plus
 /// `/att/get` when the challenge needs it; the producer's own
 /// 10-second per-request budget applies) shaped for the renderer.
+/// The caller holds the single-flight guard for the whole fetch.
 #[cfg(not(attestation_command_standalone))]
 fn fetch_attestation(video_id: &str, locale: &str) -> Result<Value, String> {
-    let _guard = InFlightGuard::acquire(&IN_FLIGHT)?;
     let transport = opentubex_net::http::UreqTransport::new();
     let raw =
         opentubex_net::attestation::produce_raw_attestation(&transport, video_id, locale, None)
@@ -230,9 +230,18 @@ pub async fn attestation_produce(
         return Err(format!("unknown window label {:?}", window.label()));
     }
     let (video_id, locale) = validate_inputs(&video_id, locale.as_deref())?;
-    tauri::async_runtime::spawn_blocking(move || fetch_attestation(&video_id, &locale))
-        .await
-        .map_err(|_| "attestation fetch failed".to_string())?
+    // Single-flight is taken before spawning, so a renderer loop
+    // is refused here instead of queueing blocking threads that
+    // only fail; the guard moves into the blocking task, so it
+    // is held until the fetch itself ends even if this caller
+    // goes away first.
+    let guard = InFlightGuard::acquire(&IN_FLIGHT)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        fetch_attestation(&video_id, &locale)
+    })
+    .await
+    .map_err(|_| "attestation fetch failed".to_string())?
 }
 
 #[cfg(test)]

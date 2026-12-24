@@ -67,9 +67,12 @@ const DM_VIDEO_FIELDS =
 // Items count only with the identity their parser keys on, so a
 // list of empty objects (schema drift, a swallowed error) is no
 // list at all. An error payload vetoes ok even beside items.
+const isId = (value) =>
+  (typeof value === 'string' && value.trim() !== '') ||
+  (typeof value === 'number' && Number.isFinite(value) && value > 0);
 const countWith = (list, key) =>
   Array.isArray(list)
-    ? list.filter((item) => item?.[key] != null && item[key] !== '').length
+    ? list.filter((item) => isId(item?.[key])).length
     : 0;
 const isClaimId = (value) =>
   typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
@@ -85,15 +88,15 @@ export const plans = [
       Array.isArray(json?.collection)
         ? json.collection.filter(
             (row) =>
-              row?.track?.id != null || row?.playlist?.id != null ||
+              isId(row?.track?.id) || isId(row?.playlist?.id) ||
               (Array.isArray(row?.items?.collection) &&
                 row.items.collection.some(
-                  (item) => item?.id != null &&
+                  (item) => isId(item?.id) &&
                     (item.kind === 'track' || item.kind === 'playlist'),
                 )),
           ).length
         : 0,
-    error: (json) => (json?.errors?.length ? 'api-v2 errors' : null),
+    error: (json) => (Array.isArray(json?.errors) ? json.errors.length > 0 : Boolean(json?.errors)) ? 'api-v2 errors' : null,
   },
   {
     platform: 'odysee',
@@ -136,7 +139,7 @@ export const plans = [
       Array.isArray(json?.list)
         ? json.list.filter(
             (item) =>
-              item?.id != null && item.private !== true &&
+              isId(item?.id) && item.private !== true &&
               item.published !== false,
           ).length
         : 0,
@@ -148,7 +151,9 @@ export const plans = [
     url: 'https://api.bilibili.com/x/web-interface/popular?pn=1&ps=20',
     items: (json) => countWith(json?.data?.list, 'bvid'),
     error: (json) =>
-      json && json.code !== 0 ? `API code ${json.code}` : null,
+      json && json.code !== 0
+        ? `API code ${typeof json.code === 'number' ? json.code : 'unknown'}`
+        : null,
   },
   {
     platform: 'mediaccc',
@@ -167,7 +172,7 @@ export const plans = [
     items: (json) =>
       Array.isArray(json?.data)
         ? json.data.filter(
-            (item) => item?.uuid || item?.shortUUID || item?.id != null,
+            (item) => isId(item?.uuid) || isId(item?.shortUUID) || isId(item?.id),
           ).length
         : 0,
     error: (json) => (json?.detail || json?.error ? 'API error' : null),

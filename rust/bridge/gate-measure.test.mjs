@@ -77,6 +77,18 @@ test('zero assets, truncation, and same URL are flagged', async () => {
   assert.match(shell.assetWarning, /zero assets/)
 })
 
+test('report URLs carry no query string', async () => {
+  const fetchImpl = async url => url.includes('app.js')
+    ? new Response('no', { status: 404 })
+    : new Response('<script src="app.js?sig=planted-sig"></script>')
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/?token=planted-url',
+    oldUrl: 'http://127.0.0.1:9/old/', runs: 1, fetchImpl })
+  assert.equal(report.passed, false)
+  assert.ok(!JSON.stringify(report).includes('planted-'))
+  assert.equal(report.newUrl, 'http://127.0.0.1:9/new/')
+})
+
 test('parseArgs rejects mistyped flags', () => {
   assert.throws(() => parseArgs(['--new', 'a', '--old', 'b', '--run', '3']),
     /unknown flag --run/)

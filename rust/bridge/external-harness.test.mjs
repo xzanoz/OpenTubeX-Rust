@@ -45,6 +45,10 @@ test('marker counting reads search and channel pages', () => {
     '{"object_type":"video","url":"https://evil.example.test/v3abc-z.html"}]}' +
     '</script></rum-videos-grid>'
   assert.deepEqual(countRumbleChannelVideos(channel), { grids: 1, videos: 1 })
+  const dupeGrid = '<rum-videos-grid><script>{"items":[' +
+    '{"url":"/v1abc-x.html"},{"relative_url":"/v1abc-x.html"}]}' +
+    '</script></rum-videos-grid>'
+  assert.deepEqual(countRumbleChannelVideos(dupeGrid), { grids: 1, videos: 1 })
 
   // Duplicates count once, footer links settle nothing, and the
   // channel link may come from a later result than the first.
@@ -155,4 +159,22 @@ test('challenge, stream claim, and RPC error never read as ok', async () => {
   assert.equal(second.verdict.odysee.searchOk, true)
   assert.equal(second.verdict.odysee.resolveOk, false)
   assert.equal(second.verdict.odysee.channelPageOk, null)
+
+  // A resolve answer naming a different channel does not drive
+  // the channel page for the channel that was asked for.
+  const wrongChannel = async (url) => {
+    if (url.includes('rumble.com')) return new Response('', { status: 403 })
+    if (url.includes('lighthouse')) {
+      return Response.json([{ claimId: 'b'.repeat(40) }])
+    }
+    if (url.includes('m=resolve')) {
+      return Response.json({ result: { 'lbry://@Odysee': {
+        claim_id: 'a'.repeat(40), value_type: 'channel', name: '@Other'
+      } } })
+    }
+    throw new Error('channel page must not run for another channel')
+  }
+  const third = await run(parseArgs([]), wrongChannel)
+  assert.equal(third.verdict.odysee.resolveOk, false)
+  assert.equal(third.verdict.odysee.channelPageOk, null)
 })

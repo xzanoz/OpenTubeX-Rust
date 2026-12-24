@@ -68,9 +68,13 @@ jobs:
         package_json="$(jq --arg version "$version" '.version = $version' package.json)"
         printf '%s\n' "$package_json" > package.json
         printf 'name=opentubex-%s-ios-unsigned.ipa\n' "$version" >> "$GITHUB_OUTPUT"
-    - run: pnpm run capacitor:sync:ios
+    # Only the yt-dlp download talks to the GitHub API; the
+    # renderer pack, Capacitor sync and prepare steps after it
+    # run without the workflow token in their environment.
+    - run: bash _scripts/ios/setupYtDlp.sh
       env:
         GH_TOKEN: ${{ github.token }}
+    - run: pnpm run pack:ios && pnpm exec cap sync ios && node _scripts/ios/prepare.mjs
     - name: Archive and package without Apple signing credentials
       env:
         IPA_NAME: ${{ steps.package.outputs.name }}
@@ -98,6 +102,55 @@ jobs:
         sign "$app" ios/App/App/App.entitlements
         cd ios
         ditto -c -k --keepParent Payload "$IPA_NAME"
+    # if-no-files-found only proves a file exists; an empty or
+    # truncated archive, a simulator bundle, or one missing its
+    # extensions would still upload green. Parse the IPA itself:
+    # exactly one Payload app, the Release bundle identifier and
+    # device platform, a non-empty Mach-O executable, and both
+    # app extensions the signing step above ad-hoc signed.
+    - name: Verify unsigned IPA contents
+      env:
+        IPA_PATH: ios/${{ steps.package.outputs.name }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        test -s "$IPA_PATH"
+        IPA_PATH="$IPA_PATH" python3 - <<'PY'
+        import os, plistlib, sys, zipfile
+        path = os.environ["IPA_PATH"]
+        with zipfile.ZipFile(path) as z:
+            if z.testzip() is not None:
+                sys.exit(f"{path}: corrupt zip entry")
+            names = z.namelist()
+            plists = [n for n in names
+                      if n.startswith("Payload/") and n.endswith(".app/Info.plist")
+                      and n.count("/") == 2]
+            if len(plists) != 1:
+                sys.exit(f"{path}: expected one Payload/*.app, found {plists}")
+            app = plists[0][:-len("/Info.plist")]
+            info = plistlib.loads(z.read(plists[0]))
+            if info.get("CFBundleIdentifier") != "org.opentubex.app":
+                sys.exit(f"{path}: CFBundleIdentifier is not org.opentubex.app")
+            if info.get("DTPlatformName") != "iphoneos":
+                sys.exit(f"{path}: DTPlatformName is not iphoneos")
+            if not info.get("CFBundleShortVersionString"):
+                sys.exit(f"{path}: CFBundleShortVersionString is empty")
+            exe = info.get("CFBundleExecutable", "")
+            if not exe or "/" in exe:
+                sys.exit(f"{path}: CFBundleExecutable is empty or escapes the bundle")
+            entry = f"{app}/{exe}"
+            if entry not in names or z.getinfo(entry).file_size == 0:
+                sys.exit(f"{path}: missing or empty executable {entry}")
+            magic = z.read(entry)[:4]
+            if magic not in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
+                sys.exit(f"{path}: executable is not Mach-O")
+            for appex in ("OpenTubeXWidgets", "OpenTubeXShare"):
+                prefix = f"{app}/PlugIns/{appex}.appex/"
+                if not any(n.startswith(prefix) and not n.endswith("/")
+                           and z.getinfo(n).file_size > 0 for n in names):
+                    sys.exit(f"{path}: missing or empty {prefix}")
+        print(f"{path}: {os.path.getsize(path)} bytes, contents verified")
+        PY
     - name: Upload unsigned IPA
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:

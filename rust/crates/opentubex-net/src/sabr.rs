@@ -99,6 +99,12 @@ const MAX_UMP_METADATA_ENTRIES: usize = 4096;
 /// handed to the caller, so none may ride the full media budget.
 const MAX_UMP_METADATA_BYTES: usize = 1024 * 1024;
 
+/// Longest `xtags` kept, the bridge's own cap for the string form.
+/// A longer received value cannot name the wanted format, and
+/// copying it out of every media header would let one header
+/// allocate up to the whole response budget.
+const MAX_XTAGS_BYTES: usize = 256;
+
 /// The only headers a SABR POST carries (`SabrSchemePlugin.js`
 /// request init). Anonymous by construction: no `Authorization`, no
 /// `Cookie`, nothing the bridge forwards in its own header map.
@@ -201,6 +207,9 @@ impl FormatId {
     pub fn parse(text: &str) -> Option<Self> {
         let (itag, rest) = text.split_once('-')?;
         let (last_modified, xtags) = rest.split_once('-')?;
+        if xtags.len() > MAX_XTAGS_BYTES {
+            return None;
+        }
         Some(Self {
             itag: itag.parse().ok()?,
             last_modified: last_modified.parse().ok()?,
@@ -239,6 +248,11 @@ impl FormatId {
                 (1, ProtoValue::Varint(v)) => format.itag = v as i32,
                 (2, ProtoValue::Varint(v)) => format.last_modified = v,
                 (3, ProtoValue::Bytes(v)) => {
+                    // Reject, not truncate: a cut value could alias
+                    // the wanted format's xtags.
+                    if v.len() > MAX_XTAGS_BYTES {
+                        return None;
+                    }
                     format.xtags = Some(String::from_utf8_lossy(v).into_owned())
                 }
                 _ => {}
@@ -1093,6 +1107,11 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
 
         match part_type {
             part_id::MEDIA_HEADER => {
+                // Non-media parts all charge the entry budget: a
+                // body of two-byte headers/protection/reload parts
+                // must not loop tens of millions of times inside
+                // the media cap. Real responses carry a handful.
+                charge_metadata(1, 0)?;
                 if header.is_none() {
                     if let Some(candidate) = MediaHeader::decode(payload) {
                         if wanted
@@ -1160,9 +1179,12 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 }
             }
             part_id::NEXT_REQUEST_POLICY => {
-                let policy = NextRequestPolicy::decode(payload);
-                charge_metadata(1, policy.playback_cookie.as_ref().map_or(0, Vec::len))?;
-                parsed.next_request_policy = Some(policy);
+                // Charge the cookie's length from the slice before
+                // decode copies it: charging after the copy let an
+                // over-budget cookie allocate up to the response
+                // cap first.
+                charge_metadata(1, proto_bytes_field(payload, 7).map_or(0, <[u8]>::len))?;
+                parsed.next_request_policy = Some(NextRequestPolicy::decode(payload));
             }
             part_id::SABR_REDIRECT => {
                 // Only an allowlisted target is stored at all, so
@@ -1170,7 +1192,11 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 // session apply step would have ignored. A later
                 // valid redirect still replaces an earlier one; an
                 // invalid one leaves the stored value untouched.
-                if let Some(url) = proto_string_field(payload, 1) {
+                // Length is judged on the slice, before any copy.
+                if let Some(url) = proto_bytes_field(payload, 1)
+                    .filter(|url| url.len() <= MAX_SABR_URL_BYTES)
+                    .map(|url| String::from_utf8_lossy(url).into_owned())
+                {
                     if validate_sabr_url(&url).is_ok() {
                         charge_metadata(1, url.len())?;
                         parsed.redirect_url = Some(url);
@@ -1180,15 +1206,16 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
             part_id::SABR_ERROR => {
                 // The type string is server input echoed in the
                 // error: keep only the short identifier shape the
-                // server actually sends, never arbitrary text.
-                let kind = proto_string_field(payload, 1).unwrap_or_default();
+                // server actually sends, never arbitrary text, and
+                // judge the slice before copying it.
+                let kind = proto_bytes_field(payload, 1).unwrap_or_default();
                 let kind = if !kind.is_empty()
                     && kind.len() <= 64
                     && kind
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
                 {
-                    kind
+                    String::from_utf8_lossy(kind).into_owned()
                 } else {
                     "unknown".to_owned()
                 };
@@ -1198,12 +1225,14 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 });
             }
             part_id::STREAM_PROTECTION_STATUS => {
+                charge_metadata(1, 0)?;
                 parsed.stream_protection_status =
                     proto_varint_field(payload, 1).map(|status| status as i32);
             }
             part_id::SABR_CONTEXT_UPDATE => {
+                // Same charge-before-copy as the playback cookie.
+                charge_metadata(1, proto_bytes_field(payload, 3).map_or(0, <[u8]>::len))?;
                 if let Some(update) = SabrContextUpdate::decode(payload) {
-                    charge_metadata(1, update.value.len())?;
                     parsed.context_events.push(SabrContextEvent::Update(update));
                 }
             }
@@ -1217,7 +1246,10 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                     .context_events
                     .push(SabrContextEvent::SendingPolicy(policy));
             }
-            part_id::RELOAD_PLAYER_RESPONSE => parsed.reload_player = true,
+            part_id::RELOAD_PLAYER_RESPONSE => {
+                charge_metadata(1, 0)?;
+                parsed.reload_player = true;
+            }
             part_id::CUEPOINT_LIST => {
                 charge_metadata(1, payload.len())?;
                 parsed.cuepoint_lists.push(payload.to_vec());
@@ -1891,8 +1923,12 @@ fn ebml_element(raw: &[u8], offset: usize) -> Result<(EbmlElement<'_>, usize), E
     let size_bytes = raw
         .get(size_at..size_at + size_len)
         .ok_or_else(|| Error::Protocol("truncated EBML element".into()))?;
-    let mut size = u64::from(size_bytes[0] & (0xff >> size_len));
-    let mut unknown = size == u64::from(0xffu8 >> size_len);
+    // An 8-byte size vint (the standard unknown-size Segment
+    // header is `01 ff ff ff ff ff ff ff`) carries no value bits
+    // in its first byte; `0xffu8 >> 8` would overflow the shift.
+    let mask = if size_len == 8 { 0 } else { 0xffu8 >> size_len };
+    let mut size = u64::from(size_bytes[0] & mask);
+    let mut unknown = size == u64::from(mask);
     for byte in &size_bytes[1..] {
         unknown &= *byte == 0xff;
         size = (size << 8) | u64::from(*byte);
@@ -2577,10 +2613,6 @@ fn proto_bytes_field(bytes: &[u8], wanted: u32) -> Option<&[u8]> {
     None
 }
 
-fn proto_string_field(bytes: &[u8], wanted: u32) -> Option<String> {
-    proto_bytes_field(bytes, wanted).map(|value| String::from_utf8_lossy(value).into_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3220,6 +3252,46 @@ mod tests {
         put_bytes_field(&mut policy, 7, &vec![0; MAX_UMP_METADATA_BYTES + 1]);
         let body = part(part_id::NEXT_REQUEST_POLICY, &policy);
         assert_eq!(parse_ump_response(&body, &wanted()), Err(Error::TooLarge));
+
+        // Same for a context value, judged before it is copied.
+        let mut update = Vec::new();
+        put_varint_field(&mut update, 1, 5);
+        put_bytes_field(&mut update, 3, &vec![0; MAX_UMP_METADATA_BYTES + 1]);
+        let body = part(part_id::SABR_CONTEXT_UPDATE, &update);
+        assert_eq!(parse_ump_response(&body, &wanted()), Err(Error::TooLarge));
+
+        // Known two-byte parts charge the entry budget too, not
+        // just unknown ones: protection, header, and reload floods
+        // stop at the same cap.
+        for part_type in [
+            part_id::STREAM_PROTECTION_STATUS,
+            part_id::MEDIA_HEADER,
+            part_id::RELOAD_PLAYER_RESPONSE,
+        ] {
+            let mut body = Vec::new();
+            for _ in 0..=MAX_UMP_METADATA_ENTRIES {
+                body.extend(part(part_type, &[]));
+            }
+            assert_eq!(
+                parse_ump_response(&body, &wanted()),
+                Err(Error::TooLarge),
+                "part {part_type}"
+            );
+        }
+
+        // An over-long xtags in a received header neither copies
+        // nor aliases the wanted format; the string form refuses
+        // it too.
+        let long_xtags = FormatId {
+            itag: wanted().format_id.itag,
+            last_modified: wanted().format_id.last_modified,
+            xtags: Some("x".repeat(MAX_XTAGS_BYTES + 1)),
+        };
+        assert_eq!(FormatId::parse(&long_xtags.to_string_id()), None);
+        let mut body = media_header(1, &long_xtags, 2, false, Some(3));
+        body.extend(media_part(part_id::MEDIA, 1, b"abc"));
+        body.extend(media_part(part_id::MEDIA_END, 1, b""));
+        assert_eq!(parse_ump_response(&body, &wanted()).unwrap().media, None);
     }
 
     #[test]
@@ -4007,6 +4079,42 @@ mod tests {
         assert_eq!(
             InitIndex::from_ranges(&raw, index.init_range, index.index_range).unwrap(),
             index
+        );
+    }
+
+    #[test]
+    fn ebml_eight_byte_size_vint_reads_known_and_unknown_sizes() {
+        // The standard WebM Segment header carries its unknown
+        // size as an 8-byte vint; that width must not overflow
+        // the mask shift or read as a huge known size.
+        let unknown = [
+            0xbb, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 2, 3,
+        ];
+        let (element, next) = ebml_element(&unknown, 0).unwrap();
+        assert_eq!(element.declared_size, None);
+        assert_eq!(element.data, &[1, 2, 3]);
+        assert_eq!(next, unknown.len());
+
+        let known = [0xbb, 0x01, 0, 0, 0, 0, 0, 0, 3, 1, 2, 3];
+        let (element, next) = ebml_element(&known, 0).unwrap();
+        assert_eq!(element.declared_size, Some(3));
+        assert_eq!(element.data, &[1, 2, 3]);
+        assert_eq!(next, known.len());
+
+        // End to end: the fixture's 1-byte unknown Segment size
+        // swapped for the standard 8-byte form shifts every
+        // offset by seven and still parses.
+        let mut info = ebml(&[0x2a, 0xd7, 0xb1], &1_000_000u32.to_be_bytes());
+        info.extend(ebml(&[0x44, 0x89], &10_000f64.to_be_bytes()));
+        let (raw, segment_data_at, _) = webm_raw(&info, &cue_point(0, Some(100)));
+        let mut spliced = raw[..segment_data_at - 1].to_vec();
+        spliced.extend_from_slice(&[0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        spliced.extend_from_slice(&raw[segment_data_at..]);
+        let index = parse_init_index(&spliced).unwrap();
+        assert_eq!(index.first_offset, segment_data_at as u64 + 7);
+        assert_eq!(
+            index.references[0].start_byte,
+            segment_data_at as u64 + 7 + 100
         );
     }
 

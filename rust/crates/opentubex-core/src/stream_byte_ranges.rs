@@ -135,9 +135,17 @@ fn read_ebml_element_header(bytes: &[u8], offset: u64) -> Option<EbmlElementHead
         return None;
     }
 
-    let mut size = u64::from(bytes[size_offset] & (0xff >> size_length));
+    // An 8-byte size vint (the standard unknown-size Segment form)
+    // has no marker bits left in its first byte; shifting by 8
+    // would overflow.
+    let first_byte_mask = if size_length >= 8 {
+        0
+    } else {
+        0xffu8 >> size_length
+    };
+    let mut size = u64::from(bytes[size_offset] & first_byte_mask);
     // An all-ones value marks an element with an unknown size.
-    let mut unknown_size = size == u64::from(0xffu8 >> size_length);
+    let mut unknown_size = size == u64::from(first_byte_mask);
     for i in 1..size_length {
         let byte = bytes[size_offset + i];
         unknown_size &= byte == 0xff;
@@ -364,6 +372,24 @@ mod tests {
         children.extend(ebml(&[0x1c, 0x53, 0xbb, 0x6b], 3, 3)); // Cues
         let bytes = webm(children);
         // EBML header 9 bytes, segment header 5, filler 7: cues at 21.
+        assert_eq!(
+            parse_stream_byte_ranges(&bytes, true),
+            ParseResult::Ranges(StreamByteRanges {
+                init_range: ByteRange { start: 0, end: 20 },
+                index_range: ByteRange { start: 21, end: 28 },
+            })
+        );
+    }
+
+    #[test]
+    fn webm_segment_unknown_size_8_byte_vint() {
+        // The standard unknown-size Segment form is an 8-byte size
+        // vint (01 ff ff ff ff ff ff ff); it must not overflow the
+        // first-byte mask shift.
+        let mut bytes = ebml(&[0x1a, 0x45, 0xdf, 0xa3], 4, 4);
+        bytes.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]);
+        bytes.extend_from_slice(&[0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        bytes.extend(ebml(&[0x1c, 0x53, 0xbb, 0x6b], 3, 3)); // Cues
         assert_eq!(
             parse_stream_byte_ranges(&bytes, true),
             ParseResult::Ranges(StreamByteRanges {

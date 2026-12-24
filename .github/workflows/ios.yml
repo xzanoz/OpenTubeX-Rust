@@ -3,7 +3,8 @@ name: iOS and iPadOS
 on:
   # The suite only runs on macOS runners, which are scarce, so pull requests
   # don't run it. Each push to development that changes native code runs it on
-  # an iPhone, and the nightly run covers renderer changes on both devices.
+  # an iPhone simulator, and the nightly run covers renderer changes on
+  # both simulator families (iPhone and iPad). Neither is a device run.
   push:
     branches: [ development ]
     paths:
@@ -99,9 +100,13 @@ jobs:
       with:
         python-version: '3.14'
     - run: pnpm run ci
-    - run: pnpm run capacitor:sync:ios
+    # Only the yt-dlp download talks to the GitHub API; the
+    # renderer pack, Capacitor sync and prepare steps after it
+    # run without the workflow token in their environment.
+    - run: bash _scripts/ios/setupYtDlp.sh
       env:
         GH_TOKEN: ${{ github.token }}
+    - run: pnpm run pack:ios && pnpm exec cap sync ios && node _scripts/ios/prepare.mjs
     - name: Boot an installed simulator
       # Intel runners can take minutes to list simulators and migrate data on
       # the first boot.
@@ -258,7 +263,7 @@ jobs:
         if-no-files-found: ignore
 
   device:
-    name: Package device IPA
+    name: Package unsigned iOS IPA (not a device test)
     if: github.event_name == 'workflow_dispatch'
     needs: simulator
     permissions:

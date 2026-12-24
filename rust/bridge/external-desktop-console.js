@@ -69,7 +69,7 @@
   const redact = value => value == null ? null : value
     .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
     .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
-    .replace(/\b[\w-]*(token|password|authorization|cookie|secret|user_code|device_code)(["' :=]+)[^\s"',}]+/gi,
+    .replace(/\b[\w-]*(token|password|authorization|cookie|secret|user_code|device_code|api_key|session|credential)(["' :=]+)[^\s"',}]+/gi,
       '$1$2[redacted]')
   // Recorded hash is the path only; the full hash stays internal
   // for step matching, where the platform query matters.

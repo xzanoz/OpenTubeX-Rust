@@ -1087,14 +1087,19 @@ fn parse_hex_color(value: &str) -> Option<(u8, u8, u8)> {
 }
 
 /// The custom palette for a resolved `custom:<id>` theme: the
-/// background and accent from the `customThemes` setting (the
-/// array itself, or its JSON spelling, as in
+/// colors from the `customThemes` setting (the array itself,
+/// or its JSON spelling, as in
 /// `screens::misc::custom_theme_seed`), as inline custom
 /// properties over the built-in light/dark palette, plus
 /// whether the background luminance reads as light (the same
 /// weighted luminance `upsert_custom_theme` stores as
-/// `isDark`). `None` for a non-custom theme, a missing id, or
-/// a missing/invalid color, so the caller falls back to the
+/// `isDark`). Background and accent are required; the other
+/// `src/customTheme.js` fields that map onto a renderer token
+/// (text, surfaces, border, error, shadow) apply only when
+/// present and valid, so a missing or broken field keeps the
+/// built-in palette value for that token. `None` for a
+/// non-custom theme, a missing id, or a missing/invalid
+/// background or accent, so the caller falls back to the
 /// built-in palette instead of painting a broken theme.
 #[cfg(any(target_arch = "wasm32", test))]
 fn custom_theme_palette(
@@ -1119,35 +1124,72 @@ fn custom_theme_palette(
     };
     let background = color("background")?;
     // The editor seed falls back from accent to primary; the
-    // same fallback here keeps imported themes painting.
-    let accent = color("accent").or_else(|| color("primary"))?;
+    // same fallback here keeps imported themes painting, and
+    // the hover shade follows whichever field supplied it.
+    let (accent, accent_hover) = match color("accent") {
+        Some(accent) => (accent, color("accentHover").unwrap_or(accent)),
+        None => {
+            let primary = color("primary")?;
+            (primary, color("primaryHover").unwrap_or(primary))
+        }
+    };
     let luminance = 0.2126 * f64::from(background.0)
         + 0.7152 * f64::from(background.1)
         + 0.0722 * f64::from(background.2);
     let light = luminance >= 128.0;
     let hex = |(red, green, blue): (u8, u8, u8)| format!("#{red:02x}{green:02x}{blue:02x}");
-    Some((
-        light,
-        vec![
-            (
-                "color-scheme",
-                if light { "light" } else { "dark" }.to_owned(),
+    let mut properties = vec![
+        (
+            "color-scheme",
+            if light { "light" } else { "dark" }.to_owned(),
+        ),
+        ("--bg", hex(background)),
+        ("--accent", hex(accent)),
+        ("--accent-hover", hex(accent_hover)),
+        (
+            "--accent-soft",
+            format!(
+                "rgba({}, {}, {}, {})",
+                accent.0,
+                accent.1,
+                accent.2,
+                if light { "0.1" } else { "0.16" }
             ),
-            ("--bg", hex(background)),
-            ("--accent", hex(accent)),
-            ("--accent-hover", hex(accent)),
-            (
-                "--accent-soft",
-                format!(
-                    "rgba({}, {}, {}, {})",
-                    accent.0,
-                    accent.1,
-                    accent.2,
-                    if light { "0.1" } else { "0.16" }
-                ),
+        ),
+    ];
+    // Optional fields, named as in `CUSTOM_THEME_COLORS` in
+    // `src/customTheme.js`. Each applies only when it parses
+    // as a strict hex color; otherwise the token keeps the
+    // built-in palette value `apply_theme` already set.
+    // `border` keeps the legacy fallback to `tertiaryText`
+    // that `normalizeCustomTheme` applies.
+    for (token, field) in [
+        ("--text", "primaryText"),
+        ("--text-muted", "secondaryText"),
+        ("--bg-raised", "cardBackground"),
+        ("--bg-hover", "sideNavHover"),
+        ("--bg-input", "searchBar"),
+        ("--error", "error"),
+    ] {
+        if let Some(value) = color(field) {
+            properties.push((token, hex(value)));
+        }
+    }
+    if let Some(value) = color("border").or_else(|| color("tertiaryText")) {
+        properties.push(("--border", hex(value)));
+    }
+    // `primaryShadow` is a color, not a full shadow; keep the
+    // built-in geometry and alpha, recolored from its channels.
+    if let Some((red, green, blue)) = color("primaryShadow") {
+        properties.push((
+            "--shadow",
+            format!(
+                "0 8px 24px rgba({red}, {green}, {blue}, {})",
+                if light { "0.14" } else { "0.45" }
             ),
-        ],
-    ))
+        ));
+    }
+    Some((light, properties))
 }
 
 /// Applies the resolved theme to the document root: the
@@ -1157,8 +1199,8 @@ fn custom_theme_palette(
 /// change (or an import) repaints at once instead of waiting
 /// for the OS scheme. Named themes share their light/dark
 /// palette until their own tokens land in `styles.css`; a
-/// `custom:<id>` theme overlays its stored background and
-/// accent on the palette its luminance selects, and a missing
+/// `custom:<id>` theme overlays its stored colors on the
+/// palette its luminance selects, and a missing
 /// or broken custom theme keeps the built-in palette.
 fn apply_theme(data: &AppData) {
     #[cfg(target_arch = "wasm32")]
@@ -5023,6 +5065,193 @@ fn mark_twitch_follow_merged(data: &mut AppData, account_id: &str) {
         .insert(TWITCH_FOLLOW_MERGED_SETTING.into(), Value::Array(ids));
 }
 
+/// The shell's `twitch_account_follows` answer: the sign-in it
+/// read and every channel that account follows, `(id, login,
+/// name)`. Anything malformed is `None`, never a partial list:
+/// the merge reads missing channels as unfollows, so a list
+/// that cannot be trusted whole must not merge at all.
+type TwitchAccountFollows = (String, Vec<(String, String, String)>);
+
+fn twitch_account_follows_from_value(value: &Value) -> Option<TwitchAccountFollows> {
+    let sign_in_id = value.get("signInId")?.as_str()?.trim();
+    if sign_in_id.is_empty() || sign_in_id.len() > 128 || sign_in_id.chars().any(char::is_control) {
+        return None;
+    }
+    let channels = value.get("channels")?.as_array()?;
+    // The shell caps the read at 200 pages of 100.
+    if channels.len() > 20_000 {
+        return None;
+    }
+    let mut follows = Vec::with_capacity(channels.len());
+    for channel in channels {
+        let id = channel.get("id")?.as_str()?;
+        let login = channel.get("login")?.as_str()?;
+        if !opentubex_core::twitch_urls::is_twitch_id(id)
+            || !opentubex_core::twitch_urls::is_twitch_login(login)
+        {
+            return None;
+        }
+        let name = channel
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(login);
+        follows.push((
+            id.to_owned(),
+            login.to_ascii_lowercase(),
+            name.chars().take(100).collect(),
+        ));
+    }
+    Some((sign_in_id.to_owned(), follows))
+}
+
+/// The numeric Twitch channel ids the local list holds now:
+/// the ids the account comparison speaks in. A plain-web
+/// login-id entry names no id until a sync upgrades it.
+fn twitch_local_follow_ids(data: &AppData) -> std::collections::HashSet<String> {
+    data.setting("followedChannels")
+        .and_then(Value::as_array)
+        .map(|channels| {
+            channels
+                .iter()
+                .filter(|channel| channel.get("platform").and_then(Value::as_str) == Some("twitch"))
+                .filter_map(|channel| channel.get("id").and_then(Value::as_str))
+                .filter(|id| opentubex_core::twitch_urls::is_twitch_id(id))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Merges the account's follows into the local mirror
+/// (`syncFollows` in `twitchFollowSync.js`, through the core
+/// diff): the first sync for a sign-in only adds, later syncs
+/// also drop channels unfollowed on Twitch since the last one,
+/// and a channel still pending an unfollow here is never added
+/// back. Channels followed only here stay. The comparison base
+/// lands in `twitchAccountSyncState` under the sign-in id, the
+/// same key the shell's `twitch_set_follow` folds into, so a
+/// confirmed follow or unfollow between syncs moves the base
+/// with it. Returns `(added, removed)`.
+fn merge_twitch_account_follows(
+    data: &mut AppData,
+    sign_in_id: &str,
+    remote: &[(String, String, String)],
+    local_at_read: &std::collections::HashSet<String>,
+    now_ms: i64,
+) -> (usize, usize) {
+    let state = data
+        .setting("twitchAccountSyncState")
+        .filter(|state| state.get("key").and_then(Value::as_str) == Some(sign_in_id));
+    let previous: Option<Vec<String>> = state
+        .and_then(|state| state.get("follows"))
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+    let pending: Vec<(String, bool)> = state
+        .and_then(|state| state.get("pendingFollows"))
+        .and_then(Value::as_array)
+        .map(|changes| {
+            changes
+                .iter()
+                .filter_map(|change| {
+                    let pair = change.as_array()?;
+                    Some((pair.first()?.as_str()?.to_owned(), pair.get(1)?.as_bool()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let diff = opentubex_core::youtube_sync_merge::diff_account_channels(
+        previous.as_deref(),
+        remote,
+        |(id, _, _)| id,
+        &twitch_local_follow_ids(data),
+        Some(local_at_read),
+        &opentubex_core::youtube_sync_merge::DiffAccountChannelsOptions {
+            // Twitch lists every follow, so an empty list means
+            // the account follows no one.
+            empty_means_none: true,
+            pending: pending.clone(),
+        },
+    );
+    let mut followed = data
+        .setting("followedChannels")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let removed: std::collections::HashSet<&str> =
+        diff.removed_ids.iter().map(String::as_str).collect();
+    followed.retain(|channel| {
+        !(channel.get("platform").and_then(Value::as_str) == Some("twitch")
+            && channel
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| removed.contains(id)))
+    });
+    // A channel the mirror holds in the plain-web login shape
+    // takes its numeric id, so a later account unfollow can
+    // drop it by id like every other entry.
+    for (id, login, _) in remote {
+        if let Some(entry) = followed
+            .iter_mut()
+            .find(|channel| twitch_follow_entry_matches(channel, login))
+        {
+            if entry.get("id").and_then(Value::as_str) != Some(id.as_str()) {
+                if let Some(entry) = entry.as_object_mut() {
+                    entry.insert("id".into(), json!(id));
+                }
+            }
+        }
+    }
+    let mut added = 0;
+    for (id, login, name) in &diff.added {
+        if !followed
+            .iter()
+            .any(|channel| twitch_follow_entry_matches(channel, login))
+        {
+            followed.push(json!({
+                "platform": "twitch",
+                "id": id,
+                "name": name,
+                "url": format!("https://www.twitch.tv/{login}"),
+            }));
+            added += 1;
+        }
+    }
+    data.settings
+        .insert("followedChannels".into(), Value::Array(followed));
+    data.settings.insert(
+        "twitchAccountSyncState".into(),
+        json!({
+            "key": sign_in_id,
+            "follows": diff.next_ids,
+            "pendingFollows": pending
+                .iter()
+                .map(|(id, follow)| json!([id, follow]))
+                .collect::<Vec<_>>(),
+            "syncedAt": now_ms,
+        }),
+    );
+    (added, diff.removed_ids.len())
+}
+
+/// Whether a panel-open sync may read Twitch again: at most
+/// once a minute (`MIN_SYNC_INTERVAL_MS`), so opening panels
+/// never turns into polling. A sign-in sync forces past this.
+fn twitch_follow_sync_due(data: &AppData, now_ms: i64) -> bool {
+    let synced_at = data
+        .setting("twitchAccountSyncState")
+        .and_then(|state| state.get("syncedAt"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    now_ms - synced_at >= 60_000
+}
+
 /// The account identity a shell answer carries (`account` in
 /// `twitch_account_status` and the sign-in poll): id, login,
 /// name, avatar, and never a token, which stays in the shell.
@@ -5162,42 +5391,117 @@ fn twitch_following_mirror(data: &AppData, login: &str) -> bool {
     twitch_following_from_data(data, login).unwrap_or(false)
 }
 
-/// Merges the local Twitch follows into a freshly signed-in
-/// account, once per account (see [`twitch_follow_merge_plan`]):
-/// each local login is followed on the account through the
-/// shell, one at a time, and only a fully confirmed merge is
-/// marked done, so a failure retries at the next sign-in
-/// instead of silently dropping follows. Either way the
-/// panel's follow state then reads the mirror the merge just
-/// established; an account follow the local list never held
-/// stays unknown to this build until the shell can read the
-/// account's follows, so following it again is a confirmed
-/// no-op rather than a claimed state.
-fn merge_twitch_follows_once(
+/// Reads the account's follows through the shell and merges
+/// them into the local mirror ([`merge_twitch_account_follows`]),
+/// then the panel's follow state reads that mirror. Runs when
+/// a panel opens on a verified account and right after
+/// sign-in, never on a timer; panel opens are throttled to
+/// once a minute, a sign-in forces. A failed read keeps the
+/// mirror as it was and says so on the panel, with the follow
+/// state read from that mirror rather than left unknown.
+fn sync_twitch_account_follows(
     data: RwSignal<AppData>,
     signals: TwitchSignals,
-    account_id: String,
     login: Option<String>,
+    force: bool,
 ) {
-    let Some(plan) = twitch_follow_merge_plan(&data.get_untracked(), &account_id) else {
+    if !force && !twitch_follow_sync_due(&data.get_untracked(), now_ms()) {
         if let Some(login) = &login {
             signals
                 .following
                 .set(Some(twitch_following_mirror(&data.get_untracked(), login)));
         }
         return;
+    }
+    // Changes made here while Twitch answers are not in its
+    // list yet; the merge must not undo them.
+    let local_at_read = twitch_local_follow_ids(&data.get_untracked());
+    signals.follow_action.update(|action| action.start());
+    invoke_shell(
+        "twitch_account_follows",
+        json!({}),
+        Box::new(move |reply| {
+            let settle = |signals: TwitchSignals| {
+                if let Some(login) = &login {
+                    signals
+                        .following
+                        .set(Some(twitch_following_mirror(&data.get_untracked(), login)));
+                }
+            };
+            match reply {
+                Ok(reply) => match twitch_account_follows_from_value(&reply) {
+                    // Signed out (or into another account) while
+                    // the read was on its way: this list is no
+                    // longer the source, so it merges nothing.
+                    Some(_) if signals.account.get_untracked().is_none() => {
+                        signals.follow_action.update(|action| action.succeed());
+                        settle(signals);
+                    }
+                    Some((sign_in_id, remote)) => {
+                        data.update(|data| {
+                            merge_twitch_account_follows(
+                                data,
+                                &sign_in_id,
+                                &remote,
+                                &local_at_read,
+                                now_ms(),
+                            );
+                        });
+                        signals.follow_action.update(|action| action.succeed());
+                        settle(signals);
+                    }
+                    None => {
+                        signals.follow_action.update(|action| {
+                            action.fail(
+                                "Syncing followed channels",
+                                "Twitch returned no followed channels",
+                            )
+                        });
+                        settle(signals);
+                    }
+                },
+                Err(message) => {
+                    signals
+                        .follow_action
+                        .update(|action| action.fail("Syncing followed channels", &message));
+                    settle(signals);
+                }
+            }
+        }),
+    );
+}
+
+/// Merges the local Twitch follows into a freshly signed-in
+/// account, once per account (see [`twitch_follow_merge_plan`]):
+/// each local login is followed on the account through the
+/// shell, one at a time, and only a fully confirmed merge is
+/// marked done, so a failure retries at the next sign-in
+/// instead of silently dropping follows. Once the push settles
+/// cleanly, the account's follows sync back into the mirror
+/// ([`sync_twitch_account_follows`]), so follows the account
+/// already held show too; a failed push keeps its error on the
+/// panel and skips the read until the merge lands.
+fn merge_twitch_follows_once(
+    data: RwSignal<AppData>,
+    signals: TwitchSignals,
+    account_id: String,
+    login: Option<String>,
+    force_sync: bool,
+) {
+    let Some(plan) = twitch_follow_merge_plan(&data.get_untracked(), &account_id) else {
+        sync_twitch_account_follows(data, signals, login, force_sync);
+        return;
     };
     if plan.is_empty() {
         data.update(|data| mark_twitch_follow_merged(data, &account_id));
-        if login.is_some() {
-            signals.following.set(Some(false));
-        }
+        sync_twitch_account_follows(data, signals, login, force_sync);
         return;
     }
     signals.follow_action.update(|action| action.start());
-    push_twitch_follow_merge(data, signals, account_id, login, plan, 0, 0);
+    push_twitch_follow_merge(data, signals, account_id, login, plan, 0, 0, force_sync);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_twitch_follow_merge(
     data: RwSignal<AppData>,
     signals: TwitchSignals,
@@ -5206,11 +5510,12 @@ fn push_twitch_follow_merge(
     plan: Vec<String>,
     index: usize,
     failed: usize,
+    force_sync: bool,
 ) {
     let Some(channel) = plan.get(index).cloned() else {
         if failed == 0 {
             data.update(|data| mark_twitch_follow_merged(data, &account_id));
-            signals.follow_action.update(|action| action.succeed());
+            sync_twitch_account_follows(data, signals, login, force_sync);
         } else {
             signals.follow_action.update(|action| {
                 action.fail(
@@ -5218,11 +5523,11 @@ fn push_twitch_follow_merge(
                     "Some followed channels could not be merged into your Twitch account. They stay in this app's list and merge again at the next sign-in.",
                 )
             });
-        }
-        if let Some(login) = &login {
-            signals
-                .following
-                .set(Some(twitch_following_mirror(&data.get_untracked(), login)));
+            if let Some(login) = &login {
+                signals
+                    .following
+                    .set(Some(twitch_following_mirror(&data.get_untracked(), login)));
+            }
         }
         return;
     };
@@ -5244,6 +5549,7 @@ fn push_twitch_follow_merge(
                 plan,
                 index + 1,
                 failed + usize::from(!confirmed),
+                force_sync,
             );
         }),
     );
@@ -5277,7 +5583,7 @@ fn poll_twitch_sign_in(data: RwSignal<AppData>, signals: TwitchSignals, login: O
                         // until that settles the local list must
                         // not claim the follow state.
                         signals.following.set(None);
-                        merge_twitch_follows_once(data, signals, account.id, login.clone());
+                        merge_twitch_follows_once(data, signals, account.id, login.clone(), true);
                         if let Some(login) = login {
                             refresh_twitch_rewards(login, signals);
                         }
@@ -5409,6 +5715,10 @@ const TWITCH_SIGN_IN_ENDED: &str =
 /// - `twitch_set_follow` `{login, follow}` answers the new
 ///   follow state; the shell persists `followedChannels` and
 ///   syncs the account, so the renderer only mirrors the answer
+/// - `twitch_account_follows` answers `{signInId, channels}`,
+///   every channel the account follows; the renderer merges it
+///   into the mirror when a panel opens on a verified account
+///   (throttled to once a minute) and right after sign-in
 ///
 /// Follows have one source at a time ([`twitch_follow_source`]):
 /// signed in, the account, with the local list merging into it
@@ -5537,6 +5847,7 @@ fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShe
                                                 signals,
                                                 account.id,
                                                 login.clone(),
+                                                false,
                                             );
                                         }
                                         if let Some(login) = login {
@@ -10487,6 +10798,106 @@ mod tests {
     }
 
     #[test]
+    fn twitch_account_follows_sync_merges_without_resurrecting_unfollows() {
+        // The shell answer parses whole or not at all.
+        let answer = json!({
+            "signInId": "sign-in-1",
+            "channels": [
+                { "id": "7", "login": "Streamer", "name": "Streamer" },
+                { "id": "9", "login": "other", "name": "" },
+            ],
+        });
+        let (sign_in_id, remote) = twitch_account_follows_from_value(&answer).unwrap();
+        assert_eq!(sign_in_id, "sign-in-1");
+        assert_eq!(remote[0].1, "streamer");
+        assert_eq!(remote[1].2, "other");
+        for broken in [
+            json!({ "channels": [] }),
+            json!({ "signInId": "s", "channels": [{ "id": "x", "login": "ok", "name": "Ok" }] }),
+            json!({ "signInId": "s", "channels": [{ "id": "7", "login": "not a login", "name": "Ok" }] }),
+        ] {
+            assert!(
+                twitch_account_follows_from_value(&broken).is_none(),
+                "{broken}"
+            );
+        }
+
+        // First sync only adds: a local-only channel and another
+        // platform stay, a login-shape entry takes its numeric
+        // id instead of duplicating, and the base is written.
+        let mut data = AppData::default();
+        data.settings.insert(
+            "followedChannels".into(),
+            json!([
+                { "platform": "twitch", "id": "streamer", "name": "streamer",
+                  "url": "https://www.twitch.tv/streamer" },
+                { "platform": "twitch", "id": "5", "name": "Local Only",
+                  "url": "https://www.twitch.tv/localonly" },
+                { "platform": "rumble", "id": "other", "name": "Other",
+                  "url": "https://rumble.com/c/other" },
+            ]),
+        );
+        let at_read = twitch_local_follow_ids(&data);
+        assert_eq!(
+            merge_twitch_account_follows(&mut data, "sign-in-1", &remote, &at_read, 1_000),
+            (1, 0)
+        );
+        assert!(twitch_following_mirror(&data, "streamer"));
+        assert!(twitch_following_mirror(&data, "other"));
+        assert!(twitch_following_mirror(&data, "localonly"));
+        assert_eq!(
+            data.setting("followedChannels")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]["id"],
+            json!("7")
+        );
+        assert_eq!(
+            data.setting("twitchAccountSyncState"),
+            Some(&json!({
+                "key": "sign-in-1", "follows": ["7", "9"],
+                "pendingFollows": [], "syncedAt": 1_000,
+            }))
+        );
+        // Panel opens sync at most once a minute.
+        assert!(!twitch_follow_sync_due(&data, 60_999));
+        assert!(twitch_follow_sync_due(&data, 61_000));
+
+        // Unfollowed on Twitch since the last sync: dropped
+        // locally. The local-only channel still stays.
+        let at_read = twitch_local_follow_ids(&data);
+        assert_eq!(
+            merge_twitch_account_follows(&mut data, "sign-in-1", &remote[1..], &at_read, 62_000,),
+            (0, 1)
+        );
+        assert!(!twitch_following_mirror(&data, "streamer"));
+        assert!(twitch_following_mirror(&data, "localonly"));
+
+        // A pending unfollow made here is not added back even
+        // though Twitch still lists the channel, and a new
+        // sign-in starts from an adding-only first sync.
+        data.settings.insert(
+            "twitchAccountSyncState".into(),
+            json!({
+                "key": "sign-in-1", "follows": ["9"],
+                "pendingFollows": [["7", false]], "syncedAt": 62_000,
+            }),
+        );
+        let at_read = twitch_local_follow_ids(&data);
+        assert_eq!(
+            merge_twitch_account_follows(&mut data, "sign-in-1", &remote, &at_read, 63_000),
+            (0, 0)
+        );
+        assert!(!twitch_following_mirror(&data, "streamer"));
+        let at_read = twitch_local_follow_ids(&data);
+        assert_eq!(
+            merge_twitch_account_follows(&mut data, "sign-in-2", &remote, &at_read, 64_000),
+            (1, 0)
+        );
+        assert!(twitch_following_mirror(&data, "streamer"));
+    }
+
+    #[test]
     fn twitch_follow_source_and_merge_once_per_account() {
         // One source at a time: the account only signed in in
         // the shell; the local list on the plain web (even with
@@ -11895,6 +12306,76 @@ mod tests {
         assert!(light, "light background reads as light");
         assert!(properties.contains(&("--bg", "#fafafa".to_owned())));
         assert!(properties.contains(&("--accent", "#0055ff".to_owned())));
+        // No hover field stored: the hover token repeats the
+        // accent, and no optional token is emitted at all, so
+        // the built-in palette shows through for those.
+        assert!(properties.contains(&("--accent-hover", "#0055ff".to_owned())));
+        assert!(!properties.iter().any(|(name, _)| *name == "--text"));
+        // A full stored theme maps every renderer token from
+        // its `src/customTheme.js` field, rewritten from the
+        // parsed channels.
+        let stored = json!([{
+            "id": "full",
+            "colors": {
+                "background": "#101418",
+                "accent": "#2196F3",
+                "accentHover": "#1e88e5",
+                "primaryText": "#EEEEEE",
+                "secondaryText": "#dddddd",
+                "border": "#444",
+                "cardBackground": "#242424",
+                "sideNavHover": "#2c2c2c",
+                "searchBar": "#262626",
+                "error": "#f44336",
+                "primaryShadow": "#102030"
+            }
+        }]);
+        let (_, properties) = custom_theme_palette(Some(&stored), "custom:full").expect("valid");
+        for expected in [
+            ("--accent-hover", "#1e88e5"),
+            ("--text", "#eeeeee"),
+            ("--text-muted", "#dddddd"),
+            ("--border", "#444444"),
+            ("--bg-raised", "#242424"),
+            ("--bg-hover", "#2c2c2c"),
+            ("--bg-input", "#262626"),
+            ("--error", "#f44336"),
+            ("--shadow", "0 8px 24px rgba(16, 32, 48, 0.45)"),
+        ] {
+            assert!(
+                properties.contains(&(expected.0, expected.1.to_owned())),
+                "{expected:?} in {properties:?}"
+            );
+        }
+        // Broken optional fields are dropped one by one, not
+        // whole-theme: an injecting text color and an
+        // alpha-suffixed card color keep the built-in tokens,
+        // while `border` falls back to `tertiaryText` like
+        // `normalizeCustomTheme`, and a primary-sourced accent
+        // takes its hover from `primaryHover`.
+        let stored = json!([{
+            "id": "partial",
+            "colors": {
+                "background": "#fafafa",
+                "primary": "#f44336",
+                "primaryHover": "#e53935",
+                "primaryText": "#fff; } body { display: none",
+                "tertiaryText": "#999999",
+                "cardBackground": "#242424d9",
+                "primaryShadow": "black"
+            }
+        }]);
+        let (light, properties) =
+            custom_theme_palette(Some(&stored), "custom:partial").expect("valid");
+        assert!(light, "light background reads as light");
+        assert!(properties.contains(&("--accent-hover", "#e53935".to_owned())));
+        assert!(properties.contains(&("--border", "#999999".to_owned())));
+        for absent in ["--text", "--bg-raised", "--shadow"] {
+            assert!(
+                !properties.iter().any(|(name, _)| *name == absent),
+                "{absent} in {properties:?}"
+            );
+        }
         // Luminance decides at the midpoint.
         for (background, light) in [("#7f7f7f", false), ("#808080", true)] {
             let stored = json!([{

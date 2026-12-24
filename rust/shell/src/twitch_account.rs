@@ -11,8 +11,9 @@
 //! `twitch_account_sign_in_start`, `twitch_account_sign_in_poll`,
 //! `twitch_account_sign_in_cancel`, `twitch_account_validate`,
 //! `twitch_account_sign_out`, `twitch_channel_rewards`,
-//! `twitch_send_chat_message`, `twitch_redeem_reward`, and
-//! `twitch_set_follow` to `generate_handler!`. The renderer
+//! `twitch_send_chat_message`, `twitch_redeem_reward`,
+//! `twitch_set_follow`, and `twitch_account_follows` to
+//! `generate_handler!`. The renderer
 //! starts a sign-in, shows `userCode`/`signInUrl`, polls every
 //! `interval` seconds until the state leaves `pending`/`slow_down`,
 //! and renders the account identity from the status answer. No
@@ -73,10 +74,10 @@ use opentubex_core::external_media_twitch_chat::{parse_action, parse_irc_command
 #[cfg(not(twitch_account_standalone))]
 use opentubex_core::external_twitch_models::TWITCH_ACCOUNT_TIMEOUT_MS;
 use opentubex_core::external_twitch_models::{
-    channel_rewards_query, check_set_follow, parse_account_user, parse_channel_rewards,
-    parse_redeem_result, parse_sign_in_code, parse_sign_in_poll, redeem_request,
-    set_follow_mutation, TwitchChannel, TwitchRedeemError, TwitchSignInPoll, TWITCH_HELIX_URL,
-    TWITCH_ID_URL, TWITCH_SCOPES,
+    channel_rewards_query, check_set_follow, merge_followed, parse_account_user,
+    parse_channel_rewards, parse_followed_page, parse_redeem_result, parse_sign_in_code,
+    parse_sign_in_poll, redeem_request, set_follow_mutation, TwitchChannel, TwitchRedeemError,
+    TwitchSignInPoll, MAX_FOLLOW_PAGES, TWITCH_HELIX_URL, TWITCH_ID_URL, TWITCH_SCOPES,
 };
 use opentubex_core::twitch_chat::is_twitch_access_token;
 use opentubex_core::twitch_gql::{JsonValue, TWITCH_GQL_URL, TWITCH_TV_CLIENT_ID};
@@ -722,6 +723,21 @@ fn checked_login(login: &str) -> Result<String, String> {
     } else {
         Err(format!("\"{login}\" is not a Twitch channel."))
     }
+}
+
+/// One query value, percent-encoded outside the unreserved set,
+/// as `URLSearchParams` encodes the followed-channels cursor.
+fn percent_encode_query(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
 }
 
 /// The chat line for one message (`sendMessage` in
@@ -1387,6 +1403,77 @@ impl TwitchAccountState {
         Ok(follow)
     }
 
+    /// Every channel the account follows
+    /// (`fetchTwitchFollowedChannels`): Helix
+    /// `channels/followed` at 100 a page, the scope the sign-in
+    /// already asks for, until Twitch sends no cursor. The page
+    /// cap and the repeated-cursor refusal keep an incomplete
+    /// list from ever answering as the whole list, because the
+    /// caller's merge would read the missing channels as
+    /// unfollows. Answers `{signInId, channels}` with each
+    /// channel `{id, login, name}` (Helix sends no avatar here);
+    /// the sign-in id keys the renderer's sync state the same
+    /// way `set_follow` keys it, and the token stays here.
+    pub fn account_follows(&self, transport: &dyn TwitchTransport) -> Result<Value, String> {
+        let mut inner = self.lock()?;
+        let account = self.require_account(&mut inner)?;
+        let mut pages = Vec::new();
+        let mut cursor = String::new();
+        for _ in 0..MAX_FOLLOW_PAGES {
+            let mut url = format!(
+                "{TWITCH_HELIX_URL}/channels/followed?user_id={}&first=100",
+                account.id
+            );
+            if !cursor.is_empty() {
+                url.push_str(&format!("&after={}", percent_encode_query(&cursor)));
+            }
+            let request = TwitchRequest {
+                headers: vec![
+                    ("Client-Id".to_string(), TWITCH_TV_CLIENT_ID.to_string()),
+                    (
+                        "Authorization".to_string(),
+                        format!("Bearer {}", account.access_token),
+                    ),
+                ],
+                ..TwitchRequest::new("GET", url)
+            };
+            let (status, body) = transport.send(&request)?;
+            if status == 401 {
+                return Err("The Twitch sign-in is no longer valid".to_string());
+            }
+            if !(200..300).contains(&status) {
+                return Err(format!("Twitch returned HTTP {status}"));
+            }
+            let body = parse_body(&body)
+                .ok_or_else(|| "Twitch returned no followed channels".to_string())?;
+            let page = parse_followed_page(&body, &cursor)?;
+            pages.push(page.channels);
+            let Some(next) = page.next_cursor else {
+                let channels: Vec<Value> = merge_followed(pages)
+                    .into_iter()
+                    .map(|channel| {
+                        json!({
+                            "id": channel.id,
+                            "login": channel.login,
+                            "name": bounded_display_name(&channel.name, &channel.login),
+                        })
+                    })
+                    .collect();
+                return Ok(json!({
+                    "signInId": account.sign_in_id,
+                    "channels": channels,
+                }));
+            };
+            // A cursor is a short opaque string; anything else is
+            // not a page to ask for, and it is never echoed.
+            if next.len() > MAX_REWARD_ID_BYTES * 8 || next.chars().any(char::is_control) {
+                return Err("Twitch returned no followed channels".to_string());
+            }
+            cursor = next;
+        }
+        Err("Twitch returned too many pages of followed channels".to_string())
+    }
+
     /// Sends `message` to `login`'s chat as the account and
     /// answers `{id}` once Twitch confirms it. A refusal (slow
     /// mode, followers-only, a dead sign-in) is the error, with
@@ -1729,6 +1816,18 @@ pub async fn twitch_set_follow(
         state.set_follow(&UreqTransport, &login, follow)
     })
     .await
+}
+
+/// Every channel the account follows, `{signInId, channels}`;
+/// see [`TwitchAccountState::account_follows`]. The coordinator
+/// registers this beside `twitch_set_follow` in
+/// `generate_handler!`.
+#[cfg(not(twitch_account_standalone))]
+#[tauri::command]
+pub async fn twitch_account_follows(
+    state: tauri::State<'_, TwitchAccountState>,
+) -> Result<Value, String> {
+    run_blocking(&state, |state| state.account_follows(&UreqTransport)).await
 }
 
 #[cfg(test)]
@@ -2390,6 +2489,97 @@ mod tests {
                 ("7".to_string(), "streamer".to_string(), false),
             ]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_follows_pages_until_no_cursor_and_refuses_partial_lists() {
+        // Signed out: refuse before asking Twitch.
+        let (dir, state) = temp_state("follows-signed-out");
+        let transport = FakeTransport::new(vec![]);
+        assert_eq!(
+            state.account_follows(&transport).unwrap_err(),
+            "Sign in to Twitch first"
+        );
+        assert!(transport.seen().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+
+        let (dir, state) = signed_in_state("follows");
+        let page = |data: Value, cursor: Option<&str>| {
+            Ok((
+                200,
+                json!({
+                    "data": data,
+                    "pagination": cursor.map_or(json!({}), |cursor| json!({ "cursor": cursor })),
+                })
+                .to_string(),
+            ))
+        };
+        let transport = FakeTransport::new(vec![
+            page(
+                json!([
+                    { "broadcaster_id": "7", "broadcaster_login": "Streamer", "broadcaster_name": "Streamer" },
+                    { "broadcaster_id": "bad", "broadcaster_login": "nope", "broadcaster_name": "Nope" },
+                ]),
+                Some("cur/sor+1="),
+            ),
+            page(
+                json!([
+                    { "broadcaster_id": "7", "broadcaster_login": "streamer", "broadcaster_name": "Streamer Renamed" },
+                    { "broadcaster_id": "9", "broadcaster_login": "other", "broadcaster_name": "" },
+                ]),
+                None,
+            ),
+        ]);
+        let answer = state.account_follows(&transport).unwrap();
+        // One entry per channel, last page's name, invalid skipped,
+        // and no token anywhere in the answer.
+        assert_eq!(
+            answer["channels"],
+            json!([
+                { "id": "7", "login": "streamer", "name": "Streamer Renamed" },
+                { "id": "9", "login": "other", "name": "other" },
+            ])
+        );
+        assert!(!answer.to_string().contains(TOKEN));
+        assert!(answer["signInId"].as_str().is_some_and(|id| !id.is_empty()));
+        let seen = transport.seen();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].contains("/channels/followed?user_id=12345&first=100 token=true"));
+        // The cursor rides percent-encoded, never raw.
+        assert!(seen[1].contains("&after=cur%2Fsor%2B1%3D"), "{}", seen[1]);
+
+        // A repeated cursor, a dead sign-in, and a body without
+        // the list are errors, never a partial list.
+        let transport = FakeTransport::new(vec![
+            page(json!([]), Some("same")),
+            page(json!([]), Some("same")),
+        ]);
+        assert_eq!(
+            state.account_follows(&transport).unwrap_err(),
+            "Twitch repeated a page of followed channels"
+        );
+        let transport = FakeTransport::new(vec![Ok((401, "{}".to_string()))]);
+        assert_eq!(
+            state.account_follows(&transport).unwrap_err(),
+            "The Twitch sign-in is no longer valid"
+        );
+        let transport = FakeTransport::new(vec![Ok((200, "not json".to_string()))]);
+        assert_eq!(
+            state.account_follows(&transport).unwrap_err(),
+            "Twitch returned no followed channels"
+        );
+        // Endless pages stop at the cap instead of answering.
+        let transport = FakeTransport::new(
+            (0..MAX_FOLLOW_PAGES)
+                .map(|page_number| page(json!([]), Some(&format!("cursor-{page_number}"))))
+                .collect(),
+        );
+        assert_eq!(
+            state.account_follows(&transport).unwrap_err(),
+            "Twitch returned too many pages of followed channels"
+        );
+        assert_eq!(transport.seen().len(), MAX_FOLLOW_PAGES);
         let _ = fs::remove_dir_all(&dir);
     }
 

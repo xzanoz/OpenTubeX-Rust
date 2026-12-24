@@ -3593,6 +3593,19 @@ pub fn run() {
                     },
                 )),
             );
+            // Restore the persisted yt-dlp queue before the main
+            // window can list or start downloads; the lazy restore
+            // in the ytdlp commands is then a no-op.
+            {
+                let notify_app = app.handle().clone();
+                ytdlp::restore_persisted_queue(
+                    &data_dir,
+                    std::sync::Arc::new(move |snapshot| {
+                        use tauri::Emitter;
+                        let _ = notify_app.emit("yt-dlp-download", snapshot);
+                    }),
+                );
+            }
             app.manage(AppState {
                 data_dir,
                 opened,
@@ -3762,6 +3775,7 @@ pub fn run() {
             twitch_account::twitch_send_chat_message,
             twitch_account::twitch_redeem_reward,
             twitch_account::twitch_set_follow,
+            twitch_account::twitch_account_follows,
             attestation_command::attestation_produce,
         ])
         .run(context)

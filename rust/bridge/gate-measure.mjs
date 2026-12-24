@@ -19,6 +19,21 @@ import { pathToFileURL } from 'node:url'
 const MAX_ASSETS = 200
 const CONCURRENCY = 6
 
+// Reports name origin + pathname only: a query string can
+// carry a signed asset or a token, and neither belongs in
+// gate evidence. Fetching still uses the full URL.
+export function reportUrl (url) {
+  try {
+    const parsed = new URL(url)
+    return parsed.origin + parsed.pathname
+  } catch { return 'invalid-url' }
+}
+const redact = (value) => String(value)
+  .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+  .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
+  .replace(/\b[\w-]*(token|password|authorization|cookie|secret|user_code|device_code|api_key|session|credential)(["' :=]+)[^\s"',}]+/gi,
+    '$1$2[redacted]')
+
 export function assetUrls(html, pageUrl) {
   const urls = new Set()
   // src/href on load tags, plus quoted relative .js/.css/.wasm/.json
@@ -68,7 +83,7 @@ async function fetchBytes(url, fetchImpl, keepBody = false) {
     // a rerun until it happens to look clean.
     return {
       url, status: 0, bytes: 0,
-      error: String(error?.message ?? error),
+      error: redact(error?.message ?? error),
       ...(keepBody ? { body: new ArrayBuffer(0), finalUrl: url } : {}),
       headersMs: Math.round(performance.now() - start),
       totalMs: Math.round(performance.now() - start)
@@ -99,8 +114,8 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
     failures.push(...assets.filter(asset => asset.status !== 200))
   }
   return {
-    pageUrl,
-    finalUrl: page.finalUrl,
+    pageUrl: reportUrl(pageUrl),
+    finalUrl: reportUrl(page.finalUrl),
     totalMs: Math.round(performance.now() - start),
     html: { status: page.status, bytes: page.bytes, headersMs: page.headersMs },
     assetCount: assets.length,
@@ -108,7 +123,7 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
     assetBytes: assets.reduce((sum, asset) => sum + asset.bytes, 0),
     totalBytes: page.bytes + assets.reduce((sum, asset) => sum + asset.bytes, 0),
     failures: failures.map(({ url, status, error }) =>
-      ({ url, status, ...(error ? { error } : {}) }))
+      ({ url: reportUrl(url), status, ...(error ? { error } : {}) }))
   }
 }
 
@@ -162,7 +177,7 @@ export async function compareLoads({ newUrl, oldUrl, runs = 5, fetchImpl = fetch
       assetWarning: 'at least one run found zero assets or hit the ' +
         `${MAX_ASSETS}-asset cap: its byte total understates that build`
     } : {}),
-    newUrl, oldUrl, runs,
+    newUrl: reportUrl(newUrl), oldUrl: reportUrl(oldUrl), runs,
     ...summary,
     deltaMedianTotalMs: summary.new.medianTotalMs - summary.old.medianTotalMs,
     deltaMedianTotalBytes: summary.new.medianTotalBytes - summary.old.medianTotalBytes
@@ -187,7 +202,7 @@ export function parseArgs(argv) {
   return args
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const args = parseArgs(process.argv.slice(2))
     const report = await compareLoads({

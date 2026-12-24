@@ -52,7 +52,7 @@
   const redact = value => value == null ? null : value
     .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
     .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
-    .replace(/\b(access_token|refresh_token|id_token|token|password|authorization)(["' :=]+)[^\s"',}]+/gi,
+    .replace(/\b[\w-]*(token|password|authorization|cookie|secret|user_code|device_code|api_key|session|credential)(["' :=]+)[^\s"',}]+/gi,
       '$1$2[redacted]')
   const text = selector =>
     redact(document.querySelector(selector)?.textContent.trim() || null)
@@ -186,9 +186,17 @@
       redemptions: [{ id: '' }]
     },
     follow: {
-      status: report.events.some(e => e.followPressed === true)
+      // Pressed alone is not the session's doing: a channel
+      // already followed before the session reads the same.
+      // Only a click bracketed by unpressed -> pressed claims
+      // the follow; already-following stays a non-success
+      // status the recorder will not pass.
+      status: bracketed('follow', 'followPressed',
+        (a, b) => a !== true && b === true)
         ? 'following'
-        : clicked('follow') ? 'not-following' : 'not-attempted',
+        : report.events.some(e => e.followPressed === true)
+          ? 'already-following'
+          : clicked('follow') ? 'not-following' : 'not-attempted',
       follows: [{ id: '' }]
     }
   })

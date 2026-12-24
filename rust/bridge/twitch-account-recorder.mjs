@@ -34,8 +34,9 @@
 //
 // Rules, same as the anonymous harnesses beside this file:
 // - passed is true only with complete live evidence: live === true,
-//   a parseable capturedAt, and all four sections ok. A fixture,
-//   however clean, records passed false and stays manual-pending.
+//   a parseable capturedAt that is not in the future, and all four
+//   sections ok. A fixture, however clean, records passed false
+//   and stays manual-pending.
 // - An item without an id does not count: a chat message, a
 //   redemption, or a follow with no identity is not evidence, and
 //   duplicate ids count once. A reported error vetoes its section
@@ -50,7 +51,7 @@ import { readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 
 const SECRET_KEY =
-  /token|secret|password|authorization|cookie|device_?code|user_?code/i
+  /token|secret|password|passwd|authorization|cookie|device_?code|user_?code|api_?key|credential|session|bearer|private_?key/i
 const ID_PATTERN = /^[\w-]{1,64}$/
 const LOGIN_PATTERN = /^[A-Za-z0-9_]{1,25}$/
 
@@ -135,7 +136,8 @@ function verdict (section, { listKeys, idKeys, successStatuses }) {
     return { ok: false, items: 0, ids: [], status: null, reason: 'section missing' }
   }
   const status = statusOf(section)
-  const ids = identified(itemsOf(section, listKeys), idKeys, successStatuses)
+  const items = itemsOf(section, listKeys)
+  const ids = identified(items, idKeys, successStatuses)
   const base = {
     items: ids.length,
     ids,
@@ -145,7 +147,10 @@ function verdict (section, { listKeys, idKeys, successStatuses }) {
         ? null
         : 'not-success'
   }
-  if (hasError(section)) {
+  // An error on the section or on any item in it vetoes the
+  // section, even beside identified items: a failed send that
+  // still carries an id is not evidence the send worked.
+  if (hasError(section) || items.some((item) => hasError(item))) {
     return { ...base, ok: false, reason: 'error reported' }
   }
   if (status !== null && !successStatuses.includes(status)) {
@@ -183,7 +188,7 @@ function signInVerdict (section) {
   const id = validId(user.id ?? section.userId)
   const status = statusOf(section)
   const method = section.method === 'device-code' ? 'device-code' : null
-  const reason = hasError(section)
+  const reason = hasError(section) || hasError(user)
     ? 'error reported'
     : method === null
       ? 'method is not device-code'
@@ -239,8 +244,13 @@ export function recordTwitchAccountEvidence (snapshot) {
   const captured = typeof input.capturedAt === 'string'
     ? new Date(input.capturedAt)
     : null
+  // A capture time in the future is a fixture or a forged
+  // snapshot, not a session that already happened; a small
+  // clock skew between the session machine and this one is
+  // the only allowance.
   const capturedAt =
-    captured && !Number.isNaN(captured.getTime())
+    captured && !Number.isNaN(captured.getTime()) &&
+      captured.getTime() <= Date.now() + 5 * 60_000
       ? captured.toISOString()
       : null
   const allOk = Object.values(sections).every((section) => section.ok)

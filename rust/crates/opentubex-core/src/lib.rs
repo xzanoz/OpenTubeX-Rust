@@ -1460,6 +1460,7 @@ pub mod sync_pairing;
 pub mod sync_pairing_payload;
 pub mod sync_pairing_scanner;
 pub mod sync_pairing_style;
+pub mod sync_pairing_transfer;
 pub mod sync_progress_label;
 pub mod sync_search_history;
 pub mod sync_server_live;

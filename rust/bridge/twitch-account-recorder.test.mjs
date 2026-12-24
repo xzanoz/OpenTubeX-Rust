@@ -226,6 +226,35 @@ test('malformed ids are no id; truthy live is not live evidence', () => {
   }
 })
 
+test('item-level errors veto; future capture and secret keys do not pass', () => {
+  const itemError = recordTwitchAccountEvidence(complete({
+    live: true,
+    chat: { status: 'sent', messages: [{ id: 'msg-1', error: 'send failed' }] },
+    redeem: { status: 'redeemed', redemptions: [{ id: 'red-1', errors: ['no'] }] },
+    signIn: {
+      method: 'device-code', status: 'signed-in',
+      user: { id: '123', login: 'someuser', error: 'denied' }
+    }
+  }))
+  assert.equal(itemError.passed, false)
+  for (const name of ['signIn', 'chat', 'redeem']) {
+    assert.deepEqual(
+      [itemError.sections[name].ok, itemError.sections[name].reason],
+      [false, 'error reported'], name)
+  }
+  const future = recordTwitchAccountEvidence(complete({
+    live: true, capturedAt: '2999-01-01T00:00:00Z'
+  }))
+  assert.deepEqual([future.passed, future.capturedAt], [false, null])
+  const keyed = complete({ live: true })
+  keyed.apiKey = 'planted-api-key'
+  keyed.sessionId = 'planted-session'
+  keyed.credential = 'planted-credential'
+  const report = recordTwitchAccountEvidence(keyed)
+  assert.equal(report.secretsDropped, 3)
+  assert.ok(!JSON.stringify(report).includes('planted-'))
+})
+
 test('CLI records a snapshot file and stdin; bad input exits 2', () => {
   const dir = mkdtempSync(join(tmpdir(), 'twitch-recorder-'))
   const file = join(dir, 'snapshot.json')

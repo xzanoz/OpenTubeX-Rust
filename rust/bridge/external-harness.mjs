@@ -205,7 +205,7 @@ export function countRumbleSearchResults (html) {
 }
 
 export function countRumbleChannelVideos (html) {
-  let videos = 0
+  const seen = new Set()
   let grids = 0
   for (const match of html.matchAll(/<rum-videos-grid\b[^>]*>\s*<script\b[^>]*>([\s\S]*?)<\/script>/g)) {
     grids++
@@ -214,15 +214,20 @@ export function countRumbleChannelVideos (html) {
       if (Array.isArray(items)) {
         // parse_listed_video also needs a Rumble video link:
         // an entry with no url, or one off Rumble, is no video.
-        videos += items.filter(item =>
-          (item?.object_type === 'video' || item?.object_type === undefined) &&
-          [item?.url, item?.relative_url].some(link =>
-            typeof link === 'string' &&
-            /^(?:https:\/\/(?:www\.)?rumble\.com)?\/v[0-9a-zA-Z]{1,20}[-.]/.test(link))).length
+        // The same video listed twice counts once, by its id.
+        for (const item of items) {
+          if (item?.object_type !== 'video' &&
+              item?.object_type !== undefined) continue
+          for (const link of [item?.url, item?.relative_url]) {
+            const id = typeof link === 'string' && link.match(
+              /^(?:https:\/\/(?:www\.)?rumble\.com)?\/v([0-9a-zA-Z]{1,20})[-.]/)?.[1]
+            if (id) { seen.add(id); break }
+          }
+        }
       }
     } catch { /* an unreadable grid counts as no videos, as in Rust */ }
   }
-  return { grids, videos }
+  return { grids, videos: seen.size }
 }
 
 async function rumbleSteps (config, fetchImpl) {
@@ -296,8 +301,9 @@ const isClaimId = (value) =>
   typeof value === 'string' && /^[0-9a-f]{40}$/.test(value)
 
 function rpcError (doc) {
-  const message = doc?.error?.message
-  return typeof message === 'string' && message ? shortTitle(message) : null
+  // Fixed text, never the server's message: an error body can
+  // echo request data, and the verdict only needs the veto.
+  return doc?.error ? 'RPC error' : null
 }
 
 async function odyseeSteps (config, fetchImpl) {
@@ -350,15 +356,19 @@ async function odyseeSteps (config, fetchImpl) {
     // channel page; a stream claim or a malformed id is not a
     // resolved channel, and an RPC error vetoes the step even
     // when a claim rode along with it.
+    // The claim must be the channel that was asked for, not
+    // some other channel riding in the resolve answer.
+    const wanted = config.odyseeChannel.split(':')[0].toLowerCase()
     const isChannel = claim?.value_type === 'channel' &&
       isClaimId(claim?.claim_id) &&
-      typeof claim?.name === 'string' && claim.name.startsWith('@') &&
+      typeof claim?.name === 'string' &&
+      claim.name.toLowerCase() === wanted &&
       !claim.error
     claimId = isChannel && !rpcError(doc) ? claim.claim_id : null
     resolveStep.claimFound = Boolean(isChannel)
     resolveStep.claimType = claim?.value_type ?? null
     resolveStep.error = rpcError(doc) ??
-      (claim?.error ? shortTitle(claim.error.name ?? 'resolve error') : null)
+      (claim?.error ? 'resolve error' : null)
     resolveStep.ok = status === 200 && resolveStep.claimFound &&
       Boolean(claimId)
   } catch (error) {
@@ -383,7 +393,9 @@ async function odyseeSteps (config, fetchImpl) {
       const items = doc?.result?.items
       pageStep.error = rpcError(doc)
       if (Array.isArray(items)) {
-        const valid = items.filter(item => isClaimId(item?.claim_id))
+        const valid = [...new Map(
+          items.filter(item => isClaimId(item?.claim_id))
+            .map(item => [item.claim_id, item])).values()]
         pageStep.items = valid.length
         pageStep.firstTitle = shortTitle(
           valid[0]?.value?.title ?? valid[0]?.name)

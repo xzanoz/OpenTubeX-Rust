@@ -132,7 +132,7 @@ export function channelLoadMore (login, cursor, clips = false) {
     : `videos(first: 30, after: $cursor, sort: TIME) { pageInfo { hasNextPage } edges { cursor node { ${VIDEO_FIELDS} } } }`
   return gqlRequest(
     `channel-load-more:${login}`,
-    `query($login: String, $cursor: String) { user(login: $login) { ${list} } }`,
+    `query($login: String, $cursor: String) { user(login: $login) { login ${list} } }`,
     { login, cursor },
     true
   )
@@ -144,9 +144,18 @@ export function channelLoadMore (login, cursor, clips = false) {
 const edges = (node) =>
   Array.isArray(node?.edges)
     ? node.edges.map((e) => e?.node).filter(
-        (n) => typeof (n?.id ?? n?.slug) === 'string' && (n.id ?? n.slug) !== ''
+        (n) => typeof (n?.id ?? n?.slug) === 'string' &&
+          (n.id ?? n.slug).trim() !== ''
       )
     : []
+// Server free text (GraphQL messages, a non-JSON body head) is
+// kept for diagnosis, but anything secret-shaped in it is
+// redacted first, as in the desktop console recorders.
+const redact = (value) => String(value)
+  .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+  .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
+  .replace(/\b[\w-]*(token|password|authorization|cookie|secret|user_code|device_code|api_key|session|credential)(["' :=]+)[^\s"',}]+/gi,
+    '$1$2[redacted]')
 const present = (obj, keys) => keys.filter((k) => obj?.[k] != null && obj[k] !== '')
 
 function summarize(name, data) {
@@ -208,7 +217,7 @@ function summarize(name, data) {
   }
   if (name.startsWith('search:')) {
     const items = (data.searchFor?.videos?.items ?? []).filter(
-      (item) => typeof item?.id === 'string' && item.id !== ''
+      (item) => typeof item?.id === 'string' && item.id.trim() !== ''
     )
     return {
       items: items.length,
@@ -242,10 +251,10 @@ async function run(request, fetchImpl = fetch) {
       client: request.client,
       httpStatus: response.status,
       ms: Date.now() - started,
-      graphqlErrors: (doc?.errors ?? []).map((e) => e?.message ?? String(e)),
+      graphqlErrors: (doc?.errors ?? []).map((e) => redact(e?.message ?? String(e))),
       ...(doc
         ? summarize(request.name, doc.data)
-        : { items: 0, nonJsonBodyHead: text.slice(0, 200) }),
+        : { items: 0, nonJsonBodyHead: redact(text.slice(0, 200)) }),
       data: doc?.data ?? null
     }
   } catch (error) {
@@ -255,7 +264,11 @@ async function run(request, fetchImpl = fetch) {
       httpStatus: null,
       ms: Date.now() - started,
       items: 0,
-      error: `${error?.name ?? 'Error'}: ${error?.cause?.code ?? error?.message ?? error}`
+      // Name and cause code only: a transport message can
+      // carry the request URL and its query.
+      error: error?.cause?.code
+        ? `${error?.name ?? 'Error'} (${error.cause.code})`
+        : String(error?.name ?? 'Error')
     }
   }
 }
@@ -280,9 +293,14 @@ export async function checkChannelLoadMore (login, cursor, fetchImpl = fetch, cl
     ? result.data?.user?.clips
     : result.data?.user?.videos
   const items = edges(connection).length
+  // The page must belong to the channel that was asked for;
+  // another user's page is not this channel's load-more proof.
+  const owner = result.data?.user?.login
   const ok =
     result.httpStatus === 200 &&
     !(result.graphqlErrors?.length > 0) &&
+    typeof owner === 'string' &&
+    owner.toLowerCase() === login.toLowerCase() &&
     items > 0
   return {
     ...base,
@@ -306,6 +324,7 @@ export function harnessOk (results) {
     results.every(
       (r) =>
         r.httpStatus === 200 &&
+        !r.error &&
         !(r.graphqlErrors?.length > 0) &&
         r.found !== false &&
         (r.name.startsWith('channel:') ? r.found === true : r.items > 0)

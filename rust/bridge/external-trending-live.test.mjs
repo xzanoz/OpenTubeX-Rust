@@ -115,6 +115,25 @@ test('Rumble challenge and PeerTube 400 are honest errors, not passes', async ()
   assert.ok(report.results.every((r) => r.passed === false));
 });
 
+test('junk identities are not items', async () => {
+  const fetchImpl = async (url) => {
+    if (url.includes('bilibili')) {
+      return Response.json({ code: 0, data: { list: [{ bvid: {} }] } });
+    }
+    if (url.includes('media.ccc')) {
+      return Response.json({ conferences: [{ acronym: false }] });
+    }
+    if (url.includes('dailymotion')) {
+      return Response.json({ list: [{ id: 0 }] });
+    }
+    throw new Error(`unexpected request: ${new URL(url).host}`);
+  };
+  const report = await runTrending(
+    ['bilibili', 'mediaccc', 'dailymotion'], fetchImpl);
+  assert.equal(report.passed, false);
+  assert.ok(report.results.every((r) => !r.ok && r.items === 0));
+});
+
 test('error payload beside items is an error, not a pass', async () => {
   const { fetchImpl } = mockFetch({
     soundcloud: Response.json({

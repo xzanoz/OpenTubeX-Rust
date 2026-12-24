@@ -567,7 +567,9 @@ impl UmpHost {
         }
         let session = self.session.as_mut().expect("session just ensured");
         let request_number = session.request_number;
-        session.request_number += 1;
+        // Saturate, never wrap back to a reused `rn` (or panic in
+        // an overflow-checked build on a hand-set session).
+        session.request_number = session.request_number.saturating_add(1);
         let (sabr_contexts, unsent_sabr_context_types) = session.request_contexts();
 
         let mut initialization_format_ids = Vec::new();
@@ -1012,6 +1014,19 @@ mod tests {
         assert!(contains(&seen[0].1, b"config"));
         assert!(contains(&seen[0].1, b"token"));
         assert_eq!(host.session().unwrap().request_number, 2);
+    }
+
+    #[test]
+    fn request_number_saturates_instead_of_wrapping() {
+        let request = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
+        let mut host = host();
+        let mut session = SabrSession::new(request.url.clone());
+        session.request_number = u64::MAX;
+        host.session_source_url = Some(request.url.clone());
+        host.session = Some(session);
+        let segment = host.segment_request(&request).unwrap();
+        assert_eq!(segment.request_number, u64::MAX);
+        assert_eq!(host.session().unwrap().request_number, u64::MAX);
     }
 
     #[test]

@@ -334,7 +334,7 @@ echo "== launch (close the app to finish) =="
 # or app.log, so no credential is written to disk even if the
 # app logs one. Without a fifo there is no redacted stream, so
 # that session refuses to launch instead of logging raw.
-redact='s/[Bb]earer[[:space:]]+[A-Za-z0-9._-]+/Bearer [redacted]/g; s/[Oo][Aa][Uu][Tt][Hh]:[A-Za-z0-9_-]+/oauth:[redacted]/g; s/(([Aa]ccess_[Tt]oken|[Rr]efresh_[Tt]oken|[Ii]d_[Tt]oken|[Tt]oken|[Pp]assword|[Aa]uthorization|[A-Z_]*TOKEN|[A-Z_]*PASSWORD)["'"'"' :=]+)[^[:space:]",}]+/\1[redacted]/g'
+redact='s/[Bb]earer[[:space:]]+[A-Za-z0-9._-]+/Bearer [redacted]/g; s/[Oo][Aa][Uu][Tt][Hh]:[A-Za-z0-9_-]+/oauth:[redacted]/g; s/(([Aa]ccess_[Tt]oken|[Rr]efresh_[Tt]oken|[Ii]d_[Tt]oken|[Tt]oken|[Pp]assword|[Aa]uthorization|[Ss]ecret|[Cc]ookie|[Ss]ession|[Dd]evice_[Cc]ode|[Uu]ser_[Cc]ode|[Aa]pi_[Kk]ey|[Cc]redential|[A-Z_]*TOKEN|[A-Z_]*PASSWORD|[A-Z_]*SECRET|[A-Z_]*_KEY)["'"'"' :=]+)[^[:space:]",}]+/\1[redacted]/g'
 set +e
 fifo=$log_dir/.app-output.fifo
 rm -f "$fifo"
