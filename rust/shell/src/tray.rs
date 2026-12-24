@@ -1880,6 +1880,7 @@ pub fn power_save_stop(app: &tauri::AppHandle, label: &str) -> Result<(), String
 /// `cast_discovery.rs`. Not a window label or a window's
 /// `:cast` sibling, so no renderer command can take or
 /// release the shell's cast hold.
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 pub const REMOTE_CAST_POWER_SAVE_HOLDER: &str = "cast:remote";
 
 /// Holder label for the DLNA cast slot in `lib.rs`, kept
