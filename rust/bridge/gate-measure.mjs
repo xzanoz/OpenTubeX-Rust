@@ -50,9 +50,14 @@ const redact = (value) => String(value)
   // already strips both from the recorded URLs).
   .replace(/(https?:\/\/)[^\s/@]+@/gi, '$1[redacted]@')
   .replace(/(https?:\/\/[^\s?#]+)[?#][^\s]*/gi, '$1?[redacted]')
-  .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+  .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
   .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
-  .replace(/\b[\w-]*(token|password|authorization|cookie|secret|user_code|device_code|api_key|session|credential)(["' :=]+)[^\s"',}]+/gi,
+  // Bare credential formats need no label to be secrets: a
+  // provider token pasted into an error or header value is
+  // still that token in the evidence.
+  .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/g,
+    '[redacted]')
+  .replace(/\b[\w-]*(token|password|passwd|passphrase|authorization|cookie|secret|user[-_]?code|device[-_]?code|api[-_]?key|client[-_]?id|session|credential|nonce|verifier|assertion|digest|proof|response|signature|magic[-_]?link|signed[-_]?url|presigned[-_]?url|reset[-_]?link|invite[-_]?link)(["' :=]+)[^\s"',}]+/gi,
     '$1$2[redacted]')
 
 function assetRefs(html) {
@@ -68,14 +73,17 @@ function assetRefs(html) {
   return [
     // poster (video) and data (object) load bytes too; a tag/attr
     // list without them understated a build shipping its weight
-    // there.
-    ...[...html.matchAll(/<(?:script|link|img|source|iframe|video|audio|embed|track|object)\b[^>]*?(?:src|href|poster|data)\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/gi)]
+    // there. So do an image input and the SVG image/use/feImage
+    // references, which load exactly like an <img>.
+    ...[...html.matchAll(/<(?:script|link|img|source|iframe|video|audio|embed|track|object|input|image|use|feimage)\b[^>]*?(?:src|href|poster|data)\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/gi)]
       .map(match => match[1] ?? match[2]),
-    // srcset candidates are named assets too. A data: candidate
-    // is not a network asset and its commas are payload, but
-    // skipping the whole srcset also dropped the real candidates
-    // beside it; strip data: URIs first, then split what is left.
-    ...[...html.matchAll(/<(?:img|source)\b[^>]*?srcset\s*=\s*["']([^"']+)["']/gi)]
+    // srcset candidates are named assets too, and a preload
+    // link's imagesrcset names the same candidates. A data:
+    // candidate is not a network asset and its commas are
+    // payload, but skipping the whole srcset also dropped the
+    // real candidates beside it; strip data: URIs first, then
+    // split what is left.
+    ...[...html.matchAll(/<(?:img|source|link)\b[^>]*?(?:srcset|imagesrcset)\s*=\s*["']([^"']+)["']/gi)]
       .flatMap(match => {
         // Candidate = URL (no whitespace; a data: URL keeps its
         // commas) plus descriptors up to the next comma.
@@ -110,7 +118,35 @@ function assetRefs(html) {
       .map(match => match[1])
       .filter(ref => !ref.includes('${') &&
         (/^(?:https?:)?\/\//i.test(ref) || /^\.\.?\//.test(ref) ||
-          ref.startsWith('/')))
+          ref.startsWith('/'))),
+    // An import map is where a bare specifier gets its address:
+    // {"imports":{"lit":"https://esm.sh/lit"}} names an
+    // extensionless CDN load no import statement spells out, so
+    // the map's values (imports and scopes alike) are load
+    // references. An unparseable map names nothing measurable.
+    ...[...html.matchAll(/<script\b[^>]*\btype\s*=\s*["']importmap["'][^>]*>([\s\S]*?)<\/script>/gi)]
+      .flatMap(match => {
+        try {
+          const map = JSON.parse(match[1])
+          const values = []
+          const collect = table => {
+            if (table && typeof table === 'object') {
+              for (const value of Object.values(table)) {
+                if (typeof value === 'string') values.push(value)
+                else collect(value)
+              }
+            }
+          }
+          collect(map.imports)
+          collect(map.scopes)
+          return values
+        } catch { return [] }
+      }),
+    // A <style> block loads like a stylesheet: @import and
+    // url() references inside it, extensionless included, are
+    // the same uncounted weight as in a fetched CSS asset.
+    ...[...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)]
+      .flatMap(match => codeRefs(match[1], true))
   ]
 }
 
@@ -284,7 +320,9 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
   // measure a fiction.
   if (page.status === 200 && !page.error &&
       !/text\/html/i.test(page.contentType ?? '')) {
-    page.error = `content-type ${page.contentType ?? '(none)'} is not text/html`
+    // The header value is server free text: a credential
+    // riding in its parameters is redacted like any error.
+    page.error = `content-type ${redact(page.contentType ?? '(none)')} is not text/html`
   }
   const failures = page.status === 200 && !page.error ? [] : [page]
   let assets = []
@@ -359,7 +397,7 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
       }
       else if (/text\/html/i.test(asset.contentType ?? '') &&
         /\.(?:js|mjs|css|wasm|json|map|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|mp4|webm|mp3|ya?ml|txt)$/i.test(path)) {
-        asset.error = `content-type ${asset.contentType} for a ` +
+        asset.error = `content-type ${redact(asset.contentType)} for a ` +
           'non-HTML asset (SPA fallback?)'
       }
     }
@@ -472,14 +510,16 @@ export async function compareLoads(
       const parsed = new URL(reportUrl(url))
       let path = parsed.pathname
       try { path = decodeURIComponent(path) } catch { /* keep raw */ }
-      // localhost, 127.0.0.1, and [::1] on the same port are the
-      // same server wearing three names, and a trailing-dot host
-      // is the same host: comparing a build against itself across
-      // those spellings evaded the same-build warning and read as
-      // a merely different-origin pair with a clean verdict.
-      const host = ['localhost', '127.0.0.1', '[::1]']
-        .includes(parsed.hostname) ? 'loopback'
-        : parsed.hostname.replace(/\.$/, '')
+      // localhost, 127.0.0.1, 0.0.0.0, and [::1] on the same
+      // port are the same server wearing four names, and a
+      // trailing-dot host is the same host (localhost. included,
+      // so the dot comes off before the loopback check):
+      // comparing a build against itself across those spellings
+      // evaded the same-build warning and read as a merely
+      // different-origin pair with a clean verdict.
+      const bareHost = parsed.hostname.replace(/\.$/, '')
+      const host = ['localhost', '127.0.0.1', '0.0.0.0', '[::1]']
+        .includes(bareHost) ? 'loopback' : bareHost
       const origin = `${parsed.protocol}//${host}` +
         (parsed.port ? `:${parsed.port}` : '')
       // A doubled slash reaches the same directory on a static

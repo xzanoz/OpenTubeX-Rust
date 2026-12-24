@@ -23,6 +23,7 @@ jobs:
       github.event.workflow_run.conclusion != 'cancelled' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-slim
+    timeout-minutes: 10
     env:
       KIND: ${{ github.event.workflow_run.name == 'Android Tests' && 'android' || github.event.workflow_run.name == 'iOS and iPadOS' && 'ios' || 'e2e' }}
 

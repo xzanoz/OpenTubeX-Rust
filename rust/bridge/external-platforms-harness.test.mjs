@@ -222,3 +222,21 @@ test('container errors, junk ids, and string flags do not pass', async () => {
     assert.equal((await run.bilibili('2')).ok, false, JSON.stringify(entry));
   }
 });
+
+test('deep container errors, status phrases, fixture labels veto', async () => {
+  // An error nested past the old depth cap, a failure status
+  // with words around it, and a fixture/not-live label at the
+  // document top each veto beside clean items.
+  for (const extra of [
+    { meta: { a: { b: { c: { d: { e: { error: 'x' } } } } } } },
+    { status: 'denied by server' },
+    { fixture: true },
+    { live: false },
+  ]) {
+    mockFetch([['api.media.ccc.de', {
+      acronym: '38c3', events: [{ guid: 'g1' }], ...extra,
+    }]]);
+    assert.equal((await run.mediaccc('38c3')).ok, false,
+      JSON.stringify(extra));
+  }
+});

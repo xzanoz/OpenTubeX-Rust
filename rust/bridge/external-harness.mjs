@@ -167,6 +167,11 @@ const redact = (value) => String(value)
   // whose label was eaten), and credential query parameters.
   .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
     '[redacted]')
+  // Bare credential formats need no label to be secrets: a
+  // provider token in a title or header value is still that
+  // token in the evidence.
+  .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,})/g,
+    '[redacted]')
   // A PEM block is a secret whole: header, body, and an
   // unterminated body alike, never only its first line.
   .replace(/-----BEGIN[^-]*-----[\s\S]*?(?:-----END[^-]*-----|$)/g,
@@ -195,9 +200,9 @@ const redact = (value) => String(value)
   // A quoted secret value can contain spaces, and an
   // unterminated quote (or one past the kept-text cap)
   // must not leave its later words behind.
-  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:(?!\3)[\s\S])*?(?:\3|$)/gi,
+  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:(?!\3)[\s\S])*?(?:\3|$)/gi,
     '$1$2$3[redacted]$3')
-  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature)[\w-]*)(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
+  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
     '$1$2[redacted]')
 const headerText = (value) =>
   value == null ? null : redact(value).slice(0, 80)
@@ -531,22 +536,91 @@ const FAILURE_STATUSES = new Set([
   'denied', 'rejected', 'cancelled', 'canceled', 'expired',
   'timeout', 'unauthorized', 'forbidden', 'not-found',
   'pending', 'blocked', 'revoked', 'invalid', 'unavailable',
-  'internal-error', 'service-unavailable', 'too-many-requests'
+  'internal-error', 'service-unavailable', 'too-many-requests',
+  'fixture', 'manual-pending', 'not-ok', 'unconfirmed',
+  'unknown', 'offline', 'disconnected', 'rate-limited',
+  'declined', 'aborted', 'skipped', 'partial', 'incomplete',
+  'banned', 'suspended', 'deleted', 'disabled', 'inactive',
+  'gone', 'timed-out'
 ])
-const failureStatus = (value) =>
-  typeof value === 'string' &&
-  FAILURE_STATUSES.has(value.toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''))
-function hasErrorShape (obj) {
+// A failure status with words around it ('denied by server')
+// is still that failure, as in the Twitch recorder: match a
+// known status as a hyphen-bounded part of the phrase.
+const failureStatus = (value) => {
+  if (typeof value !== 'string') return false
+  const normalized = value.toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  return [...FAILURE_STATUSES].some((status) =>
+    normalized === status ||
+    normalized.startsWith(`${status}-`) ||
+    normalized.endsWith(`-${status}`) ||
+    normalized.includes(`-${status}-`))
+}
+// The error may sit nested in a container (result.meta, an
+// item's value object) beside otherwise clean items, in any
+// claim spelling: a false ok/success, a fixture label, a
+// failure status phrase. Item lists stay per-item, so arrays
+// are not walked here. Past the entry budget the shape is
+// unscanned and vetoes rather than passing clean.
+function hasErrorShape (obj, top = false) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false
-  return Boolean(obj.error) ||
-    (Array.isArray(obj.errors) ? obj.errors.length > 0 : Boolean(obj.errors)) ||
-    obj.ok === false || obj.success === false ||
-    obj.successful === false || obj.succeeded === false ||
-    (obj.errorCode != null &&
-      !['0', 'ok', 'success', 'none'].includes(
-        String(obj.errorCode).toLowerCase())) ||
-    failureStatus(obj.status) || failureStatus(obj.state)
+  const seen = new WeakSet()
+  const stack = [[obj, top]]
+  let budget = 100_000
+  while (stack.length > 0) {
+    const [current, isTop] = stack.pop()
+    if (!current || typeof current !== 'object' ||
+        Array.isArray(current) || seen.has(current)) continue
+    seen.add(current)
+    for (const [key, value] of Object.entries(current)) {
+      if (budget-- <= 0) return true
+      const name = key.toLowerCase().replace(/[-_]/g, '')
+      const present = Array.isArray(value)
+        ? value.length > 0 : Boolean(value)
+      const falseClaim = value === false || value === 0 ||
+        (typeof value === 'string' &&
+          ['false', 'no', 'off', '0'].includes(
+            value.trim().toLowerCase()))
+      const trueFlag = value === true || value === 1 ||
+        (typeof value === 'string' &&
+          ['true', 'yes', 'on', '1'].includes(
+            value.trim().toLowerCase()))
+      if (((name.startsWith('err') || name.startsWith('failure') ||
+            name.startsWith('exception')) && present &&
+            name !== 'errorfree' &&
+            !(name === 'errorcode' &&
+              ['0', 'ok', 'success', 'none'].includes(
+                String(value).toLowerCase())) &&
+            !((name === 'errorcount' || name === 'errorscount') &&
+              Number(value) === 0)) ||
+          (['ok', 'success', 'successful', 'issuccess',
+            'succeeded', 'passed', 'complete', 'completed',
+            'done', 'verified', 'confirmed', 'valid',
+            'available'].includes(name) && falseClaim) ||
+          // live:false vetoes only at the document/result top:
+          // inside an item it can name a stream state.
+          (isTop && (name === 'live' || name === 'islive') &&
+            falseClaim) ||
+          (['fixture', 'isfixture', 'mock', 'simulated',
+            'dryrun', 'replay', 'truncated', 'incomplete',
+            'partial', 'pending', 'blocked', 'denied',
+            'rejected', 'revoked', 'expired', 'cancelled',
+            'canceled', 'skipped', 'aborted', 'declined',
+            'banned', 'suspended', 'disabled', 'deleted',
+            'inactive', 'unavailable', 'gone'].includes(name) &&
+            trueFlag) ||
+          ((name === 'status' || name === 'state' ||
+              name === 'result' || name === 'outcome' ||
+              name === 'verdict') && failureStatus(value)) ||
+          ((name === 'evidencetier' || name === 'tier') &&
+            value !== 'live' && value !== 'fetch')) {
+        return true
+      }
+      if (value && typeof value === 'object' &&
+          !Array.isArray(value)) stack.push([value, false])
+    }
+  }
+  return false
 }
 
 function rpcError (doc) {
@@ -554,7 +628,7 @@ function rpcError (doc) {
   // echo request data, and the verdict only needs the veto.
   // The error may sit on the document or inside its result
   // container, beside otherwise clean items.
-  return hasErrorShape(doc) || hasErrorShape(doc?.result) ||
+  return hasErrorShape(doc, true) || hasErrorShape(doc?.result, true) ||
     (doc?.code != null &&
       !['0', '200', 'ok', 'success'].includes(
         String(doc.code).toLowerCase()))

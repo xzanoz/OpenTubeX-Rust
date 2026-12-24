@@ -559,7 +559,20 @@ const SABR_REJECTED_AUDIO_XTAGS = 'CgcKAnZiEgEx'
 // createSegmentIndex derives the references from the init/index
 // document's segment index (parseSabrSegmentIndex below) or rejects
 // player/sabr-unsupported instead of inventing reference times.
+// Per-format reference cap: a day of 1 s segments fits, while a
+// manifest claiming a near-zero segmentDurationSec (or an explicit
+// list past any real stream) cannot make the bridge build an
+// unbounded reference array and hang/OOM the host.
+const SABR_MAX_SEGMENT_REFERENCES = 100_000
+
 function sabrSegmentReferences(format, manifestData) {
+  if (Array.isArray(format.segments) &&
+      format.segments.length > SABR_MAX_SEGMENT_REFERENCES) {
+    throw sabrUnsupported(
+      `SABR format itag ${format.itag ?? '(unknown)'} carries ` +
+      `${format.segments.length} explicit segment references, past the ` +
+      `${SABR_MAX_SEGMENT_REFERENCES} the bridge will build`)
+  }
   if (Array.isArray(format.segments) && format.segments.length > 0) {
     const references = []
     for (const [index, segment] of format.segments.entries()) {
@@ -583,6 +596,13 @@ function sabrSegmentReferences(format, manifestData) {
   const duration = Number(manifestData.duration)
   if (!Number.isFinite(segmentDuration) || segmentDuration <= 0 ||
       !Number.isFinite(duration) || duration <= 0) return null
+  if (duration / segmentDuration > SABR_MAX_SEGMENT_REFERENCES) {
+    throw sabrUnsupported(
+      `SABR segmentDurationSec ${segmentDuration} over duration ` +
+      `${duration} would need over ${SABR_MAX_SEGMENT_REFERENCES} ` +
+      'segment references; supply format.segments or a real ' +
+      'segment duration instead')
+  }
   const references = []
   for (let startTime = 0, sequence = 1; startTime < duration;
        startTime += segmentDuration, sequence++) {
@@ -2209,6 +2229,12 @@ export function createSabrSchemePlugin(sabrData, {
     const controller = new AbortController()
     let rejectAbort
     const aborted = new Promise((_resolve, reject) => { rejectAbort = reject })
+    // Paths that never race `aborted` (cached segment, no hook,
+    // already cleaned up/reload) still get abort() called on them
+    // by Shaka/cleanup after settling; without a handler that
+    // rejection is unhandled and can kill a Node host. Races below
+    // still observe the rejection.
+    aborted.catch(() => {})
     const abort = () => {
       controller.abort()
       rejectAbort(bridgeFail('player/operation-failed', 'SABR segment request aborted'))
@@ -2816,8 +2842,8 @@ function resolveExternalSource(url, { kind, embed, mimeType }) {
  * After destroy() the next call creates a fresh player. destroy() is
  * itself idempotent: listeners come off once, Shaka is destroyed once,
  * concurrent and repeat calls share one outcome, and no event fires
- * after it. load/loadSabr/loadExternal/unload/play/pause/seek after
- * destroy reject or throw
+ * after it. load/loadSabr/loadExternal/unload/play/pause/seek and the
+ * track/config/volume mutators after destroy reject or throw
  * BridgeError player/destroyed instead of touching a dead player.
  *
  * Every `video:*` event detail carries { currentTime, duration,
@@ -3118,8 +3144,19 @@ async function createPlayerOnce(options, forget) {
       requireNonEmptyString(url, 'url', 'player/invalid-argument')
       assertAlive()
       teardownCurrentStream()
+      const generation = streamGeneration
       try {
-        return await player.load(url, startTime, mimeType)
+        const loaded = await player.load(url, startTime, mimeType)
+        // Like loadExternal/loadSabr: a load superseded by a newer
+        // load, unload or destroy must not report success for a
+        // stream that is no longer (or never became) current, even
+        // when Shaka resolves the interrupted load instead of
+        // rejecting it LOAD_INTERRUPTED.
+        if (generation !== streamGeneration) {
+          throw bridgeFail('player/operation-failed',
+            'Load superseded by a newer load, unload or destroy')
+        }
+        return loaded
       } catch (error) {
         if (error instanceof BridgeError) throw error
         throw bridgeFail('player/operation-failed', 'Shaka load failed', error)
@@ -3413,14 +3450,50 @@ async function createPlayerOnce(options, forget) {
       assertAlive(); cancelAutoplayCountdown('pause'); return video.pause()
     },
     seek: seconds => {
-      assertAlive(); cancelAutoplayCountdown('seek'); video.currentTime = seconds
+      assertAlive()
+      // Validate before cancelling the countdown: a malformed
+      // SponsorBlock/Rust seek must not eat the autoplay queue or
+      // write NaN into currentTime (the element throws raw there).
+      if (typeof seconds !== 'number' || !Number.isFinite(seconds) ||
+          seconds < 0) {
+        throw invalidArgument('seek seconds must be a finite number >= 0',
+          'player/invalid-argument')
+      }
+      cancelAutoplayCountdown('seek'); video.currentTime = seconds
     },
-    setVolume: volume => { video.volume = volume },
-    setMuted: muted => { video.muted = muted },
-    setPlaybackRate: rate => { video.playbackRate = rate },
-    setLoop: loop => { video.loop = loop },
-    retryStreaming: () => player.retryStreaming(),
-    goToLive: () => player.goToLive(),
+    setVolume: volume => {
+      assertAlive()
+      if (typeof volume !== 'number' || !Number.isFinite(volume)) {
+        throw invalidArgument('volume must be a finite number',
+          'player/invalid-argument')
+      }
+      // Same clamp send() applies; the element throws raw outside 0..1.
+      video.volume = Math.min(1, Math.max(0, volume))
+    },
+    setMuted: muted => {
+      assertAlive()
+      if (typeof muted !== 'boolean') {
+        throw invalidArgument('muted must be a boolean', 'player/invalid-argument')
+      }
+      video.muted = muted
+    },
+    setPlaybackRate: rate => {
+      assertAlive()
+      if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) {
+        throw invalidArgument('playbackRate must be a finite number > 0',
+          'player/invalid-argument')
+      }
+      video.playbackRate = rate
+    },
+    setLoop: loop => {
+      assertAlive()
+      if (typeof loop !== 'boolean') {
+        throw invalidArgument('loop must be a boolean', 'player/invalid-argument')
+      }
+      video.loop = loop
+    },
+    retryStreaming: () => { assertAlive(); return player.retryStreaming() },
+    goToLive: () => { assertAlive(); return player.goToLive() },
     // Audit vs FtShakaVideoPlayer.vue: these four were the Shaka
     // calls the original makes that the bridge did not expose.
     // getLoadMode decides native vs Shaka captions (SRC_EQUALS is
@@ -3462,8 +3535,14 @@ async function createPlayerOnce(options, forget) {
         throw bridgeFail('player/operation-failed',
           'This shaka build has no addThumbnailsTrack')
       }
+      const generation = streamGeneration
       try {
-        return await player.addThumbnailsTrack(url, mimeType)
+        const track = await player.addThumbnailsTrack(url, mimeType)
+        if (generation !== streamGeneration) {
+          throw bridgeFail('player/operation-failed',
+            'addThumbnailsTrack superseded by a newer load, unload or destroy')
+        }
+        return track
       } catch (error) {
         if (error instanceof BridgeError) throw error
         throw bridgeFail('player/operation-failed',
@@ -3515,14 +3594,18 @@ async function createPlayerOnce(options, forget) {
     getVariantTracks: () => player.getVariantTracks().map(variantView),
     /** Manual quality pick; also turns ABR off, as selectVariantTrack implies. */
     selectVariantTrack(id, clearBuffer = false) {
+      assertAlive()
       const track = byId(player.getVariantTracks(), id)
       if (track) player.selectVariantTrack(track, clearBuffer)
       return !!track
     },
-    setAutoQuality: enabled => player.configure({ abr: { enabled } }),
+    setAutoQuality: enabled => {
+      assertAlive(); return player.configure({ abr: { enabled } })
+    },
 
     getAudioTracks: () => player.getAudioTracks().map(audioView),
     selectAudioTrack(id) {
+      assertAlive()
       const track = byId(player.getAudioTracks(), id)
       if (track) player.selectAudioTrack(track)
       return !!track
@@ -3532,6 +3615,7 @@ async function createPlayerOnce(options, forget) {
     /** id null turns captions off. Unknown id is a no-op returning
      *  false; it must not fall through to selectTextTrack(null). */
     selectTextTrack(id) {
+      assertAlive()
       if (id == null) {
         player.selectTextTrack(null)
         return true
@@ -3540,22 +3624,48 @@ async function createPlayerOnce(options, forget) {
       if (track) player.selectTextTrack(track)
       return !!track
     },
-    /** Adds an external caption track; resolves to its plain view. */
+    /** Adds an external caption track; resolves to its plain view.
+     *  A load/unload/destroy landing while Shaka fetches the track
+     *  supersedes it: the caption belongs to the old stream and
+     *  must not report success against the new one. */
     async addTextTrack(url, language, kind = 'subtitles', mimeType = 'text/vtt', label = '') {
       requireNonEmptyString(url, 'url', 'player/invalid-argument')
       requireNonEmptyString(language, 'language', 'player/invalid-argument')
+      requireNonEmptyString(kind, 'kind', 'player/invalid-argument')
+      requireNonEmptyString(mimeType, 'mimeType', 'player/invalid-argument')
+      if (typeof label !== 'string') {
+        throw invalidArgument('label must be a string', 'player/invalid-argument')
+      }
+      assertAlive()
+      const generation = streamGeneration
       try {
-        return textView(await player.addTextTrackAsync(url, language, kind, mimeType, null, label))
+        const track = await player.addTextTrackAsync(
+          url, language, kind, mimeType, null, label)
+        if (generation !== streamGeneration) {
+          throw bridgeFail('player/operation-failed',
+            'addTextTrack superseded by a newer load, unload or destroy')
+        }
+        return textView(track)
       } catch (error) {
+        if (error instanceof BridgeError) throw error
         throw bridgeFail('player/operation-failed', 'Shaka addTextTrack failed', error)
       }
     },
-    setSubtitleDelay: seconds => player.configure('textDisplayer.subtitleDelay', seconds),
+    setSubtitleDelay: seconds => {
+      assertAlive()
+      if (typeof seconds !== 'number' || !Number.isFinite(seconds)) {
+        throw invalidArgument('subtitleDelay must be a finite number',
+          'player/invalid-argument')
+      }
+      return player.configure('textDisplayer.subtitleDelay', seconds)
+    },
 
     /** Escape hatch for the configure() calls the renderer made (abr
      *  restrictions, streaming, textDisplayer). Config shape is Shaka's;
      *  the values are decided in Rust. */
-    configure: (pathOrConfig, value) => player.configure(pathOrConfig, value),
+    configure: (pathOrConfig, value) => {
+      assertAlive(); return player.configure(pathOrConfig, value)
+    },
     getConfiguration: () => player.getConfiguration(),
     getStats: () => player.getStats()
   }

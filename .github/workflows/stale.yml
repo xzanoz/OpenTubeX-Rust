@@ -13,6 +13,7 @@ jobs:
     if: github.repository == 'OpenTubeX/OpenTubeX'
 
     runs-on: ubuntu-slim
+    timeout-minutes: 15
 
     cache-mode: write
     permissions:

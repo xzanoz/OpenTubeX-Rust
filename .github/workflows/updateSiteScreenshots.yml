@@ -18,6 +18,7 @@ jobs:
   update-screenshots:
     name: Update website screenshots
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     permissions:
       contents: read

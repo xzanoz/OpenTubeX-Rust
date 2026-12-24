@@ -878,6 +878,17 @@ pub struct ParsedResponse {
     /// reload signal to deliver instead, and a refused PO token
     /// (status 3) outranks it, as in the source.
     pub sabr_error: Option<SabrErrorPart>,
+    /// Why the wanted segment in this answer is unusable (length
+    /// mismatch, missing `MEDIA_END`, or a header naming no
+    /// placeable segment), recorded like [`sabr_error`] instead
+    /// of failing the parse: the source keeps reading, delivers
+    /// a live head or reload the same answer carries, applies
+    /// the session state around the bad segment, and only then
+    /// reports it, below a refused PO token and a recorded
+    /// `SABR_ERROR`. `media` is `None` whenever this is set.
+    ///
+    /// [`sabr_error`]: ParsedResponse::sabr_error
+    pub segment_error: Option<Error>,
     pub reload_player: bool,
     /// Raw `CUEPOINT_LIST` payloads; ad-break parsing is the
     /// caller's (`parseSabrCuepoints` in the source).
@@ -912,6 +923,7 @@ impl fmt::Debug for ParsedResponse {
                 "sabr_error_code",
                 &self.sabr_error.as_ref().map(|error| error.code),
             )
+            .field("segment_error", &self.segment_error)
             .field("reload_player", &self.reload_player)
             .field("cuepoint_lists", &self.cuepoint_lists.len())
             .field(
@@ -1354,7 +1366,8 @@ pub fn fetch_segment(
     // a fresh token, not an error that swallows the head. The
     // source's precedence for the terminal answers: segment,
     // head, and reload deliver; then a refused PO token; then
-    // the SABR error the answer recorded.
+    // the SABR error the answer recorded; then the segment
+    // error (mismatch or incomplete) beside them.
     if parsed.media.is_none() && parsed.live_head.is_none() && !parsed.reload_player {
         if parsed.stream_protection_status == Some(3) {
             return Err(Error::InvalidPoToken);
@@ -1364,6 +1377,9 @@ pub fn fetch_segment(
                 kind: error.kind.clone(),
                 code: error.code,
             });
+        }
+        if let Some(error) = &parsed.segment_error {
+            return Err(error.clone());
         }
     }
     Ok(parsed)
@@ -1459,26 +1475,37 @@ fn parse_ump_response_inner(
                             // before any media is buffered for it.
                             // A negative start or duration is the
                             // same class: no timeline can place it.
+                            // Recorded, not returned, like a
+                            // SABR_ERROR: failing the parse here
+                            // swallowed a reload, live head, refused
+                            // token, or session state the same
+                            // answer carries, all of which outrank
+                            // or survive the unusable segment in
+                            // the source. The header still selects
+                            // (first match wins, as in the source)
+                            // so its media is counted, never copied
+                            // or delivered.
                             if candidate.sequence_number < 0
                                 || !(0..=MAX_SAFE_INTEGER).contains(&candidate.start_ms)
                                 || candidate
                                     .duration_ms
                                     .is_some_and(|ms| !(0..=MAX_SAFE_INTEGER).contains(&ms))
                             {
-                                return Err(Error::Protocol(
+                                parsed.segment_error = Some(Error::Protocol(
                                     "segment sequence, start or duration is out of range".into(),
                                 ));
-                            }
-                            match candidate.segment_length_bytes {
-                                Some(expected) if expected < 0 => {
-                                    return Err(Error::Protocol(
-                                        "segment length is negative".into(),
-                                    ));
+                            } else {
+                                match candidate.segment_length_bytes {
+                                    Some(expected) if expected < 0 => {
+                                        parsed.segment_error = Some(Error::Protocol(
+                                            "segment length is negative".into(),
+                                        ));
+                                    }
+                                    Some(expected) if expected > MAX_SABR_RESPONSE_BYTES as i64 => {
+                                        parsed.segment_error = Some(Error::TooLarge);
+                                    }
+                                    _ => {}
                                 }
-                                Some(expected) if expected > MAX_SABR_RESPONSE_BYTES as i64 => {
-                                    return Err(Error::TooLarge);
-                                }
-                                _ => {}
                             }
                             header = Some(candidate);
                         }
@@ -1527,22 +1554,29 @@ fn parse_ump_response_inner(
                         // The declared length caps the copy too: a
                         // header naming 3 bytes must not buffer a
                         // whole response of media before the
-                        // mismatch is judged at MEDIA_END.
+                        // mismatch is judged at MEDIA_END. Past
+                        // the declared length the segment is
+                        // already unusable: drop what was copied,
+                        // count the rest for the mismatch report,
+                        // and keep reading, as the source does, so
+                        // a reload, head, refused token, or session
+                        // part after the excess still lands instead
+                        // of being swallowed by the mismatch.
                         let data = &payload[used..];
-                        if let Some(expected) = selected.segment_length_bytes {
-                            // Validated 0..=response cap at header
-                            // selection, so the cast cannot wrap.
-                            if media_len + data.len() > expected as usize {
-                                return Err(Error::Protocol(format!(
-                                    "segment length mismatch: expected {expected}, received {}",
-                                    media_len + data.len()
-                                )));
-                            }
+                        let overshoot = selected.segment_length_bytes.is_some_and(|expected| {
+                            // A negative length already recorded
+                            // its segment error at the header; only
+                            // a usable length can be overshot, and
+                            // its cast cannot wrap.
+                            expected >= 0 && media_len + data.len() > expected as usize
+                        });
+                        if overshoot {
+                            media.clear();
                         }
                         if data.len() > MAX_SABR_RESPONSE_BYTES - media_len {
                             return Err(Error::TooLarge);
                         }
-                        if retain_media_data {
+                        if retain_media_data && !overshoot && parsed.segment_error.is_none() {
                             media.extend_from_slice(data);
                         }
                         media_len += data.len();
@@ -1715,36 +1749,36 @@ fn parse_ump_response_inner(
     }
 
     if let Some(selected) = header {
-        if !complete {
-            // The head arrives before the media at the live edge
-            // and the source aborts the response there, so trailing
-            // edge media cut short beside a usable head is not an
-            // error: the head is the answer, the partial media is
-            // dropped. Without a head it stays IncompleteSegment.
-            // A recorded SABR error outranks the incomplete
-            // segment, as in the source: the partial media is
-            // dropped and the error is the answer the caller
-            // reports, with the session state beside it intact.
-            if media_len > 0 && parsed.live_head.is_none() && parsed.sabr_error.is_none() {
-                return Err(Error::IncompleteSegment);
-            }
-        } else {
-            if let Some(expected) = selected.segment_length_bytes {
+        // An unusable segment is recorded, never returned as the
+        // parse error: the head arrives before the media at the
+        // live edge and the source aborts the response there, so
+        // trailing edge media cut short beside a usable head is
+        // not the answer, the head is. The same precedence covers
+        // a reload, a refused token, and a recorded SABR error
+        // beside partial or mismatched media, and the session
+        // state beside any of them stays intact for the caller
+        // to apply before reporting the segment error last.
+        if parsed.segment_error.is_none() {
+            if !complete {
+                if media_len > 0 {
+                    parsed.segment_error = Some(Error::IncompleteSegment);
+                }
+            } else if let Some(expected) = selected.segment_length_bytes {
                 if media_len as i64 != expected {
-                    return Err(Error::Protocol(format!(
+                    parsed.segment_error = Some(Error::Protocol(format!(
                         "segment length mismatch: expected {expected}, received {media_len}"
                     )));
                 }
             }
-            if media_len > 0 {
-                parsed.media = Some(MediaSegment {
-                    data: media,
-                    sequence_number: selected.sequence_number,
-                    start_ms: selected.start_ms,
-                    duration_ms: selected.duration_ms,
-                    is_initialization: selected.is_initialization,
-                });
-            }
+        }
+        if complete && parsed.segment_error.is_none() && media_len > 0 {
+            parsed.media = Some(MediaSegment {
+                data: media,
+                sequence_number: selected.sequence_number,
+                start_ms: selected.start_ms,
+                duration_ms: selected.duration_ms,
+                is_initialization: selected.is_initialization,
+            });
         }
     }
     Ok(parsed)
@@ -3461,19 +3495,18 @@ mod tests {
         assert_eq!(media.start_ms, 10_000);
 
         // Short of the declared length at MEDIA_END, and cut
-        // short without one: both still fail without the copy.
+        // short without one: both still record the segment error
+        // without the copy.
         let mut short = Vec::new();
         short.extend(media_header(2, &wanted().format_id, 2, false, Some(5)));
         short.extend(media_part(part_id::MEDIA, 2, b"aud"));
-        assert!(matches!(
-            parse_ump_response_without_media_data(&short, &wanted()),
-            Err(Error::IncompleteSegment)
-        ));
+        let parsed = parse_ump_response_without_media_data(&short, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        assert_eq!(parsed.segment_error, Some(Error::IncompleteSegment));
         short.extend(media_part(part_id::MEDIA_END, 2, b""));
-        assert!(matches!(
-            parse_ump_response_without_media_data(&short, &wanted()),
-            Err(Error::Protocol(_))
-        ));
+        let parsed = parse_ump_response_without_media_data(&short, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        assert!(matches!(parsed.segment_error, Some(Error::Protocol(_))));
     }
 
     #[test]
@@ -3659,40 +3692,107 @@ mod tests {
         assert_eq!(head.max_seekable_time_ms, 594_000.0);
 
         // Edge media cut short after the head is dropped, not an
-        // IncompleteSegment error swallowing the head.
-        let mut cut = body;
+        // IncompleteSegment error swallowing the head; the same
+        // for edge media that ends short of its declared length.
+        let mut cut = body.clone();
         cut.extend(media_header(1, &wanted().format_id, 2, false, Some(5)));
         cut.extend(media_part(part_id::MEDIA, 1, b"aud"));
         let parsed = parse_ump_response(&cut, &wanted()).unwrap();
         assert_eq!(parsed.media, None);
+        assert_eq!(parsed.segment_error, Some(Error::IncompleteSegment));
+        assert_eq!(parsed.live_head.unwrap().sequence_number, 100);
+        cut.extend(media_part(part_id::MEDIA_END, 1, b""));
+        let parsed = parse_ump_response(&cut, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        assert!(matches!(parsed.segment_error, Some(Error::Protocol(_))));
         assert_eq!(parsed.live_head.unwrap().sequence_number, 100);
     }
 
     #[test]
-    fn incomplete_and_mismatched_segments_are_errors() {
+    fn incomplete_and_mismatched_segments_are_recorded_not_returned() {
+        // Recorded like a SABR_ERROR, not returned as the parse
+        // error: a reload, live head, refused token, or session
+        // state in the same answer outranks or survives the
+        // unusable segment in the source, so none may be
+        // swallowed by it.
         let mut body = media_header(1, &wanted().format_id, 2, false, Some(5));
         body.extend(media_part(part_id::MEDIA, 1, b"aud"));
-        assert_eq!(
-            parse_ump_response(&body, &wanted()),
-            Err(Error::IncompleteSegment)
-        );
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        assert_eq!(parsed.segment_error, Some(Error::IncompleteSegment));
 
         body.extend(media_part(part_id::MEDIA_END, 1, b""));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
         assert!(matches!(
-            parse_ump_response(&body, &wanted()),
-            Err(Error::Protocol(message)) if message.contains("expected 5, received 3")
+            parsed.segment_error,
+            Some(Error::Protocol(message)) if message.contains("expected 5, received 3")
         ));
 
-        // Media past the declared length is refused as it
-        // arrives, before the excess is copied: a header naming
-        // 3 bytes must not buffer a whole response first.
+        // Media past the declared length is not copied as it
+        // arrives: a header naming 3 bytes must not buffer a
+        // whole response first. The excess is still counted for
+        // the mismatch at MEDIA_END, and parts after it (here a
+        // reload) still land.
+        let mut params = Vec::new();
+        put_bytes_field(&mut params, 1, b"token");
+        let mut reload = Vec::new();
+        put_bytes_field(&mut reload, 1, &params);
         let mut body = media_header(1, &wanted().format_id, 2, false, Some(3));
         body.extend(media_part(part_id::MEDIA, 1, b"audio"));
+        body.extend(part(part_id::RELOAD_PLAYER_RESPONSE, &reload));
+        body.extend(media_part(part_id::MEDIA_END, 1, b""));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        assert!(parsed.reload_player);
         assert!(matches!(
-            parse_ump_response(&body, &wanted()),
-            Err(Error::Protocol(message)) if message.contains("expected 3, received 5")
+            parsed.segment_error,
+            Some(Error::Protocol(message)) if message.contains("expected 3, received 5")
         ));
 
+        // Partial media beside a reload or a refused token: both
+        // signals survive, and fetch reports the refused token
+        // over the incomplete segment, as in the source.
+        let mut body = media_header(1, &wanted().format_id, 2, false, Some(5));
+        body.extend(media_part(part_id::MEDIA, 1, b"aud"));
+        body.extend(part(part_id::RELOAD_PLAYER_RESPONSE, &reload));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert!(parsed.reload_player);
+        assert_eq!(parsed.segment_error, Some(Error::IncompleteSegment));
+
+        let mut protection = Vec::new();
+        put_varint_field(&mut protection, 1, 3);
+        let mut body = part(part_id::STREAM_PROTECTION_STATUS, &protection);
+        body.extend(media_header(1, &wanted().format_id, 2, false, Some(5)));
+        body.extend(media_part(part_id::MEDIA, 1, b"aud"));
+        let fake = FakeTransport {
+            response: BytesResponse { status: 200, body },
+            seen: RefCell::new(Vec::new()),
+        };
+        assert_eq!(
+            fetch_segment(&fake, &request(), &wanted()),
+            Err(Error::InvalidPoToken)
+        );
+
+        // Session state beside a mismatched segment survives for
+        // the caller to apply before reporting it.
+        let mut policy = Vec::new();
+        put_bytes_field(&mut policy, 7, b"cookie-bytes");
+        let mut body = part(part_id::NEXT_REQUEST_POLICY, &policy);
+        body.extend(media_header(1, &wanted().format_id, 2, false, Some(5)));
+        body.extend(media_part(part_id::MEDIA, 1, b"aud"));
+        body.extend(media_part(part_id::MEDIA_END, 1, b""));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert!(parsed.segment_error.is_some());
+        let mut session =
+            SabrSession::new("https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=1");
+        session.apply(&parsed);
+        assert_eq!(
+            session.playback_cookie.as_deref(),
+            Some(&b"cookie-bytes"[..])
+        );
+
+        // Framing corruption still fails the parse whole.
         assert!(matches!(
             parse_ump_response(&[20, 10, 1], &wanted()),
             Err(Error::Protocol(_))
@@ -3719,10 +3819,9 @@ mod tests {
         let mut body = media_header(1, &wanted().format_id, 2, false, Some(3));
         body.extend(media_part(part_id::MEDIA, 1, b"aud"));
         body.extend(part(part_id::MEDIA_END, &[0x80]));
-        assert_eq!(
-            parse_ump_response(&body, &wanted()),
-            Err(Error::IncompleteSegment)
-        );
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        assert_eq!(parsed.segment_error, Some(Error::IncompleteSegment));
     }
 
     #[test]
@@ -4453,9 +4552,11 @@ mod tests {
         let mut body = media_header(1, &wanted().format_id, -1, false, Some(3));
         body.extend(media_part(part_id::MEDIA, 1, b"abc"));
         body.extend(media_part(part_id::MEDIA_END, 1, b""));
+        let parsed = parse_ump_response(&body, &lookup).unwrap();
+        assert_eq!(parsed.media, None);
         assert!(matches!(
-            parse_ump_response(&body, &lookup),
-            Err(Error::Protocol(message)) if message.contains("out of range")
+            parsed.segment_error,
+            Some(Error::Protocol(message)) if message.contains("out of range")
         ));
     }
 
@@ -4900,12 +5001,12 @@ mod tests {
     #[test]
     fn declared_segment_length_and_url_size_are_bounded() {
         // Negative and over-budget declared lengths are refused
-        // from the header alone, before media is buffered.
+        // from the header alone, before media is buffered, and
+        // recorded as the segment error.
         let body = media_header(1, &wanted().format_id, 2, false, Some(-1));
-        assert!(matches!(
-            parse_ump_response(&body, &wanted()),
-            Err(Error::Protocol(_))
-        ));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        assert!(matches!(parsed.segment_error, Some(Error::Protocol(_))));
         let body = media_header(
             1,
             &wanted().format_id,
@@ -4913,7 +5014,9 @@ mod tests {
             false,
             Some(MAX_SABR_RESPONSE_BYTES as i64 + 1),
         );
-        assert_eq!(parse_ump_response(&body, &wanted()), Err(Error::TooLarge));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        assert_eq!(parsed.segment_error, Some(Error::TooLarge));
 
         // URL length and host label length caps.
         let long_query = format!(
@@ -5974,9 +6077,11 @@ mod tests {
             let mut body = part(part_id::MEDIA_HEADER, &payload);
             body.extend(media_part(part_id::MEDIA, 2, b"audio"));
             body.extend(media_part(part_id::MEDIA_END, 2, b""));
+            let parsed = parse_ump_response(&body, &wanted()).unwrap();
+            assert_eq!(parsed.media, None);
             assert!(matches!(
-                parse_ump_response(&body, &wanted()),
-                Err(Error::Protocol(message)) if message.contains("out of range")
+                parsed.segment_error,
+                Some(Error::Protocol(message)) if message.contains("out of range")
             ));
         }
     }

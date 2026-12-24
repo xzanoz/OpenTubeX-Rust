@@ -46,6 +46,30 @@ on:
       - '.github/workflows/stale.yml'
       - '.github/workflows/updateSite.yml'
       - '.github/workflows/updateSiteScreenshots.yml'
+      # Every other workflow file too: this build only calls
+      # package-ios.yml, package-tvos.yml and docker.yml, so a
+      # push touching only another workflow must not rebuild.
+      - '.github/workflows/android-tests.yml'
+      - '.github/workflows/appimage-tools.yml'
+      - '.github/workflows/casaos.yml'
+      - '.github/workflows/create-draft-release.yml'
+      - '.github/workflows/crowdin.yml'
+      - '.github/workflows/ffmpeg-builds.yml'
+      - '.github/workflows/flatpark.yml'
+      - '.github/workflows/gitlab-issue-sync.yml'
+      - '.github/workflows/gradle-wrapper.yml'
+      - '.github/workflows/ios.yml'
+      - '.github/workflows/mirror-to-gitlab.yml'
+      - '.github/workflows/scorecard.yml'
+      - '.github/workflows/sync-upstream.yml'
+      - '.github/workflows/theme-previews.yml'
+      - '.github/workflows/token-expiry.yml'
+      - '.github/workflows/triage.yml'
+      - '.github/workflows/tvos.yml'
+      - '.github/workflows/validate-release-note.yml'
+      - '.github/workflows/vendored-dependencies.yml'
+      - '.github/workflows/windows-registry.yml'
+      - '.github/workflows/winget.yml'
       # The Rust port has its own workflow; nothing in this
       # Electron/Android/iOS build reads rust/**, so a
       # Rust-only push must not rebuild every desktop leg.

@@ -14,6 +14,7 @@ jobs:
     name: Remove closed and merged pull request labels
     if: github.event.action == 'closed'
     runs-on: ubuntu-slim
+    timeout-minutes: 10
 
     permissions:
       pull-requests: write
@@ -39,6 +40,7 @@ jobs:
     if: |
       github.event.action == 'converted_to_draft' && contains(github.event.pull_request.labels.*.name, 'PR: waiting for review')
     runs-on: ubuntu-slim
+    timeout-minutes: 10
 
     permissions:
       pull-requests: write
@@ -57,6 +59,7 @@ jobs:
     if: |
       github.event.action == 'ready_for_review' && contains(github.event.pull_request.labels.*.name, 'PR: WIP')
     runs-on: ubuntu-slim
+    timeout-minutes: 10
 
     permissions:
       pull-requests: write

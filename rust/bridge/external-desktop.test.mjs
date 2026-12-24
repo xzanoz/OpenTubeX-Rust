@@ -303,6 +303,7 @@ test('secret-shaped text and hash queries never reach the report', () => {
       'code: planted-bare key: planted-barekey auth: planted-bareauth ' +
       'pass: planted-barepass one-time code planted-otp ' +
       'recovery phrase planted-rp1 planted-rp2 ' +
+      'ghp_' + 'A'.repeat(36) + ' verifier=planted-verifier ' +
       'password: "planted-q1 planted-q2'
   })
   tick()
@@ -331,6 +332,7 @@ test('secret-shaped text and hash queries never reach the report', () => {
   const done = report.finish()
   const json = JSON.stringify(done)
   assert.ok(!json.includes('planted'), json)
+  assert.ok(!json.includes('ghp_'), json)
   assert.deepEqual([done.passed, done.verdict], [false, 'manual-pending'])
 })
 

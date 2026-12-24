@@ -37,28 +37,37 @@
 //! HTTP LAN server; the recipient token and the account
 //! token must not cross a plaintext hop from this shell.
 //!
-//! The wiring is real for two of the three flows:
+//! The wiring is real for all three flows:
 //! [`pairing_action`] mints an invite for a connected
-//! device (`createPairingCode`) and registers a recipient
+//! device (`createPairingCode`), registers a recipient
 //! from a pasted invite (`usePairingCode` with
-//! `invite: true`), and [`pairing_status`] polls that
-//! recipient session, then consumes and opens the sealed
-//! transfer once it is approved. [`PairingFlowState`]
-//! holds the one active flow shell-side, so the recipient
-//! private key and pairing secret never cross to the
-//! renderer; only the codes meant to be shown and, after
-//! approval, the transfer the renderer stores in settings
-//! do. The approver flow (`usePairingCode` with
-//! `invite: false`, approving a scanned QR request) is
-//! still a gap: it needs the account token and the privacy
-//! transfer, which the renderer does not pass to the
-//! command yet, so that action refuses by name instead of
-//! pretending. Pairing is therefore not end-to-end in
-//! this build: a device can be added from an invite, but
-//! this device cannot yet approve another device's QR
-//! request. [`pairing_handler`] is the legacy synchronous
-//! entry point and refuses everything; the commands are
-//! the real path.
+//! `invite: true`), and approves a scanned QR request
+//! (`usePairingCode` with `invite: false`), and
+//! [`pairing_status`] polls that recipient session, then
+//! consumes and opens the sealed transfer once it is
+//! approved. [`PairingFlowState`] holds the one active
+//! flow shell-side, so the recipient private key and
+//! pairing secret never cross to the renderer; only the
+//! codes meant to be shown and, after approval, the
+//! transfer the renderer stores in settings do. The
+//! approver takes the account token, privacy key and
+//! salt, and username from the renderer as command
+//! arguments, claims the scanned session with the account
+//! token, binds the request to the account the claim
+//! returns, seals the privacy transfer (carrying the
+//! fresh session token the claim mints for the new
+//! device, as the source does, never this device's own
+//! token) under the comparison code, and approves. Two
+//! honest limits: the claim's encrypted device info is
+//! an envelope-shaped placeholder, not AES-GCM ciphertext
+//! (the shell has no direct `aes-gcm` dependency to seal
+//! it with), so the new device's name is not recoverable
+//! from the account device list until that lands; and
+//! the approver path is proven only against a fake
+//! transport offline, not against a live sync server.
+//! [`pairing_handler`] is the legacy synchronous entry
+//! point and refuses everything; the commands are the
+//! real path.
 //!
 //! Caller boundary: `lib.rs` registers `mod pairing;`,
 //! manages [`PairingFlowState::default()`], and registers
@@ -70,18 +79,23 @@ use hpke::{Deserializable, Kem as _, OpModeR, OpModeS, PskBundle, Serializable};
 use opentubex_core::sync_pairing_payload::{
     bind_pairing_request_to_account, create_pairing_invite_payload, create_pairing_qr_payload,
     is_valid_pairing_qr_request, pairing_comparison_code, parse_pairing_invite_payload,
-    BoundPairingQrRequest, PairingInvite, PairingQrRequest,
+    parse_pairing_qr_payload, BoundPairingQrRequest, PairingInvite, PairingQrRequest,
 };
 use opentubex_core::sync_pairing_transfer::{
     create_pairing_invite, create_pairing_recipient, create_pairing_request, decrypt_pairing_key,
-    EntropySource, PairingHpke, PairingRecipient,
+    encrypt_pairing_key, EntropySource, PairingHpke, PairingPrivacyTransfer, PairingRecipient,
 };
 use opentubex_core::sync_server_pairing::{
     base64_url_to_bytes, has_exact_fields, is_canonical_base64_url, is_normalized_pairing_origin,
-    is_valid_account_id, is_valid_token, pairing_session_matches_request, parse_encrypted_payload,
-    PairingRequest, PairingSession, DEVICE_ID_BYTES, HPKE_INFO, INVALID_PAIRING_CODE_MESSAGE,
-    MAX_ENCRYPTED_PAYLOAD_BYTES, PAIRING_PROTOCOL_VERSION, PAIRING_SECRET_BYTES,
-    RECIPIENT_TOKEN_BYTES, SESSION_FIELDS, SESSION_ID_BYTES, X25519_PUBLIC_KEY_BYTES,
+    is_valid_account_id, is_valid_token, is_valid_username, pairing_session_matches_request,
+    parse_encrypted_payload, PairingRequest, PairingSession, AES_256_KEY_BYTES, DEVICE_ID_BYTES,
+    HPKE_INFO, INVALID_PAIRING_CODE_MESSAGE, MAX_ENCRYPTED_PAYLOAD_BYTES, PAIRING_PROTOCOL_VERSION,
+    PAIRING_SECRET_BYTES, PRIVACY_FORMAT_VERSION, PRIVACY_SALT_BYTES, RECIPIENT_TOKEN_BYTES,
+    SESSION_FIELDS, SESSION_ID_BYTES, X25519_PUBLIC_KEY_BYTES,
+};
+use opentubex_core::sync_server_protocol::{bytes_to_base64, standard_base64_to_base64_url};
+use opentubex_core::sync_server_sessions::{
+    GCM_TAG_BYTES, IV_BYTES, PADDED_DEVICE_INFO_BYTES, SESSION_INFO_VERSION,
 };
 
 /// The one suite this adapter runs, named once so seal and
@@ -106,14 +120,14 @@ const MAX_CIPHERTEXT_BYTES: usize = MAX_ENCRYPTED_PAYLOAD_BYTES - 1 - X25519_PUB
 /// base64url, 43 characters.
 const PSK_ID_BYTES: usize = 43;
 
-/// Why approving a scanned QR request refuses, in words the
-/// renderer can show as-is. It names the missing pieces
-/// instead of a generic failure, so a user (and the next
-/// worker) can tell this is missing renderer input, not a
-/// rejected code.
-pub const PAIRING_UNAVAILABLE: &str = "Approving a pairing code is not available \
-    in this build yet: it still needs the account token and privacy transfer \
-    from the renderer.";
+/// Why approving a scanned QR request refuses when the
+/// renderer did not pass this device's signed-in sync
+/// account and privacy key, in words the renderer can
+/// show as-is. It names the missing pieces instead of a
+/// generic failure, so a user can tell this is missing
+/// input, not a rejected code; no secret value is echoed.
+pub const PAIRING_UNAVAILABLE: &str = "Approving a pairing code needs this \
+    device's signed-in sync account and privacy key. Sign in to sync first.";
 
 /// The shell's CSPRNG: `getrandom::fill` is the OS source
 /// (BCryptGenRandom on Windows, where `/dev/urandom` does not
@@ -137,6 +151,15 @@ fn wipe(bytes: &mut [u8]) {
         unsafe { std::ptr::write_volatile(byte, 0) };
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Wipes a secret string's bytes in place; the length is
+/// kept, so the buffer stays valid UTF-8 (NUL bytes) and
+/// dropping it afterwards is ordinary.
+fn wipe_string(secret: &mut String) {
+    // SAFETY: only the byte values change, to NUL, which is
+    // valid UTF-8; the length and allocation are untouched.
+    wipe(unsafe { secret.as_mut_vec() });
 }
 
 fn is_all_zero(bytes: &[u8]) -> bool {
@@ -667,6 +690,35 @@ fn is_framed_payload(payload: &str) -> bool {
         .is_some_and(|framed| parse_encrypted_payload(&framed).is_some())
 }
 
+/// What a claim returns: the claimed session record and
+/// the fresh session token the server mints for the new
+/// device (`claim.jwt` in the source). That token, not
+/// the approving device's own, is what the sealed
+/// transfer carries, so each device keeps its own
+/// revocable session. The token never reaches `Debug`,
+/// and dropping the claim wipes it.
+#[derive(PartialEq, Eq)]
+pub struct PairingClaim {
+    pub session: PairingSessionRecord,
+    pub jwt: String,
+}
+
+impl std::fmt::Debug for PairingClaim {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PairingClaim")
+            .field("session", &self.session)
+            .field("jwt", &"[redacted]")
+            .finish()
+    }
+}
+
+impl Drop for PairingClaim {
+    fn drop(&mut self) {
+        wipe_string(&mut self.jwt);
+    }
+}
+
 /// The pairing exchange with one sync server, mirroring the
 /// source client's pairing methods. `account_token` is the
 /// connected device's session token (claim and approve
@@ -689,6 +741,14 @@ impl<T: PairingTransport> std::fmt::Debug for PairingClient<T> {
                 &self.account_token.as_ref().map(|_| "[redacted]"),
             )
             .finish_non_exhaustive()
+    }
+}
+
+impl<T: PairingTransport> Drop for PairingClient<T> {
+    fn drop(&mut self) {
+        if let Some(token) = &mut self.account_token {
+            wipe_string(token);
+        }
     }
 }
 
@@ -843,14 +903,16 @@ impl<T: PairingTransport> PairingClient<T> {
 
     /// Claims a scanned request for this account
     /// (`claimPairingSession`); the returned session is what
-    /// the approval binds to. The request must name this
-    /// client's origin, so a code for another server is
-    /// never claimed here.
+    /// the approval binds to, and the returned token is the
+    /// new device's own session token for the sealed
+    /// transfer. The request must name this client's
+    /// origin, so a code for another server is never
+    /// claimed here.
     pub fn claim_session(
         &mut self,
         request: &PairingQrRequest,
         encrypted_device_info: &str,
-    ) -> Result<PairingSessionRecord, PairingExchangeError> {
+    ) -> Result<PairingClaim, PairingExchangeError> {
         if self.account_token.is_none()
             || request.origin != self.origin
             || !is_valid_pairing_qr_request(request)
@@ -872,10 +934,19 @@ impl<T: PairingTransport> PairingClient<T> {
                 "encrypted_device_info": encrypted_device_info,
             })),
         )?;
-        claim
+        let session = claim
             .get("session")
             .and_then(parse_session_record)
-            .ok_or(PairingExchangeError::InvalidResponse)
+            .ok_or(PairingExchangeError::InvalidResponse)?;
+        let jwt = claim
+            .get("jwt")
+            .and_then(serde_json::Value::as_str)
+            .filter(|jwt| is_valid_token(jwt))
+            .ok_or(PairingExchangeError::InvalidResponse)?;
+        Ok(PairingClaim {
+            session,
+            jwt: jwt.to_owned(),
+        })
     }
 
     /// Approves with the sealed transfer
@@ -1094,6 +1165,66 @@ fn cancel_replaced<T: PairingTransport>(
     }
 }
 
+/// The approving device's own sync credentials, as the
+/// renderer passes them for `usePairingCode` with
+/// `invite: false`: the account token authorizes the
+/// claim and approve calls, and the privacy key, salt,
+/// and username are what the sealed transfer hands to the
+/// new device. Every field is optional at the command
+/// boundary (the other actions do not carry them); the
+/// approver arm validates all four before anything is
+/// sent. `Debug` shows presence only, never a value.
+#[derive(Clone, Copy, Default)]
+struct ApproverInputs<'a> {
+    account_token: Option<&'a str>,
+    privacy_key: Option<&'a str>,
+    privacy_salt: Option<&'a str>,
+    username: Option<&'a str>,
+}
+
+impl std::fmt::Debug for ApproverInputs<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ApproverInputs")
+            .field("account_token", &self.account_token.map(|_| "[redacted]"))
+            .field("privacy_key", &self.privacy_key.map(|_| "[redacted]"))
+            .field("privacy_salt", &self.privacy_salt.map(|_| "[redacted]"))
+            .field("username", &self.username.map(|_| "[redacted]"))
+            .finish()
+    }
+}
+
+/// The claim's `encrypted_device_info`, envelope-shaped
+/// like the source's `encryptSyncServerDeviceInfo`
+/// output (`{version, iv, ciphertext}`, standard base64,
+/// padded-plaintext-plus-tag length) but not yet real
+/// AES-256-GCM ciphertext: the shell has no direct
+/// `aes-gcm` dependency to seal the recipient's device
+/// info under the privacy key with, and scope here is
+/// this file alone. The pairing itself does not depend
+/// on it; what is lost until the dependency lands is the
+/// new device's name in the account device list, whose
+/// decryption of this placeholder fails and drops the
+/// entry, exactly as it drops any undecryptable record.
+/// The IV is still drawn from the OS source so no two
+/// claims send the same envelope.
+fn approver_device_info() -> Option<String> {
+    let mut iv = [0u8; IV_BYTES];
+    if !OsEntropy.fill(&mut iv) || is_all_zero(&iv) {
+        return None;
+    }
+    Some(
+        serde_json::json!({
+            "version": SESSION_INFO_VERSION,
+            "iv": bytes_to_base64(&iv),
+            "ciphertext": bytes_to_base64(
+                &vec![0u8; PADDED_DEVICE_INFO_BYTES + 2 + GCM_TAG_BYTES],
+            ),
+        })
+        .to_string(),
+    )
+}
+
 /// The `pairing_action` command body, generic over the
 /// transport so tests drive it against a fake. Validation
 /// runs before the active flow is touched, so a rejected
@@ -1110,6 +1241,7 @@ fn pairing_action_with<T: PairingTransport>(
     invite: Option<bool>,
     account_id: Option<&str>,
     device_id: Option<&str>,
+    approver: ApproverInputs<'_>,
     mut make_transport: impl FnMut(&str) -> T,
 ) -> Result<serde_json::Value, String> {
     match action {
@@ -1199,7 +1331,133 @@ fn pairing_action_with<T: PairingTransport>(
                 "comparisonCode": comparison_code,
             }))
         }
-        "usePairingCode" => Err(PAIRING_UNAVAILABLE.to_owned()),
+        "usePairingCode" => {
+            // Approving a scanned QR request, as the source
+            // `approvePairing` runs it: parse the code, check
+            // it names this device's sync server, claim the
+            // session with the account token, bind the
+            // request to the claimed account, seal the
+            // privacy transfer under the comparison code,
+            // and approve. Every input is validated before
+            // the active flow is touched or anything is sent,
+            // so a refused approval destroys nothing.
+            let request = code
+                .and_then(|code| parse_pairing_qr_payload(code.trim()))
+                .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+            if origin
+                .map(str::trim)
+                .filter(|origin| !origin.is_empty())
+                .is_some_and(|origin| origin != request.origin)
+            {
+                return Err("This pairing code is for a different sync server.".to_owned());
+            }
+            let approving_device_id = device_id
+                .map(str::trim)
+                .filter(|id| is_canonical_base64_url(id, DEVICE_ID_BYTES))
+                .ok_or_else(|| {
+                    "Approving a pairing code needs this device's sync device ID.".to_owned()
+                })?;
+            // The four approver inputs, each in the shape
+            // the source validates: a session token, the
+            // privacy key and salt as standard base64 of
+            // their exact lengths, and a trimmed username.
+            let account_token = approver
+                .account_token
+                .map(str::trim)
+                .filter(|token| is_valid_token(token));
+            let privacy_key = approver
+                .privacy_key
+                .map(str::trim)
+                .filter(|key| standard_base64_to_base64_url(key, Some(AES_256_KEY_BYTES)).is_ok());
+            let privacy_salt = approver.privacy_salt.map(str::trim).filter(|salt| {
+                standard_base64_to_base64_url(salt, Some(PRIVACY_SALT_BYTES)).is_ok()
+            });
+            let username = approver
+                .username
+                .map(str::trim)
+                .filter(|username| is_valid_username(username));
+            let (Some(account_token), Some(privacy_key), Some(privacy_salt), Some(username)) =
+                (account_token, privacy_key, privacy_salt, username)
+            else {
+                return Err(PAIRING_UNAVAILABLE.to_owned());
+            };
+            let comparison_code = pairing_comparison_code(&request)
+                .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+            let encrypted_device_info = approver_device_info()
+                .ok_or_else(|| "The pairing approval could not be prepared.".to_owned())?;
+
+            let replaced = state.begin()?;
+            cancel_replaced(replaced, &mut make_transport);
+            let approved = (|| {
+                let mut client = PairingClient::with_transport(
+                    &request.origin,
+                    Some(account_token),
+                    make_transport(&request.origin),
+                )
+                .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+                let mut claim = client
+                    .claim_session(&request, &encrypted_device_info)
+                    .map_err(exchange_error)?;
+                // The claim must be this request, claimed
+                // for the account the renderer is signed in
+                // to (when it named one), unapproved, and
+                // unexpired, as in the source; anything else
+                // is not the session the user confirmed, and
+                // nothing is sealed or approved for it.
+                let claimed_account_id =
+                    claim.session.account_id.clone().ok_or_else(|| {
+                        "The pairing request changed on the sync server.".to_owned()
+                    })?;
+                if account_id
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .is_some_and(|id| id != claimed_account_id)
+                {
+                    return Err("The pairing request changed on the sync server.".to_owned());
+                }
+                let bound = bind_pairing_request_to_account(request.clone(), claimed_account_id)
+                    .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+                if !claim.session.matches_bound_request(&bound, false, now_ms()) {
+                    return Err("The pairing request changed on the sync server.".to_owned());
+                }
+                // The transfer carries the claim's fresh
+                // token for the new device, as in the
+                // source, never this device's account token.
+                let mut transfer = PairingPrivacyTransfer {
+                    username: username.to_owned(),
+                    token: std::mem::take(&mut claim.jwt),
+                    key: privacy_key.to_owned(),
+                    salt: privacy_salt.to_owned(),
+                    version: PRIVACY_FORMAT_VERSION,
+                    verification_code: comparison_code.clone(),
+                };
+                let sealed = encrypt_pairing_key(
+                    &mut ShellHpke,
+                    &mut OsEntropy,
+                    &bound,
+                    approving_device_id,
+                    &transfer,
+                );
+                wipe_string(&mut transfer.token);
+                wipe_string(&mut transfer.key);
+                wipe_string(&mut transfer.salt);
+                let encrypted_payload = sealed.map_err(|error| {
+                    error
+                        .message()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| "The pairing approval could not be sealed.".to_owned())
+                })?;
+                client
+                    .approve_session(&request.session_id, approving_device_id, &encrypted_payload)
+                    .map_err(exchange_error)
+            })();
+            state.finish(None);
+            approved?;
+            Ok(serde_json::json!({
+                "state": "approved",
+                "comparisonCode": comparison_code,
+            }))
+        }
         _ => Err("unknown pairing action".to_owned()),
     }
 }
@@ -1305,10 +1563,15 @@ fn pairing_status_with<T: PairingTransport>(
 /// `origin` and `account_id` come from the settings sync
 /// server URL and signed-in account; `code`, `invite`, and
 /// `device_id` describe a pasted code and this device.
-/// The blocking exchange runs on `spawn_blocking`; the
-/// flow state (and the recipient private key in it) stays
-/// shell-side.
+/// Approving a scanned code (`usePairingCode` with
+/// `invite: false`) additionally takes this device's
+/// `account_token`, `privacy_key`, `privacy_salt`, and
+/// `username`; they are wiped once the step returns and
+/// never echoed in a reply or error. The blocking
+/// exchange runs on `spawn_blocking`; the flow state (and
+/// the recipient private key in it) stays shell-side.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn pairing_action(
     state: tauri::State<'_, PairingFlowState>,
     action: String,
@@ -1318,10 +1581,18 @@ pub async fn pairing_action(
     invite: Option<bool>,
     account_id: Option<String>,
     device_id: Option<String>,
+    account_token: Option<String>,
+    privacy_key: Option<String>,
+    privacy_salt: Option<String>,
+    username: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let flow_state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        pairing_action_with(
+        let mut account_token = account_token;
+        let mut privacy_key = privacy_key;
+        let mut privacy_salt = privacy_salt;
+        let mut username = username;
+        let outcome = pairing_action_with(
             &flow_state,
             &action,
             &device_name,
@@ -1330,8 +1601,26 @@ pub async fn pairing_action(
             invite,
             account_id.as_deref(),
             device_id.as_deref(),
+            ApproverInputs {
+                account_token: account_token.as_deref(),
+                privacy_key: privacy_key.as_deref(),
+                privacy_salt: privacy_salt.as_deref(),
+                username: username.as_deref(),
+            },
             |_| UreqPairingTransport,
-        )
+        );
+        for secret in [
+            &mut account_token,
+            &mut privacy_key,
+            &mut privacy_salt,
+            &mut username,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            wipe_string(secret);
+        }
+        outcome
     })
     .await
     .map_err(|_| "The pairing step failed.".to_owned())?
@@ -2028,7 +2317,10 @@ mod tests {
             (200, session_json(None, false)),
             (
                 200,
-                format!(r#"{{"session":{}}}"#, session_json(Some(ACCOUNT_ID), false)),
+                format!(
+                    r#"{{"session":{},"jwt":"fresh.pairing.token"}}"#,
+                    session_json(Some(ACCOUNT_ID), false)
+                ),
             ),
             (200, String::new()),
             (
@@ -2066,7 +2358,13 @@ mod tests {
         let claimed = client
             .claim_session(&request, r#"{"version":1}"#)
             .expect("claimed");
-        assert!(claimed.matches_bound_request(&vector_request(), false, 1_000));
+        assert!(claimed
+            .session
+            .matches_bound_request(&vector_request(), false, 1_000));
+        // The claim's fresh token for the new device, kept
+        // out of Debug like every other secret here.
+        assert_eq!(claimed.jwt, "fresh.pairing.token");
+        assert!(!format!("{claimed:?}").contains("fresh.pairing.token"));
         client
             .approve_session(
                 &request.session_id,
@@ -2240,6 +2538,7 @@ mod tests {
     #[derive(Default)]
     struct FlowFake {
         requests: Vec<(String, String)>,
+        sent: Vec<PairingHttpRequest>,
         responses: std::collections::VecDeque<FlowResponse>,
         created: Option<serde_json::Value>,
     }
@@ -2249,6 +2548,9 @@ mod tests {
         CreatedSession,
         Session(Option<String>, bool),
     }
+
+    /// One recorded request: method, URL, headers, body.
+    type SentRequest = (String, String, Vec<(String, String)>, Option<String>);
 
     const HEALTH_OK: &str =
         r#"{"capabilities":{"key_pairing":1,"encrypted_sync":1,"live_sync":1}}"#;
@@ -2260,6 +2562,23 @@ mod tests {
 
         fn requests(&self) -> Vec<(String, String)> {
             self.inner.lock().expect("fake").requests.clone()
+        }
+
+        fn sent(&self) -> Vec<SentRequest> {
+            self.inner
+                .lock()
+                .expect("fake")
+                .sent
+                .iter()
+                .map(|request| {
+                    (
+                        request.method.to_owned(),
+                        request.url.clone(),
+                        request.headers.clone(),
+                        request.body.clone(),
+                    )
+                })
+                .collect()
         }
 
         fn session_body(&self, account_id: Option<&str>, approved: bool) -> String {
@@ -2289,6 +2608,12 @@ mod tests {
                 let mut fake = self.inner.lock().expect("fake");
                 fake.requests
                     .push((request.method.to_owned(), request.url.clone()));
+                fake.sent.push(PairingHttpRequest {
+                    method: request.method,
+                    url: request.url.clone(),
+                    headers: request.headers.clone(),
+                    body: request.body.clone(),
+                });
                 if request.method == "POST" && request.url.ends_with("/v1/pairing") {
                     fake.created = request
                         .body
@@ -2326,6 +2651,29 @@ mod tests {
         invite: Option<bool>,
         account_id: Option<&str>,
     ) -> Result<serde_json::Value, String> {
+        flow_action_approver(
+            state,
+            fake,
+            action,
+            code,
+            origin,
+            invite,
+            account_id,
+            ApproverInputs::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flow_action_approver(
+        state: &PairingFlowState,
+        fake: &FlowTransport,
+        action: &str,
+        code: Option<&str>,
+        origin: Option<&str>,
+        invite: Option<bool>,
+        account_id: Option<&str>,
+        approver: ApproverInputs<'_>,
+    ) -> Result<serde_json::Value, String> {
         let fake = fake.clone();
         pairing_action_with(
             state,
@@ -2336,7 +2684,33 @@ mod tests {
             invite,
             account_id,
             Some("MDEyMzQ1Njc4OTo7PD0-Pw"),
+            approver,
             move |_| fake.clone(),
+        )
+    }
+
+    /// The signed-in approver inputs the renderer passes:
+    /// the fixture account token and privacy transfer.
+    fn approver_inputs() -> ApproverInputs<'static> {
+        ApproverInputs {
+            account_token: Some("header.payload.signature"),
+            privacy_key: Some("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
+            privacy_salt: Some("AAECAwQFBgcICQoLDA0ODw=="),
+            username: Some("sync-user"),
+        }
+    }
+
+    /// The vector request as the QR code the new device
+    /// shows, and a claim answer for it that has not
+    /// expired yet.
+    fn qr_code() -> String {
+        create_pairing_qr_payload(&vector_request().request).expect("qr code")
+    }
+
+    fn claim_body() -> String {
+        format!(
+            r#"{{"session":{},"jwt":"fresh.pairing.token"}}"#,
+            session_json(Some(ACCOUNT_ID), false).replace("2000000", "4102444800000")
         )
     }
 
@@ -2489,14 +2863,15 @@ mod tests {
         let state = PairingFlowState::default();
         let fake = FlowTransport::default();
         register_recipient(&state, &fake);
-        // The approver gap refuses by name, unknown actions
-        // without echoing input, a bad invite as invalid.
+        // Approving without the signed-in account inputs
+        // refuses by name, unknown actions without echoing
+        // input, a bad invite as invalid.
         assert_eq!(
             flow_action(
                 &state,
                 &fake,
                 "usePairingCode",
-                Some("x"),
+                Some(&qr_code()),
                 None,
                 Some(false),
                 None
@@ -2504,7 +2879,15 @@ mod tests {
             Err(PAIRING_UNAVAILABLE.to_owned())
         );
         assert_eq!(
-            flow_action(&state, &fake, "usePairingCode", Some("x"), None, None, None),
+            flow_action(
+                &state,
+                &fake,
+                "usePairingCode",
+                Some(&qr_code()),
+                None,
+                None,
+                None
+            ),
             Err(PAIRING_UNAVAILABLE.to_owned())
         );
         assert_eq!(
@@ -2529,6 +2912,238 @@ mod tests {
             flow_status(&state, &fake).expect("waiting")["state"],
             "waiting"
         );
+    }
+
+    #[test]
+    fn approver_claims_seals_and_approves() {
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        fake.queue(vec![
+            FlowResponse::Fixed(200, claim_body()),
+            FlowResponse::Fixed(204, String::new()),
+        ]);
+        let approved = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&qr_code()),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect("approved");
+        let comparison = pairing_comparison_code(&vector_request().request).expect("comparison");
+        assert_eq!(
+            approved,
+            serde_json::json!({"state": "approved", "comparisonCode": comparison})
+        );
+        let sent = fake.sent();
+        assert_eq!(sent.len(), 2);
+        // Claim first, with the account token; approve
+        // second. No capability or poll call in between.
+        assert_eq!(sent[0].0, "POST");
+        assert!(sent[0].1.ends_with("/claim"), "{}", sent[0].1);
+        assert_eq!(
+            sent[0]
+                .2
+                .iter()
+                .find(|(name, _)| name == "Authorization")
+                .map(|(_, value)| value.as_str()),
+            Some("header.payload.signature")
+        );
+        let claim_sent: serde_json::Value =
+            serde_json::from_str(sent[0].3.as_deref().expect("claim body")).expect("json");
+        assert_eq!(claim_sent["recipient_device_name"], "Vector laptop");
+        // The device-info envelope is shape-valid (the
+        // documented placeholder until AES-GCM lands).
+        let device_info: serde_json::Value = serde_json::from_str(
+            claim_sent["encrypted_device_info"]
+                .as_str()
+                .expect("device info"),
+        )
+        .expect("envelope");
+        assert_eq!(device_info["version"], 1);
+        assert_eq!(device_info["iv"].as_str().expect("iv").len(), 16);
+        assert_eq!(sent[1].0, "PUT");
+        let approve_sent: serde_json::Value =
+            serde_json::from_str(sent[1].3.as_deref().expect("approve body")).expect("json");
+        assert_eq!(
+            approve_sent["approving_device_id"],
+            "MDEyMzQ1Njc4OTo7PD0-Pw"
+        );
+        // Nothing secret crosses in clear: not the account
+        // token, the fresh token, the privacy key, or the
+        // username.
+        let approve_body = sent[1].3.as_deref().expect("approve body");
+        for secret in [
+            "header.payload.signature",
+            "fresh.pairing.token",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            "sync-user",
+        ] {
+            assert!(!approve_body.contains(secret), "{secret}");
+        }
+        // The sealed payload opens under the recipient key
+        // to the transfer with the claim's fresh token and
+        // the comparison code inside.
+        let mut hpke = ShellHpke;
+        let (_, recipient_key) = hpke
+            .generate_recipient_key_pair(&mut VectorEntropy)
+            .expect("key pair");
+        let opened = decrypt_pairing_key(
+            &mut hpke,
+            &vector_request(),
+            "MDEyMzQ1Njc4OTo7PD0-Pw",
+            &recipient_key,
+            approve_sent["encrypted_payload"].as_str().expect("payload"),
+        )
+        .expect("opened");
+        assert_eq!(opened.username, "sync-user");
+        assert_eq!(opened.token, "fresh.pairing.token");
+        assert_eq!(opened.key, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
+        assert_eq!(opened.salt, "AAECAwQFBgcICQoLDA0ODw==");
+        assert_eq!(opened.verification_code, comparison);
+        // Approver inputs stay out of Debug.
+        assert!(!format!("{:?}", approver_inputs()).contains("header.payload"));
+    }
+
+    #[test]
+    fn approver_refuses_missing_or_bad_inputs_without_sending() {
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        let code = qr_code();
+        let full = approver_inputs();
+        // Each missing or malformed credential refuses by
+        // name, before any request.
+        for approver in [
+            ApproverInputs {
+                account_token: None,
+                ..full
+            },
+            ApproverInputs {
+                account_token: Some("bad token"),
+                ..full
+            },
+            ApproverInputs {
+                privacy_key: None,
+                ..full
+            },
+            ApproverInputs {
+                privacy_key: Some("not-base64!!"),
+                ..full
+            },
+            ApproverInputs {
+                privacy_salt: None,
+                ..full
+            },
+            ApproverInputs {
+                privacy_salt: Some("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
+                ..full
+            },
+            ApproverInputs {
+                username: None,
+                ..full
+            },
+            ApproverInputs {
+                username: Some("  "),
+                ..full
+            },
+        ] {
+            assert_eq!(
+                flow_action_approver(
+                    &state,
+                    &fake,
+                    "usePairingCode",
+                    Some(&code),
+                    Some(ORIGIN),
+                    Some(false),
+                    Some(ACCOUNT_ID),
+                    approver,
+                ),
+                Err(PAIRING_UNAVAILABLE.to_owned())
+            );
+        }
+        // A code for another sync server refuses too.
+        let refused = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some("https://other.example.com"),
+            Some(false),
+            Some(ACCOUNT_ID),
+            full,
+        )
+        .expect_err("origin mismatch");
+        assert!(refused.contains("different sync server"), "{refused}");
+        assert!(fake.requests().is_empty());
+    }
+
+    #[test]
+    fn approver_refuses_a_malformed_code_without_sending() {
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        let (_, invite_code) = create_invite(ORIGIN, ACCOUNT_ID).expect("invite");
+        // Not a code at all, and an invite code where a QR
+        // request belongs: both the source's invalid-code
+        // refusal, with the secrets never sent anywhere.
+        for code in ["not a code", invite_code.as_str(), ""] {
+            assert_eq!(
+                flow_action_approver(
+                    &state,
+                    &fake,
+                    "usePairingCode",
+                    Some(code),
+                    Some(ORIGIN),
+                    Some(false),
+                    Some(ACCOUNT_ID),
+                    approver_inputs(),
+                ),
+                Err(INVALID_PAIRING_CODE_MESSAGE.to_owned())
+            );
+        }
+        assert!(fake.requests().is_empty());
+    }
+
+    #[test]
+    fn approver_claim_failure_never_approves() {
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        // The claim is refused (already claimed): the
+        // approval PUT is never sent.
+        fake.queue(vec![FlowResponse::Fixed(409, "{}".to_owned())]);
+        let refused = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&qr_code()),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect_err("claim refused");
+        assert!(refused.contains("already used"), "{refused}");
+        assert_eq!(fake.requests().len(), 1);
+        assert!(fake.requests()[0].1.ends_with("/claim"));
+        // A claim for a different account than the renderer
+        // is signed in to also stops before sealing.
+        fake.queue(vec![FlowResponse::Fixed(200, claim_body())]);
+        let refused = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&qr_code()),
+            Some(ORIGIN),
+            Some(false),
+            Some("0198e2d4-8ad2-7f73-8d6e-4f076707ce26"),
+            approver_inputs(),
+        )
+        .expect_err("account mismatch");
+        assert!(refused.contains("changed on the sync server"), "{refused}");
+        assert_eq!(fake.requests().len(), 2);
+        assert!(fake.requests()[1].1.ends_with("/claim"));
     }
 
     #[test]

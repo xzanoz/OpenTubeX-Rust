@@ -339,3 +339,41 @@ test('nested Odysee errors, flood grids, quoted secrets fail closed', async () =
   assert.equal(report.verdict.odysee.resolveOk, false)
   assert.ok(!JSON.stringify(report).includes('planted'))
 })
+
+test('nested container errors, status phrases, bare tokens do not pass', async () => {
+  const claim = 'a'.repeat(40)
+  const fetchImpl = async url => {
+    url = String(url)
+    if (url.includes('rumble.com/search')) {
+      return new Response(
+        '<article class="video-item"><a href="/v1abc-x.html"></a>' +
+        '<h3 class="video-item--title">ghp_' + 'A'.repeat(36) +
+        ' verifier=plantedverifier</h3>' +
+        '<a href="/c/chan"></a></article>',
+        { headers: { 'content-type': 'text/html' } })
+    }
+    if (url.includes('rumble.com/c/')) {
+      return new Response(
+        '<rum-videos-grid><script>{"items":' +
+        '[{"object_type":"video","url":"/v1abc-x.html"}]}' +
+        '</script></rum-videos-grid>',
+        { headers: { 'content-type': 'text/html' } })
+    }
+    if (url.includes('lighthouse')) return Response.json([{ claimId: claim }])
+    if (url.includes('m=resolve')) {
+      // An error nested in result.meta beside a clean claim
+      // vetoes the resolve; the channel page must not run.
+      return Response.json({ result: {
+        'lbry://@Odysee': {
+          claim_id: claim, value_type: 'channel', name: '@Odysee' },
+        meta: { status: 'denied by server' } } })
+    }
+    throw new Error('channel page must not run after a nested error')
+  }
+  const report = await run(parseArgs([]), fetchImpl)
+  assert.equal(report.passed, false)
+  assert.equal(report.verdict.odysee.resolveOk, false)
+  assert.equal(report.verdict.odysee.channelPageOk, null)
+  assert.ok(!JSON.stringify(report).includes('planted'))
+  assert.ok(!JSON.stringify(report).includes('ghp_'))
+})

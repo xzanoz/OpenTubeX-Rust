@@ -641,3 +641,54 @@ test('oversized body without a reader is a recorded failure', async () => {
   assert.match(report.new.failures[0].error, /byte cap/)
   assert.equal(report.new.runs[0].pageSha256, null)
 })
+
+test('importmap, SVG/input images, imagesrcset, style loads count external', async () => {
+  const page = 'http://127.0.0.1:9/app/'
+  // A bare specifier gets its address from the import map: an
+  // extensionless CDN value there is a cross-origin load no
+  // import statement spells out.
+  assert.equal(externalAssetCount(
+    '<script type="importmap">{"imports":{"lit":"https://esm.sh/lit"}}</script>' +
+    '<script type="module">import "lit"</script>', page), 1)
+  assert.equal(externalAssetCount(
+    '<svg><image href="https://cdn.example/big.png"/></svg>', page), 1)
+  assert.equal(externalAssetCount(
+    '<input type="image" src="https://cdn.example/big.png">', page), 1)
+  assert.equal(externalAssetCount(
+    '<link rel="preload" as="image" ' +
+    'imagesrcset="https://cdn.example/big.png 1x">', page), 1)
+  assert.equal(externalAssetCount(
+    '<style>@import url(https://cdn.example/theme);</style>', page), 1)
+  // localhost. and 0.0.0.0 are the loopback server too: the
+  // same build across those spellings is flagged, not clean.
+  const wasm = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0])
+  const fetchImpl = async url => url.endsWith('.wasm')
+    ? new Response(wasm, { headers: { 'content-type': 'application/wasm' } })
+    : htmlRes("<script>init('./app_bg.wasm')</script>")
+  for (const newUrl of ['http://localhost.:8765/dist/',
+    'http://0.0.0.0:8765/dist/']) {
+    const report = await compareLoads({
+      newUrl, oldUrl: 'http://127.0.0.1:8765/dist/',
+      runs: 5, head: 'abc1234', fetchImpl })
+    assert.equal(report.verdict, 'measured-with-warnings-manual-pending',
+      newUrl)
+    assert.match(report.warning, /same URL/)
+  }
+  // A credential riding in a content-type parameter, or a bare
+  // provider token in an error, never reaches the report.
+  const leak = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1,
+    fetchImpl: async () => new Response('{}', {
+      headers: {
+        'content-type': 'application/json; access_token=plantedsecret123'
+      } }) })
+  assert.ok(!JSON.stringify(leak).includes('plantedsecret123'))
+  const bare = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1,
+    fetchImpl: async () => {
+      throw new Error('failed ghp_' + 'A'.repeat(36))
+    } })
+  assert.ok(!JSON.stringify(bare).includes('ghp_'))
+})

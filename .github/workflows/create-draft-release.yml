@@ -24,6 +24,7 @@ jobs:
   resolve-target:
     name: Resolve release target
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     outputs:
       sha: ${{ steps.target.outputs.sha }}
@@ -58,6 +59,7 @@ jobs:
     # A skipped E2E run would skip this job too, unless it was skipped on request.
     if: ${{ !cancelled() && needs.resolve-target.result == 'success' && (needs.full-e2e.result == 'success' || (inputs.skipE2e && needs.full-e2e.result == 'skipped')) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     permissions:
       contents: write

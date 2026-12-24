@@ -132,7 +132,20 @@ const FAILURE_STATUSES = new Set([
   'unavailable', 'gone', 'internal-error',
   'service-unavailable', 'too-many-requests',
 ]);
-function errorFields(json, top, depth = 0, budget = { left: 100_000 }) {
+// A failure status with words around it ('denied by server')
+// is still that failure: match a known status as a
+// hyphen-bounded part of the normalized phrase.
+const failureStatus = (value) => {
+  if (typeof value !== 'string') return false;
+  const normalized = value.toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  return [...FAILURE_STATUSES].some((status) =>
+    normalized === status ||
+    normalized.startsWith(`${status}-`) ||
+    normalized.endsWith(`-${status}`) ||
+    normalized.includes(`-${status}-`));
+};
+function errorFields(json, top, budget = { left: 100_000 }) {
   if (!json || typeof json !== 'object') return false;
   if (top && Boolean(json.detail)) return true;
   if (top && json.code != null &&
@@ -142,14 +155,6 @@ function errorFields(json, top, depth = 0, budget = { left: 100_000 }) {
   }
   for (const [key, value] of Object.entries(json)) {
     if (budget.left-- <= 0) return true;
-    // An error inside a container object (meta, result, data)
-    // vetoes the document; item lists are arrays and stay
-    // per-item, so one bad item excludes only itself.
-    if (value && typeof value === 'object' &&
-        !Array.isArray(value) && depth < 5 &&
-        errorFields(value, false, depth + 1, budget)) {
-      return true;
-    }
     const name = key.toLowerCase().replace(/[-_]/g, '');
     const present = Array.isArray(value) ? value.length > 0 : Boolean(value);
     if (name === 'errorcode') {
@@ -180,7 +185,8 @@ function errorFields(json, top, depth = 0, budget = { left: 100_000 }) {
           'suspended', 'disabled', 'deleted', 'errored',
           'unsuccessful', 'unconfirmed', 'notconfirmed',
           'pending', 'loading', 'inactive', 'notfound',
-          'unavailable', 'gone'].includes(name) &&
+          'unavailable', 'gone', 'fixture', 'isfixture',
+          'mock', 'simulated', 'dryrun', 'replay'].includes(name) &&
           (value === true || value === 1 ||
             (typeof value === 'string' &&
               ['true', 'yes', 'on', '1'].includes(
@@ -192,14 +198,7 @@ function errorFields(json, top, depth = 0, budget = { left: 100_000 }) {
               value.trim().toLowerCase()))) ||
         ((name === 'status' || name === 'state' ||
             name === 'result' || name === 'outcome' ||
-            name === 'verdict') &&
-          typeof value === 'string' &&
-          (FAILURE_STATUSES.has(value.toLowerCase()
-            .replace(/[^a-z0-9]+/g, '-')
-            .replace(/^-|-$/g, '')) ||
-            /(^|-)(error|failed|failure|unavailable)(-|$)/
-              .test(value.toLowerCase()
-                .replace(/[^a-z0-9]+/g, '-')))) ||
+            name === 'verdict') && failureStatus(value)) ||
         ((name === 'evidencetier' || name === 'tier') &&
           value !== 'live' && value !== 'fetch')) {
       return true;
@@ -208,23 +207,45 @@ function errorFields(json, top, depth = 0, budget = { left: 100_000 }) {
   return false;
 }
 function hasErrors(json, deep = false) {
-  if (!deep) return errorFields(json, true);
   // Iterative with an entry budget, like the recorder beside
-  // this file: past the budget the item is excluded unscanned
-  // rather than counted clean.
+  // this file: past the budget the answer is excluded
+  // unscanned rather than counted clean. A document-level
+  // call walks container objects at any depth (an error in
+  // result.meta.a.b is still the document's error) but not
+  // arrays: item lists stay per-item, so one bad item beside
+  // clean ones excludes only itself. Inside an item the
+  // walk runs through arrays too.
   const seen = new WeakSet();
   const stack = [[json, true]];
-  let budget = 100_000;
+  const budget = { left: 100_000 };
   while (stack.length > 0) {
     const [current, top] = stack.pop();
     if (!current || typeof current !== 'object' || seen.has(current)) {
       continue;
     }
     seen.add(current);
-    if (errorFields(current, top)) return true;
+    if (!Array.isArray(current) && errorFields(current, top, budget)) {
+      return true;
+    }
+    // live:false vetoes only at the document top: inside an
+    // item it can name a stream state (PeerTube isLive), and
+    // an item root is not the document top.
+    if (!deep && top && !Array.isArray(current)) {
+      for (const [key, value] of Object.entries(current)) {
+        const name = key.toLowerCase().replace(/[-_]/g, '');
+        if ((name === 'live' || name === 'islive') &&
+            (value === false || value === 0 ||
+              (typeof value === 'string' &&
+                ['false', 'no', 'off', '0'].includes(
+                  value.trim().toLowerCase())))) return true;
+      }
+    }
     for (const value of Object.values(current)) {
-      if (budget-- <= 0) return true;
-      if (value && typeof value === 'object') stack.push([value, false]);
+      if (budget.left-- <= 0) return true;
+      if (value && typeof value === 'object' &&
+          (deep || !Array.isArray(value))) {
+        stack.push([value, false]);
+      }
     }
   }
   return false;

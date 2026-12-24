@@ -72,7 +72,7 @@ import { createReadStream } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 const SECRET_KEY =
-  /token|secret|passkey|keystore|hmac|password|passwd|passphrase|passcode|pincode|authorization|cookie|device[-_]?code|user[-_]?code|verification[-_]?code|auth[-_]?code|api[-_]?key|client[-_]?id|credential|session|bearer|private[-_]?key|one[-_]?time[-_]?code|oauth|jwt|otp|totp|mfa|2fa|two[-_]?factor|csrf|xsrf|signature|signing|encryption[-_]?key|master[-_]?key|access[-_]?key|(?:confirmation|activation|login|security|recovery|backup|authentication)[-_]?code|(?:recovery|backup)[-_]?phrase|(^|[-_])(?:auth|pass|pwd|pin|salt)($|[-_])/i
+  /token|secret|passkey|keystore|hmac|password|passwd|passphrase|passcode|pincode|authorization|cookie|device[-_]?code|user[-_]?code|verification[-_]?code|auth[-_]?code|api[-_]?key|client[-_]?id|credential|session|bearer|private[-_]?key|one[-_]?time[-_]?code|oauth|jwt|otp|totp|mfa|2fa|two[-_]?factor|csrf|xsrf|signature|signing|encryption[-_]?key|master[-_]?key|access[-_]?key|verifier|nonce|assertion|attestation|digest|proof|entropy|magic[-_]?link|signed[-_]?url|presigned|(?:reset|invite)[-_]?link|(?:confirmation|activation|login|security|recovery|backup|authentication)[-_]?code|(?:recovery|backup)[-_]?phrase|(^|[-_])(?:auth|pass|pwd|pin|salt)($|[-_])/i
 // The short names a device-code snapshot actually uses (code,
 // passcode, pinCode, authValue, key, mfa, seed) at a word edge
 // or camel boundary, without matching author, monkey,
@@ -125,6 +125,15 @@ function scanSecrets (value) {
   let budget = 100_000
   let complete = true
   const collect = (entry) => {
+    // A secret split into a list of fragments is still that
+    // secret joined: the concatenation posing as an id is
+    // scrubbed, not only each fragment alone.
+    if (Array.isArray(entry) &&
+        entry.every(part => typeof part === 'string' ||
+          typeof part === 'number')) {
+      collect(entry.join(''))
+      return
+    }
     // Trimmed and case-folded too: a secret recorded with
     // padding or in another case is still that secret when
     // it poses as an id or login, however long the padding
@@ -150,6 +159,19 @@ function scanSecrets (value) {
         .split(/[^A-Za-z0-9]+/)) {
         if (word.length >= 4 && word.length <= 64) {
           values.add(word.toLowerCase())
+        }
+      }
+      // Hex is an id-shaped spelling of the same secret, in
+      // either direction: the secret hex-encoded posing as
+      // an id, or a hex-recorded secret whose plain form
+      // poses as one.
+      if (trimmed.length <= 32) {
+        values.add(Buffer.from(trimmed).toString('hex'))
+      }
+      if (/^(?:[0-9a-f]{2}){2,32}$/i.test(trimmed)) {
+        const decoded = Buffer.from(trimmed, 'hex').toString('utf8')
+        if (/^[\x21-\x7e]+$/.test(decoded)) {
+          values.add(decoded.toLowerCase())
         }
       }
     } else if (typeof entry === 'number' ||
@@ -241,7 +263,12 @@ const FAILURE_FIELDS = new Set([
   'disconnected', 'offline', 'ratelimited', 'notsent',
   'unsent', 'unfollowed', 'signedout', 'notsignedin',
   'notfollowing', 'alreadyfollowing', 'inactive', 'notfound',
-  'unavailable', 'gone'
+  'unavailable', 'gone',
+  // A snapshot labelling itself fixture, mock, simulated, a
+  // dry run, or a replay contradicts the live claim beside
+  // it, wherever the label sits.
+  'fixture', 'isfixture', 'mock', 'ismock', 'simulated',
+  'issimulated', 'dryrun', 'replay', 'isreplay'
 ])
 const CLAIM_FIELDS = new Set([
   'ok', 'success', 'successful', 'issuccess', 'succeeded',
@@ -760,8 +787,54 @@ export function recordTwitchAccountEvidence (snapshot) {
   // pass even beside four clean sections. The console wrapper
   // is not read this way: it legitimately carries passed false
   // and manual-pending around the skeleton.
+  // A live:false (or isLive:false) claim anywhere outside the
+  // four sections -- top level or nested in a meta container --
+  // contradicts live:true beside it. Inside a section an
+  // isLive field can name a channel's stream state, so the
+  // sections themselves are not read this way. A second
+  // capturedAt spelling beside the first is ambiguous capture
+  // time, like a duplicate section.
+  const sectionNames = new Set(
+    [...signInNames, ...chatNames, ...redeemNames, ...followNames]
+      .map(normalizeName))
+  const liveClaimVeto = (() => {
+    const seen = new WeakSet()
+    const stack = Object.entries(input)
+      .filter(([name]) => !sectionNames.has(normalizeName(name)))
+      .map(([, value]) => value)
+    // The top-level keys themselves are claims too.
+    for (const [name, value] of Object.entries(input)) {
+      if (['live', 'islive'].includes(normalizeName(name)) &&
+          (value === false || value === 0 ||
+            (typeof value === 'string' &&
+              ['false', 'no', 'off', '0'].includes(
+                value.trim().toLowerCase())))) return true
+    }
+    let budget = 100_000
+    while (stack.length > 0) {
+      const current = stack.pop()
+      if (!current || typeof current !== 'object' ||
+          seen.has(current)) continue
+      seen.add(current)
+      for (const [key, value] of Object.entries(current)) {
+        if (budget-- <= 0) return true
+        const name = normalizeName(key)
+        if ((name === 'live' || name === 'islive') &&
+            (value === false || value === 0 ||
+              (typeof value === 'string' &&
+                ['false', 'no', 'off', '0'].includes(
+                  value.trim().toLowerCase())))) return true
+        if (value && typeof value === 'object') stack.push(value)
+      }
+    }
+    return false
+  })()
+  const duplicateCapturedAt = Object.keys(input)
+    .filter((name) => normalizeName(name) === 'capturedat' &&
+      input[name] != null).length > 1
   const topLevelClaim =
-    deepError(input) !== null ||
+    deepError(input) !== null || liveClaimVeto ||
+    duplicateCapturedAt ||
     (typeof input.verdict === 'string' &&
       !['account-half-passed', 'passed', 'ok', 'success']
         .includes(input.verdict.toLowerCase())) ||
@@ -802,7 +875,8 @@ export function recordTwitchAccountEvidence (snapshot) {
           (typeof value === 'string' &&
             ['true', 'yes', 'on', '1'].includes(
               value.trim().toLowerCase())))) ||
-      (CLAIM_FIELDS.has(name) &&
+      ((CLAIM_FIELDS.has(name) || name === 'live' ||
+          name === 'islive') &&
         !(top && (name === 'passed' || name === 'verdict')) &&
         (value === false || value === 0 ||
           (typeof value === 'string' &&
@@ -843,21 +917,33 @@ export function recordTwitchAccountEvidence (snapshot) {
     // still stand at the end. A skeleton hand-edited past
     // a signed-out, unpressed, or errored ending does not
     // pass on the wrapper that recorded that ending.
+    // A present but non-list event log is a malformed ending,
+    // not an absent one: {signedOut:true} in place of the list
+    // must not read as no events at all. Claim spellings count
+    // the same way they do everywhere else in this file.
+    if (snapshot.events != null && !Array.isArray(snapshot.events)) {
+      return true
+    }
     const events = Array.isArray(snapshot.events)
       ? snapshot.events.filter(isObject)
       : []
     if (events.length === 0) return false
+    const truthy = (value) => value === true || value === 1 ||
+      (typeof value === 'string' &&
+        ['true', 'yes', 'on', '1'].includes(value.trim().toLowerCase()))
+    const falsy = (value) => value === false || value === 0 ||
+      (typeof value === 'string' &&
+        ['false', 'no', 'off', '0'].includes(value.trim().toLowerCase()))
     let accountOk = false
     let followOk = false
     let chatError = null
     for (const event of events) {
-      if (event.signedIn === true) accountOk = true
-      else if (event.signedOut === true ||
-          event.signInCodePending === true ||
-          event.signInNotWired === true) accountOk = false
-      if (typeof event.followPressed === 'boolean') {
-        followOk = event.followPressed
-      }
+      if (truthy(event.signedIn)) accountOk = true
+      else if (truthy(event.signedOut) ||
+          truthy(event.signInCodePending) ||
+          truthy(event.signInNotWired)) accountOk = false
+      if (truthy(event.followPressed)) followOk = true
+      else if (falsy(event.followPressed)) followOk = false
       if (Object.prototype.hasOwnProperty.call(event, 'chatError')) {
         chatError = event.chatError
       }

@@ -233,3 +233,25 @@ test('container and nested item errors veto; linked ids count once', async () =>
   assert.deepEqual(
     [junk.results[0].ok, junk.results[0].items], [false, 0]);
 });
+
+test('deep container errors, status phrases, fixture labels veto', async () => {
+  for (const extra of [
+    { meta: { a: { b: { c: { d: { e: { error: 'x' } } } } } } },
+    { status: 'denied by server' },
+    { fixture: true },
+    { live: false },
+  ]) {
+    const fetchImpl = async () =>
+      Response.json({ data: [{ uuid: 'u1' }], ...extra });
+    const report = await runTrending(['peertube'], fetchImpl);
+    assert.equal(report.results[0].ok, false, JSON.stringify(extra));
+    assert.equal(report.passed, false);
+  }
+  // A PeerTube VOD item naming isLive:false is stream state,
+  // not a not-live claim about the evidence.
+  const vod = async () =>
+    Response.json({ data: [{ uuid: 'u1', isLive: false }] });
+  const report = await runTrending(['peertube'], vod);
+  assert.deepEqual(
+    [report.results[0].ok, report.results[0].items], [true, 1]);
+});

@@ -1070,3 +1070,56 @@ test('failure status phrases veto; secret segments scrub', () => {
       [report.passed, report.sections.chat.ids], [false, []], key)
   }
 })
+
+test('live/fixture labels, wrapper ending shapes, new secret shapes veto', () => {
+  // A snapshot labelling itself fixture, a dry run, or not
+  // live (top level or nested outside the sections)
+  // contradicts live:true beside four clean sections.
+  for (const extra of [
+    { fixture: true }, { dryRun: true }, { isLive: false },
+    { meta: { live: false } }, { meta: { simulated: true } },
+    { captured_at: '2020-01-01T00:00:00Z' }
+  ]) {
+    const report = recordTwitchAccountEvidence(
+      complete({ live: true, ...extra }))
+    assert.equal(report.passed, false, JSON.stringify(extra))
+  }
+  // The wrapper's ending in a malformed or string-spelled
+  // shape is still that ending, not an absent log.
+  for (const events of [
+    { signedOut: true },
+    [{ signedIn: true, followPressed: true },
+      { followPressed: 'false' }],
+    [{ signedIn: true, followPressed: true },
+      { signedOut: 'yes' }]
+  ]) {
+    const report = recordTwitchAccountEvidence(
+      { recorderSnapshot: complete({ live: true }), events })
+    assert.equal(report.passed, false, JSON.stringify(events))
+  }
+  // Verifier/nonce/magic-link values, a secret split into
+  // fragments, and a hex spelling are secrets posing as an
+  // id: scrubbed, never echoed.
+  const cases = [
+    { verifier: 'plantedsecret9' },
+    { nonce: 'plantedsecret9' },
+    { magicLink: 'https://x.example/login?t=plantedsecret9' },
+    { token: ['planted', 'secret9'] },
+    { token: Buffer.from('plantedsecret9').toString('hex') }
+  ]
+  for (const extra of cases) {
+    const snapshot = complete({ live: true, ...extra })
+    snapshot.chat.messages = [{ id: 'plantedsecret9' }]
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual(
+      [report.passed, report.sections.chat.ids], [false, []],
+      JSON.stringify(extra))
+    assert.ok(!JSON.stringify(report).includes('plantedsecret9'))
+  }
+  const hexId = complete({ live: true, token: 'plantedsecret9' })
+  hexId.chat.messages = [{
+    id: Buffer.from('plantedsecret9').toString('hex') }]
+  const hexReport = recordTwitchAccountEvidence(hexId)
+  assert.deepEqual(
+    [hexReport.passed, hexReport.sections.chat.ids], [false, []])
+})

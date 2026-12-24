@@ -915,18 +915,23 @@ impl UmpHost {
                     signal: UmpHostSignal::Segment,
                 });
             }
-            // A refused token and a recorded SABR error are both
-            // terminal, not handshakes: the session state beside
-            // them is applied above (the redirect/policy a retry
-            // would have echoed), a segment or head in the same
-            // answer already delivered, and re-POSTing would only
-            // repeat them. A head retained from an earlier
-            // handshake answer still answers instead of being
-            // lost to either, with status 3 reported in the
-            // response as when it rides beside the head itself;
-            // without a head, the refused token outranks the
-            // recorded error.
-            if protection_status == Some(3) || parsed.sabr_error.is_some() {
+            // A refused token, a recorded SABR error, and an
+            // unusable segment (mismatch, incomplete, unplaceable
+            // header) are all terminal, not handshakes: the
+            // session state beside them is applied above (the
+            // redirect/policy a retry would have echoed), a
+            // segment or head in the same answer already
+            // delivered, and re-POSTing would only repeat them.
+            // A head retained from an earlier handshake answer
+            // still answers instead of being lost to any of them,
+            // with status 3 reported in the response as when it
+            // rides beside the head itself; without a head, the
+            // refused token outranks the recorded error, which
+            // outranks the segment error, as in the source.
+            if protection_status == Some(3)
+                || parsed.sabr_error.is_some()
+                || parsed.segment_error.is_some()
+            {
                 if let Some((head, ump)) = last_head.take() {
                     return Ok(UmpHostResponse {
                         ump,
@@ -944,6 +949,9 @@ impl UmpHost {
                         kind: error.kind.clone(),
                         code: error.code,
                     });
+                }
+                if let Some(error) = &parsed.segment_error {
+                    return Err(error.clone());
                 }
             }
             // Handshake answer (redirect, policy, context update, or
@@ -1520,6 +1528,76 @@ mod tests {
         let response = fresh_host.handle(&transport, &bridge_request()).unwrap();
         assert_eq!(response.signal, UmpHostSignal::Segment);
         assert_eq!(response.attempts, 1);
+    }
+
+    #[test]
+    fn unusable_segment_is_terminal_after_session_state_applies() {
+        // The wanted header declares 5 bytes; only 3 arrive.
+        let segment = |complete: bool| {
+            let mut header = Vec::new();
+            varint_field(&mut header, 1, 1);
+            varint_field(&mut header, 9, 1);
+            bytes_field(&mut header, 13, &format_bytes(248, 1_700_000_000_000));
+            varint_field(&mut header, 14, 5);
+            let mut body = Vec::new();
+            encode_ump_part(&mut body, part_id::MEDIA_HEADER, &header);
+            encode_ump_part(&mut body, part_id::MEDIA, &[1, b'a', b'u', b'd']);
+            if complete {
+                encode_ump_part(&mut body, part_id::MEDIA_END, &[1]);
+            }
+            body
+        };
+
+        // Mismatch plus a policy cookie: terminal after one POST
+        // (the policy is not a handshake retry past a bad
+        // segment), and the cookie is applied for the next
+        // request, as the source mutates its stream state on
+        // part instead of discarding the whole answer.
+        let mut policy = Vec::new();
+        bytes_field(&mut policy, 7, b"cookie-bytes");
+        let mut body = Vec::new();
+        encode_ump_part(&mut body, part_id::NEXT_REQUEST_POLICY, &policy);
+        body.extend(segment(true));
+        let transport = QueueTransport::new(vec![body]);
+        let mut ump_host = host();
+        assert!(matches!(
+            ump_host.handle(&transport, &bridge_request()),
+            Err(Error::Protocol(message)) if message.contains("expected 5, received 3")
+        ));
+        assert_eq!(transport.seen.borrow().len(), 1);
+        assert_eq!(
+            ump_host.session().unwrap().playback_cookie.as_deref(),
+            Some(&b"cookie-bytes"[..])
+        );
+
+        // Partial media beside a reload: the reload signal
+        // outranks the incomplete segment and latches.
+        let mut params = Vec::new();
+        bytes_field(&mut params, 1, b"token");
+        let mut reload = Vec::new();
+        bytes_field(&mut reload, 1, &params);
+        let mut body = segment(false);
+        encode_ump_part(&mut body, part_id::RELOAD_PLAYER_RESPONSE, &reload);
+        let transport = QueueTransport::new(vec![body]);
+        let mut ump_host = host();
+        let response = ump_host.handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.signal, UmpHostSignal::ReloadPlayer);
+        assert_eq!(response.attempts, 1);
+        assert!(ump_host.reload_pending());
+
+        // Partial media beside a refused token: the token error
+        // outranks the incomplete segment.
+        let mut protection = Vec::new();
+        varint_field(&mut protection, 1, 3);
+        let mut body = Vec::new();
+        encode_ump_part(&mut body, part_id::STREAM_PROTECTION_STATUS, &protection);
+        body.extend(segment(false));
+        let transport = QueueTransport::new(vec![body]);
+        assert_eq!(
+            host().handle(&transport, &bridge_request()),
+            Err(Error::InvalidPoToken)
+        );
+        assert_eq!(transport.seen.borrow().len(), 1);
     }
 
     /// One `LIVE_METADATA` part alone, the bridge test's

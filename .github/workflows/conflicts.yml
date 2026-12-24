@@ -19,6 +19,7 @@ jobs:
   main:
     name: Check for conflicts
     runs-on: ubuntu-slim
+    timeout-minutes: 10
 
     permissions:
       pull-requests: write

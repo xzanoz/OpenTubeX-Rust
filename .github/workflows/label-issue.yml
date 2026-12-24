@@ -9,6 +9,7 @@ permissions: {}
 jobs:
   triage:
     runs-on: ubuntu-slim
+    timeout-minutes: 10
 
     permissions:
       contents: read

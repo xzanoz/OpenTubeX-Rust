@@ -4588,6 +4588,124 @@ test('autoplay countdown: tick, complete, cancel paths, cleanup', async t => {
   })
 })
 
+// State-machine holes the earlier tests did not close, mock Shaka
+// only: a plain load/addTextTrack/addThumbnailsTrack superseded by
+// unload must not report success for the dead stream (loadExternal
+// and loadSabr already guarded this), mutators after destroy must
+// fail player/destroyed instead of touching the dead player, a
+// malformed seek must not eat the autoplay countdown, volume/rate
+// are validated/clamped like send() does, aborting a settled SABR
+// operation is not an unhandled rejection, and a near-zero
+// segmentDurationSec cannot hang the manifest builder.
+test('player/SABR: superseded load+captions, destroyed mutators, seek guard, caps', async () => {
+  await withMockPlayer({}, async ({ player, video, calls }) => {
+    let releaseLoad
+    calls.lastPlayer.load = () => new Promise(resolve => { releaseLoad = resolve })
+    const staleLoad = player.load('https://example.invalid/a.mpd')
+    await player.unload()
+    releaseLoad('loaded-a')
+    await rejectsWithCode(staleLoad, 'player/operation-failed')
+
+    let releaseText
+    let textCalls = 0
+    calls.lastPlayer.addTextTrackAsync = () => {
+      textCalls++
+      return new Promise(resolve => { releaseText = resolve })
+    }
+    const staleText = player.addTextTrack('https://example.invalid/c.vtt', 'en')
+    await player.unload()
+    releaseText({ id: 13, language: 'en', label: 'stale' })
+    await rejectsWithCode(staleText, 'player/operation-failed')
+
+    let releaseThumbs
+    calls.lastPlayer.addThumbnailsTrack = () =>
+      new Promise(resolve => { releaseThumbs = resolve })
+    const staleThumbs = player.addThumbnailsTrack('https://example.invalid/t.vtt')
+    await player.unload()
+    releaseThumbs({ id: 21 })
+    await rejectsWithCode(staleThumbs, 'player/operation-failed')
+
+    // Malformed seek: coded, currentTime untouched, countdown kept;
+    // a real seek still cancels it.
+    player.startAutoplayCountdown({ durationMs: 60_000, videoId: 'next' })
+    for (const bad of [NaN, Infinity, -1, '3']) {
+      assert.throws(() => player.seek(bad),
+        error => error.code === 'player/invalid-argument')
+    }
+    assert.equal(video.currentTime, 5)
+    assert.equal(player.getAutoplayCountdown().videoId, 'next')
+    player.seek(3)
+    assert.equal(video.currentTime, 3)
+    assert.equal(player.getAutoplayCountdown(), null)
+
+    player.setVolume(2)
+    assert.equal(video.volume, 1)
+    player.setVolume(-1)
+    assert.equal(video.volume, 0)
+    assert.throws(() => player.setVolume(NaN),
+      error => error.code === 'player/invalid-argument')
+    assert.throws(() => player.setPlaybackRate(0),
+      error => error.code === 'player/invalid-argument')
+    assert.throws(() => player.setMuted('yes'),
+      error => error.code === 'player/invalid-argument')
+
+    await player.destroy()
+    const destroyed = error => error.code === 'player/destroyed'
+    assert.throws(() => player.selectTextTrack(null), destroyed)
+    assert.throws(() => player.selectVariantTrack(1), destroyed)
+    assert.throws(() => player.selectAudioTrack(7), destroyed)
+    assert.throws(() => player.setVolume(0.5), destroyed)
+    assert.throws(() => player.setPlaybackRate(1), destroyed)
+    assert.throws(() => player.configure('abr.enabled', true), destroyed)
+    assert.throws(() => player.setAutoQuality(true), destroyed)
+    assert.throws(() => player.setSubtitleDelay(1), destroyed)
+    assert.throws(() => player.retryStreaming(), destroyed)
+    assert.throws(() => player.goToLive(), destroyed)
+    await rejectsWithCode(
+      player.addTextTrack('https://example.invalid/c.vtt', 'en'),
+      'player/destroyed')
+    assert.equal(textCalls, 1, 'destroyed addTextTrack never reaches Shaka')
+  })
+
+  // Abort after an operation already settled without racing the
+  // abort promise (no-hook rejection here; cached segment is the
+  // same shape): no unhandled rejection for the host to die on.
+  const unhandled = []
+  const onUnhandled = error => unhandled.push(error)
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const plugin = createSabrSchemePlugin(
+      { scheme: 'sabr0', url: 'https://example.invalid/sabr' }, {})
+    const operation = plugin('sabr0://video?formatId=248-&sq=1&startTimeMs=0', {}, 1)
+    await rejectsWithCode(operation.promise, 'player/sabr-unsupported')
+    operation.abort()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.deepEqual(unhandled, [])
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled)
+  }
+
+  // Near-zero segmentDurationSec: coded rejection, not a hang
+  // building billions of references.
+  const { shaka } = mockShaka()
+  const parser = new SabrManifestParser({
+    shaka,
+    manifestData: {
+      scheme: 'sabr0', duration: 3600, segmentDurationSec: 1e-9,
+      formats: [
+        { itag: 140, mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 1 },
+        {
+          itag: 248, mimeType: 'video/webm; codecs="vp9"', bitrate: 1,
+          width: 1, height: 1
+        }
+      ],
+      captions: []
+    }
+  })
+  await rejectsWithCode(parser.start('data:application/sabr+json,%7B%7D', {}),
+    'player/sabr-unsupported')
+})
+
 // desktop-session.sh is the packaged-desktop mint + SABR session:
 // its --dry-run plan and the console snippet it generates are the
 // contract a human run follows. The plan must stay anonymous,

@@ -121,8 +121,11 @@
 //! the Tauri shell they run through the shell's
 //! `pairing_action` command and, after a used invite, poll
 //! `pairing_status` until the transfer lands in the sync
-//! settings; on the plain web they report honestly that
-//! pairing needs the shell, instead of pending forever. Shell
+//! settings; approving another device's code sends this
+//! device's sync account fields with that one request and
+//! an `approved` reply lands as approved. On the plain web
+//! they report honestly that pairing needs the shell,
+//! instead of pending forever. Shell
 //! deep links land the same way: at startup the renderer
 //! takes the queued link through `deep_link_take` and then
 //! listens for `deep-link` events, mapping each YouTube URL
@@ -1578,9 +1581,54 @@ fn pairing_generation_current(generation: u64) -> bool {
 const PAIRING_POLL_SECS: f64 = 5.0;
 const PAIRING_POLL_ATTEMPTS: u32 = 60;
 
+/// Fills the approver fields of an approving `Use`
+/// (`invite: false`) from the sync settings this device
+/// already holds: Settings leaves them `None`, and the
+/// shell needs them to seal the transfer for the device
+/// being approved. A setting with no non-empty value stays
+/// `None` and the shell rejects an incomplete approver
+/// honestly instead of the renderer guessing. Any other
+/// request has its approver fields cleared, so this
+/// device's account secrets never ride a create or an
+/// invite. The filled values are never logged.
+fn fill_pairing_approver(data: &AppData, action: &mut PairingAction) {
+    let PairingAction::Use {
+        invite,
+        account_id,
+        account_token,
+        privacy_key,
+        privacy_salt,
+        username,
+        ..
+    } = action
+    else {
+        return;
+    };
+    let setting = |key: &str| {
+        data.setting(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let approving = !*invite;
+    *account_id = approving
+        .then(|| setting("syncServerTokenAccountId"))
+        .flatten();
+    *account_token = approving.then(|| setting("syncServerToken")).flatten();
+    *privacy_key = approving.then(|| setting("syncServerPrivacyKey")).flatten();
+    *privacy_salt = approving
+        .then(|| setting("syncServerPrivacySalt"))
+        .flatten();
+    *username = approving.then(|| setting("syncServerUsername")).flatten();
+}
+
 /// The shell's `pairing_action` arguments for one request,
 /// camelCase keys per Tauri's command macro; the side the
-/// request does not carry stays null.
+/// request does not carry stays null. The approver fields
+/// (`accountToken`, `privacyKey`, `privacySalt`, `username`,
+/// and `accountId` on `Use`) go out only on an approving
+/// `Use`; stray values on an invite are dropped here,
+/// never sent.
 fn pairing_action_args(action: &PairingAction) -> Value {
     match action {
         PairingAction::Create {
@@ -1596,6 +1644,10 @@ fn pairing_action_args(action: &PairingAction) -> Value {
             "invite": false,
             "accountId": account_id,
             "deviceId": device_id,
+            "accountToken": Value::Null,
+            "privacyKey": Value::Null,
+            "privacySalt": Value::Null,
+            "username": Value::Null,
         }),
         PairingAction::Use {
             code,
@@ -1603,15 +1655,27 @@ fn pairing_action_args(action: &PairingAction) -> Value {
             invite,
             device_name,
             device_id,
-        } => json!({
-            "action": "usePairingCode",
-            "deviceName": device_name,
-            "code": code,
-            "origin": origin,
-            "invite": invite,
-            "accountId": Value::Null,
-            "deviceId": device_id,
-        }),
+            account_id,
+            account_token,
+            privacy_key,
+            privacy_salt,
+            username,
+        } => {
+            let approving = !*invite;
+            json!({
+                "action": "usePairingCode",
+                "deviceName": device_name,
+                "code": code,
+                "origin": origin,
+                "invite": invite,
+                "accountId": approving.then(|| account_id.clone()).flatten(),
+                "deviceId": device_id,
+                "accountToken": approving.then(|| account_token.clone()).flatten(),
+                "privacyKey": approving.then(|| privacy_key.clone()).flatten(),
+                "privacySalt": approving.then(|| privacy_salt.clone()).flatten(),
+                "username": approving.then(|| username.clone()).flatten(),
+            })
+        }
     }
 }
 
@@ -1626,14 +1690,17 @@ fn pairing_reply_str<'a>(reply: &'a Value, key: &str) -> Result<&'a str, String>
 }
 
 /// A `pairing_action` reply as the state Settings renders:
-/// only the created code (and its comparison code, when the
-/// shell minted one) is a success. The screen's reply parser
-/// validates the shape; a paired or waiting reply here
-/// carries no transfer to save, so it is an error, never a
-/// faked pairing.
-fn pairing_created_state(reply: &Value) -> Result<PairingState, String> {
+/// the created code, or the approval this device just
+/// gave. `approving` marks an approving `Use`
+/// (`invite: false`), the only request an `approved` reply
+/// may answer. The screen's reply parser validates both
+/// shapes; a paired or waiting reply here carries no
+/// transfer to save, so it is an error, never a faked
+/// pairing.
+fn pairing_action_state(reply: &Value, approving: bool) -> Result<PairingState, String> {
     match pairing_state_from_reply(reply) {
         Ok(state @ PairingState::Created { .. }) => Ok(state),
+        Ok(state @ PairingState::Approved { .. }) if approving => Ok(state),
         Ok(_) => Err("The shell returned an unexpected pairing reply.".to_owned()),
         Err(message) => Err(message),
     }
@@ -1712,7 +1779,7 @@ fn pairing_status_outcome(reply: &Value) -> Result<PairingStatus, String> {
 /// polls for the approval; a created invite waits on the
 /// other device, so this side never polls for it.
 fn start_pairing(
-    action: PairingAction,
+    mut action: PairingAction,
     data: RwSignal<AppData>,
     pairing_state: RwSignal<PairingState>,
 ) {
@@ -1723,6 +1790,12 @@ fn start_pairing(
     }
     pairing_state.set(PairingState::pending(&action));
     let poll_after = matches!(&action, PairingAction::Use { invite: true, .. });
+    // An approving `Use` sends this device's sync account
+    // for the shell to seal; every other request sends
+    // nulls. Filled at send time, in the shell only, and
+    // never logged.
+    fill_pairing_approver(&data.get_untracked(), &mut action);
+    let approving = matches!(&action, PairingAction::Use { invite: false, .. });
     invoke_shell(
         "pairing_action",
         pairing_action_args(&action),
@@ -1731,7 +1804,7 @@ fn start_pairing(
                 return;
             }
             match reply {
-                Ok(reply) => match pairing_created_state(&reply) {
+                Ok(reply) => match pairing_action_state(&reply, approving) {
                     Ok(state) => {
                         pairing_state.set(state);
                         if poll_after {
@@ -13566,16 +13639,26 @@ mod tests {
                 "invite": false,
                 "accountId": "acct",
                 "deviceId": "dev-1",
+                "accountToken": Value::Null,
+                "privacyKey": Value::Null,
+                "privacySalt": Value::Null,
+                "username": Value::Null,
             })
         );
+        let use_action = |invite: bool| PairingAction::Use {
+            code: "opentubex-pairing-invite:abc".into(),
+            origin: "https://sync.example".into(),
+            invite,
+            device_name: "phone".into(),
+            device_id: "dev-2".into(),
+            account_id: None,
+            account_token: None,
+            privacy_key: None,
+            privacy_salt: None,
+            username: None,
+        };
         assert_eq!(
-            pairing_action_args(&PairingAction::Use {
-                code: "opentubex-pairing-invite:abc".into(),
-                origin: "https://sync.example".into(),
-                invite: true,
-                device_name: "phone".into(),
-                device_id: "dev-2".into(),
-            }),
+            pairing_action_args(&use_action(true)),
             json!({
                 "action": "usePairingCode",
                 "deviceName": "phone",
@@ -13584,38 +13667,120 @@ mod tests {
                 "invite": true,
                 "accountId": Value::Null,
                 "deviceId": "dev-2",
+                "accountToken": Value::Null,
+                "privacyKey": Value::Null,
+                "privacySalt": Value::Null,
+                "username": Value::Null,
             })
         );
+        // Approving another device's code is the one request
+        // that carries this device's sync account, filled
+        // from the sync settings; an empty setting stays null.
+        let mut data = AppData::default();
+        for (key, value) in [
+            ("syncServerTokenAccountId", "acct"),
+            ("syncServerUsername", "zan"),
+            ("syncServerToken", "tok"),
+            ("syncServerPrivacyKey", "privacy-key"),
+            ("syncServerPrivacySalt", ""),
+        ] {
+            data.settings.insert(key.into(), json!(value));
+        }
+        let mut approving = use_action(false);
+        fill_pairing_approver(&data, &mut approving);
+        assert_eq!(
+            pairing_action_args(&approving),
+            json!({
+                "action": "usePairingCode",
+                "deviceName": "phone",
+                "code": "opentubex-pairing-invite:abc",
+                "origin": "https://sync.example",
+                "invite": false,
+                "accountId": "acct",
+                "deviceId": "dev-2",
+                "accountToken": "tok",
+                "privacyKey": "privacy-key",
+                "privacySalt": Value::Null,
+                "username": "zan",
+            })
+        );
+        // An invite never carries the approver: filling
+        // clears stray values and the args builder drops
+        // them too, so the secrets cannot ride along.
+        let mut invite = approving.clone();
+        if let PairingAction::Use { invite, .. } = &mut invite {
+            *invite = true;
+        }
+        let stray = pairing_action_args(&invite);
+        assert_eq!(stray["accountToken"], Value::Null);
+        assert_eq!(stray["accountId"], Value::Null);
+        fill_pairing_approver(&data, &mut invite);
+        assert_eq!(invite, use_action(true));
         // A created reply is the code Settings shows; the
         // comparison code is optional, anything else errors
         // without echoing the reply.
         assert_eq!(
-            pairing_created_state(&json!({
-                "state": "created",
-                "code": "opentubex-pairing-invite:xyz",
-                "comparisonCode": "123456",
-            })),
+            pairing_action_state(
+                &json!({
+                    "state": "created",
+                    "code": "opentubex-pairing-invite:xyz",
+                    "comparisonCode": "123456",
+                }),
+                false,
+            ),
             Ok(PairingState::Created {
                 code: "opentubex-pairing-invite:xyz".into(),
                 comparison_code: Some("123456".into()),
             })
         );
         assert_eq!(
-            pairing_created_state(&json!({ "state": "created", "code": "abc" })),
+            pairing_action_state(&json!({ "state": "created", "code": "abc" }), false),
             Ok(PairingState::Created {
                 code: "abc".into(),
                 comparison_code: None,
             })
         );
-        assert!(pairing_created_state(&json!({ "state": "waiting" })).is_err());
+        assert!(pairing_action_state(&json!({ "state": "waiting" }), false).is_err());
         // Paired from `pairing_action` carries no transfer to
         // save, so it is never shown as a finished pairing.
-        assert!(pairing_created_state(&json!({
-            "state": "paired",
-            "origin": "https://sync.example",
-        }))
+        assert!(pairing_action_state(
+            &json!({
+                "state": "paired",
+                "origin": "https://sync.example",
+            }),
+            true,
+        )
         .is_err());
-        assert!(pairing_created_state(&json!({ "state": "created", "code": "" })).is_err());
+        assert!(pairing_action_state(&json!({ "state": "created", "code": "" }), false).is_err());
+        // An approved reply answers only an approving `Use`
+        // and lands as approved with its comparison code;
+        // a malformed code errors without echoing it.
+        assert_eq!(
+            pairing_action_state(
+                &json!({ "state": "approved", "comparisonCode": "123456" }),
+                true,
+            ),
+            Ok(PairingState::Approved {
+                comparison_code: Some("123456".into()),
+            })
+        );
+        assert_eq!(
+            pairing_action_state(&json!({ "state": "approved" }), true),
+            Ok(PairingState::Approved {
+                comparison_code: None,
+            })
+        );
+        assert!(pairing_action_state(
+            &json!({ "state": "approved", "comparisonCode": "123456" }),
+            false,
+        )
+        .is_err());
+        let error = pairing_action_state(
+            &json!({ "state": "approved", "comparisonCode": "secret!" }),
+            true,
+        )
+        .unwrap_err();
+        assert!(!error.contains("secret"));
         // Waiting keeps polling; paired maps the transfer onto
         // the sync settings, verification code excluded.
         assert_eq!(

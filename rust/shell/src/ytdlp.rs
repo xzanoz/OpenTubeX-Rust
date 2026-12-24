@@ -927,21 +927,71 @@ pub fn merge_cookies(base: &str, result: &str, current: &str) -> Option<String> 
         }
         changed = true;
     }
-    changed.then(|| {
-        let mut text = format!("{COOKIE_HEADER}\n");
-        for (_, line, _) in &merged {
-            text.push_str(line);
-            text.push('\n');
-        }
-        text
-    })
+    changed
+        .then(|| {
+            let mut text = format!("{COOKIE_HEADER}\n");
+            for (_, line, _) in &merged {
+                text.push_str(line);
+                text.push('\n');
+            }
+            text
+        })
+        // Each input fits the cap, but their union need not: writing
+        // a merged file past it would make every later checkout
+        // refuse the shared file, so the merge is skipped instead
+        // and the shared cookies stay as they are.
+        .filter(|text| text.len() as u64 <= MAX_COOKIE_FILE_BYTES)
+}
+
+/// Opens a file for reading without blocking on a FIFO. The
+/// metadata checks at the call sites name a regular file, but
+/// the path can be swapped for a FIFO between the check and
+/// the open, and a plain open would then block until a writer
+/// appears; `O_NONBLOCK` makes that open return at once, and
+/// the caller re-checks the opened file before reading.
+/// Reading a regular file is unaffected by the flag.
+fn open_file_no_block(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK: 0o4000 on Linux/Android, 0x0004 on macOS,
+        // iOS, and the BSDs. Other Unix targets keep the plain
+        // open behind their metadata check.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o4000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        let flags = 0x0004;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        let flags = 0;
+        options.custom_flags(flags);
+    }
+    options.open(path)
 }
 
 /// Reads a cookie file under `MAX_COOKIE_FILE_BYTES`. Only a
-/// regular file is opened: a FIFO in its place would block the
-/// worker until a writer appears, like the owner-mark and
-/// queue-file plants. The read itself is capped, so a file
-/// grown between the stat and the read is not loaded whole.
+/// regular file is read: a FIFO in its place (planted, or
+/// swapped in after the stat) must not block the worker until
+/// a writer appears, like the owner-mark and queue-file
+/// plants. The read itself is capped, so a file grown between
+/// the stat and the read is not loaded whole.
 fn read_cookie_file(path: &Path) -> Option<String> {
     use std::io::Read;
     if !std::fs::metadata(path)
@@ -949,10 +999,15 @@ fn read_cookie_file(path: &Path) -> Option<String> {
     {
         return None;
     }
+    let file = open_file_no_block(path).ok()?;
+    if !file
+        .metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_COOKIE_FILE_BYTES)
+    {
+        return None;
+    }
     let mut text = String::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(MAX_COOKIE_FILE_BYTES + 1)
+    file.take(MAX_COOKIE_FILE_BYTES + 1)
         .read_to_string(&mut text)
         .ok()?;
     (text.len() as u64 <= MAX_COOKIE_FILE_BYTES).then_some(text)
@@ -988,13 +1043,26 @@ impl CookieCheckout {
         ));
         let copy = directory.join("cookies.txt");
         let made = std::fs::create_dir(&directory).and_then(|_| {
-            std::fs::write(&copy, &base)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600))?;
+                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
             }
-            Ok(())
+            // Created owner-only and exclusively: writing first
+            // and chmodding after would leave the cookies
+            // readable by other users in between (the directory
+            // sits in the shared temporary folder), and a plain
+            // write would follow a symbolic link planted at the
+            // copy's name.
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            use std::io::Write;
+            options.open(&copy)?.write_all(base.as_bytes())
         });
         if made.is_err() {
             let _ = std::fs::remove_dir_all(&directory);
@@ -1015,6 +1083,13 @@ impl CookieCheckout {
             return;
         }
         self.released = true;
+        // Parallel parts release on their own threads: the
+        // read-merge-replace of one must finish before the next
+        // reads the shared file, or both merge against the same
+        // current cookies and the later rename discards the
+        // earlier part's rotations.
+        static RELEASE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = RELEASE_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
         // An oversized or non-regular copy or shared file skips
         // the merge (the shared file keeps its cookies) instead
         // of loading or blocking on it; cleanup still runs.
@@ -1024,6 +1099,7 @@ impl CookieCheckout {
         if let Some(merged) = merged {
             let _ = replace_file(&self.shared, &merged);
         }
+        drop(_guard);
         let _ = std::fs::remove_dir_all(&self.directory);
     }
 }
@@ -1047,12 +1123,22 @@ fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
         random_token()
     ));
     let written = (|| {
-        std::fs::write(&temporary, text)?;
+        // Exclusive and owner-only from the moment it exists,
+        // like the queue file's temp: a plain write would
+        // follow a symbolic link planted at the temp name and
+        // leave the cookies readable until a later chmod.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+        use std::io::Write;
+        let mut file = options.open(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&temporary, &target)
     })();
     if written.is_err() {
@@ -1087,19 +1173,25 @@ pub fn parse_progress_line(line: &str) -> Option<Progress> {
             .filter(|percent| percent.is_finite())?;
         let value = |field: &str| {
             let field = field.trim();
-            (!field.is_empty() && field != "NA" && field != "Unknown").then(|| field.to_string())
+            (!field.is_empty() && field != "NA" && field != "Unknown")
+                .then(|| field.chars().take(32).collect())
         };
         return Some(Progress {
-            percent,
+            // Clamped: a finite but huge percent would overflow
+            // the parts' mean to infinity, which serializes as
+            // null in the snapshot.
+            percent: percent.clamp(0.0, 100.0),
             speed: value(fields[2]),
             eta: value(fields[3]),
         });
     }
-    parse_download_progress(line).map(|parsed| Progress {
-        percent: parsed.percent,
-        speed: parsed.speed.map(str::to_string),
-        eta: parsed.eta.map(str::to_string),
-    })
+    parse_download_progress(line)
+        .map(|parsed| Progress {
+            percent: parsed.percent.clamp(0.0, 100.0),
+            speed: parsed.speed.map(|speed| speed.chars().take(32).collect()),
+            eta: parsed.eta.map(|eta| eta.chars().take(32).collect()),
+        })
+        .filter(|progress| progress.percent.is_finite())
 }
 
 /// The finished file path from a sentinel line, if the line is one
@@ -1131,9 +1223,13 @@ pub fn sanitize_log_line(line: &str, secrets: &[&str], download_dir: &Path) -> S
         // line names neither where downloads live nor their title.
         while let Some(at) = text.find(dir.as_ref()) {
             let tail = &text[at + dir.len()..];
+            // To the closing quote or the end of the line, not
+            // the first space: a title with spaces would leave
+            // its rest behind ("[downloads] Video Title.mp4").
+            // Words after the path on the same line go with it;
+            // the log keeps the lines around it.
             let tail_len = if tail.starts_with(['/', '\\']) {
-                tail.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
-                    .unwrap_or(tail.len())
+                tail.find(['"', '\'']).unwrap_or(tail.len())
             } else {
                 0
             };
@@ -1231,9 +1327,16 @@ fn redact_credential_values(text: &str) -> String {
         "api_key",
         "api-key",
         "apikey",
+        "private_key",
+        "jwt",
+        "pwd",
+        "key",
         "bearer",
     ];
-    let lower = text.to_lowercase();
+    // ASCII-only: the keys are ASCII, and a full lowercase can
+    // change byte lengths (İ lowers to two characters), which
+    // would misalign every index below and panic on slicing.
+    let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut index = 0;
     while index < text.len() {
@@ -1251,7 +1354,20 @@ fn redact_credential_values(text: &str) -> String {
             index += ch.len_utf8();
             continue;
         };
-        let after_key = index + key.len();
+        // A suffixed key names the same credential:
+        // `session_id`, `sessionId`, `secret_key`, and
+        // `api_key_id` redact like their bare key. The suffix
+        // only counts when a separator follows it, so ordinary
+        // words (`tokenizer=`, `keyboard=`) stay untouched.
+        let suffix_len = ["_id", "-id", "id", "_key", "-key", "key"]
+            .iter()
+            .find(|suffix| {
+                lower[index + key.len()..].starts_with(**suffix)
+                    && lower[index + key.len() + suffix.len()..]
+                        .starts_with([' ', '\t', '"', '\'', '=', ':'])
+            })
+            .map_or(0, |suffix| suffix.len());
+        let after_key = index + key.len() + suffix_len;
         let rest = &text[after_key..];
         // Quoted keys and values (`"token": "…"`, `token='…'`)
         // redact like plain ones; the quotes stay, the value
@@ -1303,7 +1419,11 @@ fn redact_credential_values(text: &str) -> String {
 /// Absolute POSIX and Windows paths become `[path]`. A `/` only
 /// starts a path after a space, quote, `=`, `(` or `:` (never the
 /// `//` of a URL) and the run must hold another `/`, so plain
-/// words and URL paths survive.
+/// words and URL paths survive. The run goes to the closing
+/// quote or the end of the line, not the first space: file
+/// names hold spaces, and stopping there would leave the rest
+/// of the name in the log. Words after a path on its line go
+/// with it.
 fn redact_absolute_paths(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -1328,10 +1448,7 @@ fn redact_absolute_paths(text: &str) -> String {
             .eq_ignore_ascii_case("file://");
         if windows || posix || unc || file_url {
             let mut end = index;
-            while end < chars.len()
-                && !chars[end].is_whitespace()
-                && !matches!(chars[end], '"' | '\'' | '<' | '>')
-            {
+            while end < chars.len() && !matches!(chars[end], '"' | '\'' | '<' | '>') {
                 end += 1;
             }
             let run: String = chars[index..end].iter().collect();
@@ -1669,13 +1786,15 @@ fn temporary_folder_owner(folder: &Path) -> Option<Option<u32>> {
         return None;
     }
     // A process id needs a few bytes; a planted owner file must
-    // not make startup read whatever size it claims.
+    // not make startup read whatever size it claims. The open
+    // is non-blocking and the opened file re-checked, so a
+    // FIFO swapped in after the stat cannot hang startup.
+    let file = open_file_no_block(&owner).ok()?;
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return None;
+    }
     let mut text = String::new();
-    std::fs::File::open(owner)
-        .ok()?
-        .take(64)
-        .read_to_string(&mut text)
-        .ok()?;
+    file.take(64).read_to_string(&mut text).ok()?;
     let digits: String = text
         .trim_start()
         .chars()
@@ -2254,10 +2373,19 @@ fn parse_queue_file(bytes: &[u8]) -> Option<Vec<PersistedJob>> {
             };
             // Two jobs cannot share one folder: the first to
             // finish would discard the other's partial files.
+            // Compared canonically where the folder exists, so
+            // the same folder named through a symbolic link
+            // (the download folder's own spelling beside its
+            // real path) still counts as shared.
             let temporary_folder = temporary_folder.filter(|folder| {
-                !jobs
-                    .iter()
-                    .any(|job| job.temporary_folder.as_ref() == Some(folder))
+                let canonical = std::fs::canonicalize(folder).ok();
+                !jobs.iter().any(|job| {
+                    job.temporary_folder.as_ref().is_some_and(|kept| {
+                        kept == folder
+                            || (canonical.is_some()
+                                && std::fs::canonicalize(kept).ok() == canonical)
+                    })
+                })
             });
             Some(PersistedJob {
                 id,
@@ -2357,8 +2485,9 @@ fn read_queue_file(path: &Path) -> Option<Vec<PersistedJob>> {
     }
     // Size and contents come from the opened file, and the read
     // itself is capped: a file swapped or grown between a stat
-    // and a read must not be loaded without bound.
-    let mut file = match std::fs::File::open(path) {
+    // and a read must not be loaded without bound, and a FIFO
+    // swapped in must not block the open.
+    let mut file = match open_file_no_block(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
         Err(_) => {
@@ -2397,6 +2526,32 @@ fn read_queue_file(path: &Path) -> Option<Vec<PersistedJob>> {
     }
 }
 
+/// The queue file body for these entries, kept within the
+/// size restore accepts: per-field caps alone do not bound
+/// the total (a full queue of playlists, each with a full
+/// destination list of long paths, writes a file restore
+/// would ignore whole, losing every waiting download).
+/// Destination lists go first, since a restored job without
+/// them still resumes; entries past the cap go last, newest
+/// first, so the earliest waiting downloads survive.
+fn queue_file_body(mut entries: Vec<Value>) -> String {
+    let body = serde_json::json!({ "version": 1, "jobs": entries }).to_string();
+    if body.len() as u64 <= MAX_QUEUE_FILE_BYTES {
+        return body;
+    }
+    for entry in &mut entries {
+        if let Some(object) = entry.as_object_mut() {
+            object.insert("destinations".to_string(), Value::Array(Vec::new()));
+        }
+    }
+    let mut body = serde_json::json!({ "version": 1, "jobs": entries }).to_string();
+    while body.len() as u64 > MAX_QUEUE_FILE_BYTES && entries.len() > 1 {
+        entries.pop();
+        body = serde_json::json!({ "version": 1, "jobs": entries }).to_string();
+    }
+    body
+}
+
 /// Saves every unfinished job to the queue file. A no-op until a
 /// restore set the path. Called after each state change, never
 /// while holding the registry or a job status lock; the snapshot
@@ -2425,7 +2580,7 @@ fn persist_queue(registry: &Registry) {
             .filter_map(|job| persisted_entry(job))
             .collect()
     };
-    let body = serde_json::json!({ "version": 1, "jobs": entries }).to_string();
+    let body = queue_file_body(entries);
     if write_queue_file(&path, &body).is_err() {
         eprintln!("OpenTubeX: could not save the download queue");
     }
@@ -2595,10 +2750,16 @@ enum Line {
 /// buffer, the log sanitizer's copies, or a destination string
 /// without bound.
 const MAX_OUTPUT_LINE_BYTES: usize = 64 * 1024;
+/// Lines buffered between a part's pipe readers and its
+/// worker. Bounded, so a process flooding output faster than
+/// the worker sanitizes and logs it fills the pipe and blocks
+/// writing instead of growing the queue in memory without
+/// bound; at the line cap this holds at most a few megabytes.
+const MAX_BUFFERED_OUTPUT_LINES: usize = 32;
 
 fn read_lines(
     pipe: impl std::io::Read + Send + 'static,
-    sender: std::sync::mpsc::Sender<Line>,
+    sender: std::sync::mpsc::SyncSender<Line>,
     stdout: bool,
 ) {
     std::thread::spawn(move || {
@@ -2768,7 +2929,7 @@ fn run_part(
         signal_tree_named(child.id(), "CONT");
         signal_tree(child.id(), false);
     }
-    let (sender, receiver) = std::sync::mpsc::channel::<Line>();
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Line>(MAX_BUFFERED_OUTPUT_LINES);
     if let Some(stdout) = child.stdout.take() {
         read_lines(stdout, sender.clone(), true);
     }
@@ -2798,16 +2959,23 @@ fn run_part(
                 // (cloned into every snapshot) must not grow
                 // without bound, and a job past the cap would
                 // drop out of the persisted queue entirely.
+                let mut added = false;
                 if path.chars().count() <= MAX_PERSISTED_PATH_CHARS
                     && !path.chars().any(char::is_control)
                 {
                     if let Ok(mut slot) = job.destinations.lock() {
                         if slot.len() < MAX_PERSISTED_DESTINATIONS && !slot.contains(&path) {
                             slot.push(path);
+                            added = true;
                         }
                     }
                 }
-                notify(job.snapshot());
+                // Only a new destination changes the snapshot;
+                // notifying for duplicates and past-cap files
+                // would clone the whole list per sentinel line.
+                if added {
+                    notify(job.snapshot());
+                }
                 return;
             }
         }
@@ -2862,8 +3030,16 @@ fn run_part(
     let mut cancel_deadline: Option<Instant> = None;
     let mut forced = false;
     let exit = loop {
-        while let Ok(line) = receiver.try_recv() {
-            handle(line, job);
+        // A bounded batch per pass: draining until the channel
+        // is empty would let a flooding process (its readers
+        // refill the channel as fast as it empties) starve the
+        // exit and cancel checks below, so the force-kill
+        // after the cancel grace would never be reached.
+        for _ in 0..MAX_BUFFERED_OUTPUT_LINES * 4 {
+            match receiver.try_recv() {
+                Ok(line) => handle(line, job),
+                Err(_) => break,
+            }
         }
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -2888,9 +3064,18 @@ fn run_part(
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    // Lines still in the pipes when the child exited.
-    while let Ok(line) = receiver.recv_timeout(Duration::from_millis(100)) {
-        handle(line, job);
+    // Lines still in the pipes when the child exited, for a
+    // bounded while: a descendant that inherited the pipes and
+    // keeps writing (an FFmpeg that ignored the cancel TERM)
+    // must not hold the worker, and its run slot, forever.
+    // Dropping the receiver then closes the readers' channel,
+    // and their next send fails instead of queueing.
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < drain_deadline {
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => handle(line, job),
+            Err(_) => break,
+        }
     }
     if let Ok(mut slot) = job.pids.lock() {
         slot.retain(|pid| *pid != child.id());
@@ -3829,9 +4014,13 @@ fn remove_file_in(registry: &Registry, id: u64, index: Option<usize>) -> Result<
 #[cfg(not(ytdlp_standalone))]
 fn ensure_queue_restored(app: &tauri::AppHandle) {
     use tauri::{Emitter, Manager};
-    if registry().restored.load(Ordering::Relaxed) {
-        return;
-    }
+    // No early return on the restored flag: it is set at the
+    // start of the restore, so a command racing the setup
+    // hook would see it, proceed with an empty registry, and
+    // persist its download over the queue file the restore
+    // has not read yet (besides colliding with a restored
+    // job's id). `restore_in` holds the restore lock for the
+    // whole restore and returns at once once it is done.
     if let Ok(dir) = app.path().app_data_dir() {
         let notify_app = app.clone();
         let notify: Notify = Arc::new(move |snapshot| {
@@ -4178,6 +4367,18 @@ mod tests {
         assert!(
             parse_progress_line("__OPENTUBEX_DOWNLOAD__:downloading\tNaN%\tNA\tNA\t\t").is_none()
         );
+        // A finite but huge percent clamps instead of
+        // overflowing the parts' mean to infinity, and the
+        // speed and eta strings are capped.
+        let huge = parse_progress_line(&format!(
+            "__OPENTUBEX_DOWNLOAD__:downloading\t1e308%\t{}\t{}\t\t",
+            "s".repeat(100),
+            "e".repeat(100)
+        ))
+        .unwrap();
+        assert_eq!(huge.percent, 100.0);
+        assert_eq!(huge.speed.unwrap().chars().count(), 32);
+        assert_eq!(huge.eta.unwrap().chars().count(), 32);
     }
 
     #[test]
@@ -4591,6 +4792,74 @@ mod tests {
             assert!(CookieCheckout::checkout(&mut planted).is_none());
             assert_eq!(planted[1], fifo.to_string_lossy());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Parallel parts release on their own threads; both
+    /// rotations must survive, whichever merges first. And a
+    /// merge whose union passes the cookie cap is skipped
+    /// instead of writing a file later checkouts refuse.
+    #[test]
+    fn cookie_releases_in_parallel_keep_both_rotations() {
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-cookie-race-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = dir.join("cookies.txt");
+        let base = "# Netscape HTTP Cookie File\n\
+                    .youtube.com\tTRUE\t/\tTRUE\t100\tA\told\n\
+                    .youtube.com\tTRUE\t/\tTRUE\t100\tB\told\n";
+        for _ in 0..20 {
+            std::fs::write(&shared, base).unwrap();
+            let checkout = |rotated: &str| {
+                let mut args = vec![
+                    "--cookies".to_string(),
+                    shared.to_string_lossy().into_owned(),
+                ];
+                let checkout = CookieCheckout::checkout(&mut args).expect("checkout");
+                std::fs::write(&args[1], rotated).unwrap();
+                checkout
+            };
+            let mut first = checkout(
+                "# Netscape HTTP Cookie File\n\
+                 .youtube.com\tTRUE\t/\tTRUE\t200\tA\trotated-a\n\
+                 .youtube.com\tTRUE\t/\tTRUE\t100\tB\told\n",
+            );
+            let mut second = checkout(
+                "# Netscape HTTP Cookie File\n\
+                 .youtube.com\tTRUE\t/\tTRUE\t100\tA\told\n\
+                 .youtube.com\tTRUE\t/\tTRUE\t200\tB\trotated-b\n",
+            );
+            let first_thread = std::thread::spawn(move || first.release());
+            let second_thread = std::thread::spawn(move || second.release());
+            first_thread.join().unwrap();
+            second_thread.join().unwrap();
+            let merged = std::fs::read_to_string(&shared).unwrap();
+            assert!(merged.contains("\tA\trotated-a\n"), "{merged}");
+            assert!(merged.contains("\tB\trotated-b\n"), "{merged}");
+        }
+        // Each side fits the cap; their union does not.
+        let cookies = |prefix: &str| {
+            let mut text = String::from("# Netscape HTTP Cookie File\n");
+            for index in 0..3000 {
+                text.push_str(&format!(
+                    ".example.com\tTRUE\t/\tTRUE\t100\t{prefix}{index}\t{}\n",
+                    "x".repeat(1000)
+                ));
+            }
+            text
+        };
+        assert!(cookies("A").len() as u64 <= MAX_COOKIE_FILE_BYTES);
+        assert_eq!(
+            merge_cookies(
+                "# Netscape HTTP Cookie File\n",
+                &cookies("A"),
+                &cookies("B")
+            ),
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5509,6 +5778,31 @@ mod tests {
                 "clientsecret",
             ),
             ("session=sessionsecret retry".to_string(), "sessionsecret"),
+            // Suffixed keys name the same credential.
+            (
+                "session_id=sessionsecret retry".to_string(),
+                "sessionsecret",
+            ),
+            (
+                "{\"sessionId\": \"sessionsecret\"}".to_string(),
+                "sessionsecret",
+            ),
+            ("secret_key=keysecret retry".to_string(), "keysecret"),
+            ("api_key_id=keysecret retry".to_string(), "keysecret"),
+            // A file name with spaces leaves no remainder
+            // behind, in the download folder or elsewhere.
+            (
+                "[download] Destination: /home/user/Downloads/My Video Title.mp4".to_string(),
+                "Video Title",
+            ),
+            (
+                "ERROR: unable to open /home/user/My Documents/secret notes.txt".to_string(),
+                "secret notes",
+            ),
+            (
+                "WARNING: cookies at C:\\Users\\user\\My Cookies\\cookies.txt expired".to_string(),
+                "cookies.txt",
+            ),
         ] {
             let clean = sanitize_log_line(&line, &[token], dir);
             assert!(!clean.contains(forbidden), "{line} -> {clean}");
@@ -5523,6 +5817,17 @@ mod tests {
         assert_eq!(
             sanitize_log_line("see https://example.com/watch", &[token], dir),
             "see https://example.com/watch"
+        );
+        // A character whose lowercase is longer than itself
+        // must not misalign the credential scan into a panic.
+        assert!(
+            !sanitize_log_line("İstanbul token=secretvalue", &[token], dir).contains("secretvalue")
+        );
+        // Words that merely start with a credential key keep
+        // their values.
+        assert_eq!(
+            sanitize_log_line("tokenizer=fast keyboard=us", &[token], dir),
+            "tokenizer=fast keyboard=us"
         );
         // One line is capped however long yt-dlp made it.
         let long = "x".repeat(MAX_LOG_LINE_CHARS * 3);
@@ -5540,7 +5845,7 @@ mod tests {
         // a final line without a newline is not lost.
         let mut input = vec![b'x'; MAX_OUTPUT_LINE_BYTES * 4];
         input.extend_from_slice(b"\n[download] done\npartial tail");
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(MAX_BUFFERED_OUTPUT_LINES);
         read_lines(std::io::Cursor::new(input), sender, true);
         let lines: Vec<String> = receiver
             .iter()
@@ -5552,6 +5857,51 @@ mod tests {
         assert_eq!(lines[0].len(), MAX_OUTPUT_LINE_BYTES);
         assert_eq!(lines[1], "[download] done");
         assert_eq!(lines[2], "partial tail");
+    }
+
+    /// A descendant that inherited the pipes and keeps writing
+    /// after yt-dlp exits must not hold the worker (and its
+    /// run slot) forever: the post-exit drain is bounded.
+    #[cfg(unix)]
+    #[test]
+    fn descendant_flooding_after_exit_does_not_hold_the_worker() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-ytdlp-flood-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("descendant.pid");
+        let script = dir.join("yt-dlp");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 ( while :; do echo tick; sleep 0.01; done ) &\n\
+                 echo $! > '{}'\n\
+                 echo done\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let job = Arc::new(Job::new(1));
+        let notify: Notify = Arc::new(|_| {});
+        let started = Instant::now();
+        run(&job, &script, &[Vec::new()], "tok", &notify);
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "worker held for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(job.snapshot()["status"], "completed");
+        // The descendant may already have died on the closed
+        // pipe; kill it either way so the test leaves nothing.
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            let _ = Command::new("kill").args(["-KILL", pid.trim()]).status();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A finished job in an isolated registry, downloading into
@@ -5869,6 +6219,44 @@ mod tests {
         job.set_status("downloading");
         job.cancel.store(true, Ordering::Relaxed);
         assert!(persisted_entry(&job).is_none());
+    }
+
+    #[test]
+    fn queue_file_body_stays_within_the_restore_cap() {
+        // Per-field caps do not bound the total: entries whose
+        // destination lists alone pass the cap lose the lists,
+        // not the downloads, and the body restore accepts.
+        let entries: Vec<Value> = (1..=20)
+            .map(|id| {
+                serde_json::json!({
+                    "id": id,
+                    "destinations": ["x".repeat(1_000_000)],
+                })
+            })
+            .collect();
+        let body = queue_file_body(entries);
+        assert!(body.len() as u64 <= MAX_QUEUE_FILE_BYTES);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["jobs"].as_array().unwrap().len(), 20);
+        assert_eq!(parsed["jobs"][0]["destinations"], serde_json::json!([]));
+
+        // Past the cap even without destinations, the newest
+        // entries go and the earliest waiting downloads stay.
+        let entries: Vec<Value> = (1..=20)
+            .map(|id| {
+                serde_json::json!({
+                    "id": id,
+                    "destinations": [],
+                    "blob": "x".repeat(1_000_000),
+                })
+            })
+            .collect();
+        let body = queue_file_body(entries);
+        assert!(body.len() as u64 <= MAX_QUEUE_FILE_BYTES);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        let jobs = parsed["jobs"].as_array().unwrap();
+        assert!(jobs.len() < 20);
+        assert_eq!(jobs[0]["id"], 1);
     }
 
     #[test]
@@ -6448,6 +6836,28 @@ mod tests {
         let parsed = parse_queue_file(body.as_bytes()).unwrap();
         assert!(parsed[0].temporary_folder.is_some());
         assert!(parsed[1].temporary_folder.is_none());
+
+        // The same folder named through a symbolic link is
+        // still shared: only the first job keeps it.
+        #[cfg(unix)]
+        {
+            let root = temporary_test_root("folder-alias");
+            let downloads = root.join("downloads");
+            let folder = downloads.join(".opentubex-download-abc");
+            std::fs::create_dir_all(&folder).unwrap();
+            let link = root.join("downloads-link");
+            std::os::unix::fs::symlink(&downloads, &link).unwrap();
+            let mut first = queue_entry(5, "paused", false);
+            first["temporaryFolder"] = serde_json::json!(folder.to_string_lossy());
+            let mut second = queue_entry(6, "paused", false);
+            second["temporaryFolder"] =
+                serde_json::json!(link.join(".opentubex-download-abc").to_string_lossy());
+            let body = serde_json::json!({ "version": 1, "jobs": [first, second] }).to_string();
+            let parsed = parse_queue_file(body.as_bytes()).unwrap();
+            assert!(parsed[0].temporary_folder.is_some());
+            assert!(parsed[1].temporary_folder.is_none());
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[cfg(unix)]

@@ -15,6 +15,7 @@ jobs:
   update-site:
     name: Update download site release
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     permissions:
       contents: read
