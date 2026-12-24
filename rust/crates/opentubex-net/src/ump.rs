@@ -54,8 +54,13 @@
 //! `reloadRequested` does in the bridge: repeat requests for that
 //! URL return the same signal without another POST, until the
 //! caller reloads and either presents the new stream URL or calls
-//! [`UmpHost::reset_session`]. Errors never carry the session URL
-//! or the token.
+//! [`UmpHost::reset_session`]. A live-head request (`isLiveHead`)
+//! is answered by the `LIVE_METADATA` head alone: the head arrives
+//! before the media at the live edge, so a usable head without any
+//! media segment is the structured [`UmpHostSignal::LiveHead`]
+//! signal (decoded head plus raw bytes for the bridge), never a
+//! handshake retry waiting for edge media to ride along. Errors
+//! never carry the session URL or the token.
 
 use std::fmt;
 use std::time::Duration;
@@ -64,7 +69,8 @@ use serde_json::Value;
 
 use crate::sabr::{
     parse_ump_response, post_segment, validate_sabr_url, write_ump_varint, BufferedRange,
-    BytesTransport, ClientInfo, Error, FormatId, SabrSession, SegmentRequest, WantedSegment,
+    BytesTransport, ClientInfo, Error, FormatId, SabrLiveHead, SabrSession, SegmentRequest,
+    WantedSegment,
 };
 
 /// Attempts per segment request, handshake retries included (the
@@ -98,6 +104,11 @@ pub struct UmpHostRequest {
     /// The format Shaka asked a segment of.
     pub format: FormatId,
     pub is_init: bool,
+    /// The bridge's live-head ask (`isLiveHead`, or a `live` stream
+    /// kind): only the `LIVE_METADATA` head is wanted, at the live
+    /// edge, with no media segment needed to answer it. The named
+    /// format is the audio format, as the bridge forwards it.
+    pub is_live_head: bool,
     /// `audio`, `video`, or `live` (the segment URI's stream kind).
     pub stream_kind: Option<String>,
     pub sequence_number: Option<i32>,
@@ -120,6 +131,7 @@ impl fmt::Debug for UmpHostRequest {
             .field("url", &"<redacted>")
             .field("format", &self.format)
             .field("is_init", &self.is_init)
+            .field("is_live_head", &self.is_live_head)
             .field("stream_kind", &self.stream_kind)
             .field("sequence_number", &self.sequence_number)
             .field("po_token_bytes", &self.po_token.len())
@@ -165,6 +177,14 @@ impl UmpHostRequest {
                 .get("isInit")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            // The bridge forwards the head ask as `isLiveHead` with
+            // an audio stream kind; a raw `live` kind names the same
+            // ask (the app's `live` segment URI).
+            is_live_head: request
+                .get("isLiveHead")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || request.get("streamKind").and_then(Value::as_str) == Some("live"),
             // Only the three kinds the manifest URIs carry; any
             // other bridge string is dropped, not stored or echoed.
             stream_kind: request
@@ -196,14 +216,19 @@ impl UmpHostRequest {
     }
 
     fn is_audio(&self) -> bool {
-        self.stream_kind.as_deref() == Some("audio")
+        // A live-head ask names the audio format (the bridge
+        // forwards it as an audio request naming the video format).
+        self.is_live_head || self.stream_kind.as_deref() == Some("audio")
     }
 
     fn wanted(&self) -> WantedSegment {
         WantedSegment {
             format_id: self.format.clone(),
             is_initialization: self.is_init,
-            sequence_number: if self.is_init {
+            // The head ask matches no sequence number: whichever
+            // segment the edge places there may ride along, but the
+            // head alone answers it.
+            sequence_number: if self.is_init || self.is_live_head {
                 None
             } else {
                 self.sequence_number
@@ -368,6 +393,16 @@ pub fn encode_ump_part(out: &mut Vec<u8>, part_type: u64, payload: &[u8]) {
 pub enum UmpHostSignal {
     /// The answer carried the wanted segment; keep playing.
     Segment,
+    /// The answer carried a usable `LIVE_METADATA` live head and
+    /// no wanted segment was needed to answer the request: a
+    /// live-head ask, or a segment ask the server answered with
+    /// the head alone (no handshake part a retry could advance).
+    /// The decoded head is in [`UmpHostResponse::live_head`] and
+    /// the raw answer still rides along for the bridge, which
+    /// publishes the head to the live window. Not an error and not
+    /// retried inside the host: whether to ask again for the
+    /// segment is the caller's pacing decision.
+    LiveHead,
     /// The answer carried `RELOAD_PLAYER_RESPONSE`: reload the
     /// player response once, as the source aborts the request and
     /// emits `reload`. The session is already reset, so the
@@ -379,9 +414,10 @@ pub enum UmpHostSignal {
 }
 
 /// The raw UMP answer that carried the wanted segment (or a
-/// `RELOAD_PLAYER_RESPONSE`), ready to hand back to the bridge for
-/// extraction, plus what the session reported on the way.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `RELOAD_PLAYER_RESPONSE` / `LIVE_METADATA` head), ready to hand
+/// back to the bridge for extraction, plus what the session
+/// reported on the way.
+#[derive(Debug, Clone, PartialEq)]
 pub struct UmpHostResponse {
     pub ump: Vec<u8>,
     /// POSTs made, handshake retries included. Zero when a latched
@@ -391,12 +427,20 @@ pub struct UmpHostResponse {
     /// pending: the caller should mint a fresh token for later
     /// requests), `None` when the server sent none.
     pub stream_protection_status: Option<i32>,
+    /// The usable live head the returned answer carried, decoded,
+    /// whenever it carried one (segment and reload answers
+    /// included, as the source publishes every head it sees).
+    pub live_head: Option<SabrLiveHead>,
     pub signal: UmpHostSignal,
 }
 
 impl UmpHostResponse {
     pub fn reload_player(&self) -> bool {
         self.signal == UmpHostSignal::ReloadPlayer
+    }
+
+    pub fn live_head_only(&self) -> bool {
+        self.signal == UmpHostSignal::LiveHead
     }
 }
 
@@ -557,7 +601,7 @@ impl UmpHost {
             caption_format: self.caption_format.clone(),
             initialization_format_ids,
             buffered_ranges,
-            player_time_ms: if request.stream_kind.as_deref() == Some("live") {
+            player_time_ms: if request.is_live_head {
                 LIVE_HEAD_TIME_MS
             } else {
                 request.start_time_ms.unwrap_or_default()
@@ -589,7 +633,8 @@ impl UmpHost {
     /// Serve one bridge `sabrUmpRequest` call: POST the built
     /// request, apply and retry handshake answers, and return the
     /// raw UMP bytes carrying the wanted segment (or a
-    /// `RELOAD_PLAYER_RESPONSE`) for the bridge to extract.
+    /// `RELOAD_PLAYER_RESPONSE` / `LIVE_METADATA` head) for the
+    /// bridge to extract.
     pub fn handle(
         &mut self,
         transport: &dyn BytesTransport,
@@ -606,6 +651,7 @@ impl UmpHost {
                     ump: self.reload_ump.clone(),
                     attempts: 0,
                     stream_protection_status: None,
+                    live_head: None,
                     signal: UmpHostSignal::ReloadPlayer,
                 });
             }
@@ -619,6 +665,11 @@ impl UmpHost {
         }
         let wanted = request.wanted();
         let mut protection_status = None;
+        // Latest usable head seen on a handshake answer, with its
+        // raw body: if the retries never yield the segment, the
+        // head is still forwarded instead of being lost to the
+        // exhausted-attempts error.
+        let mut last_head: Option<(SabrLiveHead, Vec<u8>)> = None;
         let mut backoff = Duration::ZERO;
         // The harness cap is a ceiling, not just a default: a
         // larger field value must not let handshake answers loop
@@ -663,14 +714,42 @@ impl UmpHost {
                     ump: response.body,
                     attempts: attempt,
                     stream_protection_status: protection_status,
+                    live_head: parsed.live_head,
                     signal: UmpHostSignal::ReloadPlayer,
                 });
+            }
+            if let Some(head) = parsed.live_head {
+                // The head is the whole answer to a live-head ask:
+                // it arrives before the media at the live edge,
+                // which the source does not wait for, so neither
+                // does the host, even when a segment or a handshake
+                // part rides along (session state is applied above
+                // either way). A segment ask answered with the head
+                // alone gets the same signal when no handshake part
+                // gives a retry anything new to echo; re-POSTing the
+                // identical request would only hammer the edge.
+                // Status 3 beside a head is reported in the
+                // response, not an error swallowing the head.
+                let handshake = parsed.redirect_url.is_some()
+                    || parsed.next_request_policy.is_some()
+                    || !parsed.context_events.is_empty();
+                if request.is_live_head || (parsed.media.is_none() && !handshake) {
+                    return Ok(UmpHostResponse {
+                        ump: response.body,
+                        attempts: attempt,
+                        stream_protection_status: protection_status,
+                        live_head: Some(head),
+                        signal: UmpHostSignal::LiveHead,
+                    });
+                }
+                last_head = Some((head, response.body.clone()));
             }
             if parsed.media.is_some() {
                 return Ok(UmpHostResponse {
                     ump: response.body,
                     attempts: attempt,
                     stream_protection_status: protection_status,
+                    live_head: parsed.live_head,
                     signal: UmpHostSignal::Segment,
                 });
             }
@@ -683,6 +762,21 @@ impl UmpHost {
             if let Some(policy) = &parsed.next_request_policy {
                 backoff = backoff_wait(policy.backoff_time_ms);
             }
+        }
+        if let Some((head, ump)) = last_head {
+            return Ok(UmpHostResponse {
+                ump,
+                attempts: max_attempts,
+                stream_protection_status: protection_status,
+                live_head: Some(head),
+                signal: UmpHostSignal::LiveHead,
+            });
+        }
+        if request.is_live_head {
+            return Err(Error::Protocol(format!(
+                "SABR gave no usable LIVE_METADATA live head for itag {} in {} attempts",
+                request.format.itag, max_attempts
+            )));
         }
         Err(Error::Protocol(format!(
             "SABR gave no complete {} segment for itag {} in {} attempts",
@@ -1041,6 +1135,93 @@ mod tests {
             "{}",
             transport.seen.borrow()[3].0
         );
+    }
+
+    /// One `LIVE_METADATA` part alone, the bridge test's
+    /// liveMetadata(100, 594000) fixture: no media segment.
+    fn live_head_ump() -> Vec<u8> {
+        let mut payload = Vec::new();
+        varint_field(&mut payload, 3, 100);
+        varint_field(&mut payload, 4, 594_000);
+        varint_field(&mut payload, 12, 534_000);
+        varint_field(&mut payload, 13, 1_000);
+        varint_field(&mut payload, 14, 582_000);
+        varint_field(&mut payload, 15, 1_000);
+        let mut body = Vec::new();
+        encode_ump_part(&mut body, part_id::LIVE_METADATA, &payload);
+        body
+    }
+
+    #[test]
+    fn live_head_without_media_is_a_structured_signal() {
+        // The bridge's head ask: isLiveHead, audio kind naming the
+        // video format, no sequence, player time at the live edge.
+        let mut head_request = bridge_request();
+        head_request["isLiveHead"] = json!(true);
+        head_request["streamKind"] = json!("audio");
+        head_request["format"] =
+            json!({ "itag": 140, "lastModified": "1700000000000", "xtags": "" });
+        head_request["formatId"] = json!("140-1700000000000-");
+        head_request["videoFormatId"] = json!("248-1700000000000-");
+        head_request["sequenceNumber"] = Value::Null;
+        head_request["startTimeMs"] = json!(9_007_199_254_740_991_i64);
+        let parsed_request = UmpHostRequest::from_bridge_json(&head_request).unwrap();
+        assert!(parsed_request.is_live_head);
+        assert_eq!(
+            host()
+                .segment_request(&parsed_request)
+                .unwrap()
+                .player_time_ms,
+            LIVE_HEAD_TIME_MS
+        );
+
+        // Handshake first, then LIVE_METADATA alone: the head
+        // answers the request on the second POST. No media segment
+        // at the live edge has to ride along, and the host does not
+        // burn the remaining attempts waiting for one.
+        let mut redirect = Vec::new();
+        bytes_field(
+            &mut redirect,
+            1,
+            b"https://rr2---sn-def.googlevideo.com/videoplayback?sabr=2",
+        );
+        let mut handshake = Vec::new();
+        encode_ump_part(&mut handshake, part_id::SABR_REDIRECT, &redirect);
+        let head = live_head_ump();
+        let transport = QueueTransport::new(vec![handshake, head.clone()]);
+        let response = host().handle(&transport, &head_request).unwrap();
+        assert_eq!(response.signal, UmpHostSignal::LiveHead);
+        assert!(response.live_head_only());
+        assert_eq!(response.attempts, 2);
+        assert_eq!(response.ump, head);
+        assert_eq!(
+            response.live_head,
+            Some(SabrLiveHead {
+                sequence_number: 100,
+                time_ms: 594_000,
+                min_seekable_time_ms: 534_000.0,
+                max_seekable_time_ms: 582_000.0,
+            })
+        );
+        assert_eq!(transport.seen.borrow().len(), 2);
+
+        // A segment ask answered with the head alone (no handshake
+        // part to advance) forwards the same signal at once
+        // instead of re-POSTing the identical request to the cap.
+        let transport = QueueTransport::new(vec![head.clone()]);
+        let response = host().handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.signal, UmpHostSignal::LiveHead);
+        assert_eq!(response.attempts, 1);
+        assert_eq!(response.live_head.unwrap().sequence_number, 100);
+
+        // Head plus the wanted segment is still a segment answer,
+        // with the head decoded alongside for the live window.
+        let mut both = head;
+        both.extend(segment_ump(248, 1_700_000_000_000, 1, false, &[21]));
+        let transport = QueueTransport::new(vec![both]);
+        let response = host().handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.signal, UmpHostSignal::Segment);
+        assert_eq!(response.live_head.unwrap().sequence_number, 100);
     }
 
     #[test]

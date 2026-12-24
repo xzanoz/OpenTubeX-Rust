@@ -814,6 +814,54 @@ pub fn po_token_mint_route(tauri_invoke_present: bool) -> PoTokenMintRoute {
     }
 }
 
+/// The shell's `po_token_status` answer (`rust/shell/src/
+/// po_token.rs`): whether its isolated mint webview exists on
+/// this platform. Mobile (Android/iOS) reports `supported:
+/// false`, code `po-token/unsupported-platform`, and the one
+/// honest fallback, `play-without-po-token`. The status never
+/// carries a token, and this parser never invents one: a
+/// `token` field, if a broken shell sent one, is ignored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoTokenStatus {
+    pub supported: bool,
+    pub platform: String,
+    pub code: Option<String>,
+    pub fallback: Option<String>,
+    pub message: String,
+}
+
+impl PoTokenStatus {
+    /// Whether playback must go on without a PO token: only the
+    /// shell's explicit unsupported answer with that exact
+    /// fallback. An unsupported answer naming some other (or
+    /// no) fallback is not guessed into this one.
+    pub fn play_without_po_token(&self) -> bool {
+        !self.supported && self.fallback.as_deref() == Some("play-without-po-token")
+    }
+}
+
+/// Parses a `po_token_status` resolution; `None` for anything
+/// without a boolean `supported`, so a malformed answer reads
+/// as "unknown" (minting proceeds and reports its own
+/// failure) instead of as a fabricated platform verdict.
+pub fn po_token_status_from_value(value: &Value) -> Option<PoTokenStatus> {
+    let supported = value.get("supported")?.as_bool()?;
+    let optional_text = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    Some(PoTokenStatus {
+        supported,
+        platform: text(value, &["platform"]),
+        code: optional_text("code"),
+        fallback: optional_text("fallback"),
+        message: text(value, &["message"]),
+    })
+}
+
 /// The minted token out of a `po_token_generate` / bridge
 /// `mintPoToken` resolution: a non-empty string, anything else
 /// is an honest failure. The value is never echoed into the
@@ -2374,6 +2422,13 @@ pub struct SabrSession {
     /// The expiry-refresh retry budget is spent; only a fresh
     /// status signal or an accepted token reopens minting.
     pub mint_retries_exhausted: bool,
+    /// The shell reported no isolated mint webview on this
+    /// platform (`po_token_status` unsupported, fallback
+    /// `play-without-po-token`): playback continues tokenless
+    /// and no mint or re-mint is ever started for this session,
+    /// however the stream-protection status answers. Not a
+    /// failure: nothing was attempted and no token is invented.
+    pub po_token_unsupported: bool,
     /// Reason of the mint in flight, so its failure reschedules
     /// the same kind of mint.
     mint_reason: Option<SabrMintReason>,
@@ -2406,13 +2461,26 @@ impl SabrSession {
             next_mint_at_ms: None,
             scheduled_mint_reason: None,
             mint_retries_exhausted: false,
+            po_token_unsupported: false,
             mint_reason: None,
             cleaned_up: false,
         }
     }
 
+    /// The shell has no mint webview here: stop any mint state
+    /// and never start another for this session. Playback goes
+    /// on without a PO token; this records no failure and
+    /// clears no attestation fact already recorded.
+    pub fn on_po_token_unsupported(&mut self) {
+        self.po_token_unsupported = true;
+        self.minting = false;
+        self.mint_reason = None;
+        self.next_mint_at_ms = None;
+        self.scheduled_mint_reason = None;
+    }
+
     fn start_mint(&mut self, reason: SabrMintReason, now_ms: u64) -> SabrSessionAction {
-        if self.cleaned_up || self.minting || self.attestation_failed {
+        if self.cleaned_up || self.minting || self.attestation_failed || self.po_token_unsupported {
             return SabrSessionAction::None;
         }
         if reason == SabrMintReason::Expiring && self.mint_retries_exhausted {
@@ -2453,7 +2521,7 @@ impl SabrSession {
     /// consecutive failures (plus the pending cap for distrust
     /// reasons). Terminal answers clear the schedule.
     fn schedule_mint_retry(&mut self, reason: SabrMintReason, now_ms: u64) -> SabrSessionAction {
-        if self.cleaned_up || self.attestation_failed {
+        if self.cleaned_up || self.attestation_failed || self.po_token_unsupported {
             return SabrSessionAction::None;
         }
         if reason != SabrMintReason::Expiring
@@ -2527,6 +2595,15 @@ impl SabrSession {
         }
         self.stream_protection_status = Some(status);
         self.attestation_pending = status == 2;
+        if self.po_token_unsupported {
+            // Recorded, but no mint can answer it here and no
+            // failure is counted for a mint never attempted:
+            // playback continues without a PO token.
+            if status == 3 {
+                self.invalid_po_token = true;
+            }
+            return SabrSessionAction::None;
+        }
         match status {
             1 => {
                 self.invalid_po_token = false;
@@ -3672,6 +3749,28 @@ impl Player {
                 }]
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// The shell reported minting unsupported on this platform
+    /// (`po_token_status`, fallback `play-without-po-token`):
+    /// the session stops minting and any stored mint decision
+    /// is dropped, so playback continues tokenless instead of
+    /// retrying a mint that can never run. A mint already in
+    /// flight may still report back; its failure then schedules
+    /// nothing (see [`SabrSession::on_po_token_unsupported`]).
+    pub fn sabr_po_token_unsupported(&mut self) {
+        if let Some(session) = &mut self.sabr_session {
+            session.on_po_token_unsupported();
+        }
+        if matches!(
+            self.sabr_action,
+            Some(
+                SabrSessionAction::MintPoToken { .. }
+                    | SabrSessionAction::ScheduleMintPoToken { .. }
+            )
+        ) {
+            self.sabr_action = None;
         }
     }
 
@@ -5830,10 +5929,10 @@ pub fn skip_segments_url(base: &str, hash_prefix: &str, categories: &[&str]) -> 
 #[cfg(target_arch = "wasm32")]
 pub mod bridge {
     use super::{
-        po_token_from_value, po_token_mint_error, po_token_mint_route, presentation_apply_error,
-        sabr_ump_error, sabr_ump_response_from_value, validate_sabr_ump_request,
-        validate_sabr_ump_response_len, BridgeCommand, BridgeEvent, PoTokenMintRequest,
-        PoTokenMintRoute, PresentationMode, SabrUmpHost,
+        po_token_from_value, po_token_mint_error, po_token_mint_route, po_token_status_from_value,
+        presentation_apply_error, sabr_ump_error, sabr_ump_response_from_value,
+        validate_sabr_ump_request, validate_sabr_ump_response_len, BridgeCommand, BridgeEvent,
+        PoTokenMintRequest, PoTokenMintRoute, PoTokenStatus, PresentationMode, SabrUmpHost,
     };
     use leptos::web_sys::js_sys::{ArrayBuffer, Function, Object, Reflect, Uint8Array, JSON};
     use wasm_bindgen::prelude::*;
@@ -6127,6 +6226,64 @@ pub mod bridge {
         then.call2(promise, &on_ok, &on_err)
             .map(|_| ())
             .map_err(|_| "PO token minting could not start".to_owned())
+    }
+
+    /// Asks the shell once whether PO-token minting exists on
+    /// this platform (its `po_token_status` command), handing
+    /// the parsed answer to `done` exactly once. On mobile the
+    /// answer is `supported: false` with the
+    /// `play-without-po-token` fallback, and the caller shows
+    /// that and skips generate entirely. `None` means unknown:
+    /// the plain web (no shell to ask; the bridge hook mints
+    /// there), a rejected invoke, or a malformed answer. An
+    /// unknown status never blocks a mint and never poses as a
+    /// platform verdict.
+    pub fn po_token_status(done: Box<dyn FnOnce(Option<PoTokenStatus>)>) {
+        let Some(core) = tauri_core() else {
+            done(None);
+            return;
+        };
+        let promise = Reflect::get(&core, &JsValue::from_str("invoke"))
+            .ok()
+            .and_then(|invoke| invoke.dyn_into::<Function>().ok())
+            .and_then(|invoke| {
+                invoke
+                    .call2(&core, &JsValue::from_str("po_token_status"), &detail(&[]))
+                    .ok()
+            });
+        let Some(promise) = promise else {
+            done(None);
+            return;
+        };
+        let then = Reflect::get(&promise, &JsValue::from_str("then"))
+            .ok()
+            .and_then(|then| then.dyn_into::<Function>().ok());
+        let Some(then) = then else {
+            done(None);
+            return;
+        };
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));
+        let slot_ok = slot.clone();
+        let on_ok = Closure::once_into_js(move |value: JsValue| {
+            if let Some(done) = slot_ok.borrow_mut().take() {
+                done(to_json_value(&value).and_then(|value| po_token_status_from_value(&value)));
+            }
+            JsValue::UNDEFINED
+        });
+        let slot_err = slot.clone();
+        let on_err = Closure::once_into_js(move |_error: JsValue| {
+            if let Some(done) = slot_err.borrow_mut().take() {
+                done(None);
+            }
+            JsValue::UNDEFINED
+        });
+        if then.call2(&promise, &on_ok, &on_err).is_err() {
+            // Attaching failed before either callback could
+            // fire, so `done` is still in its slot.
+            if let Some(done) = slot.borrow_mut().take() {
+                done(None);
+            }
+        }
     }
 
     /// Mints one PO token for `request`, handing the token (or
@@ -8400,6 +8557,108 @@ mod tests {
         );
         assert_eq!(po_token_mint_error(&json!(null)), "PO token minting failed");
         assert_eq!(po_token_mint_error(&json!("")), "PO token minting failed");
+    }
+
+    #[test]
+    fn po_token_status_unsupported_is_tokenless_fallback() {
+        // The shell's mobile answer, verbatim shape: unsupported,
+        // coded, and the play-without-po-token fallback. A stray
+        // token field is ignored, never adopted.
+        for platform in ["android", "ios"] {
+            let status = po_token_status_from_value(&json!({
+                "supported": false,
+                "platform": platform,
+                "code": "po-token/unsupported-platform",
+                "fallback": "play-without-po-token",
+                "message": "play without a PO token",
+                "token": "must-not-be-used",
+            }))
+            .unwrap();
+            assert!(!status.supported, "{platform}");
+            assert_eq!(status.platform, platform);
+            assert_eq!(
+                status.code.as_deref(),
+                Some("po-token/unsupported-platform")
+            );
+            assert!(status.play_without_po_token(), "{platform}");
+            assert!(!format!("{status:?}").contains("must-not-be-used"));
+        }
+        // Desktop: supported, no fallback, minting proceeds.
+        let desktop = po_token_status_from_value(&json!({
+            "supported": true,
+            "platform": "linux",
+            "code": null,
+            "fallback": null,
+            "message": "isolated PO token mint session is available",
+        }))
+        .unwrap();
+        assert!(desktop.supported);
+        assert_eq!(desktop.code, None);
+        assert_eq!(desktop.fallback, None);
+        assert!(!desktop.play_without_po_token());
+        // Unsupported without that exact fallback is not guessed
+        // into it, and a malformed answer is unknown, not a
+        // fabricated verdict either way.
+        let other = po_token_status_from_value(&json!({
+            "supported": false,
+            "platform": "android",
+            "code": "po-token/unsupported-platform",
+            "fallback": null,
+            "message": "no mint window",
+        }))
+        .unwrap();
+        assert!(!other.play_without_po_token());
+        for malformed in [
+            json!(null),
+            json!("supported"),
+            json!({}),
+            json!({ "supported": "false" }),
+            json!({ "platform": "android" }),
+        ] {
+            assert_eq!(po_token_status_from_value(&malformed), None, "{malformed}");
+        }
+    }
+
+    #[test]
+    fn po_token_unsupported_stops_mint_and_retry_without_failure() {
+        let source =
+            playback_source_from_innertube(&sabr_document(), SabrUmpHost::Present).unwrap();
+        let PlaybackSource::Sabr(sabr) = &source else {
+            panic!("expected SABR");
+        };
+        let mut session = SabrSession::from_source(sabr, 0, Some(10.0));
+        // A mint is in flight when the status answer lands.
+        assert_eq!(
+            session.on_stream_protection_status(2, 0, 0),
+            SabrSessionAction::MintPoToken {
+                reason: SabrMintReason::AttestationPending
+            }
+        );
+        assert!(session.minting);
+        session.on_po_token_unsupported();
+        assert!(session.po_token_unsupported);
+        assert!(!session.minting);
+        assert_eq!(session.next_mint_at_ms, None);
+        // Its late failure schedules nothing and counts nothing:
+        // no mint was ever going to run here.
+        assert_eq!(session.on_mint_failed(1_000), SabrSessionAction::None);
+        assert_eq!(session.mint_failures, 0);
+        assert_eq!(session.mint_retry_due(99_000), SabrSessionAction::None);
+        // Later status answers are recorded but start no mint,
+        // and expiry refresh stays silent too: tokenless playback.
+        assert_eq!(
+            session.on_stream_protection_status(3, 0, 2_000),
+            SabrSessionAction::None
+        );
+        assert_eq!(session.stream_protection_status, Some(3));
+        assert!(session.invalid_po_token);
+        assert_eq!(session.mint_failures, 0);
+        assert_eq!(
+            session.on_stream_protection_status(2, 0, 3_000),
+            SabrSessionAction::None
+        );
+        assert_eq!(session.refresh_due(99_000), SabrSessionAction::None);
+        assert!(!session.attestation_failed);
     }
 
     #[test]

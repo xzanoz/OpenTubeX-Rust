@@ -4441,10 +4441,19 @@ function requireFinite(value, name) {
 //
 // Honesty rules, enforced in the shape: `passed` is always false and
 // the verdict tops out at live-playback-observed-manual-pending,
-// because the manual checklist (tap play and hear audio, seek, switch
-// quality/captions, fullscreen/rotate, background/foreground, a real
-// SABR video watched end to end) can only be done by a human on the
-// device. The SABR check is an offline mock (hand-built UMP bytes, a
+// because the manual checklist can only be done by a human on the
+// device. The checklist is split by surface (`surface` per check,
+// `surfaces` in the report): tap play, seek, quality/captions,
+// fullscreen/rotate and background/foreground are provable on a
+// plain-web phone, but only on a playable non-SABR source (public
+// Shaka stream, external/direct media); the real SABR 60-second
+// watch is not. Plain web ships no UMP hook, so its SABR segment
+// requests reject player/sabr-unsupported by design: asking a phone
+// browser to watch SABR for 60 seconds there is asking for the
+// impossible, and that rejection is neither a phone-gate failure
+// nor a pass. That item belongs to a shell/host surface that
+// injects sabrUmpRequest (Tauri shell, desktop or mobile, or an
+// explicit host hook), wherever that shell runs. The SABR check is an offline mock (hand-built UMP bytes, a
 // mock manifest parser, the no-hook rejection) and is labeled
 // countsAsLivePlayback: false; it proves the bridge wiring runs in
 // this browser, never that YouTube playback works. The injected host
@@ -4566,26 +4575,48 @@ async function sabrMockCheck() {
   }
 }
 
+// [id, instruction, surface]: surface says where the item can
+// honestly be proven. 'plain-web-phone' items need a playable
+// non-SABR source on the phone (a SABR watch page there only proves
+// the sabr-unsupported rejection); 'shell-or-host-hook' items need
+// an injected sabrUmpRequest and cannot be run on plain web at all.
 const GATE_MANUAL_CHECKLIST = [
   ['manual:tap-play',
-    'Tap play on the watch page: video moves and audio is audible ' +
-    '(autoplay policy and muted state are only proven by the tap).'],
+    'Tap play on a playable non-SABR source (public Shaka stream or ' +
+    'external/direct media): video moves and audio is audible ' +
+    '(autoplay policy and muted state are only proven by the tap). ' +
+    'On plain web a YouTube SABR watch page cannot prove this: ' +
+    'segments reject player/sabr-unsupported with no host hook.',
+    'plain-web-phone'],
   ['manual:seek',
-    'Seek forward and back: position settles, buffering ends, ' +
-    'playback resumes without a stuck spinner.'],
+    'Seek forward and back on that non-SABR source: position ' +
+    'settles, buffering ends, playback resumes without a stuck ' +
+    'spinner.',
+    'plain-web-phone'],
   ['manual:quality-caption',
-    'Switch quality and captions: the picked track actually applies ' +
-    'and captions render on the phone viewport.'],
+    'Switch quality and captions on a source that offers them: the ' +
+    'picked track actually applies and captions render on the ' +
+    'phone viewport.',
+    'plain-web-phone'],
   ['manual:fullscreen-rotate',
     'Fullscreen and rotate: player fills the screen both ways, ' +
-    'controls stay reachable, no clipped or overflowing UI.'],
+    'controls stay reachable, no clipped or overflowing UI.',
+    'plain-web-phone'],
   ['manual:background-foreground',
     'Background the browser/app and return: playback state is sane ' +
-    '(resumed or paused with position kept), no frozen frame.'],
+    '(resumed or paused with position kept), no frozen frame.',
+    'plain-web-phone'],
   ['manual:real-sabr-video',
-    'Watch a real YouTube video through SABR for at least 60 seconds: ' +
-    'note any sabr:attestation-*, sabr:error or player error event; ' +
-    'the offline SABR mock in this report does not prove this.']
+    'Shell/host only, NOT plain-web phone: in a build that injects ' +
+    'sabrUmpRequest (Tauri shell or explicit host hook), watch a ' +
+    'real YouTube video through SABR for at least 60 seconds: note ' +
+    'any sabr:attestation-*, sabr:error or player error event. ' +
+    'Plain web has no UMP hook, so there every segment rejects ' +
+    'player/sabr-unsupported; record that as the expected plain-web ' +
+    'outcome, never as this item passed or failed, and do not ' +
+    'spend the phone run trying. The offline SABR mock in this ' +
+    'report does not prove this item either.',
+    'shell-or-host-hook']
 ]
 
 /**
@@ -5037,13 +5068,14 @@ export async function browserGate(options = {}) {
       mount: externalMountEvidence ?? getExternalMount(),
       playback: externalPlaybackEvidence
     }),
+    surface: 'plain-web-phone',
     instruction: 'Open the external route at phone width and ' +
       'confirm the player renders and plays (video moving, audio, ' +
       'controls, no horizontal overflow); fetch/mount/advancing ' +
       'evidence above does not replace watching it.'
   }))
-  for (const [id, instruction] of GATE_MANUAL_CHECKLIST) {
-    checks.push(gateCheck(id, 'manual', { instruction }))
+  for (const [id, instruction, surface] of GATE_MANUAL_CHECKLIST) {
+    checks.push(gateCheck(id, 'manual', { instruction, surface }))
   }
 
   const summary = {}
@@ -5061,11 +5093,34 @@ export async function browserGate(options = {}) {
       : liveObserved && viewportOk
         ? 'live-playback-observed-manual-pending'
         : 'ready-for-manual-check',
-    note: 'passed is always false here: the manual checklist and a ' +
-      'real SABR watch on the phone decide the gate, not this report',
+    note: 'passed is always false here: the manual checklist ' +
+      'decides the gate, not this report; plain-web-phone items ' +
+      'are provable on a phone browser with a non-SABR source, ' +
+      'while the 60-second real SABR watch needs a shell/host ' +
+      'hook and cannot be run (or failed) on plain web',
     summary,
     manualPending: checks.filter(check => check.status === 'manual')
       .map(check => check.id),
+    surfaces: {
+      plainWebPhone: {
+        manualPending: checks
+          .filter(check => check.status === 'manual' &&
+            check.detail?.surface === 'plain-web-phone')
+          .map(check => check.id),
+        note: 'provable in a phone browser on the plain-web dist, ' +
+          'on a playable non-SABR source'
+      },
+      shellOrHostHook: {
+        manualPending: checks
+          .filter(check => check.status === 'manual' &&
+            check.detail?.surface === 'shell-or-host-hook')
+          .map(check => check.id),
+        note: 'needs an injected sabrUmpRequest (Tauri shell or ' +
+          'explicit host hook); plain web rejects SABR segments ' +
+          'with player/sabr-unsupported, which is the expected ' +
+          'plain-web outcome, not this item passed or failed'
+      }
+    },
     checks
   })
 }

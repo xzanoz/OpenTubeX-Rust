@@ -203,10 +203,10 @@ use crate::data::{
 use crate::screens::external::cards_from_value;
 use crate::screens::external::{
     categories_from_value, channels_from_value, items_from_value, playlists_from_value,
-    twitch_channel_login, twitch_channel_rewards_from_value, twitch_chat_target, ExternalCategory,
+    twitch_channel_login, twitch_channel_rewards_from_value, twitch_live_login, ExternalCategory,
     ExternalCategoryScreen, ExternalChannel, ExternalChannelScreen, ExternalItem,
     ExternalMediaScreen, ExternalPlaylist, ExternalPlaylistScreen, TwitchAccount,
-    TwitchChannelRewards, TwitchChatTarget, TwitchScreen, TwitchSignInPending,
+    TwitchChannelRewards, TwitchScreen, TwitchSignInPending,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::screens::external::{fetch_external_shell_get, shell_fetch_platform};
@@ -2750,25 +2750,165 @@ fn merge_attestation(doc: &Value, produced: &Value) -> Value {
     merged
 }
 
-/// Produced attestation for one video: the cache key is the
-/// video id, the value `None` while the shell call is in flight
-/// or after it failed, `Some` once it answered. The entry is
-/// written before invoking, so re-renders never invoke twice
-/// for the same video, and a reply only lands while its video
-/// is still the cached one, so a late answer for a video the
+/// Attempts allowed for one video visit: the first ask plus
+/// user-pressed retries. Never an automatic loop, so a blocked
+/// or failing producer is not hammered; leaving the video
+/// clears a failure (see `attestation_failure_expired`), so a
+/// later visit starts again from attempt one.
+const ATTESTATION_MAX_ATTEMPTS: u8 = 3;
+
+/// Produced attestation for one video. No `Debug`: `Ready`
+/// holds session material that must never reach a log line.
+/// `Failed` carries only a fixed failure code (see
+/// `attestation_failure_code`), never the shell's error text,
+/// which could one day name a token or URL. `Retry` is the
+/// user pressing the failure notice's retry button; the next
+/// render turns it into the next `Pending` attempt.
+#[derive(Clone, PartialEq)]
+enum AttestationState {
+    Pending { attempts: u8 },
+    Ready(Value),
+    Failed { code: &'static str, attempts: u8 },
+    Retry { attempts: u8 },
+}
+
+/// The cache key is the video id. The entry is written before
+/// invoking, so re-renders never invoke twice for the same
+/// attempt, and a reply only lands while its video and attempt
+/// are still the cached ones, so a late answer for a video the
 /// user left is dropped instead of merging into the next one.
-type AttestationCache = RwSignal<Option<(String, Option<Value>)>>;
+type AttestationCache = RwSignal<Option<(String, AttestationState)>>;
+
+/// The fixed failure code for a shell `attestation_produce`
+/// error. The shell's messages are already fixed text naming
+/// at most a status or a field, but the renderer maps them to
+/// codes instead of echoing them, so nothing the shell or the
+/// Tauri bridge puts in an error (a token, a URL, a status)
+/// can reach the notice or the console through here.
+fn attestation_failure_code(error: &str) -> &'static str {
+    let error = error.to_ascii_lowercase();
+    if error.contains("blocked") {
+        "attestation-blocked"
+    } else if error.contains("timed out") {
+        "attestation-timeout"
+    } else if error.contains("network error") {
+        "attestation-network"
+    } else if error.contains("already in progress") {
+        "attestation-busy"
+    } else if error.contains("invalid video id") || error.contains("invalid locale") {
+        "attestation-invalid-input"
+    } else if error.contains("bgchallenge") {
+        "attestation-unusable"
+    } else if error.contains("exceeds the size limit") {
+        "attestation-too-large"
+    } else if error.contains("protocol error") {
+        "attestation-protocol"
+    } else if error.contains("returned http") {
+        "attestation-http"
+    } else {
+        "attestation-failed"
+    }
+}
+
+/// The state a shell reply lands in. A reply only counts as
+/// `Ready` when merging it actually fills what the document
+/// lacked; an `Ok` reply that still leaves the document
+/// needing attestation is a failure like any other, instead
+/// of a cached answer that blocks every later attempt.
+fn attestation_reply_state(
+    reply: Result<Value, String>,
+    doc: &Value,
+    attempts: u8,
+) -> AttestationState {
+    match reply {
+        Ok(produced) if !attestation_needed(&merge_attestation(doc, &produced)) => {
+            AttestationState::Ready(produced)
+        }
+        Ok(_) => AttestationState::Failed {
+            code: "attestation-unusable",
+            attempts,
+        },
+        Err(error) => AttestationState::Failed {
+            code: attestation_failure_code(&error),
+            attempts,
+        },
+    }
+}
+
+/// The attempt number a render should start for the cached
+/// state of this video, or `None` to start nothing: an answer
+/// is already there, one is in flight, or a failure is showing
+/// its notice and only the user's retry (or a later visit)
+/// asks again.
+fn attestation_start_attempt(cached: Option<&AttestationState>) -> Option<u8> {
+    match cached {
+        None => Some(1),
+        Some(AttestationState::Retry { attempts }) if *attempts < ATTESTATION_MAX_ATTEMPTS => {
+            Some(attempts + 1)
+        }
+        _ => None,
+    }
+}
+
+/// The failure notice for this video: its fixed code and
+/// whether the retry button still has attempts left.
+fn attestation_failure(
+    cached: Option<&(String, AttestationState)>,
+    video_id: &str,
+) -> Option<(&'static str, bool)> {
+    match cached {
+        Some((cached_id, AttestationState::Failed { code, attempts })) if cached_id == video_id => {
+            Some((code, *attempts < ATTESTATION_MAX_ATTEMPTS))
+        }
+        _ => None,
+    }
+}
+
+/// Whether leaving the failed video clears its failure, so
+/// the next visit asks again instead of inheriting a cached
+/// failure forever. Only failures expire: an in-flight ask
+/// still lands, and a ready answer stays cached.
+fn attestation_failure_expired(
+    cached: Option<&(String, AttestationState)>,
+    current_video: Option<&str>,
+) -> bool {
+    matches!(
+        cached,
+        Some((cached_id, AttestationState::Failed { .. }))
+            if current_video != Some(cached_id.as_str())
+    )
+}
+
+/// Records one attestation failure in the console a desktop
+/// session can read: the fixed code only, never the shell's
+/// error text or anything from the reply.
+fn log_attestation_failure(code: &'static str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsValue;
+        if let Some(console) = leptos::web_sys::window()
+            .map(JsValue::from)
+            .and_then(|window| promise::get(&window, "console"))
+        {
+            let message = format!("attestation_produce failed: {code}");
+            let _ = promise::call(&console, "warn", &[JsValue::from_str(&message)]);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = code;
+}
 
 /// The watch document merged with produced attestation, asking
 /// the shell's `attestation_produce` command (videoId, locale)
-/// once per video when a SABR document lacks it. `None` while
-/// the call is in flight, after it failed (no retry, no error
-/// surface: playback continues without a mint, as before), and
-/// on the plain web, where there is no shell to ask and the
-/// caller keeps the document as-is so `sabr_mint_request`
-/// stays an honest `None`. Reading the cache subscribes the
-/// caller, so the answer re-renders the watch page with the
-/// mint request filled in, like the sponsor fetch.
+/// when a SABR document lacks it. `None` while the call is in
+/// flight, after it failed (the failure notice names the fixed
+/// code; retry is the user's press, bounded by
+/// `ATTESTATION_MAX_ATTEMPTS`, or a later visit), and on the
+/// plain web, where there is no shell to ask and the caller
+/// keeps the document as-is so `sabr_mint_request` stays an
+/// honest `None`. Reading the cache subscribes the caller, so
+/// the answer re-renders the watch page with the mint request
+/// filled in, like the sponsor fetch.
 fn attestation_merged_doc(
     cache: AttestationCache,
     doc: &Value,
@@ -2778,29 +2918,123 @@ fn attestation_merged_doc(
     if video_id.trim().is_empty() || !attestation_needed(doc) || !in_tauri_shell() {
         return None;
     }
-    if let Some((cached_id, produced)) = cache.get() {
-        if cached_id == video_id {
-            return produced.map(|produced| merge_attestation(doc, &produced));
-        }
+    let cached = cache.get();
+    let same_video = cached
+        .as_ref()
+        .filter(|(cached_id, _)| cached_id == video_id)
+        .map(|(_, state)| state);
+    if let Some(AttestationState::Ready(produced)) = same_video {
+        return Some(merge_attestation(doc, produced));
     }
-    cache.set(Some((video_id.to_owned(), None)));
+    let attempts = attestation_start_attempt(same_video)?;
+    cache.set(Some((
+        video_id.to_owned(),
+        AttestationState::Pending { attempts },
+    )));
     let video_id = video_id.to_owned();
+    let doc = doc.clone();
     invoke_shell(
         "attestation_produce",
         json!({ "videoId": video_id, "locale": locale }),
         Box::new(move |reply| {
-            if let Ok(produced) = reply {
-                cache.update(|cached| {
-                    if let Some((cached_id, slot)) = cached {
-                        if *cached_id == video_id {
-                            *slot = Some(produced);
-                        }
-                    }
-                });
+            let state = attestation_reply_state(reply, &doc, attempts);
+            if let AttestationState::Failed { code, .. } = state {
+                log_attestation_failure(code);
             }
+            let mut state = Some(state);
+            cache.update(|cached| {
+                if let Some((cached_id, slot)) = cached {
+                    if *cached_id == video_id
+                        && matches!(
+                            slot,
+                            AttestationState::Pending { attempts: pending }
+                                if *pending == attempts
+                        )
+                    {
+                        *slot = state.take().expect("reply state lands once");
+                    }
+                }
+            });
         }),
     );
     None
+}
+
+/// The honest failure surface above the player: what failed,
+/// the fixed code a desktop session can quote, and the bounded
+/// retry while attempts remain. Nothing renders without a
+/// failure for this video, so the plain web (which never asks)
+/// and a successful produce stay silent.
+fn attestation_failure_view(cache: AttestationCache, video_id: &str) -> AnyView {
+    let Some((code, can_retry)) = attestation_failure(cache.get().as_ref(), video_id) else {
+        return ().into_any();
+    };
+    let message = format!(
+        "{} {code}.",
+        crate::i18n::tr(
+            "Player.Attestation Failed",
+            "Playback attestation failed, so no PO-token mint is available \
+             for this video. Failure code:",
+        )
+    );
+    let action = if can_retry {
+        let video_id = video_id.to_owned();
+        view! {
+            <button
+                type="button"
+                class="route-retry"
+                on:click=move |_| {
+                    cache.update(|cached| {
+                        if let Some((cached_id, slot)) = cached {
+                            if *cached_id == video_id {
+                                if let AttestationState::Failed { attempts, .. } = *slot {
+                                    if attempts < ATTESTATION_MAX_ATTEMPTS {
+                                        *slot = AttestationState::Retry { attempts };
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            >
+                <svg
+                    aria-hidden="true"
+                    focusable="false"
+                    width="16"
+                    height="16"
+                    viewBox="0 0 16 16"
+                >
+                    <path
+                        d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.7 1.8v3h-3"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                    />
+                </svg>
+                {crate::i18n::tr("Global.Retry", "Retry")}
+            </button>
+        }
+        .into_any()
+    } else {
+        view! {
+            <p class="route-loading" role="status">
+                {crate::i18n::tr(
+                    "Player.Attestation Retry Later",
+                    "Leave and reopen this video to try again.",
+                )}
+            </p>
+        }
+        .into_any()
+    };
+    view! {
+        <div>
+            <p class="route-error feed-error" role="alert">{message}</p>
+            {action}
+        </div>
+    }
+    .into_any()
 }
 
 /// The PO-token mint request for one watch page, or `None` when
@@ -4941,10 +5175,7 @@ fn external_view(
             // clip names no live login), so the chat, rewards,
             // account, and follow panels mount for it.
             let login = (platform == "twitch")
-                .then(|| match twitch_chat_target(url, true) {
-                    Some(TwitchChatTarget::Live(login)) => Some(login),
-                    _ => None,
-                })
+                .then(|| twitch_live_login(url))
                 .flatten();
             let twitch = twitch_shell_state(data, login.as_deref());
             let item = ExternalItem {
@@ -7810,9 +8041,10 @@ fn render_destination(
                             });
                         let autoplay = autoplay_host_config(&snapshot);
                         // A SABR document without attestation asks
-                        // the shell to produce it (once per video);
-                        // until it lands, and on the plain web,
-                        // the document stands as fetched.
+                        // the shell to produce it (bounded attempts
+                        // per visit); until it lands, after a
+                        // failure, and on the plain web, the
+                        // document stands as fetched.
                         let attestation_doc = attestation_merged_doc(
                             attestation_cache,
                             &page.doc,
@@ -7828,9 +8060,18 @@ fn render_destination(
                         // plain language above the player, whether a
                         // fallback stream plays or none can.
                         let ump_notice = plain_web_ump_notice_view(&info);
+                        // A failed attestation produce says so too,
+                        // with its fixed code and bounded retry,
+                        // instead of failing silently per video.
+                        let attestation_notice = if attestation_needed(&page.doc) {
+                            attestation_failure_view(attestation_cache, &info.video_id)
+                        } else {
+                            ().into_any()
+                        };
                         view! {
                             <div>
                                 {ump_notice}
+                                {attestation_notice}
                                 {watch_shell_with_sabr(
                                     info,
                                     queue,
@@ -8112,6 +8353,21 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     let comments_cache: RouteFetchCache = RwSignal::new(None);
     let sponsor_cache: SponsorCache = RwSignal::new(None);
     let attestation_cache: AttestationCache = RwSignal::new(None);
+    // A failed attestation produce belongs to the visit that
+    // asked: leaving that video clears the failure, so the
+    // next visit asks again instead of inheriting it forever.
+    Effect::new(move |_| {
+        let current_video = match destination.get() {
+            Destination::Route(Route::Watch { id }) => Some(id),
+            _ => None,
+        };
+        if attestation_failure_expired(
+            attestation_cache.get_untracked().as_ref(),
+            current_video.as_deref(),
+        ) {
+            attestation_cache.set(None);
+        }
+    });
     let channel_search_cache: ChannelSearchCache = RwSignal::new(None);
     let invidious_instances = RwSignal::new(InvidiousInstancesState::Idle);
     // Shell-owned Settings state: the last applied theme
@@ -8948,7 +9204,150 @@ mod tests {
         // the mint request stays None without an error.
         let cache: AttestationCache = RwSignal::new(None);
         assert_eq!(attestation_merged_doc(cache, &bare, "v1", "en-US"), None);
-        assert_eq!(cache.get_untracked(), None);
+        assert!(cache.get_untracked().is_none());
+    }
+
+    #[test]
+    fn attestation_failure_codes_retry_and_expiry() {
+        // Every shell message maps to a fixed code; error text
+        // carrying session material or a URL never survives
+        // into the code, whatever else it says.
+        for (error, code) in [
+            (
+                "YouTube blocked the watch page request (HTTP 403)",
+                "attestation-blocked",
+            ),
+            ("attestation request timed out", "attestation-timeout"),
+            (
+                "attestation request failed (network error)",
+                "attestation-network",
+            ),
+            ("attestation fetch already in progress", "attestation-busy"),
+            ("invalid video id", "attestation-invalid-input"),
+            ("invalid locale", "attestation-invalid-input"),
+            (
+                "attestation data has no bgChallenge object",
+                "attestation-unusable",
+            ),
+            (
+                "attestation result exceeds the size limit",
+                "attestation-too-large",
+            ),
+            ("attestation protocol error", "attestation-protocol"),
+            (
+                "YouTube returned HTTP 500 for the watch page",
+                "attestation-http",
+            ),
+            ("attestation fetch failed", "attestation-failed"),
+            (
+                "boom token-secret https://example.invalid/att?x=1",
+                "attestation-failed",
+            ),
+        ] {
+            assert_eq!(attestation_failure_code(error), code, "{error}");
+            assert!(!code.contains("token-secret") && !code.contains("example.invalid"));
+        }
+
+        // A reply is Ready only when merging it fills the gap;
+        // junk and partial replies are failures with the attempt
+        // count kept, so they cannot block later attempts.
+        let bare = json!({
+            "playbackRoute": "sabr",
+            "serverAbrStreamingUrl": "https://example.invalid/sabr",
+        });
+        let ready = attestation_reply_state(
+            Ok(json!({
+                "initialAttestationData": { "R": {} },
+                "ytConfig": {},
+            })),
+            &bare,
+            1,
+        );
+        assert!(matches!(ready, AttestationState::Ready(_)));
+        for reply in [
+            Ok(json!({ "ytConfig": {} })),
+            Ok(json!({ "initialAttestationData": { "R": {} } })),
+            Ok(json!("junk")),
+            Err("blocked token-secret".to_owned()),
+        ] {
+            let expected = if reply.is_err() {
+                "attestation-blocked"
+            } else {
+                "attestation-unusable"
+            };
+            assert!(matches!(
+                attestation_reply_state(reply, &bare, 2),
+                AttestationState::Failed { code, attempts: 2 } if code == expected
+            ));
+        }
+        // The gap decides: attestation already present, a
+        // ytConfig-only reply fills the rest and is Ready.
+        let mut needs_config = bare.clone();
+        needs_config["initialAttestationData"] = json!({ "R": {} });
+        assert!(matches!(
+            attestation_reply_state(Ok(json!({ "ytConfig": {} })), &needs_config, 1),
+            AttestationState::Ready(_)
+        ));
+
+        // Starting is bounded and never automatic after a
+        // failure: only a fresh entry or the user's retry
+        // within the attempt cap starts an ask.
+        assert_eq!(attestation_start_attempt(None), Some(1));
+        assert_eq!(
+            attestation_start_attempt(Some(&AttestationState::Retry { attempts: 2 })),
+            Some(3)
+        );
+        for state in [
+            AttestationState::Retry {
+                attempts: ATTESTATION_MAX_ATTEMPTS,
+            },
+            AttestationState::Pending { attempts: 1 },
+            AttestationState::Ready(json!({})),
+            AttestationState::Failed {
+                code: "attestation-blocked",
+                attempts: 1,
+            },
+        ] {
+            assert_eq!(attestation_start_attempt(Some(&state)), None);
+        }
+
+        // The notice names the code for its own video only,
+        // with retry offered until the cap.
+        let failed = |attempts| {
+            Some((
+                "v1".to_owned(),
+                AttestationState::Failed {
+                    code: "attestation-blocked",
+                    attempts,
+                },
+            ))
+        };
+        assert_eq!(
+            attestation_failure(failed(1).as_ref(), "v1"),
+            Some(("attestation-blocked", true))
+        );
+        assert_eq!(
+            attestation_failure(failed(ATTESTATION_MAX_ATTEMPTS).as_ref(), "v1"),
+            Some(("attestation-blocked", false))
+        );
+        assert_eq!(attestation_failure(failed(1).as_ref(), "v2"), None);
+        assert_eq!(attestation_failure(None, "v1"), None);
+
+        // Leaving the failed video expires the failure so the
+        // next visit retries; staying, an in-flight ask, and a
+        // ready answer never expire.
+        assert!(attestation_failure_expired(failed(1).as_ref(), None));
+        assert!(attestation_failure_expired(failed(1).as_ref(), Some("v2")));
+        assert!(!attestation_failure_expired(failed(1).as_ref(), Some("v1")));
+        for state in [
+            AttestationState::Pending { attempts: 1 },
+            AttestationState::Ready(json!({})),
+            AttestationState::Retry { attempts: 1 },
+        ] {
+            let cached = Some(("v1".to_owned(), state));
+            assert!(!attestation_failure_expired(cached.as_ref(), None));
+        }
+        assert!(!attestation_failure_expired(None, None));
     }
 
     #[test]

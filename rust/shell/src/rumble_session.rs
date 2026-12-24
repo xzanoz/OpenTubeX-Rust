@@ -26,8 +26,10 @@
 //! `https://rumble.com/c/<name>` channel page, a search page) and
 //! receives the Electron shape `{status, text, challenge}`:
 //! `status` unjudged, `text` the page HTML the data layer folds,
-//! `challenge` true only when Cloudflare marked the answer with
-//! `cf-mitigated: challenge`, which is the renderer's cue to ask
+//! `challenge` true when Cloudflare marked the answer with
+//! `cf-mitigated: challenge` or a failed page's head carries its
+//! challenge markers (the net crate's `is_browser_check`, the same
+//! reading its parser refuses), which is the renderer's cue to ask
 //! for the challenge window (`passRumbleChallenge`, not wired
 //! here). A plain-web build has no shell session and keeps its
 //! honest failure.
@@ -52,7 +54,7 @@ use std::time::Duration;
 use opentubex_net::http::{
     self, Request, Response, ResponseWithHeaders, Transport, CONNECT_TIMEOUT, RESOLVE_TIMEOUT,
 };
-use opentubex_net::rumble_text::{SessionTransport, MAX_HTML_BYTES};
+use opentubex_net::rumble_text::{is_browser_check, SessionTransport, MAX_HTML_BYTES};
 use serde_json::Value;
 
 use crate::bilibili_proxy::is_non_public;
@@ -135,6 +137,7 @@ pub fn fetch_rumble_page<T: Transport>(
     session: &SessionTransport<T>,
     url: &str,
     session_cookies: &[String],
+    user_agent: Option<&str>,
 ) -> Result<Value, String> {
     validate_rumble_url(url)?;
     // The webview store's cookies for this page, in `Set-Cookie`
@@ -144,12 +147,16 @@ pub fn fetch_rumble_page<T: Transport>(
     session.import_session_cookies(url, session_cookies);
     let request = Request::get(url)
         .header("Accept", "text/html")
-        // One stable user agent for every hop and fetch: the
-        // Cloudflare cookie is tied to it, so it must not vary
-        // between the request that earns it and the ones that
-        // spend it. Identity encoding keeps the body readable
-        // without a gzip decoder and the length exact for the cap.
-        .header("User-Agent", "OpenTubeX")
+        // The calling webview's own user agent when the command
+        // could read it: the Cloudflare clearance cookie is tied
+        // to the user agent that earned it in the challenge
+        // window (which is built with that same agent), so the
+        // retry must spend it under the same one, as Electron's
+        // one session did. The plain name is only the fallback
+        // for a webview that would not answer. Identity encoding
+        // keeps the body readable without a gzip decoder and the
+        // length exact for the cap.
+        .header("User-Agent", user_agent.unwrap_or("OpenTubeX"))
         .header("Accept-Encoding", "identity")
         .timeout(REQUEST_TIMEOUT);
     let headed = session
@@ -163,7 +170,11 @@ pub fn fetch_rumble_page<T: Transport>(
     if headed.response.body.len() > MAX_HTML_BYTES {
         return Err("Rumble page is too large".to_string());
     }
-    let challenge = headed.header("cf-mitigated") == Some("challenge");
+    let challenge = is_browser_check(
+        headed.response.status,
+        &headed.headers,
+        &headed.response.body,
+    );
     Ok(serde_json::json!({
         "status": headed.response.status,
         "text": headed.response.body,
@@ -425,15 +436,21 @@ mod tests {
             answer(200, "<html>search</html>", &[]),
         ]);
         let session = SessionTransport::new(fake);
-        let page = fetch_rumble_page(&session, "https://rumble.com/c/ExampleChannel", &[]).unwrap();
+        let page =
+            fetch_rumble_page(&session, "https://rumble.com/c/ExampleChannel", &[], None).unwrap();
         assert_eq!(page["status"], 200);
         assert_eq!(page["text"], "<html>channel</html>");
         assert_eq!(page["challenge"], false);
         // The cookie itself never reaches the caller.
         assert!(!page.to_string().contains("s3cr3tvalue"));
 
-        let search =
-            fetch_rumble_page(&session, "https://rumble.com/search/video?q=example", &[]).unwrap();
+        let search = fetch_rumble_page(
+            &session,
+            "https://rumble.com/search/video?q=example",
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(search["text"], "<html>search</html>");
 
         // First hop bare, redirect hop and the later fetch carry
@@ -456,10 +473,10 @@ mod tests {
             answer(404, "<html>missing</html>", &[]),
         ]);
         let session = SessionTransport::new(fake);
-        let challenged = fetch_rumble_page(&session, "https://rumble.com/c/X", &[]).unwrap();
+        let challenged = fetch_rumble_page(&session, "https://rumble.com/c/X", &[], None).unwrap();
         assert_eq!(challenged["status"], 403);
         assert_eq!(challenged["challenge"], true);
-        let missing = fetch_rumble_page(&session, "https://rumble.com/c/Y", &[]).unwrap();
+        let missing = fetch_rumble_page(&session, "https://rumble.com/c/Y", &[], None).unwrap();
         assert_eq!(missing["status"], 404);
         assert_eq!(missing["challenge"], false);
     }
@@ -477,20 +494,97 @@ mod tests {
             &session,
             "https://rumble.com/search/video?q=private+terms",
             &[],
+            None,
         )
         .unwrap_err();
         assert_eq!(failed, "Rumble request failed");
         assert!(!failed.contains("private"));
         assert_eq!(
-            fetch_rumble_page(&session, "https://rumble.com/c/X", &[]).unwrap_err(),
+            fetch_rumble_page(&session, "https://rumble.com/c/X", &[], None).unwrap_err(),
             "Rumble page timed out"
         );
         // A refused URL is refused before anything is sent.
         assert_eq!(
-            fetch_rumble_page(&session, "https://evil.example/c/X", &[]).unwrap_err(),
+            fetch_rumble_page(&session, "https://evil.example/c/X", &[], None).unwrap_err(),
             "Not a Rumble page"
         );
         assert_eq!(session.inner().requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn home_challenge_by_page_head_retries_once_under_the_webview_agent() {
+        // The front page the home plan loads, challenged without
+        // the `cf-mitigated` header: the page head alone must
+        // name it, or the renderer never opens the challenge
+        // window. The retry after that window carries the
+        // webview agent the clearance was earned under, and a
+        // challenge that survives it is named again, so the
+        // renderer stops at its honest error instead of looping.
+        let challenge_page = "<html><head><title>Just a moment...</title></head></html>";
+        let fake = FakeTransport::with(vec![
+            answer(
+                403,
+                challenge_page,
+                &[("content-type", "text/html; charset=utf-8")],
+            ),
+            answer(
+                200,
+                "<html>front page</html>",
+                &[("content-type", "text/html")],
+            ),
+            answer(
+                403,
+                challenge_page,
+                &[("content-type", "text/html; charset=utf-8")],
+            ),
+        ]);
+        let session = SessionTransport::new(fake);
+        let agent = "Mozilla/5.0 (Example) AppleWebKit/605.1.15";
+        let challenged =
+            fetch_rumble_page(&session, "https://rumble.com/", &[], Some(agent)).unwrap();
+        assert_eq!(challenged["status"], 403);
+        assert_eq!(challenged["challenge"], true);
+        let home = fetch_rumble_page(&session, "https://rumble.com/", &[], Some(agent)).unwrap();
+        assert_eq!(home["status"], 200);
+        assert_eq!(home["challenge"], false);
+        let still = fetch_rumble_page(&session, "https://rumble.com/", &[], Some(agent)).unwrap();
+        assert_eq!(still["challenge"], true);
+        // Every hop spent the webview agent, never the fallback.
+        for request in session.inner().requests.lock().unwrap().iter() {
+            assert!(request
+                .headers
+                .iter()
+                .any(|(name, value)| name == "User-Agent" && value == agent));
+        }
+        // A success body carrying the markers is not a challenge:
+        // only a failed page's head is read for them.
+        let fake = FakeTransport::with(vec![answer(
+            200,
+            challenge_page,
+            &[("content-type", "text/html")],
+        )]);
+        let session = SessionTransport::new(fake);
+        let page = fetch_rumble_page(&session, "https://rumble.com/", &[], None).unwrap();
+        assert_eq!(page["challenge"], false);
+    }
+
+    #[test]
+    fn user_agent_answers_are_kept_only_as_plain_headers() {
+        assert_eq!(
+            parse_user_agent("\"Mozilla/5.0 (Example)\"").as_deref(),
+            Some("Mozilla/5.0 (Example)")
+        );
+        for raw in [
+            "undefined",
+            "null",
+            "\"\"",
+            "\"bad\\r\\nInjected: 1\"",
+            "\"caf\\u00e9\"",
+        ] {
+            assert_eq!(parse_user_agent(raw), None, "{raw}");
+        }
+        let long = format!("\"{}\"", "x".repeat(513));
+        assert_eq!(parse_user_agent(&long), None);
     }
 
     #[test]
@@ -511,8 +605,13 @@ mod tests {
             )),
         ]);
         let session = SessionTransport::new(fake);
-        let page =
-            fetch_rumble_page(&session, "https://rumble.com/c/ExampleChannel", &stored).unwrap();
+        let page = fetch_rumble_page(
+            &session,
+            "https://rumble.com/c/ExampleChannel",
+            &stored,
+            None,
+        )
+        .unwrap();
         assert_eq!(page["status"], 200);
         assert!(!page.to_string().contains("clearance-secret"));
         // Sent on the first hop already, and only the Rumble one.
@@ -522,17 +621,44 @@ mod tests {
         );
         // A failure naming the cookie still reaches the caller
         // as plain text without it.
-        let failed = fetch_rumble_page(&session, "https://rumble.com/c/X", &stored).unwrap_err();
+        let failed =
+            fetch_rumble_page(&session, "https://rumble.com/c/X", &stored, None).unwrap_err();
         assert_eq!(failed, "Rumble request failed");
         assert!(!failed.contains("clearance-secret"));
         // Off-allowlist, nothing is sent and the store's cookies
         // are not seeded for a later page either.
         assert_eq!(
-            fetch_rumble_page(&session, "https://evil.example/c/X", &stored).unwrap_err(),
+            fetch_rumble_page(&session, "https://evil.example/c/X", &stored, None).unwrap_err(),
             "Not a Rumble page"
         );
         assert_eq!(session.inner().requests.lock().unwrap().len(), 2);
     }
+}
+
+/// The user agent a webview reports, from the JSON encoding
+/// `eval_with_callback` hands back, kept only when it is a short
+/// printable-ASCII header value: it is sent as a header here and
+/// set on the challenge window, so a value with controls in it
+/// must never travel. `None` is the fallback name in the fetch.
+pub(crate) fn parse_user_agent(raw: &str) -> Option<String> {
+    let agent: String = serde_json::from_str(raw).ok()?;
+    let agent = agent.trim();
+    (!agent.is_empty() && agent.len() <= 512 && agent.bytes().all(|b| (0x20..0x7f).contains(&b)))
+        .then(|| agent.to_owned())
+}
+
+/// Reads `navigator.userAgent` from a shell window, bounded so a
+/// wedged webview degrades to the fallback instead of hanging
+/// the fetch or the challenge window. Blocking; callers run it
+/// off the main thread, as the challenge probe does.
+pub(crate) fn window_user_agent(window: &tauri::WebviewWindow) -> Option<String> {
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    window
+        .eval_with_callback("navigator.userAgent", move |result| {
+            let _ = sender.send(result);
+        })
+        .ok()?;
+    parse_user_agent(&receiver.recv_timeout(Duration::from_secs(2)).ok()?)
 }
 
 // --- Tauri command (registration snippet in the batch report) ---
@@ -578,7 +704,11 @@ pub async fn rumble_fetch(
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        fetch_rumble_page(&session, &url, &session_cookies)
+        // The same agent the challenge window is built with, so
+        // a clearance earned there is spent under the agent
+        // Cloudflare tied it to.
+        let user_agent = window_user_agent(&window);
+        fetch_rumble_page(&session, &url, &session_cookies, user_agent.as_deref())
     })
     .await
     .map_err(|_| "Rumble request failed".to_string())?

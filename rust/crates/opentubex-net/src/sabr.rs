@@ -560,10 +560,74 @@ pub enum SabrContextEvent {
     SendingPolicy(SabrContextSendingPolicy),
 }
 
+/// The live head a `LIVE_METADATA` part reports
+/// (`parseSabrLiveHead` in `sabrProtocol.js`): the newest segment
+/// the server can deliver and the seekable window around it. The
+/// head arrives before the media at the live edge, so a head
+/// request is answered by this alone, with no media segment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SabrLiveHead {
+    /// Newest deliverable segment number (`headSequenceNumber`).
+    pub sequence_number: i64,
+    /// Media start time of that segment (`headTimeMs`).
+    pub time_ms: i64,
+    pub min_seekable_time_ms: f64,
+    pub max_seekable_time_ms: f64,
+}
+
+impl SabrLiveHead {
+    /// Decode one `SabrLiveMetadata` payload (fields 3/4 head
+    /// sequence/time, 12/13 and 14/15 seekable ticks/timescale).
+    /// `None` when it names no usable head: a missing or
+    /// non-positive sequence, a sequence past the safe-integer
+    /// range the source checks, or no head time at all. A seekable
+    /// bound without usable ticks/timescale falls back to the head
+    /// time, as in the source.
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut sequence_number = None;
+        let mut time_ms = None;
+        let mut min_ticks = None;
+        let mut min_timescale = None;
+        let mut max_ticks = None;
+        let mut max_timescale = None;
+        for field in ProtoFields::new(bytes) {
+            let (number, value) = field.ok()?;
+            let ProtoValue::Varint(value) = value else {
+                continue;
+            };
+            match number {
+                3 => sequence_number = Some(value as i64),
+                4 => time_ms = Some(value as i64),
+                12 => min_ticks = Some(value as i64),
+                13 => min_timescale = Some(value as i64),
+                14 => max_ticks = Some(value as i64),
+                15 => max_timescale = Some(value as i64),
+                _ => {}
+            }
+        }
+        let sequence_number =
+            sequence_number.filter(|seq| (1..=9_007_199_254_740_991).contains(seq))?;
+        let time_ms = time_ms?;
+        let ticks_to_ms = |ticks: Option<i64>, timescale: Option<i64>| match (ticks, timescale) {
+            (Some(ticks), Some(timescale)) if timescale > 0 => {
+                ticks as f64 * 1000.0 / timescale as f64
+            }
+            _ => time_ms as f64,
+        };
+        Some(Self {
+            sequence_number,
+            time_ms,
+            min_seekable_time_ms: ticks_to_ms(min_ticks, min_timescale),
+            max_seekable_time_ms: ticks_to_ms(max_ticks, max_timescale),
+        })
+    }
+}
+
 /// Everything one UMP response said. `media` is `None` for the
 /// handshake answers (redirect, policy, context update) the caller
-/// retries after applying them to the session.
-#[derive(Clone, Default, PartialEq, Eq)]
+/// retries after applying them to the session, and for a live-head
+/// answer, where [`live_head`](Self::live_head) is the payload.
+#[derive(Clone, Default, PartialEq)]
 pub struct ParsedResponse {
     pub media: Option<MediaSegment>,
     pub redirect_url: Option<String>,
@@ -577,8 +641,13 @@ pub struct ParsedResponse {
     /// Raw `CUEPOINT_LIST` payloads; ad-break parsing is the
     /// caller's (`parseSabrCuepoints` in the source).
     pub cuepoint_lists: Vec<Vec<u8>>,
-    /// Raw `LIVE_METADATA` payload (`parseSabrLiveHead` upstream).
+    /// Raw `LIVE_METADATA` payload, kept for callers that hand the
+    /// answer back to the bridge.
     pub live_metadata: Option<Vec<u8>>,
+    /// The usable live head that payload named, decoded. A later
+    /// unusable `LIVE_METADATA` part does not erase an earlier
+    /// usable head (the bridge keeps the last usable one too).
+    pub live_head: Option<SabrLiveHead>,
     /// Part types seen that this module does not act on.
     pub other_part_types: Vec<u64>,
 }
@@ -602,6 +671,7 @@ impl fmt::Debug for ParsedResponse {
                 "live_metadata_bytes",
                 &self.live_metadata.as_ref().map(Vec::len),
             )
+            .field("live_head", &self.live_head)
             .field("other_part_types", &self.other_part_types)
             .finish()
     }
@@ -956,7 +1026,13 @@ pub fn fetch_segment(
         });
     }
     let parsed = parse_ump_response(&response.body, wanted)?;
-    if parsed.media.is_none() && parsed.stream_protection_status == Some(3) {
+    // A usable live head is an answer in its own right: status 3
+    // beside it is reported in the response for the caller to mint
+    // a fresh token, not an error that swallows the head.
+    if parsed.media.is_none()
+        && parsed.live_head.is_none()
+        && parsed.stream_protection_status == Some(3)
+    {
         return Err(Error::InvalidPoToken);
     }
     Ok(parsed)
@@ -1137,6 +1213,9 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
             }
             part_id::LIVE_METADATA => {
                 charge_metadata(1, payload.len())?;
+                if let Some(head) = SabrLiveHead::decode(payload) {
+                    parsed.live_head = Some(head);
+                }
                 parsed.live_metadata = Some(payload.to_vec());
             }
             other => {
@@ -1148,7 +1227,12 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
 
     if let Some(selected) = header {
         if !complete {
-            if !media.is_empty() {
+            // The head arrives before the media at the live edge
+            // and the source aborts the response there, so trailing
+            // edge media cut short beside a usable head is not an
+            // error: the head is the answer, the partial media is
+            // dropped. Without a head it stays IncompleteSegment.
+            if !media.is_empty() && parsed.live_head.is_none() {
                 return Err(Error::IncompleteSegment);
             }
         } else {
@@ -2712,6 +2796,55 @@ mod tests {
             ]
         );
         assert_eq!(unsent, vec![6]);
+    }
+
+    #[test]
+    fn live_metadata_head_decodes_without_media() {
+        // The bridge test's liveMetadata fixture: head sequence
+        // 100 at 594000 ms, seekable ticks at timescale 1000.
+        let mut payload = Vec::new();
+        put_varint_field(&mut payload, 3, 100);
+        put_varint_field(&mut payload, 4, 594_000);
+        put_varint_field(&mut payload, 12, 534_000);
+        put_varint_field(&mut payload, 13, 1_000);
+        put_varint_field(&mut payload, 14, 582_000);
+        put_varint_field(&mut payload, 15, 1_000);
+        let body = part(part_id::LIVE_METADATA, &payload);
+
+        // No media segment at all: the head is the answer.
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        assert_eq!(parsed.live_metadata.as_deref(), Some(&payload[..]));
+        assert_eq!(
+            parsed.live_head,
+            Some(SabrLiveHead {
+                sequence_number: 100,
+                time_ms: 594_000,
+                min_seekable_time_ms: 534_000.0,
+                max_seekable_time_ms: 582_000.0,
+            })
+        );
+
+        // A head naming no usable sequence is no head, and a later
+        // junk part does not erase the usable one before it.
+        let mut junk = Vec::new();
+        put_varint_field(&mut junk, 3, 0);
+        put_varint_field(&mut junk, 4, 594_000);
+        let parsed = parse_ump_response(&part(part_id::LIVE_METADATA, &junk), &wanted()).unwrap();
+        assert_eq!(parsed.live_head, None);
+        let mut both = body.clone();
+        both.extend(part(part_id::LIVE_METADATA, &junk));
+        let parsed = parse_ump_response(&both, &wanted()).unwrap();
+        assert_eq!(parsed.live_head.unwrap().sequence_number, 100);
+
+        // Edge media cut short after the head is dropped, not an
+        // IncompleteSegment error swallowing the head.
+        let mut cut = body;
+        cut.extend(media_header(1, &wanted().format_id, 2, false, Some(5)));
+        cut.extend(media_part(part_id::MEDIA, 1, b"aud"));
+        let parsed = parse_ump_response(&cut, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        assert_eq!(parsed.live_head.unwrap().sequence_number, 100);
     }
 
     #[test]

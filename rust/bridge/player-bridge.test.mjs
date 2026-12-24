@@ -3149,6 +3149,34 @@ test('browserGate: no browser/player is blocked, SABR mock is not a pass', async
     assert.equal(byId['sabr-mock'].detail.unsupportedWithoutHook, true)
     assert.ok(report.manualPending.includes('manual:real-sabr-video'))
     assert.ok(report.manualPending.includes('manual:tap-play'))
+    // Surface split (P0-3): the 60-second real SABR watch needs a
+    // shell/host hook and is never a plain-web-phone item, even
+    // with a hook injected here; the player items are plain-web
+    // phone items on a non-SABR source. Neither list is a pass.
+    assert.deepEqual(report.surfaces.shellOrHostHook.manualPending,
+      ['manual:real-sabr-video'])
+    assert.deepEqual(report.surfaces.plainWebPhone.manualPending, [
+      'external-route', 'manual:tap-play', 'manual:seek',
+      'manual:quality-caption', 'manual:fullscreen-rotate',
+      'manual:background-foreground'
+    ])
+    assert.equal(byId['manual:real-sabr-video'].status, 'manual')
+    assert.equal(byId['manual:real-sabr-video'].detail.surface,
+      'shell-or-host-hook')
+    assert.match(byId['manual:real-sabr-video'].detail.instruction,
+      /NOT plain-web phone/)
+    assert.match(byId['manual:real-sabr-video'].detail.instruction,
+      /player\/sabr-unsupported/)
+    assert.equal(byId['manual:tap-play'].detail.surface, 'plain-web-phone')
+    assert.match(byId['manual:tap-play'].detail.instruction, /non-SABR/)
+    assert.equal(byId['external-route'].detail.surface, 'plain-web-phone')
+    assert.match(report.surfaces.shellOrHostHook.note,
+      /not this item passed or failed/)
+    // Every manual item is in exactly one surface list.
+    assert.deepEqual(
+      [...report.surfaces.plainWebPhone.manualPending,
+       ...report.surfaces.shellOrHostHook.manualPending].sort(),
+      [...report.manualPending].sort())
     assert.ok(!JSON.stringify(report).includes('mock-token'))
     // send() routes the gate with no player attached, so a broken
     // attach still reports; invalid options stay coded.
@@ -3252,6 +3280,14 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   assert.equal(byId(live)['media-source'].detail.codecProbes['video/webm; codecs="vp9"'], true)
   assert.equal(byId(live)['viewport'].detail.maxTouchPoints, 5)
   assert.deepEqual(JSON.parse(JSON.stringify(live)), live)
+  // No host hook on this stub (the plain-web phone shape): the SABR
+  // item still sits on the shell surface, not failed on the phone,
+  // and the strongest verdict still leaves passed false.
+  assert.equal(byId(live)['host-sabr-hook'].status, 'warn')
+  assert.deepEqual(live.surfaces.shellOrHostHook.manualPending,
+    ['manual:real-sabr-video'])
+  assert.ok(!live.surfaces.plainWebPhone.manualPending
+    .includes('manual:real-sabr-video'))
 
   // Opt-in probe: summarized true-keys only.
   const probed = await gate({ probeSupport: true })

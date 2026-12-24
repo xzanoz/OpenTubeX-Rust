@@ -26,13 +26,15 @@
 //! for the next challenge window. `rumble_fetch` reads that
 //! same store for the page it is about to load and seeds its
 //! session jar with what it finds, so the clearance reaches
-//! the retry. Honest limit: the fetch still sends its
-//! `OpenTubeX` user agent, not this window's default webview
-//! user agent, which Cloudflare ties the cookie to, so the
-//! retry can still be challenged until those are aligned.
-//! The stored session
-//! proxy is applied like on every other shell window, so the
-//! check runs from the same egress the rest of the app uses.
+//! the retry. The window is also built with the calling
+//! window's own user agent, and `rumble_fetch` sends that same
+//! agent, because Cloudflare ties the clearance to the agent
+//! that earned it; only a webview that will not report its
+//! agent leaves the fetch on its fallback name and the retry
+//! may then stay challenged, which the renderer names instead
+//! of looping. The stored session proxy is applied like on
+//! every other shell window, so the check runs from the same
+//! egress the rest of the app uses.
 //!
 //! Status: Tauri's page-load hook reports no HTTP status, so
 //! `should_close_on_navigate` cannot be fed the way Electron's
@@ -260,6 +262,7 @@ fn build_window(
     parent: &tauri::WebviewWindow,
     inner: Arc<Mutex<Inner>>,
     target: &str,
+    user_agent: Option<&str>,
 ) -> Result<(), String> {
     let url = tauri::Url::parse(target).map_err(|_| "Not a Rumble page".to_string())?;
     // The core's window-open decision is the deny below; keep
@@ -285,6 +288,12 @@ fn build_window(
                     std::thread::spawn(move || poll_probe(window));
                 }
             });
+    // The calling window's agent, the one `rumble_fetch`
+    // spends the clearance under; without it this window's
+    // default agent would earn a cookie the retry cannot use.
+    if let Some(user_agent) = user_agent {
+        builder = builder.user_agent(user_agent);
+    }
     if let Some(proxy) = crate::validated_proxy_url(crate::tray::session_proxy_url(app)) {
         if crate::po_token::proxy_url_supported() {
             builder = builder.proxy_url(proxy);
@@ -331,11 +340,21 @@ async fn pass_challenge(
         action
     };
     if let ChallengeAction::Open(target) = action {
+        // Read the calling window's agent off the main thread
+        // before building, so the window earns its clearance
+        // under the agent the retry fetch sends.
+        let agent_window = parent.clone();
+        let user_agent = tauri::async_runtime::spawn_blocking(move || {
+            crate::rumble_session::window_user_agent(&agent_window)
+        })
+        .await
+        .ok()
+        .flatten();
         let inner = Arc::clone(&state.inner);
         let build_app = app.clone();
         let (built_sender, built_receiver) = std::sync::mpsc::channel();
         if let Err(error) = app.run_on_main_thread(move || {
-            let result = build_window(&build_app, &parent, inner, &target);
+            let result = build_window(&build_app, &parent, inner, &target, user_agent.as_deref());
             let _ = built_sender.send(result);
         }) {
             // Nothing will open; settle everyone instead of

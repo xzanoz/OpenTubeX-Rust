@@ -49,6 +49,8 @@ test('parseArgs --only selects known platforms only', () => {
   );
   assert.throws(() => parseArgs(['--only', 'youtube']), /unknown platform/);
   assert.throws(() => parseArgs(['--only']), /needs a/);
+  // An empty selection must not run zero platforms and exit 0.
+  assert.throws(() => parseArgs(['--only', ',']), /needs a/);
   assert.throws(() => parseArgs(['--nope']), /unknown argument/);
 });
 

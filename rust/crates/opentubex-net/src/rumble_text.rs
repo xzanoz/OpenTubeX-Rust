@@ -1312,8 +1312,11 @@ fn encode_query(value: &str) -> String {
 
 /// Whether a response asks for a browser check: Cloudflare marks its
 /// challenges with a header, and its challenge pages name it in their
-/// head. Only the start of a failed page is read for that.
-fn is_browser_check(status: u16, headers: &[(String, String)], body: &str) -> bool {
+/// head. Only the start of a failed page is read for that. Public for
+/// the shell session, whose `challenge` flag must name the same
+/// answers this module would refuse, or a challenged home page
+/// without the header never opens the challenge window.
+pub fn is_browser_check(status: u16, headers: &[(String, String)], body: &str) -> bool {
     let header = |name: &str| {
         headers
             .iter()

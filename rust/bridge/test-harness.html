@@ -38,12 +38,36 @@
   "Browser gate harness") so this page and the web
   <code>dist/</code> share one origin.
 </p>
+<p>
+  <strong>Two surfaces, do not mix them.</strong> Most items below
+  are <strong>plain-web phone</strong> items: provable in a phone
+  browser on the plain-web dist, the player ones on a playable
+  non-SABR source (public Shaka stream, external/direct media).
+  The 60-second real SABR watch is a
+  <strong>shell/desktop-host</strong> item: plain web ships no UMP
+  hook, so every SABR segment there rejects
+  <code>player/sabr-unsupported</code> by design. That rejection is
+  the expected plain-web outcome, not the SABR item passed or
+  failed, and no phone run should be spent trying to watch SABR
+  for 60 seconds in a plain browser. The gate JSON splits
+  <code>manualPending</code> the same way under
+  <code>surfaces.plainWebPhone</code> and
+  <code>surfaces.shellOrDesktop</code>; <code>passed</code> stays
+  <code>false</code> on both surfaces.
+</p>
 
 <h2>Parent runbook (exact order)</h2>
 <ol>
-  <li>Build and verify the dist, then serve the repository root (not
-    this folder, not <code>file://</code>): see README.md, "Browser
-    gate harness", for the exact commands. Open this harness at
+  <li>Rebuild the dist from the current HEAD first; evidence from a
+    stale dist proves nothing about HEAD. Record
+    <code>git rev-parse --short HEAD</code> with the evidence, then
+    <code>cd rust/crates/opentubex-web &amp;&amp; ./build-dist.sh
+    &amp;&amp; ./build-dist.sh --verify</code> (full rebuild: after
+    HEAD moves, <code>--shaka-only</code> refreshes only the bridge
+    copy and Shaka, not the wasm). Then serve the repository root
+    (not this folder, not <code>file://</code>): see README.md,
+    "Browser gate harness", for the exact commands. Open this
+    harness at
     <code>http://127.0.0.1:8765/rust/bridge/test-harness.html</code>
     and the app at
     <code>http://127.0.0.1:8765/rust/crates/opentubex-web/dist/</code>,
@@ -67,12 +91,15 @@
     also always <code>false</code> and its verdict tops out at
     <code>live-playback-observed-manual-pending</code>; running it
     on this harness page instead proves nothing about the app.</li>
-  <li>Do every <code>manual-pending</code> item in the checklist
-    below by hand (dist-app screenshot, external route,
-    <code>loadExternal</code>, and the six player items), screenshot
-    Home and Watch (and the external route), and record each outcome
-    with the two JSON blocks. Only that recorded human evidence can
-    close the gate; this page never does.</li>
+  <li>Do every plain-web-phone <code>manual-pending</code> item in
+    the checklist below by hand (dist-app screenshot, external
+    route, <code>loadExternal</code>, and the five player items on
+    a non-SABR source), screenshot Home and Watch (and the external
+    route), and record each outcome with the two JSON blocks. The
+    shell/desktop items (60-second real SABR watch, load
+    comparison) are recorded separately from their own surface;
+    they neither block nor pass the phone run. Only that recorded
+    human evidence can close the gate; this page never does.</li>
   <li>Measure load against the old build with the script, never by
     claim: <code>node rust/bridge/gate-measure.mjs --new
     &lt;dist URL&gt; --old &lt;old build URL&gt; --runs 5 --out
@@ -146,41 +173,55 @@
     in that page's console and copy the whole JSON (its
     <code>passed</code> stays <code>false</code> by design):
     <span id="check-browser-gate-console" class="todo">manual-pending</span></li>
-  <li>Manual, human only: tap play on the watch page, video moves
-    and audio is audible:
+  <li>Manual, human only [plain-web phone, non-SABR source]: tap
+    play, video moves and audio is audible (a SABR watch page on
+    plain web only proves the <code>sabr-unsupported</code>
+    rejection, see the shell item below):
     <span id="check-manual:tap-play" class="todo">manual-pending</span></li>
-  <li>Manual, human only: seek forward and back, position settles
+  <li>Manual, human only [plain-web phone, non-SABR source]: seek
+    forward and back, position settles
     and playback resumes without a stuck spinner:
     <span id="check-manual:seek" class="todo">manual-pending</span></li>
-  <li>Manual, human only: switch quality and captions, the picked
+  <li>Manual, human only [plain-web phone, source with tracks]:
+    switch quality and captions, the picked
     track applies and captions render at phone width:
     <span id="check-manual:quality-caption" class="todo">manual-pending</span></li>
-  <li>Manual, human only: fullscreen and rotate both ways, controls
+  <li>Manual, human only [plain-web phone]: fullscreen and rotate
+    both ways, controls
     reachable, nothing clipped or overflowing:
     <span id="check-manual:fullscreen-rotate" class="todo">manual-pending</span></li>
-  <li>Manual, human only: background the browser/app and return,
+  <li>Manual, human only [plain-web phone]: background the
+    browser/app and return,
     playback state sane, no frozen frame:
     <span id="check-manual:background-foreground" class="todo">manual-pending</span></li>
-  <li>Manual, human only: watch a real YouTube video through SABR
-    for at least 60 seconds, noting any
-    <code>sabr:attestation-*</code>, <code>sabr:error</code>, or
-    player error event; the SABR mock above does not prove this:
-    <span id="check-manual:real-sabr-video" class="todo">manual-pending</span></li>
+  <li>Manual, human only [shell/desktop host, NOT plain-web
+    phone]: in a build that injects
+    <code>sabrUmpRequest</code> (Tauri shell or explicit host
+    hook), watch a real YouTube video through SABR for at least 60
+    seconds, noting any <code>sabr:attestation-*</code>,
+    <code>sabr:error</code>, or player error event; the SABR mock
+    above does not prove this. On plain web there is no UMP hook,
+    so segments reject <code>player/sabr-unsupported</code>:
+    record that as the expected plain-web outcome, never as this
+    item passed or failed:
+    <span id="check-manual:real-sabr-video" class="todo">manual-pending (shell/desktop)</span></li>
   <li>Manual, human only: screenshot the dist app Home at phone
     width, layout and tap targets readable, nothing overflowing:
     <span id="check-screenshot-home" class="todo">manual-pending</span></li>
   <li>Manual, human only: screenshot the dist app Watch page at
     phone width while a video is loaded, controls reachable:
     <span id="check-screenshot-watch" class="todo">manual-pending</span></li>
-  <li>Manual, human only: load comparison against the old build,
+  <li>Manual, human only [desktop script, not the phone]: load
+    comparison against the old build,
     measured with <code>gate-measure.mjs</code> (see runbook), JSON
     kept with the evidence; a claim without the script output does
     not count:
     <span id="check-load-comparison" class="todo">manual-pending</span></li>
-  <li>Not covered by this gate at all: real YouTube/SABR playback,
-    PO-token minting in the app, Tauri webview, Android/iOS. Proxy
-    settings and proxied playback are likewise not part of this
-    browser gate: no pass here says anything about a proxy.</li>
+  <li>Not covered by the plain-web phone surface at all: real
+    YouTube/SABR playback (shell item above), PO-token minting in
+    the app, Tauri webview, Android/iOS. Proxy settings and proxied
+    playback are likewise not part of this browser gate: no pass
+    here says anything about a proxy.</li>
 </ul>
 
 <h2>Run the automated gate</h2>
@@ -204,7 +245,7 @@
 </p>
 <button id="run-all" type="button">Run automated gate checks</button>
 <p id="run-all-verdict" aria-live="polite">Not run yet.</p>
-<pre id="gate-json">{"schemaVersion":1,"passed":false,"verdict":"manual-pending","manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","manual:real-sabr-video","screenshot-home","screenshot-watch","load-comparison"],"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"manual-pending"},"external-route":{"status":"manual-pending"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"},"manual-dist-app":{"status":"manual-pending"},"browser-gate-console":{"status":"manual-pending"},"manual:tap-play":{"status":"manual-pending"},"manual:seek":{"status":"manual-pending"},"manual:quality-caption":{"status":"manual-pending"},"manual:fullscreen-rotate":{"status":"manual-pending"},"manual:background-foreground":{"status":"manual-pending"},"manual:real-sabr-video":{"status":"manual-pending"},"screenshot-home":{"status":"manual-pending"},"screenshot-watch":{"status":"manual-pending"},"load-comparison":{"status":"manual-pending"}},"player":null,"sabr":null}</pre>
+<pre id="gate-json">{"schemaVersion":1,"passed":false,"verdict":"manual-pending","manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","manual:real-sabr-video","screenshot-home","screenshot-watch","load-comparison"],"surfaces":{"plainWebPhone":{"manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","screenshot-home","screenshot-watch"],"note":"provable in a phone browser on the plain-web dist, player items on a playable non-SABR source"},"shellOrDesktop":{"manualPending":["manual:real-sabr-video","load-comparison"],"note":"real SABR watch needs an injected sabrUmpRequest (shell/host); plain web rejects SABR segments with player/sabr-unsupported, the expected outcome there, not that item passed or failed; load comparison is a desktop script"}},"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"manual-pending"},"external-route":{"status":"manual-pending"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"},"manual-dist-app":{"status":"manual-pending"},"browser-gate-console":{"status":"manual-pending"},"manual:tap-play":{"status":"manual-pending"},"manual:seek":{"status":"manual-pending"},"manual:quality-caption":{"status":"manual-pending"},"manual:fullscreen-rotate":{"status":"manual-pending"},"manual:background-foreground":{"status":"manual-pending"},"manual:real-sabr-video":{"status":"manual-pending"},"screenshot-home":{"status":"manual-pending"},"screenshot-watch":{"status":"manual-pending"},"load-comparison":{"status":"manual-pending"}},"player":null,"sabr":null}</pre>
 
 <h2>Environment</h2>
 <pre id="env">reading...</pre>
@@ -387,6 +428,12 @@ log(`bridge module loaded: createExtractor is ${typeof createExtractor}, ` +
 // always false here (publishGate forces it back even if the console
 // mutated it); only human evidence recorded by the parent outside
 // this page can close the gate.
+// Surface split: everything manual is plain-web-phone provable
+// except the 60-second real SABR watch (needs a shell/host UMP
+// hook; plain web rejects SABR segments by design) and the load
+// comparison (a desktop Node script, not a phone measurement).
+const SHELL_OR_DESKTOP_IDS = ['manual:real-sabr-video',
+  'load-comparison']
 const MANUAL_IDS = ['load-external', 'external-route',
   'manual-dist-app', 'browser-gate-console', 'manual:tap-play',
   'manual:seek', 'manual:quality-caption',
@@ -425,6 +472,22 @@ function publishGate () {
     }
   }
   gate.manualPending = [...MANUAL_IDS]
+  gate.surfaces = {
+    plainWebPhone: {
+      manualPending: MANUAL_IDS.filter(
+        id => !SHELL_OR_DESKTOP_IDS.includes(id)),
+      note: 'provable in a phone browser on the plain-web dist, ' +
+        'player items on a playable non-SABR source'
+    },
+    shellOrDesktop: {
+      manualPending: [...SHELL_OR_DESKTOP_IDS],
+      note: 'real SABR watch needs an injected sabrUmpRequest ' +
+        '(shell/host); plain web rejects SABR segments with ' +
+        'player/sabr-unsupported, the expected outcome there, ' +
+        'not that item passed or failed; load comparison is a ' +
+        'desktop script'
+    }
+  }
   const automated = CHECK_IDS.filter(id => !MANUAL_IDS.includes(id))
   gate.verdict = CHECK_IDS.some(id => gate.checks[id].status === 'fail')
     ? 'blocked-manual-pending'

@@ -4336,7 +4336,14 @@ pub fn sabr_tick_commands(
 /// interval ticks it (see [`sabr_tick_commands`]) and dispatches
 /// the mint/re-mint/reload commands it decides; `sabr_mint_request`
 /// carries the watch data a mint needs, and without one mint
-/// decisions stay stored while reloads still go out.
+/// decisions stay stored while reloads still go out. On mount the
+/// shell is asked once (`po_token_status`) whether minting exists
+/// on this platform: Android/iOS answer `supported: false` with
+/// the `play-without-po-token` fallback, which is shown beside
+/// the player status and stops every mint dispatch for this
+/// watch instead of retrying a mint that can never run or
+/// inventing a token. An unknown answer (plain web, rejected
+/// invoke) changes nothing.
 #[component]
 pub fn WatchShell(
     info: WatchInfo,
@@ -4360,6 +4367,10 @@ pub fn WatchShell(
     initial_player.autoplay_next = autoplay_next;
     initial_player.autoplay_interval_secs = autoplay_interval_secs;
     let player = RwSignal::new(initial_player);
+    // The shell's `po_token_status` answer for this watch,
+    // asked once on mount; `None` until it lands, and on the
+    // plain web where there is no shell to ask.
+    let po_token_status = RwSignal::new(None::<crate::player::PoTokenStatus>);
     let show_original_title = RwSignal::new(false);
     let current_id = info.video_id.clone();
     let queue_rows = StoredValue::new(queue.clone());
@@ -4385,6 +4396,19 @@ pub fn WatchShell(
             }
             #[cfg(target_arch = "wasm32")]
             if let BridgeCommand::MintPoToken { request } = command {
+                // The shell already said minting does not exist
+                // here (Android/iOS): play without a PO token,
+                // never generate, never fabricate one. The
+                // session drops its mint state so the tick does
+                // not ask again.
+                if po_token_status
+                    .get_untracked()
+                    .as_ref()
+                    .is_some_and(|status| status.play_without_po_token())
+                {
+                    player.update(|player| player.sabr_po_token_unsupported());
+                    continue;
+                }
                 // PO mint returns a token, so it cannot ride the
                 // fire-and-forget bridge dispatch: shell invoke in
                 // Tauri, bridge hook on plain web.
@@ -4431,6 +4455,21 @@ pub fn WatchShell(
             player.update(|player| commands = player.apply_event(event));
             dispatch.run(commands);
         });
+        // Ask once, before any generate: on Android/iOS the
+        // unsupported answer lands here, cancels any mint state
+        // already stored, and gates later mint dispatches (see
+        // `dispatch`); the fallback notice renders from the
+        // same signal.
+        #[cfg(target_arch = "wasm32")]
+        crate::player::bridge::po_token_status(Box::new(move |status| {
+            if status
+                .as_ref()
+                .is_some_and(|status| status.play_without_po_token())
+            {
+                player.update(|player| player.sabr_po_token_unsupported());
+            }
+            po_token_status.set(status);
+        }));
         dispatch.run(initial_commands.clone());
     });
 
@@ -4625,6 +4664,23 @@ pub fn WatchShell(
                         </span>
                         <span class="player-status" role="status">{status}</span>
                         <SabrStatusIndicator session=state.sabr_session.clone() />
+                        {po_token_status.get()
+                            .filter(|status| status.play_without_po_token())
+                            .map(|status| {
+                                view! {
+                                    <span
+                                        class="po-token-status"
+                                        role="status"
+                                        data-po-token-fallback="play-without-po-token"
+                                        title=status.message.clone()
+                                    >
+                                        {tr(
+                                            "Player.Playing without a PO token",
+                                            "Playing without a PO token",
+                                        )}
+                                    </span>
+                                }
+                            })}
                         {prompt.map(|category| {
                             view! {
                                 <button

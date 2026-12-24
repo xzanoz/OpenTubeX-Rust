@@ -3954,6 +3954,14 @@ impl ExternalItem {
             }
             _ => None,
         };
+        // As in the screens model: `liveNow` is the video
+        // row's spelling, and a Twitch channel-page or
+        // embed-channel address is the live stream itself
+        // even when the document carries no flag.
+        let is_live = external_flag(doc, "isLive")
+            || external_flag(doc, "liveNow")
+            || (platform == "twitch"
+                && crate::screens::external::twitch_live_login(&url).is_some());
         Some(Self {
             platform,
             id,
@@ -3966,7 +3974,7 @@ impl ExternalItem {
             published_ms,
             duration_seconds: external_count(doc, "duration"),
             view_count: external_count(doc, "viewCount"),
-            is_live: external_flag(doc, "isLive"),
+            is_live,
             is_upcoming: external_flag(doc, "isUpcoming"),
             is_audio: external_flag(doc, "isAudio"),
             is_new: external_flag(doc, "isNew"),
@@ -11968,6 +11976,58 @@ mod tests {
         assert_eq!(document["items"][0]["isLive"], true);
         assert_eq!(document["categories"][0]["id"], "chess");
         assert!(external_document(&target, &[json!({"data": {"streams": null}})], 0).is_err());
+
+        // Twitch channel route while live, signed out: the
+        // stream leads, its archive recording is not listed
+        // beside it, and the parsed item/card stay live even
+        // though only the stream carries the flag.
+        let target = parse_external_target("/external-channel?platform=twitch&id=chan").unwrap();
+        let document = external_document(
+            &target,
+            &[json!({"data": {"user": {
+                "id": "9", "login": "chan", "displayName": "Chan",
+                "stream": {"id": "s1", "title": "Live now", "viewersCount": 5,
+                           "previewImageURL": "https://img.example/x.jpg",
+                           "game": {"displayName": "Chess", "slug": "chess"},
+                           "archiveVideo": {"id": "42"}},
+                "videos": {"edges": [
+                    {"node": {"id": "42", "title": "Live now", "lengthSeconds": 60}},
+                    {"node": {"id": "41", "title": "Earlier", "lengthSeconds": 60}}
+                ]}
+            }}})],
+            0,
+        )
+        .unwrap();
+        assert_eq!(document["items"][0]["isLive"], true);
+        assert_eq!(document["items"][0]["url"], "https://www.twitch.tv/chan");
+        assert_eq!(document["items"].as_array().unwrap().len(), 2);
+        assert_eq!(document["items"][1]["id"], "41");
+        let cards = external_cards_from_document(&document);
+        assert!(cards[0].is_live);
+        assert!(!cards[1].is_live);
+        // The same item without its flag (a round-tripped row)
+        // still parses live from its channel-page address.
+        let mut bare = document["items"][0].clone();
+        bare.as_object_mut().unwrap().remove("isLive");
+        assert!(ExternalItem::from_value(&bare).unwrap().is_live);
+
+        // Twitch category live tab: stream items are live,
+        // their VOD tab counterparts are not.
+        let target = parse_external_target("/external-category?platform=twitch&id=chess").unwrap();
+        let document = external_document(
+            &target,
+            &[json!({"data": {"game": {
+                "slug": "chess", "displayName": "Chess", "viewersCount": 7,
+                "streams": {"edges": [{"node": {
+                    "id": "s1", "title": "Live now", "viewersCount": 5,
+                    "broadcaster": {"id": "9", "login": "chan", "displayName": "Chan"}
+                }}]}
+            }}})],
+            0,
+        )
+        .unwrap();
+        assert_eq!(document["items"][0]["isLive"], true);
+        assert!(external_cards_from_document(&document)[0].is_live);
 
         // Dailymotion playlist and PeerTube channel plans.
         let target =

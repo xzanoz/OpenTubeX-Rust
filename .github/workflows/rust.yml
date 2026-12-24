@@ -256,7 +256,10 @@ jobs:
     # Only the macOS leg queues: it shares one FIFO group with
     # the ios job (same ref), queue: max so a waiting leg is
     # pending in the open instead of cancelled and replaced by
-    # the next push. Linux and Windows legs get a per-run group
+    # the next push or manual run. A superseded pull-request
+    # run is still cancelled whole by the workflow concurrency
+    # above, by design; that cancelled run is not a pass.
+    # Linux and Windows legs get a per-run group
     # and never wait. Within one run the macOS leg and ios now
     # run one after the other; that is the honest price of a
     # queue that cannot silently drop either of them, and the
@@ -522,10 +525,12 @@ jobs:
     # Job timeout bounds execution only, not queue time (the
     # concurrency group above handles that); the per-step
     # timeouts below fail a hung step early instead of holding
-    # the runner for the whole job budget. It stays above the
-    # step-timeout sum (70) for the same cache reason as the
-    # shell job: a cold run killed by the job timeout never
-    # saves its cache. Caches keep the common case far under
+    # the runner for the whole job budget. Their caps sum past
+    # this total, which only matters for a run already failing
+    # step by step; a successful cold-cache run stays well
+    # under it, so its cache post steps still save (a run
+    # killed by the job timeout never saves its cache).
+    # Caches keep the common case far under
     # these numbers: cargo registry and shell target keyed on
     # the shell lockfile, Gradle caches keyed on the committed
     # gen/android Gradle files plus the shell lockfile.
@@ -643,6 +648,7 @@ jobs:
       # template drift after a Tauri upgrade then fails here
       # instead of being silently regenerated away.
       - name: Build debug APK and AAB from committed Android project
+        id: build-android
         working-directory: rust/shell
         timeout-minutes: 30
         run: |
@@ -662,9 +668,13 @@ jobs:
       # rewrites the generated manifest (the committed
       # AndroidManifest.xml has no scheme), so check the
       # merged manifest inside the APK with aapt2, plus the
-      # package/SDK from badging. Every APK/AAB the upload
-      # glob below can pick up is checked, not just the first
-      # find hit, and the native library is the shell's own
+      # package/SDK from badging. The scheme, VIEW action and
+      # BROWSABLE category must sit in one intent-filter, not
+      # merely somewhere in the manifest each. Every APK/AAB
+      # the upload glob below can pick up is checked, not just
+      # the first find hit; zip entries must match exactly and
+      # be non-empty, so a stray .so.bak or a zero-byte library
+      # cannot pass. The native library is the shell's own
       # cdylib (lib name opentubex_shell_lib in
       # rust/shell/Cargo.toml), not any .so a dependency
       # happened to ship. The AAB manifest is protobuf, which
@@ -688,9 +698,13 @@ jobs:
           for apk in "${apks[@]}"; do
             test -s "$apk"
             listing="$(unzip -l "$apk")"
-            grep -F 'lib/arm64-v8a/libopentubex_shell_lib.so' \
-              <<<"$listing" >/dev/null
-            grep -Eq 'classes[0-9]*\.dex' <<<"$listing"
+            # unzip -l columns: length date time name. Exact
+            # entry name in $4 with a non-zero length in $1.
+            awk '$4 == "lib/arm64-v8a/libopentubex_shell_lib.so" && $1 > 0 { found = 1 }
+              END { exit !found }' \
+              <<<"$listing"
+            awk '$4 ~ /^classes[0-9]*\.dex$/ && $1 > 0 { found = 1 }
+              END { exit !found }' <<<"$listing"
             badging="$("$aapt2" dump badging "$apk")"
             awk 'NR <= 5' <<<"$badging"
             grep -F "package: name='org.opentubex.app.dev'" \
@@ -699,12 +713,39 @@ jobs:
             grep -Eq '^application-debuggable$' <<<"$badging"
             manifest="$("$aapt2" dump xmltree "$apk" \
               --file AndroidManifest.xml)"
-            grep -Eq 'android:scheme\([^)]*\)="opentubex"' \
-              <<<"$manifest"
-            grep -F '"android.intent.action.VIEW"' \
-              <<<"$manifest" >/dev/null
-            grep -F '"android.intent.category.BROWSABLE"' \
-              <<<"$manifest" >/dev/null
+            # One intent-filter must carry all three; separate
+            # greps would pass if they were scattered across
+            # different filters. xmltree indents by nesting, so
+            # a filter block ends at the next element at its
+            # own indent or shallower.
+            MANIFEST="$manifest" python3 - <<'PY'
+          import os, re, sys
+          blocks, current, indent = [], None, 0
+          for line in os.environ["MANIFEST"].splitlines():
+              stripped = line.strip()
+              depth = len(line) - len(line.lstrip())
+              if stripped.startswith("E: intent-filter"):
+                  if current is not None:
+                      blocks.append(current)
+                  current, indent = [], depth
+              elif current is not None and depth <= indent \
+                      and stripped.startswith("E:"):
+                  blocks.append(current)
+                  current = None
+              if current is not None:
+                  current.append(stripped)
+          if current is not None:
+              blocks.append(current)
+          def carries(block):
+              text = "\n".join(block)
+              return ('"android.intent.action.VIEW"' in text
+                      and '"android.intent.category.BROWSABLE"' in text
+                      and re.search(r'android:scheme\([^)]*\)="opentubex"',
+                                    text))
+          if not any(carries(b) for b in blocks):
+              sys.exit("no single intent-filter carries VIEW, "
+                       "BROWSABLE and android:scheme opentubex")
+          PY
             ls -lh "$apk"
           done
           aabs=()
@@ -714,15 +755,29 @@ jobs:
           for aab in "${aabs[@]}"; do
             test -s "$aab"
             listing="$(unzip -l "$aab")"
-            grep -F 'base/lib/arm64-v8a/libopentubex_shell_lib.so' \
-              <<<"$listing" >/dev/null
-            grep -Eq 'base/dex/classes[0-9]*\.dex' <<<"$listing"
-            grep -F 'base/manifest/AndroidManifest.xml' \
-              <<<"$listing" >/dev/null
+            awk '$4 == "base/lib/arm64-v8a/libopentubex_shell_lib.so" && $1 > 0 { found = 1 }
+              END { exit !found }' \
+              <<<"$listing"
+            awk '$4 ~ /^base\/dex\/classes[0-9]*\.dex$/ && $1 > 0 { found = 1 }
+              END { exit !found }' <<<"$listing"
+            awk '$4 == "base/manifest/AndroidManifest.xml" && $1 > 0 { found = 1 }
+              END { exit !found }' \
+              <<<"$listing"
             ls -lh "$aab"
           done
+      # Evidence even when the verify step above failed, like
+      # the iOS uploads below, so a red Android job still
+      # leaves the APK/AAB it produced to inspect instead of
+      # only a log. error, not warn: the summary names this
+      # artifact, so a green run must prove it was uploaded.
+      # On an already-red run with no output this can add a
+      # second failure; the summary records each step outcome
+      # separately, and upload success never turns a failed
+      # build or verify green.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload-android
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         with:
           name: opentubex-shell-android-debug
           path: |
@@ -735,13 +790,14 @@ jobs:
       - name: Summarize Android coverage honestly
         if: always()
         env:
+          BUILD_OUTCOME: ${{ steps.build-android.outcome }}
           VERIFY_OUTCOME: ${{ steps.verify-android.outcome }}
           UPLOAD_OUTCOME: ${{ steps.upload-android.outcome }}
         run: |
           {
             echo "## Android (Tauri)"
-            echo "Artifact verify step outcome: $VERIFY_OUTCOME; upload step outcome: $UPLOAD_OUTCOME. Only success for both proves the artifacts below exist as described; failure, skipped, or cancelled proves nothing about them."
-            echo "Hard gate when those pass: cargo clippy for aarch64-linux-android plus debug APK and AAB builds (aarch64, Gradle debug key) from the committed gen/android project. In every built debug APK: package id org.opentubex.app.dev, minSdk 26, debuggable flag, arm64 libopentubex_shell_lib.so, and a VIEW/BROWSABLE intent-filter with android:scheme opentubex. In every built debug AAB: arm64 shell library, dex, and base manifest presence only; its protobuf manifest is not re-asserted for package or scheme."
+            echo "Build step outcome: $BUILD_OUTCOME; artifact verify step outcome: $VERIFY_OUTCOME; upload step outcome: $UPLOAD_OUTCOME. Only success for all three proves the artifacts below exist as described; failure, skipped, or cancelled proves nothing about them, even if an upload of partial output succeeded."
+            echo "Hard gate when those pass: cargo clippy for aarch64-linux-android plus debug APK and AAB builds (aarch64, Gradle debug key) from the committed gen/android project, uploaded as opentubex-shell-android-debug (retention 7 days). In every built debug APK: package id org.opentubex.app.dev, minSdk 26, debuggable flag, non-empty arm64 libopentubex_shell_lib.so and dex entries, and one VIEW/BROWSABLE intent-filter with android:scheme opentubex. In every built debug AAB: non-empty arm64 shell library, dex, and base manifest entries only; its protobuf manifest is not re-asserted for package or scheme."
             echo "Not covered: install, launch, or deep-link tap-through on an emulator or device, other ABIs, release build (minify/R8) or signed release APK/AAB (the debug AAB is not Play-uploadable), Play upload."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -756,7 +812,9 @@ jobs:
     runs-on: macos-latest
     # Same FIFO group as the shell macOS leg: one macOS job per
     # ref at a time, waiting jobs pending in the open with
-    # queue: max instead of cancelled by the next push.
+    # queue: max instead of cancelled by the next push or
+    # manual run. This job does not run on pull requests, so
+    # the workflow-level PR cancellation cannot drop it.
     concurrency:
       group: ${{ format('opentubex-macos-{0}', github.ref) }}
       queue: max
@@ -856,6 +914,7 @@ jobs:
       # simulator build is unsigned (--no-sign), so no team,
       # certificate or provisioning profile is required.
       - name: Build iOS simulator app
+        id: build-ios
         working-directory: rust/shell
         timeout-minutes: 25
         run: |
@@ -869,8 +928,11 @@ jobs:
       # executable or carrying the wrong identifier/scheme must
       # fail here instead of passing on a source grep. Every
       # .app the upload glob below can pick up is checked, not
-      # just the first find hit; the scheme must be an exact
-      # CFBundleURLSchemes entry, and DTPlatformName must say
+      # just the first find hit. The plist is parsed, not
+      # grepped, so the scheme must be an exact
+      # CFBundleURLSchemes entry (a CFBundleURLName that merely
+      # reads opentubex cannot pass), the executable name must
+      # stay inside the bundle, and DTPlatformName must say
       # iphonesimulator, so a device bundle (also arm64) cannot
       # pass as the simulator build this job claims.
       - name: Verify built iOS simulator app contents
@@ -884,18 +946,32 @@ jobs:
             < <(find rust/shell/gen/apple/build -name '*.app' \
               -type d -print0 | sort -z)
           test "${#apps[@]}" -ge 1
-          pb=/usr/libexec/PlistBuddy
           for app in "${apps[@]}"; do
             plist="$app/Info.plist"
             test -f "$plist"
-            test "$("$pb" -c 'Print :CFBundleIdentifier' "$plist")" \
-              = "org.opentubex.app"
-            test "$("$pb" -c 'Print :DTPlatformName' "$plist")" \
-              = "iphonesimulator"
-            url_types="$("$pb" -c 'Print :CFBundleURLTypes' "$plist")"
-            grep -Eq '^[[:space:]]*opentubex$' <<<"$url_types"
-            exe="$("$pb" -c 'Print :CFBundleExecutable' "$plist")"
-            test -n "$exe" && test -s "$app/$exe" && test -x "$app/$exe"
+            # plistlib reads binary and XML plists alike; it
+            # prints the executable name for the checks below
+            # and exits non-zero on any wrong value.
+            exe="$(PLIST="$plist" python3 - <<'PY'
+          import os, plistlib, sys
+          with open(os.environ["PLIST"], "rb") as f:
+              info = plistlib.load(f)
+          if info.get("CFBundleIdentifier") != "org.opentubex.app":
+              sys.exit("CFBundleIdentifier is not org.opentubex.app")
+          if info.get("DTPlatformName") != "iphonesimulator":
+              sys.exit("DTPlatformName is not iphonesimulator")
+          schemes = [s for t in info.get("CFBundleURLTypes", [])
+                     if isinstance(t, dict)
+                     for s in t.get("CFBundleURLSchemes", [])]
+          if "opentubex" not in schemes:
+              sys.exit("no exact opentubex CFBundleURLSchemes entry")
+          exe = info.get("CFBundleExecutable", "")
+          if not exe or "/" in exe:
+              sys.exit("CFBundleExecutable is empty or escapes the bundle")
+          print(exe)
+          PY
+            )"
+            test -s "$app/$exe" && test -x "$app/$exe"
             exe_type="$(file "$app/$exe")"
             echo "$exe_type"
             grep -Eq 'Mach-O.*arm64' <<<"$exe_type"
@@ -921,16 +997,49 @@ jobs:
       # gen/apple is not in the repo yet (only gen/android is),
       # so the project ios init generates here is discarded
       # with the runner and every run regenerates it blind.
-      # Upload it, build output excluded, so it can be reviewed
-      # and committed like gen/android; once committed, this
-      # same artifact is the record of what CI actually built.
-      # Hidden files included for its .gitignore. The /** form
-      # is what the build/ exclusion negates; a bare directory
-      # pattern would upload the directory as one unit. error,
-      # not warn, for the same reason as the .app upload: the
-      # summary names this artifact, so green must prove it
-      # exists. This is a generated project, not a device
-      # build or run.
+      # Upload it so it can be reviewed and committed like
+      # gen/android; once committed, this same artifact is the
+      # record of what CI actually built (including any
+      # build-script rewrite of its Info.plist/entitlements).
+      # Regenerated byproducts stay out, so the artifact is
+      # commit-ready and small enough to actually review:
+      # build/ and DerivedData/ (Xcode output), Pods/ (pod
+      # install output; Podfile/Podfile.lock stay in), .build/
+      # (SwiftPM), .tauri/ (CLI-generated, ignored in
+      # gen/android too) and xcuserdata/ (runner-local Xcode
+      # state). A negation that matches nothing is harmless
+      # if the template produced none of these. Hidden files
+      # included for its .gitignore. The /** form is what the
+      # exclusions negate; a bare directory pattern would
+      # upload the directory as one unit. error, not warn, for
+      # the same reason as the .app upload: the summary names
+      # this artifact, so green must prove it exists. This is
+      # a generated project, not a device build or run.
+      # The listing step before the upload records exactly
+      # what the artifact holds in the log, which outlives the
+      # artifact retention; it is not a gate (a partial find
+      # still lists what it found), the upload's
+      # if-no-files-found stays the gate.
+      - name: List gen/apple files the artifact will hold
+        if: ${{ !cancelled() }}
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          if [ -d rust/shell/gen/apple ]; then
+            list="$(mktemp)"
+            find rust/shell/gen/apple \
+              \( -path 'rust/shell/gen/apple/build' \
+                 -o -path 'rust/shell/gen/apple/Pods' \
+                 -o -path 'rust/shell/gen/apple/DerivedData' \
+                 -o -path 'rust/shell/gen/apple/.build' \
+                 -o -path 'rust/shell/gen/apple/.tauri' \
+                 -o -name xcuserdata \) -prune \
+              -o \( -type f -o -type l \) -print | sort > "$list" || true
+            echo "gen/apple artifact files (byproducts excluded): $(wc -l < "$list")"
+            cat "$list"
+          else
+            echo "gen/apple was not generated (an earlier step failed); the upload below will fail with no files"
+          fi
       - name: Upload gen/apple project for review and committing
         id: upload-gen-apple
         if: ${{ !cancelled() }}
@@ -941,12 +1050,18 @@ jobs:
           path: |
             rust/shell/gen/apple/**
             !rust/shell/gen/apple/build/**
+            !rust/shell/gen/apple/Pods/**
+            !rust/shell/gen/apple/DerivedData/**
+            !rust/shell/gen/apple/.build/**
+            !rust/shell/gen/apple/.tauri/**
+            !rust/shell/gen/apple/**/xcuserdata/**
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
       - name: Summarize iOS coverage honestly
         if: always()
         env:
+          BUILD_OUTCOME: ${{ steps.build-ios.outcome }}
           VERIFY_OUTCOME: ${{ steps.verify-ios.outcome }}
           APP_UPLOAD_OUTCOME: ${{ steps.upload-ios-app.outcome }}
           PROJECT_UPLOAD_OUTCOME: ${{ steps.upload-gen-apple.outcome }}
@@ -954,9 +1069,9 @@ jobs:
           {
             echo "## iOS (Tauri)"
             echo "Hard gate on push and manual dispatch, skipped on pull requests: a green push or dispatch run means this simulator build passed; a green PR run says nothing about iOS."
-            echo "Artifact verify step outcome: $VERIFY_OUTCOME; .app upload outcome: $APP_UPLOAD_OUTCOME; gen/apple upload outcome: $PROJECT_UPLOAD_OUTCOME. Only success for all three proves the artifacts below exist as described; failure, skipped, or cancelled proves nothing about them."
+            echo "Build step outcome: $BUILD_OUTCOME; artifact verify step outcome: $VERIFY_OUTCOME; .app upload outcome: $APP_UPLOAD_OUTCOME; gen/apple upload outcome: $PROJECT_UPLOAD_OUTCOME. Only success for all four proves the artifacts below exist as described; failure, skipped, or cancelled proves nothing about them, even if an upload of partial output succeeded."
             echo "When those pass: cargo clippy for aarch64-apple-ios plus an unsigned simulator build (aarch64-sim, --no-sign); in every built .app, bundle identifier org.opentubex.app, DTPlatformName iphonesimulator, an exact opentubex CFBundleURLSchemes entry, and an arm64 Mach-O executable are asserted."
-            echo "Evidence artifacts, when their upload outcomes above are success: opentubex-shell-ios-simulator (.app) and opentubex-gen-apple-generated (gen/apple project without build output, generated in CI and not yet committed, for review and committing like gen/android)."
+            echo "Evidence artifacts, when their upload outcomes above are success: opentubex-shell-ios-simulator (.app, retention 7 days) and opentubex-gen-apple-generated (gen/apple project without build/, Pods/, DerivedData/, .build/, .tauri/ or xcuserdata/ byproducts, generated in CI and not yet committed, for review and committing like gen/android, retention 14 days; the log step before its upload lists its files)."
             echo "Not covered: device build, signing, IPA, TestFlight/App Store, x86_64 simulator build, install, launch, or deep-link tap-through on a simulator or device."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -1054,6 +1169,6 @@ jobs:
           check android "$ANDROID_RESULT"
           check ios "$IOS_RESULT"
           check tvos "$TVOS_RESULT"
-          echo "macOS shell leg and ios share one FIFO queue per ref (queue: max, pending is not replaced); evidence: opentubex-shell-macOS, opentubex-shell-android-debug, opentubex-shell-ios-simulator, opentubex-gen-apple-generated. A pending or cancelled macOS/iOS job produced no evidence and is not a pass, and neither artifact is a device run." >> "$GITHUB_STEP_SUMMARY"
+          echo "macOS shell leg and ios share one FIFO queue per ref (queue: max, cancel-in-progress: false), so on push and manual runs a pending macOS/iOS job is not replaced or cancelled by a newer run; a superseded pull-request run is cancelled whole by workflow concurrency by design. Evidence artifacts: opentubex-shell-macOS, opentubex-shell-android-debug, opentubex-shell-ios-simulator (7 days each), opentubex-gen-apple-generated (14 days). A pending or cancelled macOS/iOS job produced no evidence and is not a pass, and no artifact here is an install or a device/simulator run." >> "$GITHUB_STEP_SUMMARY"
           echo "Mobile not covered by a green run: Android is a debug APK/AAB only (no install, launch, or deep-link tap-through, no other ABIs, no signed release or Play upload); iOS is an unsigned arm64 simulator .app only (no device build, signing, IPA, TestFlight/App Store, x86_64 simulator build, or run); tvOS is not built by Tauri at all (the tvos job is a check only, the native Swift app in tvos/ is the only tvOS build)." >> "$GITHUB_STEP_SUMMARY"
           exit "$fail"

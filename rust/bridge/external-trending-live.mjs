@@ -24,6 +24,22 @@
 // playback stay manual-pending (see externalGateVerdict in
 // player-bridge.js).
 //
+// Last live run 2026-12-24 13:04 MYT (05:04 UTC), one anonymous
+// request per platform through the VM proxy
+// (NODE_USE_ENV_PROXY=1), no account, no retries, exit 1.
+// Every line below is tier "fetch", passed false:
+//   soundcloud   HTTP 200, items=3 (mixed-selections home rows)
+//   odysee       HTTP 200, items=20
+//   rumble       HTTP 403, items=0, browser-check (Cloudflare
+//                challenge), recorded as-is, not retried and
+//                not worked around
+//   dailymotion  HTTP 200, items=20
+//   bilibili     HTTP 200, items=20
+//   mediaccc     HTTP 200, items=478 (full conference list)
+//   peertube     HTTP 200, items=20 (tilvids.com -trending)
+// Render and playback were not exercised by this run and stay
+// manual-pending; no platform passed the external gate.
+//
 //   node rust/bridge/external-trending-live.mjs [--json] [--dry-run]
 //     [--only soundcloud,peertube,rumble]
 //
@@ -216,6 +232,9 @@ export function parseArgs(argv) {
         throw new Error('--only needs a comma-separated platform list');
       }
       opts.only = value.split(',').map((name) => name.trim()).filter(Boolean);
+      if (opts.only.length === 0) {
+        throw new Error('--only needs a comma-separated platform list');
+      }
       const known = plans.map((plan) => plan.platform);
       for (const name of opts.only) {
         if (!known.includes(name)) {

@@ -39,10 +39,12 @@ Current status (2026-12-24):
   channel fetches (details at the end of this file). Rumble answered
   a Cloudflare browser check and is not proven from this network.
 - Still manual-pending, unchanged by the above: the phone/browser
-  gate and its six manual items (including a real SABR video watched
-  at least 60 seconds), the external route and `loadExternal` mount
-  in the dist app, and mint plus SABR playback in the packaged
-  shell. No automated result in this file flips those.
+  gate and its five plain-web-phone manual items (player items on a
+  non-SABR source), the external route and `loadExternal` mount in
+  the dist app, and, on the separate shell surface, mint plus a
+  real SABR video watched at least 60 seconds in the packaged
+  shell (plain web has no UMP hook, so that item cannot be run in
+  a phone browser). No automated result in this file flips those.
 
 `player-bridge.js` is a plain ES module. It bundles no library: the
 caller hands it the library builds the app ships, as a host object, a
@@ -437,9 +439,17 @@ overflow and zoom reset, and the sampled position advances at
 roughly playback speed; a desktop window, a one-frame creep, or a
 seek jump caps it at `ready-for-manual-check`), its SABR part is an offline
 mock labeled `countsAsLivePlayback: false`, and its six
-`manual:*` checks (tap play, seek, quality/captions,
-fullscreen/rotate, background/foreground, a real SABR video watched
-at least 60 seconds) are listed in `manualPending` for a human.
+`manual:*` checks are listed in `manualPending` for a human,
+split by surface (`surface` per check, `surfaces` in the report):
+tap play, seek, quality/captions, fullscreen/rotate and
+background/foreground are `plain-web-phone` items, provable in a
+phone browser on a playable non-SABR source, while the real SABR
+video watched at least 60 seconds is `shell-or-host-hook` only.
+Plain web ships no UMP hook, so there SABR segments reject
+`player/sabr-unsupported` by design; that rejection is the
+expected plain-web outcome, neither that item passed nor failed,
+and a phone run must not be spent trying to watch SABR in a plain
+browser.
 
 External media is the one place the bridge touches DOM beyond the
 caller's `<video>`: `mountExternalMedia({ container, url, ... })`
@@ -475,12 +485,19 @@ browser pass.
 
 ### Serve the dist and the harness from one origin
 
-Build and verify the web dist first, then serve the repository root
-so the harness can reach `../crates/opentubex-web/dist/` beside it:
+Rebuild the web dist from the current HEAD first, then serve the
+repository root so the harness can reach
+`../crates/opentubex-web/dist/` beside it. Evidence from a stale
+dist proves nothing about HEAD, so record
+`git rev-parse --short HEAD` with the gate evidence and rebuild
+in full whenever HEAD has moved since the dist was built:
+`--shaka-only` refreshes only the bridge copy and Shaka, not the
+wasm, so it is not a rebuild from HEAD.
 
 ```sh
+git rev-parse --short HEAD   # record this with the evidence
 cd rust/crates/opentubex-web
-./build-dist.sh            # or: trunk build --release, then ./build-dist.sh --shaka-only
+./build-dist.sh            # full rebuild from HEAD (or: trunk build --release, then ./build-dist.sh --shaka-only)
 ./build-dist.sh --verify   # fails hard on a missing bridge/Shaka/locale/reference
 cd ../../..
 python3 -m http.server 8765 --bind 127.0.0.1
@@ -509,9 +526,13 @@ runbook):
    and copy the returned JSON whole. Running it on the harness page
    instead proves nothing about the app. Its `passed` is also
    always `false`.
-4. Do every `manual-pending` item by hand (checklist below),
-   screenshot Home and Watch (and the external route), and record
-   each outcome with the two JSON blocks.
+4. Do every plain-web-phone `manual-pending` item by hand
+   (checklist below; player items on a non-SABR source), screenshot
+   Home and Watch (and the external route), and record each
+   outcome with the two JSON blocks. The shell/desktop items
+   (60-second real SABR watch, load comparison) are recorded
+   separately from their own surface; they neither block nor pass
+   the phone run.
 5. Measure load against the old build with the script, never by
    claim: `node rust/bridge/gate-measure.mjs --new <dist URL>
    --old <old build URL> --runs 5 --out gate-load.json`. Its JSON
@@ -633,28 +654,37 @@ items 10-13 are human only and stay `manual-pending` in the JSON.
     through `send`) is not exercised by this page or by the
     Shaka/SABR checks; it stays `manual-pending` until a run
     actually drives it through the bridge.
-12. **Manual: the six player items.** Tap play (video moves, audio
-    audible), seek forward/back, switch quality and captions,
-    fullscreen and rotate, background and return, and watch a real
-    YouTube video through SABR for at least 60 seconds noting any
-    `sabr:attestation-*` / `sabr:error` / player error event. These
-    mirror the `manual:*` checks in the console `browserGate`
-    report; the SABR mock proves none of them.
-13. **Manual: load comparison vs the old build**
+12. **Manual: the five plain-web-phone player items, plus the
+    shell SABR item.** On a playable non-SABR source in the phone
+    browser: tap play (video moves, audio audible), seek
+    forward/back, switch quality and captions, fullscreen and
+    rotate, background and return. Separately, on a shell/host
+    surface that injects `sabrUmpRequest` (not the plain-web
+    phone, where segments reject `player/sabr-unsupported` by
+    design): watch a real YouTube video through SABR for at least
+    60 seconds noting any `sabr:attestation-*` / `sabr:error` /
+    player error event. These mirror the `manual:*` checks in the
+    console `browserGate` report, split there under `surfaces`;
+    the SABR mock proves none of them, and the plain-web rejection
+    is recorded as the expected outcome, not as the SABR item
+    passed or failed.
+13. **Manual (desktop script): load comparison vs the old build**
     (`load-comparison`). Run `gate-measure.mjs` (runbook step 5)
     and keep its JSON with the evidence. Medians from that script
     are the only load numbers the gate accepts; "feels faster" and
     a Node fetch are neither a phone measurement nor a pass.
 
-Not covered by this gate at all: PO-token minting inside the app,
+Not covered by the plain-web phone surface at all: real SABR
+playback (the shell item in 12), PO-token minting inside the app,
 the Tauri webview, and Android/iOS; proxy settings and proxied
 playback are likewise outside it, so no pass here says anything
 about a proxy. Real SABR decode has one automated proof outside
 this gate (headless Chromium, `currentTime` 2.398 s,
 `playbackProven: true`, `STREAM_PROTECTION_STATUS` 2), but that is
-not 60 seconds or more and not a phone, so this gate's SABR evidence
-is still only the manual 60-second watch in item 12; the SABR mock
-proves none of it. Do not report any of those as verified from a green
+not 60 seconds or more and not a phone or a packaged shell, so the
+SABR evidence still owed is the manual 60-second watch in item 12
+on a shell/host surface; the SABR mock proves none of it, and a
+plain-web phone cannot supply it. Do not report any of those as verified from a green
 automated run here, and never report the gate itself as passed from
 the JSON alone: `passed` is `false` by design until the parent
 records the manual evidence.
@@ -893,11 +923,13 @@ SABR playback, as far as this VM has actually proven it:
   request can be built with no remote source; what plain web still
   lacks is a UMP hook, so SABR segment requests there reject
   `player/sabr-unsupported` until a host supplies one. The phone gate above is likewise unrun: no
-  real-phone or phone-viewport browser run, and none of its six
-  manual items (tap play, seek, quality/captions, fullscreen/rotate,
-  background/foreground, a real SABR video watched at least 60
-  seconds), has been recorded, so `passed` stays `false` and real
-  playback on a phone is unproven. Auto quality stays unavailable
+  real-phone or phone-viewport browser run, and none of its five
+  plain-web-phone manual items (tap play, seek, quality/captions,
+  fullscreen/rotate, background/foreground, on a non-SABR source),
+  has been recorded, so `passed` stays `false` and real playback
+  on a phone is unproven; the 60-second real SABR watch is a
+  separate shell/host item, not a phone item, and is likewise
+  unrecorded. Auto quality stays unavailable
   on SABR streams, as in the current app. Direct format URLs should
   not be expected from an anonymous WEB session, token or not,
   based on the runs above.

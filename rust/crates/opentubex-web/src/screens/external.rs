@@ -194,10 +194,23 @@ pub struct ExternalItem {
 
 impl ExternalItem {
     pub fn from_value(doc: &Value) -> Self {
+        let platform = text(doc, "platform");
+        let url = https_url(&text(doc, "url"));
+        // A live Twitch item is its channel page (or the embed
+        // player naming that channel); a VOD or clip names its
+        // own page instead. Documents that round-tripped through
+        // a video row carry `liveNow`, and some carry no flag at
+        // all, so the address itself still names the stream.
+        // No account is involved: the stream page and its chat
+        // read signed out.
+        let is_live = ["isLive", "liveNow"]
+            .iter()
+            .any(|key| doc.get(key).and_then(Value::as_bool) == Some(true))
+            || (platform == "twitch" && twitch_live_login(&url).is_some());
         Self {
-            platform: text(doc, "platform"),
+            platform,
             id: text(doc, "id"),
-            url: https_url(&text(doc, "url")),
+            url,
             title: text(doc, "title"),
             author: text(doc, "author"),
             channel_id: text(doc, "channelId"),
@@ -205,7 +218,7 @@ impl ExternalItem {
             published: count(doc, "published"),
             duration: count(doc, "duration"),
             view_count: count(doc, "viewCount"),
-            is_live: doc.get("isLive").and_then(Value::as_bool).unwrap_or(false),
+            is_live,
             category: text(doc, "category"),
             category_id: text(doc, "categoryId"),
         }
@@ -937,6 +950,20 @@ pub fn twitch_chat_target(url: &str, is_live: bool) -> Option<TwitchChatTarget> 
     match opentubex_core::twitch_urls::get_twitch_chat_target(url, is_live)? {
         Core::Replay(id) => Some(TwitchChatTarget::Replay(id)),
         Core::Live(login) => Some(TwitchChatTarget::Live(login)),
+    }
+}
+
+/// The login whose live stream an address plays: a channel page
+/// (`twitch.tv/<login>`) or the embed player naming the channel
+/// (`player.twitch.tv/?channel=<login>`). A VOD, a clip, and the
+/// directory name no live login.
+pub fn twitch_live_login(url: &str) -> Option<String> {
+    match twitch_chat_target(url, true) {
+        Some(TwitchChatTarget::Live(login)) => Some(login),
+        _ => match parse_twitch_embed_url(url) {
+            Some(TwitchEmbed::Channel(login)) => Some(login),
+            _ => None,
+        },
     }
 }
 
@@ -3699,10 +3726,7 @@ pub fn twitch_live_chat_login(item: &ExternalItem) -> Option<String> {
     if item.platform != "twitch" || !item.is_live {
         return None;
     }
-    match twitch_chat_target(&item.url, true) {
-        Some(TwitchChatTarget::Live(login)) => Some(login),
-        _ => None,
-    }
+    twitch_live_login(&item.url)
 }
 
 /// Appends one message, dropping the oldest past the row cap and
@@ -4588,6 +4612,39 @@ mod tests {
         assert_eq!(item.view_count, None);
         assert!(item.is_live);
         assert_eq!(item.play_href(), None);
+    }
+
+    #[test]
+    fn twitch_live_item_without_a_flag_is_still_live() {
+        // The route document of a running stream: its address
+        // is the channel page, and a round-tripped row may
+        // carry `liveNow` or no flag at all. Watching and chat
+        // need no account for either shape.
+        for doc in [
+            json!({"platform": "twitch", "id": "s1",
+                   "url": "https://www.twitch.tv/chan"}),
+            json!({"platform": "twitch", "id": "s1", "liveNow": true,
+                   "url": "https://www.twitch.tv/chan"}),
+            json!({"platform": "twitch", "id": "s1",
+                   "url": "https://player.twitch.tv/?channel=chan&parent=example.org"}),
+        ] {
+            let item = ExternalItem::from_value(&doc);
+            assert!(item.is_live, "{doc}");
+            assert_eq!(twitch_live_chat_login(&item).as_deref(), Some("chan"));
+        }
+        // A VOD, a clip, and the directory are not the stream.
+        for url in [
+            "https://www.twitch.tv/videos/123",
+            "https://www.twitch.tv/chan/clip/Slug",
+            "https://www.twitch.tv/directory",
+            "https://player.twitch.tv/?video=123",
+        ] {
+            let item = ExternalItem::from_value(&json!({
+                "platform": "twitch", "id": "v1", "url": url
+            }));
+            assert!(!item.is_live, "{url}");
+            assert_eq!(twitch_live_login(url), None);
+        }
     }
 
     #[test]
