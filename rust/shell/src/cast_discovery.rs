@@ -779,7 +779,7 @@ pub async fn remote_cast_start(
     })
     .await
     .map_err(|_| "cast start failed".to_string())
-    .map(sanitize_start_reply)
+    .and_then(|reply| reply.map(sanitize_start_reply))
 }
 
 /// The media state of this window's `protocol` session, or
