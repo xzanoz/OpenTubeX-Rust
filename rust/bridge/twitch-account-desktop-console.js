@@ -49,53 +49,82 @@
   // Belt and braces for the few free-text fields kept below: an
   // error line must not smuggle a credential into the evidence.
   // Bearer/Basic first: otherwise the authorization pattern eats
-  // the scheme word and leaves the credential behind.
+  // the scheme word and leaves the credential behind. Same
+  // redactor as external-desktop-console.js: the account
+  // session's free text gets no weaker treatment than the
+  // anonymous one's.
   const redact = value => value == null ? null : value.slice(0, 2000)
+    // Zero-width characters split a label or a credential
+    // past every pattern below; they carry no evidence.
+    .replace(/[\u00ad\u200b-\u200d\u2060\ufeff]/g, '')
     .replace(/\b(Bearer|Basic)(?:\s*:\s*|\s+)[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
-    .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
+    .replace(/oauth:[A-Za-z0-9._~+/=-]+/gi, 'oauth:[redacted]')
     // The shapes the shell redactor in desktop-session.sh
-    // already strips: a bare JWT, URL userinfo, an
-    // Authorization scheme other than Bearer/Basic (the
+    // already strips: a bare JWT, URL userinfo, an auth
+    // scheme other than Bearer/Basic (the
     // pattern below would eat only the scheme word and leave
     // the credential), a whole Cookie header (every pair,
     // not only the first; both eat to end of line, since
     // stopping at a quote would expose a quoted secret
     // whose label was eaten), and credential query parameters.
-    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
+    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?/g,
+      '[redacted]')
+    // Bare credential formats need no label to be secrets: a
+    // provider token in a heading or alert is still that
+    // token in the evidence.
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|live_\d+_[A-Za-z0-9_-]{8,})/g,
       '[redacted]')
     // A PEM block is a secret whole: header, body, and an
     // unterminated body alike, never only its first line.
     .replace(/-----BEGIN[^-]*-----[\s\S]*?(?:-----END[^-]*-----|$)/g,
       '[redacted]')
-    .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@\s"]+@/g, '$1[redacted]@')
-    .replace(/\b(authorization["' ]*[:=]["' ]*)(?!(?:Bearer|Basic)\b)[^\n\r]*/gi,
+    .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/\s"]+@/g, '$1[redacted]@')
+    .replace(/(^|[\s"'(\[#=;:<>])\/\/[^/\s"]+@/g, '$1//[redacted]@')
+    // A credential in a path segment needs no label either:
+    // /reset/<token> is that token in the evidence.
+    .replace(/(\/(?:reset|invite|magic[-_]?link|verify|verification|confirm|confirmation|recovery|token|secret|webhook|auth|session|signed|presigned)\/)[^\s/"'?&#]+/gi,
       '$1[redacted]')
-    .replace(/\b(cookie["' ]*[:=]["' ]*)[^\n\r]*/gi,
+    .replace(/\b(authorization["'\s]*[:=]["'\s]*)(?!(?:Bearer|Basic)\b)[^\n\r]*/gi,
       '$1[redacted]')
-    .replace(/([?&](?:code|otp|sig|signature|auth|key)=)[^&\s"]+/gi,
+    .replace(/\b(cookie["'\s]*[:=]["'\s]*)[^\n\r]*/gi,
       '$1[redacted]')
+    .replace(/([?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|password|session|secret)=)[^&\s"]+/gi,
+      '$1[redacted]')
+    // A percent-encoded separator hides the same label:
+    // token%3D<value> in a heading is that token kept.
+    .replace(/\b(token|secret|api[-_ ]?key|client[-_ ]?id|password|session|auth|code|key)(%3d|%3a)([^\s&%"']+)/gi,
+      '$1$2[redacted]')
     // An unquoted passphrase or recovery phrase is spaces
     // and all: eating only its first word leaves the rest.
     // Quoted values are left to the quoted pattern below.
-    .replace(/\b(pass(?:word|phrase))(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(?!\s*["'])[^\n\r}]+/gi,
+    .replace(/\b(pass(?:word|phrase))(["']?\s*(?:[:=]\s*|(?:is|was)\s+|\s+))(?!\s*["'])[^\n\r}]+/gi,
       '$1$2[redacted]')
     .replace(/\b((?:recovery|seed)[-_ ]phrase|mnemonic|private[-_ ]key)(?:["']?\s*(?:[:=]\s*|(?:is|was)\s+)|\s+)(?!\s*["'])[^\n\r}]+/gi,
       '$1 [redacted]')
+    // A secret named in a sentence is spaces and all the
+    // same way: 'token is <words>' keeps only its first
+    // word under the generic pattern below.
+    .replace(/\b((?:access|refresh|auth|id)[-_ ]?token|token|secret|api[-_ ]?key|client[-_ ]?secret|stream[-_ ]?key)(["']?\s*(?:is|was)\s+)(?!\s*["'])[^\n\r}]+/gi,
+      '$1$2[redacted]')
     // Bare labels too: a device code reported as plain
     // "code:", "key:", "auth:", or "pass:" is still a
     // credential. Word-edged, so author/keyboard survive.
-    .replace(/\b(code|key|auth|pass|mnemonic)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:(?!\3)[\s\S])*?(?:\3|$)/gi,
+    .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
       '$1$2$3[redacted]$3')
-    .replace(/\b(code|key|auth|pass|mnemonic)(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
+    .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn)(["':=\s]+(?:(?:is|was)["':=\s]+)?)[^\s"',}]+/gi,
       '$1$2[redacted]')
     // A quoted secret value can contain spaces, and an
     // unterminated quote (or one past the kept-text cap)
     // must not leave its later words behind.
-    .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:(?!\3)[\s\S])*?(?:\3|$)/gi,
+    .replace(/\b([\w-]*(?:api[-_ ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook|dsn|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
       '$1$2$3[redacted]$3')
-    .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature)[\w-]*)(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
+    .replace(/\b([\w-]*(?:api[-_ ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook|dsn|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["':=\s]+(?:(?:is|was)["':=\s]+)?)[^\s"',}]+/gi,
       '$1$2[redacted]').slice(0, 500)
+  // Stored errors cap at 100; the count never does, so the
+  // skeleton's errorCount is the session's real total.
+  let totalErrors = 0
   const pushError = message => {
+    totalErrors += 1
     if (report.errors.length >= 100) { report.truncated = true; return }
     report.errors.push({ t: at(), message: redact(message) })
   }
@@ -165,6 +194,8 @@
   addEventListener('error', e => pushError(String(e.message || e.type)))
   addEventListener('unhandledrejection', e =>
     pushError(String(e.reason?.message || e.reason)))
+  document.addEventListener('securitypolicyviolation', e =>
+    pushError(`CSP ${e.violatedDirective} ${e.blockedURI}`))
 
   let lastSignature = null
   const record = () => {
@@ -194,42 +225,60 @@
   // however the placeholders are filled.
   const clicked = kind =>
     report.clicks.some(c => c.kind === kind && !c.disabled)
-  const bracketed = (kind, key, confirms) => {
-    const index = report.clicks.findIndex(c => c.kind === kind && !c.disabled)
-    if (index === -1) return false
-    const { events, state } = clickBaselines[index]
-    return report.events.slice(events)
-      .some(event => confirms(state[key], event[key]))
-  }
+  // Any enabled click of the kind can be the one the state
+  // confirms: a first send that failed and a second that
+  // landed is still a sent session.
+  const bracketed = (kind, key, confirms) =>
+    report.clicks.some((click, index) => {
+      if (click.kind !== kind || click.disabled) return false
+      const { events, state } = clickBaselines[index]
+      return report.events.slice(events)
+        .some(event => confirms(state[key], event[key]))
+    })
   // Sign-in status from the last event that showed an account
   // state at all: signing in and later signing out (or back
   // to a pending code) is not a signed-in session, however
   // clean the earlier state read. Navigating to a page with
   // no account element shows none of them and changes nothing.
   const accountStatus = () => {
-    for (let i = report.events.length - 1; i >= 0; i--) {
-      const event = report.events[i]
-      if (event.signedIn) return 'signed-in'
-      if (event.signInCodePending) return 'code-pending'
-      if (event.signInNotWired) return 'not-wired'
-      if (event.signedOut) return 'signed-out'
+    // Signed in from the first recorded state is state the
+    // session inherited, not its device-code sign-in (the
+    // follow section's already-following, for sign-in): only
+    // a signed-in state reached from a signed-out, pending,
+    // or not-wired one claims the sign-in.
+    let bracketedSignIn = false
+    let previous = null
+    let last = 'signed-out'
+    for (const event of report.events) {
+      const state = event.signedIn ? 'signed-in'
+        : event.signInCodePending ? 'code-pending'
+          : event.signInNotWired ? 'not-wired'
+            : event.signedOut ? 'signed-out' : null
+      if (state === null) continue
+      if (state === 'signed-in' && previous !== null &&
+          previous !== 'signed-in') bracketedSignIn = true
+      if (state !== 'signed-in') bracketedSignIn = false
+      previous = state
+      last = state
     }
-    return 'signed-out'
+    return last === 'signed-in' && !bracketedSignIn
+      ? 'already-signed-in'
+      : last
   }
   // A follow bracketed by unpressed -> pressed, then undone
   // (pressed false again), is not a following session.
-  const followConfirmed = () => {
-    const index = report.clicks
-      .findIndex(c => c.kind === 'follow' && !c.disabled)
-    if (index === -1) return false
-    const { events, state } = clickBaselines[index]
-    if (state.followPressed === true) return false
-    const confirm = report.events
-      .findIndex((event, i) => i >= events && event.followPressed === true)
-    return confirm !== -1 &&
-      !report.events.slice(confirm + 1)
-        .some(event => event.followPressed === false)
-  }
+  const followConfirmed = () =>
+    report.clicks.some((click, index) => {
+      if (click.kind !== 'follow' || click.disabled) return false
+      const { events, state } = clickBaselines[index]
+      if (state.followPressed === true) return false
+      const confirm = report.events
+        .findIndex((event, i) =>
+          i >= events && event.followPressed === true)
+      return confirm !== -1 &&
+        !report.events.slice(confirm + 1)
+          .some(event => event.followPressed === false)
+    })
   const skeleton = () => ({
     live: true,
     capturedAt: new Date().toISOString(),
@@ -237,9 +286,9 @@
     // saving it alone cannot launder an errored or truncated
     // session into a clean pass once ids are filled. A chat
     // error still on screen at finish is one of them.
-    ...(report.errors.length || report.events.at(-1)?.chatError
+    ...(totalErrors || report.events.at(-1)?.chatError
       ? {
-          errorCount: report.errors.length +
+          errorCount: totalErrors +
             (report.events.at(-1)?.chatError ? 1 : 0)
         }
       : {}),

@@ -894,6 +894,12 @@ export function parseSabrSegmentIndex({
 const SABR_LIVE_HEAD_TIME_MS = Number.MAX_SAFE_INTEGER
 const SABR_LIVE_UPDATE_INTERVAL_MS = 1000
 const SABR_MAX_PREDICTED_LIVE_SEGMENTS = 3
+// Window-size cap, same budget as VOD segment references: the head
+// is server data, so a seekable range (or a sequence jump between
+// heads) claiming billions of segments must clamp to the newest
+// window instead of building references until the host hangs/OOMs.
+// A day of 1 s segments still fits; older live segments drop.
+const SABR_MAX_LIVE_WINDOW_SEGMENTS = SABR_MAX_SEGMENT_REFERENCES
 
 function sabrTicksToMs(ticks, timescale) {
   const value = Number(ticks)
@@ -1017,8 +1023,13 @@ class SabrLiveWindow {
     this._refreshHead = async () => {}
     this._headRefreshedAtMs = 0
 
-    const seekableSegments = Math.floor(
-      (head.timeMs - head.minSeekableTimeMs) / 1000 / targetDuration)
+    // Clamped both ways: a min-seekable past the head time would
+    // start the window after its end (no segments, then a crash on
+    // the empty window), and a huge seekable range hits the cap.
+    const seekableSegments = Math.min(
+      SABR_MAX_LIVE_WINDOW_SEGMENTS - 1,
+      Math.max(0, Math.floor(
+        (head.timeMs - head.minSeekableTimeMs) / 1000 / targetDuration)))
     this._appendSegments(
       Math.max(1, head.sequenceNumber - seekableSegments), head.sequenceNumber)
 
@@ -1093,7 +1104,15 @@ class SabrLiveWindow {
     const added = this._appendSegments(previousLast + 1, lastSequenceNumber)
     this.presentationTimeline.notifySegments(added)
     this._updateAvailabilityDuration()
-    const windowStart = this.presentationTimeline.getSegmentAvailabilityStart()
+    let windowStart = this.presentationTimeline.getSegmentAvailabilityStart()
+    // A head jump can add a whole capped window on top of the old
+    // one; drop the oldest past the cap and evict their references
+    // too, or repeated jumps grow both without bound.
+    if (this._segments.length > SABR_MAX_LIVE_WINDOW_SEGMENTS) {
+      this._segments.splice(
+        0, this._segments.length - SABR_MAX_LIVE_WINDOW_SEGMENTS)
+      windowStart = Math.max(windowStart, this._segments[0].startTime)
+    }
     for (const [stream, url] of this._streams) {
       stream.segmentIndex?.mergeAndEvict(
         added.map(segment => this._createReference(stream, url, segment)),
@@ -1159,6 +1178,11 @@ class SabrLiveWindow {
   _appendSegments(first, last) {
     const head = this._head
     const added = []
+    // Single choke point for the window cap: never build more
+    // than the newest capped range, however far the head jumped.
+    if (last - first + 1 > SABR_MAX_LIVE_WINDOW_SEGMENTS) {
+      first = last - SABR_MAX_LIVE_WINDOW_SEGMENTS + 1
+    }
     for (let sequenceNumber = first; sequenceNumber <= last; sequenceNumber++) {
       const estimatedStart = head.timeMs / 1000 +
         (sequenceNumber - head.sequenceNumber) * this._targetDuration

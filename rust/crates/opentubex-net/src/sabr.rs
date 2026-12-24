@@ -10,7 +10,10 @@
 //!   session state the next request must echo (playback cookie from
 //!   `NEXT_REQUEST_POLICY`, `SABR_CONTEXT_UPDATE`s and
 //!   `SABR_CONTEXT_SENDING_POLICY` start/stop/discard lists applied
-//!   in part order, a `SABR_REDIRECT` URL). Headers are `content-type: application/x-protobuf`,
+//!   in part order, a `SABR_REDIRECT` URL, and `CUEPOINT_LIST` ad
+//!   breaks the session keeps (last 8 by identifier) and reports
+//!   as `ssapPlaybackInfos` on every later request, without which
+//!   SABR withholds the segment that ends a break). Headers are `content-type: application/x-protobuf`,
 //!   `accept-encoding: identity`, `accept: application/vnd.yt-ump`.
 //!   Those three are the whole header allowlist ([`SABR_HEADERS`]),
 //!   the POST target must pass [`validate_sabr_url`] (https
@@ -139,6 +142,18 @@ const MAX_SABR_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 /// a reference list is expanded into the manifest, so its length is
 /// budgeted like the other server-supplied lists.
 const MAX_SEGMENT_REFERENCES: usize = 100_000;
+
+/// Ad breaks the session keeps reporting (`MAX_REPORTED_CUEPOINTS`
+/// in the source): SABR withholds the media after a break until a
+/// request carries its `SsapPlaybackInfo`, and keeps asking about
+/// the last few breaks, so older ones are evicted, not forgotten
+/// on delivery.
+const MAX_REPORTED_CUEPOINTS: usize = 8;
+
+/// Longest cuepoint identifier kept. Real ids are short; a longer
+/// one is not copied into the session or echoed back, and skipping
+/// it cannot alias a reported break the way truncating could.
+const MAX_CUEPOINT_ID_BYTES: usize = 256;
 
 /// Most contributing `MEDIA` parts one segment may arrive in, the
 /// bridge parser's chunk cap (`SABR_MAX_MEDIA_CHUNKS`).
@@ -438,6 +453,11 @@ pub struct SegmentRequest {
     pub client_info: Option<ClientInfo>,
     pub sabr_contexts: Vec<SabrContext>,
     pub unsent_sabr_context_types: Vec<i32>,
+    /// Ad breaks already seen, reported as `ssapPlaybackInfos`
+    /// (field 24) on every request, as `encodeAbrRequest` does:
+    /// without them SABR withholds the segment that ends a break
+    /// and answers backoffs instead.
+    pub ssap_cuepoints: Vec<SabrCuepoint>,
     pub ustreamer_config: Vec<u8>,
     pub timeout: Option<Duration>,
 }
@@ -460,6 +480,7 @@ impl fmt::Debug for SegmentRequest {
                 &self.playback_cookie.as_ref().map(Vec::len),
             )
             .field("sabr_contexts", &self.sabr_contexts.len())
+            .field("ssap_cuepoints", &self.ssap_cuepoints.len())
             .field("ustreamer_config_bytes", &self.ustreamer_config.len())
             .finish_non_exhaustive()
     }
@@ -483,6 +504,7 @@ impl SegmentRequest {
             self.buffered_ranges.len(),
             self.sabr_contexts.len(),
             self.unsent_sabr_context_types.len(),
+            self.ssap_cuepoints.len(),
         ];
         if lists.iter().any(|len| *len > MAX_UMP_METADATA_ENTRIES) {
             return Err(Error::TooLarge);
@@ -504,6 +526,9 @@ impl SegmentRequest {
         }
         for context in &self.sabr_contexts {
             bytes = bytes.saturating_add(context.value.len());
+        }
+        for cuepoint in &self.ssap_cuepoints {
+            bytes = bytes.saturating_add(cuepoint.identifier.len());
         }
         if let Some(info) = &self.client_info {
             for value in [
@@ -606,6 +631,9 @@ impl SegmentRequest {
             put_bytes_field(&mut out, 18, &caption.encode());
         }
         put_bytes_field(&mut out, 19, &streamer_context);
+        for cuepoint in &self.ssap_cuepoints {
+            put_bytes_field(&mut out, 24, &cuepoint.encode_ssap());
+        }
         out
     }
 }
@@ -858,6 +886,125 @@ impl SabrLiveHead {
     }
 }
 
+/// One ad break of a `CUEPOINT_LIST` part (`parseSabrCuepoints`
+/// in `sabrProtocol.js`): the break's identifier, where it starts
+/// on the media timeline, and how long it runs. The session keeps
+/// the last few and every later request reports them, which is
+/// what lets SABR release the segment that ends the break.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SabrCuepoint {
+    pub identifier: String,
+    pub start_time_ms: i64,
+    pub duration_ms: i64,
+}
+
+impl SabrCuepoint {
+    /// `SsapPlaybackInfo` wire bytes (`createSsapPlaybackInfos`):
+    /// no ad CPNs, the cuepoint id, state 11
+    /// (`AdState.RATECONTROL_CLIENT`, the client throttling the ad
+    /// itself), and the start/duration as int64 milliseconds.
+    fn encode_ssap(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_bytes_field(&mut out, 7, self.identifier.as_bytes());
+        put_varint_field(&mut out, 8, 11);
+        put_varint_field(&mut out, 10, self.start_time_ms as u64);
+        put_varint_field(&mut out, 11, self.duration_ms as u64);
+        out
+    }
+
+    /// Decode one `CuepointList` payload: field 1 entries, each
+    /// with field 1 the `Cuepoint` (3/4 total-duration and
+    /// playhead seconds as doubles, 6 the identifier) and field 4
+    /// the `TimeRange` (1 start ticks, 3 timescale). Entries
+    /// without a cuepoint or a time range are skipped, as in the
+    /// source; malformed framing or a known field with a foreign
+    /// wire type fails the part whole, as a failed `decodePart`
+    /// does there. A non-finite second value or an identifier
+    /// past the cap skips its entry instead of reporting a break
+    /// at no placeable time under a name the server did not send.
+    /// At most the metadata entry cap is stored; the payload
+    /// bytes were already charged by the caller.
+    fn decode_list(bytes: &[u8]) -> Option<Vec<Self>> {
+        let mut cuepoints = Vec::new();
+        for field in ProtoFields::new(bytes) {
+            match field.ok()? {
+                (1, ProtoValue::Bytes(entry)) => {
+                    if let Some(cuepoint) = Self::decode_entry(entry)? {
+                        if cuepoints.len() < MAX_UMP_METADATA_ENTRIES {
+                            cuepoints.push(cuepoint);
+                        }
+                    }
+                }
+                (1, _) => return None,
+                _ => {}
+            }
+        }
+        Some(cuepoints)
+    }
+
+    fn decode_entry(bytes: &[u8]) -> Option<Option<Self>> {
+        let mut cuepoint = None;
+        let mut time_range = None;
+        for field in ProtoFields::new(bytes) {
+            match field.ok()? {
+                (1, ProtoValue::Bytes(value)) => cuepoint = Some(value),
+                (4, ProtoValue::Bytes(value)) => time_range = Some(value),
+                (1 | 4, _) => return None,
+                _ => {}
+            }
+        }
+        let (Some(cuepoint), Some(time_range)) = (cuepoint, time_range) else {
+            return Some(None);
+        };
+        let mut identifier: &[u8] = b"";
+        let mut total_duration_sec = 0.0f64;
+        let mut playhead_time_sec = 0.0f64;
+        for field in ProtoFields::new(cuepoint) {
+            match field.ok()? {
+                (3, ProtoValue::Fixed64(value)) => {
+                    total_duration_sec = f64::from_le_bytes(value.try_into().ok()?);
+                }
+                (4, ProtoValue::Fixed64(value)) => {
+                    playhead_time_sec = f64::from_le_bytes(value.try_into().ok()?);
+                }
+                (6, ProtoValue::Bytes(value)) => identifier = value,
+                (3 | 4 | 6, _) => return None,
+                _ => {}
+            }
+        }
+        let mut start_ticks = 0u64;
+        let mut timescale = 0u64;
+        for field in ProtoFields::new(time_range) {
+            match field.ok()? {
+                (1, ProtoValue::Varint(value)) => start_ticks = value,
+                (3, ProtoValue::Varint(value)) => timescale = value,
+                (1 | 3, _) => return None,
+                _ => {}
+            }
+        }
+        if identifier.len() > MAX_CUEPOINT_ID_BYTES
+            || !total_duration_sec.is_finite()
+            || !playhead_time_sec.is_finite()
+        {
+            return Some(None);
+        }
+        let Ok(identifier) = std::str::from_utf8(identifier) else {
+            return Some(None);
+        };
+        // `timeRange.timescale || 1000` in the source; the casts
+        // saturate, so a hostile magnitude lands on the i64 edge
+        // instead of wrapping to the opposite end of the timeline.
+        let timescale = if timescale == 0 { 1000 } else { timescale } as f64;
+        Some(Some(Self {
+            identifier: identifier.to_owned(),
+            start_time_ms: ((start_ticks as f64 / timescale - playhead_time_sec) * 1000.0).floor()
+                as i64,
+            // JavaScript `Math.round`: halves toward positive infinity.
+            duration_ms: (total_duration_sec * 1000.0 + 0.5).floor() as i64,
+        }))
+    }
+}
+
 /// Everything one UMP response said. `media` is `None` for the
 /// handshake answers (redirect, policy, context update) the caller
 /// retries after applying them to the session, and for a live-head
@@ -890,9 +1037,13 @@ pub struct ParsedResponse {
     /// [`sabr_error`]: ParsedResponse::sabr_error
     pub segment_error: Option<Error>,
     pub reload_player: bool,
-    /// Raw `CUEPOINT_LIST` payloads; ad-break parsing is the
-    /// caller's (`parseSabrCuepoints` in the source).
+    /// Raw `CUEPOINT_LIST` payloads, kept for callers that hand
+    /// the answer back to the bridge.
     pub cuepoint_lists: Vec<Vec<u8>>,
+    /// The ad breaks those payloads named, decoded. Applying the
+    /// response to a [`SabrSession`] records them for the
+    /// `ssapPlaybackInfos` of every later request.
+    pub cuepoints: Vec<SabrCuepoint>,
     /// Raw `LIVE_METADATA` payload, kept for callers that hand the
     /// answer back to the bridge. When a usable head was decoded
     /// this is the payload it came from: a later unusable part
@@ -926,6 +1077,7 @@ impl fmt::Debug for ParsedResponse {
             .field("segment_error", &self.segment_error)
             .field("reload_player", &self.reload_player)
             .field("cuepoint_lists", &self.cuepoint_lists.len())
+            .field("cuepoints", &self.cuepoints.len())
             .field(
                 "live_metadata_bytes",
                 &self.live_metadata.as_ref().map(Vec::len),
@@ -946,6 +1098,9 @@ pub struct SabrSession {
     pub playback_cookie: Option<Vec<u8>>,
     pub contexts: BTreeMap<i32, Vec<u8>>,
     pub active_context_types: Vec<i32>,
+    /// Ad breaks seen so far, oldest first, reported on every
+    /// request until evicted past the cap.
+    pub cuepoints: Vec<SabrCuepoint>,
 }
 
 /// Redacted for the same reason as [`SegmentRequest`].
@@ -960,6 +1115,7 @@ impl fmt::Debug for SabrSession {
             )
             .field("contexts", &self.contexts.len())
             .field("active_context_types", &self.active_context_types)
+            .field("cuepoints", &self.cuepoints.len())
             .finish()
     }
 }
@@ -972,6 +1128,7 @@ impl SabrSession {
             playback_cookie: None,
             contexts: BTreeMap::new(),
             active_context_types: Vec::new(),
+            cuepoints: Vec::new(),
         }
     }
 
@@ -994,6 +1151,30 @@ impl SabrSession {
             .filter(|cookie| !cookie.is_empty() && cookie.len() <= MAX_UMP_METADATA_BYTES)
         {
             self.playback_cookie = Some(cookie.clone());
+        }
+        // Ad breaks are recorded once by identifier and the
+        // oldest evicted past the cap, the source's `Map` shape:
+        // a break re-sent at its STOP event keeps its first
+        // start/duration and its place in the order. A hand-built
+        // session past the cap is cut to its newest breaks first,
+        // and an over-long identifier is never stored to echo.
+        if self.cuepoints.len() > MAX_REPORTED_CUEPOINTS {
+            let excess = self.cuepoints.len() - MAX_REPORTED_CUEPOINTS;
+            self.cuepoints.drain(..excess);
+        }
+        for cuepoint in &response.cuepoints {
+            if cuepoint.identifier.len() > MAX_CUEPOINT_ID_BYTES
+                || self
+                    .cuepoints
+                    .iter()
+                    .any(|seen| seen.identifier == cuepoint.identifier)
+            {
+                continue;
+            }
+            self.cuepoints.push(cuepoint.clone());
+            if self.cuepoints.len() > MAX_REPORTED_CUEPOINTS {
+                self.cuepoints.remove(0);
+            }
         }
         // A hand-built session may carry an active list past the
         // entry cap; cut it before the membership sets below copy
@@ -1759,6 +1940,14 @@ fn parse_ump_response_inner(
             part_id::CUEPOINT_LIST => {
                 charge_metadata(1, payload.len())?;
                 parsed.cuepoint_lists.push(payload.to_vec());
+                // A malformed list decodes to nothing and leaves
+                // earlier breaks standing, as a failed
+                // `decodePart` does in the source; the raw part
+                // above still rides back to the bridge either way.
+                if let Some(cuepoints) = SabrCuepoint::decode_list(payload) {
+                    charge_metadata(cuepoints.len(), 0)?;
+                    parsed.cuepoints.extend(cuepoints);
+                }
             }
             part_id::LIVE_METADATA => {
                 charge_metadata(1, payload.len())?;
@@ -3270,7 +3459,8 @@ enum ProtoValue<'a> {
     Varint(u64),
     Bytes(&'a [u8]),
     Fixed32,
-    Fixed64,
+    /// The 8 wire bytes, for the cuepoint doubles.
+    Fixed64(&'a [u8]),
 }
 
 struct ProtoFields<'a> {
@@ -3354,8 +3544,9 @@ impl<'a> Iterator for ProtoFields<'a> {
                 if self.rest.len() < 8 {
                     return Some(Err(()));
                 }
-                self.rest = &self.rest[8..];
-                ProtoValue::Fixed64
+                let (bytes, tail) = self.rest.split_at(8);
+                self.rest = tail;
+                ProtoValue::Fixed64(bytes)
             }
             _ => return Some(Err(())),
         };
@@ -4106,6 +4297,7 @@ mod tests {
             }),
             sabr_contexts: vec![],
             unsent_sabr_context_types: vec![5],
+            ssap_cuepoints: vec![],
             ustreamer_config: b"config".to_vec(),
             timeout: None,
         }
@@ -6390,5 +6582,92 @@ mod tests {
         )
         .unwrap();
         assert!(manifest.mpd.contains("duration=\"5000\""));
+    }
+
+    fn cuepoint_list(identifier: &[u8], total_sec: f64, playhead_sec: f64) -> Vec<u8> {
+        let mut cuepoint = Vec::new();
+        put_varint_field(&mut cuepoint, 1, 1);
+        put_varint_field(&mut cuepoint, 2, 3);
+        put_proto_varint(&mut cuepoint, (3 << 3) | 1);
+        cuepoint.extend_from_slice(&total_sec.to_le_bytes());
+        put_proto_varint(&mut cuepoint, (4 << 3) | 1);
+        cuepoint.extend_from_slice(&playhead_sec.to_le_bytes());
+        put_bytes_field(&mut cuepoint, 6, identifier);
+        let mut time_range = Vec::new();
+        put_varint_field(&mut time_range, 1, 7_228_000);
+        put_varint_field(&mut time_range, 3, 1000);
+        let mut entry = Vec::new();
+        put_bytes_field(&mut entry, 1, &cuepoint);
+        put_bytes_field(&mut entry, 4, &time_range);
+        let mut list = Vec::new();
+        put_bytes_field(&mut list, 1, &entry);
+        list
+    }
+
+    #[test]
+    fn cuepoints_decode_report_and_evict_like_the_source() {
+        // The JS transport test's captured break: STOP 58s into a
+        // 60s break at tick 7_228_000/1000, reported back as
+        // start 7_170_000 ms, duration 60_000 ms, state 11.
+        let body = part(part_id::CUEPOINT_LIST, &cuepoint_list(b"ad-1", 60.0, 58.0));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(
+            parsed.cuepoints,
+            vec![SabrCuepoint {
+                identifier: "ad-1".to_owned(),
+                start_time_ms: 7_170_000,
+                duration_ms: 60_000,
+            }]
+        );
+        assert_eq!(parsed.cuepoint_lists.len(), 1);
+
+        let mut session = SabrSession::new("https://rr1---sn-abc.googlevideo.com/x");
+        session.apply(&parsed);
+        // Re-sent at its STOP event: recorded once, first wins.
+        session.apply(&parsed);
+        assert_eq!(session.cuepoints.len(), 1);
+
+        let mut req = request();
+        req.ssap_cuepoints = session.cuepoints.clone();
+        let encoded = req.encode();
+        let ssap: Vec<&[u8]> = ProtoFields::new(&encoded)
+            .filter_map(|field| match field {
+                Ok((24, ProtoValue::Bytes(value))) => Some(value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ssap.len(), 1);
+        assert_eq!(proto_bytes_field(ssap[0], 7), Some(&b"ad-1"[..]));
+        assert_eq!(proto_varint_field(ssap[0], 8), Some(11));
+        assert_eq!(proto_varint_field(ssap[0], 10), Some(7_170_000));
+        assert_eq!(proto_varint_field(ssap[0], 11), Some(60_000));
+
+        // Past the cap the oldest break is evicted, as the
+        // source's Map drops its first key.
+        for index in 0..MAX_REPORTED_CUEPOINTS {
+            let body = part(
+                part_id::CUEPOINT_LIST,
+                &cuepoint_list(format!("ad-x{index}").as_bytes(), 1.0, 0.0),
+            );
+            session.apply(&parse_ump_response(&body, &wanted()).unwrap());
+        }
+        assert_eq!(session.cuepoints.len(), MAX_REPORTED_CUEPOINTS);
+        assert_eq!(session.cuepoints[0].identifier, "ad-x0");
+        assert_eq!(
+            session.cuepoints[MAX_REPORTED_CUEPOINTS - 1].identifier,
+            format!("ad-x{}", MAX_REPORTED_CUEPOINTS - 1)
+        );
+
+        // Non-finite seconds, an over-long identifier, and
+        // malformed framing report nothing and keep the session.
+        for payload in [
+            cuepoint_list(b"nan", f64::NAN, 0.0),
+            cuepoint_list(&vec![b'x'; MAX_CUEPOINT_ID_BYTES + 1], 1.0, 0.0),
+            vec![0x0a, 0x05, 0x01],
+        ] {
+            let parsed =
+                parse_ump_response(&part(part_id::CUEPOINT_LIST, &payload), &wanted()).unwrap();
+            assert!(parsed.cuepoints.is_empty(), "{payload:?}");
+        }
     }
 }

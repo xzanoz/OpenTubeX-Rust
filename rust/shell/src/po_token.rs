@@ -872,7 +872,7 @@ fn proxy_refusal(has_proxy: bool) -> Option<&'static str> {
 /// new scene replaces the app UI, so there is no hidden
 /// isolated mint window to put it in. Neither platform gets
 /// an isolated session and neither attests anything.
-fn mobile_mint_refusal_for(os: &str) -> &'static str {
+pub(crate) fn mobile_mint_refusal_for(os: &str) -> &'static str {
     match os {
         "android" => {
             "po-token/unsupported-platform: Android WebView has no incognito mode, so no isolated mint session exists; play without a PO token"

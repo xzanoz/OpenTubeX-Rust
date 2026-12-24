@@ -1015,6 +1015,22 @@ fn open_file_no_block(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
+/// Creates one folder owner-only from the moment it exists.
+/// Creating it with the default mode and chmodding after would
+/// leave a window in a shared parent (the system temporary
+/// folder, a shared download folder) where another user can
+/// enter and plant a symbolic link or FIFO inside for the
+/// next write to follow or block on.
+fn create_dir_owner_only(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
 /// Reads a cookie file under `MAX_COOKIE_FILE_BYTES`. Only a
 /// regular file is read: a FIFO in its place (planted, or
 /// swapped in after the stat) must not block the worker until
@@ -1071,12 +1087,7 @@ impl CookieCheckout {
             random_token()
         ));
         let copy = directory.join("cookies.txt");
-        let made = std::fs::create_dir(&directory).and_then(|_| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
-            }
+        let made = create_dir_owner_only(&directory).and_then(|_| {
             // Created owner-only and exclusively: writing first
             // and chmodding after would leave the cookies
             // readable by other users in between (the directory
@@ -1234,8 +1245,8 @@ pub fn parse_finished_file(line: &str, line_token: &str) -> Option<String> {
 /// One yt-dlp output line made safe for the log command: the
 /// sentinel token and finished-file path, the download folder and
 /// any other absolute path, URL userinfo and query strings,
-/// credential values (`token=...`, `Bearer ...`), and long hex
-/// tokens are redacted, and the line
+/// credential values (`token=...`, `Bearer ...`), and bare
+/// token-shaped values are redacted, and the line
 /// is cut to `MAX_LOG_LINE_CHARS`. Pure, so tests cover it without
 /// a download.
 pub fn sanitize_log_line(line: &str, secrets: &[&str], download_dir: &Path) -> String {
@@ -1268,7 +1279,7 @@ pub fn sanitize_log_line(line: &str, secrets: &[&str], download_dir: &Path) -> S
     let text = redact_urls(&text);
     let text = redact_credential_values(&text);
     let text = redact_absolute_paths(&text);
-    let text = redact_long_hex(&text);
+    let text = redact_bare_tokens(&text);
     text.chars().take(MAX_LOG_LINE_CHARS).collect()
 }
 
@@ -1493,17 +1504,37 @@ fn redact_absolute_paths(text: &str) -> String {
     out
 }
 
-/// A run of 24+ hex characters is a token, not a video id (11
-/// characters) or a percent; it loses its value.
-fn redact_long_hex(text: &str) -> String {
+/// A bare token with no key naming it loses its value: a run
+/// of 24+ hex characters, or a token-shaped run of 32+ websafe
+/// characters carrying a digit and a letter (the shape
+/// `sanitize_mint_error` in `po_token.rs` already treats as a
+/// token). The second rule is what catches a JWT, a UUID, a
+/// `ya29.` access token, or a base64url session value echoed
+/// on its own, none of which is hex long enough for the first.
+/// Dots, `+`, `=`, and `%` ride inside the run so a dotted or
+/// percent-encoded token is judged whole, while `/` and `:`
+/// break it, so a URL's scheme, host, and path segments are
+/// judged separately and an ordinary URL survives. A video id
+/// (11 characters), a channel id (24), a percent, and a long
+/// digit-free word are none of these and stay.
+fn redact_bare_tokens(text: &str) -> String {
+    fn token_shaped(run: &str) -> bool {
+        // A hex run keeps its rule even with an extension or a
+        // dotted suffix riding in the same run (`<hex>.mp4`).
+        run.split(|ch: char| !ch.is_ascii_hexdigit())
+            .any(|part| part.len() >= 24)
+            || (run.len() >= 32
+                && run.bytes().any(|byte| byte.is_ascii_digit())
+                && run.bytes().any(|byte| byte.is_ascii_alphabetic()))
+    }
     let mut out = String::with_capacity(text.len());
     let mut run = String::new();
     for ch in text.chars().chain(std::iter::once(' ')) {
-        if ch.is_ascii_hexdigit() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '+' | '=' | '%') {
             run.push(ch);
             continue;
         }
-        if run.len() >= 24 {
+        if token_shaped(&run) {
             out.push_str("[redacted]");
         } else {
             out.push_str(&run);
@@ -1810,8 +1841,13 @@ fn temporary_folder_owner(folder: &Path) -> Option<Option<u32>> {
     use std::io::Read;
     let owner = folder.join(TEMPORARY_FOLDER_OWNER_FILE);
     // Opening a FIFO blocks until a writer appears, so a planted
-    // one in a scanned folder must never reach `File::open`.
-    if !std::fs::metadata(&owner).is_ok_and(|metadata| metadata.is_file()) {
+    // one in a scanned folder must never reach `File::open`. The
+    // mark itself is a regular file this app wrote, never a
+    // symbolic link: a planted link to some other file holding
+    // a dead pid would read as a stale owner and let the stale
+    // scan remove a folder still in use, so a link counts as
+    // no mark and the legacy age rule protects the folder.
+    if !std::fs::symlink_metadata(&owner).is_ok_and(|metadata| metadata.is_file()) {
         return None;
     }
     // A process id needs a few bytes; a planted owner file must
@@ -1916,16 +1952,8 @@ fn find_reusable_temporary_folder(
 fn create_temporary_folder(parent: &Path, prefix: &str) -> Option<PathBuf> {
     for _ in 0..16 {
         let folder = parent.join(format!("{prefix}{}", random_token()));
-        match std::fs::create_dir(&folder) {
-            Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ =
-                        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700));
-                }
-                return Some(folder);
-            }
+        match create_dir_owner_only(&folder) {
+            Ok(()) => return Some(folder),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => return None,
         }
@@ -1936,16 +1964,36 @@ fn create_temporary_folder(parent: &Path, prefix: &str) -> Option<PathBuf> {
 /// Marks a temporary folder with this process, so another
 /// instance leaves it alone. Best effort, like the source: without
 /// the mark the folder is only removed once it is a day old.
-/// Anything but a regular file in the mark's place is removed
-/// first: a symbolic link would steer the write onto another
-/// file, and a FIFO would block it until a reader appears,
-/// hanging the worker that claimed the download.
+/// Whatever sits in the mark's place is removed first and the
+/// mark is then created exclusively: checking the old entry and
+/// writing through the path would follow a symbolic link
+/// swapped in between onto another file, or block on a FIFO
+/// swapped in until a reader appears, hanging the worker that
+/// claimed the download. An exclusive create instead fails on
+/// either plant, so the bounded retry removes it and tries
+/// again, and a plant that keeps coming back leaves the folder
+/// unmarked rather than followed.
 fn mark_temporary_folder_owner(folder: &Path) {
+    use std::io::Write;
     let owner = folder.join(TEMPORARY_FOLDER_OWNER_FILE);
-    if std::fs::symlink_metadata(&owner).is_ok_and(|metadata| !metadata.is_file()) {
+    for _ in 0..3 {
         let _ = std::fs::remove_file(&owner);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&owner) {
+            Ok(mut file) => {
+                let _ = file.write_all(std::process::id().to_string().as_bytes());
+                return;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return,
+        }
     }
-    let _ = std::fs::write(&owner, std::process::id().to_string());
 }
 
 /// The temporary folder one run of a job downloads into: the
@@ -5890,6 +5938,26 @@ mod tests {
             sanitize_log_line("tokenizer=fast keyboard=us", &[token], dir),
             "tokenizer=fast keyboard=us"
         );
+        // A bare token with no key naming it is redacted whole:
+        // a JWT, a UUID, a dotted access token, a base64url
+        // value, and a hex value with an extension riding on it.
+        for bare in [
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "ya29.AHES6ZRnQJmK2vX8pL4sT9wY1bN3cD5eF7gH9jK",
+            "abcDEF123-_ghiJKL456mnoPQR789stuVWX",
+            "0123456789abcdef01234567.mp4",
+        ] {
+            let clean = sanitize_log_line(&format!("echo {bare} done"), &[token], dir);
+            assert!(!clean.contains(bare), "{bare} -> {clean}");
+            assert_eq!(clean, "echo [redacted] done", "{bare}");
+        }
+        // A channel id is 24 characters and stays, like the
+        // video id above.
+        assert_eq!(
+            sanitize_log_line("channel UC1234567890abcdefghijkl", &[token], dir),
+            "channel UC1234567890abcdefghijkl"
+        );
         // One line is capped however long yt-dlp made it.
         let long = "x".repeat(MAX_LOG_LINE_CHARS * 3);
         assert_eq!(
@@ -6846,6 +6914,25 @@ mod tests {
         mark_temporary_folder_owner(&folder);
         assert_eq!(
             temporary_folder_owner(&folder),
+            Some(Some(std::process::id()))
+        );
+        // A symbolic link in the mark's place is not followed
+        // either way: it reads as no mark (so the recent folder
+        // survives the stale scan), and marking replaces the
+        // link itself instead of writing the pid through it
+        // onto the file it points at.
+        let linked = downloads.join(".opentubex-download-link");
+        std::fs::create_dir_all(&linked).unwrap();
+        let victim = root.join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, linked.join(TEMPORARY_FOLDER_OWNER_FILE)).unwrap();
+        assert_eq!(temporary_folder_owner(&linked), None);
+        remove_stale_temporary_folders(std::slice::from_ref(&downloads), &temp, &[]);
+        assert!(linked.exists());
+        mark_temporary_folder_owner(&linked);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(
+            temporary_folder_owner(&linked),
             Some(Some(std::process::id()))
         );
         // The same plant in the queue file's place is unusable,

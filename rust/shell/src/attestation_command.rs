@@ -27,7 +27,16 @@
 //! validated at this IPC boundary before they can reach the
 //! producer's URL interpolation, one fetch runs at a time so a
 //! renderer loop cannot amplify into watch-page requests, and
-//! the returned JSON is size-capped before it crosses IPC.
+//! the returned JSON is size-capped before it crosses IPC. On
+//! Android/iOS there is no isolated mint window to consume the
+//! attestation (`po_token` refuses generate there with the
+//! `play-without-po-token` fallback), so producing it would
+//! spend watch-page (and possibly `/att/get`) requests on every
+//! SABR video for a mint that can never run: the command
+//! refuses up front with the same coded
+//! `po-token/unsupported-platform` error, before any network
+//! request, and the renderer stays silent about it because the
+//! watch page already shows the tokenless fallback.
 //!
 //! Validation and output shaping are pure and unit-tested below
 //! without registration: `rustc --edition 2021 --test --cfg
@@ -73,6 +82,15 @@ const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 /// concurrent watch-page request.
 #[cfg_attr(attestation_command_standalone, allow(dead_code))]
 const FETCH_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Whether this platform has an isolated mint window that can
+/// consume produced attestation. Mirrors `po_token_status_for`
+/// in `po_token.rs`: Android/iOS minting is unsupported, so
+/// attestation production is refused there too (see module
+/// docs); every desktop OS mints.
+fn mint_supported(os: &str) -> bool {
+    !matches!(os, "android" | "ios")
+}
 
 /// Shell windows a renderer command may come from, mirroring
 /// `renderer_window` in `po_token.rs`; the `po-token` mint
@@ -259,6 +277,14 @@ pub async fn attestation_produce(
     if !renderer_window(window.label()) {
         return Err(format!("unknown window label {:?}", window.label()));
     }
+    // No mint window on mobile: refuse before validating or
+    // fetching, with `po_token`'s own coded refusal, so no
+    // watch-page request is spent on attestation nothing can
+    // consume. The renderer maps the code to silence; the
+    // tokenless fallback notice is already on the watch page.
+    if !mint_supported(std::env::consts::OS) {
+        return Err(crate::po_token::mobile_mint_refusal_for(std::env::consts::OS).to_string());
+    }
     let (video_id, locale) = validate_inputs(&video_id, locale.as_deref())?;
     // Single-flight is taken before spawning, so a renderer loop
     // is refused here instead of queueing blocking threads that
@@ -282,6 +308,19 @@ pub async fn attestation_produce(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn mobile_has_no_mint_to_consume_attestation() {
+        // Android/iOS refuse before any fetch (the command
+        // returns `po_token`'s coded unsupported-platform
+        // error); desktop platforms produce as before. The
+        // refusal text itself is covered in `po_token`.
+        assert!(!mint_supported("android"));
+        assert!(!mint_supported("ios"));
+        for os in ["linux", "macos", "windows"] {
+            assert!(mint_supported(os), "{os}");
+        }
+    }
 
     #[test]
     fn only_shell_windows_may_ask() {

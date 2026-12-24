@@ -246,6 +246,27 @@ jobs:
           -retry-tests-on-failure -test-iterations 2 \
           "${args[@]}" 2>&1 |
           sed -l -E 's/(([?&]|\\u0026|%26)ip=|\/ip\/|remoteHost\\?":\\?")[0-9A-Fa-f.:%]+/\1redacted/g'
+    # xcodebuild exits zero when no test ran (an emptied test target, a
+    # scheme whose test action was dropped, every test skipped), and the
+    # artifact upload below only proves a bundle exists. Count the tests
+    # in the bundle, like the Android shard script requires its shard to
+    # report tests, so a green run proves tests actually ran and passed.
+    # This step only runs while the job is still green; a failed test
+    # step already turned it red, and the always() upload still follows.
+    - name: Assert simulator tests ran and passed
+      timeout-minutes: 5
+      run: |
+        xcrun xcresulttool get test-results summary --path ios/TestResults.xcresult > "$RUNNER_TEMP/ios-test-summary.json"
+        python3 - <<'PY'
+        import json, os
+        summary = json.load(open(os.environ['RUNNER_TEMP'] + '/ios-test-summary.json'))
+        counts = {key: summary.get(key) for key in ('totalTestCount', 'passedTests', 'failedTests', 'skippedTests')}
+        if any(type(value) is not int or value < 0 for value in counts.values()):
+            raise SystemExit(f'Unknown xcresult summary schema: {counts}')
+        print(f"Simulator tests: {counts}")
+        if counts['totalTestCount'] == 0 or counts['passedTests'] == 0 or counts['failedTests'] != 0:
+            raise SystemExit('The test step exited zero without passing tests')
+        PY
     - name: Find tests that passed only on retry
       timeout-minutes: 10
       if: ${{ !cancelled() }}

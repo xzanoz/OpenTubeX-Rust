@@ -62,7 +62,11 @@
 //! recipient's name sealed AES-256-GCM under the privacy
 //! key exactly as the source's
 //! `encryptSyncServerDeviceInfo`, proven offline against
-//! a WebCrypto vector with a fixed IV. One honest limit:
+//! a WebCrypto vector with a fixed IV. A seal or approve
+//! failure after the claim keeps the claim (the source's
+//! `pairingApproval`), so retrying the same code re-sends
+//! the sealed payload instead of claiming an
+//! already-claimed session. One honest limit:
 //! the approver path is proven only against a fake
 //! transport offline, not against a live sync server.
 //! [`pairing_handler`] is the legacy synchronous entry
@@ -1052,6 +1056,33 @@ enum PairingFlow {
     /// This device redeemed an invite and waits for the
     /// inviting account to approve its session.
     Recipient(Box<RecipientFlow>),
+    /// This device claimed a scanned request but sealing
+    /// or approving it failed, so the claim is kept for a
+    /// retry of the same code (the source's
+    /// `pairingApproval`): the session is already claimed,
+    /// and claiming it again would be refused, leaving the
+    /// other device waiting on a session nobody can
+    /// approve. A different code, or any other action,
+    /// drops it.
+    Approver(Box<ApproverFlow>),
+}
+
+/// A claimed approval awaiting its seal or its approve
+/// call. `token` is the fresh session token the claim
+/// minted for the new device; it is wiped on drop and
+/// never `Debug`-printed (the flow enum has no `Debug`).
+struct ApproverFlow {
+    bound: BoundPairingQrRequest,
+    approving_device_id: String,
+    comparison_code: String,
+    token: String,
+    encrypted_payload: Option<String>,
+}
+
+impl Drop for ApproverFlow {
+    fn drop(&mut self) {
+        wipe_string(&mut self.token);
+    }
 }
 
 struct RecipientFlow {
@@ -1587,8 +1618,29 @@ fn pairing_action_with<T: PairingTransport>(
             )
             .ok_or_else(|| "The pairing approval could not be prepared.".to_owned())?;
 
+            // A retry of the same code after a failed seal
+            // or approve reuses the kept claim, as in the
+            // source: the session is already claimed, so
+            // claiming again would be refused and the other
+            // device would wait on a session nobody can
+            // approve. Anything else replaces the old flow.
             let replaced = state.begin()?;
-            cancel_replaced(replaced, &mut make_transport);
+            let mut approval = match replaced {
+                Some(PairingFlow::Approver(flow))
+                    if flow.bound.request == request
+                        && flow.approving_device_id == approving_device_id
+                        && account_id
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .is_none_or(|id| id == flow.bound.account_id) =>
+                {
+                    Some(flow)
+                }
+                other => {
+                    cancel_replaced(other, &mut make_transport);
+                    None
+                }
+            };
             let approved = (|| {
                 let mut client = PairingClient::with_transport(
                     &request.origin,
@@ -1596,63 +1648,82 @@ fn pairing_action_with<T: PairingTransport>(
                     make_transport(&request.origin),
                 )
                 .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
-                let mut claim = client
-                    .claim_session(&request, &encrypted_device_info)
-                    .map_err(exchange_error)?;
-                // The claim must be this request, claimed
-                // for the account the renderer is signed in
-                // to (when it named one), unapproved, and
-                // unexpired, as in the source; anything else
-                // is not the session the user confirmed, and
-                // nothing is sealed or approved for it.
-                let claimed_account_id =
-                    claim.session.account_id.clone().ok_or_else(|| {
+                if approval.is_none() {
+                    let mut claim = client
+                        .claim_session(&request, &encrypted_device_info)
+                        .map_err(exchange_error)?;
+                    // The claim must be this request, claimed
+                    // for the account the renderer is signed in
+                    // to (when it named one), unapproved, and
+                    // unexpired, as in the source; anything else
+                    // is not the session the user confirmed, and
+                    // nothing is sealed or approved for it. Only
+                    // a claim that passes is kept for a retry.
+                    let claimed_account_id = claim.session.account_id.clone().ok_or_else(|| {
                         "The pairing request changed on the sync server.".to_owned()
                     })?;
-                if account_id
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                    .is_some_and(|id| id != claimed_account_id)
-                {
-                    return Err("The pairing request changed on the sync server.".to_owned());
+                    if account_id
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .is_some_and(|id| id != claimed_account_id)
+                    {
+                        return Err("The pairing request changed on the sync server.".to_owned());
+                    }
+                    let bound =
+                        bind_pairing_request_to_account(request.clone(), claimed_account_id)
+                            .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+                    if !claim.session.matches_bound_request(&bound, false, now_ms()) {
+                        return Err("The pairing request changed on the sync server.".to_owned());
+                    }
+                    approval = Some(Box::new(ApproverFlow {
+                        bound,
+                        approving_device_id: approving_device_id.to_owned(),
+                        comparison_code: comparison_code.clone(),
+                        token: std::mem::take(&mut claim.jwt),
+                        encrypted_payload: None,
+                    }));
                 }
-                let bound = bind_pairing_request_to_account(request.clone(), claimed_account_id)
-                    .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
-                if !claim.session.matches_bound_request(&bound, false, now_ms()) {
-                    return Err("The pairing request changed on the sync server.".to_owned());
+                let flow = approval.as_mut().expect("claimed or kept above");
+                if flow.encrypted_payload.is_none() {
+                    // The transfer carries the claim's fresh
+                    // token for the new device, as in the
+                    // source, never this device's account token.
+                    let mut transfer = PairingPrivacyTransfer {
+                        username: username.to_owned(),
+                        token: flow.token.clone(),
+                        key: privacy_key.to_owned(),
+                        salt: privacy_salt.to_owned(),
+                        version: PRIVACY_FORMAT_VERSION,
+                        verification_code: flow.comparison_code.clone(),
+                    };
+                    let sealed = encrypt_pairing_key(
+                        &mut ShellHpke,
+                        &mut OsEntropy,
+                        &flow.bound,
+                        approving_device_id,
+                        &transfer,
+                    );
+                    wipe_string(&mut transfer.token);
+                    wipe_string(&mut transfer.key);
+                    wipe_string(&mut transfer.salt);
+                    flow.encrypted_payload = Some(sealed.map_err(|error| {
+                        error.message().map(str::to_owned).unwrap_or_else(|| {
+                            "The pairing approval could not be sealed.".to_owned()
+                        })
+                    })?);
                 }
-                // The transfer carries the claim's fresh
-                // token for the new device, as in the
-                // source, never this device's account token.
-                let mut transfer = PairingPrivacyTransfer {
-                    username: username.to_owned(),
-                    token: std::mem::take(&mut claim.jwt),
-                    key: privacy_key.to_owned(),
-                    salt: privacy_salt.to_owned(),
-                    version: PRIVACY_FORMAT_VERSION,
-                    verification_code: comparison_code.clone(),
-                };
-                let sealed = encrypt_pairing_key(
-                    &mut ShellHpke,
-                    &mut OsEntropy,
-                    &bound,
-                    approving_device_id,
-                    &transfer,
-                );
-                wipe_string(&mut transfer.token);
-                wipe_string(&mut transfer.key);
-                wipe_string(&mut transfer.salt);
-                let encrypted_payload = sealed.map_err(|error| {
-                    error
-                        .message()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| "The pairing approval could not be sealed.".to_owned())
-                })?;
+                let encrypted_payload = flow.encrypted_payload.as_deref().expect("sealed above");
                 client
-                    .approve_session(&request.session_id, approving_device_id, &encrypted_payload)
+                    .approve_session(&request.session_id, approving_device_id, encrypted_payload)
                     .map_err(exchange_error)
             })();
-            state.finish(None);
+            // Success clears the claim; a failure after the
+            // claim keeps it so the same code can retry
+            // without claiming again.
+            state.finish(match approved {
+                Ok(()) => None,
+                Err(_) => approval.map(PairingFlow::Approver),
+            });
             approved?;
             Ok(serde_json::json!({
                 "state": "approved",
@@ -3396,6 +3467,103 @@ mod tests {
         assert!(refused.contains("changed on the sync server"), "{refused}");
         assert_eq!(fake.requests().len(), 2);
         assert!(fake.requests()[1].1.ends_with("/claim"));
+    }
+
+    #[test]
+    fn approver_retry_reuses_the_claim_after_a_failed_approve() {
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        // Claim succeeds, the approve PUT is refused once,
+        // then accepted: the source keeps `pairingApproval`
+        // and its Try Again only re-sends the approval,
+        // because the session is already claimed and a
+        // second claim would be refused.
+        fake.queue(vec![
+            FlowResponse::Fixed(200, claim_body()),
+            FlowResponse::Fixed(500, "{}".to_owned()),
+            FlowResponse::Fixed(204, String::new()),
+        ]);
+        let code = qr_code();
+        let refused = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect_err("approve refused");
+        assert!(refused.contains("HTTP 500"), "{refused}");
+        let approved = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect("retry approved");
+        assert_eq!(approved["state"], "approved");
+        let sent = fake.sent();
+        assert_eq!(sent.len(), 3);
+        assert!(sent[0].1.ends_with("/claim"), "{}", sent[0].1);
+        assert_eq!(sent[1].0, "PUT");
+        // The retry is the same PUT with the same sealed
+        // payload, not a second claim or a re-seal.
+        assert_eq!(sent[2].0, "PUT");
+        assert_eq!(sent[2].1, sent[1].1);
+        assert_eq!(sent[2].3, sent[1].3);
+        // Success cleared the kept claim.
+        assert!(flow_status(&state, &fake)
+            .expect_err("no session")
+            .contains("No pairing session"));
+
+        // A different code after a failed approve drops the
+        // kept claim and claims afresh instead of approving
+        // the old session under the new code.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        fake.queue(vec![
+            FlowResponse::Fixed(200, claim_body()),
+            FlowResponse::Fixed(500, "{}".to_owned()),
+            FlowResponse::Fixed(200, claim_body()),
+        ]);
+        flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect_err("approve refused");
+        let mut other = vector_request().request;
+        other.recipient_device_name = "Other laptop".to_owned();
+        let other_code = create_pairing_qr_payload(&other).expect("other code");
+        // The fresh claim's session echoes the first
+        // request, so it stops at the match check; what
+        // matters is that a claim was sent, not a PUT.
+        flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&other_code),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect_err("changed");
+        let sent = fake.sent();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[2].0, "POST");
+        assert!(sent[2].1.ends_with("/claim"), "{}", sent[2].1);
     }
 
     #[test]

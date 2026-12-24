@@ -34,6 +34,11 @@ const CONCURRENCY = 6
 // must become a recorded failure, not an out-of-memory gate
 // session. The 30s timeout bounds time, not bytes.
 const MAX_BODY_BYTES = 64 * 1024 * 1024
+// The Rust dist wasm is ~1.2 MB. A stub wasm (magic bytes plus a
+// few filler bytes) beside a JS-only shell used to satisfy the
+// wasm check and earn the clean verdict; below this floor the
+// new build is treated as naming no real wasm.
+const MIN_WASM_BYTES = 64 * 1024
 
 // Reports name origin + pathname only: a query string can
 // carry a signed asset or a token, and neither belongs in
@@ -143,8 +148,31 @@ function assetRefs(html) {
     // image, which load exactly like an <img>. The attribute
     // name needs a boundary: data-src/data-href load nothing,
     // and counting them let a data-src wasm satisfy the gate.
-    ...[...html.matchAll(/<(?:script|link|img|source|iframe|frame|portal|fencedframe|video|audio|embed|track|object|input|image|use|feimage|body|table|td|th)\b[^>]*?[\s/](?:src|href|poster|data|background)\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/gi)]
+    ...[...html.matchAll(/<(?:script|img|source|iframe|frame|portal|fencedframe|video|audio|embed|track|object|input|image|use|feimage|body|table|td|th)\b[^>]*?[\s/](?:src|href|poster|data|background)\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/gi)]
       .map(match => decodeEntities(match[1] ?? match[2])),
+    // A <link> loads only for load rels: rel=canonical/alternate/
+    // author name another document for crawlers and readers, and
+    // counting one fetched that document as build weight (or
+    // failed the run when it 404ed) for a file no phone loads.
+    ...[...html.matchAll(/<link\b[^>]*>/gi)].flatMap(match => {
+      const tag = match[0]
+      const rel = /(?:^|[\s/])rel\s*=\s*(?:["']([^"']*)["']|([^\s>]+))/i
+        .exec(tag)
+      const kinds = (rel?.[1] ?? rel?.[2] ?? '').toLowerCase().split(/\s+/)
+      if (!kinds.some(kind => ['stylesheet', 'preload',
+        'modulepreload', 'icon', 'apple-touch-icon',
+        'apple-touch-startup-image', 'manifest',
+        'mask-icon'].includes(kind))) return []
+      const href = /(?:^|[\s/])href\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i
+        .exec(tag)
+      return href ? [decodeEntities(href[1] ?? href[2])] : []
+    }),
+    // An inline style loads like a <style> block: a hero image in
+    // style="background:url(...)" named no attribute or block the
+    // scans above see, so it vanished from both totals.
+    ...[...html.matchAll(/<[a-z][^>]*?[\s/]style\s*=\s*(?:["']([^"']*)["']|([^\s>]+))/gi)]
+      .flatMap(match => codeRefs(
+        decodeEntities(match[1] ?? match[2]), true)),
     // srcset candidates are named assets too, and a preload
     // link's imagesrcset names the same candidates. A data:
     // candidate is not a network asset and its commas are
@@ -232,20 +260,38 @@ function assetRefs(html) {
   ]
 }
 
+// Measured identity is origin + decoded pathname: the same file
+// spelled app.js?v=1, app.js?v=2, and %61pp.js is one load of one
+// file, and counting every spelling let a build inflate (or a
+// comparison deflate) its total by repeating references.
+function assetKey(url) {
+  const parsed = new URL(url)
+  let path = parsed.pathname
+  try { path = decodeURIComponent(path) } catch { /* keep raw */ }
+  return parsed.origin + path
+}
+
 export function assetUrls(html, pageUrl) {
-  const urls = new Set()
+  const urls = new Map()
+  // The page naming itself (index.html, ./) is not an asset:
+  // counting it again inflates the total with the shell twice.
+  const pageKey = assetKey(pageUrl)
+    .replace(/\/index\.html?$/i, '').replace(/\/+$/, '')
   for (const ref of assetRefs(html)) {
     let url
     try { url = new URL(ref, pageUrl) } catch { continue }
     if (url.origin !== new URL(pageUrl).origin) continue
     if (!/^https?:$/.test(url.protocol)) continue
     url.hash = ''
-    urls.add(url.href)
+    const key = assetKey(url.href)
+    if (key.replace(/\/index\.html?$/i, '').replace(/\/+$/, '') ===
+        pageKey) continue
+    if (!urls.has(key)) urls.set(key, url.href)
     // One past the cap as a sentinel: measureOnce can then tell
     // exactly-at-cap (complete) from over-cap (truncated).
     if (urls.size > MAX_ASSETS) break
   }
-  return [...urls]
+  return [...urls.values()]
 }
 
 // Cross-origin load references are not measured (the caveat says
@@ -260,7 +306,11 @@ function externalAssetUrls(html, pageUrl) {
     if (!/^https?:$/.test(url.protocol)) continue
     if (url.origin === new URL(pageUrl).origin) continue
     url.hash = ''
-    urls.add(url.href)
+    urls.add(assetKey(url.href))
+    // Capped like the same-origin set: past the cap the count is
+    // a floor that already withholds the clean verdict, and an
+    // unbounded set is memory a hostile page controls.
+    if (urls.size > MAX_ASSETS) break
   }
   return urls
 }
@@ -339,8 +389,8 @@ async function fetchBytes(url, fetchImpl, keepBody = false) {
     const headersMs = performance.now() - start
     // Stream with a cap instead of arrayBuffer(): an endless or
     // huge body is a recorded failure, not an OOM. The first
-    // four bytes ride along so a .wasm asset can be magic-checked
-    // without keeping every body.
+    // bytes ride along so a .wasm asset can be magic-checked and
+    // an HTML fallback body sniffed without keeping every body.
     const chunks = []
     let total = 0
     const reader = response.body?.getReader?.()
@@ -386,7 +436,7 @@ async function fetchBytes(url, fetchImpl, keepBody = false) {
     return {
       url, status: response.status, bytes: body.byteLength,
       sha256: sha256(body),
-      head: [...body.slice(0, 4)],
+      head: [...body.slice(0, 16)],
       contentType: response.headers?.get?.('content-type') ?? null,
       // After a redirect the bytes belong to the final URL, not
       // the requested one; record it so the pair is auditable
@@ -432,6 +482,7 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
   const unmeasuredUrls = new Set()
   let baseHref = false
   let metaRefresh = false
+  let dynamicLoadCount = 0
   if (page.status === 200 && !page.error) {
     const html = new TextDecoder().decode(page.body)
     for (const url of externalAssetUrls(html, page.finalUrl)) {
@@ -447,6 +498,14 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
     // not the build it ends up running.
     metaRefresh = /<meta\b[^>]*?[\s/]http-equiv\s*=\s*(?:["']\s*refresh\s*["']|refresh\b)/i
       .test(live)
+    // A boot script loading through a computed address
+    // (import(`./${name}.js`), import('./a' + b), a worker from a
+    // variable) names no file any scan can fetch or count, so the
+    // bundle it loads vanished under the clean verdict. Literal
+    // spellings are measured above; computed ones are flagged.
+    dynamicLoadCount = inlineScripts(html).reduce((count, block) =>
+      count + [...block.matchAll(
+        /\b(?:import|importScripts)\s*\(\s*(?:`[^`]*\$\{|["'][^"']*["']\s*\+|(?!["'`]))|\bnew\s+(?:Worker|SharedWorker)\s*\(\s*(?:`[^`]*\$\{|(?!["'`]))|\bserviceWorker\s*\.\s*register\s*\(\s*(?:`[^`]*\$\{|(?!["'`]))/g)].length, 0)
     const found = assetUrls(html, page.finalUrl)
     // assetUrls returns one sentinel past the cap; only over-cap
     // means the byte total is a floor, not the build size.
@@ -458,8 +517,7 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
     // Measured identity is origin + pathname: a lazy reference to
     // an already-measured file under a query spelling is counted
     // already, not an unmeasured asset.
-    const measured = new Set([page.finalUrl, ...queue]
-      .map(url => { const u = new URL(url); return u.origin + u.pathname }))
+    const measured = new Set([page.finalUrl, ...queue].map(assetKey))
     await Promise.all(Array.from(
       { length: Math.min(CONCURRENCY, queue.length) }, async () => {
         while (next < queue.length) {
@@ -475,9 +533,9 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
               if (!/^https?:$/.test(parsed.protocol)) continue
               parsed.hash = ''
               if (parsed.origin !== new URL(page.finalUrl).origin) {
-                externalUrls.add(parsed.href)
-              } else if (!measured.has(parsed.origin + parsed.pathname)) {
-                unmeasuredUrls.add(parsed.href)
+                externalUrls.add(assetKey(parsed.href))
+              } else if (!measured.has(assetKey(parsed.href))) {
+                unmeasuredUrls.add(assetKey(parsed.href))
               }
             }
           }
@@ -503,6 +561,16 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
         // Hash and byte count alone cannot tell a wasm from any
         // other same-size body the server handed back.
         asset.error = 'missing \\0asm magic bytes'
+      }
+      else if (/\.(?:m?js|css|wasm|json|map|png|jpe?g|gif|webp|ico|woff2?|ttf|mp4|webm|mp3)$/i.test(path) &&
+        /^\s*(?:<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>])/i.test(
+          String.fromCharCode(...(asset.head ?? []))
+            .replace(/^\ufeff/, ''))) {
+        // The fallback shell served as text/plain (or with no
+        // content-type at all) evaded the header check below:
+        // the body itself says it is HTML, whatever the header
+        // claims, and a .js/.css/.json asset cannot be.
+        asset.error = 'HTML body for a non-HTML asset (SPA fallback?)'
       }
       else if (/text\/html/i.test(asset.contentType ?? '') &&
         /\.(?:js|mjs|css|wasm|json|map|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|mp4|webm|mp3|ya?ml|txt)$/i.test(path)) {
@@ -549,13 +617,22 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
     unmeasuredAssetCount: unmeasuredUrls.size,
     baseHref,
     metaRefresh,
+    dynamicLoadCount,
+    // A redirect that adds or changes the query lets the server
+    // pick a different build by query while the report (origin +
+    // pathname only) reads as the plain URL that was requested.
+    queryRedirect: new URL(page.finalUrl).search !==
+      new URL(pageUrl).search,
+    assetSha256: assets.map(asset => asset.sha256 ?? 'fetch-failed')
+      .sort(),
     // Assets that redirected (another origin, or another path on
     // this origin) were counted at their target's bytes under the
     // requested name; a same-origin hop to a different file is
     // the same mislabel as a cross-origin one.
     redirectedAssetCount: assets.filter(asset =>
       new URL(asset.finalUrl).origin !== new URL(page.finalUrl).origin ||
-      new URL(asset.finalUrl).pathname !== new URL(asset.url).pathname).length,
+      new URL(asset.finalUrl).pathname !== new URL(asset.url).pathname ||
+      new URL(asset.finalUrl).search !== new URL(asset.url).search).length,
     totalMs: Math.round(performance.now() - start),
     html: { status: page.status, bytes: page.bytes, headersMs: page.headersMs },
     assetCount: assets.length,
@@ -588,6 +665,14 @@ export async function compareLoads(
     if (parsed.hash) {
       throw new Error(`${label} must not carry a #fragment; ` +
         'fragments are never fetched, so it would measure the shell')
+    }
+    // A query can make the server hand back a different (lighter)
+    // build than the plain URL serves, and the report strips
+    // queries, so the evidence would read as the plain build.
+    if (parsed.search) {
+      throw new Error(`${label} must not carry a ?query; ` +
+        'the report records origin + pathname only, so a query ' +
+        'build would read as the plain one')
     }
   }
   if (head !== null && !/^[0-9a-f]{7,40}$/i.test(head)) {
@@ -663,7 +748,7 @@ export async function compareLoads(
   const redirected = [['new', newUrl], ['old', oldUrl]].some(
     ([label, url]) => summary[label].runs.some(run =>
       identity(run.finalUrl) !== identity(url) ||
-      run.redirectedAssetCount > 0))
+      run.queryRedirect || run.redirectedAssetCount > 0))
   const externalAssets = ['new', 'old'].some(label =>
     summary[label].runs.some(run => run.externalAssetCount > 0))
   const unmeasuredAssets = ['new', 'old'].some(label =>
@@ -672,18 +757,44 @@ export async function compareLoads(
     summary[label].runs.some(run => run.baseHref))
   const metaRefresh = ['new', 'old'].some(label =>
     summary[label].runs.some(run => run.metaRefresh))
+  const dynamicLoads = ['new', 'old'].some(label =>
+    summary[label].runs.some(run => run.dynamicLoadCount > 0))
   // Identical bytes under two URLs are one build compared
   // against itself, whatever the paths or hosts say: the
   // same-build identity check only catches the same address,
   // not a copy of the dist served elsewhere.
   const fingerprints = label =>
     new Set(summary[label].runs.map(run => run.contentFingerprint))
-  const sameContent = !summary.new.failures.length &&
+  const identicalContent = !summary.new.failures.length &&
     !summary.old.failures.length &&
     summary.new.runs.every(run => run.assetCount > 0) &&
     summary.old.runs.every(run => run.assetCount > 0) &&
     fingerprints('new').size === 1 && fingerprints('old').size === 1 &&
     [...fingerprints('new')][0] === [...fingerprints('old')][0]
+  // One dummy asset (or a stub wasm) added to a copy of the other
+  // build breaks the identical fingerprint while changing
+  // nothing measured: if every asset hash of one side appears in
+  // the other, it is that build plus decoration, not a new build
+  // that happens to share a vendor chunk.
+  const containsAll = (big, small) => {
+    const counts = new Map()
+    for (const hash of big) counts.set(hash, (counts.get(hash) ?? 0) + 1)
+    return small.every(hash => {
+      const left = counts.get(hash) ?? 0
+      if (!left) return false
+      counts.set(hash, left - 1)
+      return true
+    })
+  }
+  const copyPlusDecoration = !summary.new.failures.length &&
+    !summary.old.failures.length &&
+    summary.new.runs[0].assetCount > 0 &&
+    summary.old.runs[0].assetCount > 0 &&
+    (containsAll(summary.new.runs[0].assetSha256,
+      summary.old.runs[0].assetSha256) ||
+     containsAll(summary.old.runs[0].assetSha256,
+      summary.new.runs[0].assetSha256))
+  const sameContent = identicalContent || copyPlusDecoration
   const anyFailures = summary.new.failures.length > 0 ||
     summary.old.failures.length > 0
   const assetIssue = ['new', 'old'].some(label =>
@@ -693,8 +804,9 @@ export async function compareLoads(
   // a broken or JS-only shell whose byte total understates the
   // build the gate is about, however clean its fetches look. The
   // old build legitimately ships no wasm, so only `new` is held.
-  const newNoWasm = summary.new.runs.some(
-    run => run.wasmAssets.length === 0)
+  const newNoWasm = summary.new.runs.some(run =>
+    Math.max(0, ...run.wasmAssets.map(asset => asset.bytes)) <
+      MIN_WASM_BYTES)
   // The runbook measures 5 runs; a median of one lucky fetch is
   // an anecdote, so fewer runs cannot earn the clean verdict.
   const tooFewRuns = runs < 5
@@ -707,7 +819,8 @@ export async function compareLoads(
   // in its warning field without renaming the verdict.
   const hasWarnings = sameBuild || sameContent || contentChanged ||
     redirected || externalAssets || unmeasuredAssets || baseHref ||
-    metaRefresh || assetIssue || newNoWasm || tooFewRuns || !head
+    metaRefresh || dynamicLoads || assetIssue || newNoWasm ||
+    tooFewRuns || !head
   return {
     schemaVersion: 1,
     kind: 'opentubex-gate-load-comparison',
@@ -766,10 +879,18 @@ export async function compareLoads(
         'browser navigates away from the measured page, so the ' +
         'numbers describe a shell it leaves, not the build it runs'
     } : {}),
+    ...(dynamicLoads ? {
+      dynamicWarning: 'a build boot script loads through a ' +
+        'computed address (template/concatenated import, worker ' +
+        'from a variable; see dynamicLoadCount per run): that ' +
+        'load names no file this script can count, so the total ' +
+        'understates that build'
+    } : {}),
     ...(sameContent ? {
-      sameContentWarning: 'new and old served identical bytes ' +
-        '(same page and asset hashes under different URLs): this ' +
-        'compares a build against a copy of itself and proves nothing'
+      sameContentWarning: 'new and old served identical bytes, ' +
+        'or one contains every asset of the other (a copy plus ' +
+        'decoration): this compares a build against itself and ' +
+        'proves nothing'
     } : {}),
     ...(sameBuild ? {
       warning: 'new and old resolve to the same URL (origin + ' +
@@ -787,9 +908,11 @@ export async function compareLoads(
         `${MAX_ASSETS}-asset cap: its byte total understates that build`
     } : {}),
     ...(newNoWasm ? {
-      wasmWarning: 'the new build named no .wasm asset in at ' +
-        'least one run: a Rust dist without its wasm is a broken ' +
-        'or JS-only shell, and its byte total understates the build'
+      wasmWarning: 'the new build named no real .wasm asset in ' +
+        `at least one run (none, or only stub-sized under ` +
+        `${MIN_WASM_BYTES} bytes): a Rust dist without its wasm ` +
+        'is a broken or JS-only shell, and its byte total ' +
+        'understates the build'
     } : {}),
     ...(tooFewRuns ? {
       runsWarning: `only ${runs} run(s): the runbook measures 5, ` +
@@ -846,8 +969,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       head: args.head ?? null
     })
     const json = JSON.stringify(report, null, 2)
-    if (args.out) await writeFile(args.out, json + '\n')
     console.log(json)
+    // Never overwrite an earlier report: rerunning until a clean
+    // verdict replaces a warned one is cherry-picking with the
+    // evidence file as the eraser. Keep or rename the old file.
+    if (args.out) {
+      await writeFile(args.out, json + '\n', { flag: 'wx' })
+    }
     // Exit status carries the verdict too: a script that checks
     // only $? must not read a warned or failed measurement as
     // success. The JSON above is still written either way.

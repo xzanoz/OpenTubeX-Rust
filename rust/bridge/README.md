@@ -577,14 +577,27 @@ runbook):
    the phone run.
 5. Measure load against the old build with the script, never by
    claim: `node rust/bridge/gate-measure.mjs --new <dist URL>
-   --old <old build URL> --runs 5 --out gate-load.json`. Its JSON
-   also always carries `"passed": false`: Node fetch (HTML +
-   same-origin assets, wasm included) is not a phone browser, and
-   different origins are flagged in the output, as is comparing a
-   build against itself (same origin + pathname after redirects,
-   query differences and `/dist/` vs `/dist/index.html` included).
-   Report URLs are origin + pathname only, so a signed asset or
-   token query never lands in the gate evidence.
+   --old <old build URL> --runs 5 --head "$(git rev-parse HEAD)"
+   --out gate-load.json`. Both URLs are plain, with no `?query`,
+   `#fragment`, or userinfo: the script refuses those, because
+   the report records origin + pathname only and a query build
+   would read as the plain one. Its JSON also always carries
+   `"passed": false`: Node fetch (HTML + same-origin assets,
+   wasm included) is not a phone browser, and different origins
+   are flagged in the output, as is comparing a build against
+   itself (same origin + pathname after redirects and
+   `/dist/` vs `/dist/index.html` included, a copy of the other
+   build plus a dummy asset included), a stub-sized wasm, a
+   computed boot load, and any redirect that adds a query. Only
+   `measured-manual-pending` with exit code 0 is a clean
+   measurement, and it is still not a gate pass: check its
+   `head` equals the recorded HEAD, its `generatedAt` is this
+   session (an old report replayed proves nothing), and its
+   per-run `contentSha256`/`wasmAssets` hashes match the dist
+   the phone ran before recording it. `--out` never overwrites
+   an earlier report; rename or keep the old file and write the
+   rerun to a new name, so a warned run cannot be erased by
+   rerunning until clean.
 
 ### Checklist (what each item proves, and what it does not)
 

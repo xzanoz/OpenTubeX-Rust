@@ -997,11 +997,14 @@ test('wrapper ending and nested claims veto; phrase words scrub', () => {
       false, JSON.stringify(extra))
   }
   // History is not the ending: signed out and unpressed
-  // before signing in and following still passes.
+  // before signing in and following, with the chat count
+  // rising and the redeemable count falling, still passes.
   assert.equal(recordTwitchAccountEvidence(wrap({
     events: [
-      { signedOut: true, followPressed: false, chatError: 'x' },
-      { signedIn: true, followPressed: true, chatError: null }]
+      { signedOut: true, followPressed: false, chatError: 'x',
+        chatMessages: 2, redeemEnabled: 1 },
+      { signedIn: true, followPressed: true, chatError: null,
+        chatMessages: 3, redeemEnabled: 0 }]
   })).passed, true)
 
   // One word of a passphrase posing as a message id is that
@@ -1193,7 +1196,11 @@ test('wrapper log present but empty or clickless vetoes the pass', () => {
     passed: false, verdict: 'manual-pending', errors: [],
     ...extra, recorderSnapshot: complete({ live: true })
   })
-  const events = [{ signedIn: true, followPressed: true, chatError: null }]
+  const events = [
+    { signedOut: true, followPressed: false, chatError: null,
+      chatMessages: 2, redeemEnabled: 1 },
+    { signedIn: true, followPressed: true, chatError: null,
+      chatMessages: 3, redeemEnabled: 0 }]
   const clicks = [
     { kind: 'chat-send', disabled: false },
     { kind: 'redeem', disabled: false },
@@ -1216,4 +1223,75 @@ test('wrapper log present but empty or clickless vetoes the pass', () => {
   }
   assert.equal(
     recordTwitchAccountEvidence(wrap({ events, clicks })).passed, true)
+})
+
+test('suffix claims, neutral secrets, credential ids, flat logs veto', () => {
+  // An error or failure named by suffix, a *Status failure,
+  // an invalid/timed-out flag, and an HTTP code under its
+  // other names veto beside otherwise clean evidence.
+  for (const extra of [
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      chatError: 'send failed' } },
+    { chat: { status: 'sent',
+      messages: [{ id: 'msg-1', sendStatus: 'failed' }] } },
+    { redeem: { status: 'redeemed', redemptions: [{ id: 'red-1' }],
+      lastError: 'nope', problem: 'denied' } },
+    { follow: { status: 'following', follows: [{ id: '456' }],
+      invalid: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      timedOut: true, httpCode: 500 } },
+    { redeem: { status: 'redeemed', redemptions: [{ id: 'red-1' }],
+      notRedeemed: true, responseStatus: 503 } }
+  ]) {
+    assert.equal(
+      recordTwitchAccountEvidence(complete({ live: true, ...extra }))
+        .passed,
+      false, JSON.stringify(extra))
+  }
+
+  // A credential shape in a neutral field, a dotted or
+  // spaced secret key, and an id that is itself a bare
+  // credential are scrubbed or refused, never echoed.
+  for (const extra of [
+    { note: 'Authorization: Bearer planted-neutral' },
+    { homepage: 'https://x.invalid/?token=planted-neutral' },
+    { 'api.key': 'planted-neutral' },
+    { 'client id': 'planted-neutral' }
+  ]) {
+    const snapshot = complete({ live: true, ...extra })
+    snapshot.chat.messages = [{ id: 'planted-neutral' }]
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual([report.passed, report.sections.chat.ids],
+      [false, []], JSON.stringify(extra))
+    assert.ok(!JSON.stringify(report).includes('planted-neutral'))
+  }
+  for (const id of ['live_123456_planted-stream',
+    'ghp_' + 'A'.repeat(36)]) {
+    const snapshot = complete({ live: true })
+    snapshot.chat.messages = [{ id }]
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual([report.passed, report.sections.chat.ids],
+      [false, []], id)
+    assert.ok(!JSON.stringify(report).includes(id))
+  }
+
+  // A wrapper log with only a clean ending -- already signed
+  // in, already following, counts that never moved -- does
+  // not back the skeleton beside it, however the clicks read.
+  const wrap = (events) => ({
+    passed: false, verdict: 'manual-pending', errors: [], events,
+    clicks: [{ kind: 'chat-send' }, { kind: 'redeem' },
+      { kind: 'follow' }],
+    recorderSnapshot: complete({ live: true })
+  })
+  assert.equal(recordTwitchAccountEvidence(wrap([
+    { signedIn: true, followPressed: true, chatError: null,
+      chatMessages: 3, redeemEnabled: 0 }
+  ])).passed, false)
+  assert.equal(recordTwitchAccountEvidence(wrap([
+    { signedOut: true, followPressed: false, chatError: null,
+      chatMessages: 3, redeemEnabled: 0 },
+    { signedIn: true, followPressed: true, chatError: null,
+      chatMessages: 3, redeemEnabled: 0 }
+  ])).passed, false)
 })

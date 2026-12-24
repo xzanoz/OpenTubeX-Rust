@@ -16,7 +16,9 @@
 // press play, and let it run; media pages (.externalMediaPage)
 // and played seconds from the media clock (<video>, or <audio>
 // for SoundCloud tracks) are appended as they
-// are seen, and a search submitted by hand is snapshotted the
+// are seen (played seconds advance no faster than the
+// playback rate, so a seek is not watching), and a search
+// submitted by hand is snapshotted the
 // same way. Call __externalDesktop.finish() at the end and save
 // the printed JSON as external-console.json next to the session
 // logs. Do not sign in anywhere: watching needs no account, and
@@ -91,7 +93,7 @@
     // Bare credential formats need no label to be secrets: a
     // provider token in a heading or alert is still that
     // token in the evidence.
-    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,})/g,
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|live_\d+_[A-Za-z0-9_-]{8,})/g,
       '[redacted]')
     // A PEM block is a secret whole: header, body, and an
     // unterminated body alike, never only its first line.
@@ -109,6 +111,10 @@
       '$1[redacted]')
     .replace(/([?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|password|session|secret)=)[^&\s"]+/gi,
       '$1[redacted]')
+    // A percent-encoded separator hides the same label:
+    // token%3D<value> in a heading is that token kept.
+    .replace(/\b(token|secret|api[-_ ]?key|client[-_ ]?id|password|session|auth|code|key)(%3d|%3a)([^\s&%"']+)/gi,
+      '$1$2[redacted]')
     // An unquoted passphrase or recovery phrase is spaces
     // and all: eating only its first word leaves the rest.
     // Quoted values are left to the quoted pattern below.
@@ -116,17 +122,22 @@
       '$1$2[redacted]')
     .replace(/\b((?:recovery|seed)[-_ ]phrase|mnemonic|private[-_ ]key)(?:["']?\s*(?:[:=]\s*|(?:is|was)\s+)|\s+)(?!\s*["'])[^\n\r}]+/gi,
       '$1 [redacted]')
+    // A secret named in a sentence is spaces and all the
+    // same way: 'token is <words>' keeps only its first
+    // word under the generic pattern below.
+    .replace(/\b((?:access|refresh|auth|id)[-_ ]?token|token|secret|api[-_ ]?key|client[-_ ]?secret|stream[-_ ]?key)(["']?\s*(?:is|was)\s+)(?!\s*["'])[^\n\r}]+/gi,
+      '$1$2[redacted]')
     // Bare labels too: a device code reported as plain
     // "code:", "key:", "auth:", or "pass:" is still a
     // credential. Word-edged, so author/keyboard survive.
-    .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:(?!\3)[\s\S])*?(?:\3|$)/gi,
+    .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
       '$1$2$3[redacted]$3')
     .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn)(["':=\s]+(?:(?:is|was)["':=\s]+)?)[^\s"',}]+/gi,
       '$1$2[redacted]')
     // A quoted secret value can contain spaces, and an
     // unterminated quote (or one past the kept-text cap)
     // must not leave its later words behind.
-    .replace(/\b([\w-]*(?:api[-_ ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook|dsn|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:(?!\3)[\s\S])*?(?:\3|$)/gi,
+    .replace(/\b([\w-]*(?:api[-_ ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook|dsn|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
       '$1$2$3[redacted]$3')
     .replace(/\b([\w-]*(?:api[-_ ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook|dsn|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["':=\s]+(?:(?:is|was)["':=\s]+)?)[^\s"',}]+/gi,
       '$1$2[redacted]').slice(0, 500)
@@ -196,7 +207,11 @@
     ? Boolean(snap.alert || snap.noAccountNote)
     : Boolean(snap.cards > 0 || snap.empty || snap.alert ||
         (page === 'manual' && snap.noAccountNote)))
-  const rendered = (page, snap) => !snap.alert && (page === 'landing'
+  // Cards beside an empty or error body state are two screens
+  // mixed (stale DOM), not a rendered list.
+  const rendered = (page, snap) => !snap.alert && !snap.empty &&
+    snap.homeState !== 'error' && snap.homeState !== 'empty' &&
+    (page === 'landing'
     ? Boolean(snap.noAccountNote)
     : snap.cards > 0 || (page === 'manual' && Boolean(snap.noAccountNote)))
 
@@ -207,6 +222,7 @@
   let media = null
   let mediaHash = null
   let lastTime = null
+  let lastTickAt = null
   // Errors recorded while a step was on screen veto that
   // step's rendered claim, however many cards it shows.
   let errorsAtLastRecord = 0
@@ -219,7 +235,9 @@
       // itself is not recorded twice, but a load-more on it is.
       if (snap) {
         lastHash = snap.hash
-        lastSignature = [snap.hash, snap.cards, snap.alert, snap.empty].join('|')
+        lastSignature = [snap.hash, snap.cards, snap.alert, snap.empty,
+          snap.heading, snap.homeState, snap.loadMore, snap.searchBox,
+          snap.noAccountNote].join('|')
       }
       console.log('[external-desktop] list walk done; open one card ' +
         'per platform, press play, then __externalDesktop.finish()')
@@ -238,6 +256,10 @@
     return report
   }
   const timer = setInterval(() => {
+    const tickAt = Date.now()
+    const elapsed = lastTickAt === null
+      ? 0.5 : (tickAt - lastTickAt) / 1000
+    lastTickAt = tickAt
     const snap = snapshot()
     // Media the human opened by hand, on any platform.
     if (document.querySelector('.externalMediaPage')) {
@@ -265,7 +287,13 @@
       const mediaEl = document.querySelector('video, audio')
       if (mediaEl && !mediaEl.paused && lastTime != null) {
         const delta = mediaEl.currentTime - lastTime
-        if (delta > 0 && delta < 2) media.playedSeconds += delta
+        // Played seconds advance at the playback rate, not
+        // faster: a seek forward is not watching, however
+        // small each jump is kept.
+        const rate = mediaEl.playbackRate > 0 ? mediaEl.playbackRate : 1
+        if (delta > 0 && delta <= elapsed * rate + 0.75) {
+          media.playedSeconds += delta
+        }
       }
       lastTime = mediaEl?.currentTime ?? null
     } else {
@@ -296,7 +324,9 @@
     // by hand (a submitted search, a channel page) once each.
     if (stepIndex >= steps.length && settled('manual', snap) &&
         !document.querySelector('.externalMediaPage')) {
-      const signature = [snap.hash, snap.cards, snap.alert, snap.empty].join('|')
+      const signature = [snap.hash, snap.cards, snap.alert, snap.empty,
+        snap.heading, snap.homeState, snap.loadMore, snap.searchBox,
+        snap.noAccountNote].join('|')
       if (signature !== lastSignature) {
         lastSignature = signature
         lastHash = snap.hash

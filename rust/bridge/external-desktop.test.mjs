@@ -189,7 +189,7 @@ function walkClean ({ context, scene, tick }) {
 }
 
 test('recorder walks landing and home per platform, then media', () => {
-  const { context, scene, greeting, tick } = runSnippet()
+  const { context, scene, greeting, tick, advanceClock } = runSnippet()
   assert.match(greeting, /do not sign in/)
   walkClean({ context, scene, tick })
   const report = context.__externalDesktop
@@ -211,8 +211,10 @@ test('recorder walks landing and home per platform, then media', () => {
     video: { paused: false, currentTime: 10 }
   })
   tick()
+  advanceClock(1000)
   scene.video.currentTime = 11
   tick()
+  advanceClock(1000)
   scene.video.currentTime = 12
   tick()
   const done = report.finish()
@@ -782,4 +784,62 @@ test('whitespace-separated and path-shaped secrets never reach the report', () =
   const json = JSON.stringify(report.finish())
   assert.ok(!json.includes('planted'), json)
   assert.ok(!json.includes('eyJhbGci'), json)
+})
+
+test('a seek is not played; mixed screens and new secrets do not pass', () => {
+  const { context, scene, tick, advanceClock } = runSnippet()
+  walkClean({ context, scene, tick })
+  const report = context.__externalDesktop
+
+  // Cards beside an empty body, then beside an error body
+  // state, are two screens mixed: settled, never rendered.
+  context.location.hash = '#/external-home?platform=rumble'
+  Object.assign(scene, {
+    cards: 3, heading: 'Rumble', alert: null, empty: 'No items.',
+    note: false, homeState: 'empty'
+  })
+  tick()
+  assert.equal(report.steps.at(-1).rendered, false)
+  Object.assign(scene, {
+    heading: 'Rumble again', empty: null, homeState: 'error'
+  })
+  tick()
+  assert.equal(report.steps.at(-1).rendered, false)
+
+  // A forward seek inside one tick is not watching; playing
+  // at the playback rate is.
+  context.location.hash = '#/external-media?url=https%3A%2F%2Fexample.invalid%2Fv'
+  Object.assign(scene, {
+    media: 'Twitch', cards: 0, heading: 'Watch', alert: null,
+    empty: null, homeState: null,
+    video: { paused: false, currentTime: 10, playbackRate: 1 }
+  })
+  tick()
+  advanceClock(500)
+  scene.video.currentTime = 11.9
+  tick()
+  assert.equal(report.media.at(-1).playedSeconds, 0)
+  advanceClock(500)
+  scene.video.currentTime = 12.4
+  tick()
+  assert.equal(report.media.at(-1).playedSeconds, 0.5)
+  scene.video.playbackRate = 2
+  advanceClock(500)
+  scene.video.currentTime = 13.4
+  tick()
+  assert.equal(report.media.at(-1).playedSeconds, 1.5)
+
+  // Bare stream keys, percent-encoded labels, an escaped
+  // quote inside a quoted secret, and a secret named in a
+  // sentence never reach the report.
+  scene.media = null
+  context.location.hash = '#/external-home?platform=twitch'
+  Object.assign(scene, {
+    cards: 2, homeState: 'cards',
+    heading: 'live_123456_planted-stream token%3Dplanted-pct ' +
+      'password: "planted \\" planted-tail"',
+    alert: 'token is planted-a planted-b'
+  })
+  tick()
+  assert.ok(!JSON.stringify(report.finish()).includes('planted'))
 })

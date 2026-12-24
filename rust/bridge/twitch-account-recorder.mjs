@@ -48,7 +48,10 @@
 //   reported error vetoes its section even beside identified
 //   items, as does a contradictory ok/success false, failed
 //   true, or failure status anywhere inside the section (any
-//   key casing), a phase/health failure, an HTTP-style status
+//   key casing, under a *Status/*State name as well as the
+//   bare ones, and an error named by suffix -- chatError,
+//   lastError -- as well as by prefix), a phase/health
+//   failure, an HTTP-style status
 //   code of 400 or more, a nonzero failed count, an is-prefixed
 //   failure flag, a fixture/mock kind or mode label, a second
 //   alias for the same section in any
@@ -70,12 +73,21 @@
 //   whitelisted id or login that equals a secret value elsewhere
 //   in the snapshot is scrubbed rather than echoed, as is one
 //   that is a substring, a separator-free joining, or a
-//   base64 spelling of that secret. A wrapper whose event or
+//   base64 spelling of that secret; a credential shape
+//   (Bearer/Basic/oauth, a JWT, a labelled or query value)
+//   sitting in a neutral field is collected the same way,
+//   and an id that is itself a bare credential shape (a
+//   Twitch stream key, a provider token) never counts. A
+//   wrapper whose event or
 //   click log is present but empty, or whose clicks show no
 //   enabled chat-send, redeem, and follow, vetoes the pass:
 //   the console skeleton only claims those statuses from
 //   bracketed enabled clicks, so the log beside a passing
-//   skeleton must show them.
+//   skeleton must show them, and its event log must show
+//   the brackets themselves (signed-out or pending before
+//   signed-in, unpressed before pressed, a chat count that
+//   rose, a redeemable count that fell), not only a clean
+//   ending inherited from before the session.
 // Exit code: 0 passed, 1 recorded but not passed, 2 bad input.
 
 import { createReadStream } from 'node:fs'
@@ -98,8 +110,11 @@ const SECRET_KEY_SHORT =
 const SECRET_KEY_TAIL =
   /(?:[a-z]Key|[-_][Kk]ey|[-_]KEY|[a-z]Pin|[-_][Pp]in|[-_]PIN|[a-z]Salt|[-_][Ss]alt|[-_]SALT|[a-z]Seed|[-_][Ss]eed|[-_]SEED)$/
 const isSecretKey = (key) => {
+  // A dotted or spaced spelling (api.key, client id) names
+  // the same field as its hyphenated one.
   const name = key.normalize('NFKC')
     .replace(/[\u00ad\u200b-\u200d\u2060\ufeff]/g, '')
+    .replace(/[\s.]+/g, '-')
   if (/^public[-_]?key$/i.test(name)) return false
   return SECRET_KEY.test(name) || SECRET_KEY_SHORT.test(name) ||
     SECRET_KEY_TAIL.test(name)
@@ -125,8 +140,11 @@ const isObject = (value) =>
 // Ids are the only free-form strings the report carries, so they
 // must look like ids; anything else (a pasted token, say) is not
 // an identity and does not count.
+const CREDENTIAL_ID =
+  /^(?:live_\d+_[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,})$/
 const validId = (value) =>
   (typeof value === 'string' && ID_PATTERN.test(value) &&
+    !CREDENTIAL_ID.test(value) &&
     !/^(0+|false|null|undefined|none|error)$/i.test(value)) ||
   (typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
     ? String(value)
@@ -249,6 +267,19 @@ function scanSecrets (value) {
       if (secret) {
         count++
         collect(entry)
+      } else if (!tainted && typeof entry === 'string') {
+        // A credential shape in a neutral field (a note
+        // quoting a Bearer header, a homepage URL carrying
+        // ?token=) is still that credential: collect the
+        // value so it cannot ride out as a whitelisted id.
+        const shapes = entry.slice(0, 10_000).matchAll(
+          /\b(?:Bearer|Basic)(?:\s*:\s*|\s+)([A-Za-z0-9._~+/=-]+)|oauth:([A-Za-z0-9._~+/=-]+)|\b(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)|[?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|password|session|secret)=([^&\s"]+)|\b(?:access[-_]?token|refresh[-_]?token|token|secret|api[-_]?key|client[-_]?secret|password|session[-_]?id)\s*[:=]\s*"?([^\s"',}]+)/gi)
+        let shaped = false
+        for (const match of shapes) {
+          shaped = true
+          collect(match.slice(1).find(Boolean))
+        }
+        if (shaped) count++
       }
       // A secret held as a list or object ({value: ...}) taints
       // its leaves: they are secret values under neutral keys.
@@ -279,7 +310,8 @@ const FAILURE_STATUSES = new Set([
   'not-sent', 'unsent', 'unfollowed',
   // The desktop console's own non-success statuses: one nested
   // beside a success claim contradicts it, wherever it sits.
-  'signed-out', 'not-signed-in', 'code-pending', 'not-wired',
+  'signed-out', 'not-signed-in', 'already-signed-in',
+  'code-pending', 'not-wired', 'not-redeemed', 'not-followed',
   'send-not-confirmed', 'not-attempted', 'already-following',
   'not-following', 'inactive', 'not-active',
   'manual-pending', 'fixture', 'fetch', 'live-incomplete',
@@ -315,7 +347,10 @@ const FAILURE_FIELDS = new Set([
   'awaiting', 'queued', 'processing', 'inprogress',
   'disconnected', 'offline', 'ratelimited', 'notsent',
   'unsent', 'unfollowed', 'signedout', 'notsignedin',
+  'alreadysignedin',
   'notfollowing', 'alreadyfollowing', 'inactive', 'notfound',
+  'invalid', 'unauthorized', 'forbidden', 'timedout',
+  'notredeemed', 'notfollowed',
   'unavailable', 'gone',
   // A snapshot labelling itself fixture, mock, simulated, a
   // dry run, or a replay contradicts the live claim beside
@@ -357,7 +392,14 @@ function deepError (section) {
       if (((name.startsWith('err') || name === 'haserror' ||
             name === 'iserror' || name.startsWith('failure') ||
             name.startsWith('exception') ||
-            name.startsWith('fault')) && present &&
+            name.startsWith('fault') ||
+            // An error named by suffix (chatError, lastError,
+            // sendFailure) is the same claim as its prefixed
+            // form; noError is its denial, not a claim.
+            ((name.endsWith('error') || name.endsWith('failure') ||
+              name.endsWith('exception') || name.endsWith('fault')) &&
+              name !== 'noerror') ||
+            name === 'problem') && present &&
             name !== 'errorfree' && name !== 'errorcode' &&
             // A zero error count is a clean count, and a false
             // hasError is a denial, not a failure claim.
@@ -384,12 +426,18 @@ function deepError (section) {
           ((name === 'status' || name === 'state' ||
               name === 'result' || name === 'outcome' ||
               name === 'verdict' || name === 'phase' ||
-              name === 'health' || name === 'stage') &&
+              name === 'health' || name === 'stage' ||
+              // sendStatus, followState, redeemResult name
+              // the same claim with the section in front.
+              name.endsWith('status') || name.endsWith('state') ||
+              name.endsWith('result') || name.endsWith('outcome')) &&
             isFailureStatus(entry)) ||
           // An HTTP-style code beside a success status is the
           // failure it names, as a number or its spelling.
           ((name === 'httpstatus' || name === 'statuscode' ||
               name === 'resultcode' || name === 'responsecode' ||
+              name === 'httpcode' || name === 'httpstatuscode' ||
+              name === 'responsestatus' ||
               name === 'status' || name === 'state') &&
             Number(entry) >= 400) ||
           ((name === 'failedcount' || name === 'deniedcount' ||
@@ -932,8 +980,11 @@ export function recordTwitchAccountEvidence (snapshot) {
     const bare = name.replace(/^(?:is|has|was)(?=[a-z])/, '')
     const present = Array.isArray(value)
       ? value.length > 0 : Boolean(value)
-    return ((name.startsWith('err') ||
-        name.startsWith('failure') || name.startsWith('exception')) &&
+    return (((name.startsWith('err') ||
+        name.startsWith('failure') || name.startsWith('exception') ||
+        ((name.endsWith('error') || name.endsWith('failure') ||
+          name.endsWith('exception')) && name !== 'noerror') ||
+        name === 'problem') &&
         present && name !== 'errorfree' &&
         !((name === 'errorcount' || name === 'errorscount') &&
           Number(value) === 0)) ||
@@ -955,7 +1006,9 @@ export function recordTwitchAccountEvidence (snapshot) {
       ((name === 'phase' || name === 'health' ||
           name === 'stage') && isFailureStatus(value)) ||
       ((name === 'httpstatus' || name === 'statuscode' ||
-          name === 'resultcode' || name === 'responsecode') &&
+          name === 'resultcode' || name === 'responsecode' ||
+          name === 'httpcode' || name === 'httpstatuscode' ||
+          name === 'responsestatus') &&
         Number(value) >= 400) ||
       ((name === 'failedcount' || name === 'deniedcount' ||
           name === 'rejectedcount') && Number(value) > 0) ||
@@ -971,8 +1024,10 @@ export function recordTwitchAccountEvidence (snapshot) {
           (typeof value === 'string' &&
             ['false', 'no', 'off', '0'].includes(
               value.trim().toLowerCase())))) ||
-      ((name === 'status' || name === 'state') &&
-        isFailureStatus(value))
+      ((name === 'status' || name === 'state' ||
+          name.endsWith('status') || name.endsWith('state') ||
+          name.endsWith('result') || name.endsWith('outcome')) &&
+        isFailureStatus(value)))
   }
   const wrapperClaim = (() => {
     if (!hasWrapper || ambiguousWrapper) return false
@@ -1047,18 +1102,63 @@ export function recordTwitchAccountEvidence (snapshot) {
     let accountOk = false
     let followOk = false
     let chatError = null
+    // The ending alone can be inherited from before the
+    // session (already signed in, already following) or
+    // hand-edited past actions that never landed (a chat
+    // count that never rose, a redeemable count that never
+    // fell): the log must show each bracket, as the console
+    // skeleton claims its statuses from them.
+    let accountBracketed = false
+    let followBracketed = false
+    let chatBracketed = false
+    let redeemBracketed = false
+    let previousAccount = null
+    let previousPressed = null
+    let previousMessages = null
+    let previousRedeemable = null
     for (const event of events) {
-      if (truthy(event.signedIn)) accountOk = true
-      else if (truthy(event.signedOut) ||
-          truthy(event.signInCodePending) ||
-          truthy(event.signInNotWired)) accountOk = false
-      if (truthy(event.followPressed)) followOk = true
-      else if (falsy(event.followPressed)) followOk = false
+      const account = truthy(event.signedIn) ? 'in'
+        : truthy(event.signedOut) ||
+            truthy(event.signInCodePending) ||
+            truthy(event.signInNotWired) ? 'out' : null
+      if (account !== null) {
+        if (account === 'in' && previousAccount === 'out') {
+          accountBracketed = true
+        }
+        if (account === 'out') accountBracketed = false
+        previousAccount = account
+        accountOk = account === 'in'
+      }
+      if (truthy(event.followPressed)) {
+        if (previousPressed === false) followBracketed = true
+        previousPressed = true
+        followOk = true
+      } else if (falsy(event.followPressed)) {
+        followBracketed = false
+        previousPressed = false
+        followOk = false
+      }
+      if (typeof event.chatMessages === 'number') {
+        if (previousMessages !== null &&
+            event.chatMessages > previousMessages) {
+          chatBracketed = true
+        }
+        previousMessages = event.chatMessages
+      }
+      if (typeof event.redeemEnabled === 'number') {
+        if (previousRedeemable !== null &&
+            event.redeemEnabled < previousRedeemable) {
+          redeemBracketed = true
+        }
+        previousRedeemable = event.redeemEnabled
+      }
       if (Object.prototype.hasOwnProperty.call(event, 'chatError')) {
         chatError = event.chatError
       }
     }
-    return !accountOk || !followOk || Boolean(chatError)
+    return !accountOk || !followOk || Boolean(chatError) ||
+      !accountBracketed || !followBracketed ||
+      !chatBracketed || !redeemBracketed
   })()
   // Complete live evidence is the only pass: a fixture snapshot,
   // a live snapshot missing its capture time, any section not

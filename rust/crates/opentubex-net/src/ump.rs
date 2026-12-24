@@ -773,6 +773,10 @@ impl UmpHost {
             client_info: request.client_info.clone(),
             sabr_contexts,
             unsent_sabr_context_types,
+            // Ad breaks the session has seen ride every attempt:
+            // the retry after a CUEPOINT_LIST handshake is the
+            // request SABR releases the withheld segment to.
+            ssap_cuepoints: session.cuepoints.clone(),
             ustreamer_config: request.ustreamer_config.clone(),
             timeout: self.timeout,
         })
@@ -884,7 +888,8 @@ impl UmpHost {
                 // response, not an error swallowing the head.
                 let handshake = parsed.redirect_url.is_some()
                     || parsed.next_request_policy.is_some()
-                    || !parsed.context_events.is_empty();
+                    || !parsed.context_events.is_empty()
+                    || !parsed.cuepoints.is_empty();
                 if request.is_live_head || (parsed.media.is_none() && !handshake) {
                     return Ok(UmpHostResponse {
                         ump: response.body,
@@ -1204,6 +1209,44 @@ mod tests {
         let mut request = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
         request.sequence_number = Some(-1);
         assert_eq!(request.wanted().sequence_number, None);
+    }
+
+    #[test]
+    fn cuepoint_handshake_retry_reports_the_ad_break() {
+        // SABR withholds the segment that ends an ad break,
+        // answering its cuepoint plus a policy; the retry must
+        // carry the break as ssapPlaybackInfos or the withheld
+        // segment never arrives (the JS transport test's shape).
+        let mut cuepoint = Vec::new();
+        varint_field(&mut cuepoint, 1, 1);
+        varint_field(&mut cuepoint, 2, 3);
+        proto_varint(&mut cuepoint, (3 << 3) | 1);
+        cuepoint.extend_from_slice(&60.0f64.to_le_bytes());
+        proto_varint(&mut cuepoint, (4 << 3) | 1);
+        cuepoint.extend_from_slice(&58.0f64.to_le_bytes());
+        bytes_field(&mut cuepoint, 6, b"ad-1");
+        let mut time_range = Vec::new();
+        varint_field(&mut time_range, 1, 7_228_000);
+        varint_field(&mut time_range, 3, 1000);
+        let mut entry = Vec::new();
+        bytes_field(&mut entry, 1, &cuepoint);
+        bytes_field(&mut entry, 4, &time_range);
+        let mut list = Vec::new();
+        bytes_field(&mut list, 1, &entry);
+        let mut handshake = Vec::new();
+        encode_ump_part(&mut handshake, part_id::CUEPOINT_LIST, &list);
+        encode_ump_part(&mut handshake, part_id::NEXT_REQUEST_POLICY, &[]);
+
+        let transport = QueueTransport::new(vec![
+            handshake,
+            segment_ump(248, 1_700_000_000_000, 1, false, &[1, 2]),
+        ]);
+        let response = host().handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.signal, UmpHostSignal::Segment);
+        assert_eq!(response.attempts, 2);
+        let seen = transport.seen.borrow();
+        assert!(!contains(&seen[0].1, b"ad-1"));
+        assert!(contains(&seen[1].1, b"ad-1"));
     }
 
     #[test]

@@ -3794,7 +3794,16 @@ type AttestationCache = RwSignal<Option<(String, AttestationState)>>;
 /// can reach the notice or the console through here.
 fn attestation_failure_code(error: &str) -> &'static str {
     let error = error.to_ascii_lowercase();
-    if error.contains("blocked") {
+    if error.contains("unsupported-platform") {
+        // Android/iOS: no isolated mint window exists, so the
+        // shell refuses to produce attestation at all instead
+        // of spending watch-page requests on a mint that can
+        // never run. Not a failure to report: the watch page
+        // already shows the `play-without-po-token` fallback,
+        // so this code renders no notice and offers no retry
+        // (see `attestation_failure`).
+        "attestation-unsupported"
+    } else if error.contains("blocked") {
         "attestation-blocked"
     } else if error.contains("timed out") {
         "attestation-timeout"
@@ -3858,13 +3867,19 @@ fn attestation_start_attempt(cached: Option<&AttestationState>) -> Option<u8> {
 }
 
 /// The failure notice for this video: its fixed code and
-/// whether the retry button still has attempts left.
+/// whether the retry button still has attempts left. An
+/// unsupported platform (Android/iOS, no mint window) is not
+/// a failure and gets no notice or retry: the tokenless
+/// fallback beside the player already says so, and retrying
+/// could never succeed.
 fn attestation_failure(
     cached: Option<&(String, AttestationState)>,
     video_id: &str,
 ) -> Option<(&'static str, bool)> {
     match cached {
-        Some((cached_id, AttestationState::Failed { code, attempts })) if cached_id == video_id => {
+        Some((cached_id, AttestationState::Failed { code, attempts }))
+            if cached_id == video_id && *code != "attestation-unsupported" =>
+        {
             Some((code, *attempts < ATTESTATION_MAX_ATTEMPTS))
         }
         _ => None,
@@ -3945,8 +3960,12 @@ fn attestation_merged_doc(
         json!({ "videoId": video_id, "locale": locale }),
         Box::new(move |reply| {
             let state = attestation_reply_state(reply, &doc, attempts);
+            // Unsupported (mobile) is the expected tokenless
+            // path, not a failure worth a console line per video.
             if let AttestationState::Failed { code, .. } = state {
-                log_attestation_failure(code);
+                if code != "attestation-unsupported" {
+                    log_attestation_failure(code);
+                }
             }
             let mut state = Some(state);
             cache.update(|cached| {
@@ -11669,6 +11688,11 @@ mod tests {
         // into the code, whatever else it says.
         for (error, code) in [
             (
+                "po-token/unsupported-platform: Android WebView has no incognito mode, \
+                 so no isolated mint session exists; play without a PO token",
+                "attestation-unsupported",
+            ),
+            (
                 "YouTube blocked the watch page request (HTTP 403)",
                 "attestation-blocked",
             ),
@@ -11787,6 +11811,26 @@ mod tests {
         );
         assert_eq!(attestation_failure(failed(1).as_ref(), "v2"), None);
         assert_eq!(attestation_failure(None, "v1"), None);
+
+        // Unsupported platform (mobile, no mint window): the
+        // reply lands as a coded state that blocks re-asking
+        // this visit, but renders no failure notice and no
+        // retry; the tokenless fallback notice covers it.
+        let unsupported = attestation_reply_state(
+            Err("po-token/unsupported-platform: play without a PO token".to_owned()),
+            &bare,
+            1,
+        );
+        assert!(matches!(
+            unsupported,
+            AttestationState::Failed {
+                code: "attestation-unsupported",
+                attempts: 1
+            }
+        ));
+        assert_eq!(attestation_start_attempt(Some(&unsupported)), None);
+        let cached = Some(("v1".to_owned(), unsupported));
+        assert_eq!(attestation_failure(cached.as_ref(), "v1"), None);
 
         // Leaving the failed video expires the failure so the
         // next visit retries; staying, an in-flight ask, and a

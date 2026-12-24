@@ -1585,6 +1585,99 @@ test('SABR live manifest: head, window, continuation, retime, stop', async () =>
       error.message.includes('targetDurationSec'))
 })
 
+// Live window cap: the head is server data, so a seekable range or
+// a sequence jump claiming millions of segments clamps to the
+// newest 100,000 instead of building references until the host
+// hangs, and a min-seekable past the head time still builds the
+// one-segment window instead of crashing on an empty one.
+test('SABR live window: huge seekable range and head jump clamp', async () => {
+  const audio = {
+    itag: 140, lastModified: '1700000000000', mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+    bitrate: 128000, language: 'en', isOriginal: true
+  }
+  const video = {
+    itag: 248, lastModified: '1700000000000', mimeType: 'video/webm; codecs="vp9"',
+    bitrate: 2500000, width: 1920, height: 1080, frameRate: 30
+  }
+  const manifestWithHead = (scheme, head) => ({
+    scheme, duration: 0,
+    live: { targetDurationSec: 6, head },
+    formats: [audio, video]
+  })
+  const { shaka, calls } = mockShaka()
+
+  const huge = new SabrManifestParser({
+    manifestData: manifestWithHead('sabr-live-cap', {
+      sequenceNumber: 2_000_000, timeMs: 12_000_000_000,
+      minSeekableTimeMs: 0, maxSeekableTimeMs: 11_999_988_000
+    }),
+    shaka
+  })
+  huge.configure({})
+  const hugeBuilt = await huge.start('data:application/sabr+json,%7B%7D', {})
+  await hugeBuilt.variants[0].audio.createSegmentIndex()
+  const hugeRefs = hugeBuilt.variants[0].audio.segmentIndex.references
+  assert.equal(hugeRefs.length, 100_000)
+  assert.ok(hugeRefs[0].getUris()[0].includes('&sq=1900001'))
+  assert.ok(hugeRefs.at(-1).getUris()[0].includes('&sq=2000000'))
+  await huge.stop()
+
+  const future = new SabrManifestParser({
+    manifestData: manifestWithHead('sabr-live-future', {
+      sequenceNumber: 10, timeMs: 54_000,
+      minSeekableTimeMs: 999_999_000, maxSeekableTimeMs: 999_999_000
+    }),
+    shaka
+  })
+  future.configure({})
+  const futureBuilt = await future.start('data:application/sabr+json,%7B%7D', {})
+  await futureBuilt.variants[0].audio.createSegmentIndex()
+  const futureRefs = futureBuilt.variants[0].audio.segmentIndex.references
+  assert.equal(futureRefs.length, 1)
+  assert.ok(futureRefs[0].getUris()[0].includes('&sq=10'))
+  await future.stop()
+
+  // A later head jumping millions of sequences appends only the
+  // newest capped range. No segment index is opened here: the mock
+  // mergeAndEvict is quadratic, and the timeline's notified list
+  // already proves what the window built.
+  const liveMetadata = (sequence, timeMs) => {
+    const payload = []
+    protoField(payload, 3, sequence)
+    protoField(payload, 4, timeMs)
+    protoField(payload, 12, timeMs - 60_000)
+    protoField(payload, 13, 1000)
+    protoField(payload, 14, timeMs - 12_000)
+    protoField(payload, 15, 1000)
+    return umpPart(31, payload)
+  }
+  let headCalls = 0
+  const hosted = setupSabr(shaka,
+    { scheme: 'sabr-live-jump', url: 'https://example.invalid/sabr' }, {
+      manifestData: manifestWithHead('sabr-live-jump', null),
+      umpRequest: async request => {
+        assert.equal(request.isLiveHead, true)
+        headCalls++
+        return new Uint8Array(headCalls === 1
+          ? liveMetadata(100, 594_000)
+          : liveMetadata(5_000_000, 30_000_000_000))
+      }
+    })
+  const parser = calls.parsers.get(SABR_MANIFEST_MIME_TYPE)()
+  parser.configure({})
+  const built = await parser.start('data:application/sabr+json,%7B%7D', {})
+  const notified = built.presentationTimeline.notified
+  assert.equal(notified.length, 11)
+  const plugin = calls.schemes.get('sabr-live-jump')
+  await plugin('sabr-live-jump:live?formatId=140-1700000000000-' +
+    '&videoFormatId=248-1700000000000-', {}, 1).promise
+  assert.equal(notified.length, 11 + 100_000)
+  assert.equal(notified[11].sequenceNumber, 4_900_001)
+  assert.equal(notified.at(-1).sequenceNumber, 5_000_000)
+  await parser.stop()
+  hosted.cleanup()
+})
+
 // VOD segment lists derived from the init/index document itself:
 // MP4 sidx for the audio format, WebM cues for the video format, with
 // no format.segments and no segmentDurationSec estimate to lean on.

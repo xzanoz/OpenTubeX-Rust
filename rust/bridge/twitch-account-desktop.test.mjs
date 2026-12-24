@@ -114,7 +114,7 @@ test('shell redactor strips token-shaped app output', () => {
 
 // Fake DOM: one mutable scene; buttons know their section so the
 // click classifier can be driven the way a human drives it.
-function runSnippet () {
+function runSnippet (initialScene = {}) {
   let tick = null
   let click = null
   const scene = {
@@ -122,7 +122,8 @@ function runSnippet () {
     accountDisabled: false, chat: false, chatError: null,
     messages: 0, composerDisabled: true, rewards: false,
     balance: false, redeemButtons: [], follow: false,
-    followPressed: false, followDisabled: false
+    followPressed: false, followDisabled: false,
+    ...initialScene
   }
   const button = (kind, disabled = false) => ({
     disabled,
@@ -136,6 +137,7 @@ function runSnippet () {
   const document = {
     addEventListener (name, handler) {
       if (name === 'click') click = handler
+      else documentListeners[name] = handler
     },
     querySelector (selector) {
       switch (selector) {
@@ -190,6 +192,7 @@ function runSnippet () {
     }
   }
   const listeners = {}
+  const documentListeners = {}
   const context = {
     console: { log () {} },
     document,
@@ -202,7 +205,7 @@ function runSnippet () {
   vm.createContext(context)
   const greeting = vm.runInContext(snippet, context)
   return {
-    context, scene, greeting, listeners,
+    context, scene, greeting, listeners, documentListeners,
     tick: () => tick(),
     clickKind: kind => click({ target: button(kind) })
   }
@@ -397,8 +400,9 @@ test('error flood and long error text are bounded', () => {
   const done = report.finish()
   // The skeleton carries the flood with it: filling its ids
   // cannot launder a truncated, errored session into a pass.
-  // 100 window errors plus the chat error still on screen.
-  assert.equal(done.recorderSnapshot.errorCount, 101)
+  // Every error counts, stored or past the cap, plus the
+  // chat error still on screen.
+  assert.equal(done.recorderSnapshot.errorCount, 151)
   assert.equal(done.recorderSnapshot.truncated, true)
   const filled = structuredClone(done.recorderSnapshot)
   filled.signIn.status = 'signed-in'
@@ -440,4 +444,78 @@ test('later sign-out, unfollow, and final chat error do not pass', () => {
   skeleton.redeem.redemptions[0].id = 'red-1'
   skeleton.follow.follows[0].id = '456'
   assert.equal(recordTwitchAccountEvidence(skeleton).passed, false)
+})
+
+test('already signed in, second clicks, CSP, and parity redaction', () => {
+  // Signed in from the first recorded state is inherited
+  // state, not this session's device-code sign-in.
+  const already = runSnippet({ signedIn: true })
+  const alreadySkeleton = already.context.__twitchAccountDesktop
+    .finish().recorderSnapshot
+  assert.equal(alreadySkeleton.signIn.status, 'already-signed-in')
+  alreadySkeleton.signIn.user.id = '123'
+  alreadySkeleton.chat.status = 'sent'
+  alreadySkeleton.chat.messages[0].id = 'msg-1'
+  alreadySkeleton.redeem.status = 'redeemed'
+  alreadySkeleton.redeem.redemptions[0].id = 'red-1'
+  alreadySkeleton.follow.status = 'following'
+  alreadySkeleton.follow.follows[0].id = '456'
+  assert.equal(
+    recordTwitchAccountEvidence(alreadySkeleton).passed, false)
+
+  // A first send/follow that did not land and a second that
+  // did is still a sent/following session.
+  const retry = runSnippet()
+  Object.assign(retry.scene, {
+    chat: true, messages: 2, composerDisabled: false,
+    rewards: true, redeemButtons: [false], follow: true
+  })
+  retry.tick()
+  retry.scene.signedIn = true
+  retry.tick()
+  retry.clickKind('twitchChatComposer')
+  retry.tick()
+  retry.clickKind('twitchChatComposer')
+  retry.scene.messages = 3
+  retry.tick()
+  retry.clickKind('twitchFollow')
+  retry.scene.followPressed = true
+  retry.tick()
+  retry.clickKind('twitchFollow')
+  retry.scene.followPressed = false
+  retry.tick()
+  retry.clickKind('twitchFollow')
+  retry.scene.followPressed = true
+  retry.tick()
+  const retrySkeleton = retry.context.__twitchAccountDesktop
+    .finish().recorderSnapshot
+  assert.deepEqual(
+    [retrySkeleton.signIn.status, retrySkeleton.chat.status,
+      retrySkeleton.follow.status],
+    ['signed-in', 'sent', 'following'])
+
+  // A CSP violation is a recorded error, and the account
+  // console redacts the shapes the anonymous one does:
+  // zero-width labels, oauth with punctuation, protocol-
+  // relative userinfo, credential paths and query names,
+  // stream keys, and secrets named in a sentence.
+  const csp = runSnippet()
+  csp.documentListeners.securitypolicyviolation({
+    violatedDirective: 'connect-src',
+    blockedURI: 'https://x.invalid/?token=planted-csp'
+  })
+  Object.assign(csp.scene, {
+    chat: true,
+    chatError: 'tok\u200ben=planted-zw oauth:planted.oauth ' +
+      '//user:planted-rel@x.invalid/ https://x.invalid/reset/planted-path ' +
+      '?refresh_token=planted-query stream_key=planted-stream ' +
+      'seed=planted-seed webhook=planted-hook ' +
+      'live_123456_planted-live token%3Dplanted-pct'
+  })
+  csp.tick()
+  const done = csp.context.__twitchAccountDesktop.finish()
+  assert.equal(done.errors.length, 1)
+  assert.equal(done.recorderSnapshot.errorCount, 2)
+  assert.ok(!JSON.stringify(done).includes('planted'),
+    JSON.stringify(done))
 })

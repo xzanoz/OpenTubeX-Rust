@@ -14,7 +14,7 @@ const okPage = async url => url.includes('app.js')
   : htmlRes('<script src="app.js"></script>')
 
 test('assetUrls keeps same-origin refs, drops external/data/hash', () => {
-  const html = '<script src="/a.js"></script><link href="b.css">' +
+  const html = '<script src="/a.js"></script><link rel="stylesheet" href="b.css">' +
     '<script src="https://cdn.example/x.js"></script>' +
     '<img src="data:image/png;base64,AA"><a href="#top">x</a>' +
     '<script src="/a.js"></script>' +
@@ -88,13 +88,14 @@ test('zero assets, truncation, and same URL are flagged', async () => {
   assert.match(shell.assetWarning, /zero assets/)
 })
 
-test('same build via query or redirect is flagged, passed stays false', async () => {
-  const ok = okPage
-  const byQuery = await compareLoads({
+test('query page rejected; same build via redirect is flagged', async () => {
+  // A ?query can make the server hand back a different build
+  // than the plain URL serves while the report records only
+  // origin + pathname, so query page URLs fail before any fetch.
+  await assert.rejects(compareLoads({
     newUrl: 'http://127.0.0.1:9/dist/?a=1',
-    oldUrl: 'http://127.0.0.1:9/dist/?b=2', runs: 1, fetchImpl: ok })
-  assert.equal(byQuery.passed, false)
-  assert.match(byQuery.warning, /same URL/)
+    oldUrl: 'http://127.0.0.1:9/dist/?b=2', runs: 1,
+    fetchImpl: okPage }), /must not carry a \?query/)
   const server = createServer((req, res) => {
     if (req.url === '/new/') {
       res.statusCode = 302
@@ -123,7 +124,7 @@ test('report URLs carry no query string', async () => {
     ? new Response('no', { status: 404 })
     : htmlRes('<script src="app.js?sig=planted-sig"></script>')
   const report = await compareLoads({
-    newUrl: 'http://127.0.0.1:9/new/?token=planted-url',
+    newUrl: 'http://127.0.0.1:9/new/',
     oldUrl: 'http://127.0.0.1:9/old/', runs: 1, fetchImpl })
   assert.equal(report.passed, false)
   assert.ok(!JSON.stringify(report).includes('planted-'))
@@ -255,7 +256,7 @@ test('head stamp binds the report; missing or bad head is flagged', async () => 
 })
 
 test('content stamp changes with bytes, flags a mid-run rebuild', async () => {
-  let body = '\0asm' + 'a'.repeat(96)
+  let body = '\0asm' + 'a'.repeat(70000)
   const fetchImpl = async url => url.endsWith('/')
     ? htmlRes("<script>init('./app_bg.wasm')</script>")
     : new Response(body, { headers: { 'content-type': 'application/wasm' } })
@@ -266,7 +267,7 @@ test('content stamp changes with bytes, flags a mid-run rebuild', async () => {
   assert.equal(stable.contentWarning, undefined)
   assert.match(stable.new.runs[0].pageSha256, /^[0-9a-f]{64}$/)
   assert.equal(stable.new.runs[0].wasmAssets.length, 1)
-  assert.equal(stable.new.runs[0].wasmAssets[0].bytes, 100)
+  assert.equal(stable.new.runs[0].wasmAssets[0].bytes, 70004)
   assert.match(stable.new.runs[0].wasmAssets[0].sha256, /^[0-9a-f]{64}$/)
   assert.equal(stable.new.runs[0].contentSha256,
     stable.new.runs[1].contentSha256)
@@ -274,7 +275,7 @@ test('content stamp changes with bytes, flags a mid-run rebuild', async () => {
   // pair: the median would mix two builds, so it is flagged.
   let calls = 0
   const swapping = async url => {
-    if (++calls > 4) body = '\0asm' + 'b'.repeat(96)
+    if (++calls > 4) body = '\0asm' + 'b'.repeat(70000)
     return fetchImpl(url)
   }
   const swapped = await compareLoads({
@@ -464,7 +465,7 @@ test('verdict carries warnings; clean only with stamp and no warnings', async ()
   // wasm asset in the new build, and bytes that differ from the
   // old build (identical bytes are a copy compared to itself).
   const withWasm = async url => url.endsWith('.wasm')
-    ? new Response('\0asm' + 'x'.repeat(96),
+    ? new Response('\0asm' + 'x'.repeat(70000),
         { headers: { 'content-type': 'application/wasm' } })
     : url.includes('app.js')
       ? new Response(url.includes('/old/') ? 'y' : 'x')
@@ -496,7 +497,7 @@ test('verdict carries warnings; clean only with stamp and no warnings', async ()
   const noWasm = await compareLoads({
     newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
     runs: 5, head: 'abcdef0', fetchImpl: okPage })
-  assert.match(noWasm.wasmWarning, /no \.wasm asset/)
+  assert.match(noWasm.wasmWarning, /no real \.wasm asset/)
   assert.equal(noWasm.verdict, 'measured-with-warnings-manual-pending')
 })
 
@@ -554,7 +555,7 @@ test('loads named inside JS/CSS are flagged, not silently uncounted', async () =
   // fetch() calls are not loads of build weight and stay clean.
   const fetchImpl = async url => {
     if (url.endsWith('.wasm')) {
-      return new Response('\0asm' + 'x'.repeat(96),
+      return new Response('\0asm' + 'x'.repeat(70000),
         { headers: { 'content-type': 'application/wasm' } })
     }
     if (url.endsWith('app.js')) {
@@ -569,7 +570,7 @@ test('loads named inside JS/CSS are flagged, not silently uncounted', async () =
         '@import "https://cdn.example/theme.css";')
     }
     return htmlRes('<script src="app.js"></script>' +
-      '<link href="style.css">' +
+      '<link rel="stylesheet" href="style.css">' +
       "<script>init('./app_bg.wasm')</script>")
   }
   const report = await compareLoads({
@@ -587,7 +588,7 @@ test('loads named inside JS/CSS are flagged, not silently uncounted', async () =
     newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
     runs: 5, head: 'abcdef0',
     fetchImpl: async url => url.endsWith('.wasm')
-      ? new Response('\0asm' + 'x'.repeat(96),
+      ? new Response('\0asm' + 'x'.repeat(70000),
           { headers: { 'content-type': 'application/wasm' } })
       : url.endsWith('app.js')
         ? new Response(url.includes('/old/')
@@ -617,7 +618,7 @@ test('extensionless inline imports are measured or counted external', async () =
     newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
     runs: 5, head: 'abcdef0',
     fetchImpl: async url => url.endsWith('.wasm')
-      ? new Response('\0asm' + 'x'.repeat(96),
+      ? new Response('\0asm' + 'x'.repeat(70000),
           { headers: { 'content-type': 'application/wasm' } })
       : url.includes('app.js')
         ? new Response('x')
@@ -726,7 +727,7 @@ test('inert or fake wasm references do not satisfy the wasm check', async () => 
           "<p>init('./app_bg.wasm')</p>") })
   assert.equal(report.passed, false)
   assert.equal(report.new.runs[0].wasmAssets.length, 0)
-  assert.match(report.wasmWarning, /no \.wasm asset/)
+  assert.match(report.wasmWarning, /no real \.wasm asset/)
   assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
 })
 
@@ -747,7 +748,7 @@ test('meta refresh, frame, entity URL, unquoted srcset are caught', async () => 
     newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
     runs: 5, head: 'abcdef0',
     fetchImpl: async url => url.endsWith('.wasm')
-      ? new Response('\0asm' + 'x'.repeat(96),
+      ? new Response('\0asm' + 'x'.repeat(70000),
           { headers: { 'content-type': 'application/wasm' } })
       : url.includes('app.js')
         ? new Response(url.includes('/old/') ? 'y' : 'x')
@@ -781,7 +782,7 @@ test('worker, service worker, and element-src loads are flagged', async () => {
       newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
       runs: 5, head: 'abcdef0',
       fetchImpl: async url => url.endsWith('.wasm')
-        ? new Response('\0asm' + 'x'.repeat(96),
+        ? new Response('\0asm' + 'x'.repeat(70000),
             { headers: { 'content-type': 'application/wasm' } })
         : url.includes('app.js')
           ? new Response(url.includes('/old/') ? 'y' : js)
@@ -796,7 +797,7 @@ test('worker, service worker, and element-src loads are flagged', async () => {
     newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
     runs: 5, head: 'abcdef0',
     fetchImpl: async url => url.endsWith('.wasm')
-      ? new Response('\0asm' + 'x'.repeat(96),
+      ? new Response('\0asm' + 'x'.repeat(70000),
           { headers: { 'content-type': 'application/wasm' } })
       : url.includes('app.js')
         ? new Response(url.includes('/old/')
@@ -809,7 +810,7 @@ test('worker, service worker, and element-src loads are flagged', async () => {
 
 test('identical copy under another URL is flagged; CLI exit carries verdict', async () => {
   const fetchImpl = async url => url.endsWith('.wasm')
-    ? new Response('\0asm' + 'x'.repeat(96),
+    ? new Response('\0asm' + 'x'.repeat(70000),
         { headers: { 'content-type': 'application/wasm' } })
     : url.includes('app.js')
       ? new Response('x')
@@ -829,7 +830,7 @@ test('identical copy under another URL is flagged; CLI exit carries verdict', as
     if (req.url.endsWith('.wasm')) {
       res.setHeader('content-type', 'application/wasm')
       res.end(Buffer.concat([Buffer.from([0, 0x61, 0x73, 0x6d]),
-        Buffer.alloc(96)]))
+        Buffer.alloc(70000)]))
     } else if (req.url.includes('app.js')) {
       res.end(req.url.includes('/old/') ? 'y' : 'x')
     } else {
@@ -852,5 +853,138 @@ test('identical copy under another URL is flagged; CLI exit carries verdict', as
       `${base}/new/`, '--runs', '5', '--head', 'abcdef0'])
     assert.equal(same.code, 1)
     assert.equal(JSON.parse(same.stdout).passed, false)
+  } finally { server.close() }
+})
+
+test('duplicate spellings, stub wasm, HTML-body JS earn no clean verdict', async () => {
+  // One file under query/percent spellings is one load; counting
+  // every spelling inflated a build total by repetition. The
+  // page naming itself is not an asset either.
+  assert.deepEqual(assetUrls(
+    '<script src="app.js?v=1"></script>' +
+    '<script src="app.js?v=2"></script>' +
+    '<script src="%61pp.js"></script>' +
+    '<link rel="canonical" href="other.html">' +
+    '<a href="index.html">self</a><script src="./"></script>',
+    'http://127.0.0.1:9/app/'),
+    ['http://127.0.0.1:9/app/app.js?v=1'])
+  // Inline style url() loads like a style block, and a canonical
+  // link loads nothing.
+  assert.equal(externalAssetCount(
+    '<div style="background:url(https://cdn.example/big.png)"></div>' +
+    '<link rel="canonical" href="https://cdn.example/app/">',
+    'http://127.0.0.1:9/app/'), 1)
+  const base = {
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 5, head: 'abcdef0' }
+  // A stub wasm beside a JS shell is not the Rust dist.
+  const stub = await compareLoads({ ...base,
+    fetchImpl: async url => url.endsWith('.wasm')
+      ? new Response('\0asm' + 'x'.repeat(96),
+          { headers: { 'content-type': 'application/wasm' } })
+      : url.includes('app.js')
+        ? new Response(url.includes('/old/') ? 'y' : 'x')
+        : htmlRes('<script src="app.js"></script>' +
+            "<script>init('./app_bg.wasm')</script>") })
+  assert.equal(stub.passed, false)
+  assert.match(stub.wasmWarning, /stub-sized/)
+  assert.equal(stub.verdict, 'measured-with-warnings-manual-pending')
+  // The SPA fallback shell served as text/plain evaded the
+  // content-type check; the HTML body itself is the failure.
+  const fallback = await compareLoads({ ...base,
+    fetchImpl: async url => url.endsWith('.wasm')
+      ? new Response('\0asm' + 'x'.repeat(70000),
+          { headers: { 'content-type': 'application/wasm' } })
+      : url.includes('app.js')
+        ? new Response(url.includes('/old/')
+            ? 'y' : '<!doctype html><html>shell</html>',
+            { headers: { 'content-type': 'text/plain' } })
+        : htmlRes('<script src="app.js"></script>' +
+            "<script>init('./app_bg.wasm')</script>") })
+  assert.equal(fallback.passed, false)
+  assert.match(fallback.new.failures[0].error, /HTML body/)
+  assert.equal(fallback.verdict,
+    'measured-with-failures-manual-pending')
+  // A computed boot load names no countable file.
+  const dynamic = await compareLoads({ ...base,
+    fetchImpl: async url => url.endsWith('.wasm')
+      ? new Response('\0asm' + 'x'.repeat(70000),
+          { headers: { 'content-type': 'application/wasm' } })
+      : url.includes('app.js')
+        ? new Response(url.includes('/old/') ? 'y' : 'x')
+        : htmlRes('<script src="app.js"></script>' +
+            "<script>init('./app_bg.wasm');" +
+            'import(`./${name}.js`)</script>') })
+  assert.equal(dynamic.passed, false)
+  assert.equal(dynamic.new.runs[0].dynamicLoadCount, 1)
+  assert.match(dynamic.dynamicWarning, /computed address/)
+  assert.equal(dynamic.verdict,
+    'measured-with-warnings-manual-pending')
+  // A copy of the old build plus one dummy asset is still the
+  // old build compared against itself.
+  const copyPlus = await compareLoads({ ...base,
+    fetchImpl: async url => url.endsWith('.wasm')
+      ? new Response('\0asm' + 'x'.repeat(70000),
+          { headers: { 'content-type': 'application/wasm' } })
+      : url.includes('app.js')
+        ? new Response('x')
+        : htmlRes('<script src="app.js"></script>' +
+            (url.includes('/new/')
+              ? "<script>init('./app_bg.wasm')</script>" : '')) })
+  assert.equal(copyPlus.passed, false)
+  assert.match(copyPlus.sameContentWarning, /identical bytes/)
+  assert.equal(copyPlus.verdict,
+    'measured-with-warnings-manual-pending')
+})
+
+test('query redirect flagged; --out never overwrites evidence', async () => {
+  const server = createServer((req, res) => {
+    if (req.url === '/new/') {
+      res.statusCode = 302
+      res.setHeader('location', '/new/?build=light')
+      res.end()
+    } else if (req.url.endsWith('.wasm')) {
+      res.setHeader('content-type', 'application/wasm')
+      res.end(Buffer.concat([Buffer.from([0, 0x61, 0x73, 0x6d]),
+        Buffer.alloc(70000)]))
+    } else if (req.url.includes('app.js')) {
+      res.end(req.url.includes('/old/') ? 'y' : 'x')
+    } else {
+      res.setHeader('content-type', 'text/html')
+      res.end('<script src="app.js"></script>' +
+        "<script>init('./app_bg.wasm')</script>")
+    }
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const run = args => new Promise(resolve => execFile(process.execPath,
+    [new URL('./gate-measure.mjs', import.meta.url).pathname, ...args],
+    (error, stdout, stderr) =>
+      resolve({ code: error?.code ?? 0, stdout, stderr })))
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`
+    const report = await compareLoads({
+      newUrl: `${base}/new/`, oldUrl: `${base}/old/`,
+      runs: 5, head: 'abcdef0' })
+    assert.equal(report.passed, false)
+    assert.equal(report.new.runs[0].queryRedirect, true)
+    assert.match(report.redirectWarning, /redirect target/)
+    assert.equal(report.verdict,
+      'measured-with-warnings-manual-pending')
+    // Rerunning into the same --out file must not erase the
+    // earlier report; the JSON still prints, the exit is 2.
+    const { mkdtemp, readFile } = await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+    const dir = await mkdtemp(`${tmpdir()}/gate-measure-`)
+    const out = `${dir}/gate-load.json`
+    const args = ['--new', `${base}/old/`, '--old',
+      `${base}/other/`, '--runs', '5', '--head', 'abcdef0',
+      '--out', out]
+    const first = await run(args)
+    assert.equal(first.code, 0)
+    const kept = await readFile(out, 'utf8')
+    const second = await run(args)
+    assert.equal(second.code, 2)
+    assert.equal(JSON.parse(second.stdout).passed, false)
+    assert.equal(await readFile(out, 'utf8'), kept)
   } finally { server.close() }
 })
