@@ -6,13 +6,17 @@
 //! `parseChannel`, `parsePlaylist`, `listPage`, `peerTubeSearchServer`)
 //! and the PeerTube REST API's public video list
 //! (`GET /api/v1/videos`, whose common query takes `start`, `count`,
-//! `sort`, and `nsfw`). Home is that list sorted `-trending` on the
-//! chosen instance; search is the JS module's
-//! `GET /api/v1/search/<endpoint>` on the chosen search server
-//! (SepiaSearch by default, `sepiasearch.org`), which is also the
-//! fallback host for trending when the user chose none, so one
-//! entered server drives both. An invalid entered server falls back
-//! the same way the JS search does, never to a guessed host.
+//! `sort`, and `nsfw`; `-trending` is a `VideoSortField` of that
+//! list, as `-views` is). The JS module has no home list: home here
+//! is that list sorted `-trending` on the chosen instance, and
+//! search is the JS module's `GET /api/v1/search/<endpoint>` on the
+//! chosen search server (SepiaSearch by default, `sepiasearch.org`).
+//! SepiaSearch is a search index across instances, not an instance,
+//! so it has no instance video list to trend from: with no instance
+//! chosen (or SepiaSearch itself entered) trending falls back to
+//! [`DEFAULT_TRENDING_INSTANCE`], while search still falls back to
+//! SepiaSearch. An invalid entered server falls back the same way
+//! the JS search does, never to a guessed host.
 //!
 //! Caller boundary, same as the other screens: nothing here fetches.
 //! The shell GETs [`peertube_trending_url`] or
@@ -45,13 +49,33 @@ pub struct PeerTubePage {
     pub total: Option<i64>,
 }
 
-/// The host home and search talk to: the entered instance/search
-/// server as a host or page address (`peerTubeSearchServer` in
-/// peertube.js, via `external.rs`), else SepiaSearch.
+/// The public instance trending talks to when the user chose no
+/// instance. It is the instance this codebase already exercises
+/// anonymously: `rust/bridge/external-platforms-harness.mjs` reads
+/// its default PeerTube channel from `tilvids.com`, and
+/// `rust/bridge/README.md` records that channel and its videos
+/// page answering HTTP 200 with no account on 2026-12-24.
+pub const DEFAULT_TRENDING_INSTANCE: &str = "tilvids.com";
+
+/// The entered instance/search server as a host or page address
+/// (`peerTubeSearchServer` in peertube.js, via `external.rs`).
+fn entered_host(server: Option<&str>) -> Option<String> {
+    server.and_then(peertube_search_server)
+}
+
+/// The host search talks to: the entered server, else SepiaSearch,
+/// parity with `search` in peertube.js.
+pub fn peertube_search_host(server: Option<&str>) -> String {
+    entered_host(server).unwrap_or_else(|| core::DEFAULT_SEARCH_SERVER.to_owned())
+}
+
+/// The host home (trending) talks to: the entered instance, else
+/// [`DEFAULT_TRENDING_INSTANCE`]. SepiaSearch entered by name is a
+/// search index, not an instance, so it falls back the same way.
 pub fn peertube_home_host(server: Option<&str>) -> String {
-    server
-        .and_then(peertube_search_server)
-        .unwrap_or_else(|| core::DEFAULT_SEARCH_SERVER.to_owned())
+    entered_host(server)
+        .filter(|host| host != core::DEFAULT_SEARCH_SERVER)
+        .unwrap_or_else(|| DEFAULT_TRENDING_INSTANCE.to_owned())
 }
 
 /// `URLSearchParams` encoding, as `withParams` in peertube.js sets
@@ -71,7 +95,8 @@ fn encode_param(value: &str) -> String {
     encoded
 }
 
-/// Trending videos on the chosen instance, one anonymous page:
+/// Trending videos on the chosen instance (the default instance
+/// when none was chosen), one anonymous page:
 /// `GET /api/v1/videos?sort=-trending`, NSFW excluded like search.
 pub fn peertube_trending_url(server: Option<&str>, continuation: Option<&str>) -> String {
     format!(
@@ -99,7 +124,7 @@ pub fn peertube_search_url(
     }
     Some(format!(
         "https://{}/api/v1/search/{endpoint}?search={}&start={}&count={}&nsfw=false",
-        peertube_home_host(server),
+        peertube_search_host(server),
         encode_param(terms),
         core::offset(continuation),
         core::PAGE_SIZE
@@ -444,13 +469,15 @@ pub fn peertube_search_page(
 }
 
 /// PeerTube home/search on the generic external home screen: the
-/// heading names the server in use, so a chosen instance is never
-/// mistaken for SepiaSearch. Fetching stays with the shell, which
-/// plans URLs and parses pages with the functions above.
+/// heading names the server in use (the trending instance at home,
+/// the search server for a query), so neither fallback is mistaken
+/// for the other. Fetching stays with the shell, which plans URLs
+/// and parses pages with the functions above.
 #[component]
 pub fn PeerTubeHomeScreen(
     // Entered instance/search server, host or page address; empty
-    // or invalid means SepiaSearch.
+    // or invalid means the default instance at home and SepiaSearch
+    // for a query.
     #[prop(default = String::new())] server: String,
     #[prop(default = String::new())] query: String,
     #[prop(default = Vec::new())] cards: Vec<ExternalCard>,
@@ -458,7 +485,12 @@ pub fn PeerTubeHomeScreen(
     #[prop(optional)] on_search: Option<Callback<String>>,
     #[prop(optional)] on_retry: Option<Callback<()>>,
 ) -> impl IntoView {
-    let host = peertube_home_host((!server.trim().is_empty()).then_some(server.as_str()));
+    let server = (!server.trim().is_empty()).then_some(server.as_str());
+    let host = if query.trim().is_empty() {
+        peertube_home_host(server)
+    } else {
+        peertube_search_host(server)
+    };
     let title = format!("PeerTube · {host}");
     // Optional Leptos props take the callback itself, so each is
     // only passed when one was given.
@@ -544,16 +576,34 @@ mod tests {
     }
 
     #[test]
-    fn host_falls_back_to_sepiasearch() {
-        assert_eq!(peertube_home_host(None), "sepiasearch.org");
-        assert_eq!(peertube_home_host(Some("  ")), "sepiasearch.org");
-        assert_eq!(peertube_home_host(Some("not a host")), "sepiasearch.org");
+    fn search_host_falls_back_to_sepiasearch_home_to_the_default_instance() {
+        // Search parity with peertube.js: SepiaSearch by default.
+        assert_eq!(peertube_search_host(None), "sepiasearch.org");
+        assert_eq!(peertube_search_host(Some("  ")), "sepiasearch.org");
+        assert_eq!(peertube_search_host(Some("not a host")), "sepiasearch.org");
+        // Home is an instance list, so its fallback is an instance,
+        // never the SepiaSearch index, even entered by name.
+        assert_eq!(peertube_home_host(None), DEFAULT_TRENDING_INSTANCE);
+        assert_eq!(peertube_home_host(Some("  ")), DEFAULT_TRENDING_INSTANCE);
+        assert_eq!(
+            peertube_home_host(Some("not a host")),
+            DEFAULT_TRENDING_INSTANCE
+        );
+        assert_eq!(
+            peertube_home_host(Some("sepiasearch.org")),
+            DEFAULT_TRENDING_INSTANCE
+        );
+        assert_eq!(
+            peertube_search_host(Some("sepiasearch.org")),
+            "sepiasearch.org"
+        );
+        // A chosen instance drives both.
         assert_eq!(
             peertube_home_host(Some("https://videos.example.org/about")),
             "videos.example.org"
         );
         assert_eq!(
-            peertube_home_host(Some("Videos.Example.org")),
+            peertube_search_host(Some("Videos.Example.org")),
             "videos.example.org"
         );
     }
@@ -562,12 +612,16 @@ mod tests {
     fn trending_url_plans_one_anonymous_page() {
         assert_eq!(
             peertube_trending_url(None, None),
-            "https://sepiasearch.org/api/v1/videos?start=0&count=20&sort=-trending&nsfw=false"
+            format!(
+                "https://{DEFAULT_TRENDING_INSTANCE}/api/v1/videos?start=0&count=20&sort=-trending&nsfw=false"
+            )
         );
         assert_eq!(
             peertube_trending_url(Some("videos.example.org"), Some("40")),
             "https://videos.example.org/api/v1/videos?start=40&count=20&sort=-trending&nsfw=false"
         );
+        // SepiaSearch has no instance list to trend from.
+        assert!(!peertube_trending_url(Some("sepiasearch.org"), None).contains("sepiasearch.org"));
         // A malformed continuation restarts, as `offset` in the JS.
         assert!(peertube_trending_url(None, Some("next")).contains("start=0"));
     }
@@ -658,12 +712,19 @@ mod tests {
         let last = peertube_trending_page(&doc, Some("videos.example.org"), Some("40"));
         assert_eq!(last.continuation, None);
 
-        // No total: only a full page continues.
+        // No total: only a full page continues. With no instance
+        // chosen the page resolves against the default instance,
+        // the host the trending URL planned.
         let short = json!({ "data": [video()] });
-        assert_eq!(
-            peertube_trending_page(&short, None, None).continuation,
-            None
-        );
+        let page = peertube_trending_page(&short, None, None);
+        assert_eq!(page.continuation, None);
+        match &page.cards[0] {
+            ExternalCard::Item(item) => assert_eq!(
+                item.thumbnail,
+                format!("https://{DEFAULT_TRENDING_INSTANCE}/lazy-static/thumbnails/large.jpg")
+            ),
+            other => panic!("expected item card, got {other:?}"),
+        }
     }
 
     #[test]

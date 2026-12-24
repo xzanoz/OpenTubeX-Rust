@@ -17,13 +17,24 @@
 // Only host + path, HTTP status, and the item count the matching
 // parser would read are reported; no tokens or cookies.
 //
+// This is fetch-tier evidence only: every result and the report
+// carry tier "fetch" and passed false, however clean the fetch
+// was. A Rumble browser check (Cloudflare challenge) is an
+// error, never a pass and never worked around. Render and
+// playback stay manual-pending (see externalGateVerdict in
+// player-bridge.js).
+//
 //   node rust/bridge/external-trending-live.mjs [--json] [--dry-run]
+//     [--only soundcloud,peertube,rumble]
 //
 // --dry-run prints the planned requests and exits without
-// touching the network. A live run exits 0 when every platform
-// answered HTTP 200 with at least one item, 1 otherwise; a
-// platform that blocks or errors is reported as-is, that is
-// the point.
+// touching the network. A live run exits 0 when every checked
+// platform answered HTTP 200 with at least one item, 1
+// otherwise; a platform that blocks or errors is reported
+// as-is, that is the point. The exit code judges the fetch
+// only; passed stays false either way.
+
+import { isBrowserCheck } from './external-harness.mjs';
 
 const TIMEOUT_MS = 15_000;
 const HEADERS = { 'User-Agent': 'OpenTubeX', Accept: 'application/json' };
@@ -34,14 +45,12 @@ const HEADERS = { 'User-Agent': 'OpenTubeX', Accept: 'application/json' };
 const DM_VIDEO_FIELDS =
   'id,title,owner,owner.screenname,owner.username,owner.avatar_80_url,thumbnail_360_url,created_time,start_time,duration,views_total,mode,onair,private,published';
 
-const plans = [
+export const plans = [
   {
     platform: 'soundcloud',
-    // soundcloud_trending_plan: api-v2 /charts, top, all music.
+    // soundcloud_trending_plan: api-v2 /mixed-selections home rows.
     url:
-      'https://api-v2.soundcloud.com/charts?kind=top' +
-      `&genre=${encodeURIComponent('soundcloud:genres:all-music')}` +
-      '&limit=20&linked_partitioning=1',
+      'https://api-v2.soundcloud.com/mixed-selections?limit=20&linked_partitioning=1',
     needsClientId: true,
     items: (json) => json?.collection?.length,
   },
@@ -95,10 +104,10 @@ const plans = [
   },
   {
     platform: 'peertube',
-    // peertube_trending_url: -trending on the default search
-    // server (sepiasearch.org), NSFW excluded.
+    // peertube_trending_url: -trending on the default instance
+    // (tilvids.com; SepiaSearch is a search index, no video list).
     url:
-      'https://sepiasearch.org/api/v1/videos' +
+      'https://tilvids.com/api/v1/videos' +
       '?start=0&count=20&sort=-trending&nsfw=false',
     items: (json) => json?.data?.length,
   },
@@ -112,8 +121,8 @@ const pathOf = (url) => {
 // SoundCloud web-app client_id scrape, mirrored from
 // external-platforms-harness.mjs (shell: soundcloud.rs). The
 // value is returned to the caller and never printed.
-async function scrapeSoundCloudClientId() {
-  const home = await fetch('https://soundcloud.com/', {
+async function scrapeSoundCloudClientId(fetchImpl) {
+  const home = await fetchImpl('https://soundcloud.com/', {
     headers: HEADERS,
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
@@ -133,7 +142,7 @@ async function scrapeSoundCloudClientId() {
   // Latest scripts first, as the shell scrape does.
   for (const url of scripts.reverse().slice(0, 32)) {
     try {
-      const script = await fetch(url, {
+      const script = await fetchImpl(url, {
         headers: HEADERS,
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
@@ -149,12 +158,12 @@ async function scrapeSoundCloudClientId() {
   throw new Error('SoundCloud client ID not found');
 }
 
-async function check(plan) {
+export async function checkTrending(plan, fetchImpl = fetch) {
   let url = plan.url;
   if (plan.needsClientId) {
-    url += `&client_id=${await scrapeSoundCloudClientId()}`;
+    url += `&client_id=${await scrapeSoundCloudClientId(fetchImpl)}`;
   }
-  const response = await fetch(url, {
+  const response = await fetchImpl(url, {
     method: plan.body ? 'POST' : 'GET',
     headers: plan.body
       ? { ...HEADERS, 'Content-Type': 'application/json' }
@@ -170,28 +179,105 @@ async function check(plan) {
     // Judged by status and the text item count alone.
   }
   const items = plan.items(json, text) ?? 0;
+  // A browser check is an honest error, not a pass, even when the
+  // challenge page happens to carry item-shaped markup.
+  const browserCheck =
+    plan.platform === 'rumble' &&
+    isBrowserCheck(response.status, response.headers, text);
+  const ok = !browserCheck && response.status === 200 && items > 0;
   return {
     platform: plan.platform,
     request: pathOf(plan.url),
+    tier: 'fetch',
+    passed: false,
     status: response.status,
     items,
-    ok: response.status === 200 && items > 0,
+    ok,
+    browserCheck,
+    error: ok
+      ? null
+      : browserCheck
+        ? 'browser-check (Cloudflare challenge)'
+        : response.status !== 200
+          ? `HTTP ${response.status}`
+          : 'no items in answer',
+  };
+}
+
+export function parseArgs(argv) {
+  const opts = { json: false, dryRun: false, only: null };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--json') opts.json = true;
+    else if (arg === '--dry-run') opts.dryRun = true;
+    else if (arg === '--only') {
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) {
+        throw new Error('--only needs a comma-separated platform list');
+      }
+      opts.only = value.split(',').map((name) => name.trim()).filter(Boolean);
+      const known = plans.map((plan) => plan.platform);
+      for (const name of opts.only) {
+        if (!known.includes(name)) {
+          throw new Error(`unknown platform: ${name} (known: ${known.join(', ')})`);
+        }
+      }
+    } else throw new Error(`unknown argument: ${arg}`);
+  }
+  return opts;
+}
+
+export async function runTrending(only = null, fetchImpl = fetch) {
+  const selected = only
+    ? plans.filter((plan) => only.includes(plan.platform))
+    : plans;
+  const results = [];
+  for (const plan of selected) {
+    try {
+      results.push(await checkTrending(plan, fetchImpl));
+    } catch (error) {
+      results.push({
+        platform: plan.platform,
+        request: pathOf(plan.url),
+        tier: 'fetch',
+        passed: false,
+        status: null,
+        items: 0,
+        ok: false,
+        browserCheck: false,
+        // Name and cause code only, as in external-harness.mjs:
+        // a transport error can carry the request URL.
+        error: error.cause?.code || error.cause?.name
+          ? `${error.name} (${error.cause.code ?? error.cause.name})`
+          : error.name || 'Error',
+      });
+    }
+  }
+  return {
+    harness: 'opentubex-external-trending-live',
+    anonymous: true,
+    tier: 'fetch',
+    passed: false,
+    caveat:
+      'anonymous fetch tier only; render and playback stay ' +
+      'manual-pending, so passed is always false',
+    results,
   };
 }
 
 async function main() {
-  const args = process.argv.slice(2);
-  for (const arg of args) {
-    if (arg !== '--json' && arg !== '--dry-run') {
-      throw new Error(`unknown argument: ${arg}`);
-    }
-  }
-  if (args.includes('--dry-run')) {
+  const opts = parseArgs(process.argv.slice(2));
+  const selected = opts.only
+    ? plans.filter((plan) => opts.only.includes(plan.platform))
+    : plans;
+  if (opts.dryRun) {
     console.log(
       JSON.stringify(
         {
           anonymous: true,
-          requests: plans.map((plan) => ({
+          tier: 'fetch',
+          passed: false,
+          requests: selected.map((plan) => ({
             platform: plan.platform,
             method: plan.body ? 'POST' : 'GET',
             request: pathOf(plan.url),
@@ -207,40 +293,23 @@ async function main() {
     return;
   }
 
-  const results = [];
-  for (const plan of plans) {
-    try {
-      results.push(await check(plan));
-    } catch (error) {
-      results.push({
-        platform: plan.platform,
-        request: pathOf(plan.url),
-        status: null,
-        items: 0,
-        ok: false,
-        note: error.cause?.code || error.name || error.message,
-      });
-    }
-  }
-
-  if (args.includes('--json')) {
-    console.log(
-      JSON.stringify(
-        { harness: 'opentubex-external-trending-live', anonymous: true, results },
-        null,
-        2,
-      ),
-    );
+  const report = await runTrending(opts.only);
+  if (opts.json) {
+    console.log(JSON.stringify(report, null, 2));
   } else {
-    for (const result of results) {
+    for (const result of report.results) {
       console.log(
         `${result.platform}: ${result.ok ? 'OK' : 'FAILED'} ` +
           `${result.request} -> HTTP ${result.status ?? 'none'} ` +
-          `items=${result.items}${result.note ? ` ${result.note}` : ''}`,
+          `items=${result.items}` +
+          `${result.error ? ` error=${result.error}` : ''} ` +
+          `(tier=fetch passed=false)`,
       );
     }
   }
-  process.exitCode = results.every((result) => result.ok) ? 0 : 1;
+  process.exitCode = report.results.every((result) => result.ok) ? 0 : 1;
 }
 
-await main();
+if (import.meta.url === `file://${process.argv[1]}`) {
+  await main();
+}

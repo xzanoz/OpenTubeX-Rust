@@ -21,6 +21,101 @@ use crate::screens::home::FeedStatus;
 /// Longest search query the box accepts, as on the Twitch screen.
 pub const EXTERNAL_HOME_QUERY_MAX: usize = 200;
 
+/// Platforms whose anonymous home list is their trending list, so
+/// the "Platform lain" menu lands on trending with no account:
+/// SoundCloud's top chart and PeerTube's `-trending` sort are
+/// trending by name; Rumble's shell plan loads its front page,
+/// which is its trending surface but is labelled as the front
+/// page below rather than claimed as a verified trending feed.
+pub const EXTERNAL_HOME_TRENDING_PLATFORMS: &[&str] = &["soundcloud", "peertube", "rumble"];
+
+/// What the loaded cards are: a submitted search, one of the
+/// trending homes above, or another platform's plain home list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalHomeMode {
+    Trending,
+    Search,
+    Home,
+}
+
+impl ExternalHomeMode {
+    /// Stable name for the section's `data-mode` attribute.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Trending => "trending",
+            Self::Search => "search",
+            Self::Home => "home",
+        }
+    }
+}
+
+/// The mode for a platform and the submitted query (not the text
+/// being typed): any real query is a search, a blank one is the
+/// trending home on [`EXTERNAL_HOME_TRENDING_PLATFORMS`] and a
+/// plain home list elsewhere.
+pub fn external_home_mode(platform: &str, query: &str) -> ExternalHomeMode {
+    if !query.trim().is_empty() {
+        ExternalHomeMode::Search
+    } else if EXTERNAL_HOME_TRENDING_PLATFORMS.contains(&platform) {
+        ExternalHomeMode::Trending
+    } else {
+        ExternalHomeMode::Home
+    }
+}
+
+/// Line under the heading naming what is shown and that no
+/// account is needed, for the trending homes only; search and
+/// plain home lists name themselves through the box and heading.
+pub fn external_home_mode_label(platform: &str, mode: ExternalHomeMode) -> Option<String> {
+    match mode {
+        ExternalHomeMode::Trending if platform == "rumble" => Some(tr(
+            "Platforms.Rumble Front Page No Account",
+            "Rumble front page. No account needed.",
+        )),
+        ExternalHomeMode::Trending => Some(tr_format(
+            "Platforms.Trending No Account",
+            "Trending on {platform}. No account needed.",
+            &[("platform", platform_name(platform))],
+        )),
+        ExternalHomeMode::Search | ExternalHomeMode::Home => None,
+    }
+}
+
+/// The settled-empty line: the shell's `empty_text` when it gave
+/// one, else a sentence naming what came back empty, so a
+/// trending load with no cards never reads as a platform with
+/// nothing on it and a search names its query.
+pub fn external_home_empty_text(platform: &str, query: &str, empty_text: &str) -> String {
+    let empty_text = empty_text.trim();
+    if !empty_text.is_empty() {
+        return empty_text.to_owned();
+    }
+    match external_home_mode(platform, query) {
+        ExternalHomeMode::Trending if platform == "rumble" => tr(
+            "Platforms.Rumble Front Page Empty",
+            "No Rumble front-page videos came back.",
+        ),
+        ExternalHomeMode::Trending => tr_format(
+            "Platforms.Trending Empty",
+            "No trending {platform} items came back.",
+            &[("platform", platform_name(platform))],
+        ),
+        ExternalHomeMode::Search => tr_format(
+            "Platforms.Search Empty",
+            "No {platform} results for \"{query}\".",
+            &[
+                ("platform", platform_name(platform)),
+                ("query", query.trim()),
+            ],
+        ),
+        ExternalHomeMode::Home => tr_format(
+            "Platforms.Home Empty",
+            "No {platform} items came back.",
+            &[("platform", platform_name(platform))],
+        ),
+    }
+}
+
 /// Which body the screen shows under the search box. Cards
 /// already loaded stay visible under a loading or error status,
 /// so they win over it; with nothing loaded the status alone
@@ -77,11 +172,13 @@ pub fn external_home_heading(platform: &str, title: &str) -> String {
 
 /// One platform's home or search results: platform title, a
 /// search box when the shell can search, and the card list with
-/// its loading/error/empty states. Without `on_search` no search
-/// box renders, rather than a box that does nothing; without
-/// `on_retry` the error state shows no Retry button. A custom
-/// `empty_text` replaces the shared empty line only once the
-/// load has settled with no cards.
+/// its loading/error/empty states. A blank query on SoundCloud,
+/// PeerTube, or Rumble is that platform's trending home, named
+/// as such under the heading with the no-account rule. Without
+/// `on_search` no search box renders, rather than a box that
+/// does nothing; without `on_retry` the error state shows no
+/// Retry button. A custom `empty_text` replaces the mode's own
+/// empty line only once the load has settled with no cards.
 #[component]
 pub fn ExternalHomeScreen(
     platform: String,
@@ -95,16 +192,20 @@ pub fn ExternalHomeScreen(
     #[prop(default = String::new())] empty_text: String,
 ) -> impl IntoView {
     let heading = external_home_heading(&platform, &title);
+    let mode = external_home_mode(&platform, &query);
+    let mode_label = external_home_mode_label(&platform, mode);
     let body = external_home_body(&status, cards.len());
     let busy = (status == FeedStatus::Loading).to_string();
+    // Only a settled load with no cards may claim empty; while
+    // loading or after an error the card list's status speaks.
+    let custom_empty = (body == ExternalHomeBody::Empty)
+        .then(|| external_home_empty_text(&platform, &query, &empty_text));
     let (input, set_input) = signal(query);
     let placeholder = tr_format(
         "Platforms.Search Placeholder",
         "Search {platform}",
         &[("platform", platform_name(&platform))],
     );
-    let custom_empty = (body == ExternalHomeBody::Empty && !empty_text.trim().is_empty())
-        .then(|| empty_text.trim().to_owned());
     // `ExternalCardList`'s optional `on_retry` prop takes the
     // callback itself, so it is only passed when one was given.
     let list = match (custom_empty, on_retry) {
@@ -127,8 +228,16 @@ pub fn ExternalHomeScreen(
         .into_any(),
     };
     view! {
-        <section class="externalHomePage" aria-busy=busy data-state=body.as_str()>
+        <section
+            class="externalHomePage"
+            aria-busy=busy
+            data-state=body.as_str()
+            data-mode=mode.as_str()
+        >
             <h2>{heading}</h2>
+            {mode_label.map(|label| view! {
+                <p class="externalHomeMode">{label}</p>
+            })}
             {on_search.map(|search| view! {
                 <form
                     class="externalHomeSearch"
@@ -204,6 +313,86 @@ mod tests {
         assert_eq!(
             external_home_query(&long).map(|query| query.chars().count()),
             Some(EXTERNAL_HOME_QUERY_MAX)
+        );
+    }
+
+    #[test]
+    fn blank_query_is_trending_only_on_the_trending_platforms() {
+        for platform in ["soundcloud", "peertube", "rumble"] {
+            assert_eq!(
+                external_home_mode(platform, ""),
+                ExternalHomeMode::Trending,
+                "{platform}"
+            );
+            assert_eq!(
+                external_home_mode(platform, "  "),
+                ExternalHomeMode::Trending,
+                "{platform}"
+            );
+            // A submitted query is a search even there.
+            assert_eq!(
+                external_home_mode(platform, "lofi"),
+                ExternalHomeMode::Search,
+                "{platform}"
+            );
+        }
+        assert_eq!(external_home_mode("odysee", ""), ExternalHomeMode::Home);
+        assert_eq!(external_home_mode("newtube", ""), ExternalHomeMode::Home);
+        assert_eq!(ExternalHomeMode::Trending.as_str(), "trending");
+    }
+
+    #[test]
+    fn trending_label_names_the_list_and_the_no_account_rule() {
+        assert_eq!(
+            external_home_mode_label("soundcloud", ExternalHomeMode::Trending).as_deref(),
+            Some("Trending on SoundCloud. No account needed.")
+        );
+        assert_eq!(
+            external_home_mode_label("peertube", ExternalHomeMode::Trending).as_deref(),
+            Some("Trending on PeerTube. No account needed.")
+        );
+        // Rumble's plan loads its front page, so the label says
+        // that instead of claiming a verified trending feed.
+        assert_eq!(
+            external_home_mode_label("rumble", ExternalHomeMode::Trending).as_deref(),
+            Some("Rumble front page. No account needed.")
+        );
+        assert_eq!(
+            external_home_mode_label("soundcloud", ExternalHomeMode::Search),
+            None
+        );
+        assert_eq!(
+            external_home_mode_label("odysee", ExternalHomeMode::Home),
+            None
+        );
+    }
+
+    #[test]
+    fn empty_text_names_what_came_back_empty() {
+        assert_eq!(
+            external_home_empty_text("soundcloud", "", ""),
+            "No trending SoundCloud items came back."
+        );
+        assert_eq!(
+            external_home_empty_text("peertube", "", ""),
+            "No trending PeerTube items came back."
+        );
+        assert_eq!(
+            external_home_empty_text("rumble", "", ""),
+            "No Rumble front-page videos came back."
+        );
+        assert_eq!(
+            external_home_empty_text("rumble", "  cats ", ""),
+            "No Rumble results for \"cats\"."
+        );
+        assert_eq!(
+            external_home_empty_text("odysee", "", ""),
+            "No Odysee items came back."
+        );
+        // The shell's own line still wins.
+        assert_eq!(
+            external_home_empty_text("soundcloud", "", "  Nothing charting. "),
+            "Nothing charting."
         );
     }
 

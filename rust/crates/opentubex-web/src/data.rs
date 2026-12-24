@@ -5164,6 +5164,126 @@ fn external_home_requests(platform: &str, query: &str) -> Result<Vec<ExternalReq
     }
 }
 
+/// Whether a text answer is a browser-check page instead of a
+/// list: the same three Cloudflare markers `browserCheck.js`
+/// reads in a failed page's head. Only the start is read, where
+/// the markers live.
+fn is_challenge_text(doc: &Value) -> bool {
+    let Some(text) = doc.as_str() else {
+        return false;
+    };
+    let mut end = 64_000.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = text[..end].to_ascii_lowercase();
+    prefix.contains("challenges.cloudflare.com")
+        || prefix.contains("_cf_chl_opt")
+        || prefix.contains("<title>just a moment...</title>")
+}
+
+/// One anonymous trending answer (SoundCloud mixed selections, PeerTube
+/// `-trending`, Rumble front page) validated into the
+/// `{cards, continuation}` document `ExternalHomeScreen` reads,
+/// reusing the per-platform parsers under `screens::external_home_*`.
+/// Nothing here fetches. The parsers alone fold a rejected or
+/// malformed answer into an empty page, so this layer names the
+/// outcome first: a browser-check page, an error answer
+/// (SoundCloud's `errors`, PeerTube's `error`/`detail`, Rumble's
+/// shell `challenge` envelope), a missing list, and a list whose
+/// entries none parse are errors, never "no results". A list
+/// that is present and empty is a genuine empty page; Rumble's
+/// 404 `null` front page is an error, as its parser names it.
+/// The upstream error
+/// text is not echoed, matching the JS modules, which throw the
+/// status or the browser-check error, not the body.
+pub fn external_trending_document(platform: &str, doc: &Value) -> Result<Value, String> {
+    use crate::screens::{
+        external_home_peertube as pt, external_home_rumble as rum, external_home_soundcloud as sc,
+    };
+    let name = platform_display_name(platform);
+    // Rumble's parser names its own challenge; the JSON platforms
+    // get the browser-check error when a challenge page arrives
+    // where their list should be.
+    if platform != "rumble" && is_challenge_text(doc) {
+        return Err(format!("{name} asked for a browser check"));
+    }
+    let no_list = || format!("{name} returned no trending list");
+    let rejected = || format!("{name} rejected the trending request");
+    let unreadable = || format!("{name} returned a trending list with no readable entries");
+    match platform {
+        "soundcloud" => {
+            if doc
+                .get("errors")
+                .and_then(Value::as_array)
+                .is_some_and(|errors| !errors.is_empty())
+            {
+                return Err(rejected());
+            }
+            let collection = doc
+                .get("collection")
+                .and_then(Value::as_array)
+                .ok_or_else(no_list)?;
+            let plan = sc::soundcloud_trending_plan(None)?;
+            let page = sc::soundcloud_cards_page(doc, plan.pathname);
+            if !collection.is_empty() && page.cards.is_empty() {
+                return Err(unreadable());
+            }
+            Ok(serde_json::json!({
+                "cards": page.cards.iter().map(screen_card_value).collect::<Vec<_>>(),
+                "continuation": page.continuation,
+            }))
+        }
+        "peertube" => {
+            let Some(entries) = doc.get("data").and_then(Value::as_array) else {
+                let named_error = ["error", "detail"].iter().any(|key| {
+                    doc.get(key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.trim().is_empty())
+                });
+                return Err(if named_error { rejected() } else { no_list() });
+            };
+            if doc
+                .get("total")
+                .is_some_and(|total| total.as_u64().is_none())
+            {
+                return Err(no_list());
+            }
+            let page = pt::peertube_trending_page(doc, None, None);
+            if !entries.is_empty() && page.cards.is_empty() {
+                return Err(unreadable());
+            }
+            Ok(serde_json::json!({
+                "cards": page.cards.iter().map(screen_card_value).collect::<Vec<_>>(),
+                "continuation": page.continuation,
+            }))
+        }
+        "rumble" => {
+            let plan = rum::rumble_home_plan(None)
+                .ok_or_else(|| "Rumble home could not be planned".to_owned())?;
+            // A shell answer envelope keeps its challenge outcome;
+            // page text and the 404 `null` fold as documents.
+            let page = if doc.is_object() {
+                rum::rumble_list_page_from_shell_answer(&plan, doc)?
+            } else {
+                rum::rumble_list_page_from_document(&plan, doc)?
+            };
+            Ok(serde_json::json!({
+                "cards": page.cards.iter().map(|card| match card {
+                    rum::RumbleCard::Item(item) => screen_card_value(
+                        &crate::screens::external::ExternalCard::Item(item.clone()),
+                    ),
+                    rum::RumbleCard::Channel(channel) => screen_card_value(
+                        &crate::screens::external::ExternalCard::Channel(channel.clone()),
+                    ),
+                }).collect::<Vec<_>>(),
+                "continuation": page.continuation,
+            }))
+        }
+        _ => Err(format!("{name} has no trending list in this layer")),
+    }
+}
+
 /// Fold one platform home/search answer into `{cards}` for
 /// `ExternalHomeScreen`. Odysee search answers arrive as the
 /// lighthouse hits plus the follow-up claim lookup.
@@ -5180,6 +5300,11 @@ fn external_home_document(
     };
     let doc = docs.first().cloned().unwrap_or(Value::Null);
     let query = query.trim();
+    // Trending answers are validated, so a challenge or a
+    // rejected request is its error, not an empty home page.
+    if query.is_empty() && matches!(platform, "soundcloud" | "peertube" | "rumble") {
+        return external_trending_document(platform, &doc);
+    }
     let cards: Vec<Value> = match platform {
         "soundcloud" => {
             let plan = if query.is_empty() {
@@ -12816,6 +12941,164 @@ mod tests {
         assert_eq!(entry.id, cached.id);
         assert_eq!(entry.etag, cached.etag);
         assert_eq!(FeedCache::from_persist_entry(entry, 0).fetched_at_ms, 0);
+    }
+
+    #[test]
+    fn soundcloud_trending_fixture_validates_and_errors_stay_honest() {
+        // The live mixed-selections shape: selection rows holding
+        // their cards under `items.collection`.
+        let chart = json!({
+            "collection": [{
+                "kind": "selection", "id": "soundcloud:selections:curated",
+                "items": { "collection": [{
+                    "kind": "track", "id": 123456789,
+                    "permalink_url": "https://soundcloud.com/artist-one/first-track",
+                    "title": "First Track", "duration": 213_499,
+                    "playback_count": 4200, "public": true, "sharing": "public",
+                    "user": { "id": 98765, "username": "Artist One" }
+                }]}
+            }],
+            "next_href":
+                "https://api-v2.soundcloud.com/mixed-selections?offset=20&client_id=secret-id"
+        });
+        let doc = external_trending_document("soundcloud", &chart).unwrap();
+        assert_eq!(doc["cards"][0]["kind"], json!("item"));
+        assert_eq!(doc["cards"][0]["item"]["platform"], json!("soundcloud"));
+        assert_eq!(doc["cards"][0]["item"]["title"], json!("First Track"));
+        // The continuation is kept, the client ID is not.
+        assert_eq!(
+            doc["continuation"],
+            json!("https://api-v2.soundcloud.com/mixed-selections?offset=20")
+        );
+        // A present, empty chart is a genuine empty page.
+        let empty = external_trending_document("soundcloud", &json!({ "collection": [] })).unwrap();
+        assert_eq!(empty["cards"], json!([]));
+        // Rejected, malformed, unreadable, and challenged answers
+        // are errors, never an empty trending page.
+        for (answer, message) in [
+            (
+                json!({ "errors": [{ "error_message": "unauthorized" }] }),
+                "SoundCloud rejected the trending request",
+            ),
+            (Value::Null, "SoundCloud returned no trending list"),
+            (
+                json!({ "collection": "nope" }),
+                "SoundCloud returned no trending list",
+            ),
+            (
+                json!({ "collection": [{ "kind": "track" }] }),
+                "SoundCloud returned a trending list with no readable entries",
+            ),
+            (
+                json!("<html><head><title>Just a moment...</title></head></html>"),
+                "SoundCloud asked for a browser check",
+            ),
+        ] {
+            assert_eq!(
+                external_trending_document("soundcloud", &answer),
+                Err(message.to_owned()),
+                "{answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn peertube_trending_fixture_validates_and_errors_stay_honest() {
+        let trending = json!({
+            "total": 1,
+            "data": [{
+                "uuid": "123e4567-e89b-12d3-a456-426614174000",
+                "shortUUID": "aB3dEf7HiJkLmNoPqRsTuV",
+                "name": "Morning ride",
+                "url": "https://videos.example.org/w/aB3dEf7HiJkLmNoPqRsTuV",
+                "duration": 372, "views": 1204, "isLive": false,
+                "privacy": { "id": 1 },
+                "channel": {
+                    "name": "rider", "host": "videos.example.org",
+                    "displayName": "Rider"
+                }
+            }]
+        });
+        let doc = external_trending_document("peertube", &trending).unwrap();
+        assert_eq!(doc["cards"][0]["item"]["platform"], json!("peertube"));
+        assert_eq!(
+            doc["cards"][0]["item"]["id"],
+            json!("123e4567-e89b-12d3-a456-426614174000")
+        );
+        assert_eq!(doc["cards"][0]["item"]["title"], json!("Morning ride"));
+        assert_eq!(
+            doc["cards"][0]["item"]["channelId"],
+            json!("rider@videos.example.org")
+        );
+        let empty =
+            external_trending_document("peertube", &json!({ "total": 0, "data": [] })).unwrap();
+        assert_eq!(empty["cards"], json!([]));
+        for (answer, message) in [
+            (
+                json!({ "detail": "instance unavailable" }),
+                "PeerTube rejected the trending request",
+            ),
+            (Value::Null, "PeerTube returned no trending list"),
+            (
+                json!({ "total": "many", "data": [] }),
+                "PeerTube returned no trending list",
+            ),
+            (
+                json!({ "total": 1, "data": [{ "name": "no id" }] }),
+                "PeerTube returned a trending list with no readable entries",
+            ),
+            (
+                json!("<html>challenges.cloudflare.com</html>"),
+                "PeerTube asked for a browser check",
+            ),
+        ] {
+            assert_eq!(
+                external_trending_document("peertube", &answer),
+                Err(message.to_owned()),
+                "{answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn rumble_trending_fixture_validates_and_challenge_stays_an_error() {
+        let home = "<html><body><ol><li><article class=\"video-item \">\
+            <a href=\"/v1home1-example-video.html\"><h3 class=video-item--title>\
+            Example video</h3></a>\
+            <a class=\"video-item--by-a\" href=\"/user/ExampleUser\">\
+            <div>Example User</div></a></article></li></ol></body></html>";
+        let doc = external_trending_document("rumble", &json!(home)).unwrap();
+        assert_eq!(doc["cards"][0]["item"]["platform"], json!("rumble"));
+        assert_eq!(doc["cards"][0]["item"]["title"], json!("Example video"));
+        // A 404 front page is an error, not an empty trending list.
+        assert_eq!(
+            external_trending_document("rumble", &Value::Null),
+            Err("Rumble returned HTTP 404".to_owned())
+        );
+        // A challenge page and a challenged shell envelope are
+        // errors with the parser's own message, not empty lists.
+        let challenge = "<html><head><title>Just a moment...</title></head>\
+                         <body>challenges.cloudflare.com</body></html>";
+        for answer in [
+            json!(challenge),
+            json!({ "status": 403, "text": "", "challenge": true }),
+        ] {
+            assert_eq!(
+                external_trending_document("rumble", &answer),
+                Err("Rumble presented a challenge the shell session has not passed yet".to_owned()),
+                "{answer}"
+            );
+        }
+        assert_eq!(
+            external_trending_document("rumble", &json!({ "status": 500, "text": "" })),
+            Err("Rumble returned HTTP 500".to_owned())
+        );
+        // The home fold routes trending through the validator.
+        assert_eq!(
+            external_home_document("rumble", "", &[json!(challenge)], 0),
+            Err("Rumble presented a challenge the shell session has not passed yet".to_owned())
+        );
+        assert!(external_trending_document("twitch", &Value::Null).is_err());
     }
 
     #[test]

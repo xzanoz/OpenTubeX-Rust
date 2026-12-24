@@ -34,6 +34,13 @@
 //! not a permalink, not found (404), private track/set, a kind
 //! mismatch, or the HTTP status api-v2 answered.
 //!
+//! The renderer's trending home plans api-v2 `/mixed-selections` without
+//! an ID and fills it through the same command; the shell-side
+//! [`fetch_trending_with`] mirrors that round (allowlisted
+//! host/path, cached ID, one rejected-ID refresh, baked-in
+//! continuation IDs stripped) for a coordinator fetching in
+//! Rust.
+//!
 //! Safety over the JS original, which trusted `fetch`: only
 //! `https` URLs on the SoundCloud page hosts or
 //! `a-v2.sndcdn.com` are fetched, with no userinfo or port;
@@ -136,15 +143,16 @@ pub fn validate_fetch_url(url: &str, kind: FetchKind) -> Result<(), String> {
         return Err("SoundCloud URL host is not allowed".to_string());
     }
     if kind == FetchKind::Api {
-        // Only the resolve request this module builds, plus the
-        // numeric resource paths a resolve redirect may land on.
+        // Only the requests this module builds (resolve and the
+        // trending chart the renderer plans), plus the numeric
+        // resource paths a resolve redirect may land on.
         let path = path.split('?').next().unwrap_or_default();
         let resource = ["users/", "tracks/", "playlists/"].iter().any(|prefix| {
             path.strip_prefix(prefix).is_some_and(|id| {
                 (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
             })
         });
-        if path != "resolve" && !resource {
+        if path != "resolve" && path != "mixed-selections" && !resource {
             return Err("SoundCloud API path is not allowed".to_string());
         }
     }
@@ -405,6 +413,20 @@ impl SoundCloudState {
             |url| fetch_text(url, FetchKind::Api),
         )
     }
+
+    /// Blocking trending chart fetch through the same cache and
+    /// rejected-ID refresh the renderer drives through
+    /// `soundcloud_client_id`, for a coordinator that fetches in
+    /// Rust instead of the webview.
+    #[cfg(not(soundcloud_standalone))]
+    #[allow(dead_code)] // parity API, no caller yet
+    pub fn trending_blocking(&self, continuation: Option<&str>) -> Result<(u16, String), String> {
+        fetch_trending_with(
+            continuation,
+            |rejected| self.client_id_blocking(rejected),
+            |url| fetch_text(url, FetchKind::Api),
+        )
+    }
 }
 
 impl Default for SoundCloudState {
@@ -581,7 +603,7 @@ pub async fn soundcloud_resolve_permalink(
 const RESERVED_PATHS: &[&str] = &[
     "apps",
     "artists",
-    "charts",
+    "mixed-selections",
     "checkout",
     "community-guidelines",
     "connect",
@@ -999,6 +1021,76 @@ pub fn resolve_permalink_with(
         id: parse_resolved(&permalink, status, &body)?,
         permalink: permalink.path,
     })
+}
+
+/// The trending chart request the renderer plans
+/// (`soundcloud_trending_plan` in the web crate): api-v2
+/// `/mixed-selections`, the curated home rows, one linked page.
+/// A continuation is the previous page's `next_href`; it must
+/// stay on the api-v2 host and `/mixed-selections`, any client ID
+/// baked into it is stripped, and the current ID is appended, so
+/// a stale or foreign ID never rides along. The ID itself is
+/// shape-checked and never echoed in an error.
+pub fn trending_api_url(client_id: &str, continuation: Option<&str>) -> Result<String, String> {
+    if !is_client_id(client_id) {
+        return Err("SoundCloud client ID not found".to_string());
+    }
+    let base = match continuation {
+        None => format!("{API_ORIGIN}/mixed-selections?limit=20&linked_partitioning=1"),
+        Some(next) => trending_continuation_base(next)?,
+    };
+    let separator = if base.contains('?') { '&' } else { '?' };
+    Ok(format!("{base}{separator}client_id={client_id}"))
+}
+
+/// A continuation `next_href` reduced to its ID-free base: the
+/// api-v2 host and `/mixed-selections` only, baked-in client ID
+/// stripped.
+fn trending_continuation_base(next: &str) -> Result<String, String> {
+    validate_fetch_url(next, FetchKind::Api)?;
+    let (path, query) = next.split_once('?').unwrap_or((next, ""));
+    if path != format!("{API_ORIGIN}/mixed-selections") {
+        return Err("SoundCloud API path is not allowed".to_string());
+    }
+    let pairs: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some("client_id"))
+        .collect();
+    Ok(if pairs.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", pairs.join("&"))
+    })
+}
+
+/// Fetches one trending chart page with the cached client ID,
+/// refreshing it once on a 401/403 exactly as
+/// [`resolve_permalink_with`] and the renderer's `api()` round
+/// do; a second rejection comes back as its status for the
+/// caller to fold, never a loop. An invalid continuation is
+/// refused before any client ID is asked for or fetched.
+pub fn fetch_trending_with(
+    continuation: Option<&str>,
+    mut client_id: impl FnMut(Option<&str>) -> Result<String, String>,
+    mut fetch: impl FnMut(&str) -> Result<(u16, String), String>,
+) -> Result<(u16, String), String> {
+    if let Some(next) = continuation {
+        // Validate shape before touching the cache; the URL is
+        // rebuilt with the real ID below.
+        trending_continuation_base(next)?;
+    }
+    let id = client_id(None)?;
+    let (status, body) = fetch(&trending_api_url(&id, continuation)?)?;
+    let (status, body) = if matches!(status, 401 | 403) {
+        let fresh = client_id(Some(&id))?;
+        fetch(&trending_api_url(&fresh, continuation)?)?
+    } else {
+        (status, body)
+    };
+    if body.len() > MAX_RESOLVE_BYTES {
+        return Err("SoundCloud response is too large".to_string());
+    }
+    Ok((status, body))
 }
 
 #[cfg(test)]
@@ -1542,7 +1634,24 @@ mod tests {
         assert!(
             validate_fetch_url("https://api-v2.soundcloud.com/users/123", FetchKind::Api).is_ok()
         );
+        // The renderer's trending chart, first page and
+        // continuation alike.
+        assert!(validate_fetch_url(
+            "https://api-v2.soundcloud.com/mixed-selections?limit=20",
+            FetchKind::Api
+        )
+        .is_ok());
+        assert!(validate_fetch_url(
+            "https://api-v2.soundcloud.com/mixed-selections?offset=20&client_id=y",
+            FetchKind::Api
+        )
+        .is_ok());
         for url in [
+            "https://api-v2.soundcloud.com/mixed-selections/top",
+            "https://api-v2.soundcloud.com.evil.example.test/mixed-selections",
+            "https://user@api-v2.soundcloud.com/mixed-selections",
+            "https://api-v2.soundcloud.com:8443/mixed-selections",
+            "http://api-v2.soundcloud.com/mixed-selections",
             "https://api-v2.soundcloud.com/search/tracks?q=x",
             "https://api-v2.soundcloud.com/users/abc",
             "https://api-v2.soundcloud.com/users/123/tracks",
@@ -1551,5 +1660,103 @@ mod tests {
         ] {
             assert!(validate_fetch_url(url, FetchKind::Api).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn trending_url_matches_the_renderer_plan_and_strips_baked_ids() {
+        assert_eq!(
+            trending_api_url(CLIENT_A, None).unwrap(),
+            format!(
+                "https://api-v2.soundcloud.com/mixed-selections?limit=20\
+                 &linked_partitioning=1&client_id={CLIENT_A}"
+            )
+        );
+        // A continuation's baked-in ID is replaced, never doubled.
+        let next = format!("https://api-v2.soundcloud.com/mixed-selections?offset=20&client_id={CLIENT_B}");
+        let url = trending_api_url(CLIENT_A, Some(&next)).unwrap();
+        assert_eq!(
+            url,
+            format!("https://api-v2.soundcloud.com/mixed-selections?offset=20&client_id={CLIENT_A}")
+        );
+        assert!(!url.contains(CLIENT_B));
+        // Off-host, off-path, and malformed IDs are refused
+        // without echoing the ID or the continuation.
+        for bad in [
+            "https://evil.example.test/charts?offset=20",
+            "https://api-v2.soundcloud.com/search/tracks?q=x",
+            "https://api-v2.soundcloud.com/mixed-selections/top",
+        ] {
+            let error = trending_api_url(CLIENT_A, Some(bad)).unwrap_err();
+            assert!(
+                !error.contains(CLIENT_A) && !error.contains("evil"),
+                "{error}"
+            );
+        }
+        assert!(trending_api_url("short", None).is_err());
+    }
+
+    #[test]
+    fn trending_retries_once_through_the_cache_on_rejection() {
+        // The real cache: first scrape is cached, the trending
+        // 403 forces one re-scrape with the rejected ID, and the
+        // fresh ID is then served from cache.
+        let cache = ClientIdCache::new();
+        let scrapes = RefCell::new(0);
+        let fetched = RefCell::new(Vec::new());
+        let client_id = |rejected: Option<&str>| {
+            cache.get_or_scrape(1_000, rejected, || {
+                *scrapes.borrow_mut() += 1;
+                Ok(if *scrapes.borrow() == 1 {
+                    CLIENT_A.into()
+                } else {
+                    CLIENT_B.into()
+                })
+            })
+        };
+        let (status, body) = fetch_trending_with(None, client_id, |url| {
+            fetched.borrow_mut().push(url.to_string());
+            Ok(if url.contains(CLIENT_A) {
+                (403, String::new())
+            } else {
+                (200, r#"{"collection":[]}"#.to_string())
+            })
+        })
+        .unwrap();
+        assert_eq!((status, body.as_str()), (200, r#"{"collection":[]}"#));
+        assert_eq!(*scrapes.borrow(), 2);
+        assert_eq!(fetched.borrow().len(), 2);
+        assert!(fetched.borrow()[1].contains(CLIENT_B));
+
+        // A second rejection is returned as its status, not a loop.
+        let attempts = RefCell::new(0);
+        let (status, _) = fetch_trending_with(
+            None,
+            |_| Ok(CLIENT_A.into()),
+            |_| {
+                *attempts.borrow_mut() += 1;
+                Ok((401, String::new()))
+            },
+        )
+        .unwrap();
+        assert_eq!(status, 401);
+        assert_eq!(*attempts.borrow(), 2);
+
+        // An invalid continuation never asks for an ID or fetches.
+        assert!(fetch_trending_with(
+            Some("https://evil.example.test/charts"),
+            |_| Err("must not ask".to_string()),
+            |_| Err("must not fetch".to_string()),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn client_id_never_reaches_debug_or_errors() {
+        let cached = CachedClientId {
+            id: CLIENT_A.to_string(),
+            fetched_at_ms: 1,
+        };
+        let debug = format!("{cached:?}");
+        assert!(debug.contains("<redacted>") && !debug.contains(CLIENT_A));
     }
 }

@@ -18,14 +18,24 @@
 //! `search`, `listPage`, `parseTrack`, `parseUser`, and
 //! `parsePlaylist` in `src/platforms/soundcloud.js`, producing
 //! the existing `ExternalCard` types instead of new ones. The
-//! trending home has no JS counterpart: it plans api-v2's
-//! `/charts` list (top, all music), whose collection entries
-//! wrap each track as `{ "track": { ... } }`; the parser also
-//! accepts bare track entries, so either shape lands as item
-//! cards. The coordinator must verify `/charts` live before
-//! wiring it, since this file was written without network
-//! access and Context7's SoundCloud docs cover only the public
-//! OAuth API, not api-v2.
+//! trending home has no JS counterpart. It used to plan
+//! api-v2's `/charts` list (top, all music), but that endpoint
+//! is dead: the anonymous live check recorded in
+//! `RUST-MIGRATION.md` got HTTP 404 on 2026-12-24, and a
+//! recheck the same day, with the shell's scraped client ID,
+//! got 404 again. The home now plans `/mixed-selections`,
+//! the list soundcloud.com renders on its own home page,
+//! verified live the same day: HTTP 200 anonymously, three
+//! `selection` rows ("Artists to watch out for", "Curated by
+//! SoundCloud", "Trending by genre"), each holding its cards
+//! under `items.collection`. The parser flattens those rows
+//! in order. The "Trending by genre" row's `system-playlist`
+//! entries drop out: their IDs are URNs the playlist flow
+//! cannot open and their tracks arrive as stubs without
+//! permalinks, so the first two rows' 20 playlists are the
+//! home cards. Context7's SoundCloud docs cover only the
+//! public OAuth API, not api-v2, so this endpoint rests on
+//! the live check, not on documentation.
 
 use serde_json::Value;
 
@@ -36,7 +46,7 @@ use super::external::{ExternalCard, ExternalChannel, ExternalItem, ExternalPlayl
 const API_ORIGIN: &str = "https://api-v2.soundcloud.com";
 /// `PAGE_SIZE` in soundcloud.js.
 const PAGE_SIZE: u32 = 20;
-const TRENDING_PATH: &str = "/charts";
+const TRENDING_PATH: &str = "/mixed-selections";
 
 /// One planned anonymous api-v2 GET. `url` has no `client_id`;
 /// `needs_shell_client_id` tells the coordinator to route it
@@ -131,16 +141,15 @@ fn list_plan(
     })
 }
 
-/// The trending home: api-v2's top chart across all music,
-/// anonymous. `continuation` is the previous page's
-/// `SoundCloudCardsPage::continuation`.
+/// The trending home: api-v2's mixed selections, the rows
+/// soundcloud.com's own home page renders, anonymous.
+/// `continuation` is the previous page's
+/// `SoundCloudCardsPage::continuation`; the live answer's
+/// `next_href` was null, so paging normally ends here.
 pub fn soundcloud_trending_plan(
     continuation: Option<&str>,
 ) -> Result<SoundCloudRequestPlan, String> {
-    let first = format!(
-        "{API_ORIGIN}{TRENDING_PATH}?kind=top&genre={}&limit={PAGE_SIZE}&linked_partitioning=1",
-        encode_query("soundcloud:genres:all-music")
-    );
+    let first = format!("{API_ORIGIN}{TRENDING_PATH}?limit={PAGE_SIZE}&linked_partitioning=1");
     list_plan(TRENDING_PATH, first, continuation)
 }
 
@@ -326,19 +335,31 @@ fn playlist_card(doc: &Value) -> Option<ExternalCard> {
     }))
 }
 
-/// One collection entry as a card (`parseResult`), unwrapping
-/// the trending chart's `{ "track": ... }` rows first.
+/// One collection entry as a card (`parseResult`).
 fn entry_card(entry: &Value) -> Option<ExternalCard> {
-    let doc = match entry.get("track") {
-        Some(track) if track.is_object() && text(entry, "kind") != "track" => track,
-        _ => entry,
-    };
-    match text(doc, "kind").as_str() {
-        "track" => track_card(doc),
-        "user" => user_card(doc),
-        "playlist" => playlist_card(doc),
+    match text(entry, "kind").as_str() {
+        "track" => track_card(entry),
+        "user" => user_card(entry),
+        "playlist" => playlist_card(entry),
         _ => None,
     }
+}
+
+/// The cards one collection entry stands for: a mixed
+/// selection row expands to its `items.collection`, anything
+/// else is itself. `system-playlist` rows expand to entries
+/// `entry_card` drops, as the module note explains.
+fn entry_cards(entry: &Value) -> Vec<ExternalCard> {
+    if text(entry, "kind") == "selection" {
+        if let Some(items) = entry
+            .get("items")
+            .and_then(|items| items.get("collection"))
+            .and_then(Value::as_array)
+        {
+            return items.iter().filter_map(entry_card).collect();
+        }
+    }
+    entry_card(entry).into_iter().collect()
 }
 
 /// One api-v2 list answer (`listPage`'s collection) as cards.
@@ -349,7 +370,7 @@ pub fn soundcloud_cards_page(doc: &Value, pathname: &str) -> SoundCloudCardsPage
     let cards = doc
         .get("collection")
         .and_then(Value::as_array)
-        .map(|collection| collection.iter().filter_map(entry_card).collect())
+        .map(|collection| collection.iter().flat_map(entry_cards).collect())
         .unwrap_or_default();
     let continuation = doc
         .get("next_href")
@@ -393,10 +414,9 @@ mod tests {
         let plan = soundcloud_trending_plan(None).unwrap();
         assert_eq!(
             plan.url,
-            "https://api-v2.soundcloud.com/charts?kind=top\
-             &genre=soundcloud%3Agenres%3Aall-music&limit=20&linked_partitioning=1"
+            "https://api-v2.soundcloud.com/mixed-selections?limit=20&linked_partitioning=1"
         );
-        assert_eq!(plan.pathname, "/charts");
+        assert_eq!(plan.pathname, "/mixed-selections");
         assert!(plan.needs_shell_client_id);
         assert!(!plan.url.contains("client_id"));
     }
@@ -444,45 +464,92 @@ mod tests {
             Err("Invalid SoundCloud continuation".to_owned())
         );
         assert_eq!(
-            soundcloud_trending_plan(Some("https://evil.example/charts?offset=20")),
+            soundcloud_trending_plan(Some("https://evil.example/mixed-selections?offset=20")),
             Err("Invalid SoundCloud continuation".to_owned())
         );
     }
 
     #[test]
-    fn trending_page_unwraps_chart_rows_and_drops_private_tracks() {
+    fn trending_page_flattens_selection_rows_and_drops_unopenable_entries() {
         let mut private = track();
         private["id"] = json!(222);
         private["sharing"] = json!("private");
+        // The live mixed-selections shape: selection rows whose
+        // items.collection holds playlists, plus a "Trending by
+        // genre" row of system-playlists with URN IDs and stub
+        // tracks, which cannot become cards.
         let doc = json!({
             "collection": [
-                { "track": track(), "score": 99 },
-                { "track": private, "score": 1 },
-                { "kind": "system-playlist", "id": 7 }
+                {
+                    "kind": "selection",
+                    "id": "soundcloud:selections:curated",
+                    "title": "Curated by SoundCloud",
+                    "items": { "collection": [
+                        {
+                            "kind": "playlist",
+                            "id": 555001,
+                            "permalink_url": "https://soundcloud.com/curator-one/sets/dream-set",
+                            "permalink": "dream-set",
+                            "title": "Dream Set",
+                            "artwork_url": "https://i1.sndcdn.com/artworks-0003-large.jpg",
+                            "track_count": 42,
+                            "public": true,
+                            "sharing": "public",
+                            "user": { "id": 777, "username": "Curator One" }
+                        },
+                        track(),
+                        private
+                    ]}
+                },
+                {
+                    "kind": "selection",
+                    "id": "soundcloud:selections:trending-by-genre",
+                    "title": "Trending by genre",
+                    "items": { "collection": [
+                        {
+                            "kind": "system-playlist",
+                            "id": "soundcloud:system-playlists:trending-by-genre:trap",
+                            "permalink_url":
+                                "https://soundcloud.com/discover/sets/trending-by-genre:trap",
+                            "title": "Trap",
+                            "tracks": [{ "kind": "track", "id": 333 }]
+                        }
+                    ]}
+                },
+                { "kind": "selection", "id": "soundcloud:selections:empty" }
             ],
-            "next_href": "https://api-v2.soundcloud.com/charts?offset=20&client_id=secret-id"
+            "next_href": null
         });
-        let page = soundcloud_cards_page(&doc, "/charts");
+        let page = soundcloud_cards_page(&doc, "/mixed-selections");
         assert_eq!(
             page.cards,
-            vec![ExternalCard::Item(ExternalItem {
-                platform: "soundcloud".to_owned(),
-                id: "123456789".to_owned(),
-                url: "https://soundcloud.com/artist-one/first-track".to_owned(),
-                title: "First Track".to_owned(),
-                author: "Artist One".to_owned(),
-                channel_id: "98765".to_owned(),
-                thumbnail: "https://i1.sndcdn.com/artworks-0001-t500x500.jpg".to_owned(),
-                published: Some(1_797_724_800_000),
-                duration: Some(213),
-                view_count: Some(4200),
-                ..ExternalItem::default()
-            })]
+            vec![
+                ExternalCard::Playlist(ExternalPlaylist {
+                    platform: "soundcloud".to_owned(),
+                    id: "555001".to_owned(),
+                    url: "https://soundcloud.com/curator-one/sets/dream-set".to_owned(),
+                    title: "Dream Set".to_owned(),
+                    author: "Curator One".to_owned(),
+                    channel_id: "777".to_owned(),
+                    thumbnail: "https://i1.sndcdn.com/artworks-0003-t500x500.jpg".to_owned(),
+                    item_count: Some(42),
+                }),
+                ExternalCard::Item(ExternalItem {
+                    platform: "soundcloud".to_owned(),
+                    id: "123456789".to_owned(),
+                    url: "https://soundcloud.com/artist-one/first-track".to_owned(),
+                    title: "First Track".to_owned(),
+                    author: "Artist One".to_owned(),
+                    channel_id: "98765".to_owned(),
+                    thumbnail: "https://i1.sndcdn.com/artworks-0001-t500x500.jpg".to_owned(),
+                    published: Some(1_797_724_800_000),
+                    duration: Some(213),
+                    view_count: Some(4200),
+                    ..ExternalItem::default()
+                }),
+            ]
         );
-        assert_eq!(
-            page.continuation.as_deref(),
-            Some("https://api-v2.soundcloud.com/charts?offset=20")
-        );
+        assert_eq!(page.continuation, None);
     }
 
     #[test]
@@ -556,11 +623,11 @@ mod tests {
     #[test]
     fn empty_and_malformed_answers_are_empty_pages() {
         assert_eq!(
-            soundcloud_cards_page(&json!({ "collection": [] }), "/charts"),
+            soundcloud_cards_page(&json!({ "collection": [] }), "/mixed-selections"),
             SoundCloudCardsPage::default()
         );
         assert_eq!(
-            soundcloud_cards_page(&Value::Null, "/charts"),
+            soundcloud_cards_page(&Value::Null, "/mixed-selections"),
             SoundCloudCardsPage::default()
         );
     }

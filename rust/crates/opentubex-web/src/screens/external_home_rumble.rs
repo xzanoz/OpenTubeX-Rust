@@ -1,17 +1,23 @@
 //! Anonymous Rumble home and search lists, as plan plus parser.
 //!
 //! The source platform module (`src/platforms/rumble.js`) has search
-//! but no home list; its search reads plain HTML result blocks, and
-//! `opentubex-net`'s `rumble_text` ported that parser for the shell
-//! session. The web crate does not depend on `opentubex-net`, so this
-//! file carries the same result-block reading against the card types
-//! the screens already render ([`ExternalItem`], [`ExternalChannel`]),
-//! reusing the pure helpers in `opentubex_core::rumble_parse_helpers`
-//! and `opentubex_core::platform_normalize` instead of copying them.
-//! Home is the generic front page (`https://rumble.com/`) read with
-//! the same `video-item` blocks search uses; that shape is a fixture
-//! assumption, not a live-verified one, because Rumble sits behind a
-//! Cloudflare challenge and nothing here touches the network.
+//! and channel pages but no home or trending list, and Rumble has no
+//! public API for one, so none is invented here. Trending is the
+//! public front page itself (`https://rumble.com/`, the page an
+//! anonymous visitor gets), read with the two shapes the source
+//! already reads on Rumble pages: the `rum-videos-grid` JSON items
+//! of channel pages (`parseChannelVideos`/`parseListedVideo`) and
+//! the plain HTML `video-item` result blocks of search
+//! (`parseVideoResults`), merged and deduplicated by ID. Which of
+//! the two the front page serves is not live-verified: an anonymous
+//! GET on 2026-12-24 answered HTTP 403 with a Cloudflare challenge
+//! (`cf-mitigated: challenge`), so the shape behind the challenge
+//! stays unproven and both readings are kept. The web crate does
+//! not depend on `opentubex-net`, so this file carries that reading
+//! against the card types the screens already render
+//! ([`ExternalItem`], [`ExternalChannel`]), reusing the pure
+//! helpers in `opentubex_core::rumble_parse_helpers` and
+//! `opentubex_core::platform_normalize` instead of copying them.
 //!
 //! Caller boundary: this file never fetches. The caller hands
 //! [`RumbleListPlan::url`] to the existing shell path
@@ -141,13 +147,18 @@ pub struct RumbleListPage {
 }
 
 /// Fold the document `fetch_external_shell_get` answers with: page
-/// text parses, `null` is the 404 the source reads as an empty page,
-/// anything else is a malformed answer, never an empty list.
+/// text parses, `null` is the 404 the source reads as an empty
+/// search page, anything else is a malformed answer, never an empty
+/// list. A 404 front page is not an empty trending list, so home
+/// stays an error there.
 pub fn rumble_list_page_from_document(
     plan: &RumbleListPlan,
     document: &Value,
 ) -> Result<RumbleListPage, String> {
     match document {
+        Value::Null if plan.kind == RumbleListKind::Home => {
+            Err("Rumble returned HTTP 404".to_owned())
+        }
         Value::Null => Ok(RumbleListPage::default()),
         Value::String(html) => parse_rumble_list_page(plan, html),
         _ => Err("Rumble document was not page text".to_owned()),
@@ -157,7 +168,7 @@ pub fn rumble_list_page_from_document(
 /// Fold a raw shell `rumble_fetch` answer (`{status, text,
 /// challenge}`) through the existing [`rumble_shell_document`]: a
 /// challenge the session has not passed and other failure statuses
-/// are errors, a 404 is an empty page, page text parses.
+/// are errors, a search 404 is an empty page, page text parses.
 pub fn rumble_list_page_from_shell_answer(
     plan: &RumbleListPlan,
     answer: &Value,
@@ -168,15 +179,22 @@ pub fn rumble_list_page_from_shell_answer(
 
 /// Parse one home or search page body into cards. A body that is a
 /// Cloudflare challenge page instead of a list is an error, so a
-/// challenged fetch never reads as "no results"; a readable page
-/// with no result blocks is an empty list.
+/// challenged fetch never reads as "no results"; a readable search
+/// page with no result blocks is an empty list, while a front page
+/// with no readable videos is an error, as a channel page without
+/// a readable grid is in the source, so a changed or challenged
+/// page never reads as an empty trending list.
 pub fn parse_rumble_list_page(plan: &RumbleListPlan, html: &str) -> Result<RumbleListPage, String> {
     let cards = match plan.kind {
-        RumbleListKind::Home | RumbleListKind::Videos => parse_video_results(html),
+        RumbleListKind::Home => parse_home_results(html),
+        RumbleListKind::Videos => parse_video_results(html),
         RumbleListKind::Channels => parse_channel_results(html),
     };
     if cards.is_empty() && is_challenge_page(html) {
         return Err("Rumble presented a challenge the shell session has not passed yet".to_owned());
+    }
+    if cards.is_empty() && plan.kind == RumbleListKind::Home {
+        return Err("The Rumble front page has no videos it can read".to_owned());
     }
     Ok(RumbleListPage {
         cards,
@@ -424,6 +442,124 @@ fn parse_video_results(html: &str) -> Vec<RumbleCard> {
         }
     }
     cards
+}
+
+/// Front page videos: the `rum-videos-grid` JSON items channel
+/// pages carry, then any `video-item` blocks search reads, in page
+/// order within each shape and deduplicated by ID, so a page that
+/// serves both shapes shows each video once.
+fn parse_home_results(html: &str) -> Vec<RumbleCard> {
+    let mut cards = parse_grid_results(html);
+    for card in parse_video_results(html) {
+        let seen = cards.iter().any(|seen| match (seen, &card) {
+            (RumbleCard::Item(seen), RumbleCard::Item(item)) => seen.id == item.id,
+            _ => false,
+        });
+        if !seen {
+            cards.push(card);
+        }
+    }
+    cards
+}
+
+/// Video grid items of a page, the source's `parseChannelVideos`
+/// reading without its channel: each grid's script JSON `items`.
+/// A grid whose JSON does not parse is skipped, as in the source.
+fn parse_grid_results(html: &str) -> Vec<RumbleCard> {
+    let mut cards: Vec<RumbleCard> = Vec::new();
+    for (start, tag) in opening_tags(html, "rum-videos-grid") {
+        let after = html[start + tag.len()..].trim_start();
+        let Some((script_at, script_tag)) = opening_tags(after, "script").into_iter().next() else {
+            continue;
+        };
+        if script_at != 0 {
+            continue;
+        }
+        let json_start = script_tag.len();
+        let Some(json_end) = after[json_start..].to_ascii_lowercase().find("</script") else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&after[json_start..json_start + json_end])
+        else {
+            continue;
+        };
+        let Some(videos) = parsed.get("items").and_then(Value::as_array) else {
+            continue;
+        };
+        for video in videos {
+            let Some(item) = parse_listed_video(video) else {
+                continue;
+            };
+            let seen = cards
+                .iter()
+                .any(|card| matches!(card, RumbleCard::Item(seen) if seen.id == item.id));
+            if !seen {
+                cards.push(RumbleCard::Item(item));
+            }
+        }
+    }
+    cards
+}
+
+/// One grid item, the source's `parseListedVideo` without a channel
+/// of its own: the author is the item's `by` name and link. An
+/// upcoming stream keeps no duration, as in the source;
+/// `ExternalItem` has no upcoming flag, so it reads as a plain
+/// not-live card with its scheduled date.
+fn parse_listed_video(video: &Value) -> Option<ExternalItem> {
+    if !video.is_object() {
+        return None;
+    }
+    if let Some(object_type) = video.get("object_type") {
+        if object_type.as_str() != Some("video") {
+            return None;
+        }
+    }
+    let (id, url) = rum::parse_video_link(video.get("url").and_then(Value::as_str))
+        .or_else(|| rum::parse_video_link(video.get("relative_url").and_then(Value::as_str)))?;
+    let by = video.get("by");
+    let by_link =
+        rum::non_empty(by.and_then(|by| by.get("url")).and_then(Value::as_str)).or_else(|| {
+            rum::non_empty(
+                by.and_then(|by| by.get("relative_url"))
+                    .and_then(Value::as_str),
+            )
+        });
+    let status = video.get("livestream_status").and_then(Value::as_f64);
+    let is_live = status == Some(rum::LIVE_STATUS_LIVE as f64);
+    let is_upcoming = !is_live && status == Some(rum::LIVE_STATUS_UPCOMING as f64);
+    let scheduled = normalize::date_timestamp(video.get("live_datetime").and_then(Value::as_str))
+        .or_else(|| normalize::date_timestamp(video.get("upload_date").and_then(Value::as_str)));
+    let count = |name: &str| {
+        normalize::count(video.get(name).and_then(Value::as_f64)).map(|count| count as i64)
+    };
+    Some(ExternalItem {
+        platform: rum::PLATFORM.to_owned(),
+        title: rum::non_empty(video.get("title").and_then(Value::as_str))
+            .map(str::to_owned)
+            .unwrap_or_else(|| id.clone()),
+        author: rum::non_empty(by.and_then(|by| by.get("name")).and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_owned(),
+        channel_id: rum::channel_id_from_link(by_link).unwrap_or_default(),
+        thumbnail: image_url(video.get("thumb").and_then(Value::as_str)),
+        published: if is_upcoming {
+            scheduled
+        } else {
+            normalize::date_timestamp(video.get("upload_date").and_then(Value::as_str))
+        },
+        duration: if is_live || is_upcoming {
+            None
+        } else {
+            count("duration").filter(|duration| *duration != 0)
+        },
+        view_count: count(if is_live { "watching_now" } else { "views" }),
+        is_live,
+        id,
+        url,
+        category: String::new(),
+        category_id: String::new(),
+    })
 }
 
 /// One video result block, the source's `parseVideoResult`.
@@ -744,6 +880,69 @@ Second line</p></a></article>
         let upcoming = item(&page.cards[2]);
         assert!(!upcoming.is_live);
         assert_eq!(upcoming.duration, None);
+    }
+
+    #[test]
+    fn parses_the_front_page_grid_and_deduplicates_across_shapes() {
+        // The grid shape channel pages carry, plus one article block
+        // repeating a grid video and one only the article shape has.
+        let html = r#"<html><body>
+<rum-videos-grid><script type="application/json">{"items":[
+{"object_type":"video","url":"https://rumble.com/v1grid1-example.html","by":{"url":"https://rumble.com/c/ExampleChannel","name":"Example Channel"},"title":"Grid video","duration":486,"thumb":"https://cdn.rumble.cloud/grid.jpg","upload_date":"2026-11-12T00:30:00+00:00","livestream_status":null,"views":2997},
+{"object_type":"ad","url":"https://ads.example.test/"},
+{"object_type":"video","relative_url":"/v1grid2-example-live.html","by":{"relative_url":"/user/ExampleUser","name":"Example User"},"title":"Grid live","thumb":"https://social.example.test/live.jpg","upload_date":"2026-11-12T01:00:00+00:00","livestream_status":2,"watching_now":40,"views":12345}
+]}</script></rum-videos-grid>
+<article class="video-item"><a href="/v1grid1-again.html"><h3 class=video-item--title>Again</h3></a></article>
+<article class="video-item"><a href="/v1arti1-article-only.html"><h3 class=video-item--title>Article only</h3></a></article>
+</body></html>"#;
+        let plan = rumble_home_plan(None).unwrap();
+        let page = parse_rumble_list_page(&plan, html).unwrap();
+        let ids: Vec<&str> = page
+            .cards
+            .iter()
+            .map(|card| item(card).id.as_str())
+            .collect();
+        assert_eq!(ids, ["v1grid1", "v1grid2", "v1arti1"]);
+        assert_eq!(page.continuation, None);
+
+        let first = item(&page.cards[0]);
+        assert_eq!(first.title, "Grid video");
+        assert_eq!(first.author, "Example Channel");
+        assert_eq!(first.channel_id, "c/ExampleChannel");
+        assert_eq!(first.thumbnail, "https://cdn.rumble.cloud/grid.jpg");
+        assert_eq!(first.duration, Some(486));
+        assert_eq!(first.view_count, Some(2997));
+        assert!(!first.is_live);
+
+        let live = item(&page.cards[1]);
+        assert!(live.is_live);
+        assert_eq!(live.view_count, Some(40));
+        assert_eq!(live.duration, None);
+        // A thumbnail on another site is not contacted.
+        assert_eq!(live.thumbnail, "");
+    }
+
+    #[test]
+    fn an_unreadable_front_page_is_an_error_not_an_empty_list() {
+        let plan = rumble_home_plan(None).unwrap();
+        assert_eq!(
+            parse_rumble_list_page(&plan, "<html><body>Nothing here</body></html>"),
+            Err("The Rumble front page has no videos it can read".to_owned())
+        );
+        assert_eq!(
+            rumble_list_page_from_document(&plan, &Value::Null),
+            Err("Rumble returned HTTP 404".to_owned())
+        );
+        assert_eq!(
+            rumble_list_page_from_shell_answer(&plan, &json!({ "status": 404, "text": "" })),
+            Err("Rumble returned HTTP 404".to_owned())
+        );
+        let challenge = "<html><head><title>Just a moment...</title></head>\
+                         <body>challenges.cloudflare.com</body></html>";
+        assert_eq!(
+            parse_rumble_list_page(&plan, challenge),
+            Err("Rumble presented a challenge the shell session has not passed yet".to_owned())
+        );
     }
 
     #[test]

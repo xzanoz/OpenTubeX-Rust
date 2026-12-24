@@ -1,4 +1,5 @@
-//! Rumble channel and search pages, ported from `src/platforms/rumble.js`
+//! Rumble channel, search, and trending pages, ported from
+//! `src/platforms/rumble.js` (trending is new: the source has none)
 //! with the shared helpers of `src/platforms/normalize.js`,
 //! `src/platforms/request.js`, and `src/platforms/browserCheck.js`.
 //!
@@ -1327,6 +1328,12 @@ fn is_browser_check(status: u16, headers: &[(String, String)], body: &str) -> bo
     {
         return false;
     }
+    has_challenge_markers(body)
+}
+
+/// Cloudflare challenge markers in a page head, wherever the page
+/// arrived with a success status or not.
+fn has_challenge_markers(body: &str) -> bool {
     let mut prefix_end = CHALLENGE_PREFIX_BYTES.min(body.len());
     while !body.is_char_boundary(prefix_end) {
         prefix_end -= 1;
@@ -1971,6 +1978,52 @@ pub fn search(
     })
 }
 
+/// One trending page body, read with the same `video-item` blocks as
+/// video search. A challenge page served with a success status is
+/// [`Error::BrowserCheck`], never an empty list; a readable page
+/// with no blocks is an empty list. `page` is the 1-based page the
+/// body came from, for its continuation.
+pub fn parse_trending_page(html: &str, page: u32) -> Result<Page> {
+    if html.len() > MAX_HTML_BYTES {
+        return Err(Error::TooLarge);
+    }
+    let results = parse_video_results(html);
+    if results.is_empty() && has_challenge_markers(html) {
+        return Err(Error::BrowserCheck);
+    }
+    let continuation = page
+        .checked_add(1)
+        .filter(|next| *next <= MAX_PAGE)
+        .filter(|next| links_to_page(html, "/videos", *next))
+        .map(|next| next.to_string());
+    Ok(Page {
+        results,
+        continuation,
+    })
+}
+
+/// Trending videos, Rumble's own public Trending list: most viewed
+/// today, at `/videos?sort=views&date=today`. The source has no
+/// trending list, so this is a new surface on the same machinery:
+/// the URL is built here and allowlist-checked, the body is capped,
+/// and a challenge is [`Error::BrowserCheck`]. Pass a
+/// [`SessionTransport`] as `transport` to carry the anonymous
+/// session cookie, exactly as for search; a foreign continuation
+/// sends nothing and reads as an empty page.
+pub fn get_trending(transport: &dyn Transport, continuation: Option<&str>) -> Result<Page> {
+    let Some(page) = page_number(continuation) else {
+        return Ok(empty_page());
+    };
+    let mut url = format!("{ORIGIN}/videos?sort=views&date=today");
+    if page > 1 {
+        url.push_str(&format!("&page={page}"));
+    }
+    match request_page(transport, &url)? {
+        Some(html) => parse_trending_page(&html, page),
+        None => Ok(empty_page()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2286,6 +2339,90 @@ Second line</p></a></article>
         assert_eq!(second.avatar, None);
         assert_eq!(second.follower_count, Some(15.0));
         assert_eq!(page.results.len(), 2);
+    }
+
+    #[test]
+    fn trending_reads_the_public_list_through_the_session() {
+        // The session cookie Cloudflare sets on its redirect rides
+        // the trending fetch, as it does for search, and the page's
+        // own pagination link is the continuation.
+        let trending = r#"<html><head><link rel=next href="https://rumble.com/videos?sort=views&date=today&page=2"></head><body>
+<article class="video-item "><a href="/v1trend-example.html?e9s=src"><img class="video-item--img" src="https://cdn.rumble.cloud/trend.jpg" alt="Trending example"><span class="video-item--duration" data-value="4:05"></span></a><time datetime=2026-12-24T01:02:03+00:00>1 hour ago</time><h3 class=video-item--title>Trending example</h3><a class="video-item--by-a" href="/c/ExampleChannel">Example Channel</a><div class="video-item--views">3M</div></article>
+<article class="video-item "><a href="/v1trend-example.html"><h3 class=video-item--title>Same video again</h3></a></article>
+<article class="video-item "><a href="https://evil.example.test/v1evil1-example.html"><h3 class=video-item--title>Elsewhere</h3></a></article>
+</body></html>"#;
+        let session = session_with(vec![
+            headed(
+                302,
+                &[
+                    ("Location", "/videos?sort=views&date=today"),
+                    (
+                        "Set-Cookie",
+                        "__cf_bm=bm-secret; Domain=.rumble.com; Path=/; Secure; HttpOnly",
+                    ),
+                ],
+                "",
+            ),
+            headed(200, &[("Content-Type", "text/html")], trending),
+            headed(200, &[("Content-Type", "text/html")], "<html></html>"),
+        ]);
+        let page = get_trending(&session, None).unwrap();
+        assert_eq!(page.continuation.as_deref(), Some("2"));
+        assert_eq!(page.results.len(), 1);
+        let SearchResult::Item(first) = &page.results[0] else {
+            panic!("first result is not a video")
+        };
+        assert_eq!(first.id, "v1trend");
+        assert_eq!(first.channel_id, "c/ExampleChannel");
+        assert_eq!(first.view_count, Some(3_000_000.0));
+        assert_eq!(first.duration, Some(245.0));
+
+        let next = get_trending(&session, page.continuation.as_deref()).unwrap();
+        assert_eq!(next, empty_page());
+        assert_eq!(
+            session.inner().urls(),
+            [
+                "https://rumble.com/videos?sort=views&date=today",
+                "https://rumble.com/videos?sort=views&date=today",
+                "https://rumble.com/videos?sort=views&date=today&page=2",
+            ]
+        );
+        assert_eq!(
+            sent_cookies(&session),
+            [
+                None,
+                Some("__cf_bm=bm-secret".to_owned()),
+                Some("__cf_bm=bm-secret".to_owned()),
+            ]
+        );
+
+        // A continuation this module didn't make sends nothing.
+        let fake = FakeTransport::pages(vec![]);
+        assert_eq!(get_trending(&fake, Some("invalid")).unwrap(), empty_page());
+        assert!(fake.urls().is_empty());
+    }
+
+    #[test]
+    fn trending_challenges_and_oversized_pages_are_errors_not_empty() {
+        // A challenge is reported as one, by status or by page head,
+        // so it never reads as "nothing is trending".
+        let fake = FakeTransport::pages(vec![(
+            403,
+            "<html><head><title>Just a moment...</title></head></html>",
+        )]);
+        assert_eq!(get_trending(&fake, None), Err(Error::BrowserCheck));
+
+        let challenge = "<html><head><title>Just a moment...</title></head><body></body></html>";
+        assert_eq!(parse_trending_page(challenge, 1), Err(Error::BrowserCheck));
+        assert_eq!(
+            parse_trending_page(&"x".repeat(MAX_HTML_BYTES + 1), 1),
+            Err(Error::TooLarge)
+        );
+        // A readable page with no blocks, and a missing page, are
+        // honestly empty.
+        assert_eq!(parse_trending_page("<html></html>", 1), Ok(empty_page()));
+        let fake = FakeTransport::pages(vec![(404, "Not found")]);
+        assert_eq!(get_trending(&fake, None).unwrap(), empty_page());
     }
 
     #[test]
