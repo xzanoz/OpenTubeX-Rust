@@ -274,14 +274,17 @@ without a retrieved player script). The page methods (`search`,
 arguments (`extractor/invalid-argument`) and wrap failures as
 `extractor/request-failed` the same way.
 
-`player-bridge.test.mjs` covers this surface against mock youtubei.js,
-shaka-player and bgutils-js libraries plus a fake media element
-(`node --test rust/bridge/player-bridge.test.mjs`, including
-the harness `--json` mode below against a mock library in the pinned
-dist layout, and the PO-token `globalObject` fallback described
-below). The real youtubei.js/bgutils-js builds were exercised
-anonymously in Node on 2026-12-23; see "Node harness live result"
-below. Browser playback with the shipped builds is still unproven.
+`player-bridge.test.mjs` covers this surface with 50 tests against
+mock youtubei.js, shaka-player and bgutils-js libraries plus a fake
+media element (`node --test rust/bridge/player-bridge.test.mjs`,
+including the harness `--json` mode below against a mock library in
+the pinned dist layout, and the PO-token `globalObject` fallback
+described below). The real youtubei.js/bgutils-js builds were
+exercised anonymously in Node on 2026-12-23, and SABR segments
+decoded for real in headless Chromium on 2026-12-24 (`currentTime`
+2.398 s, `playbackProven: true`, `STREAM_PROTECTION_STATUS` 2; see
+"Node harness live result" below). That decode is not 60 seconds or
+more, not a phone, and not the packaged app; those stay unproven.
 
 Not in the bridge: parsing/normalizing any Innertube payload, feed and
 comment shaping, watch-page scraping policy, client fallback policy
@@ -311,11 +314,17 @@ injects a frozen `window.OpenTubeXHost.bgutilsUrls` (the pinned
 bgutils-js 4.0.3 app-local assets) only into its isolated minting
 window, and the generate payload carries the same shell-validated
 URLs, so the injection is a fallback there, not a second source. The
-shell renderer gets no `bgutilsUrls` injection: on that surface the
-URLs must arrive on the watch document or through the settings
-carrier (`sabr_mint_request` in the web crate merges document, then
-settings, then any host injection per key), and with no source the
-mint request is not built at all rather than inventing a URL.
+shell renderer gets no `bgutilsUrls` injection, but `bgutilsUrls`
+is filled locally either way: `sabr_mint_request` in the web crate
+merges document, then settings, then any host injection per key,
+the watch document itself defaults all three keys to the local
+`./bgutils/<key>.js` assets when no local source survives, and on
+plain web the renderer fills each missing key from that same
+vendored `dist/bgutils/` build, so a mint request needs no remote
+source and no configuration. In the shell, the mint window's
+validation defaults missing keys to its app-local assets and
+refuses remote URLs; a partial local set stays partial rather than
+inventing the other keys' base.
 bgutils-js 4.0.3 is vendored at
 `rust/bridge/vendor/bgutils-js-4.0.3/` and synced to
 `dist/bgutils/`; the shell defaults to those app-local assets and
@@ -373,7 +382,11 @@ attestation; it never starts a mint on its own.
 Not in the bridge: session isolation, queueing, proxy routing, and
 deciding when a token is needed or which re-mint timer runs. The host
 (Rust/Tauri) owns those, as the Electron main process did; the bridge
-only offers the timer above when a host asks for it.
+only offers the timer above when a host asks for it. On macOS the
+shell's `macos-proxy` feature is now default-on
+(`default = ["macos-proxy"]` in `rust/shell/Cargo.toml`, macOS 14+
+guard), so proxied mint windows need no opt-in build; a real-Mac
+run is still unproven.
 
 ### Rust command channel: `attachPlayer(player | null)`, `onEvent(handler | null)`, `emitEvent(type, detail)`, `send(json)`
 
@@ -610,9 +623,12 @@ items 10-13 are human only and stay `manual-pending` in the JSON.
 Not covered by this gate at all: PO-token minting inside the app,
 the Tauri webview, and Android/iOS; proxy settings and proxied
 playback are likewise outside it, so no pass here says anything
-about a proxy. Real YouTube/SABR playback is covered only by the
-manual 60-second watch in item 12, never by the automated checks or
-the SABR mock. Do not report any of those as verified from a green
+about a proxy. Real SABR decode has one automated proof outside
+this gate (headless Chromium, `currentTime` 2.398 s,
+`playbackProven: true`, `STREAM_PROTECTION_STATUS` 2), but that is
+not 60 seconds or more and not a phone, so this gate's SABR evidence
+is still only the manual 60-second watch in item 12; the SABR mock
+proves none of it. Do not report any of those as verified from a green
 automated run here, and never report the gate itself as passed from
 the JSON alone: `passed` is `false` by design until the parent
 records the manual evidence.
@@ -707,9 +723,13 @@ Read that result narrowly. The extractor, player retrieval, decipher
 evaluator, search, anonymous PO-token minting, feeding the token
 back into `getBasicInfo`, and fetching real SABR init/media
 segments work against the real libraries in Node under jsdom. That
-is not browser proof, and it is not playback: no manifest was built
-from the `serverAbrStreamingUrl`, Shaka never saw a stream, and
-nothing decoded the segments. 0 URLs after
+segment-fetch run alone was not browser proof and not playback: no
+manifest was built from the `serverAbrStreamingUrl`, Shaka never saw
+a stream, and nothing decoded the segments. The `--shaka` and
+`--browser` runs below supersede that last point: SABR segments have
+since appended through Shaka in jsdom and decoded in headless
+Chromium (`currentTime` 2.398 s, `playbackProven: true`, status 2),
+within the limits stated there. 0 URLs after
 the decipher pass plus a server-ABR streaming URL, with and without
 the token, is YouTube answering SABR-only, where adaptive formats
 carry neither `url` nor `signature_cipher`. The harness counts
@@ -842,11 +862,11 @@ SABR playback, as far as this VM has actually proven it:
   mint or SABR/UMP playback has been observed in a packaged desktop
   build, and whether the bgutils-js dynamic imports and BotGuard
   fetches pass CORS from the minting window's data-page origin is
-  unproven until run there. On the plain web there is no UMP hook
-  although the renderer fills `bgutilsUrls` from the vendored
-  `dist/bgutils/` build, so SABR
-  segment requests reject `player/sabr-unsupported` and no mint
-  request is built until a host supplies both. The phone gate above is likewise unrun: no
+  unproven until run there. On the plain web `bgutilsUrls` is
+  filled locally from the vendored `dist/bgutils/` build, so a mint
+  request can be built with no remote source; what plain web still
+  lacks is a UMP hook, so SABR segment requests there reject
+  `player/sabr-unsupported` until a host supplies one. The phone gate above is likewise unrun: no
   real-phone or phone-viewport browser run, and none of its six
   manual items (tap play, seek, quality/captions, fullscreen/rotate,
   background/foreground, a real SABR video watched at least 60
@@ -862,7 +882,8 @@ Next steps, in order:
    wiring and the harness segment fetch are done; observed playback,
    a fully attested session, and token refresh over a long session
    are the remaining evidence), and decide the plain-web source for
-   the UMP hook and bgutils-js builds. In the app, minting still
+   the UMP hook (`bgutilsUrls` is already filled from the local
+   vendored build). In the app, minting still
    belongs in the isolated Tauri webview with no user data,
    mirroring `src/main/poTokenGenerator.js` and
    `src/botGuardScript.js`; the jsdom run is a harness check, not

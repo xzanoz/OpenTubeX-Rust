@@ -17,6 +17,7 @@ import {
   BridgeError, OpenTubeXBridge, SABR_MANIFEST_MIME_TYPE, SabrManifestParser,
   attachPlayer, createExtractor, createPlayer, createSabrInitIndexResolver,
   createSabrSchemePlugin, parseSabrUmpResponse, parseSabrSegmentIndex,
+  parseSabrLiveHead,
   browserGate, externalGateVerdict, cancelPoTokenRemint, discardAttestation,
   emitEvent, mintFromAttestation,
   mintPoToken, onEvent, poTokenValidForSecs, schedulePoTokenRemint, send,
@@ -363,13 +364,21 @@ function mockShaka({ loadError, attachError, engineError } = {}) {
       // handed so tests assert the shapes, not real Shaka behavior.
       PresentationTimeline: class {
         constructor(start, delay, isStatic) {
-          Object.assign(this, { start, delay, isStatic, duration: null })
+          Object.assign(this, {
+            start, delay, isStatic, duration: null, notified: []
+          })
         }
         setStatic(value) { this.static = value }
         setSegmentAvailabilityDuration(value) { this.availability = value }
         lockStartTime() { this.locked = true }
         setDuration(value) { this.duration = value }
         getDuration() { return this.duration }
+        setClampLiveEdgeToSegments(value) { this.clampLiveEdge = value }
+        notifyMaxSegmentDuration(value) { this.maxSegmentDuration = value }
+        notifySegments(segments) { this.notified.push(...segments) }
+        getSegmentAvailabilityStart() {
+          return this.notified[0]?.startTime ?? 0
+        }
       },
       SegmentReference: class {
         constructor(startTime, endTime, uris, startByte, endByte,
@@ -391,6 +400,20 @@ function mockShaka({ loadError, attachError, engineError } = {}) {
         constructor(references) { this.references = references }
         get(index) { return this.references[index] }
         release() { this.released = true }
+        [Symbol.iterator]() { return this.references[Symbol.iterator]() }
+        // Live-window merge: new references replace same-start ones,
+        // references after the last merged one drop (re-timing), and
+        // references ending at/before the window start evict.
+        mergeAndEvict(references, windowStart) {
+          if (references.length === 0) return
+          const lastStart = references.at(-1).startTime
+          this.references = this.references
+            .filter(reference => reference.endTime > windowStart &&
+              reference.startTime <= lastStart &&
+              !references.some(added => added.startTime === reference.startTime))
+            .concat(references)
+            .sort((a, b) => a.startTime - b.startTime)
+        }
         static forSingleSegment(startTime, endTime, uris) {
           return new this([{ startTime, endTime, getUris: () => uris }])
         }
@@ -1202,7 +1225,7 @@ const umpVarint = value => value < 0x80 ? [value]
 const umpPart = (type, payload) =>
   [...umpVarint(type), ...umpVarint(payload.length), ...payload]
 // One complete segment as MEDIA_HEADER + MEDIA + MEDIA_END parts.
-const umpSegment = (headerId, format, { isInit, sequence, data }) => {
+const umpSegment = (headerId, format, { isInit, sequence, data, startMs }) => {
   const formatId = []
   protoField(formatId, 1, format.itag)
   protoField(formatId, 2, Number(format.lastModified))
@@ -1212,7 +1235,7 @@ const umpSegment = (headerId, format, { isInit, sequence, data }) => {
   if (isInit) protoField(header, 8, 1)
   if (sequence != null) protoField(header, 9, sequence)
   if (!isInit) {
-    protoField(header, 11, (sequence - 1) * 6000)
+    protoField(header, 11, startMs ?? (sequence - 1) * 6000)
     protoField(header, 12, 6000)
   }
   protoBytes(header, 13, formatId)
@@ -1355,12 +1378,15 @@ test('loadSabr minimal parser + UMP hook: manifest, extraction, cache, honest er
   await assert.rejects(bare.start('data:application/sabr+json,%7B%7D', {}),
     error => error.code === 'player/sabr-unsupported' &&
       error.message.includes('segmentDurationSec'))
+  // Live with no head source (no callback, no networking engine, no
+  // manifest live.head) rejects instead of inventing a window.
   const live = new SabrManifestParser({
     manifestData: { ...manifest, live: { targetDurationSec: 6 } }, shaka
   })
   live.configure({})
-  await rejectsWithCode(live.start('data:application/sabr+json,%7B%7D', {}),
-    'player/sabr-unsupported')
+  await assert.rejects(live.start('data:application/sabr+json,%7B%7D', {}),
+    error => error.code === 'player/sabr-unsupported' &&
+      error.message.includes('live head'))
 
   // An init/index document that cannot answer falls through to the
   // UMP hook instead of failing the &init request outright.
@@ -1394,6 +1420,169 @@ test('loadSabr minimal parser + UMP hook: manifest, extraction, cache, honest er
   assert.throws(() => parseSabrUmpResponse(new Uint8Array([20, 5, 1])),
     error => error.code === 'player/operation-failed')
   assert.equal(OpenTubeXBridge.parseSabrUmpResponse, parseSabrUmpResponse)
+})
+
+// Live SABR: the parser builds the app's live window from the head
+// the scheme plugin reads out of LIVE_METADATA, segment indexes list
+// estimated sq references, consecutive requests continue after the
+// delivered segment, and a delivered segment that lands off-estimate
+// re-times the window. Mock Shaka + hand-built UMP only; no real
+// SABR session, decoding, or playback is proven.
+test('SABR live manifest: head, window, continuation, retime, stop', async () => {
+  const audio = {
+    itag: 140, lastModified: '1700000000000', mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+    bitrate: 128000, language: 'en', isOriginal: true
+  }
+  const video = {
+    itag: 248, lastModified: '1700000000000', mimeType: 'video/webm; codecs="vp9"',
+    bitrate: 2500000, width: 1920, height: 1080, frameRate: 30
+  }
+  const manifest = {
+    scheme: 'sabr-live', duration: 0,
+    live: { targetDurationSec: 6 },
+    formats: [audio, video],
+    liveCaptions: [{
+      itag: 999, lastModified: '1700000000000', label: 'English', language: 'en'
+    }]
+  }
+  const liveMetadata = (sequence, timeMs) => {
+    const payload = []
+    protoField(payload, 3, sequence)
+    protoField(payload, 4, timeMs)
+    protoField(payload, 12, timeMs - 60000)
+    protoField(payload, 13, 1000)
+    protoField(payload, 14, timeMs - 12000)
+    protoField(payload, 15, 1000)
+    return umpPart(31, payload)
+  }
+  // Head parsing alone: seekable ticks become ms, junk is no head.
+  const parsedHead = parseSabrUmpResponse(
+    new Uint8Array(liveMetadata(100, 594000))).liveHead
+  assert.deepEqual(
+    [parsedHead.sequenceNumber, parsedHead.timeMs,
+      parsedHead.minSeekableTimeMs, parsedHead.maxSeekableTimeMs],
+    [100, 594000, 534000, 582000])
+  assert.equal(parseSabrLiveHead({ headSequenceNumber: 0, headTimeMs: 1 }), null)
+  assert.equal(OpenTubeXBridge.parseSabrLiveHead, parseSabrLiveHead)
+
+  const requests = []
+  const { shaka, calls } = mockShaka()
+  const hosted = setupSabr(shaka,
+    { scheme: 'sabr-live', url: 'https://example.invalid/sabr' }, {
+      manifestData: manifest,
+      umpRequest: async request => {
+        requests.push(request)
+        if (request.isLiveHead) {
+          return new Uint8Array([
+            ...liveMetadata(100, 594000),
+            ...umpSegment(1, audio, { sequence: 100, data: [1], startMs: 594000 })
+          ])
+        }
+        const format = request.format.itag === 140 ? audio : video
+        if (format === video) {
+          // Newer head plus a segment landing 5 s off its estimate.
+          return new Uint8Array([
+            ...liveMetadata(102, 606000),
+            ...umpSegment(1, video, { sequence: 96, data: [9], startMs: 565000 })
+          ])
+        }
+        const sequence = request.windowSequenceNumber
+        return new Uint8Array(umpSegment(1, audio, {
+          sequence, data: [sequence], startMs: 534000 + (sequence - 90) * 6000
+        }))
+      }
+    })
+  const parser = calls.parsers.get(SABR_MANIFEST_MIME_TYPE)()
+  parser.configure({})
+  const built = await parser.start('data:application/sabr+json,%7B%7D', {})
+  // The head was asked for as an audio request at the live edge,
+  // naming the video format, with no sequence number to match.
+  assert.equal(requests[0].isLiveHead, true)
+  assert.equal(requests[0].streamKind, 'audio')
+  assert.equal(requests[0].sequenceNumber, null)
+  assert.equal(requests[0].startTimeMs, Number.MAX_SAFE_INTEGER)
+  assert.equal(requests[0].videoFormatId, '248-1700000000000-')
+  assert.equal(built.startTime, null)
+  assert.equal(built.presentationTimeline.static, false)
+  assert.equal(built.presentationTimeline.clampLiveEdge, true)
+  assert.equal(built.presentationTimeline.delay, 24)
+  assert.equal(built.textStreams.length, 1)
+  assert.equal(built.textStreams[0].mimeType, 'text/mp4')
+  const { audio: audioStream, video: videoStream } = built.variants[0]
+  await audioStream.createSegmentIndex()
+  await videoStream.createSegmentIndex()
+  await built.textStreams[0].createSegmentIndex()
+  const audioRefs = audioStream.segmentIndex.references
+  assert.deepEqual(audioRefs.map(r => [r.startTime, r.endTime]).slice(0, 2),
+    [[534, 540], [540, 546]])
+  assert.equal(audioRefs.at(-1).endTime, 600)
+  assert.ok(audioRefs[0].getUris()[0].includes(
+    '&windowGeneration=0&targetDurationMs=6000&startTimeMs=537000&sq=90'))
+  assert.equal(audioRefs[0].initSegmentReference, null)
+  assert.ok(built.textStreams[0].segmentIndex.references[0]
+    .getUris()[0].startsWith('sabr-live:text?formatId=999-'))
+
+  const plugin = calls.schemes.get('sabr-live')
+  // First live request looks up by time (no sq to match); the next
+  // consecutive one continues after the delivered segment.
+  const first = await plugin(audioRefs[0].getUris()[0], {}, 1).promise
+  assert.deepEqual([...new Uint8Array(first.data)], [90])
+  assert.equal(requests.at(-1).sequenceNumber, null)
+  assert.equal(requests.at(-1).windowSequenceNumber, 90)
+  const second = await plugin(audioRefs[1].getUris()[0], {}, 1).promise
+  assert.deepEqual([...new Uint8Array(second.data)], [91])
+  assert.equal(requests.at(-1).sequenceNumber, 91)
+  assert.equal(requests.at(-1).startTimeMs, 543000)
+
+  // A newer head extends the window; the off-estimate delivered
+  // segment then re-times and renumbers it (generation 1).
+  const videoRefs = videoStream.segmentIndex.references
+  const delivered = await plugin(videoRefs[5].getUris()[0], {}, 1).promise
+  assert.deepEqual([...new Uint8Array(delivered.data)], [9])
+  const retimed = videoStream.segmentIndex.references
+  assert.ok(retimed.at(-1).getUris()[0].includes('&windowGeneration=1'))
+  assert.ok(retimed.at(-1).getUris()[0].includes('&sq=102'))
+  assert.ok(Math.abs(retimed.at(-1).startTime - 606) < 0.01)
+
+  // After stop the window is unsubscribed: a later head changes
+  // nothing, and cleanup kills the captured plugin.
+  await parser.stop()
+  const refCount = retimed.length
+  await plugin('sabr-live:live?formatId=140-1700000000000-' +
+    '&videoFormatId=248-1700000000000-', {}, 1).promise
+  assert.equal(videoStream.segmentIndex.references.length, refCount)
+  hosted.cleanup()
+  await rejectsWithCode(
+    plugin(audioRefs[0].getUris()[0], {}, 1).promise,
+    'player/operation-failed')
+
+  // A plain manifest head builds a window with no request source;
+  // a missing target duration rejects by name.
+  const plain = new SabrManifestParser({
+    manifestData: {
+      ...manifest,
+      live: {
+        targetDurationSec: 6,
+        head: {
+          sequenceNumber: 10, timeMs: 54000,
+          minSeekableTimeMs: 0, maxSeekableTimeMs: 42000
+        }
+      }
+    },
+    shaka
+  })
+  plain.configure({})
+  const plainBuilt = await plain.start('data:application/sabr+json,%7B%7D', {})
+  assert.equal(plainBuilt.startTime, null)
+  await plain.stop()
+  const badTarget = new SabrManifestParser({
+    manifestData: { ...manifest, live: { targetDurationSec: 0 } }, shaka
+  })
+  badTarget.configure({})
+  await assert.rejects(
+    badTarget.start('data:application/sabr+json,%7B%7D', {}),
+    error => error.code === 'player/sabr-unsupported' &&
+      error.message.includes('targetDurationSec'))
 })
 
 // VOD segment lists derived from the init/index document itself:

@@ -26,12 +26,12 @@ const VIDEO_EVENTS = [
 // built-in SABR parser: the app feeds Shaka a JSON manifest under this
 // MIME type (SabrManifestParser) and serves segments through a custom
 // scheme plugin (SabrSchemePlugin). The bridge hosts that registration
-// itself (setupSabr below) and carries a minimal VOD parser plus UMP
-// segment extraction, so a host hook that only fetches (the proven
+// itself (setupSabr below) and carries a minimal VOD/live parser plus
+// UMP segment extraction, so a host hook that only fetches (the proven
 // VideoPlaybackAbrRequest POST in Rust/harness code, returning the raw
 // UMP response) is enough for Shaka to play. The SABR session itself
-// (redirects, playback cookie, contexts, backoff, token refresh, live
-// window) stays with the host/Rust hook, because that protocol state
+// (redirects, playback cookie, contexts, backoff, token refresh) stays
+// with the host/Rust hook, because that protocol state
 // machine is not bundled here. Without the data or hook a step needs,
 // the hosted plugins fail with player/sabr-unsupported instead of
 // inventing a manifest, an empty segment or init/index bytes.
@@ -147,9 +147,11 @@ function requireFunction(value, name, code) {
 // registers a manifest parser for SABR_MANIFEST_MIME_TYPE and a scheme
 // plugin for sabrData.scheme on the shaka instance it was given, and
 // unregisters both on cleanup. The minimal parser builds the Shaka
-// VOD manifest itself (variants, timeline, segment references from
+// manifest itself: VOD variants/timeline with segment references from
 // format.segments, the init/index document's sidx/cues, or a segment
-// duration estimate); the pieces that need the
+// duration estimate, and for a live manifest (manifestData.live.
+// targetDurationSec) the app's live window over the head the scheme
+// plugin reports from LIVE_METADATA parts; the pieces that need the
 // real session are host hooks, never reimplemented here:
 //   umpRequest(request, { signal, progressUpdated })
 //     -> the raw UMP response bytes / { data, headers?, timeMs? } for
@@ -303,13 +305,15 @@ function parseSabrUri(uri) {
       sequenceNumber: numberParam('sq'),
       startTimeMs: numberParam('startTimeMs'),
       resolution: numberParam('resolution'),
-      videoFormatId: url.searchParams.get('videoFormatId')
+      videoFormatId: url.searchParams.get('videoFormatId'),
+      windowGeneration: numberParam('windowGeneration'),
+      targetDurationMs: numberParam('targetDurationMs')
     }
   } catch {
     return {
       formatId: null, isInit: false, streamKind: null,
       sequenceNumber: null, startTimeMs: null, resolution: null,
-      videoFormatId: null
+      videoFormatId: null, windowGeneration: null, targetDurationMs: null
     }
   }
 }
@@ -857,6 +861,309 @@ export function parseSabrSegmentIndex({
     sabrIndexBytes(initData, 'initData'), indexBytes, initOffset, duration)
 }
 
+// --- SABR live head + live window ---
+//
+// Mirrors the app's sabrProtocol live head and SabrManifestParser's
+// SabrLiveWindow: YouTube numbers live segments by sq and reports the
+// newest deliverable one (head) in LIVE_METADATA UMP parts; segment
+// times are estimated from the head and the target duration, then
+// re-timed from delivered segments. The scheme plugin publishes heads
+// and delivered live segments by scheme (the app's SabrLiveEvents),
+// the manifest parser's window subscribes; stop() unsubscribes.
+
+const SABR_LIVE_HEAD_TIME_MS = Number.MAX_SAFE_INTEGER
+const SABR_LIVE_UPDATE_INTERVAL_MS = 1000
+const SABR_MAX_PREDICTED_LIVE_SEGMENTS = 3
+
+function sabrTicksToMs(ticks, timescale) {
+  const value = Number(ticks)
+  return ticks != null && timescale > 0 && Number.isFinite(value)
+    ? value * 1000 / timescale : undefined
+}
+
+/**
+ * Live head from a SabrLiveMetadata-shaped object (the googlevideo
+ * proto fields, as parseSabrUmpResponse reads them off the wire), or
+ * null when it names no usable head. receivedAtMs is the local time
+ * the head was reported; the window predicts past it from there.
+ */
+export function parseSabrLiveHead(liveMetadata, receivedAtMs = Date.now()) {
+  if (!liveMetadata || typeof liveMetadata !== 'object') return null
+  const sequenceNumber = Number(liveMetadata.headSequenceNumber)
+  const timeMs = Number(liveMetadata.headTimeMs)
+  if (!Number.isSafeInteger(sequenceNumber) || sequenceNumber <= 0 ||
+      !Number.isFinite(timeMs)) return null
+  return {
+    sequenceNumber,
+    timeMs,
+    minSeekableTimeMs: sabrTicksToMs(liveMetadata.minSeekableTimeTicks,
+      liveMetadata.minSeekableTimescale) ?? timeMs,
+    maxSeekableTimeMs: sabrTicksToMs(liveMetadata.maxSeekableTimeTicks,
+      liveMetadata.maxSeekableTimescale) ?? timeMs,
+    receivedAtMs
+  }
+}
+
+// A head as plain data ({ sequenceNumber, timeMs, minSeekableTimeMs,
+// maxSeekableTimeMs, receivedAtMs? }), from a host callback, the
+// manifest, or the scheme plugin's JSON answer; null when unusable.
+function normalizeSabrLiveHead(head) {
+  if (!head || typeof head !== 'object') return null
+  if (head.headSequenceNumber != null) return parseSabrLiveHead(head)
+  const sequenceNumber = Number(head.sequenceNumber)
+  const timeMs = Number(head.timeMs)
+  if (!Number.isSafeInteger(sequenceNumber) || sequenceNumber <= 0 ||
+      !Number.isFinite(timeMs)) return null
+  const seekable = value => Number.isFinite(Number(value)) && value != null
+    ? Number(value) : timeMs
+  return {
+    sequenceNumber,
+    timeMs,
+    minSeekableTimeMs: seekable(head.minSeekableTimeMs),
+    maxSeekableTimeMs: seekable(head.maxSeekableTimeMs),
+    receivedAtMs: Number.isFinite(Number(head.receivedAtMs)) &&
+      head.receivedAtMs != null ? Number(head.receivedAtMs) : Date.now()
+  }
+}
+
+function decodeSabrLiveHeadData(data) {
+  if (data && typeof data === 'object' && !ArrayBuffer.isView(data) &&
+      !(data instanceof ArrayBuffer)) {
+    return normalizeSabrLiveHead(data.liveHead ?? data)
+  }
+  try {
+    const text = typeof data === 'string' ? data
+      : new TextDecoder().decode(data)
+    return normalizeSabrLiveHead(JSON.parse(text))
+  } catch { return null }
+}
+
+const sabrLiveListeners = new Map() // scheme -> { head: Set, segment: Set }
+function onSabrLiveEvent(scheme, kind, listener) {
+  let byKind = sabrLiveListeners.get(scheme)
+  if (!byKind) {
+    byKind = { head: new Set(), segment: new Set() }
+    sabrLiveListeners.set(scheme, byKind)
+  }
+  byKind[kind].add(listener)
+  return () => {
+    byKind[kind].delete(listener)
+    if (byKind.head.size === 0 && byKind.segment.size === 0 &&
+        sabrLiveListeners.get(scheme) === byKind) {
+      sabrLiveListeners.delete(scheme)
+    }
+  }
+}
+function publishSabrLiveEvent(scheme, kind, value) {
+  for (const listener of sabrLiveListeners.get(scheme)?.[kind] ?? []) {
+    try { listener(value) } catch { /* a stale window must not break delivery */ }
+  }
+}
+
+/**
+ * Lists the segments of a live SABR stream, estimated from the head
+ * and target duration and re-timed from delivered segments (the
+ * app's SabrLiveWindow, on the shaka media classes handed in).
+ * Live segments are self-initializing: references carry no init
+ * segment and ask by sq + request time (the segment's middle, since
+ * SABR returns the segment containing the requested time).
+ */
+class SabrLiveWindow {
+  constructor(head, targetDuration, media) {
+    this._targetDuration = targetDuration
+    this._media = media
+    this._head = head
+    this._segments = []
+    this._streams = new Map()
+    this._intervalId = null
+    this._removeHeadListener = null
+    this._removeSegmentListener = null
+    this._referenceSegments = new WeakMap()
+    this._generation = 0
+    this._refreshHead = async () => {}
+    this._headRefreshedAtMs = 0
+
+    const seekableSegments = Math.floor(
+      (head.timeMs - head.minSeekableTimeMs) / 1000 / targetDuration)
+    this._appendSegments(
+      Math.max(1, head.sequenceNumber - seekableSegments), head.sequenceNumber)
+
+    // Start a few segments behind the head, at or before the maximum
+    // seekable time (the app's delay: SABR delivers no segment that
+    // starts after it, and playing from there leaves no fetch time).
+    const end = this._segments.at(-1).endTime
+    const delay = Math.max(end - head.maxSeekableTimeMs / 1000, 4 * targetDuration)
+
+    this.presentationTimeline = new media.PresentationTimeline(0, delay)
+    this.presentationTimeline.setStatic(false)
+    // The server only reports segments that exist, so the edge must
+    // not run ahead of them.
+    this.presentationTimeline.setClampLiveEdgeToSegments(true)
+    this.presentationTimeline.notifyMaxSegmentDuration(targetDuration)
+    this.presentationTimeline.notifySegments(this._segments)
+    this._updateAvailabilityDuration()
+  }
+
+  start(scheme, refreshHead) {
+    this._refreshHead = refreshHead
+    this._removeHeadListener = onSabrLiveEvent(scheme, 'head', head => {
+      // Audio and video requests can report heads out of order.
+      if (head.sequenceNumber < this._head.sequenceNumber) return
+      this._head = head
+      this._update()
+    })
+    this._removeSegmentListener = onSabrLiveEvent(scheme, 'segment',
+      segment => this._retime(segment))
+    // A paused player makes no requests, so follow the clock
+    // between head reports.
+    this._intervalId = setInterval(() => this._update(),
+      SABR_LIVE_UPDATE_INTERVAL_MS)
+    this._intervalId?.unref?.()
+  }
+
+  stop() {
+    clearInterval(this._intervalId)
+    this._intervalId = null
+    this._removeHeadListener?.()
+    this._removeHeadListener = null
+    this._removeSegmentListener?.()
+    this._removeSegmentListener = null
+    this._streams.clear()
+  }
+
+  openSegmentIndex(stream, url) {
+    this._streams.set(stream, url)
+    stream.segmentIndex = new this._media.SegmentIndex(
+      this._segments.map(segment => this._createReference(stream, url, segment)))
+  }
+
+  closeSegmentIndex(stream) {
+    this._streams.delete(stream)
+  }
+
+  _update() {
+    const head = this._head
+    const targetDurationMs = this._targetDuration * 1000
+    // Segments past the head become available every target duration;
+    // expect them for a while, then ask for a fresh head.
+    const elapsedSegments = Math.max(0,
+      Math.floor((Date.now() - head.receivedAtMs) / targetDurationMs))
+    const lastSequenceNumber = head.sequenceNumber +
+      Math.min(elapsedSegments, SABR_MAX_PREDICTED_LIVE_SEGMENTS)
+    if (elapsedSegments > SABR_MAX_PREDICTED_LIVE_SEGMENTS &&
+        Date.now() - this._headRefreshedAtMs >= targetDurationMs) {
+      this._headRefreshedAtMs = Date.now()
+      this._refreshHead().catch(() => {})
+    }
+    const previousLast = this._segments.at(-1).sequenceNumber
+    const added = this._appendSegments(previousLast + 1, lastSequenceNumber)
+    this.presentationTimeline.notifySegments(added)
+    this._updateAvailabilityDuration()
+    const windowStart = this.presentationTimeline.getSegmentAvailabilityStart()
+    for (const [stream, url] of this._streams) {
+      stream.segmentIndex?.mergeAndEvict(
+        added.map(segment => this._createReference(stream, url, segment)),
+        windowStart)
+    }
+    const firstAvailable = this._segments.findIndex(
+      segment => segment.endTime > windowStart)
+    if (firstAvailable > 0) this._segments.splice(0, firstAvailable)
+  }
+
+  // Renumber/re-time from a delivered segment whose real start the
+  // window estimated wrong (the app's _retime; see its comment).
+  _retime({ windowSequenceNumber, windowGeneration, sequenceNumber, startMs }) {
+    if (windowGeneration !== this._generation) return
+    const segments = this._segments
+    const first = segments[0].sequenceNumber
+    const last = segments.at(-1).sequenceNumber
+    const start = startMs / 1000
+    const delivered = segments[sequenceNumber - first]
+    if (!Number.isFinite(start) ||
+        (delivered &&
+          Math.abs(delivered.startTime - start) < this._targetDuration / 2) ||
+        !segments[windowSequenceNumber - first] || sequenceNumber > last) {
+      return
+    }
+    const head = this._head
+    let duration = (head.timeMs / 1000 - start) /
+      (head.sequenceNumber - sequenceNumber)
+    if (!(duration > this._targetDuration / 2 &&
+        duration < this._targetDuration * 2)) {
+      duration = this._targetDuration
+    }
+    const startOf = number => start + (number - sequenceNumber) * duration
+    this._generation++
+    const offset = sequenceNumber - windowSequenceNumber
+    for (const segment of segments) {
+      segment.sequenceNumber += offset
+      segment.startTime = startOf(segment.sequenceNumber)
+      segment.endTime = startOf(segment.sequenceNumber + 1)
+      segment.requestTimeMs =
+        Math.round((segment.startTime + duration / 2) * 1000)
+    }
+    const kept = segments.findIndex(segment => segment.sequenceNumber > last)
+    if (kept >= 0) segments.splice(kept)
+    const windowStart = this.presentationTimeline.getSegmentAvailabilityStart()
+    for (const stream of this._streams.keys()) {
+      if (!stream.segmentIndex) continue
+      let lastReference = null
+      for (const reference of stream.segmentIndex) {
+        const segment = this._referenceSegments.get(reference)
+        if (!segment) continue
+        reference.startTime = segment.startTime
+        reference.endTime = segment.endTime
+        if (segment.sequenceNumber <= last) lastReference = reference
+      }
+      if (lastReference) {
+        stream.segmentIndex.mergeAndEvict([lastReference], windowStart)
+      }
+    }
+    this._update()
+  }
+
+  _appendSegments(first, last) {
+    const head = this._head
+    const added = []
+    for (let sequenceNumber = first; sequenceNumber <= last; sequenceNumber++) {
+      const estimatedStart = head.timeMs / 1000 +
+        (sequenceNumber - head.sequenceNumber) * this._targetDuration
+      const previous = this._segments.at(-1)
+      const startTime = previous
+        ? Math.max(previous.endTime, estimatedStart) : estimatedStart
+      const estimatedEnd = estimatedStart + this._targetDuration
+      const endTime = estimatedEnd > startTime
+        ? estimatedEnd : startTime + this._targetDuration
+      const segment = {
+        sequenceNumber, startTime, endTime,
+        requestTimeMs: Math.round((estimatedStart + this._targetDuration / 2) * 1000)
+      }
+      this._segments.push(segment)
+      added.push(segment)
+    }
+    return added
+  }
+
+  _updateAvailabilityDuration() {
+    const end = this._segments.at(-1).endTime
+    this.presentationTimeline.setSegmentAvailabilityDuration(
+      Math.max(end - this._head.minSeekableTimeMs / 1000, this._targetDuration))
+  }
+
+  _createReference(stream, url, segment) {
+    const targetDurationMs = Math.round(this._targetDuration * 1000)
+    const uris = () => [`${url}&windowGeneration=${this._generation}` +
+      `&targetDurationMs=${targetDurationMs}` +
+      `&startTimeMs=${segment.requestTimeMs}&sq=${segment.sequenceNumber}`]
+    const reference = new this._media.SegmentReference(
+      segment.startTime, segment.endTime, uris, 0, null, null, 0, 0, Infinity)
+    reference.mimeType = stream.mimeType
+    reference.codecs = stream.codecs
+    this._referenceSegments.set(reference, segment)
+    return reference
+  }
+}
+
 function sabrStreamBase(format, id, type, codecs) {
   return {
     type,
@@ -883,18 +1190,24 @@ function sabrStreamBase(format, id, type, codecs) {
 }
 
 /**
- * Minimal VOD Shaka manifest from the SABR JSON manifest, mirroring
- * the app's SabrManifestParser shapes (stream/variant fields, segment
- * URI form) without its live window or storyboards. Segment
- * references come from format.segments, else the init/index
- * document's sidx/cues (parseSabrSegmentIndex, in createSegmentIndex
- * where the document is fetched), else a segment-duration estimate;
- * a format with none of those, a live manifest, or a shaka build
+ * Minimal Shaka manifest from the SABR JSON manifest, mirroring the
+ * app's SabrManifestParser shapes (stream/variant fields, segment
+ * URI form) without storyboards. VOD segment references come from
+ * format.segments, else the init/index document's sidx/cues
+ * (parseSabrSegmentIndex, in createSegmentIndex where the document
+ * is fetched), else a segment-duration estimate. A live manifest
+ * (live.targetDurationSec) builds the app's live window over the
+ * head requestLiveHead fetches (the scheme plugin's LIVE_METADATA
+ * answer, a host callback, or networkingEngine), falling back to a
+ * plain live.head in the manifest; registerLiveWindow hands the
+ * window to the parser so stop() can stop it. A format with no
+ * references, a live manifest with no usable head, or a shaka build
  * without the media classes rejects player/sabr-unsupported naming
  * what the host must supply instead.
  */
 async function buildMinimalSabrManifest(manifestData, {
-  shaka, config, requestInitIndex, hasInitIndexSource
+  shaka, config, requestInitIndex, hasInitIndexSource,
+  requestLiveHead = null, registerLiveWindow = null
 }) {
   const media = shaka?.media
   if (typeof media?.PresentationTimeline !== 'function' ||
@@ -906,14 +1219,15 @@ async function buildMinimalSabrManifest(manifestData, {
       'for the bridge parser; supply options.sabrManifestParser, ' +
       'options.parseSabrManifest or options.sabrSetup')
   }
-  if (manifestData.live) {
+  const live = manifestData.live ?? null
+  const targetDuration = Number(live?.targetDurationSec)
+  if (live && (!Number.isFinite(targetDuration) || targetDuration <= 0)) {
     throw sabrUnsupported(
-      'SABR live manifest received, but the bridge parser is VOD-only; ' +
-      'supply options.sabrManifestParser, options.parseSabrManifest ' +
-      'or options.sabrSetup for the live window')
+      'SABR live manifest carries no positive live.targetDurationSec, ' +
+      'so no live window can be built')
   }
   const duration = Number(manifestData.duration)
-  if (!Number.isFinite(duration) || duration <= 0) {
+  if (!live && (!Number.isFinite(duration) || duration <= 0)) {
     throw sabrUnsupported(
       'SABR manifest carries no positive duration, so no presentation ' +
       'timeline can be built')
@@ -941,11 +1255,51 @@ async function buildMinimalSabrManifest(manifestData, {
     .sort((a, b) => (Number(a.bitrate) || 0) - (Number(b.bitrate) || 0))[0]
   const fakeVideoFormatId = disableVideo && worstVideo ? sabrFormatId(worstVideo) : null
 
-  const presentationTimeline = new media.PresentationTimeline(0, 0, true)
-  presentationTimeline.setStatic(true)
-  presentationTimeline.setSegmentAvailabilityDuration(Infinity)
-  presentationTimeline.lockStartTime()
-  presentationTimeline.setDuration(duration)
+  let liveWindow = null
+  let presentationTimeline
+  if (live) {
+    const timelineProto = media.PresentationTimeline.prototype
+    if (typeof timelineProto?.setClampLiveEdgeToSegments !== 'function' ||
+        typeof timelineProto?.notifySegments !== 'function' ||
+        typeof timelineProto?.notifyMaxSegmentDuration !== 'function' ||
+        typeof timelineProto?.getSegmentAvailabilityStart !== 'function' ||
+        typeof media.SegmentIndex.prototype?.mergeAndEvict !== 'function') {
+      throw sabrUnsupported(
+        'SABR live manifest received, but the shaka build has no live ' +
+        'timeline/segment-index methods for the bridge parser; supply ' +
+        'options.sabrManifestParser, options.parseSabrManifest or ' +
+        'options.sabrSetup')
+    }
+    const headRequest = {
+      scheme, audioFormat: audioFormats[0],
+      videoFormat: worstVideo ?? videoFormats[0] ?? null, manifestData
+    }
+    const head = normalizeSabrLiveHead(requestLiveHead
+      ? await requestLiveHead(headRequest)
+      : live.head)
+    if (!head) {
+      throw sabrUnsupported(
+        'SABR live manifest carries no usable live head: the scheme ' +
+        'plugin/host hook must answer the live-head request with a ' +
+        'LIVE_METADATA head, or the manifest must carry live.head')
+    }
+    liveWindow = new SabrLiveWindow(head, targetDuration, media)
+    registerLiveWindow?.(liveWindow)
+    presentationTimeline = liveWindow.presentationTimeline
+    liveWindow.start(scheme, requestLiveHead
+      ? async () => {
+          const refreshed = normalizeSabrLiveHead(
+            await requestLiveHead(headRequest))
+          if (refreshed) publishSabrLiveEvent(scheme, 'head', refreshed)
+        }
+      : async () => {})
+  } else {
+    presentationTimeline = new media.PresentationTimeline(0, 0, true)
+    presentationTimeline.setStatic(true)
+    presentationTimeline.setSegmentAvailabilityDuration(Infinity)
+    presentationTimeline.lockStartTime()
+    presentationTimeline.setDuration(duration)
+  }
 
   let currentId = 0
   const makeStream = format => {
@@ -956,8 +1310,9 @@ async function buildMinimalSabrManifest(manifestData, {
         'in its mimeType, so Shaka cannot be told what to decode')
     }
     const explicit = Array.isArray(format.segments) && format.segments.length > 0
-    const references = sabrSegmentReferences(format, manifestData)
-    if (!references && !hasInitIndexSource) {
+    const references = liveWindow
+      ? null : sabrSegmentReferences(format, manifestData)
+    if (!liveWindow && !references && !hasInitIndexSource) {
       throw sabrUnsupported(
         `SABR format itag ${format.itag ?? '(unknown)'} carries no segment ` +
         'references: supply format.segments or segmentDurationSec in the ' +
@@ -1004,6 +1359,10 @@ async function buildMinimalSabrManifest(manifestData, {
     if (!isAudio) baseUrl += `&resolution=${format.height || 360}`
     stream.createSegmentIndex = async () => {
       if (stream.segmentIndex) return
+      if (liveWindow) {
+        liveWindow.openSegmentIndex(stream, baseUrl)
+        return
+      }
       // Embed the init bytes when Rust/host supplied the document;
       // without them (or if that fetch fails) Shaka asks the scheme
       // plugin for `&init`, which surfaces the real error there.
@@ -1081,6 +1440,7 @@ async function buildMinimalSabrManifest(manifestData, {
       stream.segmentIndex = new media.SegmentIndex(shakaReferences)
     }
     stream.closeSegmentIndex = () => {
+      liveWindow?.closeSegmentIndex(stream)
       stream.segmentIndex?.release?.()
       stream.segmentIndex = null
     }
@@ -1111,7 +1471,39 @@ async function buildMinimalSabrManifest(manifestData, {
   }
 
   const textStreams = []
-  for (const caption of manifestData.captions ?? []) {
+  // Live captions are segmented like the media (text/mp4, the app's
+  // SABR_LIVE_CAPTION_MIME_TYPE), unlike VOD caption files below.
+  if (liveWindow) {
+    for (const caption of manifestData.liveCaptions ?? []) {
+      if (caption?.itag == null) continue
+      const stream = {
+        ...sabrStreamBase(
+          { mimeType: 'text/mp4', bitrate: 0 }, currentId++, 'text', ''),
+        originalId: sabrFormatId(caption),
+        label: caption.label ?? null,
+        language: caption.language ?? 'und',
+        originalLanguage: caption.language ?? null,
+        kind: 'captions',
+        audioSamplingRate: null, channelsCount: null,
+        primary: false, roles: [], spatialAudio: false
+      }
+      let baseUrl = `${scheme}:text?formatId=${encodeURIComponent(stream.originalId)}`
+      if (fakeVideoFormatId) {
+        baseUrl += `&videoFormatId=${encodeURIComponent(fakeVideoFormatId)}`
+      }
+      stream.createSegmentIndex = () => {
+        if (!stream.segmentIndex) liveWindow.openSegmentIndex(stream, baseUrl)
+        return Promise.resolve()
+      }
+      stream.closeSegmentIndex = () => {
+        liveWindow.closeSegmentIndex(stream)
+        stream.segmentIndex?.release?.()
+        stream.segmentIndex = null
+      }
+      textStreams.push(stream)
+    }
+  }
+  for (const caption of liveWindow ? [] : manifestData.captions ?? []) {
     if (!caption?.url || !caption?.mimeType) continue
     const stream = {
       ...sabrStreamBase(
@@ -1142,7 +1534,8 @@ async function buildMinimalSabrManifest(manifestData, {
 
   return {
     type: 'SABR',
-    startTime: 0,
+    // Live playback starts at the live edge.
+    startTime: liveWindow ? null : 0,
     variants,
     textStreams,
     imageStreams: [],
@@ -1163,8 +1556,10 @@ async function buildMinimalSabrManifest(manifestData, {
  * Thin Shaka manifest parser for the SABR JSON manifest. It decodes
  * the data: URI Rust built (or fetches the manifest through Shaka's
  * networking engine), validates the shape, and either delegates to
- * parseManifest or builds the minimal VOD manifest itself
- * (buildMinimalSabrManifest). What it cannot build from the data
+ * parseManifest or builds the minimal manifest itself
+ * (buildMinimalSabrManifest; live via liveHeadRequest, else the
+ * networking engine's scheme:live request, else manifest live.head).
+ * What it cannot build from the data
  * supplied rejects player/sabr-unsupported instead of inventing
  * variants, segment references or a timeline.
  */
@@ -1172,11 +1567,15 @@ export class SabrManifestParser {
   constructor({
     manifestData = null, parseManifest = null, initIndexRequest = null,
     initIndexDocuments = null, requestInitIndex = null, sabrData = null,
-    hasInitIndexSource = null, shaka = null
+    hasInitIndexSource = null, shaka = null, liveHeadRequest = null
   } = {}) {
+    requireFunction(liveHeadRequest, 'sabrLiveHeadRequest',
+      'player/invalid-argument')
     this._manifestData = manifestData
     this._parseManifest = parseManifest
     this._shaka = shaka
+    this._liveHeadRequest = liveHeadRequest
+    this._liveWindow = null
     // Shared with the scheme plugin when setupSabr hosts both; a
     // standalone parser builds (and on stop, disposes) its own.
     this._ownInitIndex = requestInitIndex ? null : createSabrInitIndexResolver({
@@ -1234,13 +1633,49 @@ export class SabrManifestParser {
       }
       return built
     }
-    const manifest = await buildMinimalSabrManifest(manifestData, {
-      shaka: this._shaka ?? globalThis.shaka,
-      config: this._config,
-      requestInitIndex,
-      hasInitIndexSource: this._hasInitIndexSource
-    })
+    // Live head source: explicit callback (setupSabr wires it to the
+    // scheme plugin), else Shaka's networking engine on the scheme
+    // (the app's requestLiveHead), else the manifest's plain head.
+    const networkingEngine = playerInterface.networkingEngine
+    const requestLiveHead = this._liveHeadRequest ??
+      (networkingEngine ? async ({ scheme, audioFormat, videoFormat }) => {
+        const uri = `${scheme}:live?formatId=` +
+          `${encodeURIComponent(sabrFormatId(audioFormat))}` +
+          (videoFormat
+            ? `&videoFormatId=${encodeURIComponent(sabrFormatId(videoFormat))}`
+            : '')
+        const engine = networkingEngine.constructor ??
+          globalThis.shaka?.net?.NetworkingEngine
+        const makeRequest = networkingEngine.makeRequest ?? engine?.makeRequest
+        const request = typeof makeRequest === 'function'
+          ? makeRequest.call(engine ?? networkingEngine, [uri],
+              engine?.defaultRetryParameters?.() ??
+              this._config?.retryParameters)
+          : { uris: [uri], method: 'GET', headers: {},
+              retryParameters: this._config?.retryParameters }
+        const response = await networkingEngine.request(
+          engine?.RequestType?.SEGMENT, request,
+          { type: engine?.AdvancedRequestType?.MEDIA_SEGMENT }).promise
+        return decodeSabrLiveHeadData(response.data)
+      } : null)
+    let manifest
+    try {
+      manifest = await buildMinimalSabrManifest(manifestData, {
+        shaka: this._shaka ?? globalThis.shaka,
+        config: this._config,
+        requestInitIndex,
+        hasInitIndexSource: this._hasInitIndexSource,
+        requestLiveHead,
+        registerLiveWindow: window => { this._liveWindow = window }
+      })
+    } catch (error) {
+      this._liveWindow?.stop()
+      this._liveWindow = null
+      throw error
+    }
     if (this._stopped) {
+      this._liveWindow?.stop()
+      this._liveWindow = null
       throw bridgeFail('player/operation-failed', 'SABR manifest parser already stopped')
     }
     await playerInterface.filter?.(manifest)
@@ -1250,6 +1685,8 @@ export class SabrManifestParser {
   stop() {
     this._stopped = true
     this._config = null
+    this._liveWindow?.stop()
+    this._liveWindow = null
     this._ownInitIndex?.dispose()
     return Promise.resolve()
   }
@@ -1276,9 +1713,11 @@ async function segmentDataBuffer(result, uri) {
 // segments arrive this way. Session parts (redirect 43, error 44,
 // reload 46, next-request policy 35, context update 57, stream
 // protection 58) are reported, never applied here: the host hook owns
-// the session and echoes them on its next POST.
+// the session and echoes them on its next POST. LIVE_METADATA (31)
+// is parsed into the live head the live window runs on.
 const SABR_UMP_PART = {
-  MEDIA_HEADER: 20, MEDIA: 21, MEDIA_END: 22, NEXT_REQUEST_POLICY: 35,
+  MEDIA_HEADER: 20, MEDIA: 21, MEDIA_END: 22, LIVE_METADATA: 31,
+  NEXT_REQUEST_POLICY: 35,
   SABR_REDIRECT: 43, SABR_ERROR: 44, RELOAD_PLAYER_RESPONSE: 46,
   SABR_CONTEXT_UPDATE: 57, STREAM_PROTECTION_STATUS: 58
 }
@@ -1341,7 +1780,8 @@ function* sabrProtoFields(bytes) {
  * session signals in it. Returns { segments, partTypes, redirect,
  * reloadPlayer, sabrError, streamProtectionStatus,
  * streamProtectionMaxRetries, backoffTimeMs, nextRequestPolicy,
- * contextUpdate };
+ * contextUpdate, liveHead } (liveHead null unless a LIVE_METADATA
+ * part carried a usable head);
  * each segment is { formatId, itag, lastModified, xtags,
  * isInitialization, sequenceNumber, startMs, durationMs,
  * expectedBytes, complete, data } with data the concatenated MEDIA
@@ -1363,7 +1803,7 @@ export function parseSabrUmpResponse(input) {
     segments: [], partTypes: {}, redirect: false, reloadPlayer: false,
     sabrError: null, streamProtectionStatus: null,
     streamProtectionMaxRetries: null, backoffTimeMs: null,
-    nextRequestPolicy: false, contextUpdate: false
+    nextRequestPolicy: false, contextUpdate: false, liveHead: null
   }
   const byHeaderId = new Map()
   const fail = message => bridgeFail('player/operation-failed',
@@ -1459,6 +1899,22 @@ export function parseSabrUmpResponse(input) {
             else if (number === 2) parsed.streamProtectionMaxRetries = value
           }
           break
+        case SABR_UMP_PART.LIVE_METADATA: {
+          // SabrLiveMetadata fields: 3 headSequenceNumber,
+          // 4 headTimeMs, 12/13 min seekable ticks/timescale,
+          // 14/15 max seekable ticks/timescale.
+          const metadata = {}
+          for (const [number, value] of sabrProtoFields(payload)) {
+            if (number === 3) metadata.headSequenceNumber = value
+            else if (number === 4) metadata.headTimeMs = value
+            else if (number === 12) metadata.minSeekableTimeTicks = value
+            else if (number === 13) metadata.minSeekableTimescale = value
+            else if (number === 14) metadata.maxSeekableTimeTicks = value
+            else if (number === 15) metadata.maxSeekableTimescale = value
+          }
+          parsed.liveHead = parseSabrLiveHead(metadata) ?? parsed.liveHead
+          break
+        }
         default: break // context updates and unknown parts: host session state
       }
     }
@@ -1491,6 +1947,12 @@ const sabrSegmentCacheKey = segment =>
  * client version: segmentRequest returns finished segment bytes, or
  * umpRequest returns the raw UMP response and the bridge extracts the
  * wanted init/media segment (caching complete segments sent ahead).
+ * Live requests carry targetDurationMs/windowGeneration: a
+ * scheme:live request asks the host for the head (isLiveHead,
+ * startTimeMs at the live edge, answered as JSON head bytes), heads
+ * in any UMP answer and delivered live segments are published to
+ * the parser's live window, and consecutive live requests continue
+ * after the segment actually delivered (the app's retargeting).
  * UMP session signals are reported through onSabrEvent(type, detail)
  * (sabr:attestation-pending/-required, sabr:stream-protection,
  * sabr:redirect, sabr:reload-player, sabr:error, sabr:backoff) with
@@ -1553,6 +2015,25 @@ export function createSabrSchemePlugin(sabrData, {
     segmentCache.set(sabrSegmentCacheKey(segment), segment)
     while (segmentCache.size > 64) {
       segmentCache.delete(segmentCache.keys().next().value)
+    }
+  }
+  // Last live segment delivered per stream kind, so a consecutive
+  // live request continues after it instead of trusting the window's
+  // estimated numbering (the app's lastLiveSegments).
+  const lastLiveSegments = new Map()
+  const noteLiveSegment = (streamKind, windowSequenceNumber,
+    windowGeneration, segment) => {
+    if (segment?.sequenceNumber == null || segment.startMs == null) return
+    lastLiveSegments.set(streamKind, {
+      windowSequenceNumber, windowGeneration,
+      sequenceNumber: segment.sequenceNumber, startMs: segment.startMs
+    })
+    // Caption segments can start apart from the media segments.
+    if (streamKind !== 'text') {
+      publishSabrLiveEvent(data.scheme, 'segment', {
+        windowSequenceNumber, windowGeneration,
+        sequenceNumber: segment.sequenceNumber, startMs: segment.startMs
+      })
     }
   }
   // Session signals in a UMP answer (attestation pending/required,
@@ -1645,8 +2126,30 @@ export function createSabrSchemePlugin(sabrData, {
       const startedAt = Date.now()
       const {
         formatId, isInit, streamKind, sequenceNumber, startTimeMs,
-        resolution, videoFormatId
+        resolution, videoFormatId, windowGeneration, targetDurationMs
       } = parseSabrUri(uri)
+      const isLiveHead = streamKind === 'live'
+      // What the host is actually asked for: the live head at the
+      // edge (as an audio request naming the video format, the pair
+      // the Rust host builds), a consecutive live segment continuing
+      // after the delivered one, or a live lookup by request time
+      // with no sequence number to match (SABR maps times to the
+      // segment containing them; estimated sq can be off by some).
+      let hostSequenceNumber = sequenceNumber
+      let hostStartTimeMs = startTimeMs
+      if (isLiveHead) {
+        hostSequenceNumber = null
+        hostStartTimeMs = SABR_LIVE_HEAD_TIME_MS
+      } else if (targetDurationMs) {
+        const previous = lastLiveSegments.get(streamKind)
+        if (previous && previous.windowGeneration === (windowGeneration ?? 0) &&
+            previous.windowSequenceNumber === sequenceNumber - 1) {
+          hostSequenceNumber = previous.sequenceNumber + 1
+          hostStartTimeMs = Math.round(previous.startMs + 1.5 * targetDurationMs)
+        } else {
+          hostSequenceNumber = null
+        }
+      }
       // Shaka's manifest parser asks for `&init` first: answer from
       // the raw init/index document Rust/host supplied when there is
       // one (the full document, as the app's init cache returns; the
@@ -1678,9 +2181,13 @@ export function createSabrSchemePlugin(sabrData, {
       }
       // A segment sent ahead in an earlier UMP response answers
       // without another host POST.
-      const cached = formatId && segmentCache.get(
-        `${formatId}|${isInit ? 'init' : sequenceNumber}`)
+      const cached = !isLiveHead && formatId && segmentCache.get(
+        `${formatId}|${isInit ? 'init' : hostSequenceNumber}`)
       if (cached) {
+        if (targetDurationMs) {
+          noteLiveSegment(streamKind, sequenceNumber,
+            windowGeneration ?? 0, cached)
+        }
         return {
           uri, originalUri: uri, data: cached.data, headers: {},
           timeMs: Date.now() - startedAt, fromCache: true
@@ -1688,7 +2195,8 @@ export function createSabrSchemePlugin(sabrData, {
       }
       if (!segmentRequest && !umpRequest) {
         throw sabrUnsupported(
-          `SABR ${isInit ? 'init/index' : 'segment'} request on scheme ${data.scheme} ` +
+          `SABR ${isLiveHead ? 'live-head' : isInit ? 'init/index' : 'segment'} ` +
+          `request on scheme ${data.scheme} ` +
           'has no host/Rust callback (options.sabrUmpRequest, ' +
           'options.sabrSegmentRequest' +
           (isInit ? ', sabrData.initIndexDocuments or options.sabrInitIndexRequest' : '') +
@@ -1708,9 +2216,13 @@ export function createSabrSchemePlugin(sabrData, {
           formatId,
           format: parseSabrFormatId(formatId),
           isInit,
-          streamKind,
-          sequenceNumber,
-          startTimeMs,
+          isLiveHead,
+          streamKind: isLiveHead ? 'audio' : streamKind,
+          sequenceNumber: hostSequenceNumber,
+          windowSequenceNumber: sequenceNumber,
+          windowGeneration: windowGeneration ?? null,
+          targetDurationMs: targetDurationMs ?? null,
+          startTimeMs: hostStartTimeMs,
           resolution,
           videoFormatId,
           url: data.url,
@@ -1750,12 +2262,29 @@ export function createSabrSchemePlugin(sabrData, {
             'SABR scheme plugin already cleaned up')
         }
         if (segmentRequest) {
+          const dataBuffer = isLiveHead && result.liveHead
+            ? null
+            : await Promise.race([segmentDataBuffer(result, uri), aborted])
+          if (isLiveHead) {
+            const head = decodeSabrLiveHeadData(result.liveHead ?? dataBuffer)
+            if (!head) {
+              throw sabrUnsupported(
+                'SABR live-head request returned no usable live head ' +
+                '(expected a plain head or its JSON bytes)')
+            }
+            publishSabrLiveEvent(data.scheme, 'head', head)
+            return {
+              uri: result.uri ?? uri, originalUri: uri,
+              data: new TextEncoder().encode(JSON.stringify(head)).buffer,
+              headers: result.headers ?? {},
+              timeMs: result.timeMs ?? (Date.now() - startedAt),
+              fromCache: false
+            }
+          }
           return {
             uri: result.uri ?? uri,
             originalUri: uri,
-            // arrayBuffer() can hang after the host answered; cleanup
-            // abort must still cancel the delivery.
-            data: await Promise.race([segmentDataBuffer(result, uri), aborted]),
+            data: dataBuffer,
             headers: result.headers ?? {},
             timeMs: result.timeMs ?? (Date.now() - startedAt),
             fromCache: false
@@ -1774,24 +2303,41 @@ export function createSabrSchemePlugin(sabrData, {
           }
         }
         for (const segment of parsed.segments) cacheSegment(segment)
+        if (parsed.liveHead) {
+          publishSabrLiveEvent(data.scheme, 'head', parsed.liveHead)
+        }
+        if (isLiveHead && parsed.liveHead) {
+          return {
+            uri: result.uri ?? uri, originalUri: uri,
+            data: new TextEncoder()
+              .encode(JSON.stringify(parsed.liveHead)).buffer,
+            headers: result.headers ?? {},
+            timeMs: result.timeMs ?? (Date.now() - startedAt),
+            fromCache: false
+          }
+        }
         const wanted = parsed.segments.filter(segment =>
           segment.formatId === formatId &&
           segment.isInitialization === isInit && segment.complete && segment.data)
         const segment = wanted.find(candidate =>
-          isInit || sequenceNumber == null ||
-          candidate.sequenceNumber === sequenceNumber) ??
+          isInit || hostSequenceNumber == null ||
+          candidate.sequenceNumber === hostSequenceNumber) ??
           // Estimated references: accept the segment containing the
           // requested time, as the server maps times to segments.
-          wanted.find(candidate => startTimeMs != null &&
+          wanted.find(candidate => hostStartTimeMs != null &&
             candidate.startMs != null && candidate.durationMs != null &&
-            startTimeMs >= candidate.startMs &&
-            startTimeMs < candidate.startMs + candidate.durationMs)
+            hostStartTimeMs >= candidate.startMs &&
+            hostStartTimeMs < candidate.startMs + candidate.durationMs)
         if (segment) {
           if (segment.expectedBytes != null &&
               segment.byteLength !== segment.expectedBytes) {
             throw bridgeFail('player/operation-failed',
               `SABR segment for ${formatId} is ${segment.byteLength} bytes, ` +
               `MediaHeader promised ${segment.expectedBytes}`)
+          }
+          if (targetDurationMs) {
+            noteLiveSegment(streamKind, sequenceNumber,
+              windowGeneration ?? 0, segment)
           }
           return {
             uri: result.uri ?? uri,
@@ -1842,10 +2388,14 @@ export function createSabrSchemePlugin(sabrData, {
           : parsed.backoffTimeMs != null
             ? `; backoff ${parsed.backoffTimeMs} ms` : ''
         throw bridgeFail('player/operation-failed',
-          `SABR UMP response carried no complete ${isInit ? 'init' : 'media'} ` +
-          `segment for ${formatId ?? uri}` +
-          (sequenceNumber != null && !isInit ? ` sequence ${sequenceNumber}` : '') +
-          ` (received: ${received})${session}`)
+          isLiveHead
+            ? 'SABR UMP response carried no usable LIVE_METADATA live ' +
+              `head for ${formatId ?? uri} (received: ${received})${session}`
+            : `SABR UMP response carried no complete ${isInit ? 'init' : 'media'} ` +
+              `segment for ${formatId ?? uri}` +
+              (sequenceNumber != null && !isInit
+                ? ` sequence ${sequenceNumber}` : '') +
+              ` (received: ${received})${session}`)
       }
     })()
     promise.then(() => inFlight.delete(abort), () => inFlight.delete(abort))
@@ -1893,6 +2443,7 @@ export function createSabrSchemePlugin(sabrData, {
     for (const abort of [...inFlight]) abort()
     inFlight.clear()
     segmentCache.clear()
+    lastLiveSegments.clear()
     ownInitIndex?.dispose()
   }
   return plugin
@@ -1911,21 +2462,23 @@ export function createSabrSchemePlugin(sabrData, {
  * parser need not decode the data: URI), innertubeClientVersion,
  * initIndexRequest / initIndexDocuments (raw init/index documents for
  * the parser and the scheme plugin, shared and cached; documents also
- * read from sabrData.initIndexDocuments). cleanup also aborts
- * in-flight init/index requests and drops their caches.
+ * read from sabrData.initIndexDocuments), liveHeadRequest (live head
+ * source; default asks the scheme plugin's scheme:live request).
+ * cleanup also aborts in-flight init/index requests and drops caches.
  */
 export function setupSabr(shaka, sabrData, options = {}) {
   const {
     segmentRequest = null, umpRequest = null, parseManifest = null,
     sabrManifestParser = null, sabrSchemePlugin = null, manifestData = null,
     innertubeClientVersion = null, initIndexRequest = null,
-    initIndexDocuments = null, onSabrEvent = null
+    initIndexDocuments = null, onSabrEvent = null, liveHeadRequest = null
   } = options ?? {}
   for (const [value, name] of [
     [segmentRequest, 'sabrSegmentRequest'], [umpRequest, 'sabrUmpRequest'],
     [parseManifest, 'parseSabrManifest'],
     [sabrManifestParser, 'sabrManifestParser'], [sabrSchemePlugin, 'sabrSchemePlugin'],
-    [initIndexRequest, 'sabrInitIndexRequest'], [onSabrEvent, 'onSabrEvent']
+    [initIndexRequest, 'sabrInitIndexRequest'], [onSabrEvent, 'onSabrEvent'],
+    [liveHeadRequest, 'sabrLiveHeadRequest']
   ]) {
     requireFunction(value, name, 'player/invalid-argument')
   }
@@ -1985,10 +2538,24 @@ export function setupSabr(shaka, sabrData, options = {}) {
     return hookDocuments.get(formatId)
   }
   const hasInitIndexSource = initIndex.hasSource || hookInitIndex
+  // Live head through the scheme plugin itself, so the parser needs
+  // no networking engine and the head answer publishes to the window.
+  const requestLiveHead = liveHeadRequest ??
+    (async ({ scheme, audioFormat, videoFormat }) => {
+      const uri = `${scheme}:live?formatId=` +
+        `${encodeURIComponent(sabrFormatId(audioFormat))}` +
+        (videoFormat
+          ? `&videoFormatId=${encodeURIComponent(sabrFormatId(videoFormat))}`
+          : '')
+      const response = await schemePlugin(
+        uri, { method: 'GET', headers: {} }, null, () => {}).promise
+      return decodeSabrLiveHeadData(response.data)
+    })
   const parserFactory = sabrManifestParser ??
     (() => new SabrManifestParser({
       manifestData, parseManifest, requestInitIndex,
-      hasInitIndexSource, sabrData: data, shaka
+      hasInitIndexSource, sabrData: data, shaka,
+      liveHeadRequest: requestLiveHead
     }))
   try {
     registerParser.call(shaka.media.ManifestParser, SABR_MANIFEST_MIME_TYPE, parserFactory)
@@ -4655,7 +5222,7 @@ export async function send(json) {
 export const OpenTubeXBridge = {
   BridgeError, SABR_MANIFEST_MIME_TYPE, SabrManifestParser,
   createSabrSchemePlugin, createSabrInitIndexResolver, parseSabrUmpResponse,
-  parseSabrSegmentIndex,
+  parseSabrSegmentIndex, parseSabrLiveHead,
   setupSabr, setSabrUmpRequest,
   createPlayer, createExtractor,
   mintPoToken, mintFromAttestation, poTokenValidForSecs, discardAttestation,

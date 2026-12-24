@@ -45,11 +45,13 @@
 //! file adds the dispatch, the Odysee/PeerTube page shapes core
 //! leaves to its caller, and the reward document. A live Twitch
 //! stream also mounts its chat panel (read anonymously over the
-//! IRC WebSocket, as signed-out `TwitchChat.vue` does) and its
-//! channel-points rewards panel; the Twitch page mounts the
-//! account row. Sending, redeeming and sign-in itself are the
-//! account's: without the shell's callbacks those controls name
-//! the missing account or wiring instead of pretending. Filters,
+//! IRC WebSocket, as signed-out `TwitchChat.vue` does), its
+//! channel-points rewards panel, the account row and the channel
+//! follow toggle; the Twitch page mounts the account row too.
+//! Sending, redeeming and sign-in itself are the account's, and
+//! following is the shell's list (synced to the account there):
+//! without the shell's callbacks those controls name the missing
+//! account, state or wiring instead of pretending. Filters,
 //! following lists and every fetch stay with the shell. Wiring
 //! (module registration, route parameters, fetching) is the
 //! coordinator's, not this file's.
@@ -2985,6 +2987,17 @@ pub fn ExternalMediaScreen(
     #[prop(default = None)] twitch_rewards: Option<TwitchChannelRewards>,
     #[prop(default = None)] on_twitch_send: Option<Callback<String>>,
     #[prop(default = None)] on_twitch_redeem: Option<Callback<String>>,
+    // Sign-in for the signed-out account row beside a live
+    // stream; absent leaves that button disabled and named
+    // unwired, as on the Twitch page.
+    #[prop(default = None)] on_twitch_sign_in: Option<Callback<()>>,
+    // Whether the shell's follow list holds this channel; `None`
+    // is unknown, never guessed as not following.
+    #[prop(default = None)] twitch_following: Option<bool>,
+    // Follow toggle for the stream's channel: (login, follow).
+    // The shell owns the list and any account sync, so following
+    // works signed out, as `PlatformFollowButton` does.
+    #[prop(default = None)] on_twitch_follow: Option<Callback<(String, bool)>>,
 ) -> impl IntoView {
     let (play_state, set_play_state) = signal(ExternalPlayState::Idle);
     let player = RwSignal::new(Player::new());
@@ -3277,17 +3290,60 @@ pub fn ExternalMediaScreen(
                 </div>
             })}
             {bottom_link}
-            {twitch_live_chat_login(&item).map(|login| view! {
-                <TwitchChatPanel
-                    login=login
-                    account_name=twitch_account.as_ref().map(|account| account.name.clone())
-                    on_send=on_twitch_send
-                />
-                <TwitchRewardsPanel
-                    rewards=twitch_rewards.clone()
-                    signed_in=twitch_account.is_some()
-                    on_redeem=on_twitch_redeem
-                />
+            {twitch_live_chat_login(&item).map(|login| {
+                let follow_block =
+                    twitch_follow_block(twitch_following, on_twitch_follow.is_some());
+                let follow_login = login.clone();
+                view! {
+                    <TwitchAccountPanel
+                        account=twitch_account.clone()
+                        on_sign_in=on_twitch_sign_in
+                    />
+                    <div class="twitchFollow">
+                        <button
+                            type="button"
+                            aria-pressed=twitch_following.unwrap_or(false).to_string()
+                            disabled=follow_block.is_some()
+                            on:click=move |_| {
+                                if let (Some(on_follow), Some(following)) =
+                                    (on_twitch_follow, twitch_following)
+                                {
+                                    on_follow.run((follow_login.clone(), !following));
+                                }
+                            }
+                        >
+                            {if twitch_following == Some(true) {
+                                tr("Subscriptions.Platforms.Following", "Following")
+                            } else {
+                                tr("Subscriptions.Platforms.Follow", "Follow")
+                            }}
+                        </button>
+                        {follow_block.map(|block| view! {
+                            <p class="twitchFollowNote" role="status">
+                                {match block {
+                                    TwitchFollowBlock::UnknownState => tr(
+                                        "Twitch Account.Follow State Unknown",
+                                        "Whether you follow this channel is not known yet.",
+                                    ),
+                                    TwitchFollowBlock::NotWired => tr(
+                                        "Twitch Account.Follow Not Wired",
+                                        "Following channels is not wired up in this build yet.",
+                                    ),
+                                }}
+                            </p>
+                        })}
+                    </div>
+                    <TwitchChatPanel
+                        login=login
+                        account_name=twitch_account.as_ref().map(|account| account.name.clone())
+                        on_send=on_twitch_send
+                    />
+                    <TwitchRewardsPanel
+                        rewards=twitch_rewards.clone()
+                        signed_in=twitch_account.is_some()
+                        on_redeem=on_twitch_redeem
+                    />
+                }
             })}
         </section>
     }
@@ -3526,6 +3582,28 @@ pub fn twitch_reward_block(
     }
     if balance < reward.cost {
         return Some(TwitchRewardBlock::NotEnoughPoints);
+    }
+    None
+}
+
+/// Why the follow toggle cannot run right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwitchFollowBlock {
+    UnknownState,
+    NotWired,
+}
+
+/// The first reason following is out of reach; `None` means the
+/// toggle can run. An unknown state blocks first: the button
+/// must not claim "Follow" for a channel already followed.
+/// Signed out does not block, as `PlatformFollowButton` follows
+/// into the shell's own list and syncs to the account there.
+pub fn twitch_follow_block(following: Option<bool>, wired: bool) -> Option<TwitchFollowBlock> {
+    if following.is_none() {
+        return Some(TwitchFollowBlock::UnknownState);
+    }
+    if !wired {
+        return Some(TwitchFollowBlock::NotWired);
     }
     None
 }
@@ -5229,5 +5307,22 @@ mod tests {
             Some(TwitchRewardBlock::Cooldown)
         );
         assert_eq!(twitch_reward_block(&cooling, 500, 1_500, true), None);
+
+        // Follow never guesses: unknown state blocks even wired,
+        // a known state still needs the shell's callback.
+        assert_eq!(
+            twitch_follow_block(None, true),
+            Some(TwitchFollowBlock::UnknownState)
+        );
+        assert_eq!(
+            twitch_follow_block(None, false),
+            Some(TwitchFollowBlock::UnknownState)
+        );
+        assert_eq!(
+            twitch_follow_block(Some(false), false),
+            Some(TwitchFollowBlock::NotWired)
+        );
+        assert_eq!(twitch_follow_block(Some(false), true), None);
+        assert_eq!(twitch_follow_block(Some(true), true), None);
     }
 }

@@ -5,8 +5,13 @@
 //! `src/datastores/profileDatastoreNames.js` (a separate profile's
 //! datastores and their `profile-<hex>-` file prefix),
 //! `desktopDatastorePaths` in `src/datastores/sqliteNode.js` (desktop
-//! file paths, including a legacy file that is a symbolic link), and
-//! the file names in `src/main/storage.js`.
+//! file paths, including a legacy file that is a symbolic link), the
+//! file names in `src/main/storage.js`, and the method tables in
+//! `src/datastores/opentubex/api.js` with the action resolution in
+//! `src/datastores/opentubex/protocol.js` ([`DATASTORE_APIS`]). Running
+//! a method, its validation, broadcasts and reply shaping stay with
+//! the caller; this catalog only says which methods exist and which
+//! action names each one.
 //!
 //! Opening a catalog datastore runs the source's desktop open
 //! sequence (`_open` in `src/datastores/sqlite.js` over
@@ -210,6 +215,229 @@ pub const PROFILE_DATASTORE_NAMES: &[&str] = &[
 /// The catalog entry for a logical name, if there is one.
 pub fn spec(name: &str) -> Option<&'static DatastoreSpec> {
     DATASTORES.iter().find(|spec| spec.name == name)
+}
+
+/// The catalog entry for an export key (`watchStats`), if there is one.
+pub fn spec_by_key(key: &str) -> Option<&'static DatastoreSpec> {
+    DATASTORES.iter().find(|spec| spec.key == key)
+}
+
+/// One method OpenTubeX added to a datastore, from the tables in
+/// `src/datastores/opentubex/api.js`. A request names it by `name`,
+/// unless `action` is one of upstream's `DBActions` instead (the full
+/// reads), as `defineDatastoreApi` keys them in `protocol.js`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DatastoreMethodSpec {
+    pub name: &'static str,
+    /// The numeric action, when it is not the method's name.
+    pub action: Option<i64>,
+    /// Left out of the window proxy; only the main process sends it.
+    pub internal: bool,
+}
+
+const fn method(name: &'static str) -> DatastoreMethodSpec {
+    DatastoreMethodSpec {
+        name,
+        action: None,
+        internal: false,
+    }
+}
+
+/// `DBActions.GENERAL.FIND` in `src/constants.js`: a full read keeps
+/// upstream's action, so its name alone is not a valid action.
+const FIND_ACTION: i64 = 1;
+
+const fn find_method() -> DatastoreMethodSpec {
+    DatastoreMethodSpec {
+        name: "find",
+        action: Some(FIND_ACTION),
+        internal: false,
+    }
+}
+
+/// The methods OpenTubeX added to one datastore. Datastores without an
+/// entry here (`recommendations`, `tabSession`, and the rest) only have
+/// upstream's generic methods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DatastoreApiSpec {
+    /// The export key, matching [`DatastoreSpec::key`].
+    pub key: &'static str,
+    /// The name `defineDatastoreApi` was given, used in error messages.
+    pub name: &'static str,
+    pub methods: &'static [DatastoreMethodSpec],
+}
+
+/// Every datastore API table, in `api.js` order.
+pub static DATASTORE_APIS: &[DatastoreApiSpec] = &[
+    DatastoreApiSpec {
+        key: "settings",
+        name: "settings",
+        methods: &[
+            method("mergeSeenVideos"),
+            method("mergeSeenPosts"),
+            method("mergeSeenRssItems"),
+            method("findValue"),
+            method("delete"),
+        ],
+    },
+    DatastoreApiSpec {
+        key: "history",
+        name: "history",
+        methods: &[
+            method("updateSubscriptionState"),
+            method("removeDuplicates"),
+            method("mergeBackup"),
+            method("importRecords"),
+            method("applySyncChanges"),
+            method("deleteOlderThan"),
+        ],
+    },
+    DatastoreApiSpec {
+        key: "watchStats",
+        name: "watch stats",
+        methods: &[
+            method("find"),
+            method("mergeBackup"),
+            method("addWatchTime"),
+            method("migrateHistory"),
+            method("getHistoricalAdjustment"),
+            method("adjustHistoricalWatchTime"),
+            method("deleteAll"),
+        ],
+    },
+    DatastoreApiSpec {
+        key: "profiles",
+        name: "profile",
+        methods: &[
+            method("updateDetails"),
+            method("updateChannelSettings"),
+            method("batchUpdateChannelSettings"),
+            method("updateSubscriptionDetails"),
+            method("saveFromSyncIfUnchanged"),
+            method("updateSubscriptionsIfUnchanged"),
+            method("updatePlaylistBookmarks"),
+            method("mergeBackup"),
+            method("mergeImported"),
+        ],
+    },
+    DatastoreApiSpec {
+        key: "playlists",
+        name: "playlist",
+        methods: &[
+            method("upsertIfUnchanged"),
+            method("updateSortOrder"),
+            method("repairMetadata"),
+            method("update"),
+            method("reorderVideos"),
+            method("mergeBackup"),
+        ],
+    },
+    DatastoreApiSpec {
+        key: "searchHistory",
+        name: "search history",
+        methods: &[
+            method("mergeImported"),
+            method("mergeSynced"),
+            method("deleteOlderThan"),
+        ],
+    },
+    DatastoreApiSpec {
+        key: "commentPins",
+        name: "comment pins",
+        methods: &[
+            method("find"),
+            method("findOne"),
+            method("upsert"),
+            method("mergeImported"),
+            method("removeProfile"),
+            method("deleteAll"),
+        ],
+    },
+    DatastoreApiSpec {
+        key: "subscriptionCache",
+        name: "subscriptionCache",
+        methods: &[
+            method("markEntriesAsSeen"),
+            method("markEntriesAsSeenMany"),
+            DatastoreMethodSpec {
+                internal: true,
+                ..method("updateFeeds")
+            },
+        ],
+    },
+    DatastoreApiSpec {
+        key: "feedCache",
+        name: "feed cache",
+        methods: &[find_method(), method("write"), method("deleteAll")],
+    },
+    DatastoreApiSpec {
+        key: "channelIndex",
+        name: "channel index",
+        methods: &[
+            method("saveChannel"),
+            method("saveTab"),
+            method("savePlaylist"),
+            method("setCrawled"),
+            method("getChannel"),
+            method("getChannels"),
+            method("getPlaylistCounts"),
+            method("findVideos"),
+            method("getStats"),
+            method("deleteAll"),
+        ],
+    },
+    DatastoreApiSpec {
+        key: "accountRatings",
+        name: "account ratings",
+        methods: &[
+            find_method(),
+            method("save"),
+            method("delete"),
+            method("deleteSignIn"),
+        ],
+    },
+];
+
+/// The API table for an export key, if that datastore has one.
+pub fn datastore_api(key: &str) -> Option<&'static DatastoreApiSpec> {
+    DATASTORE_APIS.iter().find(|api| api.key == key)
+}
+
+/// What a request carries as its action: a method name, or a numeric
+/// `DBActions` code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatastoreAction<'a> {
+    Name(&'a str),
+    Code(i64),
+}
+
+impl DatastoreApiSpec {
+    /// The method a request's action names, as `dispatchDatastoreAction`
+    /// in `protocol.js` resolves it: an unknown action is refused before
+    /// anything runs, with the source's `TypeError` message.
+    pub fn resolve_action(
+        &self,
+        action: DatastoreAction<'_>,
+    ) -> Result<&'static DatastoreMethodSpec, String> {
+        self.methods
+            .iter()
+            .find(|method| match (method.action, action) {
+                (Some(code), DatastoreAction::Code(action)) => code == action,
+                (None, DatastoreAction::Name(action)) => method.name == action,
+                _ => false,
+            })
+            .ok_or_else(|| format!("invalid {} db action", self.name))
+    }
+
+    /// A request's data is its arguments as an array, or nothing for no
+    /// arguments; anything else is refused as in `protocol.js`.
+    pub fn check_arguments(&self, data_is_array_or_absent: bool) -> Result<(), String> {
+        if data_is_array_or_absent {
+            Ok(())
+        } else {
+            Err(format!("invalid {} db arguments", self.name))
+        }
+    }
 }
 
 /// The files one datastore occupies in the data directory: the SQLite
@@ -1128,6 +1356,199 @@ mod tests {
         let settings = spec("settings").unwrap();
         assert_eq!(settings.child_field, None);
         assert!(settings.indexes.is_empty() && settings.updates.is_empty());
+    }
+
+    #[test]
+    fn api_tables_match_the_recorded_parity_cases() {
+        // The keys and method names recorded in
+        // tests/unit/datastore-api-parity.test.mjs, in api.js order.
+        let recorded: &[(&str, &[&str])] = &[
+            (
+                "settings",
+                &[
+                    "mergeSeenVideos",
+                    "mergeSeenPosts",
+                    "mergeSeenRssItems",
+                    "findValue",
+                    "delete",
+                ],
+            ),
+            (
+                "history",
+                &[
+                    "updateSubscriptionState",
+                    "removeDuplicates",
+                    "mergeBackup",
+                    "importRecords",
+                    "applySyncChanges",
+                    "deleteOlderThan",
+                ],
+            ),
+            (
+                "watchStats",
+                &[
+                    "find",
+                    "mergeBackup",
+                    "addWatchTime",
+                    "migrateHistory",
+                    "getHistoricalAdjustment",
+                    "adjustHistoricalWatchTime",
+                    "deleteAll",
+                ],
+            ),
+            (
+                "profiles",
+                &[
+                    "updateDetails",
+                    "updateChannelSettings",
+                    "batchUpdateChannelSettings",
+                    "updateSubscriptionDetails",
+                    "saveFromSyncIfUnchanged",
+                    "updateSubscriptionsIfUnchanged",
+                    "updatePlaylistBookmarks",
+                    "mergeBackup",
+                    "mergeImported",
+                ],
+            ),
+            (
+                "playlists",
+                &[
+                    "upsertIfUnchanged",
+                    "updateSortOrder",
+                    "repairMetadata",
+                    "update",
+                    "reorderVideos",
+                    "mergeBackup",
+                ],
+            ),
+            (
+                "searchHistory",
+                &["mergeImported", "mergeSynced", "deleteOlderThan"],
+            ),
+            (
+                "commentPins",
+                &[
+                    "find",
+                    "findOne",
+                    "upsert",
+                    "mergeImported",
+                    "removeProfile",
+                    "deleteAll",
+                ],
+            ),
+            (
+                "subscriptionCache",
+                &["markEntriesAsSeen", "markEntriesAsSeenMany", "updateFeeds"],
+            ),
+            ("feedCache", &["find", "write", "deleteAll"]),
+            (
+                "channelIndex",
+                &[
+                    "saveChannel",
+                    "saveTab",
+                    "savePlaylist",
+                    "setCrawled",
+                    "getChannel",
+                    "getChannels",
+                    "getPlaylistCounts",
+                    "findVideos",
+                    "getStats",
+                    "deleteAll",
+                ],
+            ),
+            (
+                "accountRatings",
+                &["find", "save", "delete", "deleteSignIn"],
+            ),
+        ];
+        assert_eq!(DATASTORE_APIS.len(), recorded.len());
+        for (api, (key, methods)) in DATASTORE_APIS.iter().zip(recorded) {
+            assert_eq!(api.key, *key);
+            let names: Vec<&str> = api.methods.iter().map(|method| method.name).collect();
+            assert_eq!(names, *methods, "{key} methods");
+            // Every table belongs to a catalog datastore, found by key.
+            assert_eq!(spec_by_key(key).unwrap().key, *key);
+            assert!(std::ptr::eq(datastore_api(key).unwrap(), api));
+        }
+        // Datastores with only upstream's generic methods have no table.
+        for key in [
+            "recommendations",
+            "tabSession",
+            "liveReminders",
+            "videoMetadataCache",
+            "syncSnapshot",
+        ] {
+            assert!(datastore_api(key).is_none(), "{key}");
+            assert!(spec_by_key(key).is_some(), "{key}");
+        }
+        assert!(spec_by_key("watch-stats").is_none());
+        assert!(datastore_api("nope").is_none());
+
+        // Only updateFeeds is internal, and only the two full reads
+        // carry a numeric action.
+        let internal: Vec<&str> = DATASTORE_APIS
+            .iter()
+            .flat_map(|api| api.methods)
+            .filter(|method| method.internal)
+            .map(|method| method.name)
+            .collect();
+        assert_eq!(internal, ["updateFeeds"]);
+        let coded: Vec<(&str, i64)> = DATASTORE_APIS
+            .iter()
+            .flat_map(|api| api.methods.iter().map(move |method| (api.key, method)))
+            .filter_map(|(key, method)| method.action.map(|code| (key, code)))
+            .collect();
+        assert_eq!(coded, [("feedCache", 1), ("accountRatings", 1)]);
+    }
+
+    #[test]
+    fn actions_resolve_as_the_dispatcher_refuses_them() {
+        let history = datastore_api("history").unwrap();
+        assert_eq!(
+            history
+                .resolve_action(DatastoreAction::Name("deleteOlderThan"))
+                .unwrap()
+                .name,
+            "deleteOlderThan"
+        );
+        // Unknown names and upstream's FIND code are both refused for
+        // history, as in the parity test's typed-errors case.
+        for action in [
+            DatastoreAction::Name("constructor"),
+            DatastoreAction::Code(1),
+        ] {
+            assert_eq!(
+                history.resolve_action(action).unwrap_err(),
+                "invalid history db action"
+            );
+        }
+        assert!(history.check_arguments(true).is_ok());
+        assert_eq!(
+            history.check_arguments(false).unwrap_err(),
+            "invalid history db arguments"
+        );
+
+        // A full read answers to FIND, not to its name; the error uses
+        // the table's display name, not its key.
+        let feed_cache = datastore_api("feedCache").unwrap();
+        assert_eq!(
+            feed_cache
+                .resolve_action(DatastoreAction::Code(1))
+                .unwrap()
+                .name,
+            "find"
+        );
+        assert_eq!(
+            feed_cache
+                .resolve_action(DatastoreAction::Name("find"))
+                .unwrap_err(),
+            "invalid feed cache db action"
+        );
+        let playlists = datastore_api("playlists").unwrap();
+        assert_eq!(
+            playlists.check_arguments(false).unwrap_err(),
+            "invalid playlist db arguments"
+        );
     }
 
     #[test]

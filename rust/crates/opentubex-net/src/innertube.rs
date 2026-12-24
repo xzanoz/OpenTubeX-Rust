@@ -240,6 +240,10 @@ pub enum Error {
         code: Option<u64>,
         message: String,
         status: Option<String>,
+        /// `Retry-After` delta-seconds the HTTP layer sent, when it
+        /// sent one; `None` from the bridge transport, which returns
+        /// only the JSON body, and for the HTTP-date form.
+        retry_after: Option<std::time::Duration>,
     },
     /// JSON arrived but is not the response shape this module parses.
     InvalidResponse(String),
@@ -260,6 +264,48 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl Error {
+    /// How long to wait before retrying this same backend, or
+    /// `None` when waiting cannot change the answer. `attempt` is
+    /// the retries already made (0 after the first failure); at
+    /// most [`MAX_RETRY_ATTEMPTS`] retries, so a caller looping on
+    /// this alone still stops. Transport failures and
+    /// rate-limit/server API errors back off exponentially
+    /// (1s, 2s, 4s), honoring a server `Retry-After` over the
+    /// computed delay. Auth, quota-without-`RESOURCE_EXHAUSTED`,
+    /// invalid-argument and not-found errors are final here (the
+    /// other backend is [`Error::retryable_on_other_backend`]'s
+    /// question), and an unparseable shape will not parse better
+    /// after a wait.
+    pub fn retry_delay(&self, attempt: u32) -> Option<std::time::Duration> {
+        if attempt >= MAX_RETRY_ATTEMPTS {
+            return None;
+        }
+        let backoff = std::time::Duration::from_secs(1u64 << attempt);
+        match self {
+            Error::Transport(_) => Some(backoff),
+            Error::InvalidResponse(_) => None,
+            Error::Api {
+                code,
+                status,
+                retry_after,
+                ..
+            } => {
+                let transient = matches!(code, Some(408 | 429 | 500..=599))
+                    || matches!(
+                        status.as_deref(),
+                        Some(
+                            "RESOURCE_EXHAUSTED"
+                                | "UNAVAILABLE"
+                                | "DEADLINE_EXCEEDED"
+                                | "ABORTED"
+                                | "INTERNAL"
+                        )
+                    );
+                transient.then(|| retry_after.unwrap_or(backoff))
+            }
+        }
+    }
+
     /// Whether retrying on the other backend could change the
     /// answer: the `canFallBack` decision of `fallback.js` ("false
     /// for errors the other API would repeat"), mirroring
@@ -280,6 +326,9 @@ impl Error {
         }
     }
 }
+
+/// Same-backend retries [`Error::retry_delay`] will ever advise.
+pub const MAX_RETRY_ATTEMPTS: u32 = 3;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -419,14 +468,36 @@ impl<T: crate::http::Transport> Transport for HttpTransport<T> {
             crate::http::Request::post(self.url(endpoint)?, body.to_string()).manual_redirects();
         request.headers = headers;
         request.timeout = self.timeout;
-        // Fetch semantics from http::Transport: a JSON body comes back
-        // whatever the status, so an Innertube `{error}` payload is
-        // classified by the parsers; only a non-JSON or unreachable
-        // answer is a transport failure here.
-        self.inner
-            .send(&request)
-            .and_then(|response| response.json())
-            .map_err(|error| Error::Transport(error.to_string()))
+        // Fetch semantics from http::Transport: a JSON body comes
+        // back whatever the status. An Innertube `{error}` payload
+        // is classified here, not by the parsers, so the
+        // `Retry-After` header survives into the structured error;
+        // the bridge transport still hands the raw payload to the
+        // parsers, which classify it without a header. A non-JSON
+        // error status (rate-limit or proxy page) keeps its HTTP
+        // code instead of flattening into a transport string, so
+        // 404 stays final and 429 keeps its backoff.
+        let response = self
+            .inner
+            .send_with_headers(&request)
+            .map_err(|error| Error::Transport(error.to_string()))?;
+        let retry_after = response.header("Retry-After").and_then(parse_retry_after);
+        match response.response.json() {
+            Ok(raw) => match api_error(&raw, retry_after) {
+                Some(error) => Err(error),
+                None => Ok(raw),
+            },
+            Err(crate::http::Error::Http { status, .. }) => Err(Error::Api {
+                code: Some(u64::from(status)),
+                message: format!("HTTP {status} with a non-JSON response"),
+                status: None,
+                retry_after,
+            }),
+            Err(crate::http::Error::InvalidJson { message, .. }) => {
+                Err(Error::InvalidResponse(message))
+            }
+            Err(error) => Err(Error::Transport(error.to_string())),
+        }
     }
 }
 
@@ -522,6 +593,32 @@ pub struct Playability {
     /// Raw status string: `OK`, `LOGIN_REQUIRED`, `UNPLAYABLE`, ...
     pub status: String,
     pub reason: Option<String>,
+    /// `desktopLegacyAgeGateReason`: nonzero on age-restricted
+    /// answers whatever language `reason` is in, which is how
+    /// `local.js` recognizes them beside the English reason text.
+    pub desktop_legacy_age_gate_reason: Option<u64>,
+}
+
+/// What a playability answer actually asks for. `LOGIN_REQUIRED`
+/// alone does not say: the bot check wants attestation, an age
+/// restriction wants a signed-in account, and a private video
+/// wants its owner; retrying all three with a PO token loops on
+/// the last two. Raw `status`/`reason` stay on [`Playability`]
+/// for anything this does not name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayabilityClass {
+    Ok,
+    /// `LOGIN_REQUIRED` with a "not a bot" reason: attestation
+    /// (PO token) or a different client may clear it.
+    BotCheck,
+    /// Age-restricted: only a signed-in account clears it.
+    AgeRestricted,
+    /// Any other `LOGIN_REQUIRED` (private, members-only, ...):
+    /// a PO token is not a sign-in.
+    LoginRequired,
+    Unplayable,
+    /// `ERROR`, `LIVE_STREAM_OFFLINE`, an empty or future status.
+    Other,
 }
 
 impl Playability {
@@ -529,10 +626,37 @@ impl Playability {
         self.status == "OK"
     }
 
-    /// The bot-check answer, which a PO token or a different client may
-    /// clear; distinct from a genuinely unplayable video.
     pub fn is_login_required(&self) -> bool {
         self.status == "LOGIN_REQUIRED"
+    }
+
+    pub fn class(&self) -> PlayabilityClass {
+        if self.is_ok() {
+            return PlayabilityClass::Ok;
+        }
+        let age_restricted = matches!(self.status.as_str(), "LOGIN_REQUIRED" | "UNPLAYABLE")
+            && (self.reason.as_deref() == Some("Sign in to confirm your age")
+                || self
+                    .desktop_legacy_age_gate_reason
+                    .is_some_and(|gate| gate > 0));
+        if age_restricted {
+            return PlayabilityClass::AgeRestricted;
+        }
+        if self.is_login_required() {
+            let bot_check = self
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.to_ascii_lowercase().contains("not a bot"));
+            return if bot_check {
+                PlayabilityClass::BotCheck
+            } else {
+                PlayabilityClass::LoginRequired
+            };
+        }
+        if self.status == "UNPLAYABLE" {
+            return PlayabilityClass::Unplayable;
+        }
+        PlayabilityClass::Other
     }
 }
 
@@ -828,19 +952,23 @@ impl VideoInfo {
         self.streaming.has_sabr()
     }
 
-    /// Whether minting a PO token and re-requesting could change this
-    /// answer: the bot check, a SABR-only answer (attested SABR or
-    /// direct URLs may follow), or playable with no streams at all.
-    /// Direct/ciphered/manifest answers gain nothing from a retry;
-    /// the token still rides those URLs via `pot`. The caller knows
-    /// whether the request already carried a token — if it did, this
-    /// answer is what attestation gets and retrying loops.
-    pub fn retry_with_po_token(&self) -> bool {
-        self.playability.is_login_required()
-            || matches!(
-                self.playback_route(),
-                PlaybackRoute::Sabr { .. } | PlaybackRoute::NoStreams
-            )
+    /// Whether minting a PO token and re-requesting once could
+    /// change this answer: the bot check, a SABR-only answer
+    /// (attested SABR or direct URLs may follow), or playable with
+    /// no streams at all. Direct/ciphered/manifest answers gain
+    /// nothing from a retry; the token still rides those URLs via
+    /// `pot`. Age-restricted and other `LOGIN_REQUIRED` answers
+    /// want a sign-in, not attestation, so they never qualify.
+    /// `request_had_po_token` is the loop guard: if the request
+    /// already carried a token, this answer is what attestation
+    /// gets and re-requesting repeats it.
+    pub fn retry_with_po_token(&self, request_had_po_token: bool) -> bool {
+        !request_had_po_token
+            && (self.playability.class() == PlayabilityClass::BotCheck
+                || matches!(
+                    self.playback_route(),
+                    PlaybackRoute::Sabr { .. } | PlaybackRoute::NoStreams
+                ))
     }
 
     pub fn playback_route(&self) -> PlaybackRoute {
@@ -880,6 +1008,7 @@ pub fn parse_player_response(raw: &Value) -> Result<VideoInfo> {
         playability: Playability {
             status: str_field(playability, "status").unwrap_or_default(),
             reason: playability_reason(playability),
+            desktop_legacy_age_gate_reason: u64_field(playability, "desktopLegacyAgeGateReason"),
         },
         details: raw.get("videoDetails").map(parse_video_details),
         formats: parse_formats(streaming.and_then(|data| data.get("formats"))),
@@ -1356,7 +1485,24 @@ fn playability_reason(playability: &Value) -> Option<String> {
     None
 }
 
+/// `Retry-After` in its delta-seconds form; the HTTP-date form is
+/// not parsed rather than guessed at.
+fn parse_retry_after(value: &str) -> Option<std::time::Duration> {
+    value
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(std::time::Duration::from_secs)
+}
+
 fn check_api_error(raw: &Value) -> Result<()> {
+    match api_error(raw, None) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn api_error(raw: &Value, retry_after: Option<std::time::Duration>) -> Option<Error> {
     if let Some(error) = raw.get("error") {
         // Usually `{ code, message, status }`; a bare string and the
         // `errors: [{ message }]` list shape also occur.
@@ -1372,13 +1518,14 @@ fn check_api_error(raw: &Value) -> Result<()> {
                     .and_then(|first| str_field(first, "message"))
             })
             .unwrap_or_default();
-        return Err(Error::Api {
+        return Some(Error::Api {
             code: u64_field(error, "code"),
             message,
             status: str_field(error, "status"),
+            retry_after,
         });
     }
-    Ok(())
+    None
 }
 
 fn str_field(value: &Value, field: &str) -> Option<String> {
@@ -1687,7 +1834,8 @@ mod tests {
             Err(Error::Api {
                 code: Some(400),
                 message: "Invalid request".into(),
-                status: Some("INVALID_ARGUMENT".into())
+                status: Some("INVALID_ARGUMENT".into()),
+                retry_after: None
             })
         );
         assert!(matches!(
@@ -1702,6 +1850,7 @@ mod tests {
             code,
             message: "m".into(),
             status: status.map(str::to_owned),
+            retry_after: None,
         };
         // Never reached a verdict: the other backend may answer.
         assert!(Error::Transport("unreachable".into()).retryable_on_other_backend());
@@ -1719,6 +1868,170 @@ mod tests {
         // Either signal alone is enough to call it final.
         assert!(!api(None, Some("NOT_FOUND")).retryable_on_other_backend());
         assert!(!api(Some(404), None).retryable_on_other_backend());
+    }
+
+    #[test]
+    fn login_required_splits_bot_age_and_sign_in() {
+        let class = |playability: Value| {
+            let info = parse_player_response(&json!({ "playabilityStatus": playability })).unwrap();
+            (
+                info.playability.class(),
+                info.retry_with_po_token(false),
+                info.retry_with_po_token(true),
+            )
+        };
+        // Bot check, both apostrophes: one attested retry, never a second.
+        for reason in [
+            "Sign in to confirm you're not a bot",
+            "Sign in to confirm you\u{2019}re not a bot",
+        ] {
+            assert_eq!(
+                class(json!({ "status": "LOGIN_REQUIRED", "reason": reason })),
+                (PlayabilityClass::BotCheck, true, false)
+            );
+        }
+        // Age restriction by English reason and by the language-free
+        // gate field: a PO token is not a sign-in.
+        assert_eq!(
+            class(json!({ "status": "LOGIN_REQUIRED", "reason": "Sign in to confirm your age" })),
+            (PlayabilityClass::AgeRestricted, false, false)
+        );
+        assert_eq!(
+            class(
+                json!({ "status": "UNPLAYABLE", "reason": "localized", "desktopLegacyAgeGateReason": 1 })
+            ),
+            (PlayabilityClass::AgeRestricted, false, false)
+        );
+        // Private and reason-less login walls, plain unplayable, and
+        // statuses this module does not name: no token retry.
+        assert_eq!(
+            class(json!({ "status": "LOGIN_REQUIRED", "reason": "Private video" })),
+            (PlayabilityClass::LoginRequired, false, false)
+        );
+        assert_eq!(
+            class(json!({ "status": "LOGIN_REQUIRED" })),
+            (PlayabilityClass::LoginRequired, false, false)
+        );
+        assert_eq!(
+            class(json!({ "status": "UNPLAYABLE", "reason": "Video unavailable" })),
+            (PlayabilityClass::Unplayable, false, false)
+        );
+        for status in ["ERROR", "LIVE_STREAM_OFFLINE", ""] {
+            assert_eq!(
+                class(json!({ "status": status })),
+                (PlayabilityClass::Other, false, false),
+                "{status}"
+            );
+        }
+        assert_eq!(class(json!({ "status": "OK" })).0, PlayabilityClass::Ok);
+        // SABR-only with a token already spent does not retry either.
+        let info = parse_player_response(&sabr_player_fixture(2)).unwrap();
+        assert!(info.retry_with_po_token(false));
+        assert!(!info.retry_with_po_token(true));
+    }
+
+    #[test]
+    fn retry_delay_backs_off_then_stops() {
+        use std::time::Duration;
+        let api =
+            |code: Option<u64>, status: Option<&str>, retry_after: Option<Duration>| Error::Api {
+                code,
+                message: "m".into(),
+                status: status.map(str::to_owned),
+                retry_after,
+            };
+        let transport = Error::Transport("unreachable".into());
+        assert_eq!(transport.retry_delay(0), Some(Duration::from_secs(1)));
+        assert_eq!(transport.retry_delay(1), Some(Duration::from_secs(2)));
+        assert_eq!(transport.retry_delay(2), Some(Duration::from_secs(4)));
+        assert_eq!(transport.retry_delay(MAX_RETRY_ATTEMPTS), None);
+        // Rate limit honors the server delay over the computed one.
+        let limited = api(
+            Some(429),
+            Some("RESOURCE_EXHAUSTED"),
+            Some(Duration::from_secs(7)),
+        );
+        assert_eq!(limited.retry_delay(0), Some(Duration::from_secs(7)));
+        assert_eq!(limited.retry_delay(MAX_RETRY_ATTEMPTS), None);
+        // Server and quota shapes without a code still back off.
+        assert_eq!(
+            api(Some(503), None, None).retry_delay(1),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            api(None, Some("UNAVAILABLE"), None).retry_delay(0),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            api(Some(403), Some("RESOURCE_EXHAUSTED"), None).retry_delay(0),
+            Some(Duration::from_secs(1))
+        );
+        // Waiting fixes none of these on this backend.
+        for error in [
+            api(Some(400), Some("INVALID_ARGUMENT"), None),
+            api(Some(401), Some("UNAUTHENTICATED"), None),
+            api(Some(403), Some("PERMISSION_DENIED"), None),
+            api(Some(404), Some("NOT_FOUND"), None),
+            Error::InvalidResponse("shape".into()),
+        ] {
+            assert_eq!(error.retry_delay(0), None, "{error}");
+        }
+    }
+
+    #[test]
+    fn http_error_status_keeps_code_and_retry_after() {
+        use std::time::Duration;
+        let client = |status: u16, body: &str, headers: Vec<(String, String)>| {
+            Client::new(
+                HttpTransport::new(FakeHttp {
+                    requests: RefCell::new(Vec::new()),
+                    headers,
+                    response: Ok(crate::http::Response {
+                        status,
+                        body: body.into(),
+                    }),
+                }),
+                context(),
+            )
+        };
+        let retry_after = vec![("Retry-After".to_owned(), "7".to_owned())];
+        // Non-JSON rate-limit page: code and header survive.
+        let error = client(429, "<html>slow down</html>", retry_after.clone())
+            .search(&SearchRequest::new("cats"))
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Api { code: Some(429), retry_after: Some(d), .. } if d == Duration::from_secs(7))
+        );
+        assert_eq!(error.retry_delay(0), Some(Duration::from_secs(7)));
+        // JSON error payload on an error status: same preservation.
+        let error = client(
+            429,
+            r#"{"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED"}}"#,
+            retry_after,
+        )
+        .search(&SearchRequest::new("cats"))
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::Api { code: Some(429), retry_after: Some(d), .. } if d == Duration::from_secs(7))
+        );
+        // Non-JSON 404 is final, not a transport failure to fall back on.
+        let error = client(404, "not found", Vec::new())
+            .search(&SearchRequest::new("cats"))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Api {
+                code: Some(404),
+                ..
+            }
+        ));
+        assert!(!error.retryable_on_other_backend());
+        assert_eq!(error.retry_delay(0), None);
+        // Non-JSON success body is a shape failure, not transport.
+        let error = client(200, "<html>bot check</html>", Vec::new())
+            .search(&SearchRequest::new("cats"))
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidResponse(_)));
     }
 
     #[test]
@@ -1911,6 +2224,7 @@ mod tests {
     struct FakeHttp {
         requests: RefCell<Vec<crate::http::Request>>,
         response: std::result::Result<crate::http::Response, crate::http::Error>,
+        headers: Vec<(String, String)>,
     }
 
     impl crate::http::Transport for FakeHttp {
@@ -1921,6 +2235,16 @@ mod tests {
             self.requests.borrow_mut().push(request.clone());
             self.response.clone()
         }
+
+        fn send_with_headers(
+            &self,
+            request: &crate::http::Request,
+        ) -> std::result::Result<crate::http::ResponseWithHeaders, crate::http::Error> {
+            Ok(crate::http::ResponseWithHeaders {
+                response: self.send(request)?,
+                headers: self.headers.clone(),
+            })
+        }
     }
 
     #[test]
@@ -1928,6 +2252,7 @@ mod tests {
         let client = Client::new(
             HttpTransport::new(FakeHttp {
                 requests: RefCell::new(Vec::new()),
+                headers: Vec::new(),
                 response: Ok(crate::http::Response {
                     status: 200,
                     body: sabr_player_fixture(2).to_string(),
@@ -1966,6 +2291,7 @@ mod tests {
         let client = Client::new(
             HttpTransport::new(FakeHttp {
                 requests: RefCell::new(Vec::new()),
+                headers: Vec::new(),
                 response: Ok(crate::http::Response {
                     status: 400,
                     body: r#"{"error":{"code":400,"message":"bad","status":"INVALID_ARGUMENT"}}"#
@@ -1993,6 +2319,7 @@ mod tests {
         let client = Client::new(
             HttpTransport::new(FakeHttp {
                 requests: RefCell::new(Vec::new()),
+                headers: Vec::new(),
                 response: Err(crate::http::Error::Network("refused".into())),
             }),
             context(),
@@ -2118,7 +2445,7 @@ mod tests {
         assert_eq!(info.absent_url_count(), 0);
         assert_eq!(info.playback_route(), PlaybackRoute::Direct);
         assert!(info.has_sabr_fallback());
-        assert!(!info.retry_with_po_token());
+        assert!(!info.retry_with_po_token(false));
         assert_eq!(
             info.formats[0].url_with_po_token(Some("tok/en")).as_deref(),
             Some("https://rr.example/v18?pot=tok%2Fen&x=1#frag")
@@ -2163,14 +2490,14 @@ mod tests {
         let info = parse_player_response(&raw).unwrap();
         assert_eq!(info.playback_route(), PlaybackRoute::NeedsDecipher);
         assert!(info.has_sabr_fallback());
-        assert!(!info.retry_with_po_token());
+        assert!(!info.retry_with_po_token(false));
 
         // Manifest plus SABR: SABR wins, token retry may attest it.
         let mut raw = sabr_player_fixture(2);
         raw["streamingData"]["hlsManifestUrl"] = json!("https://rr.example/live.m3u8");
         let info = parse_player_response(&raw).unwrap();
         assert!(matches!(info.playback_route(), PlaybackRoute::Sabr { .. }));
-        assert!(info.retry_with_po_token());
+        assert!(info.retry_with_po_token(false));
 
         // Empty strings are absent values, not URLs: no streams.
         let raw = json!({
@@ -2184,7 +2511,7 @@ mod tests {
         let info = parse_player_response(&raw).unwrap();
         assert_eq!(info.formats[0].itag, 18);
         assert_eq!(info.playback_route(), PlaybackRoute::NoStreams);
-        assert!(info.retry_with_po_token());
+        assert!(info.retry_with_po_token(false));
 
         // Bot check: reason from the error screen, token retry helps.
         let raw = json!({
@@ -2203,7 +2530,7 @@ mod tests {
             info.playability.reason.as_deref(),
             Some("Sign in to confirm you're not a bot")
         );
-        assert!(info.retry_with_po_token());
+        assert!(info.retry_with_po_token(false));
 
         // API error shapes beyond the usual object.
         for raw in [

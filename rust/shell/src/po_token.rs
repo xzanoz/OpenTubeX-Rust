@@ -9,8 +9,10 @@
 //! This module is that host.
 //!
 //! Caller boundary: the coordinator registers `mod po_token;`,
-//! manages one [`PoTokenState`], and adds the three commands to
-//! `generate_handler!`. The renderer supplies the session context,
+//! manages one [`PoTokenState`], and adds the four commands to
+//! `generate_handler!` (`po_token_status` included, so the
+//! renderer can learn the mobile fallback before minting).
+//! The renderer supplies the session context,
 //! attestation data, and yt config, exactly as the Electron
 //! renderer did. It does not choose what code runs in the
 //! minting window: the bgutils-js URLs are the shell's, injected
@@ -122,13 +124,18 @@
 //! raised to 14, so pre-14 Macs keep running without a webview
 //! proxy. `incognito` is unsupported on
 //! Android (and a second isolated window is not a Tauri
-//! mobile shape), so mobile generate refuses with
-//! `po-token/unsupported-platform` and mint-from-attestation
-//! resolves `null`: the renderer's fallback is to play
-//! without a PO token, never to mint in the main window's
-//! user session. The main
-//! session's user agent is not copied; BotGuard sees the webview's
-//! own. Deleting the Tauri globals in the initialization script is
+//! mobile shape, iOS included), so the renderer learns the
+//! fallback up front from `po_token_status`
+//! (`supported: false`, code `po-token/unsupported-platform`,
+//! fallback `play-without-po-token`), mobile generate still
+//! refuses with that coded error if called anyway, and
+//! mint-from-attestation resolves `null`: the renderer's
+//! fallback is to play without a PO token, never to mint in
+//! the main window's user session, never a fabricated token,
+//! and nothing attests the current or proxy IP silently.
+//! The main session's user agent is not copied; BotGuard
+//! sees the webview's own. Deleting the Tauri globals in the
+//! initialization script is
 //! best-effort hardening, not a proven boundary.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -667,16 +674,54 @@ fn proxy_refusal(has_proxy: bool) -> Option<&'static str> {
 /// (mint-from-attestation already resolves `null`); minting
 /// in the main window would run BotGuard in the user's
 /// session, which is the one thing this module exists to
-/// avoid, so it is never offered as the fallback.
-#[cfg(any(test, target_os = "android", target_os = "ios"))]
+/// avoid, so it is never offered as the fallback. Android
+/// WebView has no incognito mode at all (Tauri documents
+/// `incognito` as unsupported there); iOS has an incognito
+/// data store, but Tauri's mobile shape has no second
+/// isolated mint window to put it in, so neither platform
+/// gets an isolated session and neither attests anything.
 fn mobile_mint_refusal_for(os: &str) -> &'static str {
     match os {
         "android" => {
             "po-token/unsupported-platform: Android WebView has no incognito mode, so no isolated mint session exists; play without a PO token"
         }
+        "ios" => {
+            "po-token/unsupported-platform: no second isolated mint window exists in Tauri's iOS shape, so no isolated mint session exists; play without a PO token"
+        }
         _ => {
             "po-token/unsupported-platform: no isolated mint window on this platform; play without a PO token"
         }
+    }
+}
+
+/// Structured mint availability for the renderer, so mobile
+/// branches on fields instead of parsing the generate error
+/// string or mistaking mint-from-attestation's `null` for
+/// "no attestation yet, retry generate". Mobile reports
+/// `supported: false` with the coded reason and the one
+/// honest fallback, `play-without-po-token`: no token is
+/// fabricated, no BotGuard run happens in the main window's
+/// user session, and nothing attests the current IP (or a
+/// proxy's) silently. Desktop reports `supported: true`
+/// with no code and no fallback; a desktop mint can still
+/// fail per attempt, which generate reports as before.
+fn po_token_status_for(os: &str) -> Value {
+    if matches!(os, "android" | "ios") {
+        serde_json::json!({
+            "supported": false,
+            "platform": os,
+            "code": "po-token/unsupported-platform",
+            "fallback": "play-without-po-token",
+            "message": mobile_mint_refusal_for(os),
+        })
+    } else {
+        serde_json::json!({
+            "supported": true,
+            "platform": os,
+            "code": null,
+            "fallback": null,
+            "message": "isolated PO token mint session is available",
+        })
     }
 }
 
@@ -1608,6 +1653,20 @@ fn clear_and_close(app: &tauri::AppHandle) {
     }
 }
 
+/// Structured mint availability (see [`po_token_status_for`]).
+/// The renderer asks once, before any generate: on mobile it
+/// gets `supported: false`, the coded reason, and the
+/// `play-without-po-token` fallback, and skips generate and
+/// mint-from-attestation entirely instead of retrying a mint
+/// that can never run or reading their refusal/`null` as a
+/// transient failure. No token, attestation, or IP claim is
+/// made by this status on any platform.
+#[tauri::command]
+pub fn po_token_status(window: tauri::WebviewWindow) -> Result<Value, String> {
+    require_renderer_window(&window)?;
+    Ok(po_token_status_for(std::env::consts::OS))
+}
+
 /// Mints a content-bound PO token, running BotGuard in the
 /// isolated webview when no live attestation can serve it.
 /// Arguments mirror the bridge's `mintPoToken` options plus the
@@ -2051,6 +2110,44 @@ mod tests {
         let ios = mobile_mint_refusal_for("ios");
         assert!(ios.starts_with("po-token/unsupported-platform:"));
         assert!(ios.contains("without a PO token"), "{ios}");
+    }
+
+    #[test]
+    fn mobile_status_is_structured_tokenless_fallback() {
+        // The renderer branches on these fields, not on the
+        // generate error string: unsupported, coded, and the
+        // one honest fallback, with no token field at all
+        // (nothing fabricated, nothing attested).
+        for os in ["android", "ios"] {
+            let status = po_token_status_for(os);
+            assert_eq!(status["supported"], false, "{os}");
+            assert_eq!(status["platform"], os);
+            assert_eq!(status["code"], "po-token/unsupported-platform");
+            assert_eq!(status["fallback"], "play-without-po-token");
+            assert_eq!(status["message"], mobile_mint_refusal_for(os));
+            assert!(status.get("token").is_none(), "{os}: {status}");
+        }
+        // Android names the missing incognito mode; iOS the
+        // missing second isolated window. Neither offers the
+        // main window's user session as the fallback.
+        assert!(po_token_status_for("android")["message"]
+            .as_str()
+            .expect("message")
+            .contains("incognito"));
+        assert!(po_token_status_for("ios")["message"]
+            .as_str()
+            .expect("message")
+            .contains("isolated mint window"));
+        // Desktop: supported, no code, no fallback, still no
+        // token promised by the status itself.
+        for os in ["linux", "macos", "windows"] {
+            let status = po_token_status_for(os);
+            assert_eq!(status["supported"], true, "{os}");
+            assert_eq!(status["platform"], os);
+            assert_eq!(status["code"], Value::Null);
+            assert_eq!(status["fallback"], Value::Null);
+            assert!(status.get("token").is_none(), "{os}: {status}");
+        }
     }
 
     #[test]

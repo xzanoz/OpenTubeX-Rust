@@ -48,10 +48,14 @@
 //! minting/refresh on attestation-pending (status 2), and reloading
 //! the player response stay with the caller: status 2 is reported
 //! in [`UmpHostResponse`], and a `RELOAD_PLAYER_RESPONSE` answer is
-//! returned raw (flagged `reload_player`, session reset) instead of
-//! as an error, so the bridge still emits `sabr:reload-player` as
-//! the source emits `reload` before aborting the request. Errors
-//! never carry the session URL or the token.
+//! the structured [`UmpHostSignal::ReloadPlayer`] signal (raw bytes
+//! kept for the bridge, session reset), never an error and never
+//! retried. The signal latches for the retired stream URL, as
+//! `reloadRequested` does in the bridge: repeat requests for that
+//! URL return the same signal without another POST, until the
+//! caller reloads and either presents the new stream URL or calls
+//! [`UmpHost::reset_session`]. Errors never carry the session URL
+//! or the token.
 
 use std::fmt;
 use std::time::Duration;
@@ -359,24 +363,41 @@ pub fn encode_ump_part(out: &mut Vec<u8>, part_type: u64, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
+/// What one served bridge request asks the caller to do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UmpHostSignal {
+    /// The answer carried the wanted segment; keep playing.
+    Segment,
+    /// The answer carried `RELOAD_PLAYER_RESPONSE`: reload the
+    /// player response once, as the source aborts the request and
+    /// emits `reload`. The session is already reset, so the
+    /// reloaded stream starts at `rn` 0, and the signal stays
+    /// latched for the retired URL (repeat requests re-return it
+    /// with `attempts` 0 instead of POSTing again) until the new
+    /// stream URL arrives or [`UmpHost::reset_session`] is called.
+    ReloadPlayer,
+}
+
 /// The raw UMP answer that carried the wanted segment (or a
 /// `RELOAD_PLAYER_RESPONSE`), ready to hand back to the bridge for
 /// extraction, plus what the session reported on the way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UmpHostResponse {
     pub ump: Vec<u8>,
-    /// POSTs made, handshake retries included.
+    /// POSTs made, handshake retries included. Zero when a latched
+    /// [`UmpHostSignal::ReloadPlayer`] is re-returned.
     pub attempts: usize,
     /// Last `STREAM_PROTECTION_STATUS` seen (2 = attestation
     /// pending: the caller should mint a fresh token for later
     /// requests), `None` when the server sent none.
     pub stream_protection_status: Option<i32>,
-    /// The answer carried `RELOAD_PLAYER_RESPONSE`: the bridge
-    /// emits `sabr:reload-player` from the raw bytes and the
-    /// caller reloads the player response, as the source aborts
-    /// the request and emits `reload`. The session is already
-    /// reset, so the reloaded stream starts at `rn` 0.
-    pub reload_player: bool,
+    pub signal: UmpHostSignal,
+}
+
+impl UmpHostResponse {
+    pub fn reload_player(&self) -> bool {
+        self.signal == UmpHostSignal::ReloadPlayer
+    }
 }
 
 /// Sessionful UMP host for one SABR stream. Construct it with the
@@ -384,7 +405,7 @@ pub struct UmpHostResponse {
 /// segment request of that stream so redirect, cookie, context, and
 /// request-number state carries across requests, as
 /// `sabrStreamState` does in the source.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UmpHost {
     pub audio_format: Option<FormatId>,
     pub video_format: Option<FormatId>,
@@ -400,6 +421,26 @@ pub struct UmpHost {
     pub honor_backoff: bool,
     session: Option<SabrSession>,
     session_source_url: Option<String>,
+    /// Retired stream URL whose reload signal is latched, with the
+    /// raw answer to re-return; see [`UmpHostSignal::ReloadPlayer`].
+    reload_retired_url: Option<String>,
+    reload_ump: Vec<u8>,
+}
+
+/// Redacted: stream URLs are session material and must not reach a
+/// log through `{:?}`.
+impl fmt::Debug for UmpHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UmpHost")
+            .field("audio_format", &self.audio_format)
+            .field("video_format", &self.video_format)
+            .field("caption_format", &self.caption_format)
+            .field("max_attempts", &self.max_attempts)
+            .field("session", &self.session)
+            .field("reload_pending", &self.reload_pending())
+            .field("reload_ump_bytes", &self.reload_ump.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl UmpHost {
@@ -417,6 +458,8 @@ impl UmpHost {
             honor_backoff: true,
             session: None,
             session_source_url: None,
+            reload_retired_url: None,
+            reload_ump: Vec::new(),
         }
     }
 
@@ -425,11 +468,21 @@ impl UmpHost {
         self.session.as_ref()
     }
 
+    /// A reload signal is latched for a retired stream URL and the
+    /// caller has not presented the reloaded stream yet.
+    pub fn reload_pending(&self) -> bool {
+        self.reload_retired_url.is_some()
+    }
+
     /// Forget the session (new video, player reload); the next
-    /// request starts from its own `url` with `rn` back at 0.
+    /// request starts from its own `url` with `rn` back at 0. Also
+    /// clears a latched reload signal, for a reloaded player
+    /// response that happens to carry the same stream URL.
     pub fn reset_session(&mut self) {
         self.session = None;
         self.session_source_url = None;
+        self.reload_retired_url = None;
+        self.reload_ump.clear();
     }
 
     /// The audio/video pair one request names to the server: the
@@ -543,6 +596,27 @@ impl UmpHost {
         request_json: &Value,
     ) -> Result<UmpHostResponse, Error> {
         let request = UmpHostRequest::from_bridge_json(request_json)?;
+        match &self.reload_retired_url {
+            // Reload already signaled for this retired URL: hand
+            // the same signal (and raw answer, so the bridge still
+            // sees it) back without POSTing the stale session
+            // again. One reload per retired stream, no retry loop.
+            Some(retired) if *retired == request.url => {
+                return Ok(UmpHostResponse {
+                    ump: self.reload_ump.clone(),
+                    attempts: 0,
+                    stream_protection_status: None,
+                    signal: UmpHostSignal::ReloadPlayer,
+                });
+            }
+            // A different stream URL is the reloaded player
+            // response (or a new video): the latch has done its job.
+            Some(_) => {
+                self.reload_retired_url = None;
+                self.reload_ump.clear();
+            }
+            None => {}
+        }
         let wanted = request.wanted();
         let mut protection_status = None;
         let mut backoff = Duration::ZERO;
@@ -573,18 +647,23 @@ impl UmpHost {
                 protection_status = parsed.stream_protection_status;
             }
             if parsed.reload_player {
-                // Not an error: swallowing the answer here kept
-                // the bridge from ever emitting
+                // Not an error and not retried: swallowing the
+                // answer here kept the bridge from ever emitting
                 // `sabr:reload-player`, so the shell path could
                 // not reload at all. Return it raw (a segment in
-                // the same answer still rides along) and forget
-                // the session the server just retired.
+                // the same answer still rides along), forget the
+                // session the server just retired, and latch the
+                // signal for that URL so a caller that has not
+                // reloaded yet cannot POST the stale session into
+                // a reload loop.
                 self.reset_session();
+                self.reload_retired_url = Some(request.url.clone());
+                self.reload_ump = response.body.clone();
                 return Ok(UmpHostResponse {
                     ump: response.body,
                     attempts: attempt,
                     stream_protection_status: protection_status,
-                    reload_player: true,
+                    signal: UmpHostSignal::ReloadPlayer,
                 });
             }
             if parsed.media.is_some() {
@@ -592,7 +671,7 @@ impl UmpHost {
                     ump: response.body,
                     attempts: attempt,
                     stream_protection_status: protection_status,
-                    reload_player: false,
+                    signal: UmpHostSignal::Segment,
                 });
             }
             if protection_status == Some(3) {
@@ -881,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn reload_player_response_reaches_bridge_and_resets_session() {
+    fn reload_player_response_signals_once_and_resets_session() {
         // Parity with SabrSchemePlugin.js: a RELOAD_PLAYER_RESPONSE
         // answer aborts the request and emits `reload`; it is not
         // retried and not a transport error. The raw answer must
@@ -889,35 +968,79 @@ mod tests {
         let mut reload = Vec::new();
         encode_ump_part(&mut reload, part_id::RELOAD_PLAYER_RESPONSE, &[8, 1]);
         let media = segment_ump(248, 1_700_000_000_000, 1, false, &[21]);
-        let transport = QueueTransport::new(vec![reload.clone(), media.clone()]);
+        // A segment in the same answer as the reload still rides
+        // along raw. (Reload first: parts after MEDIA_END are
+        // ignored, as in the source, which aborts there.)
+        let mut both = reload.clone();
+        both.extend_from_slice(&media);
+        let transport = QueueTransport::new(vec![
+            reload.clone(),
+            media.clone(),
+            both.clone(),
+            media.clone(),
+        ]);
         let mut host = host();
         let response = host.handle(&transport, &bridge_request()).unwrap();
         assert_eq!(response.ump, reload);
-        assert!(response.reload_player);
+        assert_eq!(response.signal, UmpHostSignal::ReloadPlayer);
+        assert!(response.reload_player());
         assert_eq!(response.attempts, 1);
         assert!(host.session().is_none());
+        assert!(host.reload_pending());
+        assert!(!format!("{host:?}").contains("googlevideo.com"));
 
-        // The reloaded stream starts a fresh session at rn 0, even
-        // on the same URL, instead of echoing the retired one.
+        // Reload once: a repeat request for the retired URL gets
+        // the same structured signal and raw answer back with no
+        // second POST, so a caller that has not reloaded yet
+        // cannot loop the stale session.
         let response = host.handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.ump, reload);
+        assert_eq!(response.signal, UmpHostSignal::ReloadPlayer);
+        assert_eq!(response.attempts, 0);
+        assert_eq!(transport.seen.borrow().len(), 1);
+
+        // The reloaded player response presents a new stream URL:
+        // the latch clears and the fresh session starts at rn 0.
+        let mut reloaded = bridge_request();
+        reloaded["url"] =
+            json!("https://rr1---sn-abc.googlevideo.com/videoplayback?cpn=reloaded-cpn");
+        let response = host.handle(&transport, &reloaded).unwrap();
         assert_eq!(response.ump, media);
-        assert!(!response.reload_player);
-        let seen = transport.seen.borrow();
-        assert!(seen[1].0.ends_with("cpn=mock-cpn&rn=0"), "{}", seen[1].0);
-        drop(seen);
+        assert_eq!(response.signal, UmpHostSignal::Segment);
+        assert!(!response.reload_player());
+        assert!(!host.reload_pending());
+        assert!(
+            transport.seen.borrow()[1]
+                .0
+                .ends_with("cpn=reloaded-cpn&rn=0"),
+            "{}",
+            transport.seen.borrow()[1].0
+        );
 
-        // A segment in the same answer as the reload still rides
-        // along raw; the session is reset all the same. (Reload
-        // first: parts after MEDIA_END are ignored, as in the
-        // source, which aborts the response there.)
-        let mut both = Vec::new();
-        encode_ump_part(&mut both, part_id::RELOAD_PLAYER_RESPONSE, &[8, 1]);
-        both.extend_from_slice(&segment_ump(248, 1_700_000_000_000, 1, false, &[21]));
-        let transport = QueueTransport::new(vec![both.clone()]);
-        let response = host.handle(&transport, &bridge_request()).unwrap();
+        // Reload plus segment in one answer signals reload all the
+        // same, and latches for that URL too.
+        let response = host.handle(&transport, &reloaded).unwrap();
         assert_eq!(response.ump, both);
-        assert!(response.reload_player);
+        assert_eq!(response.signal, UmpHostSignal::ReloadPlayer);
         assert!(host.session().is_none());
+        assert!(host.reload_pending());
+        let response = host.handle(&transport, &reloaded).unwrap();
+        assert_eq!(response.attempts, 0);
+        assert_eq!(transport.seen.borrow().len(), 3);
+
+        // A reload that lands on the same URL clears through
+        // reset_session instead, and serving resumes at rn 0.
+        host.reset_session();
+        assert!(!host.reload_pending());
+        let response = host.handle(&transport, &reloaded).unwrap();
+        assert_eq!(response.signal, UmpHostSignal::Segment);
+        assert!(
+            transport.seen.borrow()[3]
+                .0
+                .ends_with("cpn=reloaded-cpn&rn=0"),
+            "{}",
+            transport.seen.borrow()[3].0
+        );
     }
 
     #[test]

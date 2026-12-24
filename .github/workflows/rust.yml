@@ -39,22 +39,28 @@ on:
 permissions:
   contents: read
 
-# One run per branch at a time. head_ref is only set on
-# pull_request events and ref_name is the branch on push, so a
-# PR run and a push run for the same branch share one group
-# instead of both queueing for macOS. Pull request runs cancel
-# in progress: a newer commit makes the old result worthless.
-# Push runs do not: with batch pushes landing minutes apart,
-# cancel-in-progress cancelled the slow-queuing macOS jobs
-# (shell matrix, ios) on every push, so they never finished and
-# their status stayed unknown. A push run now runs to
-# completion; at most one newer run waits pending, and a
-# pending run replaced by an even newer push is cancelled
-# before it starts, which costs no runner minutes.
+# Pull request runs share one group per branch and cancel in
+# progress: a newer commit makes the old result worthless.
+# Push and manual runs get a unique group per run instead.
+# The previous shared group held at most one pending run
+# (queue: single is the default), so with batch pushes landing
+# minutes apart every second push run was cancelled while
+# pending, before its macOS jobs (shell matrix, ios) ever
+# started, and their status stayed unknown. queue: max cannot
+# fix that here because it cannot be combined with
+# cancel-in-progress: true. So push runs now start at once and
+# only the scarce macOS jobs queue, in one shared FIFO group
+# with queue: max on the shell and ios jobs below: a waiting
+# macOS job is visible as pending and is not replaced or
+# cancelled by a newer push. The cost is duplicate Linux,
+# Windows and Android work when pushes overlap; caches make
+# that cheap next to a macOS result that never arrives.
 # timeout-minutes only bounds execution once a job starts, not
-# time spent waiting for a runner.
+# time spent waiting for a runner or in that queue; no GitHub
+# setting bounds queue time, so pending is reported as
+# pending, never as passed (see the status job).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.head_ref) || format('{0}-{1}', github.workflow, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -247,12 +253,25 @@ jobs:
           - os: macos-latest
             bundles: app,dmg
     runs-on: ${{ matrix.os }}
-    # Above the sum of the step timeouts below (105 with the
-    # Linux apt step): actions/cache only saves in a post step
-    # on success, so a job timeout below that sum kills a
-    # cold-cache macOS run before its cache is saved and every
-    # retry starts cold and dies the same way. The per-step
-    # timeouts are the hang guard; this only bounds the total.
+    # Only the macOS leg queues: it shares one FIFO group with
+    # the ios job (same ref), queue: max so a waiting leg is
+    # pending in the open instead of cancelled and replaced by
+    # the next push. Linux and Windows legs get a per-run group
+    # and never wait. Within one run the macOS leg and ios now
+    # run one after the other; that is the honest price of a
+    # queue that cannot silently drop either of them, and the
+    # account macOS limit was serializing them in practice.
+    concurrency:
+      group: ${{ matrix.os == 'macos-latest' && format('opentubex-macos-{0}', github.ref) || format('opentubex-shell-{0}-{1}', matrix.os, github.run_id) }}
+      queue: max
+      cancel-in-progress: false
+    # Total bound only. The per-step timeouts below (cache,
+    # download and upload included, so a hung one releases a
+    # scarce macOS runner instead of holding it to this limit)
+    # are the hang guard; their caps sum past this total, which
+    # only matters for a run already failing step by step. A
+    # successful cold-cache run stays well under it, so its
+    # actions/cache post step still saves.
     timeout-minutes: 110
     env:
       # Steps with working-directory rust/shell would otherwise pick
@@ -270,6 +289,7 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 10
         with:
           path: |
             ~/.cargo/registry
@@ -281,6 +301,7 @@ jobs:
         timeout-minutes: 5
       - name: Download real frontendDist from the web job
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
         with:
           name: opentubex-web-dist
           path: rust/crates/opentubex-web/dist
@@ -292,6 +313,7 @@ jobs:
         timeout-minutes: 20
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: tauri-cli-cache
+        timeout-minutes: 10
         with:
           path: ~/.cargo/bin/cargo-tauri*
           # ^2 floats, so a static key would pin the first cached
@@ -402,11 +424,20 @@ jobs:
               echo "windows: config assert only, see step comment"
               ;;
           esac
+      # Evidence, uploaded even when the verify step above
+      # failed, so a red macOS leg still leaves its bundle to
+      # inspect instead of only a log. warn, not error: the
+      # bundle and verify steps are the gate, and a leg that
+      # failed before bundling must not gain a second, masking
+      # failure here. A leg cancelled while queued uploads
+      # nothing, which the status job states as not passed.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         with:
           name: opentubex-shell-${{ runner.os }}
           path: rust/shell/target/release/bundle
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 7
       # The cargo cache above saves rust/shell/target in a post
       # step after all steps; the installers were just uploaded
@@ -441,8 +472,9 @@ jobs:
   # The iOS job below is a hard gate on push and manual
   # dispatch too: no
   # continue-on-error. It was a probe while queued macOS runs
-  # kept being cancelled by the next push; the concurrency
-  # group above now lets a push run finish, so an iOS failure
+  # kept being cancelled by the next push; push runs are no
+  # longer replaced while pending and this job queues FIFO
+  # with the shell macOS leg (queue: max), so an iOS failure
   # here is a real signal and turns the run red instead of
   # being recorded and ignored. It stays off pull requests
   # to save scarce macOS runners there, which the status
@@ -593,6 +625,7 @@ jobs:
         timeout-minutes: 20
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: tauri-cli-cache
+        timeout-minutes: 10
         with:
           path: ~/.cargo/bin/cargo-tauri*
           # ^2 floats, so a static key would pin the first cached
@@ -682,20 +715,26 @@ jobs:
     # passed. On push and dispatch it is a hard gate.
     if: github.event_name != 'pull_request'
     runs-on: macos-latest
+    # Same FIFO group as the shell macOS leg: one macOS job per
+    # ref at a time, waiting jobs pending in the open with
+    # queue: max instead of cancelled by the next push.
+    concurrency:
+      group: ${{ format('opentubex-macos-{0}', github.ref) }}
+      queue: max
+      cancel-in-progress: false
     env:
       # Same as android: rust/rust-toolchain.toml pins 1.85 for the
       # workspace crates, but shell deps need newer rustc.
       RUSTUP_TOOLCHAIN: stable
     # Shorter than android on purpose: a hung macOS job holds a
-    # scarce runner. Queue time is bounded by
-    # the workflow concurrency group, not by this timeout; the
-    # per-step timeouts below release the runner sooner when a
-    # single step hangs, and the cargo cache (registry plus
-    # shell target, keyed on the shell lockfile) keeps the
-    # common case well under the budget. Above the step-timeout
-    # sum (60) so a cold-cache run can finish and save its
-    # cache instead of being killed and retrying cold forever
-    # (see the shell job timeout).
+    # scarce runner. This bounds execution only, never queue
+    # time (nothing on GitHub does); the queue above makes the
+    # wait visible and unreplaced instead. The per-step
+    # timeouts below, cache/download/upload included, release
+    # the runner sooner when a single step hangs, and the cargo
+    # cache (registry plus shell target, keyed on the shell
+    # lockfile) keeps a successful cold-cache run well under
+    # this total so its cache post step still saves.
     timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -704,6 +743,7 @@ jobs:
           components: clippy
           targets: aarch64-apple-ios, aarch64-apple-ios-sim
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 10
         with:
           path: |
             ~/.cargo/registry
@@ -713,6 +753,7 @@ jobs:
           restore-keys: ios-cargo-${{ runner.os }}-${{ runner.arch }}-
       - name: Download real frontendDist from the web job
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
         with:
           name: opentubex-web-dist
           path: rust/crates/opentubex-web/dist
@@ -724,6 +765,7 @@ jobs:
         timeout-minutes: 15
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: tauri-cli-cache
+        timeout-minutes: 10
         with:
           path: ~/.cargo/bin/cargo-tauri*
           # ^2 floats, so a static key would pin the first cached
@@ -804,14 +846,39 @@ jobs:
           test -x "$app/$exe"
           file "$app/$exe" | grep -q 'arm64'
           echo "app: $app executable: $exe"
-      # error, not warn: a build that produced no .app must fail
-      # the job, or a green run proves nothing.
+      # Evidence even when the verify step above failed. warn,
+      # not error: that verify step already fails the job when
+      # no .app exists, so a green run still proves a bundle
+      # was built, and a red one leaves whatever was produced.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
         with:
           name: opentubex-shell-ios-simulator
           path: rust/shell/gen/apple/build/**/*.app
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 7
+      # gen/apple is not in the repo yet (only gen/android is),
+      # so the project ios init generates here is discarded
+      # with the runner and every run regenerates it blind.
+      # Upload it, build output excluded, so it can be reviewed
+      # and committed like gen/android; once committed, this
+      # same artifact is the record of what CI actually built.
+      # Hidden files included for its .gitignore. warn because
+      # an early failure may mean init never ran. This is a
+      # generated project, not a device build or run.
+      - name: Upload gen/apple project for review and committing
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 5
+        with:
+          name: opentubex-gen-apple-generated
+          path: |
+            rust/shell/gen/apple
+            !rust/shell/gen/apple/build/**
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
       - name: Summarize iOS coverage honestly
         if: always()
         run: |
@@ -819,6 +886,7 @@ jobs:
             echo "## iOS (Tauri)"
             echo "Hard gate on push and manual dispatch, skipped on pull requests: a green push or dispatch run means this simulator build passed; a green PR run says nothing about iOS."
             echo "When it runs: cargo clippy for aarch64-apple-ios plus an unsigned simulator build (aarch64-sim, --no-sign); bundle identifier, opentubex:// scheme and an arm64 executable are asserted inside the built .app."
+            echo "Evidence artifacts: opentubex-shell-ios-simulator (.app) and opentubex-gen-apple-generated (gen/apple project without build output, for review and committing like gen/android)."
             echo "Not covered: device build, signing, IPA, TestFlight/App Store, simulator or device run."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -916,4 +984,5 @@ jobs:
           check android "$ANDROID_RESULT"
           check ios "$IOS_RESULT"
           check tvos "$TVOS_RESULT"
+          echo "macOS shell leg and ios share one FIFO queue per ref (queue: max, pending is not replaced); evidence: opentubex-shell-macOS, opentubex-shell-ios-simulator, opentubex-gen-apple-generated. A pending or cancelled macOS/iOS job produced no evidence and is not a pass, and neither artifact is a device run." >> "$GITHUB_STEP_SUMMARY"
           exit "$fail"

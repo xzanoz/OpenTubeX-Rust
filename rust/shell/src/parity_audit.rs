@@ -22,8 +22,11 @@
 //! entries only), and `fc9a484` (the stale `NEXT_GAPS`
 //! entries and their items only: bgutilsUrls injection,
 //! attestation producer, macos-proxy, Twitch chat,
-//! gen/android, and the RSS shell command; the other items
-//! stand as last audited).
+//! gen/android, and the RSS shell command), and `9b29650`
+//! (the stale `NEXT_GAPS` entries and their items only:
+//! the renderer RSS shell invoke from `4487fff`, the SABR
+//! Chromium decode proof, and the test counts; the other
+//! items stand as last audited).
 //!
 //! This module is documentation plus the pure decisions the wiring
 //! uses (`menu_spec`, `menu_item_visible`, `tauri_accelerator`,
@@ -31,7 +34,7 @@
 //! the network.
 //!
 //! Headline finding, refreshed at `76f5cad` and, for the
-//! stale `NEXT_GAPS` entries, at `fc9a484`: the shell wires the
+//! stale `NEXT_GAPS` entries, at `9b29650`: the shell wires the
 //! application menu, multi-window tab hosts with per-window
 //! tab-session persistence, the tray with per-window submenus
 //! (rebuilt on signature change; Tauri replaces a tray menu on
@@ -64,12 +67,18 @@
 //! items/new-window/selectable icons/quit confirmation, menu
 //! locale/shortcut overrides/blocked-window rule, session
 //! user-agent/webRequest/spellchecker, cast power-save hold,
-//! RSS conditional refresh is wired in the renderer and
-//! the shell `rss_refresh_feed` command exists, but there
-//! is no live-desktop proof, mobile has no device run
-//! or signed build, and live-desktop proof (deep-link
-//! delivery, PO mint, SABR/UMP playback, presentation
-//! transitions) is missing. SABR ranges/segments and the
+//! RSS conditional refresh is wired in the renderer (in
+//! the Tauri shell it invokes the shell `rss_refresh_feed`
+//! command; on the plain web it fetches conditionally
+//! itself), but there is no live-desktop proof, mobile
+//! has no device run or signed build, and live-desktop
+//! proof (deep-link delivery, PO mint, SABR/UMP playback
+//! in a packaged shell, presentation transitions) is
+//! missing. A headless-Chromium harness run did decode
+//! real SABR segments (`currentTime` 2.398 s,
+//! `playbackProven: true`), but `STREAM_PROTECTION_STATUS`
+//! stayed 2 (attestation pending), so that proof does
+//! not close either P0. SABR ranges/segments and the
 //! data shell landed in the web/net crates and shell
 //! commands; their shell-side limits are audited below,
 //! playback itself is not shell parity.
@@ -557,9 +566,22 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      the audio/video pair in prepare_ump_host \
                      (video before audio errors instead of \
                      inventing a format). A harness fetched \
-                     real segments (ump.rs header), but no \
-                     real mint or SABR playback is proven \
-                     in a desktop build or the browser gate; \
+                     real segments (ump.rs header), and its \
+                     `--browser` run (rust/bridge/\
+                     youtubei-harness.mjs, recorded in \
+                     rust/bridge/README.md) played them in \
+                     headless Chromium through the bridge: \
+                     anonymous, no PO token, `currentTime` \
+                     reached 2.398 s with decoded frames \
+                     and `playbackProven: true`. That is \
+                     decode proof, not a closed P0: \
+                     `STREAM_PROTECTION_STATUS` stayed 2 \
+                     (attestation pending), the proven run \
+                     was a short video buffered from 2 UMP \
+                     answers, sustained long-video playback \
+                     is not live-verified, and no real mint \
+                     or SABR playback is proven in a \
+                     desktop or packaged shell build; \
                      bufferedRanges are not player-accurate, \
                      RELOAD_PLAYER_RESPONSE is an error, \
                      and there is no Electron partition \
@@ -577,10 +599,12 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                     it (a proxy the page may POST through) \
                     or keep the honest sabr-unsupported \
                     rejection and say so in the UI. P1: \
-                    prove a real mint plus VOD segment \
-                    playback in the browser gate and a \
-                    desktop build, and cover live manifests \
-                    and segment-index parsing; do not claim \
+                    prove a real mint plus sustained VOD \
+                    segment playback in a desktop build \
+                    (the Chromium harness decode proof \
+                    above is anonymous and attestation- \
+                    pending, status 2), and cover live \
+                    manifests and segment-index parsing; do not claim \
                     SABR parity from segment unit tests.",
     },
     ParityItem {
@@ -652,24 +676,31 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      rows and folds validators, and a fresh \
                      body replaces rows and validators wholesale \
                      (rss_conditional_headers/rss_feed_outcome, \
-                     unit-tested). The shell command exists \
-                     too: rss_refresh_feed (rss_refresh.rs, \
-                     registered in lib.rs) runs opentubex-net \
-                     refresh_rss_feed outside the webview for \
-                     the two feed shapes it validates; this \
-                     audit does not claim the renderer invoke \
-                     (in flight elsewhere) or its live \
-                     behavior, and no live desktop run proves \
-                     a second refresh actually sends the \
-                     validators and is answered 304.",
+                     unit-tested). In the Tauri shell the \
+                     renderer invokes the shell \
+                     rss_refresh_feed command (app.rs \
+                     fetch_rss_feed/rss_shell_args/ \
+                     rss_shell_outcome; rss_refresh.rs, \
+                     registered in lib.rs), which runs \
+                     opentubex-net refresh_rss_feed outside \
+                     the webview for the two feed shapes it \
+                     validates, and a shell failure is the \
+                     channel's error, never a silent web \
+                     retry; on the plain web the renderer \
+                     makes the conditional fetch itself. No \
+                     live desktop run proves a second \
+                     refresh actually sends the validators \
+                     and is answered 304.",
         status: ParityStatus::Partial,
         next_step: "P1: prove it live in a desktop build: \
                     refresh one subscribed feed twice and record \
                     If-None-Match/If-Modified-Since on the second \
                     request and the 304 serving cached rows. \
-                    Then dedupe: one implementation (net \
-                    refresh_rss_feed via the shell command, \
-                    or the web mirror), not both.",
+                    The two paths are per platform (shell \
+                    command in Tauri, conditional fetch on \
+                    the plain web), so keep their validator \
+                    and 304 behavior in step rather than \
+                    deleting one.",
     },
     ParityItem {
         area: "Player presentation state",
@@ -724,39 +755,49 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     },
 ];
 
-/// The remaining gaps at HEAD `fc9a484`, ranked P0 (SABR
+/// The remaining gaps at HEAD `9b29650`, ranked P0 (SABR
 /// playback cannot start in a shipped build) through P3
 /// (polish and dedupe). Each entry is (priority, area in
 /// `PARITY_AUDIT`, file evidence), in priority order. The
 /// stale entries (bgutilsUrls, attestation, macos-proxy,
 /// Twitch chat, gen/android, RSS) were refreshed at
-/// `fc9a484`; the rest stand as last audited. Closed and
-/// therefore absent: the renderer PO-mint dispatch
-/// (opentubex-web screens/misc.rs, player.rs), the
-/// tray_cancel_closing invoke (app.rs), and the bgutilsUrls
-/// source (shell injection in lib.rs ump_host_injection_script
-/// plus the plain-web dist fallback in app.rs
-/// bgutils_urls_config); what is left of the mint is the
-/// unwired attestation producer, named below.
+/// `fc9a484`, and the RSS renderer invoke, the SABR
+/// Chromium decode proof, and the test counts at
+/// `9b29650` (web 354, net 153, storage 89, bridge 50;
+/// rising counts close logic regressions, not P0s); the
+/// rest stand as last audited. Closed and therefore
+/// absent: the renderer PO-mint dispatch (opentubex-web
+/// screens/misc.rs, player.rs), the tray_cancel_closing
+/// invoke (app.rs), the bgutilsUrls source (shell
+/// injection in lib.rs ump_host_injection_script plus
+/// the plain-web dist fallback in app.rs
+/// bgutils_urls_config), and the renderer RSS shell
+/// invoke (app.rs fetch_rss_feed). Neither P0 is closed:
+/// what is left of the mint is the unwired attestation
+/// producer, and the plain web still has no UMP host,
+/// both named below. The Chromium decode proof
+/// (`currentTime` 2.398 s, `playbackProven: true`,
+/// `STREAM_PROTECTION_STATUS` 2) is recorded in the
+/// Innertube P1, not as a P0 closure.
 pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P0", "Innertube and SABR data path",
      "initialAttestationData/ytConfig have a producer but no caller: opentubex-net attestation.rs produce_raw_attestation/fetch_watch_attestation fetches the watch page ytAtN/ytcfg and completes it through youtubei/v1/att/get, yet no shell command or renderer fetch calls it or merges its output into the watch document, and innertube_player_document in rust/crates/opentubex-web/src/data.rs only passes through raw-carried fields a bare /player answer lacks, so no attestation reaches sabr_mint_request and no shipped build mints."),
     ("P0", "Innertube and SABR data path",
      "sabrUmpRequest exists only in the shell (ump_host_injection_script and sabr_ump_request in rust/shell/src/lib.rs); the plain web has no injected hook and no fetch fallback, so bridge segment requests reject player/sabr-unsupported (rust/bridge/player-bridge.js) and plain-web BotGuard would run in the page, not an isolated session."),
     ("P1", "Session, permissions, proxy, and request hooks",
-     "macOS proxy applies only on macOS 14+ (macos-proxy is a default feature in rust/shell/Cargo.toml, gated helper in po_token.rs macos_proxy_supported_for/proxy_url_supported, fc9a484); below 14 windows log direct, and no real-Mac proof exists yet; proxy_enable/disable cannot retarget open windows (creation-time proxy_url only)."),
+     "macOS proxy applies only on macOS 14+ (macos-proxy is default-on in rust/shell/Cargo.toml, gated helper in po_token.rs macos_proxy_supported_for/proxy_url_supported); below 14 windows log direct, and no real-Mac proof exists yet; proxy_enable/disable cannot retarget open windows (creation-time proxy_url only)."),
     ("P1", "Deep links (opentubex://)",
      "Plugin initialized, scheme claimed in rust/shell/tauri.conf.json, macOS on_open_url handled in rust/shell/src/lib.rs, but OS delivery to deep_link_take is unproven on packaged builds and there is no portable-build claim skip."),
     ("P1", "Power save blocker",
      "Renderer play/pause calls wired (opentubex-web player.rs), but the inhibitor in rust/shell/src/tray.rs is unproven on a real Linux/Windows/macOS desktop."),
     ("P1", "RSS conditional refresh",
-     "Conditional refresh is wired in opentubex-web app.rs/persist.rs (persisted ETag/Last-Modified, 304 serves cached rows) and the shell rss_refresh_feed command exists (rust/shell/src/rss_refresh.rs, registered in lib.rs, calling opentubex-net refresh_rss_feed); this audit does not claim the renderer invoke, and neither path is proven live in a desktop build."),
+     "Conditional refresh is wired in opentubex-web app.rs/persist.rs (persisted ETag/Last-Modified, 304 serves cached rows); in the Tauri shell the renderer invokes the shell rss_refresh_feed command (app.rs fetch_rss_feed, rust/shell/src/rss_refresh.rs calling opentubex-net refresh_rss_feed) and on the plain web it fetches conditionally itself, but neither path is proven live in a desktop build."),
     ("P1", "Innertube and SABR data path",
-     "VOD segments only: the bridge manifest parser (rust/bridge/player-bridge.js buildMinimalSabrManifest) rejects live manifests and needs explicit segments or segmentDurationSec instead of parsing segment indexes, net UmpHost (rust/crates/opentubex-net/src/ump.rs) reports attestation-pending and errors on RELOAD_PLAYER_RESPONSE, and no real mint or SABR/UMP playback is proven in a desktop build or the browser gate."),
+     "VOD segments only: the bridge manifest parser (rust/bridge/player-bridge.js buildMinimalSabrManifest) rejects live manifests and needs explicit segments or segmentDurationSec instead of parsing segment indexes, and net UmpHost (rust/crates/opentubex-net/src/ump.rs) reports attestation-pending and errors on RELOAD_PLAYER_RESPONSE. The harness --browser run (rust/bridge/youtubei-harness.mjs, rust/bridge/README.md) decoded real SABR segments in headless Chromium (currentTime 2.398 s, playbackProven true) anonymously with no PO token, but STREAM_PROTECTION_STATUS stayed 2, sustained long-video playback is not live-verified, and no real mint or SABR/UMP playback is proven in a desktop or packaged shell build."),
     ("P1", "External routes (Twitch and friends)",
      "Twitch live chat reads anonymously over the IRC WebSocket (TwitchChatPanel in screens/external.rs) and the rewards/account panels mount, but external_view in app.rs supplies no twitch_account, twitch_rewards, or sign-in/send/redeem callbacks, so rewards/account render signed-out and send/redeem/follow stay unwired; no platform has a recorded desktop open/challenge/play run and embed/live playback is unproven there. (SoundCloud permalink, Odysee reference and playlist, and Bilibili series load through external_followup_requests in rust/crates/opentubex-web/src/data.rs; categories are Twitch-only in the original too.)"),
     ("P1", "Mobile (Android/iOS)",
-     "CI builds only: Android debug APK from the committed rust/shell/gen/android project and unsigned iOS simulator app with gen/apple generated in-job on macOS, not yet committed (.github/workflows/rust.yml), no emulator/simulator/device run and no signed release; mobile window takes no session proxy, PO webview refuses Android (rust/shell/src/po_token.rs), deep-link delivery unproven, tvOS has no Tauri target."),
+     "CI builds only: Android debug APK from the tracked rust/shell/gen/android project and unsigned iOS simulator app with gen/apple generated in-job on macOS, not yet committed (.github/workflows/rust.yml), no emulator/simulator/device run and no signed release; mobile window takes no session proxy, PO webview refuses Android (rust/shell/src/po_token.rs), deep-link delivery unproven, tvOS has no Tauri target."),
     ("P2", "Tray, dock, and taskbar media controls",
      "Media items, new-window item, SET_TRAY_ICON selectable/monochrome icons, dock/thumbnail-toolbar buttons, and quit confirmation absent from rust/shell/src/tray.rs; labels English only."),
     ("P2", "Application menu",
@@ -1416,7 +1457,7 @@ mod tests {
                 "no {priority} gap listed"
             );
         }
-        // The P0s at fc9a484, in rank order: the unwired
+        // The P0s at 9b29650, in rank order: the unwired
         // attestation producer and the missing plain-web
         // UMP host. The mint dispatch, tray_cancel_closing
         // invoke, and bgutilsUrls source landed, so none is
@@ -1473,16 +1514,30 @@ mod tests {
                 item.area
             );
         }
-        // Refreshed at fc9a484: bgutilsUrls is injected, so
-        // no gap may still claim it reaches no renderer, and
-        // gen/android is committed, not generated in-job.
+        // Refreshed at fc9a484 and 9b29650: bgutilsUrls is
+        // injected, so no gap may still claim it reaches no
+        // renderer; gen/android is tracked, not generated
+        // in-job; the RSS renderer invoke has landed; and
+        // the Chromium SABR decode proof (currentTime
+        // 2.398 s, playbackProven true, status 2) must be
+        // named without closing a P0.
         for (_, _, evidence) in NEXT_GAPS {
             assert!(
                 !evidence.contains("bgutilsUrls reaches no renderer")
-                    && !evidence.contains("gen/ generated in-job"),
-                "NEXT_GAPS still claims fc9a484 work is missing"
+                    && !evidence.contains("gen/ generated in-job")
+                    && !evidence.contains("does not claim the renderer invoke")
+                    && !evidence.contains("or the browser gate"),
+                "NEXT_GAPS still claims landed work is missing"
             );
         }
+        let sabr_p1 = NEXT_GAPS
+            .iter()
+            .find(|gap| gap.0 == "P1" && gap.2.contains("playbackProven"))
+            .expect("SABR decode proof listed");
+        assert!(
+            sabr_p1.2.contains("2.398") && sabr_p1.2.contains("STREAM_PROTECTION_STATUS stayed 2"),
+            "decode proof must keep its attestation limit"
+        );
         // Refreshed at 1d00f9f: RSS conditional refresh is
         // wired in the renderer (Partial, not CoreOnly) and
         // Twitch chat/rewards/account are modeled panels

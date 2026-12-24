@@ -3655,6 +3655,7 @@ pub fn run() {
             ytdlp::ytdlp_download_cancel,
             ytdlp::ytdlp_download_pause,
             ytdlp::ytdlp_download_resume,
+            po_token::po_token_status,
             po_token::po_token_generate,
             po_token::po_token_mint_from_attestation,
             po_token::po_token_discard_attestation,

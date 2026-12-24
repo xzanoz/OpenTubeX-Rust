@@ -77,7 +77,15 @@
 //! `loadExternal` command is translated here to the bridge's
 //! `mountExternal` host command (embed iframe or direct stream in
 //! the same `#player-bridge` container), so no second embed player
-//! renders beside it. Watch autoplay-next settings reach the host
+//! renders beside it. The Twitch screens get the account from the
+//! `twitchAccount` settings carrier (identity only, never the
+//! token) with rewards and the send/redeem/sign-in/out callbacks
+//! as explicit `None`s until the shell wires them, so signed-out
+//! and not-wired states render honestly. A SABR watch document on
+//! the plain web, where no shell injects the UMP hook, shows a
+//! plain-language notice above the player: a fallback stream is
+//! playing, or none can and the desktop app is the way to watch.
+//! Watch autoplay-next settings reach the host
 //! as [`autoplay_host_config`] (`playNextVideo` / `defaultInterval`);
 //! `WatchShell` has no countdown props at this HEAD, so the values
 //! ride on the watch wrapper as data attributes until it grows
@@ -187,7 +195,8 @@ use crate::data::{
 use crate::screens::external::{
     categories_from_value, channels_from_value, items_from_value, playlists_from_value,
     ExternalCategory, ExternalCategoryScreen, ExternalChannel, ExternalChannelScreen, ExternalItem,
-    ExternalMediaScreen, ExternalPlaylist, ExternalPlaylistScreen, TwitchScreen,
+    ExternalMediaScreen, ExternalPlaylist, ExternalPlaylistScreen, TwitchAccount,
+    TwitchChannelRewards, TwitchScreen,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::screens::external::{fetch_external_shell_get, shell_fetch_platform};
@@ -2799,6 +2808,82 @@ fn watch_shell_with_sabr(
     }
 }
 
+/// The user-visible playback notice for a SABR watch document on
+/// a page without a working UMP hook, or `None` when the hook can
+/// serve segments or the document is not SABR at all. The plain
+/// web has no shell to inject `window.OpenTubeXHost.sabrUmpRequest`,
+/// so `WatchShell` falls back to a direct/manifest stream when the
+/// document carries one and otherwise lands in its error state;
+/// either way the user reads this plain-language line instead of
+/// only the player's raw host-callback error. Which case applies
+/// comes from the same resolution the player uses
+/// (`playback_source_from_innertube`), plus the manifest outside
+/// the document `watch_player` falls back to, so the notice never
+/// claims a fallback that is not there or hides one that is.
+fn plain_web_ump_notice(
+    playback_doc: Option<&Value>,
+    manifest_src: Option<&str>,
+    ump_host: crate::player::SabrUmpHost,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    use crate::player::{playback_source_from_innertube, PlaybackSource, SabrUmpHost};
+    let doc = playback_doc?;
+    if ump_host == SabrUmpHost::Present {
+        return None;
+    }
+    let fallback = manifest_src.is_some_and(|src| !src.trim().is_empty())
+        || matches!(
+            playback_source_from_innertube(doc, ump_host),
+            Ok(PlaybackSource::Direct { .. } | PlaybackSource::Manifest { .. })
+        );
+    Some(match (ump_host, fallback) {
+        (SabrUmpHost::NotAFunction, true) => (
+            "status",
+            "Player.Playback Helper Fallback",
+            "This build's playback helper is not working, so a fallback stream is playing instead of the main one.",
+        ),
+        (SabrUmpHost::NotAFunction, false) => (
+            "alert",
+            "Player.Playback Helper Unavailable",
+            "This build's playback helper is not working, and this video has no fallback stream, so it cannot play here. The desktop app can play it.",
+        ),
+        (_, true) => (
+            "status",
+            "Player.Plain Web Fallback",
+            "The plain web build cannot play this video's main stream, so a fallback stream is playing instead. The desktop app plays the main stream.",
+        ),
+        (_, false) => (
+            "alert",
+            "Player.Plain Web Unavailable",
+            "The plain web build cannot play this video's main stream, and it has no fallback stream, so it cannot play here. The desktop app can play it.",
+        ),
+    })
+}
+
+/// [`plain_web_ump_notice`] as a view, probing the hook the same
+/// way `WatchShell` does (fresh per mount; absent off wasm).
+fn plain_web_ump_notice_view(info: &WatchInfo) -> AnyView {
+    #[cfg(target_arch = "wasm32")]
+    let ump_host = crate::player::bridge::sabr_ump_host();
+    #[cfg(not(target_arch = "wasm32"))]
+    let ump_host = crate::player::SabrUmpHost::Absent;
+    match plain_web_ump_notice(
+        info.playback_doc.as_ref(),
+        info.manifest_src.as_deref(),
+        ump_host,
+    ) {
+        Some((role, key, message)) => {
+            let message = crate::i18n::tr(key, message);
+            let class = if role == "alert" {
+                "route-error feed-error"
+            } else {
+                "route-loading"
+            };
+            view! { <p class=class role=role>{message}</p> }.into_any()
+        }
+        None => ().into_any(),
+    }
+}
+
 /// One external-screen bridge command as the bridge host takes
 /// it. `loadExternal` becomes `mountExternal` against the
 /// screen's own `#player-bridge` container: the bridge host
@@ -3962,18 +4047,91 @@ fn external_channel_lists(
     }
 }
 
+/// The Twitch account the settings carrier holds (`twitchAccount`,
+/// a JSON string in the Vue store, an object when the shell hands
+/// it over parsed), as the identity the screens render. The access
+/// token is only checked for shape, like `getTwitchAccount` in
+/// `helpers/twitchAccount.js`, and never crosses to a screen: the
+/// account type has no token field. Absent, `null`, or malformed
+/// is signed out, not an error.
+fn twitch_account_from_data(data: &AppData) -> Option<TwitchAccount> {
+    let parsed;
+    let account = match data.setting("twitchAccount")? {
+        Value::Object(_) => data.setting("twitchAccount")?,
+        Value::String(text) => {
+            parsed = serde_json::from_str::<Value>(text.trim()).ok()?;
+            &parsed
+        }
+        _ => return None,
+    };
+    let text = |key: &str| {
+        account
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    if !text("accessToken").is_some_and(opentubex_core::twitch_chat::is_twitch_access_token) {
+        return None;
+    }
+    let login = text("login")?.to_owned();
+    Some(TwitchAccount {
+        id: text("id")?.to_owned(),
+        name: text("name").unwrap_or(&login).to_owned(),
+        login,
+        avatar: text("avatar")
+            .filter(|avatar| avatar.starts_with("https://"))
+            .map(str::to_owned),
+    })
+}
+
+/// What `external_view` hands the Twitch screens: the signed-in
+/// account when the carrier holds one, and the seams the shell
+/// has not wired yet as explicit `None`s. Rewards need a
+/// token-carrying GraphQL fetch and send/redeem/sign-in/out need
+/// the shell's account flow, so none of them is faked here: the
+/// screens render their signed-out / not-wired states from these
+/// `None`s, and wiring one later means filling its field, not
+/// changing the screens.
+struct TwitchShellState {
+    account: Option<TwitchAccount>,
+    rewards: Option<TwitchChannelRewards>,
+    on_send: Option<Callback<String>>,
+    on_redeem: Option<Callback<String>>,
+    on_sign_in: Option<Callback<()>>,
+    on_sign_out: Option<Callback<()>>,
+    following: Option<bool>,
+    on_follow: Option<Callback<(String, bool)>>,
+}
+
+fn twitch_shell_state(data: &AppData) -> TwitchShellState {
+    TwitchShellState {
+        account: twitch_account_from_data(data),
+        rewards: None,
+        on_send: None,
+        on_redeem: None,
+        on_sign_in: None,
+        on_sign_out: None,
+        following: None,
+        on_follow: None,
+    }
+}
+
 /// One external/Twitch route: media renders from its URL in the
 /// single `ExternalMediaScreen` UI (its play command mounts the
 /// embed/direct host through [`external_host_command`]), the rest
 /// fetch through
 /// [`external_fetch`] and render Loading, Error with Retry, or
 /// the loaded document. Twitch search navigates to the search
-/// target, which fetches its own results.
+/// target, which fetches its own results. The Twitch screens get
+/// [`twitch_shell_state`]'s account, rewards, and callbacks.
 fn external_view(
     target: ExternalTarget,
     fetch_cache: RouteFetchCache,
     go: Callback<Route>,
+    data: &AppData,
 ) -> AnyView {
+    let twitch = twitch_shell_state(data);
     let retry = Callback::new(move |()| fetch_cache.set(None));
     match &target {
         ExternalTarget::Media { url, timestamp_ms } => {
@@ -3997,6 +4155,13 @@ fn external_view(
                     on_play=Callback::new(|command: crate::player::BridgeCommand| {
                         dispatch_external_command(&command);
                     })
+                    twitch_account=twitch.account.clone()
+                    twitch_rewards=twitch.rewards.clone()
+                    on_twitch_send=twitch.on_send
+                    on_twitch_redeem=twitch.on_redeem
+                    on_twitch_sign_in=twitch.on_sign_in
+                    twitch_following=twitch.following
+                    on_twitch_follow=twitch.on_follow
                 />
             }
             .into_any()
@@ -4153,6 +4318,9 @@ fn external_view(
                         categories=Vec::new()
                         status=FeedStatus::Loading
                         on_search=on_search
+                        account=twitch.account.clone()
+                        on_sign_in=twitch.on_sign_in
+                        on_sign_out=twitch.on_sign_out
                     />
                 }
                 .into_any(),
@@ -4163,6 +4331,9 @@ fn external_view(
                         status=FeedStatus::Error(message)
                         on_search=on_search
                         on_retry=retry
+                        account=twitch.account.clone()
+                        on_sign_in=twitch.on_sign_in
+                        on_sign_out=twitch.on_sign_out
                     />
                 }
                 .into_any(),
@@ -4173,6 +4344,9 @@ fn external_view(
                             page.doc.get("categories").unwrap_or(&Value::Null),
                         )
                         on_search=on_search
+                        account=twitch.account.clone()
+                        on_sign_in=twitch.on_sign_in
+                        on_sign_out=twitch.on_sign_out
                     />
                 }
                 .into_any(),
@@ -6742,8 +6916,13 @@ fn render_destination(
                         let autoplay = autoplay_host_config(&snapshot);
                         let sabr_request =
                             sabr_mint_request(&snapshot, Some(&page.doc), &info.video_id);
+                        // Plain web without the UMP hook: say so in
+                        // plain language above the player, whether a
+                        // fallback stream plays or none can.
+                        let ump_notice = plain_web_ump_notice_view(&info);
                         view! {
                             <div>
+                                {ump_notice}
                                 {watch_shell_with_sabr(
                                     info,
                                     queue,
@@ -6843,7 +7022,7 @@ fn render_destination(
                 }
             }
             Route::Post { .. } => view! { <Post status=PostStatus::Loading/> }.into_any(),
-            Route::External(target) => external_view(target, fetch_cache, go),
+            Route::External(target) => external_view(target, fetch_cache, go, &snapshot),
         },
     }
 }
@@ -7754,6 +7933,126 @@ mod tests {
             external_host_command(&BridgeCommand::Pause),
             json!({ "type": "pause" })
         );
+    }
+
+    #[test]
+    fn twitch_shell_state_reads_carrier_account_without_token() {
+        // Signed out by default: no account, and the unwired
+        // rewards/callbacks stay explicit `None`s.
+        let state = twitch_shell_state(&AppData::default());
+        assert!(state.account.is_none());
+        assert!(state.rewards.is_none());
+        assert!(state.on_send.is_none() && state.on_redeem.is_none());
+        assert!(state.on_sign_in.is_none() && state.on_sign_out.is_none());
+
+        // The Vue store shape: a JSON string. Identity crosses,
+        // the token does not (the account type has no field for
+        // it), and a non-https avatar drops.
+        let mut data = AppData::default();
+        data.settings.insert(
+            "twitchAccount".into(),
+            json!(json!({
+                "accessToken": "abcdefghijklmnopqrstuvwxyz0123456789",
+                "id": "12345",
+                "login": "someone",
+                "name": "Some One",
+                "avatar": "http://example.invalid/avatar.png",
+                "signInId": "sign-in-1",
+            })
+            .to_string()),
+        );
+        let account = twitch_account_from_data(&data).expect("signed in");
+        assert_eq!(account.id, "12345");
+        assert_eq!(account.login, "someone");
+        assert_eq!(account.name, "Some One");
+        assert_eq!(account.avatar, None);
+
+        // Object shape from the shell, name falling back to login.
+        data.settings.insert(
+            "twitchAccount".into(),
+            json!({
+                "accessToken": "abcdefghijklmnopqrstuvwxyz0123456789",
+                "id": "12345",
+                "login": "someone",
+                "avatar": "https://example.invalid/avatar.png",
+            }),
+        );
+        let account = twitch_account_from_data(&data).expect("signed in");
+        assert_eq!(account.name, "someone");
+        assert_eq!(
+            account.avatar.as_deref(),
+            Some("https://example.invalid/avatar.png")
+        );
+
+        // `null`, a malformed token, and a missing login are all
+        // signed out, never a half account.
+        for value in [
+            json!("null"),
+            json!({ "accessToken": "short", "id": "1", "login": "someone" }),
+            json!({
+                "accessToken": "abcdefghijklmnopqrstuvwxyz0123456789",
+                "id": "12345",
+            }),
+            json!("not json"),
+        ] {
+            data.settings.insert("twitchAccount".into(), value);
+            assert!(twitch_account_from_data(&data).is_none());
+        }
+    }
+
+    #[test]
+    fn plain_web_ump_notice_names_fallback_or_unavailable() {
+        use crate::player::SabrUmpHost;
+        let sabr_doc = json!({
+            "videoId": "v1",
+            "serverAbrStreamingUrl": "https://rr.example/videoplayback?sabr=1",
+            "adaptiveFormats": [
+                { "itag": 137, "mimeType": "video/mp4", "bitrate": 4000000,
+                  "height": 1080, "approxDurationMs": 100500,
+                  "lastModified": "1700000000000",
+                  "initRange": { "start": "0", "end": "740" },
+                  "indexRange": { "start": "741", "end": "2000" } },
+                { "itag": 140, "mimeType": "audio/mp4", "bitrate": 128000,
+                  "approxDurationMs": 100000, "lastModified": "1700000000000",
+                  "initRange": { "start": "0", "end": "600" },
+                  "indexRange": { "start": "601", "end": "1500" } }
+            ]
+        });
+
+        // Hook present, or no SABR document: no notice.
+        assert_eq!(
+            plain_web_ump_notice(Some(&sabr_doc), None, SabrUmpHost::Present),
+            None
+        );
+        assert_eq!(plain_web_ump_notice(None, None, SabrUmpHost::Absent), None);
+
+        // Plain web, no fallback anywhere: honest alert, no raw
+        // host-callback wording.
+        let (role, _key, message) =
+            plain_web_ump_notice(Some(&sabr_doc), None, SabrUmpHost::Absent).expect("notice");
+        assert_eq!(role, "alert");
+        assert!(message.contains("cannot play here"), "{message}");
+        assert!(!message.contains("sabrUmpRequest"), "{message}");
+
+        // A fallback manifest, in the document or outside it,
+        // downgrades the notice to the fallback-is-playing line.
+        let mut with_dash = sabr_doc.clone();
+        with_dash["dashUrl"] = json!("https://example.invalid/manifest.mpd");
+        for (doc, manifest) in [
+            (&with_dash, None),
+            (&sabr_doc, Some("https://example.invalid/manifest.mpd")),
+        ] {
+            let (role, _key, message) =
+                plain_web_ump_notice(Some(doc), manifest, SabrUmpHost::Absent).expect("notice");
+            assert_eq!(role, "status");
+            assert!(message.contains("fallback stream is playing"), "{message}");
+        }
+
+        // A broken injection is named as such, not as the plain web.
+        let (role, _key, message) =
+            plain_web_ump_notice(Some(&sabr_doc), None, SabrUmpHost::NotAFunction).expect("notice");
+        assert_eq!(role, "alert");
+        assert!(message.contains("not working"), "{message}");
     }
 
     #[test]
