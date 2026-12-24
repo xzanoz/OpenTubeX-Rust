@@ -151,6 +151,13 @@
 //! fallback is to play without a PO token, never to mint in
 //! the main window's user session, never a fabricated token,
 //! and nothing attests the current or proxy IP silently.
+//! Refused mobile generate/attestation attempts are also
+//! negative-cached (shared, bounded backoff, reported as
+//! `retryAfterMs` in the status, cleared by discard), so a
+//! renderer that ignores the status cannot re-ask a mint
+//! that can never run on every video; the cache expires,
+//! repeat calls never extend it, and the refusal itself
+//! stays the same coded error with no network request.
 //! The main session's user agent is not copied; BotGuard
 //! sees the webview's own. Deleting the Tauri globals in the
 //! initialization script is
@@ -557,7 +564,7 @@ fn wake_action(
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
@@ -894,16 +901,21 @@ pub(crate) fn mobile_mint_refusal_for(os: &str) -> &'static str {
 /// honest fallback, `play-without-po-token`: no token is
 /// fabricated, no BotGuard run happens in the main window's
 /// user session, and nothing attests the current IP (or a
-/// proxy's) silently. Desktop reports `supported: true`
-/// with no code and no fallback; a desktop mint can still
-/// fail per attempt, which generate reports as before.
-fn po_token_status_for(os: &str) -> Value {
+/// proxy's) silently, plus `retryAfterMs`: how long the
+/// negative cache below still suppresses repeat refusals
+/// (0 before the first refused generate/attestation, and
+/// asking for status never arms or extends it). Desktop
+/// reports `supported: true` with no code, no fallback, and
+/// no retry delay; a desktop mint can still fail per
+/// attempt, which generate reports as before.
+fn po_token_status_for(os: &str, retry_after_ms: i64) -> Value {
     if matches!(os, "android" | "ios") {
         serde_json::json!({
             "supported": false,
             "platform": os,
             "code": "po-token/unsupported-platform",
             "fallback": "play-without-po-token",
+            "retryAfterMs": retry_after_ms.clamp(0, MOBILE_REFUSAL_BACKOFF_MAX_MS),
             "message": mobile_mint_refusal_for(os),
         })
     } else {
@@ -912,6 +924,7 @@ fn po_token_status_for(os: &str) -> Value {
             "platform": os,
             "code": null,
             "fallback": null,
+            "retryAfterMs": null,
             "message": "isolated PO token mint session is available",
         })
     }
@@ -924,6 +937,113 @@ fn mobile_mint_refusal() -> &'static str {
     } else {
         "ios"
     })
+}
+
+/// First negative-cache window after a refused mobile mint
+/// attempt. The platform cannot gain an isolated mint window
+/// at runtime, so this is not a retry hint for a transient
+/// failure: it bounds how often a renderer that ignores
+/// `po_token_status` can re-ask generate/attestation (once
+/// per video, say) before the shell re-evaluates, and it
+/// tells that renderer through `retryAfterMs` when asking
+/// again is even meaningful.
+const MOBILE_REFUSAL_BACKOFF_BASE_MS: i64 = 60_000;
+/// Longest negative-cache window. The cache always expires:
+/// a refusal is never latched for the life of the process,
+/// and repeat calls inside a window neither extend it nor
+/// count toward the next one, so a call loop cannot push
+/// the expiry out forever.
+const MOBILE_REFUSAL_BACKOFF_MAX_MS: i64 = 60 * 60_000;
+
+/// Pure negative cache for mobile mint refusals, shared by
+/// generate here and `attestation_produce` (one cache, so
+/// alternating the two commands cannot dodge the backoff).
+/// It changes no outcome: every mobile attempt still gets
+/// the same coded refusal, with no network request, no
+/// BotGuard run, and no token. It only records that the
+/// refusal happened, for how long repeats are suppressed,
+/// and when the next attempt is re-evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MobileRefusalCache {
+    refusals: u32,
+    blocked_until_ms: i64,
+}
+
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+impl MobileRefusalCache {
+    const fn new() -> Self {
+        Self {
+            refusals: 0,
+            blocked_until_ms: 0,
+        }
+    }
+
+    /// Milliseconds until the next attempt is re-evaluated;
+    /// 0 when no window is running. Capped at the maximum
+    /// window, so a clock that moved backwards cannot report
+    /// (or enforce) a longer suppression than one window.
+    fn retry_after_ms(&self, now_ms: i64) -> i64 {
+        self.blocked_until_ms
+            .saturating_sub(now_ms)
+            .clamp(0, MOBILE_REFUSAL_BACKOFF_MAX_MS)
+    }
+
+    /// Records one refused attempt and returns the running
+    /// window. Inside a window the call is suppressed: the
+    /// window is returned unchanged, never extended, and the
+    /// attempt does not count toward escalation. After a
+    /// window expires the next refusal doubles it (60s, 120s,
+    /// ...), capped at [`MOBILE_REFUSAL_BACKOFF_MAX_MS`].
+    fn record(&mut self, now_ms: i64) -> i64 {
+        let remaining = self.retry_after_ms(now_ms);
+        if remaining > 0 {
+            return remaining;
+        }
+        self.refusals = self.refusals.saturating_add(1);
+        let shift = (self.refusals - 1).min(6);
+        let backoff_ms =
+            (MOBILE_REFUSAL_BACKOFF_BASE_MS << shift).min(MOBILE_REFUSAL_BACKOFF_MAX_MS);
+        self.blocked_until_ms = now_ms.saturating_add(backoff_ms);
+        backoff_ms
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+}
+
+static MOBILE_REFUSAL_CACHE: Mutex<MobileRefusalCache> = Mutex::new(MobileRefusalCache::new());
+
+/// Records a refused mobile generate/attestation attempt in
+/// the shared negative cache. A poisoned lock still refuses
+/// (the caller returns the coded error regardless) and
+/// reports the base window instead of panicking.
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+pub(crate) fn record_mobile_refusal(now_ms: i64) -> i64 {
+    MOBILE_REFUSAL_CACHE
+        .lock()
+        .map(|mut cache| cache.record(now_ms))
+        .unwrap_or(MOBILE_REFUSAL_BACKOFF_BASE_MS)
+}
+
+/// Running negative-cache window for `po_token_status`;
+/// reading it never arms or extends the cache.
+fn mobile_refusal_retry_after_ms(now_ms: i64) -> i64 {
+    MOBILE_REFUSAL_CACHE
+        .lock()
+        .map(|cache| cache.retry_after_ms(now_ms))
+        .unwrap_or(0)
+}
+
+/// Clears the negative cache. Discard is the renderer's
+/// explicit reset (proxy/IP change), so the next attempt
+/// after one is re-evaluated at once instead of suppressed
+/// by a refusal recorded under the old route.
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+fn reset_mobile_refusal_cache() {
+    if let Ok(mut cache) = MOBILE_REFUSAL_CACHE.lock() {
+        cache.reset();
+    }
 }
 
 /// Tauri's `proxy_url` accepts `http://` and `socks5://` only,
@@ -2231,7 +2351,10 @@ async fn await_reply<T: Send + 'static>(
 #[tauri::command]
 pub fn po_token_status(window: tauri::WebviewWindow) -> Result<Value, String> {
     require_renderer_window(&window)?;
-    Ok(po_token_status_for(std::env::consts::OS))
+    Ok(po_token_status_for(
+        std::env::consts::OS,
+        mobile_refusal_retry_after_ms(now_ms()),
+    ))
 }
 
 /// Mints a content-bound PO token, running BotGuard in the
@@ -2257,7 +2380,12 @@ pub async fn po_token_generate(
     // so the coded refusal is what every mobile caller sees,
     // not a validation error it might retry. The renderer's
     // fallback is tokenless playback (see
-    // `mobile_mint_refusal_for`).
+    // `mobile_mint_refusal_for`). The refusal is recorded in
+    // the shared negative cache, so a renderer that keeps
+    // asking per video is suppressed for a bounded window
+    // (and told so via `po_token_status`) instead of
+    // re-asking a mint that can never run; the error text
+    // is the same inside and outside the window.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         let _ = (
@@ -2270,6 +2398,7 @@ pub async fn po_token_generate(
             bgutils_urls,
             proxy_url,
         );
+        record_mobile_refusal(now_ms());
         Err(mobile_mint_refusal().to_string())
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2350,11 +2479,15 @@ pub async fn po_token_discard_attestation(
 ) -> Result<(), String> {
     require_renderer_window(&window)?;
     // Mobile holds no attestation and never built the mint
-    // window, so there is nothing to discard; do not spawn
-    // the worker (or touch the cache) just to say so.
+    // window, so there is no session to discard and the
+    // worker is not spawned (or the cache touched) just to
+    // say so. Discard is still the explicit reset, so it
+    // clears the refusal negative cache: the next attempt
+    // after a proxy/IP change is re-evaluated at once.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         let _ = (app, state);
+        reset_mobile_refusal_cache();
         Ok(())
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2764,35 +2897,90 @@ mod tests {
         // one honest fallback, with no token field at all
         // (nothing fabricated, nothing attested).
         for os in ["android", "ios"] {
-            let status = po_token_status_for(os);
+            let status = po_token_status_for(os, 45_000);
             assert_eq!(status["supported"], false, "{os}");
             assert_eq!(status["platform"], os);
             assert_eq!(status["code"], "po-token/unsupported-platform");
             assert_eq!(status["fallback"], "play-without-po-token");
+            // The negative-cache window rides along, so the
+            // renderer knows when asking again is meaningful
+            // instead of re-asking per video.
+            assert_eq!(status["retryAfterMs"], 45_000, "{os}");
             assert_eq!(status["message"], mobile_mint_refusal_for(os));
             assert!(status.get("token").is_none(), "{os}: {status}");
         }
+        // A bogus window is clamped, never reported as-is.
+        assert_eq!(po_token_status_for("android", -1)["retryAfterMs"], 0);
+        assert_eq!(
+            po_token_status_for("ios", i64::MAX)["retryAfterMs"],
+            MOBILE_REFUSAL_BACKOFF_MAX_MS
+        );
         // Android names the missing incognito mode; iOS the
         // missing second isolated window. Neither offers the
         // main window's user session as the fallback.
-        assert!(po_token_status_for("android")["message"]
+        assert!(po_token_status_for("android", 0)["message"]
             .as_str()
             .expect("message")
             .contains("incognito"));
-        assert!(po_token_status_for("ios")["message"]
+        assert!(po_token_status_for("ios", 0)["message"]
             .as_str()
             .expect("message")
             .contains("isolated mint window"));
-        // Desktop: supported, no code, no fallback, still no
-        // token promised by the status itself.
+        // Desktop: supported, no code, no fallback, no retry
+        // delay, still no token promised by the status itself.
         for os in ["linux", "macos", "windows"] {
-            let status = po_token_status_for(os);
+            let status = po_token_status_for(os, 45_000);
             assert_eq!(status["supported"], true, "{os}");
             assert_eq!(status["platform"], os);
             assert_eq!(status["code"], Value::Null);
             assert_eq!(status["fallback"], Value::Null);
+            assert_eq!(status["retryAfterMs"], Value::Null);
             assert!(status.get("token").is_none(), "{os}: {status}");
         }
+    }
+
+    #[test]
+    fn mobile_refusal_negative_cache_is_bounded() {
+        let mut cache = MobileRefusalCache::new();
+        // Nothing recorded yet: no suppression.
+        assert_eq!(cache.retry_after_ms(1_000), 0);
+        // First refusal arms the base window.
+        assert_eq!(cache.record(1_000), MOBILE_REFUSAL_BACKOFF_BASE_MS);
+        assert_eq!(cache.retry_after_ms(1_000), MOBILE_REFUSAL_BACKOFF_BASE_MS);
+        // Repeat calls inside the window are suppressed: they
+        // return the shrinking remainder, never extend the
+        // window, and never count toward escalation.
+        assert_eq!(cache.record(31_000), 30_000);
+        assert_eq!(cache.record(60_999), 1);
+        assert_eq!(cache.retry_after_ms(61_000), 0);
+        // The next refusal after expiry doubles exactly once,
+        // however many suppressed calls happened inside.
+        assert_eq!(cache.record(61_000), 2 * MOBILE_REFUSAL_BACKOFF_BASE_MS);
+        // Escalation caps at the maximum window and stays
+        // there; the cache always expires, never latches.
+        let mut now = 61_000 + 2 * MOBILE_REFUSAL_BACKOFF_BASE_MS;
+        for _ in 0..20 {
+            let backoff = cache.record(now);
+            assert!(backoff <= MOBILE_REFUSAL_BACKOFF_MAX_MS);
+            now += backoff;
+            assert_eq!(cache.retry_after_ms(now), 0);
+        }
+        assert_eq!(cache.record(now), MOBILE_REFUSAL_BACKOFF_MAX_MS);
+        // A clock that moved backwards cannot stretch the
+        // suppression past one maximum window, and recording
+        // then does not move the expiry.
+        let blocked_until = cache.blocked_until_ms;
+        assert_eq!(
+            cache.record(now - 10 * MOBILE_REFUSAL_BACKOFF_MAX_MS),
+            MOBILE_REFUSAL_BACKOFF_MAX_MS
+        );
+        assert_eq!(cache.blocked_until_ms, blocked_until);
+        // Discard's reset clears both the window and the
+        // escalation, so the next attempt re-evaluates at the
+        // base window.
+        cache.reset();
+        assert_eq!(cache.retry_after_ms(now), 0);
+        assert_eq!(cache.record(now), MOBILE_REFUSAL_BACKOFF_BASE_MS);
     }
 
     #[test]

@@ -58,10 +58,13 @@
   // label. Decode numeric entities, the separator entities,
   // percent-encoded ASCII, and backslash escapes, a few
   // rounds deep so a double encoding (%2574oken) unfolds too,
-  // as the recorder's claim scan already does.
+  // as the recorder's claim scan already does. A homoglyph
+  // label, a label split by separators (t-o-k-e-n), and a
+  // label glued to its value by punctuation (token/<value>)
+  // redact like the plain label.
   const decodeEscapes = value => {
     let out = value
-    for (let round = 0; round < 3; round++) {
+    for (let round = 0; round < 8; round++) {
       const next = out
         .replace(/&#(?:x([0-9a-f]+)|(\d+));?/gi, (match, hex, dec) => {
           const code = parseInt(hex ?? dec, hex ? 16 : 10)
@@ -69,17 +72,30 @@
             !(code >= 0xd800 && code <= 0xdfff)
             ? String.fromCodePoint(code) : match
         })
-        .replace(/&(?:equals|colon|tab|newline);?/gi, match =>
-          ({ equals: '=', colon: ':', tab: '\t', newline: '\n' })[
+        .replace(/&(?:equals|colon|tab|newline|sol|bsol|period|comma|semi|quest|num|percnt|commat|hyphen|lowbar|plus|ast|vert|excl|dollar|lpar|rpar|lsqb|rsqb|lcub|rcub|grave|apos|quot|amp|lt|gt|nbsp|shy|zwnj|zwj|lrm|rlm);?/gi, match =>
+          ({ equals: '=', colon: ':', tab: '\t', newline: '\n', sol: '/', bsol: '\\', period: '.', comma: ',', semi: ';', quest: '?', num: '#', percnt: '%', commat: '@', hyphen: '-', lowbar: '_', plus: '+', ast: '*', vert: '|', excl: '!', dollar: '$', lpar: '(', rpar: ')', lsqb: '[', rsqb: ']', lcub: '{', rcub: '}', grave: '`', apos: "'", quot: '"', amp: '&', lt: '<', gt: '>', nbsp: ' ', shy: '', zwnj: '', zwj: '', lrm: '', rlm: '' })[
             match.replace(/[&;]/g, '').toLowerCase()])
+        .replace(/(?:%[0-9a-f]{2})+/gi, (match) => {
+          // A percent-encoded UTF-8 spelling (%EF%BD%94oken,
+          // %D1%82oken) is the label it decodes to; a run that
+          // is not valid UTF-8, or decodes to controls, is left
+          // for the ASCII step below.
+          try {
+            const decoded = decodeURIComponent(match)
+            return /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(decoded)
+              ? match : decoded
+          } catch { return match }
+        })
         .replace(/%([0-9a-f]{2})/gi, (match, hex) => {
           const code = parseInt(hex, 16)
           return code >= 0x20 && code < 0x7f
             ? String.fromCharCode(code) : match
         })
-        .replace(/\\u\{([0-9a-f]+)\}|\\u([0-9a-f]{4})|\\x([0-9a-f]{2})/gi,
-          (match, braced, plain, hex) => {
-            const code = parseInt(braced ?? plain ?? hex, 16)
+        .replace(/\\u\{([0-9a-f]+)\}|\\U([0-9a-f]{8})|\\u([0-9a-f]{4})|\\x([0-9a-f]{2})|\\([0-7]{3})/gi,
+          (match, braced, capital, plain, hex, octal) => {
+            const code = parseInt(
+              braced ?? capital ?? plain ?? hex ?? octal,
+              octal ? 8 : 16)
             return code <= 0x10ffff &&
               !(code >= 0xd800 && code <= 0xdfff)
               ? String.fromCodePoint(code) : match
@@ -89,7 +105,57 @@
     }
     return out
   }
-  const redact = value => value == null ? null : decodeEscapes(
+  // A Cyrillic or Greek lookalike inside a label or claim
+  // (t\u043eken, f\u0430iled) names the same word as its Latin
+  // spelling; NFKD does not fold these, so fold them here.
+  const LOOKALIKES = { 'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'у': 'y', 'х': 'x', 'і': 'i', 'ј': 'j', 'ѕ': 's', 'һ': 'h', 'к': 'k', 'м': 'm', 'н': 'h', 'т': 't', 'в': 'b', 'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I', 'Ј': 'J', 'Ѕ': 'S', 'Һ': 'H', 'α': 'a', 'ε': 'e', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'μ': 'u', 'ω': 'w', 'ϲ': 'c', 'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z', 'օ': 'o' }
+  const foldLookalikes = (value) =>
+    value.replace(/[аеорсухіјѕһкмнтвАВЕКМНОРСТХІЈЅҺαεορτυχικνμωϲΑΒΕΗΙΚΜΝΟΡΤΧΖօ]/g, (ch) => LOOKALIKES[ch])
+  const LABEL_WORDS = new Set(('token secret password passphrase passcode passwd ' +
+    'apikey clientid clientsecret streamkey privatekey secretkey accesstoken ' +
+    'refreshtoken authtoken idtoken devicecode verificationcode recoveryphrase ' +
+    'seedphrase code key auth pass pin salt seed mnemonic webhook dsn hash hmac ' +
+    'passkey cookie session credential nonce bearer jwt oauth csrf xsrf ' +
+    'signature otp totp mfa authorization twofactor entropy encryption ' +
+    'decryption').split(' '))
+  // A label split by separators (t-o-k-e-n, tok.en, t o k e n)
+  // names the same credential as its joined form; collapse only
+  // separator-joined words that join to a known label, so
+  // sign-in and channel-points keep their spelling.
+  const collapseLabels = (value) => value
+    .replace(/\b[a-z0-9]+(?:[-_.+][a-z0-9]+)+\b/gi, (match) => {
+      const segments = match.toLowerCase().split(/[-_.+]/)
+      const joined = segments.join('')
+      if (LABEL_WORDS.has(joined)) return joined
+      // A segment that is already the label (token-planted,
+      // secret.example) is label and value, not a split label:
+      // leave it for the separator patterns, which redact the
+      // value instead of joining it onto the label.
+      if (segments.some((segment) => LABEL_WORDS.has(segment))) {
+        return match
+      }
+      const prefix = ['token', 'secret', 'password', 'passphrase',
+        'apikey', 'streamkey', 'privatekey', 'clientsecret',
+        'clientid'].find((label) => joined.startsWith(label) &&
+          joined.length > label.length)
+      if (prefix) {
+        const rest = joined.slice(prefix.length)
+        // tok-en-value joins to a label field; tok-en-planted
+        // joins to a label and its value, written back with the
+        // separator the value patterns redact on.
+        return /^(?:value|field|key|id|code|name|data|text|string|hash|digest|material|bytes|content|info|detail|entry|item|record)$/.test(rest)
+          ? joined : `${prefix}=${rest}`
+      }
+      return /(?:token|secret|password|passphrase|apikey|streamkey|privatekey|clientsecret)$/.test(joined) &&
+        /^[a-z]{1,12}(?:token|secret|password|passphrase|apikey|streamkey|privatekey|clientsecret)$/.test(joined)
+        ? joined : match
+    })
+    .replace(/\b(?:[a-z]\s){2,}[a-z]\b/gi, (match) => {
+      const joined = match.replace(/\s/g, '').toLowerCase()
+      return LABEL_WORDS.has(joined) ? joined : match
+    })
+  const redact = value => value == null ? null
+    : collapseLabels(foldLookalikes(decodeEscapes(
     value.slice(0, 2000)
       // Fullwidth and accented spellings name the same label
       // or scheme as their plain forms (a fullwidth token
@@ -106,9 +172,10 @@
     .normalize('NFKD')
     .replace(/[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '')
     .replace(/\p{Mn}/gu, '')
-    .normalize('NFC')
-    .replace(/\b(Bearer|Basic)(?:\s*:\s*|\s+)[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
-    .replace(/oauth:[A-Za-z0-9._~+/=-]+/gi, 'oauth:[redacted]')
+    .normalize('NFC')))
+    .replace(/\b(Bearer|Basic)(?:\s*[:\-/._|]\s*|\s+)[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
+    .replace(/oauth(?:[:\-/._|]|\s+)[A-Za-z0-9._~+/=-]+/gi,
+      'oauth:[redacted]')
     // The shapes the shell redactor in desktop-session.sh
     // already strips: a bare JWT, URL userinfo, an auth
     // scheme other than Bearer/Basic (the
@@ -138,11 +205,11 @@
       '$1[redacted]')
     .replace(/\b(cookie["'\s]*[:=]["'\s]*)[^\n\r]*/gi,
       '$1[redacted]')
-    .replace(/([?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|password|session|secret)=)[^&\s"]+/gi,
+    .replace(/([?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|client_id|password|session|secret|hmac|salt|passkey|seed|mnemonic|webhook|dsn|hash|pin|csrf|xsrf|nonce|jwt|bearer|oauth|credential|two_factor|2fa|entropy|encryption|decryption)=)[^&\s"]+/gi,
       '$1[redacted]')
     // A percent-encoded separator hides the same label:
     // token%3D<value> in a heading is that token kept.
-    .replace(/\b(token|secret|api[-_. ]?key|client[-_. ]?id|password|session|auth|code|key)(%3d|%3a)([^\s&%"']+)/gi,
+    .replace(/\b(token|secret|api[-_. ]?key|client[-_. ]?id|password|session|auth|code|key|hmac|salt|passkey|seed|mnemonic|webhook|dsn|hash|pin|otp|csrf|nonce|jwt|bearer|oauth|credential|entropy)(%3d|%3a)([^\s&%"']+)/gi,
       '$1$2[redacted]')
     // An unquoted passphrase or recovery phrase is spaces
     // and all: eating only its first word leaves the rest.
@@ -159,16 +226,16 @@
     // Bare labels too: a device code reported as plain
     // "code:", "key:", "auth:", or "pass:" is still a
     // credential. Word-edged, so author/keyboard survive.
-    .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn|hash)(["']?\s*(?:[:=]\s*|(?:is|was)\s+|(?:->|=>)\s*|[-|/]\s+))(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
+    .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn|hash|salt|hmac|passkey|encryption|decryption)(["']?\s*(?:(?:[:=\-/._|#@+(\[{<>\u2236\u02d0\ua789]\s*|[,;](?!\s))|(?:is|was)\s+|(?:->|=>)\s*))(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
       '$1$2$3[redacted]$3')
-    .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn|hash)(["':=\s]+(?:(?:is|was)["':=\s]+|(?:->|=>)\s*|[-|/]\s+)?)[^\s"',}]+/gi,
+    .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn|hash|salt|hmac|passkey|encryption|decryption)((?:["':=\s\-/._|#@+(\[{<>\u2236\u02d0\ua789]+|[,;](?!\s))(?:(?:is|was)["':=\s]+|(?:->|=>)\s*)?)(?!\[?redacted\])[^\s"',}]+/gi,
       '$1$2[redacted]')
     // A quoted secret value can contain spaces, and an
     // unterminated quote (or one past the kept-text cap)
     // must not leave its later words behind.
-    .replace(/\b([\w-]*(?:api[-_. ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook|dsn|client[-_. ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_. ]?key|private[-_. ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+|(?:->|=>)\s*|[-|/]\s+))(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
+    .replace(/\b([\w-]*(?:api[-_. ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook|dsn|client[-_. ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_. ]?key|private[-_. ]?key|hmac|passkey|two[-_ ]?factor|2fa|entropy|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[A-Za-z0-9]*)(["']?\s*(?:(?:[:=\-/._|#@+(\[{<>\u2236\u02d0\ua789]\s*|[,;](?!\s))|(?:is|was)\s+|(?:->|=>)\s*))(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
       '$1$2$3[redacted]$3')
-    .replace(/\b([\w-]*(?:api[-_. ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook|dsn|client[-_. ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_. ]?key|private[-_. ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["':=\s]+(?:(?:is|was)["':=\s]+|(?:->|=>)\s*|[-|/]\s+)?)[^\s"',}]+/gi,
+    .replace(/\b([\w-]*(?:api[-_. ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook|dsn|client[-_. ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_. ]?key|private[-_. ]?key|hmac|passkey|two[-_ ]?factor|2fa|entropy|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[A-Za-z0-9]*)((?:["':=\s\-/._|#@+(\[{<>\u2236\u02d0\ua789]+|[,;](?!\s))(?:(?:is|was)["':=\s]+|(?:->|=>)\s*)?)(?!\[?redacted\])[^\s"',}]+/gi,
       '$1$2[redacted]').slice(0, 500)
   // Stored errors cap at 100; the count never does, so the
   // skeleton's errorCount is the session's real total.

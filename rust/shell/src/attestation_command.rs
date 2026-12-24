@@ -36,7 +36,13 @@
 //! refuses up front with the same coded
 //! `po-token/unsupported-platform` error, before any network
 //! request, and the renderer stays silent about it because the
-//! watch page already shows the tokenless fallback.
+//! watch page already shows the tokenless fallback. The
+//! refusal is recorded in `po_token`'s shared mobile
+//! negative cache (bounded backoff, `retryAfterMs` in
+//! `po_token_status`, cleared by discard), so alternating
+//! generate and attestation cannot re-ask a mint that can
+//! never run on every video; the error text is unchanged
+//! inside and outside the suppression window.
 //!
 //! Validation and output shaping are pure and unit-tested below
 //! without registration: `rustc --edition 2021 --test --cfg
@@ -282,7 +288,10 @@ pub async fn attestation_produce(
     // watch-page request is spent on attestation nothing can
     // consume. The renderer maps the code to silence; the
     // tokenless fallback notice is already on the watch page.
+    // Recorded in the shared negative cache (see module
+    // docs); the refusal itself is identical either way.
     if !mint_supported(std::env::consts::OS) {
+        crate::po_token::record_mobile_refusal(crate::po_token::now_ms());
         return Err(crate::po_token::mobile_mint_refusal_for(std::env::consts::OS).to_string());
     }
     let (video_id, locale) = validate_inputs(&video_id, locale.as_deref())?;

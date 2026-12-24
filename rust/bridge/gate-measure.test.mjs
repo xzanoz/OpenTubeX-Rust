@@ -1038,3 +1038,62 @@ test('Refresh header navigates the phone like a meta refresh', async () => {
   assert.ok(!JSON.stringify(report).includes('elsewhere.example'))
   assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
 })
+
+test('speculative loads are counted: prefetch, prerender, rules, Link', async () => {
+  // A phone fetches prefetch/prerender targets, speculation-rule
+  // documents, and Link-header preloads in the background; none
+  // named a load attribute the scans counted, so that weight (or
+  // a whole cross-origin bundle) vanished under the clean
+  // verdict. Inert copies and broken JSON load nothing.
+  const page = 'http://127.0.0.1:9/app/'
+  assert.deepEqual(assetUrls(
+    '<link rel="prefetch" href="heavy.js">', page),
+    ['http://127.0.0.1:9/app/heavy.js'])
+  assert.equal(externalAssetCount(
+    '<link rel="prerender" href="https://cdn.example/heavy">',
+    page), 1)
+  const rules = '<script type="speculationrules">' +
+    '{"prerender":[{"urls":["https://cdn.example/heavy"]}],' +
+    '"prefetch":[{"urls":["chunk.js"]}]}</script>'
+  assert.deepEqual(assetUrls(rules, page),
+    ['http://127.0.0.1:9/app/chunk.js'])
+  assert.equal(externalAssetCount(rules, page), 1)
+  assert.equal(externalAssetCount(
+    '<template>' + rules + '</template>', page), 0)
+  assert.deepEqual(assetUrls(
+    '<script type="speculationrules">not json</script>', page), [])
+  const base = {
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 5, head: 'abcdef0' }
+  const shell = link => async url => url.endsWith('.wasm')
+    ? new Response('\0asm' + 'x'.repeat(70000),
+        { headers: { 'content-type': 'application/wasm' } })
+    : url.includes('chunk.js')
+      ? new Response('zzzz')
+      : url.includes('app.js')
+        ? new Response(url.includes('/old/') ? 'y' : 'x')
+        : new Response('<script src="app.js"></script>' +
+            "<script>init('./app_bg.wasm')</script>",
+            { headers: { 'content-type': 'text/html',
+              ...(url.includes('/new/') && link ? { link } : {}) } })
+  // Cross-origin Link preload: flagged external, warned verdict,
+  // and its signed query never rides into the report.
+  const external = await compareLoads({ ...base,
+    fetchImpl: shell('<https://cdn.example/bundle.js?token=sekret>; ' +
+      'rel=preload; as=script') })
+  assert.equal(external.passed, false)
+  assert.equal(external.new.runs[0].externalAssetCount, 1)
+  assert.match(external.externalWarning, /cross-origin assets/)
+  assert.ok(!JSON.stringify(external).includes('sekret'))
+  assert.equal(external.verdict,
+    'measured-with-warnings-manual-pending')
+  // Same-origin Link prefetch is measured like the same <link>
+  // tag; a canonical Link loads nothing and stays uncounted.
+  const counted = await compareLoads({ ...base,
+    fetchImpl: shell('<chunk.js>; rel=prefetch, ' +
+      '<https://cdn.example/app/>; rel="canonical"') })
+  assert.equal(counted.passed, false)
+  assert.equal(counted.new.runs[0].externalAssetCount, 0)
+  assert.equal(counted.new.runs[0].assetCount, 3)
+  assert.equal(counted.verdict, 'measured-manual-pending')
+})

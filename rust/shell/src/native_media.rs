@@ -23,7 +23,10 @@
 //! addresses refused, connects pinned to the validated addresses,
 //! and googlevideo playback hops carry the youtube.com referrer
 //! the Electron shell's cast relay sends).
-//! There is no audio mux here, and a device that
+//! There is no audio muxer here yet: `plan_cast_mux` decides
+//! when one stream is enough, when split video/audio streams
+//! would need muxing, and when to refuse, so a video-only stream
+//! is never cast silent and called success. A device that
 //! was not discovered is an error, never a pretend success.
 //! Chromecast and FCast discovery, the FCast socket, the CASTv2
 //! codec, and the rustls Chromecast transport live at the end of
@@ -573,6 +576,463 @@ fn http_request_deadline(
         out.extend_from_slice(&buffer[..read]);
     }
     Ok((response.status, out))
+}
+
+/// One candidate cast stream: its URL and MIME type, with the
+/// `codecs=` parameter when the source declares one (adaptive
+/// formats do: `video/mp4; codecs="avc1.640028"` is video-only,
+/// `audio/webm; codecs="opus"` is audio-only, and a progressive
+/// stream names both a video and an audio codec).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CastStream<'a> {
+    pub url: &'a str,
+    pub mime_type: &'a str,
+}
+
+/// What a cast receiver should be handed for a set of streams.
+/// `Mux` is an instruction to a muxer, not a muxed stream: this
+/// file has no muxer yet, so callers pass `mux_available: false`
+/// until one exists and get an honest `Reject` for split streams
+/// instead of a silent video-only cast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastMuxPlan<'a> {
+    /// One stream already carries everything (progressive,
+    /// manifest, or audio-only); serve it as-is.
+    Single {
+        url: &'a str,
+        content_type: &'static str,
+    },
+    /// A video-only and an audio-only stream that a stream-copy
+    /// mux can join into `content_type` without transcoding.
+    Mux {
+        video_url: &'a str,
+        audio_url: &'a str,
+        content_type: &'static str,
+    },
+    /// Refused, with the reason; never cast a partial stream and
+    /// call it success.
+    Reject(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CastContainer {
+    Mp4,
+    WebM,
+    Manifest(&'static str),
+}
+
+/// A stream reduced to what the mux decision needs. Codec families
+/// are the part before the first dot (`avc1`, `mp4a`, `opus`).
+struct ClassifiedStream<'a> {
+    container: CastContainer,
+    /// The bare container MIME type, for the receiver.
+    content_type: &'static str,
+    /// `None` when no `codecs=` parameter declares the tracks.
+    video_codec: Option<&'a str>,
+    audio_codec: Option<&'a str>,
+    declared: bool,
+}
+
+const VIDEO_CODECS: [&str; 9] = [
+    "avc1", "avc3", "hev1", "hvc1", "vp08", "vp09", "vp9", "av01", "mp4v",
+];
+const AUDIO_CODECS: [&str; 7] = ["mp4a", "opus", "vorbis", "ac-3", "ec-3", "flac", "alac"];
+
+fn classify_cast_stream<'a>(stream: CastStream<'a>) -> Result<ClassifiedStream<'a>, &'static str> {
+    let mut parts = stream.mime_type.split(';');
+    let base = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    let (container, content_type) = match base.as_str() {
+        "video/mp4" => (CastContainer::Mp4, "video/mp4"),
+        "audio/mp4" => (CastContainer::Mp4, "audio/mp4"),
+        "video/webm" => (CastContainer::WebM, "video/webm"),
+        "audio/webm" => (CastContainer::WebM, "audio/webm"),
+        "application/dash+xml" => (
+            CastContainer::Manifest("application/dash+xml"),
+            "application/dash+xml",
+        ),
+        "application/x-mpegurl" => (
+            CastContainer::Manifest("application/x-mpegurl"),
+            "application/x-mpegurl",
+        ),
+        "application/vnd.apple.mpegurl" => (
+            CastContainer::Manifest("application/vnd.apple.mpegurl"),
+            "application/vnd.apple.mpegurl",
+        ),
+        _ => return Err("unsupported cast stream type"),
+    };
+    let mut video_codec = None;
+    let mut audio_codec = None;
+    let mut declared = false;
+    for part in parts {
+        let Some((name, value)) = part.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("codecs") {
+            continue;
+        }
+        for codec in value.trim().trim_matches('"').split(',') {
+            let family = codec.trim().split('.').next().unwrap_or("");
+            if family.is_empty() {
+                continue;
+            }
+            declared = true;
+            if VIDEO_CODECS.contains(&family) {
+                video_codec = Some(family);
+            } else if AUDIO_CODECS.contains(&family) {
+                audio_codec = Some(family);
+            } else {
+                // A codec we cannot name is a codec we cannot
+                // promise the receiver or a stream-copy mux.
+                return Err("unsupported cast stream codec");
+            }
+        }
+    }
+    Ok(ClassifiedStream {
+        container,
+        content_type,
+        video_codec,
+        audio_codec,
+        declared,
+    })
+}
+
+/// Whether a stream-copy mux can join these codecs into the
+/// container a receiver accepts, without transcoding. Cross-
+/// container pairs (MP4 video with Opus, WebM video with AAC)
+/// need a transcode this shell does not do, so they are refused.
+fn mux_compatible(container: CastContainer, video: &str, audio: &str) -> bool {
+    match container {
+        CastContainer::Mp4 => {
+            matches!(video, "avc1" | "avc3" | "hev1" | "hvc1" | "av01")
+                && matches!(audio, "mp4a" | "ac-3" | "ec-3")
+        }
+        CastContainer::WebM => {
+            matches!(video, "vp08" | "vp09" | "vp9" | "av01") && matches!(audio, "opus" | "vorbis")
+        }
+        CastContainer::Manifest(_) => false,
+    }
+}
+
+/// Decides how `primary` (a progressive stream, a manifest, a
+/// video-only stream, or an audio-only stream) and an optional
+/// separate `audio` stream reach a cast receiver, which takes
+/// exactly one URL. Pure: no I/O, and URLs get the same
+/// validation as every other media URL in this file.
+///
+/// A bare `video/mp4` with no `codecs=` is treated as progressive
+/// when it stands alone (that is what the shell has always cast),
+/// but paired with a separate audio stream it is ambiguous (it
+/// may already carry audio), so the pair is refused until the
+/// caller declares the codecs.
+pub fn plan_cast_mux<'a>(
+    primary: Option<CastStream<'a>>,
+    audio: Option<CastStream<'a>>,
+    mux_available: bool,
+) -> CastMuxPlan<'a> {
+    let (primary, audio) = match (primary, audio) {
+        (None, None) => return CastMuxPlan::Reject("no cast stream"),
+        (None, Some(audio)) => (audio, None),
+        (Some(primary), audio) => (primary, audio),
+    };
+    if parse_http_url(primary.url).is_err()
+        || audio.is_some_and(|audio| parse_http_url(audio.url).is_err())
+    {
+        return CastMuxPlan::Reject("invalid cast stream URL");
+    }
+    if audio.is_some_and(|audio| audio.url == primary.url) {
+        return CastMuxPlan::Reject("video and audio streams are the same URL");
+    }
+    let primary_kind = match classify_cast_stream(primary) {
+        Ok(kind) => kind,
+        Err(reason) => return CastMuxPlan::Reject(reason),
+    };
+    if let CastContainer::Manifest(content_type) = primary_kind.container {
+        return if audio.is_some() {
+            CastMuxPlan::Reject("a cast manifest already carries its audio")
+        } else {
+            CastMuxPlan::Single {
+                url: primary.url,
+                content_type,
+            }
+        };
+    }
+    let Some(audio) = audio else {
+        // One stream: progressive and audio-only casts are fine,
+        // a declared video-only stream would cast silent.
+        if primary_kind.declared
+            && primary_kind.video_codec.is_some()
+            && primary_kind.audio_codec.is_none()
+        {
+            return CastMuxPlan::Reject("video-only stream needs a separate audio stream to mux");
+        }
+        // The declared tracks win over a mismatched container
+        // label (`video/mp4` carrying only an audio codec).
+        let content_type = if primary_kind.declared && primary_kind.video_codec.is_none() {
+            match primary_kind.container {
+                CastContainer::Mp4 => "audio/mp4",
+                CastContainer::WebM => "audio/webm",
+                CastContainer::Manifest(_) => primary_kind.content_type,
+            }
+        } else {
+            primary_kind.content_type
+        };
+        return CastMuxPlan::Single {
+            url: primary.url,
+            content_type,
+        };
+    };
+    let audio_kind = match classify_cast_stream(audio) {
+        Ok(kind) => kind,
+        Err(reason) => return CastMuxPlan::Reject(reason),
+    };
+    if matches!(audio_kind.container, CastContainer::Manifest(_))
+        || audio_kind.video_codec.is_some()
+        || (audio_kind.declared && audio_kind.audio_codec.is_none())
+        || (!audio_kind.declared && !audio_kind.content_type.starts_with("audio/"))
+    {
+        return CastMuxPlan::Reject("separate cast stream is not audio-only");
+    }
+    if primary_kind.video_codec.is_none()
+        && (primary_kind.declared || primary_kind.content_type.starts_with("audio/"))
+    {
+        return CastMuxPlan::Reject("cast streams carry no video");
+    }
+    if !primary_kind.declared {
+        return CastMuxPlan::Reject(
+            "video stream does not declare its codecs, so muxing is ambiguous",
+        );
+    }
+    if primary_kind.audio_codec.is_some() {
+        return CastMuxPlan::Reject("video stream already contains audio");
+    }
+    // Both tracks are declared and split; only a compatible
+    // stream-copy pair may proceed, and only with a real muxer.
+    let (Some(video_codec), Some(audio_codec)) = (primary_kind.video_codec, audio_kind.audio_codec)
+    else {
+        // Undeclared audio (`audio/mp4` with no codecs) names no
+        // codec to check against the container.
+        return CastMuxPlan::Reject("audio stream does not declare its codec");
+    };
+    if primary_kind.container != audio_kind.container
+        || !mux_compatible(primary_kind.container, video_codec, audio_codec)
+    {
+        return CastMuxPlan::Reject("video and audio codecs cannot be muxed without transcoding");
+    }
+    if !mux_available {
+        return CastMuxPlan::Reject(
+            "separate video and audio streams need muxing, which is not available yet",
+        );
+    }
+    CastMuxPlan::Mux {
+        video_url: primary.url,
+        audio_url: audio.url,
+        content_type: primary_kind.content_type,
+    }
+}
+
+#[cfg(test)]
+mod cast_mux_tests {
+    use super::*;
+
+    fn stream<'a>(url: &'a str, mime_type: &'a str) -> CastStream<'a> {
+        CastStream { url, mime_type }
+    }
+
+    #[test]
+    fn single_streams_that_carry_everything_cast_as_is() {
+        // Progressive with both codecs declared.
+        assert_eq!(
+            plan_cast_mux(
+                Some(stream(
+                    "https://example.com/v.mp4",
+                    "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\""
+                )),
+                None,
+                false
+            ),
+            CastMuxPlan::Single {
+                url: "https://example.com/v.mp4",
+                content_type: "video/mp4"
+            }
+        );
+        // Bare video/mp4, as the shell has always cast it.
+        assert!(matches!(
+            plan_cast_mux(
+                Some(stream("https://example.com/v.mp4", "video/mp4")),
+                None,
+                false
+            ),
+            CastMuxPlan::Single { .. }
+        ));
+        // Manifests carry their own audio; audio-only is a cast.
+        assert_eq!(
+            plan_cast_mux(
+                Some(stream("https://example.com/m.mpd", "application/dash+xml")),
+                None,
+                false
+            ),
+            CastMuxPlan::Single {
+                url: "https://example.com/m.mpd",
+                content_type: "application/dash+xml"
+            }
+        );
+        assert!(matches!(
+            plan_cast_mux(
+                None,
+                Some(stream(
+                    "https://example.com/a.m4a",
+                    "audio/mp4; codecs=\"mp4a.40.2\""
+                )),
+                false
+            ),
+            CastMuxPlan::Single {
+                content_type: "audio/mp4",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn split_streams_mux_only_when_compatible_and_a_muxer_exists() {
+        let video = stream(
+            "https://example.com/v.mp4",
+            "video/mp4; codecs=\"avc1.640028\"",
+        );
+        let audio = stream(
+            "https://example.com/a.m4a",
+            "audio/mp4; codecs=\"mp4a.40.2\"",
+        );
+        assert_eq!(
+            plan_cast_mux(Some(video), Some(audio), true),
+            CastMuxPlan::Mux {
+                video_url: "https://example.com/v.mp4",
+                audio_url: "https://example.com/a.m4a",
+                content_type: "video/mp4"
+            }
+        );
+        // No muxer yet: refuse instead of casting silent video.
+        assert_eq!(
+            plan_cast_mux(Some(video), Some(audio), false),
+            CastMuxPlan::Reject(
+                "separate video and audio streams need muxing, which is not available yet"
+            )
+        );
+        // WebM pair: VP9 + Opus stream-copies into WebM.
+        assert!(matches!(
+            plan_cast_mux(
+                Some(stream(
+                    "https://example.com/v.webm",
+                    "video/webm; codecs=\"vp09.00.10.08\""
+                )),
+                Some(stream(
+                    "https://example.com/a.webm",
+                    "audio/webm; codecs=\"opus\""
+                )),
+                true
+            ),
+            CastMuxPlan::Mux {
+                content_type: "video/webm",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn partial_or_mismatched_streams_are_refused_honestly() {
+        let video_only = stream(
+            "https://example.com/v.mp4",
+            "video/mp4; codecs=\"avc1.640028\"",
+        );
+        // Video-only alone would cast silent.
+        assert_eq!(
+            plan_cast_mux(Some(video_only), None, true),
+            CastMuxPlan::Reject("video-only stream needs a separate audio stream to mux")
+        );
+        // MP4 video + Opus needs a transcode, not a mux.
+        assert_eq!(
+            plan_cast_mux(
+                Some(video_only),
+                Some(stream(
+                    "https://example.com/a.webm",
+                    "audio/webm; codecs=\"opus\""
+                )),
+                true
+            ),
+            CastMuxPlan::Reject("video and audio codecs cannot be muxed without transcoding")
+        );
+        // Progressive plus separate audio: already has audio.
+        assert_eq!(
+            plan_cast_mux(
+                Some(stream(
+                    "https://example.com/v.mp4",
+                    "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\""
+                )),
+                Some(stream(
+                    "https://example.com/a.m4a",
+                    "audio/mp4; codecs=\"mp4a.40.2\""
+                )),
+                true
+            ),
+            CastMuxPlan::Reject("video stream already contains audio")
+        );
+        // Bare video/mp4 plus audio: tracks undeclared, ambiguous.
+        assert!(matches!(
+            plan_cast_mux(
+                Some(stream("https://example.com/v.mp4", "video/mp4")),
+                Some(stream(
+                    "https://example.com/a.m4a",
+                    "audio/mp4; codecs=\"mp4a.40.2\""
+                )),
+                true
+            ),
+            CastMuxPlan::Reject(_)
+        ));
+        // Manifest plus audio, two audios, same URL, nothing,
+        // bad URL, unknown type and codec.
+        for plan in [
+            plan_cast_mux(
+                Some(stream(
+                    "https://example.com/m.m3u8",
+                    "application/x-mpegurl",
+                )),
+                Some(stream("https://example.com/a.m4a", "audio/mp4")),
+                true,
+            ),
+            plan_cast_mux(
+                Some(stream(
+                    "https://example.com/a.m4a",
+                    "audio/mp4; codecs=\"mp4a.40.2\"",
+                )),
+                Some(stream(
+                    "https://example.com/b.m4a",
+                    "audio/mp4; codecs=\"mp4a.40.2\"",
+                )),
+                true,
+            ),
+            plan_cast_mux(Some(video_only), Some(video_only), true),
+            plan_cast_mux(None, None, true),
+            plan_cast_mux(
+                Some(stream("ftp://example.com/v.mp4", "video/mp4")),
+                None,
+                true,
+            ),
+            plan_cast_mux(
+                Some(stream("https://example.com/v.mkv", "video/x-matroska")),
+                None,
+                true,
+            ),
+            plan_cast_mux(
+                Some(stream(
+                    "https://example.com/v.mp4",
+                    "video/mp4; codecs=\"xxxx.1\"",
+                )),
+                None,
+                true,
+            ),
+        ] {
+            assert!(matches!(plan, CastMuxPlan::Reject(_)), "{plan:?}");
+        }
+    }
 }
 
 type ProxyClients = Arc<Mutex<Vec<(TcpStream, Arc<AtomicBool>)>>>;

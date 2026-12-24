@@ -1523,3 +1523,101 @@ test('encoded labels scrub; encoded claims and failed clicks veto', () => {
     { kind: 'follow', disabled: false }
   ]), true)
 })
+
+test('homoglyph, separator-split, and glued labels never echo a secret', () => {
+  // A Cyrillic lookalike, a separator-split label, a missing
+  // label (hmac, salt, passkey, 2fa), and a label glued to its
+  // value by punctuation name the same credential as the plain
+  // token label, as a secret key and in a neutral field alike.
+  for (const extra of [
+    { 't\u043eken': 'planted-secret-9' },
+    { 't-o-k-e-n': 'planted-secret-9' },
+    { 't o k e n': 'planted-secret-9' },
+    { hmac: 'planted-secret-9' },
+    { salt: 'planted-secret-9' },
+    { passkey: 'planted-secret-9' },
+    { decryption: 'planted-secret-9' },
+    { note: 't\u043eken=planted-secret-9' },
+    { note: 'tok-en=planted-secret-9' },
+    { note: 't o k e n: planted-secret-9' },
+    { note: 'hmac=planted-secret-9' },
+    { note: 'salt: planted-secret-9' },
+    { note: '2fa=planted-secret-9' },
+    { note: 'token/planted-secret-9' },
+    { note: 'token-planted-secret-9' },
+    { note: 'token.planted-secret-9' },
+    { note: 'token_planted-secret-9' },
+    { note: 'token ( planted-secret-9 )' },
+    { note: 'token . planted-secret-9' },
+    { note: 'token&sol;planted-secret-9' },
+    { note: '%25252574oken=planted-secret-9' },
+    { note: '%EF%BD%94oken=planted-secret-9' },
+    { note: '\\164oken=planted-secret-9' },
+    { note: 'client+id=planted-secret-9' },
+    { note: 'token planted-secret-9' }
+  ]) {
+    const snapshot = complete({ live: true, ...extra })
+    snapshot.chat.messages = [{ id: 'planted-secret-9' }]
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual([report.passed, report.sections.chat.ids],
+      [false, []], JSON.stringify(extra))
+    assert.ok(!JSON.stringify(report).includes('planted-secret-9'),
+      JSON.stringify(extra))
+  }
+  // Word-edged neighbours of those labels are not credentials.
+  assert.equal(recordTwitchAccountEvidence(complete({
+    live: true,
+    note: 'author=keepme keyboard=keepme hashtag: keepme ' +
+      'saltwater=keepme codebase=keepme sign-in channel-points'
+  })).passed, true)
+})
+
+test('enabled false and short failure spellings veto the pass', () => {
+  for (const extra of [
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      enabled: false } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'fail' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'false' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'exception' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'f\u0430iled' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: 'f\u0430lse' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: 'nope' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: 'false!' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      httpStatus: 'HTTP403' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      httpStatus: '403Forbidden' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ready: false, connected: false } }
+  ]) {
+    assert.equal(
+      recordTwitchAccountEvidence(complete({ live: true, ...extra }))
+        .passed,
+      false, JSON.stringify(extra))
+  }
+  // A click named not-enabled is not the enabled click the
+  // skeleton claims from.
+  const wrap = (clicks) => recordTwitchAccountEvidence({
+    passed: false,
+    verdict: 'manual-pending',
+    recorderSnapshot: complete({ live: true }),
+    clicks
+  }).passed
+  assert.equal(wrap([
+    { kind: 'chat-send', enabled: false },
+    { kind: 'redeem', enabled: false },
+    { kind: 'follow', enabled: false }
+  ]), false)
+  assert.equal(wrap([
+    { kind: 'chat-send', enabled: true },
+    { kind: 'redeem', enabled: true },
+    { kind: 'follow', enabled: true }
+  ]), true)
+})

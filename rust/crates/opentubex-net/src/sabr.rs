@@ -312,13 +312,26 @@ impl FormatId {
         out
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    /// The decoded format plus which subfields were present
+    /// (bit per field number), so a repeated `FormatId` message
+    /// field merges subfield by subfield as a generated protobuf
+    /// parser merges it, instead of the last occurrence replacing
+    /// the whole identity: an `xtags` in the first occurrence
+    /// must not drop out when the second names only the itag.
+    fn decode(bytes: &[u8]) -> Option<(Self, u8)> {
         let mut format = FormatId::new(0);
+        let mut present = 0u8;
         for field in ProtoFields::new(bytes) {
             let (number, value) = field.ok()?;
             match (number, value) {
-                (1, ProtoValue::Varint(v)) => format.itag = proto_i32(v)?,
-                (2, ProtoValue::Varint(v)) => format.last_modified = v,
+                (1, ProtoValue::Varint(v)) => {
+                    format.itag = proto_i32(v)?;
+                    present |= 1;
+                }
+                (2, ProtoValue::Varint(v)) => {
+                    format.last_modified = v;
+                    present |= 2;
+                }
                 (3, ProtoValue::Bytes(v)) => {
                     // Reject, not truncate: a cut value could alias
                     // the wanted format's xtags. Strict UTF-8 for
@@ -328,7 +341,8 @@ impl FormatId {
                     if v.len() > MAX_XTAGS_BYTES {
                         return None;
                     }
-                    format.xtags = Some(std::str::from_utf8(v).ok()?.to_owned())
+                    format.xtags = Some(std::str::from_utf8(v).ok()?.to_owned());
+                    present |= 4;
                 }
                 // A known field with a foreign wire type is a
                 // malformed message, not an absent field keeping
@@ -338,7 +352,7 @@ impl FormatId {
                 _ => {}
             }
         }
-        Some(format)
+        Some((format, present))
     }
 }
 
@@ -765,16 +779,18 @@ impl SabrErrorPart {
 /// framing garbage must not reset the session and latch a player
 /// reload the server never framed. The token itself is not kept.
 pub(crate) fn reload_payload_decodes(bytes: &[u8]) -> bool {
+    // A repeated params message merges, as a generated protobuf
+    // parser merges it: the token that stands is the last one
+    // present, so an invalid token an earlier occurrence carried
+    // does not veto a valid one that replaced it (nor the reverse
+    // resurrect the valid one).
+    let mut token: Option<&[u8]> = None;
     for field in ProtoFields::new(bytes) {
         match field {
             Ok((1, ProtoValue::Bytes(params))) => {
                 for inner in ProtoFields::new(params) {
                     match inner {
-                        Ok((1, ProtoValue::Bytes(token))) => {
-                            if std::str::from_utf8(token).is_err() {
-                                return false;
-                            }
-                        }
+                        Ok((1, ProtoValue::Bytes(value))) => token = Some(value),
                         Ok((1, _)) => return false,
                         Ok(_) => {}
                         Err(()) => return false,
@@ -786,7 +802,7 @@ pub(crate) fn reload_payload_decodes(bytes: &[u8]) -> bool {
             Err(()) => return false,
         }
     }
-    true
+    token.is_none_or(|token| std::str::from_utf8(token).is_ok())
 }
 
 /// One `SABR_CONTEXT_UPDATE` part.
@@ -957,44 +973,53 @@ impl SabrCuepoint {
     }
 
     fn decode_entry(bytes: &[u8]) -> Option<Option<Self>> {
-        let mut cuepoint = None;
-        let mut time_range = None;
+        // Repeated cuepoint/time-range messages merge subfield by
+        // subfield, as a generated protobuf parser merges them:
+        // keeping only the last occurrence reported a break under
+        // the second occurrence's missing identifier and times
+        // instead of the merged ones the source reports.
+        let mut seen_cuepoint = false;
+        let mut seen_time_range = false;
+        let mut identifier: &[u8] = b"";
+        let mut total_duration_sec = 0.0f64;
+        let mut playhead_time_sec = 0.0f64;
+        let mut start_ticks = 0u64;
+        let mut timescale = 0u64;
         for field in ProtoFields::new(bytes) {
             match field.ok()? {
-                (1, ProtoValue::Bytes(value)) => cuepoint = Some(value),
-                (4, ProtoValue::Bytes(value)) => time_range = Some(value),
+                (1, ProtoValue::Bytes(cuepoint)) => {
+                    seen_cuepoint = true;
+                    for sub in ProtoFields::new(cuepoint) {
+                        match sub.ok()? {
+                            (3, ProtoValue::Fixed64(value)) => {
+                                total_duration_sec = f64::from_le_bytes(value.try_into().ok()?);
+                            }
+                            (4, ProtoValue::Fixed64(value)) => {
+                                playhead_time_sec = f64::from_le_bytes(value.try_into().ok()?);
+                            }
+                            (6, ProtoValue::Bytes(value)) => identifier = value,
+                            (3 | 4 | 6, _) => return None,
+                            _ => {}
+                        }
+                    }
+                }
+                (4, ProtoValue::Bytes(time_range)) => {
+                    seen_time_range = true;
+                    for sub in ProtoFields::new(time_range) {
+                        match sub.ok()? {
+                            (1, ProtoValue::Varint(value)) => start_ticks = value,
+                            (3, ProtoValue::Varint(value)) => timescale = value,
+                            (1 | 3, _) => return None,
+                            _ => {}
+                        }
+                    }
+                }
                 (1 | 4, _) => return None,
                 _ => {}
             }
         }
-        let (Some(cuepoint), Some(time_range)) = (cuepoint, time_range) else {
+        if !seen_cuepoint || !seen_time_range {
             return Some(None);
-        };
-        let mut identifier: &[u8] = b"";
-        let mut total_duration_sec = 0.0f64;
-        let mut playhead_time_sec = 0.0f64;
-        for field in ProtoFields::new(cuepoint) {
-            match field.ok()? {
-                (3, ProtoValue::Fixed64(value)) => {
-                    total_duration_sec = f64::from_le_bytes(value.try_into().ok()?);
-                }
-                (4, ProtoValue::Fixed64(value)) => {
-                    playhead_time_sec = f64::from_le_bytes(value.try_into().ok()?);
-                }
-                (6, ProtoValue::Bytes(value)) => identifier = value,
-                (3 | 4 | 6, _) => return None,
-                _ => {}
-            }
-        }
-        let mut start_ticks = 0u64;
-        let mut timescale = 0u64;
-        for field in ProtoFields::new(time_range) {
-            match field.ok()? {
-                (1, ProtoValue::Varint(value)) => start_ticks = value,
-                (3, ProtoValue::Varint(value)) => timescale = value,
-                (1 | 3, _) => return None,
-                _ => {}
-            }
         }
         if identifier.len() > MAX_CUEPOINT_ID_BYTES
             || !total_duration_sec.is_finite()
@@ -1655,6 +1680,14 @@ fn parse_ump_response_inner(
     let mut media_len = 0usize;
     let mut media_chunks = 0usize;
     let mut complete = false;
+    // Header ids whose MEDIA/MEDIA_END arrived before any header
+    // selected them. The bridge keys extracted segments by header
+    // id, so chunks sent before their header may land on the
+    // segment that header later defines there while this parser
+    // dropped them; a wanted header reusing such an id names a
+    // segment the two parsers would not agree on. Bounded by the
+    // metadata entry charge every stray frame pays.
+    let mut stray_media_ids: Vec<u64> = Vec::new();
     // Stored-entry and copied-byte budgets for non-media parts, so
     // a body inside the media cap cannot expand into unbounded
     // metadata allocations (see the constants).
@@ -1742,6 +1775,13 @@ fn parse_ump_response_inner(
                                     _ => {}
                                 }
                             }
+                            if parsed.segment_error.is_none()
+                                && stray_media_ids.contains(&u64::from(candidate.header_id))
+                            {
+                                parsed.segment_error = Some(Error::Protocol(
+                                    "media arrived before its MEDIA_HEADER".into(),
+                                ));
+                            }
                             header = Some(candidate);
                         } else if parsed.neighbor_segment.is_none()
                             && wanted
@@ -1811,6 +1851,14 @@ fn parse_ump_response_inner(
                 };
                 if !contributes {
                     charge_metadata(1, 0)?;
+                    if let Some((header_id, _)) = read_ump_varint(payload) {
+                        if header
+                            .as_ref()
+                            .is_none_or(|selected| header_id != u64::from(selected.header_id))
+                        {
+                            stray_media_ids.push(header_id);
+                        }
+                    }
                 }
                 if let Some(selected) = &header {
                     // A part too short to name its header is
@@ -1871,14 +1919,25 @@ fn parse_ump_response_inner(
                 // completes nor breaks, so a body of them would
                 // otherwise loop unbounded inside the media cap.
                 charge_metadata(1, 0)?;
+                if let Some((header_id, _)) = read_ump_varint(payload) {
+                    if header
+                        .as_ref()
+                        .is_none_or(|selected| header_id != u64::from(selected.header_id))
+                    {
+                        stray_media_ids.push(header_id);
+                    }
+                }
                 if let Some(selected) = &header {
                     // As with MEDIA: a marker too short to name
                     // its header completes nothing and is skipped,
                     // leaving the segment honestly incomplete
-                    // rather than failing the whole response.
-                    if read_ump_varint(payload)
-                        .is_some_and(|(header_id, _)| header_id == u64::from(selected.header_id))
-                    {
+                    // rather than failing the whole response. The
+                    // payload is the header id alone; trailing
+                    // bytes are a marker the sender never framed,
+                    // so they complete nothing either.
+                    if read_ump_varint(payload).is_some_and(|(header_id, used)| {
+                        header_id == u64::from(selected.header_id) && used == payload.len()
+                    }) {
                         complete = true;
                         // Later parts in the same response are ignored,
                         // as the source aborts the response here.
@@ -2096,6 +2155,12 @@ struct MediaHeader {
 impl MediaHeader {
     fn decode(bytes: &[u8]) -> Option<Self> {
         let mut header = MediaHeader::default();
+        // A malformed FormatId occurrence poisons the identity:
+        // a generated parser fails the message whole, so a later
+        // well-formed occurrence must not resurrect a format the
+        // sender never framed whole (the header itself still
+        // decodes, so a duplicate header id is still seen).
+        let mut format_malformed = false;
         for field in ProtoFields::new(bytes) {
             let (number, value) = field.ok()?;
             match (number, value) {
@@ -2104,7 +2169,25 @@ impl MediaHeader {
                 (9, ProtoValue::Varint(v)) => header.sequence_number = proto_i32(v)?,
                 (11, ProtoValue::Varint(v)) => header.start_ms = v as i64,
                 (12, ProtoValue::Varint(v)) => header.duration_ms = Some(v as i64),
-                (13, ProtoValue::Bytes(v)) => header.format_id = FormatId::decode(v),
+                (13, ProtoValue::Bytes(v)) => match FormatId::decode(v) {
+                    Some((part, present)) if !format_malformed => {
+                        let format = header.format_id.get_or_insert_with(|| FormatId::new(0));
+                        if present & 1 != 0 {
+                            format.itag = part.itag;
+                        }
+                        if present & 2 != 0 {
+                            format.last_modified = part.last_modified;
+                        }
+                        if present & 4 != 0 {
+                            format.xtags = part.xtags;
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        format_malformed = true;
+                        header.format_id = None;
+                    }
+                },
                 (14, ProtoValue::Varint(v)) => header.segment_length_bytes = Some(v as i64),
                 (1 | 8 | 9 | 11 | 12 | 13 | 14, _) => return None,
                 _ => {}
@@ -4263,6 +4346,161 @@ mod tests {
         let parsed = parse_ump_response(&body, &wanted()).unwrap();
         assert_eq!(parsed.media.unwrap().data, b"audio");
         assert_eq!(parsed.segment_error, None);
+    }
+
+    #[test]
+    fn duplicate_message_fields_merge_like_a_generated_parser() {
+        // A repeated singular message field merges subfield by
+        // subfield in protobuf; replacing it whole dropped an
+        // xtags the first FormatId occurrence carried and read
+        // the header as the wanted format the merged identity
+        // (xtags and all) is not.
+        let header_with_formats = |formats: &[Vec<u8>]| {
+            let mut header = Vec::new();
+            put_varint_field(&mut header, 1, 1);
+            put_varint_field(&mut header, 9, 2);
+            put_varint_field(&mut header, 11, 10_000);
+            for format in formats {
+                put_bytes_field(&mut header, 13, format);
+            }
+            put_varint_field(&mut header, 14, 3);
+            let mut body = part(part_id::MEDIA_HEADER, &header);
+            body.extend(media_part(part_id::MEDIA, 1, b"abc"));
+            body.extend(media_part(part_id::MEDIA_END, 1, b""));
+            body
+        };
+        let mut xtags_only = Vec::new();
+        put_bytes_field(&mut xtags_only, 3, b"evil");
+        let mut itag_only = Vec::new();
+        put_varint_field(&mut itag_only, 1, 251);
+        let mut modified_only = Vec::new();
+        put_varint_field(&mut modified_only, 2, 123);
+        let mut identity = Vec::new();
+        put_varint_field(&mut identity, 1, 251);
+        put_varint_field(&mut identity, 2, 123);
+        // Merged xtags keep the header from naming the wanted
+        // format; split itag/lastModified occurrences merge into
+        // it; a malformed occurrence poisons either order.
+        let mut malformed = Vec::new();
+        put_bytes_field(&mut malformed, 3, &vec![b'x'; MAX_XTAGS_BYTES + 1]);
+        for (formats, delivers) in [
+            (vec![xtags_only.clone(), identity.clone()], false),
+            (vec![itag_only, modified_only], true),
+            (vec![identity.clone(), malformed.clone()], false),
+            (vec![malformed, identity], false),
+        ] {
+            let parsed = parse_ump_response(&header_with_formats(&formats), &wanted()).unwrap();
+            assert_eq!(parsed.media.is_some(), delivers, "{formats:?}");
+        }
+
+        // Same merge for a cuepoint entry's cuepoint/time-range
+        // messages: identifier and duration from the first
+        // occurrence, playhead and timescale from the second.
+        let mut cuepoint = Vec::new();
+        put_proto_varint(&mut cuepoint, (3 << 3) | 1);
+        cuepoint.extend_from_slice(&30.0f64.to_le_bytes());
+        put_bytes_field(&mut cuepoint, 6, b"break-1");
+        let mut cuepoint_tail = Vec::new();
+        put_proto_varint(&mut cuepoint_tail, (4 << 3) | 1);
+        cuepoint_tail.extend_from_slice(&5.0f64.to_le_bytes());
+        let mut range = Vec::new();
+        put_varint_field(&mut range, 1, 65_000);
+        let mut range_tail = Vec::new();
+        put_varint_field(&mut range_tail, 3, 1000);
+        let mut entry = Vec::new();
+        put_bytes_field(&mut entry, 1, &cuepoint);
+        put_bytes_field(&mut entry, 1, &cuepoint_tail);
+        put_bytes_field(&mut entry, 4, &range);
+        put_bytes_field(&mut entry, 4, &range_tail);
+        let mut list = Vec::new();
+        put_bytes_field(&mut list, 1, &entry);
+        let parsed = parse_ump_response(&part(part_id::CUEPOINT_LIST, &list), &wanted()).unwrap();
+        assert_eq!(
+            parsed.cuepoints,
+            vec![SabrCuepoint {
+                identifier: "break-1".to_owned(),
+                start_time_ms: 60_000,
+                duration_ms: 30_000,
+            }]
+        );
+
+        // And for reload params: the last token present stands.
+        let reload_with_tokens = |tokens: &[&[u8]]| {
+            let mut payload = Vec::new();
+            for token in tokens {
+                let mut params = Vec::new();
+                put_bytes_field(&mut params, 1, token);
+                put_bytes_field(&mut payload, 1, &params);
+            }
+            parse_ump_response(&part(part_id::RELOAD_PLAYER_RESPONSE, &payload), &wanted())
+                .unwrap()
+                .reload_player
+        };
+        assert!(reload_with_tokens(&[&[0xff], b"token"]));
+        assert!(!reload_with_tokens(&[b"token", &[0xff]]));
+    }
+
+    #[test]
+    fn media_before_its_header_makes_the_segment_unusable() {
+        // Chunks (or an end marker) for an id sent before the
+        // header that selects it: this parser dropped them, the
+        // bridge keys segments by header id and may not, so the
+        // segment the two would extract disagrees. Recorded
+        // terminal like a duplicate header id, and a reload in
+        // the same answer still outranks it.
+        for early in [
+            media_part(part_id::MEDIA, 2, b"old"),
+            media_part(part_id::MEDIA_END, 2, b""),
+        ] {
+            let mut body = early;
+            body.extend(media_header(2, &wanted().format_id, 2, false, Some(5)));
+            body.extend(part(part_id::RELOAD_PLAYER_RESPONSE, &[]));
+            body.extend(media_part(part_id::MEDIA, 2, b"audio"));
+            body.extend(media_part(part_id::MEDIA_END, 2, b""));
+            let parsed = parse_ump_response(&body, &wanted()).unwrap();
+            assert_eq!(parsed.media, None);
+            assert!(matches!(
+                parsed.segment_error,
+                Some(Error::Protocol(message)) if message.contains("before its MEDIA_HEADER")
+            ));
+            assert!(parsed.reload_player);
+        }
+
+        // The same id first defining another format, its chunks,
+        // then redefined as the wanted format: the early chunks
+        // taint it the same way.
+        let mut body = media_header(2, &FormatId::new(137), 2, false, Some(3));
+        body.extend(media_part(part_id::MEDIA, 2, b"vid"));
+        body.extend(media_header(2, &wanted().format_id, 2, false, Some(5)));
+        body.extend(media_part(part_id::MEDIA, 2, b"audio"));
+        body.extend(media_part(part_id::MEDIA_END, 2, b""));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        assert!(parsed.segment_error.is_some());
+
+        // Early media under a different id (the other kind
+        // riding along) does not disturb the selected segment.
+        let mut body = media_part(part_id::MEDIA, 1, b"vid");
+        body.extend(media_header(2, &wanted().format_id, 2, false, Some(5)));
+        body.extend(media_part(part_id::MEDIA, 2, b"audio"));
+        body.extend(media_part(part_id::MEDIA_END, 2, b""));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media.unwrap().data, b"audio");
+        assert_eq!(parsed.segment_error, None);
+    }
+
+    #[test]
+    fn media_end_with_trailing_bytes_completes_nothing() {
+        // The MEDIA_END payload is the header id alone; a marker
+        // carrying extra bytes is not the marker the sender
+        // framed, so the segment stays honestly incomplete
+        // instead of completing on a prefix of the payload.
+        let mut body = media_header(2, &wanted().format_id, 2, false, Some(5));
+        body.extend(media_part(part_id::MEDIA, 2, b"audio"));
+        body.extend(media_part(part_id::MEDIA_END, 2, b"junk"));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        assert_eq!(parsed.segment_error, Some(Error::IncompleteSegment));
     }
 
     #[test]

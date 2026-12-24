@@ -1030,7 +1030,18 @@ document.getElementById('dist').addEventListener('click', async (event) => {
       assetsOk = false
       log('dist index has a <base> tag; relative references retargeted')
     }
+    // Speculation rules prefetch/prerender the documents their
+    // JSON urls lists name; no src/href scan sees those
+    // addresses, so a dist shell prerendering a cross-origin
+    // page (or a same-origin page outside dist/) passed the
+    // reference checks untouched.
+    const speculationRefs = [...cleanHtml.matchAll(
+      /<script\b[^>]*\btype\s*=\s*["']speculationrules["'][^>]*>([\s\S]*?)<\/script>/gi)]
+      .flatMap(m => [...m[1].matchAll(/"urls"\s*:\s*\[([^\]]*)\]/g)]
+        .flatMap(u => [...u[1].matchAll(/"([^"]+)"/g)]
+          .map(x => x[1].replace(/\\\//g, '/'))))
     const refs = [
+      ...speculationRefs,
       ...[...cleanHtml.matchAll(/(?<![-\w])(?:src|href|poster|data|action|background|cite|longdesc|manifest)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)]
         .map(m => m[1] ?? m[2] ?? m[3]),
       ...[...cleanHtml.matchAll(/\b(?:from|import|init|fetch|importScripts)\s*\(?\s*['"`]([^'"`]+)['"`]/g)]
@@ -1062,6 +1073,7 @@ document.getElementById('dist').addEventListener('click', async (event) => {
     // links. Under script-src 'self' it is blocked or hostile
     // either way, so it fails the dist check like a CDN script tag.
     const loadRefs = [
+      ...speculationRefs,
       ...[...cleanHtml.matchAll(
         /<(?:script|link|img|iframe|source|video|audio|embed|track|input)\b[^>]*?(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)]
         .map(m => m[1] ?? m[2] ?? m[3]),

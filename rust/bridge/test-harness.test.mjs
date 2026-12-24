@@ -312,3 +312,20 @@ test('no false pass: extractor pin, session order, plain secure page', () => {
   assert.match(html,
     /gate\.dist\.assets\.every\(asset => asset\.bytes && asset\.sha256\)/)
 })
+
+test('no false pass: speculation rules in the dist index are refs', () => {
+  // Speculation rules prerender/prefetch the documents their
+  // JSON urls lists name; no src/href scan sees those addresses,
+  // so a shell prerendering a cross-origin page passed the dist
+  // reference checks untouched. The extracted urls must join
+  // both the local reference list and the cross-origin load list.
+  assert.match(html, /const speculationRefs = /)
+  assert.ok(html.includes('["\']speculationrules["\']'))
+  assert.ok(html.includes('"urls"\\s*:\\s*\\['))
+  const refs = html.slice(html.indexOf('const refs = ['),
+    html.indexOf('const loadRefs = ['))
+  assert.match(refs, /\.\.\.speculationRefs/)
+  const loadRefs = html.slice(html.indexOf('const loadRefs = ['),
+    html.indexOf('for (const ref of loadRefs)'))
+  assert.match(loadRefs, /\.\.\.speculationRefs/)
+})

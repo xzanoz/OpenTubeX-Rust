@@ -67,6 +67,11 @@
 //   decoding, so a zero-width, fullwidth, accented, or encoded
 //   spelling of error/failed/false vetoes like the plain one,
 //   and a failure status split by separators (fai-led) too.
+//   A homoglyph spelling (a Cyrillic lookalike inside token
+//   or failed), a label split by separators (t-o-k-e-n), a
+//   label glued to its value by punctuation (token/<value>),
+//   an enabled:false beside a success, and a nested result of
+//   fail, exception, or false veto or scrub the same way.
 // - Input is bounded: the CLI reads the snapshot as a stream and
 //   refuses it over 2 MiB (a growing file or a device such as
 //   /dev/zero cannot slip past a size check), a section over
@@ -114,7 +119,7 @@ const SECRET_KEY =
 // keyboard, or errorCode. Case-sensitive on purpose: the
 // camel boundary is the capital letter itself.
 const SECRET_KEY_SHORT =
-  /(^|[-_])(?:[Aa]uth|[Pp]ass|[Pp]wd|[Pp]in|[Ss]alt|[Cc]ode|[Kk]ey|[Mm]fa|[Ss]eed|[Mm]nemonic|[Pp]rivate|[Ee]ncryption|[Hh]ash)($|[-_]|(?=[A-Z]))|(^|[-_])(?:AUTH|PASS|PWD|PIN|SALT|CODE|KEY|MFA|SEED|HASH)($|[-_])/
+  /(^|[-_])(?:[Aa]uth|[Pp]ass|[Pp]wd|[Pp]in|[Ss]alt|[Cc]ode|[Kk]ey|[Mm]fa|[Ss]eed|[Mm]nemonic|[Pp]rivate|[Ee]ncryption|[Dd]ecryption|[Hh]ash)($|[-_]|(?=[A-Z]))|(^|[-_])(?:AUTH|PASS|PWD|PIN|SALT|CODE|KEY|MFA|SEED|HASH|ENCRYPTION|DECRYPTION)($|[-_])/
 // A camel or separated *Key, *Pin, *Salt, or *Seed tail is
 // that credential (streamKey, userPin, recoverySeed), without
 // matching monkey, keyboard, spin, or seedling; a public key
@@ -136,24 +141,37 @@ const INVISIBLE = /[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0
 // encoding (%2574oken) unfolds too.
 const decodeEscapes = (value) => {
   let out = value
-  for (let round = 0; round < 3; round++) {
+  for (let round = 0; round < 8; round++) {
     const next = out
       .replace(/&#(?:x([0-9a-f]+)|(\d+));?/gi, (match, hex, dec) => {
         const code = parseInt(hex ?? dec, hex ? 16 : 10)
         return code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)
           ? String.fromCodePoint(code) : match
       })
-      .replace(/&(?:equals|colon|tab|newline);?/gi, (match) =>
-        ({ equals: '=', colon: ':', tab: '\t', newline: '\n' })[
+      .replace(/&(?:equals|colon|tab|newline|sol|bsol|period|comma|semi|quest|num|percnt|commat|hyphen|lowbar|plus|ast|vert|excl|dollar|lpar|rpar|lsqb|rsqb|lcub|rcub|grave|apos|quot|amp|lt|gt|nbsp|shy|zwnj|zwj|lrm|rlm);?/gi, (match) =>
+        ({ equals: '=', colon: ':', tab: '\t', newline: '\n', sol: '/', bsol: '\\', period: '.', comma: ',', semi: ';', quest: '?', num: '#', percnt: '%', commat: '@', hyphen: '-', lowbar: '_', plus: '+', ast: '*', vert: '|', excl: '!', dollar: '$', lpar: '(', rpar: ')', lsqb: '[', rsqb: ']', lcub: '{', rcub: '}', grave: '`', apos: "'", quot: '"', amp: '&', lt: '<', gt: '>', nbsp: ' ', shy: '', zwnj: '', zwj: '', lrm: '', rlm: '' })[
           match.replace(/[&;]/g, '').toLowerCase()])
+      .replace(/(?:%[0-9a-f]{2})+/gi, (match) => {
+        // A percent-encoded UTF-8 spelling (%EF%BD%94oken,
+        // %D1%82oken) is the label it decodes to; a run that
+        // is not valid UTF-8, or decodes to controls, is left
+        // for the ASCII step below.
+        try {
+          const decoded = decodeURIComponent(match)
+          return /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(decoded)
+            ? match : decoded
+        } catch { return match }
+      })
       .replace(/%([0-9a-f]{2})/gi, (match, hex) => {
         const code = parseInt(hex, 16)
         return code >= 0x20 && code < 0x7f
           ? String.fromCharCode(code) : match
       })
-      .replace(/\\u\{([0-9a-f]+)\}|\\u([0-9a-f]{4})|\\x([0-9a-f]{2})/gi,
-        (match, braced, plain, hex) => {
-          const code = parseInt(braced ?? plain ?? hex, 16)
+      .replace(/\\u\{([0-9a-f]+)\}|\\U([0-9a-f]{8})|\\u([0-9a-f]{4})|\\x([0-9a-f]{2})|\\([0-7]{3})/gi,
+        (match, braced, capital, plain, hex, octal) => {
+          const code = parseInt(
+            braced ?? capital ?? plain ?? hex ?? octal,
+            octal ? 8 : 16)
           return code <= 0x10ffff &&
             !(code >= 0xd800 && code <= 0xdfff)
             ? String.fromCodePoint(code) : match
@@ -163,35 +181,89 @@ const decodeEscapes = (value) => {
   }
   return out
 }
+// A Cyrillic or Greek lookalike inside a label or claim
+// (t\u043eken, f\u0430iled) names the same word as its Latin
+// spelling; NFKD does not fold these, so fold them here.
+const LOOKALIKES = { 'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'у': 'y', 'х': 'x', 'і': 'i', 'ј': 'j', 'ѕ': 's', 'һ': 'h', 'к': 'k', 'м': 'm', 'н': 'h', 'т': 't', 'в': 'b', 'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I', 'Ј': 'J', 'Ѕ': 'S', 'Һ': 'H', 'α': 'a', 'ε': 'e', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'μ': 'u', 'ω': 'w', 'ϲ': 'c', 'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z', 'օ': 'o' }
+const foldLookalikes = (value) =>
+  value.replace(/[аеорсухіјѕһкмнтвАВЕКМНОРСТХІЈЅҺαεορτυχικνμωϲΑΒΕΗΙΚΜΝΟΡΤΧΖօ]/g, (ch) => LOOKALIKES[ch])
+const LABEL_WORDS = new Set(('token secret password passphrase passcode passwd ' +
+  'apikey clientid clientsecret streamkey privatekey secretkey accesstoken ' +
+  'refreshtoken authtoken idtoken devicecode verificationcode recoveryphrase ' +
+  'seedphrase code key auth pass pin salt seed mnemonic webhook dsn hash hmac ' +
+  'passkey cookie session credential nonce bearer jwt oauth csrf xsrf ' +
+  'signature otp totp mfa authorization twofactor entropy encryption ' +
+  'decryption').split(' '))
+// A label split by separators (t-o-k-e-n, tok.en, t o k e n)
+// names the same credential as its joined form; collapse only
+// separator-joined words that join to a known label, so
+// sign-in and channel-points keep their spelling.
+const collapseLabels = (value) => value
+  .replace(/\b[a-z0-9]+(?:[-_.+][a-z0-9]+)+\b/gi, (match) => {
+    const segments = match.toLowerCase().split(/[-_.+]/)
+    const joined = segments.join('')
+    if (LABEL_WORDS.has(joined)) return joined
+    // A segment that is already the label (token-planted,
+    // secret.example) is label and value, not a split label:
+    // leave it for the separator patterns, which redact the
+    // value instead of joining it onto the label.
+    if (segments.some((segment) => LABEL_WORDS.has(segment))) {
+      return match
+    }
+    const prefix = ['token', 'secret', 'password', 'passphrase',
+      'apikey', 'streamkey', 'privatekey', 'clientsecret',
+      'clientid'].find((label) => joined.startsWith(label) &&
+        joined.length > label.length)
+    if (prefix) {
+      const rest = joined.slice(prefix.length)
+      // tok-en-value joins to a label field; tok-en-planted
+      // joins to a label and its value, written back with the
+      // separator the value patterns redact on.
+      return /^(?:value|field|key|id|code|name|data|text|string|hash|digest|material|bytes|content|info|detail|entry|item|record)$/.test(rest)
+        ? joined : `${prefix}=${rest}`
+    }
+    return /(?:token|secret|password|passphrase|apikey|streamkey|privatekey|clientsecret)$/.test(joined) &&
+      /^[a-z]{1,12}(?:token|secret|password|passphrase|apikey|streamkey|privatekey|clientsecret)$/.test(joined)
+      ? joined : match
+  })
+  .replace(/\b(?:[a-z]\s){2,}[a-z]\b/gi, (match) => {
+    const joined = match.replace(/\s/g, '').toLowerCase()
+    return LABEL_WORDS.has(joined) ? joined : match
+  })
 // Accents fold to their base letters (NFKD, then combining
 // marks go, then NFC recomposes what is left, Hangul
 // included): a combining or precomposed spelling of a label
 // or failure (tóken, f\u0301ailed) compares as the plain one.
-const stripInvisible = (value) => decodeEscapes(
+const stripInvisible = (value) => foldLookalikes(decodeEscapes(
   value.normalize('NFKD').replace(INVISIBLE, '')
     .replace(/\p{Mn}/gu, ''))
   .normalize('NFKD').replace(INVISIBLE, '')
-  .replace(/\p{Mn}/gu, '').normalize('NFC')
+  .replace(/\p{Mn}/gu, '')).normalize('NFC')
 // Claim names compare normalized everywhere: casing,
 // separators, dots, spaces, zero-width characters, and
 // fullwidth spellings name the same claim (Chat, chat_send,
 // a zero-width ch-at, a fullwidth error), never a silently
 // ignored one.
 const normalizeName = (name) =>
-  stripInvisible(name).toLowerCase().replace(/[-_.\s]/g, '')
+  stripInvisible(name).toLowerCase().replace(/[^a-z0-9]/g, '')
 // Separators inside a claim value are spelling, not meaning:
 // f a l s e, dry_run, and manual pending claim the same as
 // false, dryrun, and manualpending.
 const normClaim = (value) => typeof value === 'string'
-  ? stripInvisible(value).trim().toLowerCase().replace(/[-_.\s]/g, '')
+  ? stripInvisible(value).trim().toLowerCase().replace(/[^a-z0-9]/g, '')
   : value
 const isSecretKey = (key) => {
   // A dotted or spaced spelling (api.key, client id) names
   // the same field as its hyphenated one.
   const name = stripInvisible(key).replace(/[\s.]+/g, '-')
-  if (/^public[-_]?key$/i.test(name)) return false
+  // A separator-split spelling (t-o-k-e-n) joins to the same
+  // field name; test the joined form beside the written one.
+  const joined = name.replace(/[-_]/g, '')
+  if (/^public[-_]?key$/i.test(name) ||
+      /^publickey$/i.test(joined)) return false
   return SECRET_KEY.test(name) || SECRET_KEY_SHORT.test(name) ||
-    SECRET_KEY_TAIL.test(name)
+    SECRET_KEY_TAIL.test(name) || SECRET_KEY.test(joined) ||
+    SECRET_KEY_SHORT.test(joined) || SECRET_KEY_TAIL.test(joined)
 }
 // The scan stores case-folded secret values; an id or login
 // matches in any case it is written in.
@@ -378,8 +450,9 @@ function scanSecrets (value) {
         // quoting a Bearer header, a homepage URL carrying
         // ?token=) is still that credential: collect the
         // value so it cannot ride out as a whitelisted id.
-        const shapes = stripInvisible(entry.slice(0, 10_000)).matchAll(
-          /\b(?:Bearer|Basic)(?:\s*:\s*|\s+)([A-Za-z0-9._~+/=-]+)|oauth:([A-Za-z0-9._~+/=-]+)|\b(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|live_\d+_[A-Za-z0-9_-]{8,})|-----BEGIN[^-]*-----([\s\S]*?)(?:-----END[^-]*-----|$)|[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s":@]+:([^\s"@]+)@|\/(?:reset|invite|magic[-_]?link|verify|verification|confirm|confirmation|recovery|token|secret|webhook|auth|session|signed|presigned)\/([^\s/"'?&#]+)|[?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|password|session|secret)=([^&\s"]+)|\b(?:authorization|set[-_]?cookie|cookie)["']?\s*[:=]\s*"?([^\n\r]+)|\b(?:token|secret|api[-_ ]?key|client[-_ ]?id|password|session|auth|code|key|hash)(?:%3d|%3a|&#61;?|&#x3d;?|&#58;?|&#x3a;?|&equals;?|&colon;?)([^\s&%"']+)|["']?\b(?:access[-_]?token|refresh[-_]?token|token|secret|api[-_.]?key|client[-_.]?secret|client[-_.]?id|password|passwd|passphrase|session[-_]?id|sessionid|device[-_]?code|verification[-_]?code|stream[-_.]?key|private[-_.]?key|secret[-_.]?key|nonce|csrf|xsrf|signature|credential|bearer|jwt|oauth|otp|totp|pin|code|key|auth|pass|seed|mnemonic|webhook|dsn|hash)["']?(?:\s*[:=]\s*|\s+(?:->|=>|[-|/])\s+)["']?([^\s"',}]+)/gi)
+        const shapes = collapseLabels(
+          stripInvisible(entry.slice(0, 10_000))).matchAll(
+          /\b(?:Bearer|Basic)(?:\s*[:\-/._|]\s*|\s+)([A-Za-z0-9._~+/=-]+)|oauth(?:[:\-/._|]|\s+)([A-Za-z0-9._~+/=-]+)|\b(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|live_\d+_[A-Za-z0-9_-]{8,})|-----BEGIN[^-]*-----([\s\S]*?)(?:-----END[^-]*-----|$)|[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s":@]+:([^\s"@]+)@|\/(?:reset|invite|magic[-_]?link|verify|verification|confirm|confirmation|recovery|token|secret|webhook|auth|session|signed|presigned)\/([^\s/"'?&#]+)|[?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|client_id|password|session|secret|hmac|salt|passkey|seed|mnemonic|webhook|dsn|hash|pin|csrf|xsrf|nonce|jwt|bearer|oauth|credential|two_factor|2fa|entropy|encryption|decryption)=([^&\s"]+)|\b(?:authorization|set[-_]?cookie|cookie)["']?\s*[:=]\s*"?([^\n\r]+)|\b(?:token|secret|api[-_ ]?key|client[-_ ]?id|password|session|auth|code|key|hash|hmac|salt|passkey|seed|mnemonic|webhook|dsn|pin|otp|csrf|nonce|jwt|bearer|oauth|credential|entropy)(?:%3d|%3a|&#61;?|&#x3d;?|&#58;?|&#x3a;?|&equals;?|&colon;?)([^\s&%"']+)|["']?\b(?:access[-_]?token|refresh[-_]?token|token|secret|api[-_.]?key|client[-_.]?secret|client[-_.]?id|password|passwd|passphrase|session[-_]?id|sessionid|device[-_]?code|verification[-_]?code|stream[-_.]?key|private[-_.]?key|secret[-_.]?key|nonce|csrf|xsrf|signature|credential|bearer|jwt|oauth|otp|totp|pin|code|key|auth|pass|seed|mnemonic|webhook|dsn|hash|hmac|passkey|salt|two[-_]?factor|2fa|entropy|encryption|decryption)["']?(?:\s+(?:->|=>)\s+|\s*[:=\-/._|#@+(\[{<>\u2236\u02d0\ua789]+\s*|[,;](?!\s))["']?([^\s"',}]+)|["']?\b(?:token|secret|password|passphrase|api[-_.]?key|stream[-_.]?key|private[-_.]?key|hmac|passkey|salt|code|key|auth|seed|mnemonic)["']?\s+["']?([^\s"',}]{12,}|[^\s"',}]*[0-9_-][^\s"',}]*)/gi)
         let shaped = false
         for (const match of shapes) {
           shaped = true
@@ -422,7 +495,14 @@ const FAILURE_STATUSES = new Set([
   'not-following', 'inactive', 'not-active',
   'manual-pending', 'fixture', 'fetch', 'live-incomplete',
   'not-success', 'non-success', 'unavailable', 'gone',
-  'internal-error', 'service-unavailable', 'too-many-requests'
+  'internal-error', 'service-unavailable', 'too-many-requests',
+  // The short and plain spellings of the same endings: a
+  // nested result of fail, exception, or false beside a
+  // success status contradicts it like failed does.
+  'fail', 'failing', 'fails', 'exception', 'crashed', 'crash',
+  'broken', 'not-available', 'undelivered', 'not-delivered',
+  'unreachable', 'not-reachable', 'halted', 'stopped',
+  'interrupted', 'missing', 'empty', 'none', 'false'
 ])
 // A failure status with words around it ('denied by server',
 // 'unsuccessful attempt', 'expired token') is still that
@@ -450,7 +530,7 @@ const isFailureStatus = (value) => {
 const httpCode = (entry) => typeof entry === 'number'
   ? entry
   : typeof entry === 'string'
-    ? Number(entry.match(/\b[1-5]\d\d\b/)?.[0])
+    ? Number(entry.match(/(?:^|\D)([1-5]\d\d)(?!\d)/)?.[1])
     : NaN
 // Boolean claim fields: false (or the string 'false') under any
 // of these names contradicts a success status in the section.
@@ -483,7 +563,15 @@ const CLAIM_FIELDS = new Set([
   'available',
   'done', 'signedin', 'issignedin', 'loggedin', 'authenticated',
   'authorized', 'verified', 'confirmed', 'sent', 'redeemed',
-  'following', 'isfollowing', 'followed', 'hasfollowed'
+  'following', 'isfollowing', 'followed', 'hasfollowed',
+  // A control or session named not-enabled, not-ready, or
+  // not-connected is the disabled claim in its positive
+  // spelling: enabled false beside a success, or on the
+  // click the skeleton claims from, vetoes like disabled.
+  'enabled', 'active', 'ready', 'connected', 'online',
+  'visible', 'clickable', 'allowed', 'granted', 'accepted',
+  'approved', 'present', 'exists', 'found', 'reachable',
+  'working', 'operational', 'healthy', 'access'
 ])
 
 function deepError (section) {
@@ -531,12 +619,12 @@ function deepError (section) {
           (CLAIM_FIELDS.has(bare) &&
             (entry === false || entry === 0 ||
               (typeof entry === 'string' &&
-                ['false', 'no', 'off', '0'].includes(
+                ['false', 'no', 'off', '0', 'nope', 'nottrue', 'untrue', 'negative'].includes(
                   normClaim(entry))))) ||
           (FAILURE_FIELDS.has(bare) &&
             (entry === true || entry === 1 ||
               (typeof entry === 'string' &&
-                ['true', 'yes', 'on', '1'].includes(
+                ['true', 'yes', 'on', '1', 'yep', 'yeah', 'affirmative'].includes(
                   normClaim(entry))))) ||
           // A claim field holding a failure status as its
           // value (ok: 'failed', complete: 'pending',
@@ -546,7 +634,7 @@ function deepError (section) {
             isFailureStatus(entry)) ||
           (['failed', 'failedat'].includes(bare) && present &&
             !(typeof entry === 'string' &&
-              ['false', 'no', 'off', '0'].includes(
+              ['false', 'no', 'off', '0', 'nope', 'nottrue', 'untrue', 'negative'].includes(
                 normClaim(entry)))) ||
           ((name === 'status' || name === 'state' ||
               name === 'result' || name === 'outcome' ||
@@ -1057,7 +1145,7 @@ export function recordTwitchAccountEvidence (snapshot) {
       if (['live', 'islive'].includes(normalizeName(name)) &&
           (value === false || value === 0 ||
             (typeof value === 'string' &&
-              ['false', 'no', 'off', '0'].includes(
+              ['false', 'no', 'off', '0', 'nope', 'nottrue', 'untrue', 'negative'].includes(
                 normClaim(value))))) return true
     }
     let budget = 100_000
@@ -1072,7 +1160,7 @@ export function recordTwitchAccountEvidence (snapshot) {
         if ((name === 'live' || name === 'islive') &&
             (value === false || value === 0 ||
               (typeof value === 'string' &&
-                ['false', 'no', 'off', '0'].includes(
+                ['false', 'no', 'off', '0', 'nope', 'nottrue', 'untrue', 'negative'].includes(
                   normClaim(value))))) return true
         if (value && typeof value === 'object') stack.push(value)
       }
@@ -1127,7 +1215,7 @@ export function recordTwitchAccountEvidence (snapshot) {
       (FAILURE_FIELDS.has(bare) &&
         (value === true || value === 1 ||
           (typeof value === 'string' &&
-            ['true', 'yes', 'on', '1'].includes(
+            ['true', 'yes', 'on', '1', 'yep', 'yeah', 'affirmative'].includes(
               normClaim(value))))) ||
       // The top-level passed/verdict exemption above covers
       // this too: manual-pending around the skeleton is the
@@ -1155,7 +1243,7 @@ export function recordTwitchAccountEvidence (snapshot) {
         !(top && (name === 'passed' || name === 'verdict')) &&
         (value === false || value === 0 ||
           (typeof value === 'string' &&
-            ['false', 'no', 'off', '0'].includes(
+            ['false', 'no', 'off', '0', 'nope', 'nottrue', 'untrue', 'negative'].includes(
               normClaim(value))))) ||
       ((name === 'status' || name === 'state' ||
           name.endsWith('status') || name.endsWith('state') ||
@@ -1230,10 +1318,10 @@ export function recordTwitchAccountEvidence (snapshot) {
     if (events.length === 0) return false
     const truthy = (value) => value === true || value === 1 ||
       (typeof value === 'string' &&
-        ['true', 'yes', 'on', '1'].includes(normClaim(value)))
+        ['true', 'yes', 'on', '1', 'yep', 'yeah', 'affirmative'].includes(normClaim(value)))
     const falsy = (value) => value === false || value === 0 ||
       (typeof value === 'string' &&
-        ['false', 'no', 'off', '0'].includes(normClaim(value)))
+        ['false', 'no', 'off', '0', 'nope', 'nottrue', 'untrue', 'negative'].includes(normClaim(value)))
     let accountOk = false
     let followOk = false
     let chatError = null

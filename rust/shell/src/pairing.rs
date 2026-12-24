@@ -31,7 +31,14 @@
 //! consume/cancel on `/v1/pairing` — with every input and
 //! session record validated through core before it is sent
 //! or trusted, no redirects, a 60-second timeout, and a
-//! capped response body. It is stricter than the source in
+//! capped response body. The transport contract itself is
+//! enforced in the client, not only in the `ureq`
+//! implementation: an unknown or informational final
+//! status, a redirect, a body past the cap, a record with
+//! missing, extra, or wrongly typed fields, and a deviant
+//! capability or encrypted-sync manifest shape are all
+//! refused by kind, with no server text in the error. It
+//! is stricter than the source in
 //! one place: the origin must already be a normalized HTTPS
 //! pairing origin, where the source client also accepts an
 //! HTTP LAN server; the recipient token and the account
@@ -716,12 +723,10 @@ fn parse_session_record(value: &serde_json::Value) -> Option<PairingSessionRecor
             .filter(|expires| (0..=9_007_199_254_740_991).contains(expires))?,
         approved: object.get("approved")?.as_bool()?,
     };
-    let name_ok = !record.recipient_device_name.is_empty()
-        && record.recipient_device_name.trim() == record.recipient_device_name
-        && !record
-            .recipient_device_name
-            .chars()
-            .any(|character| character.is_control());
+    // The source's device-name rule whole, including its
+    // character and byte caps: a name past them is not a
+    // record this flow may rebuild a request from.
+    let name_ok = is_valid_device_name(&record.recipient_device_name);
     (is_canonical_base64_url(&record.id, SESSION_ID_BYTES)
         && record.account_id.as_deref().is_none_or(is_valid_account_id)
         && is_canonical_base64_url(&record.recipient_public_key, X25519_PUBLIC_KEY_BYTES)
@@ -733,6 +738,32 @@ fn parse_session_record(value: &serde_json::Value) -> Option<PairingSessionRecor
             .is_none_or(|id| is_canonical_base64_url(id, DEVICE_ID_BYTES))
         && record.approved == record.approving_device_id.is_some())
     .then_some(record)
+}
+
+/// Whether a response object carries exactly `fields`:
+/// a missing or extra field is a deviant record, the
+/// same rule the session record already follows.
+fn has_exact_response_fields(value: &serde_json::Value, fields: &[&str]) -> bool {
+    value.as_object().is_some_and(|object| {
+        let keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        has_exact_fields(&keys, fields)
+    })
+}
+
+/// The `payload` of an encrypted-sync record: absent,
+/// `null`, or empty is the source's "no data stored"
+/// (`Ok(None)`); a present payload of any other type, or
+/// a record that is not an object, is a deviant record.
+fn sync_record_payload(record: &serde_json::Value) -> Result<Option<&str>, PairingExchangeError> {
+    if !record.is_object() {
+        return Err(PairingExchangeError::InvalidResponse);
+    }
+    match record.get("payload") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(payload)) if payload.is_empty() => Ok(None),
+        Some(serde_json::Value::String(payload)) => Ok(Some(payload)),
+        Some(_) => Err(PairingExchangeError::InvalidResponse),
+    }
 }
 
 fn is_framed_payload(payload: &str) -> bool {
@@ -869,16 +900,45 @@ impl<T: PairingTransport> PairingClient<T> {
         if let Some(token) = recipient_token {
             headers.push(("X-Pairing-Token".to_owned(), token.to_owned()));
         }
-        let response = self.transport.send(&PairingHttpRequest {
+        // The transport contract is enforced here, not only
+        // in the ureq implementation, so no transport (a
+        // future one, or a test fake shaped like a broken
+        // server) can hand the flow a response the real one
+        // never would: an unknown or informational final
+        // status, a redirect the source refuses
+        // (`redirect: 'error'`), or a body past the cap.
+        // Nothing from the body reaches the error, so a
+        // server cannot smuggle a secret or its own text
+        // into a log through a refusal.
+        let response = match self.transport.send(&PairingHttpRequest {
             method,
             url: format!("{}{path}", self.origin),
             headers,
             body: body.map(|body| body.to_string()),
             max_response_bytes,
             timeout_secs,
-        })?;
-        if !(200..300).contains(&response.status) {
-            return Err(PairingExchangeError::Http(response.status));
+        }) {
+            Ok(response) => response,
+            Err(PairingExchangeError::Http(status)) if (400..600).contains(&status) => {
+                return Err(PairingExchangeError::Http(status));
+            }
+            Err(PairingExchangeError::InvalidResponse) => {
+                return Err(PairingExchangeError::InvalidResponse);
+            }
+            // A transport reporting a success, redirect, or
+            // unknown status as an error, or inventing a
+            // flow-level refusal (unsupported, verification),
+            // is a broken hop, not a server answer.
+            Err(_) => return Err(PairingExchangeError::Transport),
+        };
+        match response.status {
+            200..300 => {}
+            300..400 => return Err(PairingExchangeError::Transport),
+            400..600 => return Err(PairingExchangeError::Http(response.status)),
+            _ => return Err(PairingExchangeError::InvalidResponse),
+        }
+        if response.body.len() > max_response_bytes {
+            return Err(PairingExchangeError::InvalidResponse);
         }
         if response.body.is_empty() {
             return Ok(serde_json::Value::Null);
@@ -897,18 +957,38 @@ impl<T: PairingTransport> PairingClient<T> {
     /// unsupported outright (`getCapabilities`).
     pub fn supports_pairing(&mut self) -> Result<(), PairingExchangeError> {
         let health = self.send("GET", "/health", None, None)?;
-        let capabilities = health
-            .get("capabilities")
-            .and_then(serde_json::Value::as_object);
-        let flag = |name: &str| {
-            capabilities
-                .and_then(|capabilities| capabilities.get(name))
-                .and_then(serde_json::Value::as_i64)
+        // A plain-text or otherwise shapeless health answer
+        // is the old server with no capabilities, as in the
+        // source; a `capabilities` value that is present
+        // but not an object, or a flag that is present but
+        // not the integer `0` or `1` (a string `"1"`, a
+        // boolean, `1.0`, `2`), is a deviant record, not
+        // evidence the feature is absent, and is refused
+        // as such instead of being read as unsupported.
+        let capabilities = match health.get("capabilities") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_object()
+                    .ok_or(PairingExchangeError::InvalidResponse)?,
+            ),
         };
-        if flag("encrypted_sync") == Some(1) && flag("live_sync") != Some(1) {
+        let flag = |name: &str| -> Result<Option<i64>, PairingExchangeError> {
+            match capabilities.and_then(|capabilities| capabilities.get(name)) {
+                None => Ok(None),
+                Some(value) => match value.as_i64() {
+                    Some(flag @ (0 | 1)) => Ok(Some(flag)),
+                    _ => Err(PairingExchangeError::InvalidResponse),
+                },
+            }
+        };
+        let encrypted_sync = flag("encrypted_sync")?;
+        let live_sync = flag("live_sync")?;
+        let key_pairing = flag("key_pairing")?;
+        if encrypted_sync == Some(1) && live_sync != Some(1) {
             return Err(PairingExchangeError::Unsupported);
         }
-        if flag("key_pairing") == Some(1) && flag("encrypted_sync") == Some(1) {
+        if key_pairing == Some(1) && encrypted_sync == Some(1) {
             Ok(())
         } else {
             Err(PairingExchangeError::Unsupported)
@@ -1006,6 +1086,9 @@ impl<T: PairingTransport> PairingClient<T> {
                 "encrypted_device_info": encrypted_device_info,
             })),
         )?;
+        if !has_exact_response_fields(&claim, &["session", "jwt"]) {
+            return Err(PairingExchangeError::InvalidResponse);
+        }
         let session = claim
             .get("session")
             .and_then(parse_session_record)
@@ -1066,6 +1149,9 @@ impl<T: PairingTransport> PairingClient<T> {
             Some(recipient_token),
             None,
         )?;
+        if !has_exact_response_fields(&transfer, &["approving_device_id", "encrypted_payload"]) {
+            return Err(PairingExchangeError::InvalidResponse);
+        }
         let approving_device_id = transfer
             .get("approving_device_id")
             .and_then(serde_json::Value::as_str)
@@ -1120,12 +1206,42 @@ impl<T: PairingTransport> PairingClient<T> {
             return Err(PairingExchangeError::InvalidInput);
         }
         let manifest = self.send("GET", "/v1/encrypted_sync", None, None)?;
-        let first_collection = manifest
+        // A deviant manifest is refused as one, not read
+        // as an empty account: a missing or non-array
+        // `collections`, an entry that is not an object
+        // naming its collection, or a non-boolean
+        // `legacy_encrypted_data` must not quietly fall
+        // through to the legacy document or to
+        // `VerificationUnavailable`, which would blame the
+        // account for the server's record. Extra fields
+        // stay allowed; the manifest grows with the sync
+        // protocol in ways this check does not read.
+        if !manifest.is_object() {
+            return Err(PairingExchangeError::InvalidResponse);
+        }
+        let collections = manifest
             .get("collections")
             .and_then(serde_json::Value::as_array)
-            .and_then(|collections| collections.first())
-            .and_then(|entry| entry.get("collection"))
-            .and_then(serde_json::Value::as_str);
+            .ok_or(PairingExchangeError::InvalidResponse)?;
+        let mut first_collection = None;
+        for entry in collections {
+            let collection = entry
+                .as_object()
+                .and_then(|entry| entry.get("collection"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or(PairingExchangeError::InvalidResponse)?;
+            if first_collection.is_none() {
+                first_collection = Some(collection);
+            }
+        }
+        let legacy_encrypted_data = match manifest.get("legacy_encrypted_data") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_bool()
+                    .ok_or(PairingExchangeError::InvalidResponse)?,
+            ),
+        };
         if let Some(collection) = first_collection {
             // The name comes from the server and goes into
             // the path and the authenticated context; only
@@ -1153,10 +1269,7 @@ impl<T: PairingTransport> PairingClient<T> {
                 MAX_ENCRYPTED_SYNC_RESPONSE_BYTES,
                 ENCRYPTED_SYNC_TIMEOUT_SECS,
             )?;
-            let payload = record
-                .get("payload")
-                .and_then(serde_json::Value::as_str)
-                .filter(|payload| !payload.is_empty())
+            let payload = sync_record_payload(&record)?
                 .ok_or(PairingExchangeError::VerificationUnavailable)?;
             return verify_sync_payload(
                 payload,
@@ -1167,11 +1280,12 @@ impl<T: PairingTransport> PairingClient<T> {
             .then_some(())
             .ok_or(PairingExchangeError::PrivacyKeyMismatch);
         }
-        if manifest
-            .get("legacy_encrypted_data")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-        {
+        // With no collection, the legacy flag is the field
+        // the decision rests on, so its absence is a
+        // deviant manifest rather than a "no".
+        let legacy_encrypted_data =
+            legacy_encrypted_data.ok_or(PairingExchangeError::InvalidResponse)?;
+        if legacy_encrypted_data {
             let record = self.send_capped(
                 "GET",
                 "/v1/encrypted_sync/legacy",
@@ -1180,11 +1294,7 @@ impl<T: PairingTransport> PairingClient<T> {
                 MAX_ENCRYPTED_SYNC_RESPONSE_BYTES,
                 ENCRYPTED_SYNC_TIMEOUT_SECS,
             )?;
-            if let Some(payload) = record
-                .get("payload")
-                .and_then(serde_json::Value::as_str)
-                .filter(|payload| !payload.is_empty())
-            {
+            if let Some(payload) = sync_record_payload(&record)? {
                 return verify_sync_payload(payload, privacy_key, "legacy", true)
                     .then_some(())
                     .ok_or(PairingExchangeError::PrivacyKeyMismatch);
@@ -3531,6 +3641,240 @@ mod tests {
             Err(PairingExchangeError::InvalidInput)
         );
         assert!(anonymous.transport.requests.is_empty());
+    }
+
+    #[test]
+    fn exchange_rejects_deviant_status_and_oversized_bodies() {
+        let session_id = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";
+        let token = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+        // Unknown and informational final statuses are not
+        // answers, redirects are refused as the source
+        // refuses them, and real error statuses keep their
+        // code; the body never rides along in the error.
+        for (status, expected) in [
+            (0, PairingExchangeError::InvalidResponse),
+            (99, PairingExchangeError::InvalidResponse),
+            (100, PairingExchangeError::InvalidResponse),
+            (199, PairingExchangeError::InvalidResponse),
+            (600, PairingExchangeError::InvalidResponse),
+            (999, PairingExchangeError::InvalidResponse),
+            (301, PairingExchangeError::Transport),
+            (308, PairingExchangeError::Transport),
+            (404, PairingExchangeError::Http(404)),
+            (409, PairingExchangeError::Http(409)),
+            (599, PairingExchangeError::Http(599)),
+        ] {
+            let mut client = exchange_client(vec![(status, "server-secret-text".to_owned())]);
+            let error = client
+                .get_session(session_id, token)
+                .expect_err("deviant status");
+            assert_eq!(error, expected, "status {status}");
+            assert!(!format!("{error:?}").contains("server-secret-text"));
+        }
+        // A body past the cap is refused before parsing,
+        // even on a call whose 2xx body is otherwise
+        // ignored; a body exactly at the cap still passes
+        // that gate.
+        let mut client = exchange_client(vec![(200, "x".repeat(MAX_EXCHANGE_RESPONSE_BYTES + 1))]);
+        assert_eq!(
+            client.approve_session(session_id, VECTOR_APPROVING_DEVICE_ID, VECTOR_PAYLOAD),
+            Err(PairingExchangeError::InvalidResponse)
+        );
+        let mut client = exchange_client(vec![(200, "x".repeat(MAX_EXCHANGE_RESPONSE_BYTES))]);
+        client
+            .approve_session(session_id, VECTOR_APPROVING_DEVICE_ID, VECTOR_PAYLOAD)
+            .expect("at the cap");
+        // A transport inventing a flow-level refusal, or
+        // reporting a success or unknown status as an
+        // error, is a broken hop, not a server answer.
+        struct BrokenTransport(PairingExchangeError);
+        impl PairingTransport for BrokenTransport {
+            fn send(
+                &mut self,
+                _request: &PairingHttpRequest,
+            ) -> Result<PairingHttpResponse, PairingExchangeError> {
+                Err(self.0)
+            }
+        }
+        for (reported, expected) in [
+            (
+                PairingExchangeError::Unsupported,
+                PairingExchangeError::Transport,
+            ),
+            (
+                PairingExchangeError::VerificationUnavailable,
+                PairingExchangeError::Transport,
+            ),
+            (
+                PairingExchangeError::Http(200),
+                PairingExchangeError::Transport,
+            ),
+            (
+                PairingExchangeError::Http(302),
+                PairingExchangeError::Transport,
+            ),
+            (
+                PairingExchangeError::Http(999),
+                PairingExchangeError::Transport,
+            ),
+            (
+                PairingExchangeError::Http(503),
+                PairingExchangeError::Http(503),
+            ),
+            (
+                PairingExchangeError::InvalidResponse,
+                PairingExchangeError::InvalidResponse,
+            ),
+        ] {
+            let mut client = PairingClient::with_transport(
+                ORIGIN,
+                Some("header.payload.signature"),
+                BrokenTransport(reported),
+            )
+            .expect("client");
+            assert_eq!(client.supports_pairing(), Err(expected));
+        }
+    }
+
+    #[test]
+    fn exchange_rejects_deviant_claim_consume_and_capability_shapes() {
+        let request = vector_request().request;
+        let claim = format!(
+            r#"{{"session":{},"jwt":"fresh.pairing.token"}}"#,
+            session_json(Some(ACCOUNT_ID), false)
+        );
+        // Extra, missing, and wrongly typed claim fields.
+        for body in [
+            format!(
+                r#"{{"session":{},"jwt":"fresh.pairing.token","extra":"server-secret-text"}}"#,
+                session_json(Some(ACCOUNT_ID), false)
+            ),
+            format!(r#"{{"session":{}}}"#, session_json(Some(ACCOUNT_ID), false)),
+            claim.replace(r#""fresh.pairing.token""#, "42"),
+            claim.replace(&session_json(Some(ACCOUNT_ID), false), r#""not-a-session""#),
+            "[]".to_owned(),
+            "null".to_owned(),
+        ] {
+            let mut client = exchange_client(vec![(200, body)]);
+            let error = client
+                .claim_session(&request, "{}")
+                .expect_err("deviant claim");
+            assert_eq!(error, PairingExchangeError::InvalidResponse);
+            assert!(!format!("{error:?}").contains("server-secret-text"));
+            assert!(!format!("{error:?}").contains("fresh.pairing.token"));
+        }
+        // The same for consume: exactly the approver and
+        // the framed payload, both strings.
+        let consume = serde_json::json!({
+            "approving_device_id": VECTOR_APPROVING_DEVICE_ID,
+            "encrypted_payload": VECTOR_PAYLOAD,
+        })
+        .to_string();
+        for body in [
+            consume.replacen('}', r#","extra":1}"#, 1),
+            serde_json::json!({ "approving_device_id": VECTOR_APPROVING_DEVICE_ID }).to_string(),
+            serde_json::json!({
+                "approving_device_id": 42,
+                "encrypted_payload": VECTOR_PAYLOAD,
+            })
+            .to_string(),
+            serde_json::json!({
+                "approving_device_id": VECTOR_APPROVING_DEVICE_ID,
+                "encrypted_payload": [VECTOR_PAYLOAD],
+            })
+            .to_string(),
+        ] {
+            let mut client = exchange_client(vec![(200, body)]);
+            assert_eq!(
+                client.consume_session(
+                    &request.session_id,
+                    "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+                ),
+                Err(PairingExchangeError::InvalidResponse)
+            );
+        }
+        // Capability flags present but not the integer 0
+        // or 1, and a capabilities value that is not an
+        // object, are deviant records, not "unsupported".
+        for body in [
+            r#"{"capabilities":{"key_pairing":"1","encrypted_sync":1,"live_sync":1}}"#,
+            r#"{"capabilities":{"key_pairing":true,"encrypted_sync":1,"live_sync":1}}"#,
+            r#"{"capabilities":{"key_pairing":1.0,"encrypted_sync":1,"live_sync":1}}"#,
+            r#"{"capabilities":{"key_pairing":2,"encrypted_sync":1,"live_sync":1}}"#,
+            r#"{"capabilities":{"key_pairing":1,"encrypted_sync":1,"live_sync":null}}"#,
+            r#"{"capabilities":"key_pairing"}"#,
+            r#"{"capabilities":[1,1,1]}"#,
+        ] {
+            let mut client = exchange_client(vec![(200, body.to_owned())]);
+            assert_eq!(
+                client.supports_pairing(),
+                Err(PairingExchangeError::InvalidResponse),
+                "{body}"
+            );
+        }
+        // A device name past the source's cap is not a
+        // session record; at the cap it still is.
+        for (name, accepted) in [("a".repeat(80), true), ("a".repeat(81), false)] {
+            let body = session_json(None, false).replace("Vector laptop", &name);
+            let mut client = exchange_client(vec![(200, body)]);
+            let record = client.get_session(
+                &request.session_id,
+                "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            );
+            assert_eq!(record.is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn verify_privacy_key_rejects_deviant_manifest_shapes() {
+        let key = transfer().key;
+        // A deviant manifest is an invalid response, never
+        // an empty account and never a silent legacy
+        // fallback; no second request is made for it.
+        for body in [
+            "[]",
+            r#"{"legacy_encrypted_data":true}"#,
+            r#"{"collections":{},"legacy_encrypted_data":true}"#,
+            r#"{"collections":[42],"legacy_encrypted_data":false}"#,
+            r#"{"collections":[{"revision":1}],"legacy_encrypted_data":false}"#,
+            r#"{"collections":[{"collection":42}],"legacy_encrypted_data":false}"#,
+            r#"{"collections":[],"legacy_encrypted_data":"yes"}"#,
+            r#"{"collections":[]}"#,
+        ] {
+            let mut client = exchange_client(vec![(200, body.to_owned())]);
+            assert_eq!(
+                client.verify_privacy_key(&key),
+                Err(PairingExchangeError::InvalidResponse),
+                "{body}"
+            );
+            assert_eq!(client.transport.requests.len(), 1, "{body}");
+        }
+        // A record whose payload is present but not a
+        // string, or that is not an object at all, is
+        // deviant; absent, null, and empty payloads stay
+        // the honest "nothing stored" answer.
+        for (record, expected) in [
+            (
+                serde_json::json!({ "payload": 42 }).to_string(),
+                PairingExchangeError::InvalidResponse,
+            ),
+            (
+                serde_json::json!({ "payload": { "ciphertext": "x" } }).to_string(),
+                PairingExchangeError::InvalidResponse,
+            ),
+            ("[]".to_owned(), PairingExchangeError::InvalidResponse),
+            (
+                serde_json::json!({ "payload": "" }).to_string(),
+                PairingExchangeError::VerificationUnavailable,
+            ),
+            (
+                serde_json::json!({ "revision": 0 }).to_string(),
+                PairingExchangeError::VerificationUnavailable,
+            ),
+        ] {
+            let mut client = exchange_client(vec![(200, manifest_body()), (200, record)]);
+            assert_eq!(client.verify_privacy_key(&key), Err(expected));
+        }
     }
 
     /// A shareable fake for the command flow: one queue

@@ -159,10 +159,13 @@ function assetRefs(html) {
       const rel = /(?:^|[\s/])rel\s*=\s*(?:["']([^"']*)["']|([^\s>]+))/i
         .exec(tag)
       const kinds = (rel?.[1] ?? rel?.[2] ?? '').toLowerCase().split(/\s+/)
+      // prefetch/prerender load too, just speculatively: a heavy
+      // chunk or whole page named only there vanished from both
+      // totals while the phone fetched it in the background.
       if (!kinds.some(kind => ['stylesheet', 'preload',
-        'modulepreload', 'icon', 'apple-touch-icon',
-        'apple-touch-startup-image', 'manifest',
-        'mask-icon'].includes(kind))) return []
+        'modulepreload', 'prefetch', 'prerender', 'icon',
+        'apple-touch-icon', 'apple-touch-startup-image',
+        'manifest', 'mask-icon'].includes(kind))) return []
       const href = /(?:^|[\s/])href\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i
         .exec(tag)
       return href ? [decodeEntities(href[1] ?? href[2])] : []
@@ -256,7 +259,32 @@ function assetRefs(html) {
     // url() references inside it, extensionless included, are
     // the same uncounted weight as in a fetched CSS asset.
     ...[...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)]
-      .flatMap(match => codeRefs(match[1], true))
+      .flatMap(match => codeRefs(match[1], true)),
+    // Speculation rules are prefetch/prerender in JSON form:
+    // {"prerender":[{"urls":[...]}]} makes the phone fetch (or
+    // fully render) those documents in the background, and no
+    // tag/attribute scan above ever sees the addresses. Only
+    // explicit urls lists name a file; href_matches patterns
+    // name none. An unparseable block loads nothing.
+    ...[...html.matchAll(/<script\b[^>]*\btype\s*=\s*["']speculationrules["'][^>]*>([\s\S]*?)<\/script>/gi)]
+      .flatMap(match => {
+        try {
+          const urls = []
+          const collect = value => {
+            if (Array.isArray(value)) value.forEach(collect)
+            else if (value && typeof value === 'object') {
+              for (const [key, entry] of Object.entries(value)) {
+                if (key === 'urls' && Array.isArray(entry)) {
+                  urls.push(...entry.filter(url =>
+                    typeof url === 'string'))
+                } else collect(entry)
+              }
+            }
+          }
+          collect(JSON.parse(match[1]))
+          return urls
+        } catch { return [] }
+      })
   ]
 }
 
@@ -454,6 +482,10 @@ async function fetchBytes(url, fetchImpl, keepBody = false) {
       // refresh, but Node fetch ignores it: presence only, the
       // target URL is not evidence and stays out of the report.
       refreshHeader: Boolean(response.headers?.get?.('refresh')),
+      // Raw Link header, parsed by measureOnce for the page
+      // only; it never enters the report, so a signed preload
+      // URL in it stays out of the evidence like any query.
+      linkHeader: response.headers?.get?.('link') ?? null,
       // After a redirect the bytes belong to the final URL, not
       // the requested one; record it so the pair is auditable
       // (page and assets alike).
@@ -476,6 +508,30 @@ async function fetchBytes(url, fetchImpl, keepBody = false) {
       totalMs: Math.round(performance.now() - start)
     }
   }
+}
+
+// Load references a page response names in its Link header
+// (<chunk.js>; rel=preload, <https://cdn/...>; rel=prefetch):
+// the phone preloads/prefetches/prerenders them exactly like
+// the same <link> tags, but Node fetch only hands the header
+// over, so a bundle named only there vanished from both the
+// byte total and the external count under the clean verdict.
+// Other rels (canonical, author) load nothing, as in the HTML.
+function linkHeaderRefs(header) {
+  if (!header) return []
+  const refs = []
+  for (const match of header.matchAll(
+    /<([^>]+)>((?:\s*;\s*[^;,<]+)*)/g)) {
+    const rel = /(?:^|;)\s*rel\s*=\s*(?:"([^"]*)"|([^;\s]+))/i
+      .exec(match[2])
+    const kinds = (rel?.[1] ?? rel?.[2] ?? '').toLowerCase()
+      .split(/\s+/)
+    if (kinds.some(kind => ['preload', 'modulepreload',
+      'prefetch', 'prerender'].includes(kind))) {
+      refs.push(match[1].trim())
+    }
+  }
+  return refs
 }
 
 export async function measureOnce(pageUrl, fetchImpl = fetch) {
@@ -527,6 +583,28 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
     dynamicLoadCount = inlineScripts(html).reduce(
       (count, block) => count + countDynamicLoads(block), 0)
     const found = assetUrls(html, page.finalUrl)
+    // Link-header loads merge into the same measured set as the
+    // HTML references (same-origin counted, cross-origin
+    // flagged, the page naming itself skipped), under the same
+    // cap: header-only weight is still build weight.
+    const normalize = url => assetKey(url)
+      .replace(/\/index\.html?$/i, '').replace(/\/+$/, '')
+    const foundKeys = new Set(found.map(assetKey))
+    for (const ref of linkHeaderRefs(page.linkHeader)) {
+      let url
+      try { url = new URL(ref, page.finalUrl) } catch { continue }
+      if (!/^https?:$/.test(url.protocol)) continue
+      url.hash = ''
+      if (url.origin !== new URL(page.finalUrl).origin) {
+        if (externalUrls.size <= MAX_ASSETS) {
+          externalUrls.add(assetKey(url.href))
+        }
+      } else if (normalize(url.href) !== normalize(page.finalUrl) &&
+          !foundKeys.has(assetKey(url.href))) {
+        foundKeys.add(assetKey(url.href))
+        found.push(url.href)
+      }
+    }
     // assetUrls returns one sentinel past the cap; only over-cap
     // means the byte total is a floor, not the build size.
     assetsTruncated = found.length > MAX_ASSETS
@@ -856,7 +934,8 @@ export async function compareLoads(
         ? 'measured-with-warnings-manual-pending'
         : 'measured-manual-pending',
     caveat: 'Node fetch from this machine: HTML + same-origin assets ' +
-      'named in the initial HTML only (lazy chunks, fonts, and CSS ' +
+      'named in the initial HTML or its Link header only (lazy ' +
+      'chunks, fonts, and CSS ' +
       'url() assets named inside fetched JS/CSS are flagged as ' +
       'unmeasured, and computed loads in inline or fetched scripts ' +
       'are flagged as dynamic, neither counted), decoded bytes (fetch ' +

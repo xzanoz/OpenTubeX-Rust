@@ -242,18 +242,32 @@ impl DownloadRequest {
 }
 
 // Options that run programs, load configs or inputs, replace yt-dlp,
-// or write files outside the download folder. Ported verbatim from
+// or write files outside the download folder. Ported from
 // `DENIED_CUSTOM_ARGS` in `src/ytDlpArguments.js`, including the
 // prefix rule: yt-dlp accepts unambiguous prefixes of long options,
-// so `--exec-befor` runs `--exec-before-download`.
+// so `--exec-befor` runs `--exec-before-download`. The credential
+// options the source list misses are denied too: `--cookies` was
+// already there, but `--cookies-from-browser` reads the same
+// signed-in cookies straight from a browser profile,
+// `--netrc-location` and `--client-certificate*` read credential
+// files at a chosen path, and a username, password, two-factor
+// code, or video password in a custom argument would sit in the
+// process list and the persisted queue file. The configured
+// cookie source stays the only way in.
 const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--alias",
+    "--ap-password",
+    "--ap-username",
     "--batch-file",
     "--cache-dir",
+    "--client-certificate",
+    "--client-certificate-key",
+    "--client-certificate-password",
     "--compat-options",
     "--config-location",
     "--config-locations",
     "--cookies",
+    "--cookies-from-browser",
     "--download-archive",
     "--downloader",
     "--downloader-args",
@@ -268,9 +282,11 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--load-pages",
     "--metadata-from-title",
     "--netrc-cmd",
+    "--netrc-location",
     "--output",
     "--output-na-placeholder",
     "--parse-metadata",
+    "--password",
     "--paths",
     "--plugin-dirs",
     "--postprocessor-args",
@@ -280,16 +296,20 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--replace-in-metadata",
     "--trim-file-names",
     "--trim-filenames",
+    "--twofactor",
     "--update",
     "--update-to",
     "--use-postprocessor",
+    "--username",
+    "--video-password",
     "--write-pages",
 ];
 // Exact options win over abbreviations, so these prefixes of denied
 // options are safe.
 const ALLOWED_PREFIXES: &[&str] = &["--netrc", "--print"];
-// -U/--update, -a/--batch-file, -P/--paths and -o/--output.
-const DENIED_SHORT_ARGS: &str = "UaPo";
+// -U/--update, -a/--batch-file, -P/--paths, -o/--output, and the
+// credential shorts -u/--username, -p/--password, -2/--twofactor.
+const DENIED_SHORT_ARGS: &str = "UaPoup2";
 // Short options that take a value consume the rest of a combined
 // argument such as `-fbest`.
 const SHORT_ARGS_WITH_VALUES: &str = "2INOPRSafoprtu";
@@ -325,6 +345,146 @@ pub fn is_denied_custom_argument(argument: &str) -> bool {
         && DENIED_CUSTOM_ARGS
             .iter()
             .any(|denied| denied.starts_with(option))
+}
+
+/// Long options that take the next argument as their value, so a
+/// bare argument after one is that value and not a URL. Denied
+/// options are left out (the request is refused for them anyway),
+/// and so are options with an optional value (`--wait-for-video`):
+/// yt-dlp does not consume the next argument for those, so treating
+/// it as a value here would wave a positional URL through. An
+/// option missing from this list can still be used in
+/// `--option=value` form; in separate form its value reads as a
+/// positional and the request is refused.
+const VALUE_CUSTOM_ARGS: &[&str] = &[
+    "--add-header",
+    "--age-limit",
+    "--ap-mso",
+    "--audio-format",
+    "--audio-quality",
+    "--autonumber-size",
+    "--autonumber-start",
+    "--break-match-filters",
+    "--buffer-size",
+    "--color",
+    "--concat-playlist",
+    "--concurrent-fragments",
+    "--convert-subs",
+    "--convert-thumbnails",
+    "--date",
+    "--dateafter",
+    "--datebefore",
+    "--default-search",
+    "--download-sections",
+    "--encoding",
+    "--extractor-args",
+    "--extractor-retries",
+    "--file-access-retries",
+    "--format",
+    "--format-sort",
+    "--fragment-retries",
+    "--geo-bypass-country",
+    "--geo-bypass-ip-block",
+    "--geo-verification-proxy",
+    "--http-chunk-size",
+    "--ies",
+    "--impersonate",
+    "--limit-rate",
+    "--match-filters",
+    "--match-title",
+    "--max-downloads",
+    "--max-filesize",
+    "--max-sleep-interval",
+    "--max-views",
+    "--merge-output-format",
+    "--min-filesize",
+    "--min-views",
+    "--playlist-end",
+    "--playlist-items",
+    "--playlist-start",
+    "--preset-alias",
+    "--print",
+    "--progress-delta",
+    "--progress-template",
+    "--proxy",
+    "--recode-video",
+    "--referer",
+    "--reject-title",
+    "--remove-chapters",
+    "--remux-video",
+    "--retries",
+    "--retry-sleep",
+    "--skip-playlist-after-errors",
+    "--sleep-interval",
+    "--sleep-requests",
+    "--sleep-subtitles",
+    "--socket-timeout",
+    "--source-address",
+    "--sponsorblock-api",
+    "--sponsorblock-chapter-title",
+    "--sponsorblock-mark",
+    "--sponsorblock-remove",
+    "--sub-format",
+    "--sub-langs",
+    "--throttled-rate",
+    "--use-extractors",
+    "--user-agent",
+    "--xff",
+];
+
+/// Whether the custom arguments carry a bare positional argument,
+/// or end on an option still waiting for its value. yt-dlp reads
+/// every positional as another URL to download, so one in the
+/// custom arguments would add media the request never named,
+/// past the media-URL validation and with the configured cookies
+/// sent to it; `--` is denied for the same reason, but a plain
+/// URL needs no `--`. A trailing value option is refused too:
+/// yt-dlp would take the next argument the shell appends (the
+/// cookie source, `--no-simulate`, the `--print` sentinel) as
+/// its value, and the argument after that would turn positional.
+fn custom_args_have_positional(arguments: &[String]) -> bool {
+    let mut expecting_value = false;
+    for argument in arguments {
+        if expecting_value {
+            expecting_value = false;
+            continue;
+        }
+        if let Some(long) = argument.strip_prefix("--").filter(|rest| !rest.is_empty()) {
+            let (option, attached) = match long.split_once('=') {
+                Some((option, _)) => (format!("--{option}"), true),
+                None => (argument.clone(), false),
+            };
+            // `--netrc` and `--progress` are booleans whose names
+            // prefix value options (`--netrc-location`,
+            // `--progress-template`); every other exact option
+            // here that prefixes a value option takes a value
+            // itself, and an abbreviation yt-dlp finds ambiguous
+            // errors out before anything downloads.
+            expecting_value = !attached
+                && !matches!(option.as_str(), "--netrc" | "--progress")
+                && VALUE_CUSTOM_ARGS
+                    .iter()
+                    .any(|value| value.starts_with(&option));
+            continue;
+        }
+        if let Some(short) = argument
+            .strip_prefix('-')
+            .filter(|rest| !rest.is_empty() && !rest.starts_with('-'))
+        {
+            // The first value-taking short consumes the rest of
+            // the cluster, or the next argument when it is last.
+            let mut chars = short.chars().peekable();
+            while let Some(option) = chars.next() {
+                if SHORT_ARGS_WITH_VALUES.contains(option) {
+                    expecting_value = chars.peek().is_none();
+                    break;
+                }
+            }
+            continue;
+        }
+        return true;
+    }
+    expecting_value
 }
 
 /// Reads a local playlist entry's position from the `index`
@@ -407,6 +567,7 @@ pub fn build_download_args(
         .custom_args
         .iter()
         .any(|arg| is_denied_custom_argument(arg))
+        || custom_args_have_positional(&request.custom_args)
     {
         return Err("unsupported-custom-argument".to_string());
     }
@@ -4580,6 +4741,26 @@ mod tests {
             "-xo/tmp/x", // combined short options
             "-U",
             "--",
+            // Credential sources beside the denied `--cookies`:
+            // browser cookies, a chosen netrc or client
+            // certificate file, and passwords in the argument
+            // vector itself.
+            "--cookies-from-browser",
+            "--cookies-from-b=chrome",
+            "--netrc-location",
+            "--client-certificate",
+            "--client-certificate-key",
+            "--client-certificate-password",
+            "--username",
+            "--password=hunter2",
+            "--video-password",
+            "--ap-username",
+            "--ap-password",
+            "--twofactor",
+            "-u",
+            "-phunter2",
+            "-xpsecret",
+            "-2",
         ] {
             assert!(is_denied_custom_argument(denied), "{denied}");
         }
@@ -4588,6 +4769,8 @@ mod tests {
             "-fbest",
             "--print",
             "--netrc",
+            "-n",
+            "--user-agent",
             "--write-thumbnail",
             "-x",
         ] {
@@ -4601,6 +4784,62 @@ mod tests {
             build_download_args(&request, Path::new("/dl"), "t").unwrap_err(),
             "unsupported-custom-argument"
         );
+    }
+
+    #[test]
+    fn custom_arguments_cannot_add_a_positional_url() {
+        // A bare argument is another URL to yt-dlp, past the
+        // media-URL validation and with the configured cookies
+        // sent to it, so it is refused wherever it sits: alone,
+        // after a boolean, after an attached value, and after
+        // the boolean `--netrc`/`--progress` whose names prefix
+        // value options. A search prefix is a positional too.
+        for custom in [
+            vec!["https://example.com/watch"],
+            vec!["--no-playlist", "https://example.com/watch"],
+            vec!["--format=best", "ytsearch:term"],
+            vec!["--netrc", "https://example.com/watch"],
+            vec!["--progress", "https://example.com/watch"],
+            vec!["-x", "example.com/watch"],
+            vec!["-"],
+            // An option still waiting for its value would take
+            // the cookie source or `--no-simulate` the shell
+            // appends next as that value.
+            vec!["--format"],
+            vec!["-xf"],
+        ] {
+            let request = DownloadRequest {
+                custom_args: custom.iter().map(|arg| arg.to_string()).collect(),
+                ..video_request()
+            };
+            assert_eq!(
+                build_download_args(&request, Path::new("/dl"), "t").unwrap_err(),
+                "unsupported-custom-argument",
+                "{custom:?}"
+            );
+        }
+        // Values of options that take one are not positionals,
+        // including a URL-shaped proxy value and a value after
+        // a combined short cluster.
+        for custom in [
+            vec!["--format", "best"],
+            vec!["--proxy", "https://127.0.0.1:8080"],
+            vec!["--sponsorblock-remove", "sponsor"],
+            vec!["--add-header", "X-Test: 1"],
+            vec!["-f", "best"],
+            vec!["-xf", "best"],
+            vec!["-fbest", "--write-thumbnail"],
+            vec!["--netrc", "--write-thumbnail"],
+        ] {
+            let request = DownloadRequest {
+                custom_args: custom.iter().map(|arg| arg.to_string()).collect(),
+                ..video_request()
+            };
+            assert!(
+                build_download_args(&request, Path::new("/dl"), "t").is_ok(),
+                "{custom:?}"
+            );
+        }
     }
 
     #[test]

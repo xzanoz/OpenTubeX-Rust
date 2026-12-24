@@ -864,3 +864,27 @@ test('fullwidth, entity, and hash secrets never reach the report', () => {
   assert.ok(!json.includes('planted'), json)
   assert.ok(json.includes('hashtag: keepme'), json)
 })
+
+test('homoglyph, separator-split, and glued secrets never reach the report', () => {
+  const { context, scene, tick, listeners } = runSnippet()
+  walkClean({ context, scene, tick })
+  const report = context.__externalDesktop
+  listeners.error({
+    message: 't\u043eken=planted-1 tok-en=planted-2 ' +
+      't o k e n: planted-4 hmac=planted-5 ' +
+      'passkey=planted-6 salt: planted-7 ' +
+      '2fa=planted-8 token/planted-9 ' +
+      'token-planted-a token.planted-b ' +
+      'token_planted-c token ( planted-d ) ' +
+      'token . planted-3 token&sol;planted-e ' +
+      '%25252574oken=planted-f %EF%BD%94oken=planted-g ' +
+      'client+id=planted-h hashtag: keepme saltwater=keepme ' +
+      'author=keepme',
+    type: 'error'
+  })
+  const json = JSON.stringify(report.finish())
+  assert.ok(!json.includes('planted'), json)
+  assert.ok(json.includes('hashtag: keepme'), json)
+  assert.ok(json.includes('saltwater=keepme'), json)
+  assert.ok(json.includes('author=keepme'), json)
+})
