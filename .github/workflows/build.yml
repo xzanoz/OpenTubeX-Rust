@@ -532,6 +532,8 @@ jobs:
         key: ${{ steps.restore_cache.outputs.cache-primary-key }}
         path: ${{ steps.cache_dir.outputs.cache_dir }}
 
+  # Build, sign, and upload only: this job runs no emulator and no
+  # physical device, so a green run is not Android device verification.
   android:
     name: Build Android APK
     if: github.repository == 'OpenTubeX/OpenTubeX' || github.event_name == 'workflow_dispatch'
@@ -675,11 +677,16 @@ jobs:
           echo "::warning::Fork build: the APKs keep the public nightly signature."
           exit 0
         fi
-        printf '%s' "$ANDROID_NIGHTLY_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_NIGHTLY_KEYSTORE"
-        chmod 600 "$ANDROID_NIGHTLY_KEYSTORE"
-        # Remove the decoded private key even when signing fails;
-        # a plain rm after the script would be skipped on failure.
+        # Remove the decoded private key even when decoding or signing
+        # fails; a plain rm after the script would be skipped on failure.
         trap 'rm -f "$ANDROID_NIGHTLY_KEYSTORE"' EXIT
+        # Decode under a restrictive umask so the private key is never
+        # briefly world-readable before chmod runs.
+        (umask 077; printf '%s' "$ANDROID_NIGHTLY_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_NIGHTLY_KEYSTORE")
+        chmod 600 "$ANDROID_NIGHTLY_KEYSTORE"
+        # The signing script needs only the keystore path and the store
+        # password; do not pass the encoded private key to its subprocesses.
+        unset ANDROID_NIGHTLY_KEYSTORE_BASE64
         _scripts/android/sign-nightly-apks.sh android-apks/*.apk android-lite-apks/*.apk
 
     - name: Upload Android arm64-v8a APK
@@ -829,6 +836,16 @@ jobs:
 
           cp "${files[0]}" "release-assets/$artifact_name"
         done
+
+        # Fail before publishing if a mobile artifact is missing: the
+        # notify matrix below expects 10 APKs and 1 unsigned iOS IPA in
+        # the release, and it only runs after the release exists.
+        apk_count="$(find release-assets -maxdepth 1 -name '*.apk' | wc -l)"
+        ios_count="$(find release-assets -maxdepth 1 -name '*-ios-unsigned.ipa' | wc -l)"
+        if (( apk_count != 10 || ios_count != 1 )); then
+          echo "Expected 10 APKs and 1 unsigned iOS IPA, found $apk_count APKs and $ios_count unsigned iOS IPAs" >&2
+          exit 1
+        fi
 
     # The web app's Local API extension. Its name has no version, like on
     # stable releases.

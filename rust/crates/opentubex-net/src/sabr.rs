@@ -1163,16 +1163,21 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 }
             }
             part_id::MEDIA => {
-                // An empty MEDIA part copies nothing and advances
-                // nothing; charge it like other non-media parts so
-                // a body of empty frames cannot loop unbounded
-                // inside the media cap. Data-bearing parts are
-                // bounded by the bytes they carry.
-                let empty = match read_ump_varint(payload) {
-                    Some((_, used)) => used >= payload.len(),
-                    None => true,
+                // A MEDIA part that contributes no bytes to the
+                // selected segment (empty, no header selected yet,
+                // or another header's data) copies nothing the
+                // media cap can bound it by; charge it like other
+                // non-media parts so a body of tiny stray frames
+                // cannot loop unbounded inside the media cap.
+                // Contributing parts are bounded by the bytes
+                // they carry.
+                let contributes = match &header {
+                    Some(selected) => read_ump_varint(payload).is_some_and(|(header_id, used)| {
+                        header_id == u64::from(selected.header_id) && used < payload.len()
+                    }),
+                    None => false,
                 };
-                if empty {
+                if !contributes {
                     charge_metadata(1, 0)?;
                 }
                 if let Some(selected) = &header {
@@ -1190,6 +1195,11 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 }
             }
             part_id::MEDIA_END => {
+                // Charged like the other small parts: an end
+                // marker for no (or another) header neither
+                // completes nor breaks, so a body of them would
+                // otherwise loop unbounded inside the media cap.
+                charge_metadata(1, 0)?;
                 if let Some(selected) = &header {
                     let (header_id, _) = read_ump_varint(payload).ok_or_else(|| {
                         Error::Protocol("MEDIA_END part without header id".into())
@@ -3362,6 +3372,22 @@ mod tests {
             body.extend(media_part(part_id::MEDIA, 1, b""));
         }
         assert_eq!(parse_ump_response(&body, &wanted()), Err(Error::TooLarge));
+
+        // Tiny MEDIA frames for no selected header contribute
+        // nothing either, however many bytes each one carries,
+        // and neither do MEDIA_END markers that complete
+        // nothing: both charge the same budget.
+        for part_type in [part_id::MEDIA, part_id::MEDIA_END] {
+            let mut body = Vec::new();
+            for _ in 0..=MAX_UMP_METADATA_ENTRIES {
+                body.extend(media_part(part_type, 99, b"x"));
+            }
+            assert_eq!(
+                parse_ump_response(&body, &wanted()),
+                Err(Error::TooLarge),
+                "part {part_type}"
+            );
+        }
 
         // An over-long xtags in a received header neither copies
         // nor aliases the wanted format; the string form refuses

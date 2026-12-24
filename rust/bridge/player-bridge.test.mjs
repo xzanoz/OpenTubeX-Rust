@@ -2919,6 +2919,104 @@ test('po-token: lifetime cap, oversized interpreter, discard during mint', async
   }
 })
 
+// A long token means BotGuard does not trust the attestation
+// (YouTube half-serves the session, SABR status 2): the Electron
+// host retries the BotGuard run up to 3 attempts and never keeps
+// that minter. The bridge must do the same, or one untrusted mint
+// poisons every later mintFromAttestation.
+test('po-token: long untrusted token retries BotGuard, minter not kept', async () => {
+  const longToken = 'a'.repeat(121)
+  const bgutilsUrls = mockBgutilsUrls({
+    botguard: `
+      export const BotGuardClient = {
+        async create() {
+          globalThis.__poAttempts = (globalThis.__poAttempts ?? 0) + 1
+          if (globalThis.__poFailFrom &&
+              globalThis.__poAttempts >= globalThis.__poFailFrom) {
+            throw new Error('botguard create down')
+          }
+          return { async snapshot() { return 'botguard-response' } }
+        }
+      }`,
+    utils: `
+      export const GOOG_API_KEY = 'mock-key'
+      export const buildURL = () => 'https://example.invalid/GenerateIT'`,
+    webpo: `
+      export const WebPoMinter = {
+        async create() {
+          const attempt = globalThis.__poAttempts
+          return { mintAsWebsafeString: async videoId =>
+            globalThis.__poLongFor === videoId ||
+            attempt <= (globalThis.__poLongAttempts ?? 0)
+              ? 'a'.repeat(121)
+              : \`token-for-\${videoId}\` }
+        }
+      }`
+  })
+  const base = {
+    bgutilsUrls, videoId: 'vid1',
+    context: { client: { visitorData: 'visitor-1', clientVersion: 'mock' } },
+    ytConfig: {},
+    initialAttestationData: { R: { bgChallenge: {
+      program: 'p', globalName: 'MockBgVm',
+      interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
+        'https://example.invalid/interpreter.js' }
+    } } }
+  }
+  const realFetch = globalThis.fetch
+  globalThis.window = {}
+  globalThis.fetch = async url => url.includes('interpreter')
+    ? { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
+    : { ok: true, status: 200, json: async () => ['integrity-token', 3700, 100] }
+  try {
+    // Long, long, then attested: three BotGuard runs, short token
+    // returned and its minter kept for later videos.
+    globalThis.__poAttempts = 0
+    globalThis.__poLongAttempts = 2
+    assert.equal(await mintPoToken(base), 'token-for-vid1')
+    assert.equal(globalThis.__poAttempts, 3)
+    assert.equal(await mintFromAttestation('vid2'), 'token-for-vid2')
+    discardAttestation()
+
+    // Always long: stops at 3 attempts, returns the long token
+    // (about a minute of media beats none), keeps no minter.
+    globalThis.__poAttempts = 0
+    globalThis.__poLongAttempts = 99
+    assert.equal(await mintPoToken(base), longToken)
+    assert.equal(globalThis.__poAttempts, 3)
+    assert.equal(await mintFromAttestation('vid1'), null)
+    assert.equal(poTokenValidForSecs(), 0)
+
+    // A failed retry keeps the earlier long token instead of
+    // failing the mint outright.
+    globalThis.__poAttempts = 0
+    globalThis.__poLongAttempts = 99
+    globalThis.__poFailFrom = 2
+    assert.equal(await mintPoToken(base), longToken)
+    assert.equal(globalThis.__poAttempts, 2)
+    delete globalThis.__poFailFrom
+    discardAttestation()
+
+    // mintFromAttestation yielding a long token drops the
+    // attestation and answers null, so the caller re-attests.
+    globalThis.__poAttempts = 0
+    globalThis.__poLongAttempts = 0
+    globalThis.__poLongFor = 'vid2'
+    assert.equal(await mintPoToken(base), 'token-for-vid1')
+    assert.equal(await mintFromAttestation('vid2'), null)
+    assert.equal(await mintFromAttestation('vid1'), null)
+    assert.equal(poTokenValidForSecs(), 0)
+  } finally {
+    globalThis.fetch = realFetch
+    delete globalThis.window
+    delete globalThis.__poAttempts
+    delete globalThis.__poLongAttempts
+    delete globalThis.__poLongFor
+    delete globalThis.__poFailFrom
+    discardAttestation()
+  }
+})
+
 // youtubei-harness.mjs --json is the structured mode a Rust consumer
 // parses: one line, versioned, with a derived verdict. Exercised here
 // against a mock library in the pinned dist layout (no network, no

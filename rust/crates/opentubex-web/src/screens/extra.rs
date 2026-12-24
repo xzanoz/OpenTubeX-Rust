@@ -2032,22 +2032,23 @@ fn download_shell_available() -> bool {
     false
 }
 
-/// One file-action invoke, replying with the shell's JSON value or
-/// its error text. The plain web build never gets here (the
-/// buttons are disabled), but answers honestly if it does.
+/// One shell-command invoke (download file actions, cast
+/// discovery), replying with the shell's JSON value or its error
+/// text. The plain web build never gets here (the buttons are
+/// disabled), but answers honestly if it does.
 #[cfg(not(target_arch = "wasm32"))]
-fn invoke_download_file_command(
+fn invoke_shell_command(
     _command: &'static str,
     _args: Value,
     done: Box<dyn FnOnce(Result<Value, String>)>,
 ) {
     done(Err(
-        "This needs the desktop app; the web build cannot reach downloaded files.".to_owned(),
+        "This needs the desktop app; the web build cannot do this.".to_owned(),
     ));
 }
 
 #[cfg(target_arch = "wasm32")]
-fn invoke_download_file_command(
+fn invoke_shell_command(
     command: &'static str,
     args: Value,
     done: Box<dyn FnOnce(Result<Value, String>)>,
@@ -2087,7 +2088,7 @@ fn invoke_download_file_command(
         .filter(|core| get(core, "invoke").is_some())
     else {
         done(Err(
-            "This needs the desktop app; the web build cannot reach downloaded files.".to_owned(),
+            "This needs the desktop app; the web build cannot do this.".to_owned(),
         ));
         return;
     };
@@ -2741,7 +2742,7 @@ fn download_row(
         busy.set(Some(action_id));
         failure.set(None);
         file_status.set(String::new());
-        invoke_download_file_command(
+        invoke_shell_command(
             command,
             args,
             Box::new(move |reply| {
@@ -3314,9 +3315,13 @@ pub fn Downloads(
 // Cast/FCast/DLNA sessions, relaying or muxing media for a TV, and
 // polling receiver status are native/shell work (main/cast*.js,
 // main/dlna*.js, Capacitor plugins); a browser page cannot do them.
-// This section only selects the source a receiver can play, merges
-// the protocols' device lists, derives option and error states, and
-// turns a chosen control into the command the shell sends.
+// This section selects the source a receiver can play, merges the
+// protocols' device lists, derives option and error states, turns
+// a chosen control into the command the shell sends, and runs
+// Google Cast/FCast discovery itself through the shell's
+// `remote_cast_discover` command (disabled, with a note, on the
+// plain web build). Discovery only lists receivers; no Google
+// Cast/FCast session starts here.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastProtocol {
@@ -4156,26 +4161,112 @@ pub fn cast_picker_status(
     }
 }
 
-/// Protocols a picker refresh may actually ask the shell about.
-/// The shell registers DLNA discovery only (`cast_discover`, with
-/// `cast_start`/`cast_stop` for the session); its Chromecast/FCast
-/// host (`PresentationHost::discover`/`start`) has no Tauri
-/// command yet, so refreshing those would only manufacture an
-/// error. They are named unavailable instead, until the shell
-/// registers a command for them.
+/// Protocols a picker refresh may actually ask the shell about:
+/// every enabled one not disabled by another protocol's session
+/// and accepting a refresh (`cast_can_refresh`). DLNA discovery
+/// is the caller's (`cast_discover`, with `cast_start`/
+/// `cast_stop` for its session); Google Cast and FCast discovery
+/// runs here through `remote_cast_discover`, because the caller
+/// has no start command for them yet and would only answer a
+/// refresh choice with "not available".
 pub fn cast_picker_refresh_targets(states: &[CastProtocolState]) -> Vec<CastProtocol> {
     cast_refresh_targets(states)
         .into_iter()
-        .filter(|protocol| *protocol == CastProtocol::Dlna)
+        .filter(|protocol| {
+            states
+                .iter()
+                .find(|state| state.protocol == *protocol)
+                .is_some_and(|state| {
+                    cast_can_refresh(*protocol, state.loading, state.casting, false)
+                })
+        })
         .collect()
 }
 
-/// Enabled protocols with no shell command behind them yet.
-pub fn cast_picker_unavailable_protocols(states: &[CastProtocolState]) -> Vec<CastProtocol> {
+/// Enabled protocols the shell can only discover, not cast to
+/// yet: their receivers list here, disabled, and the picker
+/// says casting to them is not available instead of implying a
+/// click would start a session.
+pub fn cast_picker_discovery_only_protocols(states: &[CastProtocolState]) -> Vec<CastProtocol> {
     states
         .iter()
         .map(|state| state.protocol)
         .filter(|protocol| *protocol != CastProtocol::Dlna)
+        .collect()
+}
+
+/// The shell command discovering one remote protocol's
+/// receivers, with the `{protocol}` argument
+/// `remote_cast_discover` takes (`google`/`fcast`, the
+/// `CastProtocol::id` values). `None` for DLNA, which keeps its
+/// own `cast_discover` command in the caller.
+pub fn cast_discovery_command(protocol: CastProtocol) -> Option<(&'static str, Value)> {
+    (protocol != CastProtocol::Dlna).then(|| {
+        (
+            "remote_cast_discover",
+            serde_json::json!({ "protocol": protocol.id() }),
+        )
+    })
+}
+
+/// Device options from a `remote_cast_discover` reply
+/// (`[{id, name}]`, sorted by name in the shell): rows without
+/// an id are dropped, a missing name falls back to the id, and
+/// duplicate ids collapse to the first. Every row is disabled:
+/// discovery lists receivers, but no start command exists for
+/// these protocols yet, so a row must not look choosable.
+pub fn cast_discovery_options(reply: &Value) -> Vec<CastOption> {
+    let mut seen = HashSet::new();
+    reply
+        .as_array()
+        .map(|devices| {
+            devices
+                .iter()
+                .filter_map(|device| {
+                    let id = device.get("id").and_then(Value::as_str)?;
+                    if id.is_empty() || !seen.insert(id.to_owned()) {
+                        return None;
+                    }
+                    let name = device
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(id);
+                    Some(CastOption {
+                        label: name.to_owned(),
+                        value: id.to_owned(),
+                        disabled: true,
+                        active: false,
+                        divider: false,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Picker states with this screen's own discovery rounds folded
+/// in: a remote protocol's loading flag and listed receivers
+/// replace the caller's (which never discovers those), while
+/// its busy/casting flags stay the caller's. Protocols the
+/// caller did not enable never appear.
+pub fn cast_picker_states(
+    states: &[CastProtocolState],
+    discovered: &[CastProtocolState],
+) -> Vec<CastProtocolState> {
+    states
+        .iter()
+        .map(|state| {
+            let mut merged = state.clone();
+            if let Some(found) = discovered
+                .iter()
+                .find(|found| found.protocol == state.protocol)
+            {
+                merged.loading = found.loading;
+                merged.options = found.options.clone();
+            }
+            merged
+        })
         .collect()
 }
 
@@ -4191,12 +4282,17 @@ pub fn cast_picker_icon_path(action: &str) -> Option<&'static str> {
 
 /// Cast device picker: every enabled protocol's rows in one list,
 /// a refresh choice, and the last error when the shell reports one.
-/// Choosing reports `(protocol id, value)`; discovery and the
-/// session itself are the shell's. The plain web build says casting
-/// is unavailable up front instead of failing on click, a running
-/// search and a starting session say so, an error offers retry
-/// through the same refresh path, and an unsearched list is empty,
-/// never dressed up as "no devices found".
+/// Choosing a DLNA row (or refreshing it) reports
+/// `(protocol id, value)` to the caller, whose shell commands
+/// run that session. Google Cast and FCast refresh here through
+/// `remote_cast_discover` and list what answered, disabled:
+/// discovery only, casting to them is not available in this
+/// shell yet and the picker says so. The plain web build says
+/// casting is unavailable up front instead of failing on click,
+/// a running search and a starting session say so, an error
+/// offers retry through the same refresh path, and an
+/// unsearched list is empty, never dressed up as "no devices
+/// found" (that wording waits for a finished search).
 #[component]
 pub fn CastMenu(
     #[prop(default = Vec::new())] states: Vec<CastProtocolState>,
@@ -4205,13 +4301,77 @@ pub fn CastMenu(
 ) -> impl IntoView {
     // Same shell probe the download file actions use; its absence
     // is the plain web build.
-    let status = cast_picker_status(&states, &error, download_shell_available());
-    let rows = cast_device_rows(&states);
-    let refreshing = states.iter().any(|state| state.loading);
-    let starting = states.iter().any(|state| state.busy);
+    let shell_available = download_shell_available();
+    // This screen's Google Cast/FCast discovery rounds. Local to
+    // the picker, so a caller re-render with fresh DLNA states
+    // starts the remote list over; the receivers are remembered
+    // in the shell either way.
+    let discovered = RwSignal::new(Vec::<CastProtocolState>::new());
+    let discovery_error = RwSignal::new(String::new());
+    let searched = RwSignal::new(false);
     let refresh_targets = cast_picker_refresh_targets(&states);
-    let unavailable = cast_picker_unavailable_protocols(&states);
-    let retry = status == CastPickerStatus::Error && !refresh_targets.is_empty();
+    let can_refresh = refresh_targets
+        .iter()
+        .any(|protocol| *protocol != CastProtocol::Dlna || on_choose.is_some());
+    let refresh = Callback::new(move |_: ()| {
+        if discovered.get_untracked().iter().any(|state| state.loading) {
+            return;
+        }
+        searched.set(true);
+        discovery_error.set(String::new());
+        for protocol in &refresh_targets {
+            let protocol = *protocol;
+            let Some((command, args)) = cast_discovery_command(protocol) else {
+                // DLNA refresh is the caller's command.
+                if let Some(on_choose) = on_choose {
+                    on_choose.run((protocol.id().to_owned(), "refresh".to_owned()));
+                }
+                continue;
+            };
+            discovered.update(|rounds| {
+                match rounds.iter_mut().find(|state| state.protocol == protocol) {
+                    Some(state) => state.loading = true,
+                    None => rounds.push(CastProtocolState {
+                        protocol,
+                        busy: false,
+                        casting: false,
+                        loading: true,
+                        options: Vec::new(),
+                    }),
+                }
+            });
+            invoke_shell_command(
+                command,
+                args,
+                Box::new(move |reply| {
+                    discovered.update(|rounds| {
+                        if let Some(state) =
+                            rounds.iter_mut().find(|state| state.protocol == protocol)
+                        {
+                            state.loading = false;
+                            if let Ok(reply) = &reply {
+                                state.options = cast_discovery_options(reply);
+                            }
+                        }
+                    });
+                    if let Err(message) = reply {
+                        // A failed browse is an error, never an
+                        // empty list; both protocols failing
+                        // keeps both messages.
+                        let message = format!("{}: {message}", protocol.name());
+                        discovery_error.update(|error| {
+                            if error.is_empty() {
+                                *error = message;
+                            } else {
+                                error.push_str("; ");
+                                error.push_str(&message);
+                            }
+                        });
+                    }
+                }),
+            );
+        }
+    });
     let icon = |action: &'static str| {
         cast_picker_icon_path(action).map(|path| {
             view! {
@@ -4237,137 +4397,157 @@ pub fn CastMenu(
     view! {
         <section class="castMenu">
             <h3>{tr("Video.Player.Cast", "Cast")}</h3>
-            {if status == CastPickerStatus::Unavailable {
-                view! {
-                    <p role="status">
-                        {tr(
-                            "Video.Player.Cast Unavailable",
-                            "Casting is not available in the web build. \
-                             Use the desktop app to cast to a device on \
-                             your network.",
-                        )}
-                    </p>
-                }
-                    .into_any()
-            } else {
-                view! {
-                    <div>
-                        {unavailable
-                            .into_iter()
-                            .map(|protocol| {
-                                view! {
-                                    <p role="status">
-                                        {tr_format(
-                                            "Video.Player.Cast Protocol Unavailable",
-                                            "{protocol} casting is not available \
-                                             in this shell yet.",
-                                            &[("protocol", protocol.name())],
-                                        )}
-                                    </p>
-                                }
-                            })
-                            .collect_view()}
-                        {(status == CastPickerStatus::Loading)
-                            .then(|| {
-                                view! {
-                                    <p role="status" aria-live="polite">
-                                        {tr(
-                                            "Video.Player.Cast Searching",
-                                            "Searching for devices…",
-                                        )}
-                                    </p>
-                                }
-                            })}
-                        {starting
-                            .then(|| {
-                                view! {
-                                    <p role="status" aria-live="polite">
-                                        {tr(
-                                            "Video.Player.Cast Starting",
-                                            "Starting cast…",
-                                        )}
-                                    </p>
-                                }
-                            })}
-                        {(!error.is_empty())
-                            .then(|| view! { <p role="alert">{error}</p> })}
-                        {(status == CastPickerStatus::Empty
-                            && !refresh_targets.is_empty())
-                        .then(|| {
-                            view! {
-                                <p role="status">
-                                    {tr(
-                                        "Video.Player.Cast Empty",
-                                        "No devices listed yet. Refresh to \
-                                         search your network.",
-                                    )}
-                                </p>
-                            }
-                        })}
-                        <ul>
-                            {rows
+            {move || {
+                let combined = cast_picker_states(&states, &discovered.get());
+                let remote_error = discovery_error.get();
+                let shown_error = if error.is_empty() {
+                    remote_error.clone()
+                } else {
+                    error.clone()
+                };
+                let status = cast_picker_status(&combined, &shown_error, shell_available);
+                let rows = cast_device_rows(&combined);
+                let refreshing = combined.iter().any(|state| state.loading);
+                let starting = combined.iter().any(|state| state.busy);
+                let discovery_only = cast_picker_discovery_only_protocols(&combined);
+                let retry = status == CastPickerStatus::Error && can_refresh;
+                if status == CastPickerStatus::Unavailable {
+                    view! {
+                        <p role="status">
+                            {tr(
+                                "Video.Player.Cast Unavailable",
+                                "Casting is not available in the web build. \
+                                 Use the desktop app to cast to a device on \
+                                 your network.",
+                            )}
+                        </p>
+                    }
+                        .into_any()
+                } else {
+                    view! {
+                        <div>
+                            {discovery_only
                                 .into_iter()
-                                .map(|row| {
-                                    let protocol = row.protocol.id().to_owned();
-                                    let value = row.value.clone();
+                                .map(|protocol| {
                                     view! {
-                                        <li>
-                                            <button
-                                                disabled=row.disabled
-                                                    || row.value.is_empty()
-                                                    || on_choose.is_none()
-                                                aria-pressed=row.active
-                                                on:click=move |_| {
-                                                    if let Some(on_choose) = on_choose {
-                                                        on_choose.run((
-                                                            protocol.clone(),
-                                                            value.clone(),
-                                                        ));
-                                                    }
-                                                }
-                                            >
-                                                {icon("device")}
-                                                {row.label}
-                                                {row.active.then(|| {
-                                                    view! {
-                                                        <span>
-                                                            {tr(
-                                                                "Video.Player.DLNA.Stop",
-                                                                "Stop casting",
-                                                            )}
-                                                        </span>
-                                                    }
-                                                })}
-                                            </button>
-                                        </li>
+                                        <p role="status">
+                                            {tr_format(
+                                                "Video.Player.Cast Discovery Only",
+                                                "{protocol} devices can be listed \
+                                                 here, but casting to them is not \
+                                                 available in this shell yet.",
+                                                &[("protocol", protocol.name())],
+                                            )}
+                                        </p>
                                     }
                                 })
                                 .collect_view()}
-                        </ul>
-                        <button
-                            disabled=refreshing || refresh_targets.is_empty()
-                                || on_choose.is_none()
-                            on:click=move |_| {
-                                if let Some(on_choose) = on_choose {
-                                    for protocol in &refresh_targets {
-                                        on_choose.run((
-                                            protocol.id().to_owned(),
-                                            "refresh".to_owned(),
-                                        ));
+                            {(status == CastPickerStatus::Loading)
+                                .then(|| {
+                                    view! {
+                                        <p role="status" aria-live="polite">
+                                            {tr(
+                                                "Video.Player.Cast Searching",
+                                                "Searching for devices…",
+                                            )}
+                                        </p>
                                     }
-                                }
-                            }
-                        >
-                            {icon(if retry { "retry" } else { "refresh" })}
-                            {if retry {
-                                tr("Global.Retry", "Retry")
-                            } else {
-                                tr("Theme Discovery.Refresh", "Refresh")
-                            }}
-                        </button>
-                    </div>
+                                })}
+                            {starting
+                                .then(|| {
+                                    view! {
+                                        <p role="status" aria-live="polite">
+                                            {tr(
+                                                "Video.Player.Cast Starting",
+                                                "Starting cast…",
+                                            )}
+                                        </p>
+                                    }
+                                })}
+                            {(!error.is_empty())
+                                .then(|| view! { <p role="alert">{error.clone()}</p> })}
+                            {(!remote_error.is_empty())
+                                .then(|| view! { <p role="alert">{remote_error}</p> })}
+                            {(status == CastPickerStatus::Empty && can_refresh)
+                                .then(|| {
+                                    view! {
+                                        <p role="status">
+                                            {if searched.get() {
+                                                tr(
+                                                    "Video.Player.Cast No Devices Found",
+                                                    "No devices found. Refresh to \
+                                                     search again.",
+                                                )
+                                            } else {
+                                                tr(
+                                                    "Video.Player.Cast Empty",
+                                                    "No devices listed yet. Refresh to \
+                                                     search your network.",
+                                                )
+                                            }}
+                                        </p>
+                                    }
+                                })}
+                            <ul>
+                                {rows
+                                    .into_iter()
+                                    .map(|row| {
+                                        let protocol = row.protocol.id().to_owned();
+                                        let protocol_name = (row.protocol
+                                            != CastProtocol::Dlna)
+                                            .then(|| row.protocol.name());
+                                        let value = row.value.clone();
+                                        view! {
+                                            <li>
+                                                <button
+                                                    disabled=row.disabled
+                                                        || row.value.is_empty()
+                                                        || on_choose.is_none()
+                                                    aria-pressed=row.active
+                                                    on:click=move |_| {
+                                                        if let Some(on_choose) = on_choose {
+                                                            on_choose.run((
+                                                                protocol.clone(),
+                                                                value.clone(),
+                                                            ));
+                                                        }
+                                                    }
+                                                >
+                                                    {icon("device")}
+                                                    {row.label}
+                                                    {protocol_name
+                                                        .map(|name| view! { <span>{name}</span> })}
+                                                    {row.active.then(|| {
+                                                        view! {
+                                                            <span>
+                                                                {tr(
+                                                                    "Video.Player.DLNA.Stop",
+                                                                    "Stop casting",
+                                                                )}
+                                                            </span>
+                                                        }
+                                                    })}
+                                                </button>
+                                            </li>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </ul>
+                            <button
+                                disabled=refreshing || !can_refresh
+                                on:click=move |_| refresh.run(())
+                            >
+                                {icon(if retry { "retry" } else { "refresh" })}
+                                {if retry {
+                                    tr("Global.Retry", "Retry")
+                                } else {
+                                    tr("Theme Discovery.Refresh", "Refresh")
+                                }}
+                            </button>
+                        </div>
+                    }
+                        .into_any()
                 }
-                    .into_any()
             }}
         </section>
     }
@@ -8669,15 +8849,85 @@ mod tests {
             cast_picker_status(&listed, "", true),
             CastPickerStatus::Ready
         );
-        // Only DLNA has a shell discovery command; Google Cast and
-        // FCast are named unavailable, never refreshed into an
-        // error, and a Google-only picker refreshes nothing.
-        assert_eq!(cast_picker_refresh_targets(&idle), [CastProtocol::Dlna]);
+        // Every enabled protocol refreshes now: DLNA through the
+        // caller, Google Cast/FCast through `remote_cast_discover`
+        // here. The remote two are discovery-only, never
+        // presented as castable.
         assert_eq!(
-            cast_picker_unavailable_protocols(&idle),
+            cast_picker_refresh_targets(&idle),
+            [
+                CastProtocol::Google,
+                CastProtocol::Fcast,
+                CastProtocol::Dlna
+            ]
+        );
+        assert_eq!(
+            cast_picker_discovery_only_protocols(&idle),
             [CastProtocol::Google, CastProtocol::Fcast]
         );
-        assert!(cast_picker_refresh_targets(&idle[..1]).is_empty());
+        assert_eq!(
+            cast_picker_refresh_targets(&idle[..1]),
+            [CastProtocol::Google]
+        );
+        // A casting Google Cast session refuses its own refresh
+        // (and disables DLNA's), so nothing refreshes.
+        let casting = vec![
+            CastProtocolState {
+                casting: true,
+                ..state(CastProtocol::Google, false, false, Vec::new())
+            },
+            state(CastProtocol::Dlna, false, false, Vec::new()),
+        ];
+        assert!(cast_picker_refresh_targets(&casting).is_empty());
+        // The command carries the protocol id the shell parses;
+        // DLNA keeps its own command and gets none here.
+        assert_eq!(
+            cast_discovery_command(CastProtocol::Google),
+            Some(("remote_cast_discover", json!({ "protocol": "google" })))
+        );
+        assert_eq!(
+            cast_discovery_command(CastProtocol::Fcast),
+            Some(("remote_cast_discover", json!({ "protocol": "fcast" })))
+        );
+        assert_eq!(cast_discovery_command(CastProtocol::Dlna), None);
+        // Discovery replies list disabled rows: id-less and
+        // duplicate rows drop, a missing name falls back to the
+        // id, and an empty reply is an empty list.
+        let found = cast_discovery_options(&json!([
+            {"id": "receiver-1", "name": "Bedroom"},
+            {"id": "receiver-2"},
+            {"id": "receiver-1", "name": "Duplicate"},
+            {"name": "No id"},
+            {"id": "", "name": "Empty id"}
+        ]));
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].label, "Bedroom");
+        assert_eq!(found[1].label, "receiver-2");
+        assert!(found.iter().all(|option| option.disabled && !option.active));
+        assert!(cast_discovery_options(&json!([])).is_empty());
+        assert!(cast_discovery_options(&json!({})).is_empty());
+        // A discovery round folds into its protocol's state
+        // (loading + rows), keeping the caller's busy flag, and
+        // never invents a protocol the caller did not enable.
+        let merged = cast_picker_states(
+            &idle,
+            &[
+                state(CastProtocol::Fcast, true, true, found.clone()),
+                state(CastProtocol::Google, false, false, found),
+            ],
+        );
+        assert!(!merged[0].loading && merged[0].options.len() == 2);
+        assert!(merged[1].loading && !merged[1].busy);
+        assert!(merged[2].options.is_empty());
+        assert_eq!(
+            cast_picker_status(&merged, "", true),
+            CastPickerStatus::Loading
+        );
+        let google_only = cast_picker_states(
+            &idle[..1],
+            &[state(CastProtocol::Fcast, false, false, Vec::new())],
+        );
+        assert_eq!(google_only.len(), 1);
         // A starting session locks its own device rows.
         let starting = vec![state(CastProtocol::Dlna, false, true, device)];
         assert!(cast_device_rows(&starting)[0].disabled);

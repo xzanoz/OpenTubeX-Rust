@@ -3942,6 +3942,14 @@ const PO_MAX_INTERPRETER_CHARS = 4 * 1024 * 1024
 const PO_MAX_PROGRAM_CHARS = 1024 * 1024
 const PO_MAX_INTEGRITY_TOKEN_CHARS = 64 * 1024
 const PO_MAX_TOKEN_CHARS = 16 * 1024
+// BotGuard returns a longer token when it does not trust the
+// attestation: YouTube serves such a session about a minute of
+// media, then withholds the rest pending attestation (SABR status
+// 2). The Electron host (src/main/attestedPoToken.js) retries the
+// BotGuard run up to 3 attempts and never keeps that minter;
+// another run usually returns an attested (short) token.
+const PO_MAX_ATTESTED_TOKEN_CHARS = 120
+const PO_MAX_ATTEST_ATTEMPTS = 3
 
 function requirePoVideoId(videoId) {
   if (typeof videoId !== 'string' || videoId.length > 64 ||
@@ -4202,6 +4210,13 @@ async function mintPoTokenInner(options = {}) {
     throw bridgeFail('po-token/mint-failed',
       'PO-token attestation was discarded during minting')
   }
+  if (token.length > PO_MAX_ATTESTED_TOKEN_CHARS) {
+    // Untrusted attestation: the token still buys about a minute,
+    // so it is returned, but its minter must not be kept or reused
+    // (mintPoToken retries a fresh BotGuard run instead).
+    if (mintSeq === poMintSeq) discardAttestation()
+    return token
+  }
   if (mintSeq === poMintSeq) {
     poMinter = minter
     poValidForSecs = validForSecs
@@ -4212,15 +4227,25 @@ async function mintPoTokenInner(options = {}) {
 /**
  * mintPoTokenInner with every failure coded: plain errors from the
  * BotGuard run, its requests or the interpreter become
- * po-token/mint-failed instead of leaking raw.
+ * po-token/mint-failed instead of leaking raw. A long (untrusted)
+ * token retries a fresh BotGuard run, up to PO_MAX_ATTEST_ATTEMPTS
+ * in total, as the Electron host does; a failed retry keeps the
+ * long token, which still serves about a minute pending
+ * attestation, rather than failing playback outright.
  */
 export async function mintPoToken(options = {}) {
-  try {
-    return await mintPoTokenInner(options)
-  } catch (error) {
-    if (error instanceof BridgeError) throw error
-    throw bridgeFail('po-token/mint-failed', 'PO-token minting failed', error)
+  let token
+  for (let attempt = 1; attempt <= PO_MAX_ATTEST_ATTEMPTS; attempt++) {
+    try {
+      token = await mintPoTokenInner(options)
+    } catch (error) {
+      if (token) return token
+      if (error instanceof BridgeError) throw error
+      throw bridgeFail('po-token/mint-failed', 'PO-token minting failed', error)
+    }
+    if (token.length <= PO_MAX_ATTESTED_TOKEN_CHARS) return token
   }
+  return token
 }
 
 /** Mints from the current attestation without a BotGuard run; null if none. */
@@ -4231,6 +4256,13 @@ export async function mintFromAttestation(videoId) {
     const token = await poMinter.mintAsWebsafeString(videoId)
     if (!isPoToken(token)) {
       throw bridgeFail('po-token/mint-failed', 'Minting from attestation returned no token')
+    }
+    if (token.length > PO_MAX_ATTESTED_TOKEN_CHARS) {
+      // Same untrusted-attestation rule as a full mint: drop the
+      // minter and answer null, so the caller runs BotGuard again
+      // instead of reusing a session YouTube only half-serves.
+      discardAttestation()
+      return null
     }
     return token
   } catch (error) {
