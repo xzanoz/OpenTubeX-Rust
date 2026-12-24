@@ -3811,6 +3811,7 @@ pub fn run() {
             po_token::po_token_generate,
             po_token::po_token_mint_from_attestation,
             po_token::po_token_discard_attestation,
+            po_token::po_token_fetch,
             tray::tray_state,
             tray::tray_set_visible,
             tray::tray_toggle,

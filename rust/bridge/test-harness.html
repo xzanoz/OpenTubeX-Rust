@@ -71,6 +71,12 @@
     "Browser gate harness", for the exact commands. Open this
     harness at
     <code>http://127.0.0.1:8765/rust/bridge/test-harness.html</code>
+    (or, from the dist serving itself, its unlisted copy at
+    <code>.../dist/test-harness.html</code>, which
+    <code>build-dist.sh</code> syncs byte-identical and
+    <code>--verify</code> requires unlinked from the app; a real
+    phone opening that same dist serving opens the harness there,
+    and the SHA-256 dist stamp below binds the run to that dist)
     and the app at
     <code>http://127.0.0.1:8765/rust/crates/opentubex-web/dist/</code>,
     same origin, console open.</li>
@@ -297,7 +303,9 @@
 <h2>Dist assets, locales, real fetch</h2>
 <p>
   Fetches the built web dist beside this page
-  (<code>../crates/opentubex-web/dist/</code>), including the locale
+  (<code>../crates/opentubex-web/dist/</code> from the repo copy,
+  <code>./</code> from the unlisted <code>dist/test-harness.html</code>
+  copy), including the locale
   YAML the app loads at startup, then makes one real cross-origin
   Invidious search request to the first CORS instance in the bundled
   <code>static/invidious-instances.json</code>. A failed search is
@@ -389,7 +397,7 @@
   Checks that the three vendored bgutils-js <code>4.0.3</code> subpath
   builds the bridge expects (<code>botguard</code>, <code>utils</code>,
   <code>webpo</code>) load from the local dist copy
-  (<code>../crates/opentubex-web/dist/bgutils/&lt;key&gt;.js</code>,
+  (<code>dist/bgutils/&lt;key&gt;.js</code> under the dist above,
   the <code>./bgutils/&lt;key&gt;.js</code> app-local asset
   <code>isLocalBgutilsUrl</code> accepts, synced by
   <code>build-dist.sh</code> from
@@ -788,7 +796,17 @@ function evaluateClean () {
 }
 publishGate()
 
-const DIST = '../crates/opentubex-web/dist/'
+// Two homes, one page: the repo copy gates the dist beside it;
+// the unlisted dist copy (build-dist.sh syncs it byte-identical
+// beside index.html/player-bridge.js, so the static bridge import
+// above resolves in both) gates its own serving, which is what a
+// real phone opening that dist can reach. The SHA-256 stamp in
+// the dist check binds either run to the dist it measured; a
+// copy dropped anywhere else reads './' and fails that check
+// unless a real dist layout sits beside it.
+const DIST = location.pathname.endsWith('/rust/bridge/test-harness.html')
+  ? '../crates/opentubex-web/dist/'
+  : './'
 
 function showEnv () {
   const lines = [

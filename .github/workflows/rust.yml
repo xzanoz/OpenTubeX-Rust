@@ -989,19 +989,25 @@ jobs:
       # second failure; the summary records each step outcome
       # separately, and upload success never turns a failed
       # build or verify green.
-      # Install proof, emulator only: the same pinned action,
-      # image, and KVM setup android-tests.yml already runs.
-      # The x86_64 debug APK is installed, launched, and sent
-      # an opentubex:// VIEW intent; the arm64 APK/AAB above
-      # are content- and signature-verified only, because no
-      # arm64 device or emulator runs here.
+      # Install and first-render proof, emulator only: the
+      # same pinned action, image, and KVM setup
+      # android-tests.yml already runs. The x86_64 debug APK
+      # is installed and launched, its home screen must render
+      # non-blank and settle in a screenshot, its tab session
+      # must be written through the Tauri IPC bridge, and an
+      # opentubex:// watch deep link (fake video id, nothing
+      # plays) must render the watch route in the same
+      # process; screenshots, UI dump, session file, and
+      # logcat are uploaded as evidence below. The arm64
+      # APK/AAB above are content- and signature-verified
+      # only, because no arm64 device or emulator runs here.
       - name: Enable KVM for the emulator
         timeout-minutes: 5
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Install and launch x86_64 debug APK on emulator
+      - name: Install, launch, and render-check x86_64 debug APK on emulator
         id: emulator-android
         timeout-minutes: 25
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
@@ -1026,6 +1032,23 @@ jobs:
             test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
             test "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
             bash rust/ci/android-emulator-smoke.sh
+      # Render evidence even when the emulator step failed
+      # partway, so a red run still shows the last frame,
+      # session file, and logcat instead of only a log.
+      # error, not warn, when the emulator step ran: the
+      # summary names this artifact, so green must prove it
+      # was uploaded. Skipped when the emulator step never
+      # ran (an earlier build failure already turned the job
+      # red and produced no evidence to upload).
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload-android-evidence
+        if: ${{ !cancelled() && steps.emulator-android.outcome != 'skipped' }}
+        timeout-minutes: 5
+        with:
+          name: opentubex-android-emulator-evidence
+          path: rust/ci/smoke-evidence/android
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload-android
         if: ${{ !cancelled() }}
@@ -1047,12 +1070,13 @@ jobs:
           BUILD_OUTCOME: ${{ steps.build-android.outcome }}
           VERIFY_OUTCOME: ${{ steps.verify-android.outcome }}
           EMULATOR_OUTCOME: ${{ steps.emulator-android.outcome }}
+          EVIDENCE_OUTCOME: ${{ steps.upload-android-evidence.outcome }}
           UPLOAD_OUTCOME: ${{ steps.upload-android.outcome }}
         run: |
           {
             echo "## Android (Tauri)"
-            echo "Build step outcome: $BUILD_OUTCOME; artifact verify step outcome: $VERIFY_OUTCOME; emulator install step outcome: $EMULATOR_OUTCOME; upload step outcome: $UPLOAD_OUTCOME. Only success for all four proves the artifacts below exist as described and the x86_64 APK installed and launched; failure, skipped, or cancelled proves nothing about them, even if an upload of partial output succeeded."
-            echo "Hard gate when those pass: cargo clippy for aarch64-linux-android plus debug builds from the committed gen/android project (arm64 APK and AAB, x86_64 APK, Gradle debug key), uploaded as opentubex-shell-android-debug (retention 7 days). In every built debug APK: verified signature, package id org.opentubex.app.dev, minSdk 26, debuggable flag, launchable MainActivity, a shell library that is an ELF for the ABI its path claims, dex magic in every dex entry, and one VIEW/BROWSABLE intent-filter with android:scheme opentubex. In every built debug AAB: BundleConfig.pb, base manifest, an AArch64 ELF shell library, and dex magic in every base dex entry only; its protobuf manifest is not re-asserted for package or scheme. The x86_64 APK was installed on an API 35 google_apis emulator, launched, and sent an opentubex:// VIEW intent, staying running and resumed."
+            echo "Build step outcome: $BUILD_OUTCOME; artifact verify step outcome: $VERIFY_OUTCOME; emulator render step outcome: $EMULATOR_OUTCOME; evidence upload outcome: $EVIDENCE_OUTCOME; upload step outcome: $UPLOAD_OUTCOME. Only success for all five proves the artifacts below exist as described and the x86_64 APK installed, launched, and rendered as described; failure, skipped, or cancelled proves nothing about them, even if an upload of partial output succeeded."
+            echo "Hard gate when those pass: cargo clippy for aarch64-linux-android plus debug builds from the committed gen/android project (arm64 APK and AAB, x86_64 APK, Gradle debug key), uploaded as opentubex-shell-android-debug (retention 7 days). In every built debug APK: verified signature, package id org.opentubex.app.dev, minSdk 26, debuggable flag, launchable MainActivity, a shell library that is an ELF for the ABI its path claims, dex magic in every dex entry, and one VIEW/BROWSABLE intent-filter with android:scheme opentubex. In every built debug AAB: BundleConfig.pb, base manifest, an AArch64 ELF shell library, and dex magic in every base dex entry only; its protobuf manifest is not re-asserted for package or scheme. The x86_64 APK was installed on an API 35 google_apis emulator and launched; its home screen rendered non-blank and settled in a screenshot, its tab session was written through the Tauri IPC bridge, and an opentubex:// watch deep link with a fake video id rendered the watch route (black player area in the screenshot, watch route in the session file, no bridge failure text in the UI dump when the WebView exposes text) in the same process, staying running and resumed, with no fatal logcat signature. Screenshots, UI dump, session file, metrics, and logcat are in opentubex-android-emulator-evidence (retention 7 days). This is emulator first-render evidence, not a physical device and not playback: nothing played."
             echo "Not covered: install or launch of the arm64 APK/AAB on a device or arm64 emulator, other ABIs, release build (minify/R8) or signed release APK/AAB (the debug AAB is not Play-uploadable), Play upload, playback."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -1277,17 +1301,35 @@ jobs:
       # already-red run this can add a second failure; the job
       # was failing either way and the summary records both
       # step outcomes separately.
-      # Install proof, simulator only: boot an iPhone
-      # simulator at or above the bundle's MinimumOSVersion,
-      # install the unsigned .app, launch it, and send an
-      # opentubex:// URL. The runtime check above only proved
-      # a runtime exists; this proves the bundle installs and
-      # starts on one. Still no device, signing, or IPA.
-      - name: Install and launch simulator app
+      # Install and first-render proof, simulator only: boot
+      # an iPhone simulator at or above the bundle's
+      # MinimumOSVersion, install the unsigned .app, launch
+      # it, require a non-blank settled home screenshot and a
+      # tab session written through the Tauri IPC bridge, then
+      # send an opentubex:// watch URL (fake video id,
+      # nothing plays) and require the watch route to render
+      # in the same process. The runtime check above only
+      # proved a runtime exists; this proves the bundle
+      # installs, starts, and renders on one. Still no
+      # device, signing, or IPA.
+      - name: Install, launch, and render-check simulator app
         id: simulator-ios
         shell: bash
         timeout-minutes: 15
         run: python3 rust/ci/ios-simulator-smoke.py
+      # Render evidence even when the simulator step failed
+      # partway, like the Android evidence upload. error, not
+      # warn, when the simulator step ran; skipped when it
+      # never ran and no evidence exists.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload-ios-evidence
+        if: ${{ !cancelled() && steps.simulator-ios.outcome != 'skipped' }}
+        timeout-minutes: 5
+        with:
+          name: opentubex-ios-simulator-evidence
+          path: rust/ci/smoke-evidence/ios
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload-ios-app
         if: ${{ !cancelled() }}
@@ -1388,14 +1430,15 @@ jobs:
           BUILD_OUTCOME: ${{ steps.build-ios.outcome }}
           VERIFY_OUTCOME: ${{ steps.verify-ios.outcome }}
           SIMULATOR_OUTCOME: ${{ steps.simulator-ios.outcome }}
+          EVIDENCE_OUTCOME: ${{ steps.upload-ios-evidence.outcome }}
           APP_UPLOAD_OUTCOME: ${{ steps.upload-ios-app.outcome }}
           PROJECT_UPLOAD_OUTCOME: ${{ steps.upload-gen-apple.outcome }}
         run: |
           {
             echo "## iOS (Tauri)"
             echo "Hard gate on push and manual dispatch, skipped on pull requests: a green push or dispatch run means this simulator build passed; a green PR run says nothing about iOS."
-            echo "Build step outcome: $BUILD_OUTCOME; artifact verify step outcome: $VERIFY_OUTCOME; simulator install step outcome: $SIMULATOR_OUTCOME; .app upload outcome: $APP_UPLOAD_OUTCOME; gen/apple upload outcome: $PROJECT_UPLOAD_OUTCOME. Only success for all five proves the artifacts below exist as described and the .app installed and launched; failure, skipped, or cancelled proves nothing about them, even if an upload of partial output succeeded."
-            echo "When those pass: cargo clippy for aarch64-apple-ios plus an unsigned simulator build (aarch64-sim, --no-sign); in every built .app, bundle identifier org.opentubex.app, DTPlatformName iphonesimulator, MinimumOSVersion 17.4, a non-empty version string, an exact opentubex CFBundleURLSchemes entry, and an arm64 Mach-O executable are asserted, and the .app was installed on an iPhone simulator at or above iOS 17.4, launched, and sent an opentubex:// URL, staying running as the same process until terminated."
+            echo "Build step outcome: $BUILD_OUTCOME; artifact verify step outcome: $VERIFY_OUTCOME; simulator render step outcome: $SIMULATOR_OUTCOME; evidence upload outcome: $EVIDENCE_OUTCOME; .app upload outcome: $APP_UPLOAD_OUTCOME; gen/apple upload outcome: $PROJECT_UPLOAD_OUTCOME. Only success for all six proves the artifacts below exist as described and the .app installed, launched, and rendered as described; failure, skipped, or cancelled proves nothing about them, even if an upload of partial output succeeded."
+            echo "When those pass: cargo clippy for aarch64-apple-ios plus an unsigned simulator build (aarch64-sim, --no-sign); in every built .app, bundle identifier org.opentubex.app, DTPlatformName iphonesimulator, MinimumOSVersion 17.4, a non-empty version string, an exact opentubex CFBundleURLSchemes entry, and an arm64 Mach-O executable are asserted, and the .app was installed on an iPhone simulator at or above iOS 17.4 and launched; its home screen rendered non-blank and settled in a screenshot, its tab session was written through the Tauri IPC bridge, and an opentubex:// watch URL with a fake video id rendered the watch route (black player area in the screenshot, watch route in the session file) in the same process until terminated. simctl has no UI-text dump, so unlike Android the player-bridge failure text is not read back on iOS; the session file, screenshots, metrics, and simulator log are in opentubex-ios-simulator-evidence (retention 7 days). This is simulator first-render evidence, not a physical device and not playback: nothing played."
             echo "Evidence artifacts, when their upload outcomes above are success: opentubex-shell-ios-simulator (.app, retention 7 days) and opentubex-gen-apple-generated (gen/apple project without build/, Pods/, DerivedData/, .build/, .tauri/ or xcuserdata/ byproducts, generated in CI and not yet committed, for review and committing like gen/android, retention 14 days; the log step before its upload lists its files)."
             echo "Not covered: device build, signing, IPA, TestFlight/App Store, x86_64 simulator build, install or launch on a device, playback."
           } >> "$GITHUB_STEP_SUMMARY"

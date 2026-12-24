@@ -9,9 +9,10 @@
 //! This module is that host.
 //!
 //! Caller boundary: the coordinator registers `mod po_token;`,
-//! manages one [`PoTokenState`], and adds the four commands to
+//! manages one [`PoTokenState`], and adds the five commands to
 //! `generate_handler!` (`po_token_status` included, so the
-//! renderer can learn the mobile fallback before minting).
+//! renderer can learn the mobile fallback before minting, and
+//! `po_token_fetch`, the mint window's one shell fetch below).
 //! The renderer supplies the session context,
 //! attestation data, and yt config, exactly as the Electron
 //! renderer did. It does not choose what code runs in the
@@ -24,10 +25,30 @@
 //! `validate_bgutils_urls`). No
 //! capability entry is wanted for the `po-token` window: it must
 //! keep no core permissions, and results come back by polling
-//! `eval_with_callback`, never by IPC from that window. The
-//! commands also reject any caller that is not a shell window
-//! (`main` / `window-<n>`), so the minting window cannot invoke
-//! them itself even if an ACL entry ever lets it reach IPC.
+//! `eval_with_callback`. The renderer commands reject any caller
+//! that is not a shell window (`main` / `window-<n>`), so the
+//! minting window cannot invoke them itself even if an ACL entry
+//! ever lets it reach IPC. The one IPC from that window is
+//! `po_token_fetch`, the shell half of the bridge's mint
+//! requests: the initialization script captures the Tauri
+//! `invoke` handle in a closure, replaces `window.fetch` with a
+//! shim that forwards only https requests to that command, and
+//! the bridge script then deletes the Tauri globals. That
+//! deletion is best-effort (Tauri defines the internals object
+//! non-configurable), so the bound is the command itself, not
+//! the hiding: page code that reaches an `invoke` handle anyway
+//! (the evaluated BotGuard interpreter included) can ask for
+//! nothing the shim could not. The command
+//! accepts calls from the `po-token` window alone, only while
+//! an attest is in flight, and only the three request shapes
+//! the bridge makes (the `/att/get` and `GenerateIT` POSTs on
+//! `www.youtube.com`, and a GET of the interpreter on a pinned
+//! host), with allowlisted headers and capped bodies both ways,
+//! over the attest's own proxy route. Anything refused before
+//! sending answers `po-token/fetch-unavailable`, and the shim
+//! then falls back to the webview's native fetch, which is also
+//! what serves the data page, whose non-local origin Tauri's
+//! ACL refuses custom commands from.
 //!
 //! The re-mint loop lives in the bridge: its `mintPoToken`
 //! retries a token pending attestation up to three BotGuard
@@ -103,13 +124,24 @@
 //! so the bgutils dynamic `import()` is same-origin instead of
 //! a cross-origin module load from the opaque (`null`) origin
 //! of a `data:` page. That removes the import half of the CORS
-//! question by construction; it does not remove the fetch
-//! half. Tauri exposes no session header rewrite, so the
+//! question by construction. The fetch half is answered by
+//! routing the bridge's three mint requests through the shell
+//! (`po_token_fetch` above): the vendored bgutils-js makes no
+//! fetch of its own (its `getChallenge` takes an injected
+//! `fetchFunction` the bridge never passes; the bridge fetches
+//! att/get, the interpreter, and GenerateIT itself through the
+//! global `fetch` the shim replaces), so no mint request needs
+//! a CORS answer from YouTube/Google on the app-local page.
+//! What the shim cannot govern is the evaluated interpreter's
+//! own network surface (XHR, beacons, a fresh native fetch):
+//! that code already ran with the webview's network, and the
+//! shim only adds the bounded, allowlisted channel above.
+//! Tauri exposes no session header rewrite, so the
 //! Electron referer/CORS injection, permission handlers, and
 //! spellchecker switch have no equivalent here, and whether
-//! YouTube/Google answer the bridge's fetches (att/get, the
-//! interpreter, GenerateIT) with CORS headers for the
-//! app-local origin is a runtime question CI cannot answer.
+//! the data page's native fetches are answered with CORS
+//! headers for the `null` origin is still a runtime question
+//! CI cannot answer.
 //! So a mint that fails at the import or challenge stage
 //! (`po-token/library-missing`, `po-token/challenge-failed`),
 //! on a network-shaped failure later in the run (a CORS
@@ -259,13 +291,23 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const BRIDGE_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The route `po_token_fetch` must take: `None` while no attest
+/// is in flight (the command refuses, and the shim falls back to
+/// the webview fetch), `Some(proxy)` during one, carrying that
+/// attest's proxy so the shell fetch attests the same IP the
+/// webview would have. The proxy URL can carry a password; it
+/// is never logged or returned.
+type FetchRoute = Arc<Mutex<Option<Option<String>>>>;
+
 /// Managed state: the queue sender (worker spawned on first use,
-/// like the source's first-call `sharedInit`) and whether a live
+/// like the source's first-call `sharedInit`), whether a live
 /// attestation exists, so mint-from-attestation can resolve
-/// `null` at once instead of queueing behind a BotGuard run.
+/// `null` at once instead of queueing behind a BotGuard run,
+/// and the in-flight attest's fetch route.
 pub struct PoTokenState {
     queue: Mutex<Option<SyncSender<Job>>>,
     attested: Arc<AtomicBool>,
+    fetch_route: FetchRoute,
 }
 
 impl PoTokenState {
@@ -273,6 +315,7 @@ impl PoTokenState {
         Self {
             queue: Mutex::new(None),
             attested: Arc::new(AtomicBool::new(false)),
+            fetch_route: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -290,7 +333,8 @@ impl PoTokenState {
             let (sender, receiver) = std::sync::mpsc::sync_channel(QUEUE_CAPACITY);
             let app = app.clone();
             let attested = Arc::clone(&self.attested);
-            std::thread::spawn(move || worker(app, receiver, attested));
+            let fetch_route = Arc::clone(&self.fetch_route);
+            std::thread::spawn(move || worker(app, receiver, attested, fetch_route));
             sender
         })
     }
@@ -1170,21 +1214,22 @@ fn require_object(value: &Value, name: &str) -> Result<(), String> {
 /// GenerateIT API host (`jnn-pa.googleapis.com`) is unaffected:
 /// the bridge builds that URL itself, it never arrives as an
 /// interpreter URL.
+const INTERPRETER_HOSTS: [&str; 11] = [
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtube-nocookie.com",
+    "www.youtube-nocookie.com",
+    "google.com",
+    "www.google.com",
+    "gstatic.com",
+    "www.gstatic.com",
+    "ssl.gstatic.com",
+];
+
 fn interpreter_host(host: &str) -> bool {
-    matches!(
-        host,
-        "youtube.com"
-            | "www.youtube.com"
-            | "m.youtube.com"
-            | "music.youtube.com"
-            | "youtube-nocookie.com"
-            | "www.youtube-nocookie.com"
-            | "google.com"
-            | "www.google.com"
-            | "gstatic.com"
-            | "www.gstatic.com"
-            | "ssl.gstatic.com"
-    )
+    INTERPRETER_HOSTS.contains(&host)
 }
 
 /// The challenge the bridge will run, judged before enqueueing.
@@ -1301,6 +1346,144 @@ fn validate_challenge(initial: &Value, context: &Value) -> Result<(), String> {
         return Err("bgChallenge interpreterUrl is not a YouTube https URL".to_string());
     }
     Ok(())
+}
+
+/// Refusal prefix for a mint fetch the shell will not send at
+/// all: the shim reads it and falls back to the webview's
+/// native fetch, so it must only ever mark pre-send refusals,
+/// never a request that may already have reached YouTube.
+const FETCH_UNAVAILABLE: &str = "po-token/fetch-unavailable";
+
+fn fetch_unavailable(reason: &str) -> String {
+    format!("{FETCH_UNAVAILABLE}: {reason}")
+}
+
+/// One validated mint fetch: exactly a request shape the bridge
+/// makes, nothing the mint window invents. No `Debug`: the
+/// headers and body carry session identifiers and the
+/// BotGuard response.
+struct MintFetch {
+    url: String,
+    host: &'static str,
+    method: &'static str,
+    headers: Vec<(String, String)>,
+    body: Option<String>,
+    max_response_bytes: usize,
+}
+
+/// The headers the bridge's three mint requests carry, matched
+/// lowercase as `Headers` normalizes them. Anything else (a
+/// cookie, an authorization, a referer) is refused, so the
+/// shell fetch can never be aimed with credentials attached.
+const MINT_FETCH_HEADERS: [&str; 8] = [
+    "accept",
+    "user-agent",
+    "content-type",
+    "x-goog-api-key",
+    "x-goog-visitor-id",
+    "x-user-agent",
+    "x-youtube-client-name",
+    "x-youtube-client-version",
+];
+
+/// Judges one `po_token_fetch` call before anything is sent.
+/// The vendored bgutils-js fetches nothing itself; the bridge's
+/// `poRequest` makes exactly three requests, and only those
+/// shapes pass: the `/att/get` POST (context plus eacrToken,
+/// within the bridge's serialized caps) and the `GenerateIT`
+/// POST on `www.youtube.com`, and the interpreter GET on a
+/// pinned [`INTERPRETER_HOSTS`] host, the same pin
+/// `validate_challenge` applies to the URL the renderer hands
+/// over. Response caps mirror the bridge's `PO_MAX_*_BYTES`.
+/// Errors name the refusal class only, never the URL, a header
+/// value, or the body.
+fn validate_mint_fetch(
+    url: &str,
+    method: &str,
+    headers: &Value,
+    body: Option<String>,
+) -> Result<MintFetch, String> {
+    let refuse = |reason: &str| -> Result<MintFetch, String> { Err(fetch_unavailable(reason)) };
+    if url.len() > 8 * 1024
+        || !url
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b'\\')
+    {
+        return refuse("mint fetch URL is not allowed");
+    }
+    let parsed = match tauri::Url::parse(url) {
+        Ok(parsed) => parsed,
+        Err(_) => return refuse("mint fetch URL is not allowed"),
+    };
+    let host = parsed.host_str().and_then(|host| {
+        INTERPRETER_HOSTS
+            .iter()
+            .find(|pinned| **pinned == host)
+            .copied()
+    });
+    let Some(host) = host else {
+        return refuse("mint fetch host is not allowed");
+    };
+    if parsed.scheme() != "https"
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return refuse("mint fetch URL is not allowed");
+    }
+    let (method, max_response_bytes, max_body_bytes) = match (method, host, parsed.path()) {
+        ("POST", "www.youtube.com", "/youtubei/v1/att/get")
+            if parsed.query() == Some("prettyPrint=false&alt=json") =>
+        {
+            ("POST", 1024 * 1024, 1024 * 1024)
+        }
+        ("POST", "www.youtube.com", "/api/jnn/v1/GenerateIT") if parsed.query().is_none() => {
+            ("POST", 512 * 1024, 1024 * 1024)
+        }
+        ("GET", _, _) => ("GET", 4 * 1024 * 1024, 0),
+        _ => return refuse("mint fetch request is not allowed"),
+    };
+    match &body {
+        Some(body) if method == "POST" && body.len() <= max_body_bytes => {}
+        None if method == "GET" => {}
+        _ => return refuse("mint fetch body is not allowed"),
+    }
+    let Some(entries) = headers.as_array() else {
+        return refuse("mint fetch headers are not allowed");
+    };
+    if entries.len() > MINT_FETCH_HEADERS.len() {
+        return refuse("mint fetch headers are not allowed");
+    }
+    let mut validated: Vec<(String, String)> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(pair) = entry.as_array() else {
+            return refuse("mint fetch headers are not allowed");
+        };
+        let (Some(name), Some(value)) = (
+            pair.first().and_then(Value::as_str),
+            pair.get(1).and_then(Value::as_str),
+        ) else {
+            return refuse("mint fetch headers are not allowed");
+        };
+        if pair.len() != 2
+            || !MINT_FETCH_HEADERS.contains(&name)
+            || validated.iter().any(|(seen, _)| seen == name)
+            || value.len() > 16 * 1024
+            || !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+        {
+            return refuse("mint fetch headers are not allowed");
+        }
+        validated.push((name.to_string(), value.to_string()));
+    }
+    Ok(MintFetch {
+        url: url.to_string(),
+        host,
+        method,
+        headers: validated,
+        body,
+        max_response_bytes,
+    })
 }
 
 /// Serialized length of `value` when it fits `cap`, judged by
@@ -1518,12 +1701,34 @@ fn expose_bridge(source: &str) -> String {
     script
 }
 
+/// The mint window's `window.fetch`, replaced before the bridge
+/// script deletes the Tauri globals: the `invoke` handle is
+/// captured in this closure and never exposed, https requests
+/// with a string body forward to `po_token_fetch`, and anything
+/// the shell refuses before sending (`po-token/fetch-unavailable`,
+/// or the ACL refusal the data page's non-local origin earns)
+/// falls back to the native fetch, so the data page and dev
+/// mint exactly as before. A failure after sending surfaces as
+/// the `TypeError: Failed to fetch` a CORS refusal takes, never
+/// a second send of the att/get or GenerateIT body. The answer
+/// is rebuilt as a `Response` with the upstream status and the
+/// capped body text; cookies are never sent and redirects never
+/// followed, matching the bridge's `credentials: 'omit'` and
+/// `redirect: 'error'` by construction. The bridge's abort
+/// signal is not forwarded: its own timeout race settles the
+/// call, and the shell request is bounded on its side.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+const MINT_FETCH_SHIM: &str = r#"(function(){var invoke=window.__TAURI_INTERNALS__&&window.__TAURI_INTERNALS__.invoke;if(!invoke)return;var nativeFetch=window.fetch.bind(window);window.fetch=async function(input,init){init=init||{};var url=typeof input==='string'?input:(input&&input.url);var method=String(init.method||(input&&input.method)||'GET').toUpperCase();if(typeof url!=='string'||!/^https:\/\//i.test(url))return nativeFetch(input,init);if(init.body!=null&&typeof init.body!=='string')return nativeFetch(input,init);if(typeof input!=='string'&&method!=='GET'&&method!=='HEAD'&&init.body==null)return nativeFetch(input,init);var headers=[];var given=init.headers||{};if(typeof Headers!=='undefined'&&given instanceof Headers){given.forEach(function(value,name){headers.push([name,value]);});}else if(Array.isArray(given)){headers=given;}else{Object.keys(given).forEach(function(name){headers.push([name,given[name]]);});}if(!headers.some(function(pair){return String(pair[0]).toLowerCase()==='user-agent';}))headers.push(['user-agent',navigator.userAgent]);var answer;try{answer=await invoke('po_token_fetch',{url:url,method:method,headers:headers,body:typeof init.body==='string'?init.body:null});}catch(error){var message=String((error&&error.message)||error);if(message.indexOf('po-token/fetch-unavailable')===0||message.indexOf('not allowed by ACL')>=0)return nativeFetch(input,init);throw new TypeError('Failed to fetch');}return new Response(answer.text?answer.text:null,{status:answer.status});};})();
+"#;
+
 /// The initialization script for the minting window: the bridge
 /// plus the shell's own bgutils-js URLs injected as
 /// `window.OpenTubeXHost.bgutilsUrls`, the bridge's documented
 /// host fallback, frozen so page code cannot repoint it. The
 /// generate payload carries the same validated URLs, so the
 /// injection is the fallback, not a second source of truth.
+/// The fetch shim runs before the bridge script deletes the
+/// Tauri globals it captures its `invoke` handle from.
 #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 fn bridge_script() -> String {
     let urls = serde_json::Value::Object(
@@ -1533,7 +1738,8 @@ fn bridge_script() -> String {
             .collect(),
     );
     format!(
-        "window.OpenTubeXHost=Object.freeze({{bgutilsUrls:Object.freeze({urls})}});\n{}",
+        "window.OpenTubeXHost=Object.freeze({{bgutilsUrls:Object.freeze({urls})}});\n{}\n{}",
+        MINT_FETCH_SHIM,
         expose_bridge(include_str!("../../bridge/player-bridge.js"))
     )
 }
@@ -1792,7 +1998,12 @@ fn job_reply(job: &Job) -> Reply {
 /// The queue owner. Runs jobs one at a time, wakes at attestation
 /// expiry to release the window, and keeps the shared `attested`
 /// flag in step with the attestation it holds.
-fn worker(app: tauri::AppHandle, receiver: Receiver<Job>, attested: Arc<AtomicBool>) {
+fn worker(
+    app: tauri::AppHandle,
+    receiver: Receiver<Job>,
+    attested: Arc<AtomicBool>,
+    fetch_route: FetchRoute,
+) {
     // A previous process may have died with the mint window's
     // data directory on disk (crash, kill); no attestation
     // exists yet in this process, so clear any stale session
@@ -1802,6 +2013,7 @@ fn worker(app: tauri::AppHandle, receiver: Receiver<Job>, attested: Arc<AtomicBo
     let mut host = Host {
         app,
         attested,
+        fetch_route,
         first_time: true,
         attestation: None,
         last_args: None,
@@ -1833,6 +2045,7 @@ fn worker(app: tauri::AppHandle, receiver: Receiver<Job>, attested: Arc<AtomicBo
                         }
                     }));
                     if outcome.is_err() {
+                        host.clear_fetch_route();
                         host.discard();
                     }
                     continue;
@@ -1869,6 +2082,7 @@ fn worker(app: tauri::AppHandle, receiver: Receiver<Job>, attested: Arc<AtomicBo
             // The host may be mid-mint; start from nothing and
             // answer honestly instead of hanging the caller and
             // every job queued behind it.
+            host.clear_fetch_route();
             host.discard();
             reply.send_error("PO token worker recovered from an internal error".to_string());
         }
@@ -1878,6 +2092,10 @@ fn worker(app: tauri::AppHandle, receiver: Receiver<Job>, attested: Arc<AtomicBo
 struct Host {
     app: tauri::AppHandle,
     attested: Arc<AtomicBool>,
+    /// Shared with `po_token_fetch`; armed only while `attest`
+    /// runs, so the mint window's shell fetch exists exactly as
+    /// long as the BotGuard run it serves.
+    fetch_route: FetchRoute,
     first_time: bool,
     attestation: Option<Attestation>,
     /// Arguments of the last successful generate, kept only so
@@ -2066,11 +2284,32 @@ impl Host {
     /// explain (bgutils import or challenge fetch refused) is
     /// retried exactly once on the other origin's page; see
     /// [`mint_page_attempts`].
+    /// Disarms the mint window's shell fetch. Called when an
+    /// attest settles and after a worker panic, so a stale route
+    /// never serves a later window or a different proxy.
+    fn clear_fetch_route(&self) {
+        if let Ok(mut route) = self.fetch_route.lock() {
+            *route = None;
+        }
+    }
+
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn attest(&mut self, args: &GenerateArgs) -> Result<String, String> {
         if let Some(refusal) = proxy_refusal(args.proxy_url.is_some()) {
             return Err(refusal.to_string());
         }
+        // Arm the shell fetch for exactly this run, on this
+        // run's proxy route; cleared on every settle below.
+        if let Ok(mut route) = self.fetch_route.lock() {
+            *route = Some(args.proxy_url.clone());
+        }
+        let result = self.attest_pages(args);
+        self.clear_fetch_route();
+        result
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn attest_pages(&mut self, args: &GenerateArgs) -> Result<String, String> {
         let attempts = mint_page_attempts(tauri::is_dev());
         let mut first_failure: Option<String> = None;
         for page in attempts {
@@ -2403,6 +2642,169 @@ async fn await_reply<T: Send + 'static>(
     })
     .await
     .map_err(|_| "PO token worker is gone".to_string())?
+}
+
+/// A ureq resolver that only ever returns the addresses already
+/// validated as public, so a direct mint fetch cannot be
+/// rebound between check and connect; the URI host still drives
+/// SNI and certificate verification. Same shape as
+/// `bilibili_proxy`'s.
+#[derive(Debug)]
+struct MintPinnedResolver(Vec<std::net::SocketAddr>);
+
+impl ureq::unversioned::resolver::Resolver for MintPinnedResolver {
+    fn resolve(
+        &self,
+        _uri: &ureq::http::Uri,
+        _config: &ureq::config::Config,
+        _timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let mut result = self.empty();
+        for address in self.0.iter().take(16) {
+            result.push(*address);
+        }
+        if result.is_empty() {
+            Err(ureq::Error::HostNotFound)
+        } else {
+            Ok(result)
+        }
+    }
+}
+
+/// Blocking send of one validated mint fetch on the attest's
+/// route, answering `{status, text}` as the bridge's
+/// `poRequest` settles it: an error status carries no body (the
+/// bridge cancels it unread and reports the status), redirects
+/// are never followed (the bridge's `redirect: 'error'`), and
+/// no cookie, origin, or referer is added. Direct requests
+/// resolve once, refuse any non-public answer, and connect
+/// pinned to the validated addresses, like `bilibili_fetch`;
+/// proxied ones resolve at the proxy, as the webview's would.
+/// The 10 second budget is the bridge's per-request timeout.
+/// Pre-send refusals answer [`FETCH_UNAVAILABLE`] so the shim
+/// may fall back; failures after sending never do, so the
+/// att/get eacrToken and GenerateIT body are never re-sent by
+/// the fallback. Error text never echoes the URL, a header, or
+/// the proxy.
+fn fetch_mint(request: &MintFetch, proxy_url: Option<&str>) -> Result<Value, String> {
+    use std::io::Read;
+    use std::net::ToSocketAddrs;
+    let proxy = match proxy_url {
+        Some(proxy_url) => Some(
+            ureq::Proxy::new(proxy_url)
+                .map_err(|_| fetch_unavailable("mint fetch proxy is not usable"))?,
+        ),
+        None => None,
+    };
+    let config = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .proxy(proxy)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build();
+    let agent = if proxy_url.is_some() {
+        ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            ureq::unversioned::resolver::DefaultResolver::default(),
+        )
+    } else {
+        let addresses: Vec<std::net::SocketAddr> = (request.host, 443)
+            .to_socket_addrs()
+            .map_err(|_| "cannot resolve mint fetch host".to_string())?
+            .collect();
+        if addresses.is_empty()
+            || addresses
+                .iter()
+                .any(|address| crate::bilibili_proxy::is_non_public(address.ip()))
+        {
+            return Err("mint fetch address is not allowed".to_string());
+        }
+        ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            MintPinnedResolver(addresses),
+        )
+    };
+    let failed = |_: ureq::Error| "mint fetch failed".to_string();
+    let response = match (request.method, &request.body) {
+        ("POST", Some(body)) => {
+            let mut call = agent.post(&request.url);
+            for (name, value) in &request.headers {
+                call = call.header(name.as_str(), value.as_str());
+            }
+            call = call.header("accept-encoding", "identity");
+            call.send(body.as_bytes()).map_err(failed)?
+        }
+        _ => {
+            let mut call = agent.get(&request.url);
+            for (name, value) in &request.headers {
+                call = call.header(name.as_str(), value.as_str());
+            }
+            call = call.header("accept-encoding", "identity");
+            call.call().map_err(failed)?
+        }
+    };
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Ok(serde_json::json!({"status": status, "text": ""}));
+    }
+    if let Some(length) = response
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<usize>().ok())
+    {
+        if length > request.max_response_bytes {
+            return Err("mint fetch response exceeds the size limit".to_string());
+        }
+    }
+    let (_, body) = response.into_parts();
+    let mut bytes = Vec::new();
+    body.into_reader()
+        .take(request.max_response_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read mint fetch response".to_string())?;
+    if bytes.len() > request.max_response_bytes {
+        return Err("mint fetch response exceeds the size limit".to_string());
+    }
+    Ok(serde_json::json!({
+        "status": status,
+        "text": String::from_utf8_lossy(&bytes),
+    }))
+}
+
+/// The mint window's one shell fetch (see the module docs):
+/// only that window, only while an attest is in flight, and
+/// only the bridge's three request shapes, sent on the
+/// attest's proxy route. Renderer windows are refused before
+/// validation, so this never becomes a general YouTube proxy
+/// for page code; the refusal is pre-send, so the shim's
+/// native-fetch fallback stays sound.
+#[tauri::command]
+pub async fn po_token_fetch(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, PoTokenState>,
+    url: String,
+    method: String,
+    headers: Value,
+    body: Option<String>,
+) -> Result<Value, String> {
+    if window.label() != WINDOW_LABEL {
+        return Err(fetch_unavailable("mint fetch is for the mint window"));
+    }
+    let request = validate_mint_fetch(&url, &method, &headers, body)?;
+    let route = state
+        .fetch_route
+        .lock()
+        .map_err(|_| fetch_unavailable("mint fetch route is unavailable"))?
+        .clone();
+    let Some(proxy_url) = route else {
+        return Err(fetch_unavailable("no mint is in flight"));
+    };
+    tauri::async_runtime::spawn_blocking(move || fetch_mint(&request, proxy_url.as_deref()))
+        .await
+        .map_err(|_| "mint fetch failed".to_string())?
 }
 
 /// Structured mint availability (see [`po_token_status_for`]).
@@ -3685,6 +4087,135 @@ mod tests {
         assert!(!renderer_window(WINDOW_LABEL));
         assert!(!renderer_window("window-"));
         assert!(!renderer_window(""));
+    }
+
+    #[test]
+    fn mint_fetch_accepts_only_the_bridge_request_shapes() {
+        let headers = serde_json::json!([["content-type", "application/json"]]);
+        let att_get = validate_mint_fetch(
+            "https://www.youtube.com/youtubei/v1/att/get?prettyPrint=false&alt=json",
+            "POST",
+            &headers,
+            Some("{}".to_string()),
+        )
+        .expect("att/get shape");
+        assert_eq!(att_get.host, "www.youtube.com");
+        assert_eq!(att_get.max_response_bytes, 1024 * 1024);
+        let generate_it = validate_mint_fetch(
+            "https://www.youtube.com/api/jnn/v1/GenerateIT",
+            "POST",
+            &serde_json::json!([["x-goog-api-key", "key"]]),
+            Some("[\"k\",\"response\"]".to_string()),
+        )
+        .expect("GenerateIT shape");
+        assert_eq!(generate_it.max_response_bytes, 512 * 1024);
+        let interpreter = validate_mint_fetch(
+            "https://www.gstatic.com/botguard/interpreter.js?x=1",
+            "GET",
+            &serde_json::json!([]),
+            None,
+        )
+        .expect("interpreter shape");
+        assert_eq!(interpreter.max_response_bytes, 4 * 1024 * 1024);
+        // Every refusal is pre-send, so the shim may fall back,
+        // and none echoes the URL or a header value.
+        for (url, method, headers, body) in [
+            // Off-pin host, suffix lookalike, user-content host.
+            (
+                "https://evil.example/api/jnn/v1/GenerateIT",
+                "POST",
+                headers.clone(),
+                Some("{}".to_string()),
+            ),
+            (
+                "https://www.youtube.com.evil.example/api/jnn/v1/GenerateIT",
+                "POST",
+                headers.clone(),
+                Some("{}".to_string()),
+            ),
+            (
+                "https://drive.google.com/interpreter.js",
+                "GET",
+                serde_json::json!([]),
+                None,
+            ),
+            // Right host, wrong shape: another youtubei path, a
+            // GenerateIT query, a POST to an interpreter host.
+            (
+                "https://www.youtube.com/youtubei/v1/player",
+                "POST",
+                headers.clone(),
+                Some("{}".to_string()),
+            ),
+            (
+                "https://www.youtube.com/api/jnn/v1/GenerateIT?x=1",
+                "POST",
+                headers.clone(),
+                Some("{}".to_string()),
+            ),
+            (
+                "https://www.gstatic.com/interpreter.js",
+                "POST",
+                headers.clone(),
+                Some("{}".to_string()),
+            ),
+            // Plain http, explicit port, credentials, fragment.
+            (
+                "http://www.youtube.com/api/jnn/v1/GenerateIT",
+                "POST",
+                headers.clone(),
+                Some("{}".to_string()),
+            ),
+            (
+                "https://www.youtube.com:8443/api/jnn/v1/GenerateIT",
+                "POST",
+                headers.clone(),
+                Some("{}".to_string()),
+            ),
+            (
+                "https://user:secret@www.youtube.com/api/jnn/v1/GenerateIT",
+                "POST",
+                headers.clone(),
+                Some("{}".to_string()),
+            ),
+            // Credential-bearing and duplicate headers, a GET
+            // body, and a missing POST body.
+            (
+                "https://www.youtube.com/api/jnn/v1/GenerateIT",
+                "POST",
+                serde_json::json!([["cookie", "secret"]]),
+                Some("{}".to_string()),
+            ),
+            (
+                "https://www.youtube.com/api/jnn/v1/GenerateIT",
+                "POST",
+                serde_json::json!([["accept", "*/*"], ["accept", "text/html"]]),
+                Some("{}".to_string()),
+            ),
+            (
+                "https://www.gstatic.com/interpreter.js",
+                "GET",
+                serde_json::json!([]),
+                Some("{}".to_string()),
+            ),
+            (
+                "https://www.youtube.com/api/jnn/v1/GenerateIT",
+                "POST",
+                headers.clone(),
+                None,
+            ),
+        ] {
+            let error =
+                validate_mint_fetch(url, method, &headers, body).expect_err("refused mint fetch");
+            assert!(error.starts_with(FETCH_UNAVAILABLE), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+        // The shim forwards https to the command and falls back
+        // only on the pre-send refusal or the ACL refusal.
+        assert!(MINT_FETCH_SHIM.contains("invoke('po_token_fetch'"));
+        assert!(MINT_FETCH_SHIM.contains("po-token/fetch-unavailable"));
+        assert!(MINT_FETCH_SHIM.contains("not allowed by ACL"));
+        assert!(bridge_script().contains(MINT_FETCH_SHIM));
     }
 
     #[test]

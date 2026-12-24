@@ -194,12 +194,15 @@ function requireFunction(value, name, code) {
 
 const sabrUnsupported = message => bridgeFail('player/sabr-unsupported', message)
 
-// Classification marker on the one plain-web transport failure a
-// caller can recover from without a segment: the page fetch itself
-// was rejected (network or CORS) before any UMP bytes arrived.
-// HTTP answers and host-hook failures do not carry it, so they never
-// trigger the direct/manifest fallback in loadSabr.
+// Classification markers on the plain-web transport failures a
+// caller can recover from by switching source: the page fetch
+// itself was rejected (network or CORS) before any UMP bytes
+// arrived, or the POST answered a non-OK HTTP status. The scheme
+// plugin decides when each may trigger the direct/manifest
+// fallback in loadSabr (fetch rejection any time, HTTP only after
+// media was delivered; see createSabrSchemePlugin).
 const SABR_PLAIN_WEB_FETCH_REJECTED = 'plain-web-ump-fetch-rejected'
+const SABR_PLAIN_WEB_HTTP_FAILED = 'plain-web-ump-http-failed'
 const isPlainWebUmpFetchRejected = error =>
   error?.sabrTransportFailure === SABR_PLAIN_WEB_FETCH_REJECTED
 
@@ -2638,8 +2641,10 @@ export function createWebSabrUmpRequest({ fetch: fetchImpl, formats } = {}) {
       throw failure
     }
     if (!response?.ok) {
-      throw bridgeFail('player/operation-failed',
+      const failure = bridgeFail('player/operation-failed',
         `plain-web SABR UMP POST answered HTTP ${response?.status ?? '?'}`)
+      failure.sabrTransportFailure = SABR_PLAIN_WEB_HTTP_FAILED
+      throw failure
     }
     const declared = Number(response.headers?.get?.('content-length'))
     if (declared > SABR_MAX_RESPONSE_BYTES) {
@@ -2814,10 +2819,16 @@ export function createSabrSchemePlugin(sabrData, {
     }
   }
   let cleanedUp = false
-  // Plain-web fallback gate: only a fetch rejection before the
-  // first media segment is delivered may switch sources; after
-  // media arrived the failure stands as a playback error instead
-  // of silently restarting on another source mid-stream.
+  // Transport-fallback gate, notified once: a plain-web fetch
+  // rejection may switch sources before any media segment, and
+  // after media was delivered a transport/HTTP failure of the
+  // segment request (plain-web HTTP answer, or the host hook's
+  // own transport failing) may switch once mid-session instead
+  // of leaving playback dead. Aborts, cleanup, a requested
+  // reload, and unsupported/invalid-argument failures never
+  // switch; segment-less UMP answers (backoff, SABR_ERROR,
+  // reload) are session answers, not transport failures, and
+  // never reach this gate.
   let mediaDelivered = false
   let transportFailureNotified = false
   // Set on RELOAD_PLAYER_RESPONSE: the session is done, other
@@ -2992,10 +3003,17 @@ export function createSabrSchemePlugin(sabrData, {
             aborted
           ])
         } catch (error) {
-          if (isPlainWebUmpFetchRejected(error) && !mediaDelivered &&
-              !transportFailureNotified) {
+          const midSessionTransport = mediaDelivered && !cleanedUp &&
+            !reloadRequested && !controller.signal.aborted &&
+            error?.code !== 'player/sabr-unsupported' &&
+            error?.code !== 'player/invalid-argument' &&
+            error?.code !== 'player/destroyed'
+          if (!transportFailureNotified &&
+              (isPlainWebUmpFetchRejected(error) || midSessionTransport)) {
             transportFailureNotified = true
-            try { onTransportFailure?.(error) } catch { /* caller sink gone */ }
+            try {
+              onTransportFailure?.(error, { mediaDelivered })
+            } catch { /* caller sink gone */ }
           }
           if (error instanceof BridgeError) throw error
           throw bridgeFail('player/operation-failed',
@@ -3217,8 +3235,9 @@ export function createSabrSchemePlugin(sabrData, {
  * the parser and the scheme plugin, shared and cached; documents also
  * read from sabrData.initIndexDocuments), liveHeadRequest (live head
  * source; default asks the scheme plugin's scheme:live request),
- * onTransportFailure (called once when the plain-web UMP fetch is
- * rejected, network or CORS, before any media segment arrived;
+ * onTransportFailure (called once, as (error, { mediaDelivered }),
+ * when the plain-web UMP fetch is rejected, network or CORS, or a
+ * transport/HTTP segment failure lands after media was delivered;
  * loadSabr uses it for its direct/manifest fallback, a standalone
  * caller decides itself; a ready sabrSchemePlugin cannot be wired
  * for it).
@@ -3951,22 +3970,29 @@ async function createPlayerOnce(options, forget) {
      * innertubeClientVersion (or a per-load one) is injected into
      * sabrData.clientInfo and forwarded segment requests. Without
      * sabrData the host must already have registered the parser and
-     * scheme itself. Plain-web only: when the page UMP fetch itself
-     * is rejected (network or CORS) before any media segment
-     * arrived, the player switches once to the direct/manifest
+     * scheme itself. When the page UMP fetch itself is rejected
+     * (network or CORS) before any media segment arrived, or a
+     * transport/HTTP segment failure lands after media was already
+     * delivered, the player switches once to the direct/manifest
      * fallbackSource the caller already has (explicit option, else
      * one embedded in the manifest/sabrData; see
      * resolveSabrFallbackSource) and emits sabr:transport-fallback,
-     * whether the rejection lands during this load or on the first
-     * segment request after it resolved. With no fallback source
-     * the load rejects player/sabr-transport-unavailable (and
-     * sabr:transport-failed fires when it lands after the load
-     * resolved) instead of a generic Shaka failure. Host-hook and
-     * HTTP failures never switch sources, and neither does a
-     * rejection after media arrived. Whether the SABR session then
-     * plays is Shaka's and YouTube's answer, and no test here
-     * proves real YouTube playback or that googlevideo answers a
-     * cross-origin POST from the app origin.
+     * whether the failure lands during this load or on a segment
+     * request after it resolved. A pre-media switch loads the
+     * fallback at startTime; a mid-session switch loads it at the
+     * video element's last currentTime, so playback resumes where
+     * it died instead of restarting. The switch happens at most
+     * once per loadSabr: the fallback is a plain direct/manifest
+     * load with no SABR scheme behind it, so it cannot loop back.
+     * With no fallback source the load rejects
+     * player/sabr-transport-unavailable (and sabr:transport-failed
+     * fires when it lands after the load resolved) instead of a
+     * generic Shaka failure. Pre-media HTTP answers and host-hook
+     * failures, aborts, and segment-less session answers (backoff,
+     * SABR_ERROR, reload) never switch sources. Whether the SABR
+     * session then plays is Shaka's and YouTube's answer, and no
+     * test here proves real YouTube playback or that googlevideo
+     * answers a cross-origin POST from the app origin.
      */
     async loadSabr(manifest, {
       startTime = null, sabrData = null, sabrSegmentRequest: loadSegmentRequest,
@@ -4018,40 +4044,49 @@ async function createPlayerOnce(options, forget) {
         emit(type, detail)
         try { (loadOnSabrEvent ?? onSabrEvent)?.(type, detail) } catch { /* sink gone */ }
       }
-      // Plain-web fetch rejection before any media segment (the
-      // scheme plugin gates on that and calls once). It can land
-      // while player.load below is still awaiting the manifest
-      // parse, or on the first segment request after that load
-      // already resolved; both paths funnel into the one fallback
-      // switch, and a superseded/destroyed stream never switches.
+      // Transport failure the scheme plugin gated and reports once:
+      // a plain-web fetch rejection before any media segment, or a
+      // transport/HTTP failure after media was delivered. It can
+      // land while player.load below is still awaiting the manifest
+      // parse, or on a segment request after that load already
+      // resolved; both paths funnel into the one fallback switch,
+      // and a superseded/destroyed stream never switches.
       let transportFailure = null
       let sabrLoadSettled = false
       let fallbackStarted = false
       const fallbackAfterTransportFailure = async () => {
         if (fallbackStarted || superseded() || destroyed) return undefined
         fallbackStarted = true
+        const midSession = !!transportFailure?.mediaDelivered
+        // Mid-session the playhead is the resume point; pre-media
+        // currentTime can still hold the previous stream's
+        // position, so only startTime is honest there.
+        const resumeTime = midSession &&
+          Number.isFinite(video.currentTime) && video.currentTime >= 0
+          ? video.currentTime : startTime
         const detail = {
           scheme: manifest.scheme,
-          reason: SABR_PLAIN_WEB_FETCH_REJECTED
+          reason: transportFailure?.error?.sabrTransportFailure ??
+            'sabr-transport-failed-after-media',
+          midSession,
+          resumeTime
         }
         teardownCurrentStream()
         if (!fallback) {
           emitSabr('sabr:transport-failed', { ...detail, fallback: false })
           throw bridgeFail('player/sabr-transport-unavailable',
-            'plain-web SABR UMP fetch was rejected (network or CORS) ' +
-            'before any segment arrived and no direct/manifest ' +
+            'SABR UMP transport failed and no direct/manifest ' +
             'fallback source was supplied')
         }
         const fallbackGeneration = streamGeneration
         let loaded
         try {
-          loaded = await player.load(fallback.url, startTime, fallback.mimeType)
+          loaded = await player.load(fallback.url, resumeTime, fallback.mimeType)
         } catch (error) {
           emitSabr('sabr:transport-failed',
             { ...detail, fallback: true, fallbackFailed: true })
           throw bridgeFail('player/operation-failed',
-            'plain-web SABR UMP fetch was rejected (network or CORS) ' +
-            'before any segment arrived and the direct/manifest ' +
+            'SABR UMP transport failed and the direct/manifest ' +
             'fallback load failed', error)
         }
         if (fallbackGeneration !== streamGeneration) {
@@ -4062,9 +4097,9 @@ async function createPlayerOnce(options, forget) {
           { ...detail, fallback: true, fallbackMimeType: fallback.mimeType })
         return loaded
       }
-      const onTransportFailure = error => {
+      const onTransportFailure = (error, { mediaDelivered = false } = {}) => {
         if (transportFailure || superseded() || destroyed) return
-        transportFailure = error
+        transportFailure = { error, mediaDelivered }
         if (sabrLoadSettled) {
           // loadSabr already resolved; the switch (or its honest
           // failure event) is the outcome now, never an unhandled
@@ -4134,15 +4169,15 @@ async function createPlayerOnce(options, forget) {
           throw bridgeFail('player/operation-failed',
             'SABR load superseded by a newer load, unload or destroy')
         }
-        // The fetch was rejected during the load but Shaka still
+        // The transport failed during the load but Shaka still
         // resolved it (no segment will follow): switch now rather
         // than report a SABR load that cannot play.
         if (transportFailure) return await fallbackAfterTransportFailure()
         return loaded
       } catch (error) {
         sabrLoadSettled = true
-        // Plain-web fetch rejected before any segment: Shaka wraps
-        // the segment failure in its own error, so the recorded
+        // Transport failure during the load: Shaka wraps the
+        // segment failure in its own error, so the recorded
         // transport failure, not this error's shape, decides.
         if (!superseded() && transportFailure && !fallbackStarted) {
           return await fallbackAfterTransportFailure()

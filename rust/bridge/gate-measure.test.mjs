@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createServer } from 'node:http'
 import test from 'node:test'
-import { assetUrls, compareLoads, externalAssetCount, median, parseArgs } from './gate-measure.mjs'
+import { assetUrls, compareLoads, externalAssetCount, median, parseArgs, summarizeInteractionEvidence } from './gate-measure.mjs'
 
 // Pages must be served as text/html or measureOnce records a
 // failure; assets must not be, or they read as SPA fallbacks.
@@ -1559,4 +1559,74 @@ test('iframe srcdoc document loads are counted, not clean', async () => {
   assert.match(report.externalWarning, /cross-origin assets/)
   assert.match(report.dynamicWarning, /computed address/)
   assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
+})
+
+
+test('interaction evidence detects shapes, never discharges manual items', async () => {
+  const events = [
+    { type: 'pointerdown', at: 0 },
+    { type: 'playing', at: 100, currentTime: 1, paused: false },
+    { type: 'timeupdate', at: 1100, currentTime: 2, paused: false },
+    // Seek forward, resume; seek back, resume.
+    { type: 'seeking', at: 1200, currentTime: 30, paused: false },
+    { type: 'playing', at: 1300, currentTime: 30, paused: false },
+    { type: 'timeupdate', at: 2300, currentTime: 31, paused: false },
+    { type: 'seeking', at: 2400, currentTime: 5, paused: false },
+    { type: 'playing', at: 2500, currentTime: 5, paused: false },
+    { type: 'timeupdate', at: 3500, currentTime: 6, paused: false },
+    { type: 'qualitychange', at: 3600 },
+    { type: 'cuechange', at: 3700 },
+    { type: 'fullscreenchange', at: 3800, fullscreen: true },
+    { type: 'resize', at: 3900, innerWidth: 844, innerHeight: 390 },
+    { type: 'resize', at: 4000, innerWidth: 390, innerHeight: 844 },
+    { type: 'fullscreenchange', at: 4100, fullscreen: false },
+    { type: 'visibilitychange', at: 4200, visibilityState: 'hidden' },
+    { type: 'visibilitychange', at: 5200, visibilityState: 'visible' },
+    { type: 'timeupdate', at: 5300, currentTime: 7, paused: false },
+    { type: 'timeupdate', at: 6300, currentTime: 8, paused: false }
+  ]
+  const summary = summarizeInteractionEvidence(events)
+  assert.equal(summary.passed, false)
+  assert.equal(summary.status, 'manual-pending')
+  assert.deepEqual(Object.values(summary.detected),
+    [true, true, true, true, true])
+  // Detected or not, every item is still owed by a human.
+  assert.deepEqual(summary.stillManual,
+    Object.keys(summary.detected))
+  // Extra fields (URLs, tokens) never ride into the summary.
+  const dirty = summarizeInteractionEvidence(
+    [{ type: 'tap', at: 0, url: 'https://x.test/?token=secret' }])
+  assert.ok(!JSON.stringify(dirty).includes('secret'))
+
+  // Partial shapes detect nothing: tap without advancing time,
+  // one-way seek, hidden without return, frozen after visible.
+  const partial = summarizeInteractionEvidence([
+    { type: 'tap', at: 0 },
+    { type: 'playing', at: 100, currentTime: 10, paused: false },
+    { type: 'seeking', at: 200, currentTime: 40, paused: false },
+    { type: 'timeupdate', at: 1200, currentTime: 40, paused: false },
+    { type: 'visibilitychange', at: 1300, visibilityState: 'hidden' },
+    { type: 'visibilitychange', at: 2300, visibilityState: 'visible' },
+    { type: 'timeupdate', at: 3300, currentTime: 40, paused: false }
+  ])
+  assert.deepEqual(Object.values(partial.detected),
+    [false, false, false, false, false])
+  assert.throws(() => summarizeInteractionEvidence({ nope: [] }),
+    /evidence must be/)
+
+  // Full detection changes neither passed nor the verdict.
+  const fetchImpl = async url => url.endsWith('.js')
+    ? new Response('x'.repeat(70000))
+    : htmlRes('<script src="app.js"></script>' +
+      "<script>import('./app_bg.wasm')</script>")
+  const base = { newUrl: 'http://127.0.0.1:9/new/',
+    oldUrl: 'http://127.0.0.1:9/old/', runs: 1, fetchImpl }
+  const without = await compareLoads(base)
+  const withEvidence = await compareLoads(
+    { ...base, interactionEvidence: events })
+  assert.equal(withEvidence.passed, false)
+  assert.equal(withEvidence.verdict, without.verdict)
+  assert.equal(withEvidence.interactionEvidence.status, 'manual-pending')
+  assert.equal(parseArgs(['--new', 'http://a.test/', '--old',
+    'http://b.test/', '--evidence', 'phone.json']).evidence, 'phone.json')
 })

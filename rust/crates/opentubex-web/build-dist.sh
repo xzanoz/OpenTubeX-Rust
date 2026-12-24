@@ -6,10 +6,19 @@
 # wasm-bindgen CLI (must match the wasm-bindgen version in rust/Cargo.lock).
 #
 # Result: dist/{index.html,styles.css,player-bridge.js,shaka-player.js,
-#               opentubex-web.js,opentubex-web_bg.wasm,static/...}
+#               test-harness.html,opentubex-web.js,
+#               opentubex-web_bg.wasm,static/...}
+# test-harness.html is the browser-gate page at an unlisted route:
+# copied beside index.html so a real phone opening this same dist
+# serving can open <dist>/test-harness.html, but never linked from
+# index.html or the app; its existing SHA-256 dist stamp (index,
+# wasm, assets) binds that run to this dist. --verify requires it
+# byte-identical to rust/bridge/test-harness.html and unreferenced
+# by dist/index.html.
 # `./build-dist.sh --shaka-only` drops shaka-player.js into an
-# existing dist/ and refreshes its player-bridge.js from
-# rust/bridge/ (the CI web job runs it after the Trunk build, whose
+# existing dist/ and refreshes its player-bridge.js and
+# test-harness.html from rust/bridge/ (the CI web job runs it
+# after the Trunk build, whose
 # index.html copies the bridge but not Shaka; locally it is also
 # the cheap resync after a bridge edit, no full rebuild needed).
 # Both paths also sync the vendored bgutils-js bundle at
@@ -45,7 +54,8 @@
 # Serve for the browser gate (from the repository root):
 #   python3 -m http.server 8765 --bind 127.0.0.1
 #   http://127.0.0.1:8765/rust/crates/opentubex-web/dist/
-#   http://127.0.0.1:8765/rust/bridge/test-harness.html
+#   http://127.0.0.1:8765/rust/crates/opentubex-web/dist/test-harness.html
+#   (same page, repo copy: .../rust/bridge/test-harness.html)
 set -eu
 cd "$(dirname "$0")"
 
@@ -113,6 +123,15 @@ copy_bridge() {
   dest=${1:-dist}
   cp ../../bridge/player-bridge.js "$dest/.player-bridge.js.tmp.$$"
   mv "$dest/.player-bridge.js.tmp.$$" "$dest/player-bridge.js"
+}
+
+# The gate harness, same rename-into-place copy: the dist copy is
+# what a phone opens from the dist serving itself, so a stale or
+# half-written copy would gate yesterday's checklist.
+copy_harness() {
+  dest=${1:-dist}
+  cp ../../bridge/test-harness.html "$dest/.test-harness.html.tmp.$$"
+  mv "$dest/.test-harness.html.tmp.$$" "$dest/test-harness.html"
 }
 
 # Mirror the vendored bgutils-js bundle, when one exists, into
@@ -204,6 +223,7 @@ def need(rel):
     return p
 
 for rel in ("index.html", "player-bridge.js", "shaka-player.js",
+            "test-harness.html",
             "static/invidious-instances.json",
             # External-player definitions shipped with static/;
             # the autoplay countdown is pure Rust logic and has
@@ -247,6 +267,22 @@ if bridge.is_file():
         problems.append("dist/player-bridge.js drifts from "
                         "rust/bridge/player-bridge.js (stale copy; "
                         "run ./build-dist.sh --shaka-only or rebuild)")
+harness = dist / "test-harness.html"
+if harness.is_file():
+    # Byte equality like the bridge: the phone gates with the
+    # checklist this HEAD ships, not a stale copy. Its SHA-256
+    # dist stamp then binds the run to this dist's index/wasm.
+    source = Path("../../bridge/test-harness.html")
+    if not source.is_file():
+        problems.append("rust/bridge/test-harness.html missing; "
+                        "harness drift cannot be checked")
+    elif harness.read_bytes() != source.read_bytes():
+        problems.append("dist/test-harness.html drifts from "
+                        "rust/bridge/test-harness.html (stale copy; "
+                        "run ./build-dist.sh --shaka-only or rebuild)")
+    if b'"passed":false' not in harness.read_bytes().replace(b" ", b""):
+        problems.append("dist/test-harness.html lacks the "
+                        "passed:false gate JSON")
 # Vendored bgutils-js: all-or-nothing once either side exists.
 # A vendor directory without a matching dist copy, a dist copy
 # with no vendor source behind it, a partial set on either side,
@@ -427,6 +463,11 @@ if index.is_file():
     # Comments are not references: Trunk preserves the source
     # comments, whose prose/backticks must not scan as loads.
     html = re.sub(r"<!--.*?-->", "", index.read_text(), flags=re.S)
+    if "test-harness.html" in html:
+        # Unlisted route: reachable by direct URL from the dist
+        # serving, never linked from the app shell.
+        problems.append("dist/index.html references "
+                        "test-harness.html (harness must stay unlisted)")
     if re.search(r"<base\b", html, re.I):
         # A <base> retargets every relative reference below, so
         # checking them against dist/ would prove nothing.
@@ -656,6 +697,7 @@ case "${1:-}" in
     # First: a partial vendor bundle refuses before dist/ changes.
     copy_bgutils
     copy_bridge
+    copy_harness
     copy_shaka
     verify_dist
     exit 0
@@ -681,6 +723,7 @@ wasm-bindgen --target web --out-dir dist.new --out-name opentubex-web \
   ../../target/wasm32-unknown-unknown/release/opentubex-web.wasm
 cp styles.css dist.new/
 copy_bridge dist.new
+copy_harness dist.new
 copy_bgutils dist.new
 copy_shaka dist.new
 cp -R ../../../static dist.new/static

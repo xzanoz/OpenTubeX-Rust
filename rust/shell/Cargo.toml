@@ -44,7 +44,9 @@ opentubex-net = { path = "../crates/opentubex-net" }
 serde_json = { version = "1", features = ["preserve_order"] }
 # HTTPS downloads only: rustls (ring + webpki roots), no system OpenSSL.
 # Already in the tree via opentubex-net, so this adds no new crates.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+# socks-proxy (no new crates either) lets the PO-token mint fetch
+# follow a socks5:// mint proxy, as the webview fetch it replaces did.
+ureq = { version = "3", default-features = false, features = ["rustls", "socks-proxy"] }
 # Chromecast CASTv2 TLS (src/native_media.rs): rustls direct with
 # the ring provider ureq already pulls in; no new crates.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

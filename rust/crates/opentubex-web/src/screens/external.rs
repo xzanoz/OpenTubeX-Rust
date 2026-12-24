@@ -2766,14 +2766,16 @@ pub enum ExternalPlayState {
 
 /// Why one item cannot play here, named plainly instead of a
 /// generic failure: a Bilibili live room has no embed this build
-/// can frame (its videos do), a media.ccc.de page that is not a
-/// talk has no player, and anything else names its platform.
-/// The original page stays linked under the error either way.
+/// can frame (its videos do) and its stream only resolves
+/// through the live API at play time, a media.ccc.de page that
+/// is not a talk has no player, and anything else names its
+/// platform. The original page stays linked under the error
+/// either way.
 pub fn external_unsupported_message(item: &ExternalItem) -> String {
     let host = site_page(&item.url, false, |_| true).map(|page| page.host);
     match host.as_deref() {
-        Some("live.bilibili.com") => "Bilibili live rooms cannot be played in this build yet; \
-             open the original page to watch."
+        Some("live.bilibili.com") => "Bilibili live rooms resolve their stream through \
+             the live API when playback starts; open the original page to watch."
             .to_owned(),
         Some("media.ccc.de" | "www.media.ccc.de") => {
             "Only media.ccc.de talk pages can be played here; \
@@ -2952,6 +2954,174 @@ pub fn rumble_embed_load(
     resolved.platform = "rumble".to_owned();
     resolved.url = embed;
     external_player_load(&resolved, "", start_seconds)
+}
+
+/// The room ID of a Bilibili live page (`live.bilibili.com/<id>`,
+/// or the `/blanc/<id>` form), the one external page with no
+/// embed to derive: its stream address comes from the live API
+/// at play time, like a Rumble watch page's embed comes from
+/// the page. Anything else is `None`, never a guessed room.
+pub fn bilibili_live_room_id(item: &ExternalItem) -> Option<String> {
+    if item.platform != "bilibili" && !item.platform.is_empty() {
+        return None;
+    }
+    let page = site_page(&item.url, false, |host| host == "live.bilibili.com")?;
+    let id = page
+        .pathname
+        .strip_prefix("/blanc/")
+        .unwrap_or(page.pathname.trim_start_matches('/'));
+    let id = id.trim_end_matches('/');
+    (!id.is_empty()
+        && id.len() <= 20
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+        && !id.starts_with('0'))
+    .then(|| id.to_owned())
+}
+
+/// The unsigned live play-info request for one room, on the
+/// `api.live.bilibili.com` host the shell proxy already
+/// allowlists: every protocol/format/codec the API offers, at
+/// source quality (`qn=10000`), so the parser below can pick
+/// the HLS rendition. The shape is yt-dlp's BiliLive extractor
+/// (`xlive/web-room/v2/index/getRoomPlayInfo`); no account,
+/// cookie or signature is involved.
+pub fn bilibili_live_play_info_url(room_id: &str) -> String {
+    format!(
+        "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo\
+         ?room_id={room_id}&protocol=0,1&format=0,1,2&codec=0,1&qn=10000\
+         &platform=web&ptype=8&mask=0&no_playurl=0"
+    )
+}
+
+/// The HLS stream address in one `getRoomPlayInfo` answer:
+/// `data.playurl_info.playurl.stream[].format[]` where
+/// `format_name` is `ts` (the HLS rendition; `flv`/`fmp4`
+/// cannot play as a direct source here), each codec's address
+/// being `url_info[].host + base_url + url_info[].extra`.
+/// AVC wins over HEVC (browser support), then the highest
+/// quality up to source (`qn=10000`). A refused, offline or
+/// HLS-less answer is an honest error naming why, never a
+/// guessed stream. Pure: the caller fetches through
+/// [`fetch_external_shell_get`], so the shell proxy carries
+/// the request and the plain web gets its real failure.
+pub fn bilibili_live_hls_url(doc: &Value) -> Result<String, String> {
+    let code = doc
+        .get("code")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "Bilibili live answer carried no code".to_owned())?;
+    if code != 0 {
+        let message = doc
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|message| !message.trim().is_empty());
+        return Err(match message {
+            Some(message) => format!("Bilibili live API refused the stream: {message}"),
+            None => format!("Bilibili live API refused the stream (code {code})"),
+        });
+    }
+    let data = doc
+        .get("data")
+        .filter(|data| data.is_object())
+        .ok_or_else(|| "Bilibili live answer carried no data".to_owned())?;
+    if data.get("live_status").and_then(Value::as_i64) == Some(0) {
+        return Err("This Bilibili room is not live right now.".to_owned());
+    }
+    let streams = data
+        .pointer("/playurl_info/playurl/stream")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "This Bilibili room names no playable stream right now.".to_owned())?;
+    let mut best: Option<((bool, bool, i64), String)> = None;
+    for format in streams
+        .iter()
+        .filter_map(|stream| stream.get("format").and_then(Value::as_array))
+        .flatten()
+        .filter(|format| format.get("format_name").and_then(Value::as_str) == Some("ts"))
+    {
+        for codec in format
+            .get("codec")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(base_url) = codec.get("base_url").and_then(Value::as_str) else {
+                continue;
+            };
+            if !base_url.starts_with('/') || base_url.starts_with("//") {
+                continue;
+            }
+            let qn = codec.get("current_qn").and_then(Value::as_i64).unwrap_or(0);
+            let rank = (
+                codec.get("codec_name").and_then(Value::as_str) == Some("avc"),
+                qn <= 10_000,
+                qn.min(10_000),
+            );
+            for url_info in codec
+                .get("url_info")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let (Some(host), Some(extra)) = (
+                    url_info.get("host").and_then(Value::as_str),
+                    url_info.get("extra").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                if !host.starts_with("https://")
+                    || !(extra.is_empty() || extra.starts_with('?'))
+                    || [host, base_url, extra]
+                        .iter()
+                        .any(|part| part.chars().any(char::is_whitespace))
+                {
+                    continue;
+                }
+                let url = format!("{host}{base_url}{extra}");
+                // No credentials or port smuggled in the host
+                // part, as at every other URL boundary here.
+                if site_page(&url, false, |_| true).is_none() {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|(held, _)| rank > *held) {
+                    best = Some((rank, url));
+                }
+            }
+        }
+    }
+    best.map(|(_, url)| url)
+        .ok_or_else(|| "This Bilibili room names no HLS stream this build can play.".to_owned())
+}
+
+/// Playback load for a Bilibili live room once its play-info
+/// answer arrived: the HLS address as a direct source through
+/// the Rust player (`playback_source_from_external`), marked
+/// live. Start time is meaningless for a live edge and the
+/// player command still carries the route's, as for embeds.
+pub fn bilibili_live_load(
+    item: &ExternalItem,
+    doc: &Value,
+    start_seconds: f64,
+) -> Result<(Player, BridgeCommand), String> {
+    if bilibili_live_room_id(item).is_none() {
+        return Err(external_unsupported_message(item));
+    }
+    let url = bilibili_live_hls_url(doc)?;
+    let video_id = if item.id.trim().is_empty() {
+        item.url.as_str()
+    } else {
+        item.id.as_str()
+    };
+    let doc = json!({
+        "directUrl": url,
+        "mimeType": "application/x-mpegURL",
+        "isLive": true,
+    });
+    let mut player = Player::new();
+    let command = player
+        .load_from_external(video_id, &doc, start_seconds, true)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Bilibili live stream produced no load command".to_owned())?;
+    Ok((player, command))
 }
 
 /// Where the external screen's bridge commands go. The shell's
@@ -3355,6 +3525,46 @@ pub fn ExternalMediaScreen(
                         Ok(_) => set_play_state.set(ExternalPlayState::Error(
                             "Rumble returned no such video page.".to_owned(),
                         )),
+                        Err(message) => set_play_state.set(ExternalPlayState::Error(message)),
+                    }
+                }),
+            );
+            if !started {
+                resolving.set_value(false);
+                set_play_state.set(ExternalPlayState::Error(message));
+            }
+        }
+        Err(message) if bilibili_live_room_id(&play_item).is_some() => {
+            // The room page names no embed; the live API names
+            // the HLS stream. Fetch its play-info through the
+            // shell proxy (the plain web gets its real failure),
+            // then dispatch the stream as a direct source.
+            if route == ExternalDispatch::NotWired {
+                set_play_state.set(ExternalPlayState::Error(tr(
+                    "External.Playback not wired",
+                    "Playback is not wired up in this build yet.",
+                )));
+                return;
+            }
+            if resolving.get_value() {
+                return;
+            }
+            let room_id = bilibili_live_room_id(&play_item).unwrap_or_default();
+            resolving.set_value(true);
+            set_play_state.set(ExternalPlayState::Requested);
+            let item = play_item.clone();
+            let started = fetch_external_shell_get(
+                bilibili_live_play_info_url(&room_id),
+                Box::new(move |result| {
+                    resolving.set_value(false);
+                    if !alive.get_value() {
+                        return;
+                    }
+                    match result {
+                        Ok(doc) => match bilibili_live_load(&item, &doc, start_seconds) {
+                            Ok(loaded) => start_playback.run(loaded),
+                            Err(message) => set_play_state.set(ExternalPlayState::Error(message)),
+                        },
                         Err(message) => set_play_state.set(ExternalPlayState::Error(message)),
                     }
                 }),
@@ -6089,6 +6299,120 @@ mod tests {
             url: "https://rumble.com/c/ExampleChannel".to_owned(),
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn bilibili_live_room_resolves_its_hls_stream_to_a_load() {
+        let item = ExternalItem {
+            platform: "bilibili".to_owned(),
+            id: "live12345_1700000000".to_owned(),
+            url: "https://live.bilibili.com/12345".to_owned(),
+            is_live: true,
+            ..Default::default()
+        };
+        assert_eq!(bilibili_live_room_id(&item).as_deref(), Some("12345"));
+        assert_eq!(
+            bilibili_live_room_id(&ExternalItem {
+                url: "https://live.bilibili.com/blanc/12345?spm_id_from=333".to_owned(),
+                ..item.clone()
+            })
+            .as_deref(),
+            Some("12345")
+        );
+        for url in [
+            "https://live.bilibili.com/",
+            "https://live.bilibili.com/abc",
+            "https://live.bilibili.com/12345/extra",
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "https://live.bilibili.com.evil.example/12345",
+        ] {
+            assert_eq!(
+                bilibili_live_room_id(&ExternalItem {
+                    url: url.to_owned(),
+                    ..item.clone()
+                }),
+                None,
+                "{url}"
+            );
+        }
+        assert!(bilibili_live_play_info_url("12345").starts_with(
+            "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=12345&"
+        ));
+        // The room page alone still loads nothing synchronously.
+        assert!(external_load_command(&item, "", 0.0).is_err());
+        // A play-info answer in the API's shape: FLV and fmp4
+        // renditions beside the HLS one, HEVC beside AVC. The
+        // load is the AVC HLS address, host + base + extra.
+        let codec = |name: &str, qn: i64, base: &str| {
+            json!({
+                "codec_name": name,
+                "current_qn": qn,
+                "base_url": base,
+                "url_info": [{
+                    "host": "https://d1--cn-gotcha204.bilivideo.com",
+                    "extra": "?expires=1700003600&len=0&oi=1&trid=abc",
+                }],
+            })
+        };
+        let doc = json!({
+            "code": 0,
+            "message": "0",
+            "data": {
+                "room_id": 12345,
+                "live_status": 1,
+                "playurl_info": { "playurl": { "stream": [
+                    { "protocol_name": "http_stream", "format": [
+                        { "format_name": "flv", "codec": [codec("avc", 10000, "/live-bvc/1/live_2.flv")] },
+                        { "format_name": "fmp4", "codec": [codec("avc", 10000, "/live-bvc/1/live_2.m4s")] },
+                    ]},
+                    { "protocol_name": "http_hls", "format": [
+                        { "format_name": "ts", "codec": [
+                            codec("hevc", 10000, "/live-bvc/1/live_2_hevc/index.m3u8"),
+                            codec("avc", 400, "/live-bvc/1/live_2_400/index.m3u8"),
+                            codec("avc", 10000, "/live-bvc/1/live_2/index.m3u8"),
+                        ]},
+                    ]},
+                ]}},
+            },
+        });
+        let (player, command) = bilibili_live_load(&item, &doc, 0.0).unwrap();
+        assert!(player.is_live);
+        assert_eq!(
+            command,
+            BridgeCommand::LoadExternal {
+                video_id: "live12345_1700000000".to_owned(),
+                url: "https://d1--cn-gotcha204.bilivideo.com/live-bvc/1/live_2/index.m3u8\
+                      ?expires=1700003600&len=0&oi=1&trid=abc"
+                    .to_owned(),
+                embed: false,
+                mime_type: Some("application/x-mpegURL".to_owned()),
+                start_time: 0.0,
+                autoplay: true,
+            }
+        );
+        // Refused, offline, HLS-less and hostile answers stay
+        // honest errors, never a guessed stream.
+        for doc in [
+            json!({ "code": -412, "message": "risk control", "data": null }),
+            json!({ "code": 0, "data": { "live_status": 0, "playurl_info": null } }),
+            json!({ "code": 0, "data": { "live_status": 1, "playurl_info": { "playurl": {
+                "stream": [{ "protocol_name": "http_stream", "format": [
+                    { "format_name": "flv", "codec": [codec("avc", 10000, "/live.flv")] },
+                ]}],
+            }}}}),
+            json!({ "code": 0, "data": { "live_status": 1, "playurl_info": { "playurl": {
+                "stream": [{ "protocol_name": "http_hls", "format": [
+                    { "format_name": "ts", "codec": [{
+                        "codec_name": "avc", "current_qn": 10000,
+                        "base_url": "/live/index.m3u8",
+                        "url_info": [{ "host": "https://user@evil.example", "extra": "" }],
+                    }]},
+                ]}],
+            }}}}),
+            json!({ "data": {} }),
+        ] {
+            assert!(bilibili_live_load(&item, &doc, 0.0).is_err(), "{doc}");
+        }
     }
 
     #[test]

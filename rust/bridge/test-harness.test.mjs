@@ -338,3 +338,18 @@ test('no false pass: speculation rules in the dist index are refs', () => {
     html.indexOf('for (const ref of loadRefs)'))
   assert.match(loadRefs, /\.\.\.speculationRefs/)
 })
+
+
+test('dist copy gates its own serving, repo copy gates beside it', () => {
+  // build-dist.sh syncs this page byte-identical to the unlisted
+  // dist/test-harness.html beside index.html/player-bridge.js:
+  // the static bridge import resolves in both homes, and DIST
+  // follows the home, so a phone opening the dist serving gates
+  // that same dist (SHA stamp included), not a repo path it
+  // cannot reach.
+  assert.match(html, /from '\.\/player-bridge\.js'/)
+  assert.match(html,
+    /location\.pathname\.endsWith\('\/rust\/bridge\/test-harness\.html'\)\s*\? '\.\.\/crates\/opentubex-web\/dist\/'\s*: '\.\/'/)
+  assert.match(html, /unlisted <code>dist\/test-harness\.html<\/code>/)
+  assert.match(html, /SHA-256 dist stamp/)
+})

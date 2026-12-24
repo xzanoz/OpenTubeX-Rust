@@ -3,7 +3,21 @@
 //   node rust/bridge/gate-measure.mjs \
 //     --new http://127.0.0.1:8765/rust/crates/opentubex-web/dist/ \
 //     --old https://yt.nazuaf.com/ [--runs 5] [--out gate-load.json] \
-//     [--head <git-sha>]
+//     [--head <git-sha>] [--evidence phone-events.json]
+//
+// --evidence names a JSON file of timestamped phone-session
+// events ([{type, at, currentTime, paused, ...}] or {events:[...]},
+// at in milliseconds, currentTime in seconds)
+// recorded by whoever ran the phone gate. The automatable part
+// of the manual player items is detected from it (tap then
+// playing with advancing time; seek both ways then resuming;
+// hidden then visible with a sane state; fullscreen/rotate and
+// quality/caption changes) and reported under
+// interactionEvidence. Detection is supporting evidence only:
+// every item stays manual-pending in stillManual, passed stays
+// false, and the verdict/warnings are computed exactly as
+// without evidence, because audible audio, rendered captions,
+// reachable controls, and a non-frozen frame are human calls.
 //
 // Pass --head with the recorded `git rev-parse HEAD` the dist was
 // built from: without it the report carries a stampWarning, because
@@ -22,7 +36,7 @@
 // look fast by returning nothing.
 
 import { createHash } from 'node:crypto'
-import { writeFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 
 const sha256 = bytes =>
@@ -920,8 +934,164 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
   }
 }
 
+
+// Manual player items whose event shape a recording can show.
+// Detection never earns the item: see the header note.
+export const INTERACTION_MANUAL_IDS = [
+  'manual:tap-play', 'manual:seek', 'manual:quality-caption',
+  'manual:fullscreen-rotate', 'manual:background-foreground'
+]
+const MAX_EVIDENCE_EVENTS = 10000
+
+export function summarizeInteractionEvidence(input) {
+  const raw = Array.isArray(input) ? input
+    : Array.isArray(input?.events) ? input.events : null
+  if (!raw) {
+    throw new Error('evidence must be a JSON array of events ' +
+      'or an object with an events array')
+  }
+  const truncated = raw.length > MAX_EVIDENCE_EVENTS
+  // Keep only the fields detection reads, in time order; a
+  // recording carrying URLs/tokens in other fields must not
+  // ride into gate evidence through this summary.
+  const events = raw.slice(0, MAX_EVIDENCE_EVENTS)
+    .filter(event => event && typeof event === 'object' &&
+      typeof event.type === 'string' &&
+      Number.isFinite(event.at))
+    .map(event => ({
+      type: event.type.toLowerCase(),
+      at: event.at,
+      currentTime: Number.isFinite(event.currentTime)
+        ? event.currentTime : null,
+      paused: typeof event.paused === 'boolean' ? event.paused : null,
+      visibilityState: typeof event.visibilityState === 'string'
+        ? event.visibilityState : null,
+      fullscreen: typeof event.fullscreen === 'boolean'
+        ? event.fullscreen : null,
+      innerWidth: Number.isFinite(event.innerWidth)
+        ? event.innerWidth : null,
+      innerHeight: Number.isFinite(event.innerHeight)
+        ? event.innerHeight : null
+    }))
+    .sort((a, b) => a.at - b.at)
+  const samplesAfter = (index, paused) => events
+    .slice(index + 1)
+    .filter(event => event.currentTime !== null &&
+      (paused === undefined || event.paused === paused))
+  // Consecutive unpaused samples advancing at playback speed:
+  // a later seek jump between samples is not advancing playback,
+  // and neither is a position racing ahead of the clock.
+  const advances = (index, floor = 0.25) => {
+    let prev = null
+    for (const event of events.slice(index + 1)) {
+      if (['seeking', 'seeked', 'pause'].includes(event.type)) {
+        prev = null
+        continue
+      }
+      if (event.currentTime === null || event.paused !== false) continue
+      if (prev) {
+        const delta = event.currentTime - prev.currentTime
+        const elapsed = (event.at - prev.at) / 1000
+        if (delta >= floor && delta <= elapsed + 1) return true
+      }
+      prev = event
+    }
+    return false
+  }
+  // Tap: a tap/pointerdown, then playing, then unpaused samples
+  // whose position actually advances (a tap that only unpauses
+  // a stalled frame is not playback).
+  let tapPlay = false
+  events.forEach((event, index) => {
+    if (!['tap', 'pointerdown', 'click'].includes(event.type)) return
+    const playing = events.findIndex((later, at) =>
+      at > index && later.type === 'playing')
+    if (playing !== -1 && advances(playing)) tapPlay = true
+  })
+  // Seek: seeking/seeked landing at least 1s from the position
+  // before it, then playing again with advancing samples (no
+  // stuck spinner). Both directions, as the checklist asks.
+  const seekDirections = new Set()
+  events.forEach((event, index) => {
+    if (!['seeking', 'seeked'].includes(event.type) ||
+        event.currentTime === null) return
+    const before = events.slice(0, index)
+      .filter(prior => prior.currentTime !== null).at(-1)
+    if (!before || Math.abs(event.currentTime - before.currentTime) < 1) {
+      return
+    }
+    const playing = events.findIndex((later, at) =>
+      at > index && later.type === 'playing')
+    if (playing !== -1 && advances(playing)) {
+      seekDirections.add(
+        event.currentTime > before.currentTime ? 'forward' : 'back')
+    }
+  })
+  // Visibility: hidden, then visible, then a sane state: either
+  // explicitly paused, or unpaused samples advancing (a frozen
+  // frame behind a playing flag does not count).
+  let backgroundForeground = false
+  events.forEach((event, index) => {
+    const hidden = event.type === 'visibilitychange' &&
+      event.visibilityState === 'hidden'
+    if (!hidden) return
+    const visible = events.findIndex((later, at) => at > index &&
+      later.type === 'visibilitychange' &&
+      later.visibilityState === 'visible')
+    if (visible === -1) return
+    if (samplesAfter(visible, true).length || advances(visible)) {
+      backgroundForeground = true
+    }
+  })
+  // Fullscreen both ways plus an orientation flip (event, or a
+  // resize swapping which side is longer); quality and caption
+  // changes both named. Render/reachability stay human.
+  const fullscreenSeen = new Set(events
+    .filter(event => event.type === 'fullscreenchange' &&
+      event.fullscreen !== null)
+    .map(event => event.fullscreen))
+  const sized = events.filter(event =>
+    event.innerWidth !== null && event.innerHeight !== null)
+  const rotated = events.some(event =>
+    event.type === 'orientationchange') ||
+    (sized.some(event => event.innerWidth > event.innerHeight) &&
+      sized.some(event => event.innerHeight > event.innerWidth))
+  const detected = {
+    'manual:tap-play': tapPlay,
+    'manual:seek': seekDirections.has('forward') &&
+      seekDirections.has('back'),
+    'manual:quality-caption':
+      events.some(event => ['qualitychange', 'trackchange',
+        'variantchange'].includes(event.type)) &&
+      events.some(event => ['captionchange', 'cuechange',
+        'texttrackchange'].includes(event.type)),
+    'manual:fullscreen-rotate':
+      fullscreenSeen.has(true) && fullscreenSeen.has(false) && rotated,
+    'manual:background-foreground': backgroundForeground
+  }
+  return {
+    passed: false,
+    status: 'manual-pending',
+    eventCount: events.length,
+    ...(truncated ? { truncated: true } : {}),
+    detected,
+    // Always every item, detected or not: detection supports the
+    // human record, it does not discharge it.
+    stillManual: [...INTERACTION_MANUAL_IDS],
+    note: 'detected event shapes are supporting evidence only; ' +
+      'audible audio, rendered captions, reachable controls, ' +
+      'and a non-frozen frame remain human checks on the phone'
+  }
+}
+
 export async function compareLoads(
-  { newUrl, oldUrl, runs = 5, head = null, fetchImpl = fetch }) {
+  { newUrl, oldUrl, runs = 5, head = null, fetchImpl = fetch,
+    interactionEvidence = null }) {
+  // Summarized before any fetch so a malformed evidence file
+  // fails the run instead of riding along unexamined; the
+  // summary itself never touches verdict/warnings below.
+  const evidenceSummary = interactionEvidence === null
+    ? null : summarizeInteractionEvidence(interactionEvidence)
   for (const [label, url] of [['--new', newUrl], ['--old', oldUrl]]) {
     let parsed
     try { parsed = new URL(url) } catch {
@@ -1200,6 +1370,7 @@ export async function compareLoads(
       runsWarning: `only ${runs} run(s): the runbook measures 5, ` +
         'and a median of fewer is not gate evidence'
     } : {}),
+    ...(evidenceSummary ? { interactionEvidence: evidenceSummary } : {}),
     newUrl: reportUrl(newUrl), oldUrl: reportUrl(oldUrl), runs,
     ...summary,
     deltaMedianTotalMs: summary.new.medianTotalMs - summary.old.medianTotalMs,
@@ -1208,7 +1379,8 @@ export async function compareLoads(
 }
 
 const USAGE = 'usage: gate-measure.mjs --new <url> --old <url> ' +
-  '[--runs 5] [--out file.json] [--head <git-sha>]'
+  '[--runs 5] [--out file.json] [--head <git-sha>] ' +
+  '[--evidence phone-events.json]'
 
 export function parseArgs(argv) {
   const args = {}
@@ -1222,7 +1394,8 @@ export function parseArgs(argv) {
     }
     // A mistyped flag (--run, --outt) must fail loudly, not silently
     // fall back to defaults and produce evidence for other settings.
-    if (!['new', 'old', 'runs', 'out', 'head'].includes(argv[i].slice(2))) {
+    if (!['new', 'old', 'runs', 'out', 'head', 'evidence']
+      .includes(argv[i].slice(2))) {
       throw new Error(`unknown flag ${argv[i]}; ${USAGE}`)
     }
     if (argv[i].slice(2) in args) {
@@ -1245,10 +1418,21 @@ export function parseArgs(argv) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const args = parseArgs(process.argv.slice(2))
+    let interactionEvidence = null
+    if (args.evidence) {
+      const text = await readFile(args.evidence, 'utf8')
+      if (text.length > 1024 * 1024) {
+        throw new Error('--evidence file exceeds 1 MB')
+      }
+      try { interactionEvidence = JSON.parse(text) } catch {
+        throw new Error('--evidence file is not valid JSON')
+      }
+    }
     const report = await compareLoads({
       newUrl: args.new, oldUrl: args.old,
       runs: args.runs === undefined ? 5 : Number(args.runs),
-      head: args.head ?? null
+      head: args.head ?? null,
+      interactionEvidence
     })
     const json = JSON.stringify(report, null, 2)
     console.log(json)

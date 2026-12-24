@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fixture test for build-dist.sh bridge/bgutils sync and --verify.
+# Fixture test for build-dist.sh bridge/harness/bgutils sync and --verify.
 # Builds a minimal dist layout in a temp dir (no cargo, no network:
 # a fake node_modules Shaka satisfies copy_shaka) and checks that
 # --shaka-only syncs player-bridge.js plus a vendored bgutils-js
@@ -20,6 +20,8 @@ cp build-dist.sh index.html "$web/"
 { echo 'window.OpenTubeXBridge = {}'
   head -c 11000 /dev/zero | tr '\0' '/'; echo
 } > "$root/rust/bridge/player-bridge.js"
+# Harness source: the passed:false gate JSON verify looks for.
+echo '<pre>{"passed":false}</pre>' > "$root/rust/bridge/test-harness.html"
 # Shaka source and the pre-existing dist copy: over the 100 kB
 # floor, header and pinned version present.
 for f in "$root/node_modules/shaka-player/dist/shaka-player.ui-es2021.js" \
@@ -52,8 +54,9 @@ vp = re.search(r'<meta name="viewport"[^>]*>', src).group(0)
 (web / "dist/static/locales/en-US.yaml").write_text("x: y\n")
 (web / "dist/static/locales/activeLocales.json").write_text('["en-US"]\n')
 PY
-# Stale bridge copy: sync must refresh it, verify must reject it.
+# Stale bridge/harness copies: sync must refresh, verify reject.
 echo stale > "$web/dist/player-bridge.js"
+echo stale > "$web/dist/test-harness.html"
 
 fail=0
 check() { # check <name> <want-exit> <command...>
@@ -74,7 +77,20 @@ sync() { "$web/build-dist.sh" --shaka-only; }
 check "verify rejects stale bridge" 1 verify
 check "sync without vendor bgutils" 0 sync
 cmp "$root/rust/bridge/player-bridge.js" "$web/dist/player-bridge.js"
+cmp "$root/rust/bridge/test-harness.html" "$web/dist/test-harness.html"
 check "verify passes with no bgutils anywhere" 0 verify
+# Harness drift/missing fails; listing it in index fails too
+# (unlisted route: direct URL only, never linked from the app).
+echo drift >> "$web/dist/test-harness.html"
+check "verify rejects stale dist harness" 1 verify
+check "sync refreshes stale dist harness" 0 sync
+rm "$web/dist/test-harness.html"
+check "verify rejects missing dist harness" 1 verify
+check "sync restores missing dist harness" 0 sync
+cp "$web/dist/index.html" "$root/index-unlisted.bak"
+echo '<a href="test-harness.html">gate</a>' >> "$web/dist/index.html"
+check "verify rejects harness listed in index" 1 verify
+cp "$root/index-unlisted.bak" "$web/dist/index.html"
 [ ! -e "$web/dist/bgutils" ] || { echo "FAIL: bgutils appeared" >&2; fail=1; }
 
 # Vendored bundle appears: sync copies all three byte-for-byte.
