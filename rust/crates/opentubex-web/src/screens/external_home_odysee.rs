@@ -346,30 +346,42 @@ fn page(results: Vec<ExternalResult>, continuation: Option<String>) -> ExternalP
     }
 }
 
+/// A minted token the request planners would take back: the
+/// core counters can run past the six digits
+/// [`od::parse_continuation`] accepts, and such a token would
+/// dead-end load-more instead of ending it.
+fn usable_continuation(next: Option<String>) -> Option<String> {
+    next.filter(|token| od::parse_continuation(Some(token)).is_some())
+}
+
 /// A home answer as a page of item cards. `continuation` is
 /// the token the request was planned with, so the next token
 /// counts from the page just loaded while `total_pages`
-/// remain (`getChannelClaims` paging in odysee.js).
+/// remain (`getChannelClaims` paging in odysee.js). A token
+/// the planner would have rejected mints no next token,
+/// rather than restarting at page 1.
 pub fn odysee_home_page(
     doc: &Value,
     continuation: Option<&str>,
     now_ms: i64,
 ) -> Result<ExternalPage, String> {
+    // `pageNumber < totalPages` in the JS, so a fractional
+    // total still has its last partial page.
     let total_pages = result(doc)?
         .get("total_pages")
         .and_then(Value::as_f64)
         .and_then(|pages| platform_normalize::count(Some(pages)))
-        .unwrap_or(0.0) as u32;
-    let page_number = od::parse_continuation(continuation).unwrap_or(0).max(1);
+        .unwrap_or(0.0)
+        .ceil() as u32;
     let results = claims(doc)?
         .iter()
         .filter_map(|claim| item(claim, now_ms))
         .map(ExternalResult::Item)
         .collect();
-    Ok(page(
-        results,
-        od::next_page_continuation(page_number, total_pages),
-    ))
+    let next = od::parse_continuation(continuation).and_then(|page_number| {
+        usable_continuation(od::next_page_continuation(page_number.max(1), total_pages))
+    });
+    Ok(page(results, next))
 }
 
 /// A search answer as a page of cards: the follow-up claims
@@ -377,8 +389,11 @@ pub fn odysee_home_page(
 /// odysee.js, since `claim_search` does not keep it), parsed
 /// as items for `videos` and channels for `channels`.
 /// `hits_len` is how many hits the lighthouse step answered
-/// with and `continuation` the token it was planned with; a
-/// full hit page continues at the next offset.
+/// with (before ID deduplication, as `hits.length` in the JS)
+/// and `continuation` the token it was planned with; a full
+/// hit page continues at the next offset. No IDs means the
+/// follow-up was never planned, so no claims document is
+/// required; an unknown search type is the JS empty page.
 pub fn odysee_search_page(
     ids: &[String],
     claims_doc: &Value,
@@ -387,7 +402,14 @@ pub fn odysee_search_page(
     continuation: Option<&str>,
     now_ms: i64,
 ) -> Result<ExternalPage, String> {
-    let claims = claims(claims_doc)?;
+    if !od::SEARCH_TYPES.contains(&search_type) {
+        return Ok(page(Vec::new(), None));
+    }
+    let claims = if ids.is_empty() {
+        Vec::new()
+    } else {
+        claims(claims_doc)?
+    };
     let ordered = ids.iter().filter_map(|id| {
         claims
             .iter()
@@ -404,8 +426,11 @@ pub fn odysee_search_page(
             .map(ExternalResult::Item)
             .collect()
     };
-    let from = od::parse_continuation(continuation).unwrap_or(0);
-    Ok(page(results, od::search_continuation(hits_len, from)))
+    // A token the planner would have rejected mints no next
+    // token, rather than restarting at offset 0.
+    let next = od::parse_continuation(continuation)
+        .and_then(|from| usable_continuation(od::search_continuation(hits_len, from)));
+    Ok(page(results, next))
 }
 
 #[cfg(test)]
@@ -686,6 +711,77 @@ mod tests {
         assert_eq!(cards[0].kind, ExternalCardKind::Channel);
         assert_eq!(cards[0].title, "Creator");
         assert_eq!(cards[0].url, "https://odysee.com/@Creator:ab12");
+        assert_eq!(page.continuation, None);
+    }
+
+    #[test]
+    fn continuation_edges_mint_no_unusable_token() {
+        // Past the last page, and an empty page that still has
+        // pages behind it (load-more advances, never sticks).
+        let past = odysee_home_page(&home_doc(vec![video_claim()], 4), Some("5"), NOW_MS).unwrap();
+        assert_eq!(past.continuation, None);
+        let empty = odysee_home_page(&home_doc(vec![], 4), None, NOW_MS).unwrap();
+        assert!(empty.results.is_empty());
+        assert_eq!(empty.continuation.as_deref(), Some("2"));
+        // A fractional total keeps its last partial page.
+        let partial = json!({ "result": { "items": [], "total_pages": 1.9 } });
+        assert_eq!(
+            odysee_home_page(&partial, None, NOW_MS)
+                .unwrap()
+                .continuation
+                .as_deref(),
+            Some("2")
+        );
+        // A broken token mints nothing instead of restarting,
+        // and the largest usable page mints no seven-digit token
+        // the planner would reject.
+        for broken in ["", "x", "1234567", "-1"] {
+            let page =
+                odysee_home_page(&home_doc(vec![video_claim()], 4), Some(broken), NOW_MS).unwrap();
+            assert_eq!(page.results.len(), 1);
+            assert_eq!(page.continuation, None, "home token {broken:?}");
+        }
+        let ceiling =
+            odysee_home_page(&home_doc(vec![], 1_000_000), Some("999999"), NOW_MS).unwrap();
+        assert_eq!(ceiling.continuation, None);
+
+        // Search: a short hit page ends, a full one advances by
+        // the raw hit count even when every hit was unusable.
+        let ids = vec![VIDEO_ID.to_owned()];
+        let doc = home_doc(vec![video_claim()], 0);
+        let short = odysee_search_page(&ids, &doc, "videos", 19, Some("40"), NOW_MS).unwrap();
+        assert_eq!(short.continuation, None);
+        let junk = odysee_search_page(&[], &Value::Null, "videos", 20, None, NOW_MS).unwrap();
+        assert!(junk.results.is_empty());
+        assert_eq!(junk.continuation.as_deref(), Some("20"));
+        for broken in ["", "x", "1234567"] {
+            let page = odysee_search_page(&ids, &doc, "videos", 20, Some(broken), NOW_MS).unwrap();
+            assert_eq!(page.continuation, None, "search token {broken:?}");
+        }
+        let ceiling = odysee_search_page(&ids, &doc, "videos", 20, Some("999999"), NOW_MS).unwrap();
+        assert_eq!(ceiling.continuation, None);
+    }
+
+    #[test]
+    fn empty_search_needs_no_claims_document() {
+        // No hits: the follow-up is never planned, so the page
+        // is empty rather than a missing-result error.
+        let page = odysee_search_page(&[], &Value::Null, "videos", 0, None, NOW_MS).unwrap();
+        assert!(page.results.is_empty());
+        assert_eq!(page.continuation, None);
+        assert_eq!(odysee_search_ids(&json!([])).unwrap(), Vec::<String>::new());
+        // An unknown type is an empty page, not a video page.
+        let ids = vec![VIDEO_ID.to_owned()];
+        let page = odysee_search_page(
+            &ids,
+            &home_doc(vec![video_claim()], 0),
+            "playlists",
+            20,
+            None,
+            NOW_MS,
+        )
+        .unwrap();
+        assert!(page.results.is_empty());
         assert_eq!(page.continuation, None);
     }
 }

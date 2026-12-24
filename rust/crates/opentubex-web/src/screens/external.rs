@@ -878,6 +878,52 @@ pub fn twitch_vod_id(url: &str) -> Option<String> {
     opentubex_core::twitch_urls::parse_twitch_vod_id(url)
 }
 
+/// The continuation of a Twitch connection list (a channel tab, a
+/// category tab): the last edge's cursor while `pageInfo` says a
+/// next page exists, as `nextCursor` in twitch.js reads it, with
+/// the cursor pattern `opentubex_core::twitch_platform` already
+/// ports. A short page can still have a next page, so the edge
+/// count never decides; a missing list, a `hasNextPage` that is
+/// not exactly `true`, and a cursor outside the pattern are the
+/// last page. The caller still has to ask for `pageInfo` and the
+/// edge cursors (`PAGE_FIELDS` there) and to send the cursor back
+/// as `after: $cursor`; no document here emits one yet.
+pub fn twitch_connection_continuation(connection: &Value) -> Option<String> {
+    let has_next_page = connection
+        .get("pageInfo")
+        .and_then(|page_info| page_info.get("hasNextPage"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let last_cursor = connection
+        .get("edges")
+        .and_then(Value::as_array)
+        .and_then(|edges| edges.last())
+        .and_then(|edge| edge.get("cursor"))
+        .and_then(Value::as_str);
+    opentubex_core::twitch_platform::next_cursor(has_next_page, last_cursor).map(str::to_owned)
+}
+
+/// The continuation of a Twitch search section (`searchFor`'s
+/// `videos`/`channels`/`games`): its cursor while the page came
+/// back full, since the cursor keeps coming at the end, as
+/// `search` in twitch.js reads it through the core port. The
+/// source keeps any string cursor there, but the next search
+/// refuses one outside the cursor pattern, so an empty or foreign
+/// cursor is the last page here instead of a dead continuation.
+/// A section without an items list is likewise no continuation;
+/// naming that failure stays with the caller, as in the source.
+pub fn twitch_search_continuation(section: &Value) -> Option<String> {
+    let item_count = section
+        .get("items")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let cursor = section
+        .get("cursor")
+        .and_then(Value::as_str)
+        .filter(|cursor| opentubex_core::twitch_platform::is_valid_cursor(cursor));
+    opentubex_core::twitch_platform::search_continuation(cursor, item_count).map(str::to_owned)
+}
+
 /// Which chat a Twitch page has: a video's replay, or a live
 /// channel's (`getTwitchChatTarget`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1512,10 +1558,27 @@ fn soundcloud_document(status: u16, body: &str, plain_web: bool) -> Result<Value
 /// missing channel, as `request` in rumble.js returns null), a
 /// challenge or another failure status is an honest error.
 pub fn rumble_shell_document(answer: &Value) -> Result<Value, String> {
-    if answer.get("challenge").and_then(Value::as_bool) == Some(true) {
-        return Err("Rumble presented a challenge the shell session has not passed yet".to_owned());
+    match answer.get("challenge") {
+        Some(Value::Bool(true)) => {
+            return Err(
+                "Rumble presented a challenge the shell session has not passed yet".to_owned(),
+            );
+        }
+        // A flag that is not a boolean is a malformed answer, not
+        // a passed challenge; reading it as one would also lose
+        // the challenge retry in `rumble_fetch_step`.
+        Some(Value::Bool(false)) | None => {}
+        Some(_) => {
+            return Err("Rumble shell answer carried a malformed challenge flag".to_owned());
+        }
     }
-    let status = answer.get("status").and_then(Value::as_u64).unwrap_or(0);
+    // As the Bilibili shell answer above: a missing, non-integer,
+    // or out-of-range status is a malformed answer, not HTTP 0.
+    let status = answer
+        .get("status")
+        .and_then(Value::as_u64)
+        .filter(|status| *status <= u64::from(u16::MAX))
+        .ok_or_else(|| "Rumble shell answer carried no status".to_owned())?;
     if status == 404 {
         return Ok(Value::Null);
     }
@@ -5283,6 +5346,74 @@ mod tests {
             Err("Rumble returned HTTP 500".to_owned())
         );
         assert!(rumble_shell_document(&json!({ "status": 200, "challenge": false })).is_err());
+        // A malformed answer names itself, never HTTP 0, and a
+        // challenge flag that is not a boolean is not a pass.
+        for answer in [
+            json!({ "text": "", "challenge": false }),
+            json!({ "status": "200", "text": "", "challenge": false }),
+            json!({ "status": 200.5, "text": "", "challenge": false }),
+            json!({ "status": 70000, "text": "", "challenge": false }),
+        ] {
+            assert_eq!(
+                rumble_shell_document(&answer),
+                Err("Rumble shell answer carried no status".to_owned())
+            );
+        }
+        assert_eq!(
+            rumble_shell_document(&json!({ "status": 200, "text": "page", "challenge": "true" })),
+            Err("Rumble shell answer carried a malformed challenge flag".to_owned())
+        );
+        assert!(matches!(
+            rumble_fetch_step(&json!({ "status": 403, "text": "", "challenge": 1 }), false),
+            RumbleFetchStep::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn twitch_cursor_continuations_follow_the_source_rules() {
+        let connection = json!({
+            "pageInfo": { "hasNextPage": true },
+            "edges": [{ "cursor": "first" }, { "cursor": "last|:=+/.-_1" }],
+        });
+        assert_eq!(
+            twitch_connection_continuation(&connection).as_deref(),
+            Some("last|:=+/.-_1")
+        );
+        // A short page still continues; only pageInfo decides.
+        for last_page in [
+            json!({ "pageInfo": { "hasNextPage": false }, "edges": [{ "cursor": "x" }] }),
+            json!({ "pageInfo": { "hasNextPage": "true" }, "edges": [{ "cursor": "x" }] }),
+            json!({ "pageInfo": { "hasNextPage": true }, "edges": [] }),
+            json!({ "pageInfo": { "hasNextPage": true }, "edges": [{ "cursor": "has space" }] }),
+            json!({ "pageInfo": { "hasNextPage": true }, "edges": [{ "node": {} }] }),
+            json!({ "edges": [{ "cursor": "x" }] }),
+            json!(null),
+        ] {
+            assert_eq!(twitch_connection_continuation(&last_page), None);
+        }
+
+        let full = |cursor: Value| {
+            let items = vec![json!({}); opentubex_core::twitch_platform::PAGE_SIZE];
+            json!({ "cursor": cursor, "items": items })
+        };
+        assert_eq!(
+            twitch_search_continuation(&full(json!("next"))).as_deref(),
+            Some("next")
+        );
+        // A short page is the last, however long its cursor runs.
+        assert_eq!(
+            twitch_search_continuation(&json!({ "cursor": "next", "items": [{}] })),
+            None
+        );
+        // An empty or foreign cursor would only dead-end the
+        // next search, which refuses it, so it ends the list.
+        for cursor in [json!(""), json!("has space"), json!(null), json!(7)] {
+            assert_eq!(twitch_search_continuation(&full(cursor)), None);
+        }
+        assert_eq!(
+            twitch_search_continuation(&json!({ "cursor": "next" })),
+            None
+        );
     }
 
     #[test]

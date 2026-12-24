@@ -196,10 +196,17 @@ pub fn parse_rumble_list_page(plan: &RumbleListPlan, html: &str) -> Result<Rumbl
     if cards.is_empty() && plan.kind == RumbleListKind::Home {
         return Err("The Rumble front page has no videos it can read".to_owned());
     }
+    // A next page past the planner's cap is no continuation: the
+    // planner would refuse it, so naming it only dead-ends the list.
+    let next = plan
+        .page
+        .checked_add(1)
+        .filter(|next| *next <= rum::MAX_PAGE);
     Ok(RumbleListPage {
         cards,
-        continuation: links_to_page(html, plan.kind.path(), plan.page + 1)
-            .then(|| (plan.page + 1).to_string()),
+        continuation: next
+            .filter(|next| links_to_page(html, plan.kind.path(), *next))
+            .map(|next| next.to_string()),
     })
 }
 
@@ -218,55 +225,175 @@ fn is_challenge_page(html: &str) -> bool {
 }
 
 /// Whether the page links to `page` of `path`, the source's
-/// `linksToPage`: an anchor or link element on a Rumble host whose
-/// query carries that page number.
+/// `linksToPage`: an anchor or link element whose href, resolved
+/// against the origin as `new URL(href, ORIGIN)` resolves it, lands
+/// on a Rumble host at that path with that page number. Relative,
+/// protocol-relative, and dot-segment hrefs resolve the same way;
+/// another host, scheme, or path never counts.
 fn links_to_page(html: &str, path: &str, page: u32) -> bool {
-    for tag_name in ["a", "link"] {
-        for (_, tag) in opening_tags(html, tag_name) {
-            let Some(href) = attribute(tag, "href") else {
-                continue;
-            };
-            let href = href.split('#').next().unwrap_or_default();
-            let (base, query) = match href.split_once('?') {
-                Some((base, query)) => (base, query),
-                None => continue,
-            };
-            let linked_path = if let Some(rest) = base
-                .strip_prefix("https://")
-                .or_else(|| base.strip_prefix("http://"))
-            {
-                let (host, rest) = match rest.find('/') {
-                    Some(at) => (&rest[..at], &rest[at..]),
-                    None => (rest, "/"),
-                };
-                if !rum::HOSTS.contains(&host.to_ascii_lowercase().as_str()) {
-                    continue;
-                }
-                rest.to_owned()
-            } else if base.starts_with('/') {
-                base.to_owned()
-            } else {
-                continue;
-            };
-            let linked_path = if linked_path.is_empty() {
-                "/".to_owned()
-            } else {
-                linked_path
-            };
-            if !linked_path.eq_ignore_ascii_case(path) {
-                continue;
+    ["a", "link"].into_iter().any(|tag_name| {
+        opening_tags(html, tag_name)
+            .into_iter()
+            .filter_map(|(_, tag)| attribute(tag, "href"))
+            .any(|href| href_links_to_page(&href, path, page))
+    })
+}
+
+/// One href against `path` and `page`, as above.
+fn href_links_to_page(href: &str, path: &str, page: u32) -> bool {
+    // The URL parser drops tabs and newlines anywhere and trims
+    // leading and trailing spaces and controls.
+    let cleaned: String = href
+        .chars()
+        .filter(|ch| !matches!(ch, '\t' | '\r' | '\n'))
+        .collect();
+    let href = cleaned.trim_matches(|ch: char| ch <= ' ');
+    let href = href.split('#').next().unwrap_or_default();
+    let Some((base, query)) = href.split_once('?') else {
+        return false;
+    };
+    // Backslashes read as slashes before the query on a special
+    // scheme, which http and https are.
+    let base = base.replace('\\', "/");
+    let Some(linked_path) = resolve_href_path(&base) else {
+        return false;
+    };
+    if !linked_path.eq_ignore_ascii_case(path) {
+        return false;
+    }
+    // `searchParams.get` decodes the first pair of that name.
+    let linked_page = query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (decode_query_part(name).as_slice() == b"page").then(|| decode_query_part(value))
+    });
+    linked_page.as_deref() == Some(page.to_string().as_bytes())
+}
+
+/// The path an href base (no query or fragment) resolves to on a
+/// Rumble host, or `None` for another host or scheme. A relative
+/// base resolves against the origin root, the base the source
+/// passes, so `?page=2` is the front page and `search/video` the
+/// search path.
+fn resolve_href_path(base: &str) -> Option<String> {
+    let rest = if let Some(rest) = base.strip_prefix("//") {
+        Some(rest)
+    } else if let Some(colon) = base.find(':') {
+        let scheme = &base[..colon];
+        let scheme_like = !scheme.is_empty()
+            && scheme
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic())
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if scheme_like {
+            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                return None;
             }
-            let linked_page = query.split('&').find_map(|pair| {
-                pair.split_once('=')
-                    .filter(|(name, _)| *name == "page")
-                    .map(|(_, value)| value)
-            });
-            if linked_page == Some(page.to_string().as_str()) {
-                return true;
+            let after = &base[colon + 1..];
+            match after.strip_prefix("//") {
+                Some(rest) => Some(rest),
+                // `https:/search/video` and `https:search/video`
+                // stay on the origin, as the URL parser reads them.
+                None => return Some(normalize_href_path(after)),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some(authority_and_path) = rest else {
+        return Some(normalize_href_path(base));
+    };
+    let (authority, path) = match authority_and_path.find('/') {
+        Some(at) => (&authority_and_path[..at], &authority_and_path[at..]),
+        None => (authority_and_path, "/"),
+    };
+    // Userinfo ends at the last `@`, so a Rumble-looking userinfo
+    // on another host is that host, and a port must be a port.
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let (host, port) = match host_port.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (host_port, None),
+    };
+    if let Some(port) = port {
+        let valid = port.is_empty()
+            || (port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u32>().is_ok_and(|port| port <= 65_535));
+        if !valid {
+            return None;
+        }
+    }
+    // A percent-encoded host decodes before it is read, as the
+    // URL parser reads `rumble%2ecom` as `rumble.com`.
+    let host = String::from_utf8_lossy(&decode_query_part(host)).into_owned();
+    rum::HOSTS
+        .contains(&host.to_ascii_lowercase().as_str())
+        .then(|| normalize_href_path(path))
+}
+
+/// A path with dot segments folded, as URL resolution folds them;
+/// percent-encoded dots count, as they do there. An empty or
+/// relative path hangs off the origin root.
+fn normalize_href_path(path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    let mut trailing_slash = path.is_empty();
+    for (at, segment) in path.split('/').enumerate() {
+        let dotted = segment.to_ascii_lowercase().replace("%2e", ".");
+        match dotted.as_str() {
+            // The leading slash, or the trailing one; an empty
+            // segment between slashes stays, as it does in a URL.
+            "" if at == 0 || path.ends_with('/') && at == path.matches('/').count() => {
+                trailing_slash = true
+            }
+            "" => {
+                segments.push(segment);
+                trailing_slash = false;
+            }
+            "." => trailing_slash = true,
+            ".." => {
+                segments.pop();
+                trailing_slash = true;
+            }
+            _ => {
+                segments.push(segment);
+                trailing_slash = false;
             }
         }
     }
-    false
+    let mut normalized = format!("/{}", segments.join("/"));
+    if trailing_slash && !segments.is_empty() {
+        normalized.push('/');
+    }
+    normalized
+}
+
+/// One query name or value as `searchParams` decodes it: `+` is a
+/// space and a valid `%XX` is its byte; anything else is literal.
+fn decode_query_part(part: &str) -> Vec<u8> {
+    let bytes = part.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'+' => decoded.push(b' '),
+            b'%' if at + 2 < bytes.len() => {
+                let hex = |byte: u8| (byte as char).to_digit(16);
+                match (hex(bytes[at + 1]), hex(bytes[at + 2])) {
+                    (Some(high), Some(low)) => {
+                        decoded.push((high * 16 + low) as u8);
+                        at += 2;
+                    }
+                    _ => decoded.push(b'%'),
+                }
+            }
+            byte => decoded.push(byte),
+        }
+        at += 1;
+    }
+    decoded
 }
 
 // ------------------------------------------------------------ HTML reading
@@ -980,6 +1107,89 @@ Second line</p></a></article>
         assert_eq!(
             parse_rumble_list_page(&plan, "<html><body>No results</body></html>"),
             Ok(RumbleListPage::default())
+        );
+
+        // A malformed shell answer is an error naming itself,
+        // never an empty page or an invented HTTP status.
+        for answer in [
+            json!({ "text": "", "challenge": false }),
+            json!({ "status": "200", "text": "", "challenge": false }),
+            json!({ "status": 200, "text": "page", "challenge": "true" }),
+            json!("<html>page</html>"),
+        ] {
+            assert!(rumble_list_page_from_shell_answer(&plan, &answer).is_err());
+        }
+    }
+
+    #[test]
+    fn page_links_resolve_against_the_origin() {
+        // The href shapes `new URL(href, ORIGIN)` in the source
+        // lands on the same listing: relative, protocol-relative,
+        // dot segments, case, port, userinfo, encoded query parts.
+        for href in [
+            "/search/video?page=2",
+            "search/video?page=2",
+            "./search/video?pag%65=%32",
+            "//www.rumble.com/search/video?page=2",
+            "HTTPS://WWW.RUMBLE.COM:443/search/video?q=x&page=2",
+            "https://user@rumble.com/search/../search/video?page=2",
+            " /search/video?page=2 ",
+            "/search\\video?page=2",
+            "https:search/video?page=2",
+            "https://rumble%2ecom/search/video?page=2",
+        ] {
+            let html = format!("<a href=\"{href}\">2</a>");
+            assert!(links_to_page(&html, "/search/video", 2), "{href}");
+        }
+        // A query-only href is the front page's next page.
+        assert!(links_to_page("<a href=\"?page=2\">2</a>", "/", 2));
+        // The first page pair wins, as `searchParams.get` reads it.
+        let html = "<a href=\"/search/video?page=2&page=3\">2</a>";
+        assert!(links_to_page(html, "/search/video", 2));
+        assert!(!links_to_page(html, "/search/video", 3));
+
+        for href in [
+            "//evil.example/search/video?page=2",
+            "https://rumble.com@evil.example/search/video?page=2",
+            "https://sub.rumble.com/search/video?page=2",
+            "https://rumble.com:99999/search/video?page=2",
+            "https://rumble.com:abc/search/video?page=2",
+            "javascript:/search/video?page=2",
+            "/search/video/?page=2",
+            "/search//video?page=2",
+            "/search/video?page=02",
+            "/search/video?page=+2",
+            "/search/video#?page=2",
+            "/search/channel?page=2",
+        ] {
+            let html = format!("<a href=\"{href}\">2</a>");
+            assert!(!links_to_page(&html, "/search/video", 2), "{href}");
+        }
+    }
+
+    #[test]
+    fn a_continuation_never_passes_the_planner_cap() {
+        let plan_at = |page| RumbleListPlan {
+            kind: RumbleListKind::Videos,
+            url: String::new(),
+            page,
+        };
+        let html = "<a href=\"/search/video?page=10000\">last</a>";
+        assert_eq!(
+            parse_rumble_list_page(&plan_at(9_999), html)
+                .unwrap()
+                .continuation
+                .as_deref(),
+            Some("10000")
+        );
+        // Page 10001 is one the planner refuses, so the list ends
+        // at the cap instead of naming a dead continuation.
+        let html = "<a href=\"/search/video?page=10001\">past</a>";
+        assert_eq!(
+            parse_rumble_list_page(&plan_at(10_000), html)
+                .unwrap()
+                .continuation,
+            None
         );
     }
 

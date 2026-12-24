@@ -403,11 +403,18 @@ fn page(
         .unwrap_or_default();
     let total = count(doc, "total");
     PeerTubePage {
+        // Clamp instead of casting: a malformed total past
+        // `u32::MAX` would wrap to a small number and end paging
+        // early. A next offset past seven digits is dropped for
+        // the mirror reason: `core::offset` (the planner's side)
+        // only accepts 1-7 digits, so emitting one would restart
+        // load-more at the first page instead of advancing.
         continuation: core::list_continuation(
             entries.len(),
-            total.map(|total| total as u32),
+            total.map(|total| total.clamp(0, i64::from(u32::MAX)) as u32),
             core::offset(continuation),
-        ),
+        )
+        .filter(|next| next.len() <= 7),
         cards: entries.into_iter().filter_map(&mut to_card).collect(),
         total,
     }
@@ -801,5 +808,99 @@ mod tests {
             }
             other => panic!("expected playlist card, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn search_continuation_round_trips_and_ends_at_the_total() {
+        // A full first page of a longer list continues at 20,
+        // and the planner plans exactly that offset.
+        let mut full = json!({ "total": 45 });
+        full["data"] = Value::Array(vec![video(); 20]);
+        let page = peertube_search_page(&full, "videos", None);
+        assert_eq!(page.continuation.as_deref(), Some("20"));
+        assert_eq!(page.total, Some(45));
+        assert!(
+            peertube_search_url(None, "lofi", "videos", page.continuation.as_deref())
+                .is_some_and(|url| url.contains("start=20&count=20"))
+        );
+
+        // Last page, exact boundary: start 20 + a full page
+        // reaches total 40, so nothing follows.
+        let mut last = json!({ "total": 40 });
+        last["data"] = Value::Array(vec![video(); 20]);
+        let page = peertube_search_page(&last, "videos", Some("20"));
+        assert_eq!(page.continuation, None);
+        // A total below the next offset ends paging even on a
+        // full page, and trending agrees.
+        let mut shrunk = json!({ "total": 10 });
+        shrunk["data"] = Value::Array(vec![video(); 20]);
+        assert_eq!(
+            peertube_trending_page(&shrunk, None, None).continuation,
+            None
+        );
+    }
+
+    #[test]
+    fn empty_and_malformed_pages_have_no_continuation() {
+        // Empty page: no continuation even when the total claims
+        // more remain, on both lists.
+        let empty = json!({ "total": 100, "data": [] });
+        let page = peertube_trending_page(&empty, None, Some("20"));
+        assert!(page.cards.is_empty());
+        assert_eq!(page.continuation, None);
+        assert_eq!(page.total, Some(100));
+        assert_eq!(
+            peertube_search_page(&empty, "videos", None).continuation,
+            None
+        );
+        // Missing or malformed `data`/`total` answer an empty
+        // page; a negative or non-numeric total counts as none,
+        // so only a full page could continue.
+        for doc in [json!({}), Value::Null] {
+            assert_eq!(
+                peertube_search_page(&doc, "videos", None),
+                PeerTubePage::default(),
+                "{doc}"
+            );
+        }
+        // Malformed `data` still reports the server's total.
+        let page = peertube_search_page(&json!({ "data": "videos", "total": 100 }), "videos", None);
+        assert!(page.cards.is_empty());
+        assert_eq!(page.continuation, None);
+        assert_eq!(page.total, Some(100));
+        let bad_total = json!({ "total": -5, "data": [video()] });
+        let page = peertube_search_page(&bad_total, "videos", None);
+        assert_eq!(page.total, None);
+        assert_eq!(page.continuation, None);
+    }
+
+    #[test]
+    fn foreign_continuation_restarts_and_huge_totals_do_not_wrap() {
+        // Anything that is not a 1-7 digit offset restarts at 0,
+        // in the planner and in the parser's arithmetic alike.
+        for next in ["", "-20", "+20", "20.0", " 20", "12345678", "next"] {
+            assert!(
+                peertube_trending_url(None, Some(next)).contains("start=0&"),
+                "{next}"
+            );
+            assert!(
+                peertube_search_url(None, "lofi", "videos", Some(next))
+                    .is_some_and(|url| url.contains("start=0&")),
+                "{next}"
+            );
+        }
+        // A total past u32::MAX must not wrap to a small number
+        // and end paging on a full page.
+        let mut huge = json!({ "total": 4_294_967_316_u64 });
+        huge["data"] = Value::Array(vec![video(); 20]);
+        let page = peertube_search_page(&huge, "videos", None);
+        assert_eq!(page.continuation.as_deref(), Some("20"));
+        // But the parser never emits an offset its own planner
+        // would reject and restart from: past seven digits,
+        // paging ends instead of looping to the first page.
+        let mut far = json!({ "total": 99_999_999 });
+        far["data"] = Value::Array(vec![video(); 20]);
+        let page = peertube_search_page(&far, "videos", Some("9999999"));
+        assert_eq!(page.continuation, None);
     }
 }

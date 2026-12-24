@@ -5081,10 +5081,20 @@ fn data_card_value(card: &ExternalCard) -> Value {
     }
 }
 
-/// First request for one platform's anonymous home/search page:
+/// One request for one platform's anonymous home/search page:
 /// the per-platform plan modules under `screens::external_home_*`
-/// name it, this only routes. Empty query is the home list.
-fn external_home_requests(platform: &str, query: &str) -> Result<Vec<ExternalRequest>, String> {
+/// name it, this only routes. Empty query is the home list;
+/// `continuation` is the previous page's token (`None` starts
+/// at the first page). A token the platform did not mint plans
+/// nothing and is an error here, never a silent first page:
+/// the planners already reject their own foreign tokens, and
+/// the two that do not (PeerTube's offset, the media.ccc.de
+/// conference list, which is one page) are checked below.
+fn external_home_requests(
+    platform: &str,
+    query: &str,
+    continuation: Option<&str>,
+) -> Result<Vec<ExternalRequest>, String> {
     use crate::screens::{
         external_home_bilibili as bili, external_home_ccc as ccc, external_home_dailymotion as dm,
         external_home_odysee as od, external_home_peertube as pt, external_home_rumble as rum,
@@ -5096,45 +5106,62 @@ fn external_home_requests(platform: &str, query: &str) -> Result<Vec<ExternalReq
     match platform {
         "soundcloud" => {
             let plan = if query.is_empty() {
-                sc::soundcloud_trending_plan(None)?
+                sc::soundcloud_trending_plan(continuation)?
             } else {
-                sc::soundcloud_search_plan(query, "tracks", None)?
+                sc::soundcloud_search_plan(query, "tracks", continuation)?
                     .ok_or_else(|| bad("search needs a query"))?
             };
             Ok(get(plan.url))
         }
         "bilibili" => {
             let plan = if query.is_empty() {
-                bili::bilibili_home_request(bili::BilibiliHomeFeed::Popular, None)
+                bili::bilibili_home_request(bili::BilibiliHomeFeed::Popular, continuation)
             } else {
-                bili::bilibili_search_request(query, bili::BilibiliSearchKind::Videos, None)
+                bili::bilibili_search_request(query, bili::BilibiliSearchKind::Videos, continuation)
             }
             .ok_or_else(|| bad("home/search could not be planned"))?;
             Ok(get(plan.url))
         }
         "dailymotion" => {
             let url = if query.is_empty() {
-                dm::dailymotion_home_request(None)
+                dm::dailymotion_home_request(continuation)
             } else {
-                dm::dailymotion_search_request(query, None)
+                dm::dailymotion_search_request(query, continuation)
             }
-            .ok_or_else(|| bad("search query was rejected"))?;
+            .ok_or_else(|| bad("home/search could not be planned"))?;
             Ok(get(url))
         }
         "peertube" => {
+            // The PeerTube planners read a foreign token as
+            // offset 0; a continuation is only ever the next
+            // offset string its page minted, so anything else
+            // is rejected instead of replanning the first page.
+            if continuation.is_some_and(|token| {
+                token.is_empty()
+                    || token.len() > 7
+                    || !token.bytes().all(|byte| byte.is_ascii_digit())
+            }) {
+                return Err(bad("continuation was rejected"));
+            }
             if query.is_empty() {
-                Ok(get(pt::peertube_trending_url(None, None)))
+                Ok(get(pt::peertube_trending_url(None, continuation)))
             } else {
-                pt::peertube_search_url(None, query, "videos", None)
+                pt::peertube_search_url(None, query, "videos", continuation)
                     .map(get)
                     .ok_or_else(|| bad("search query was rejected"))
             }
         }
         "mediaccc" => {
+            // The home list is every conference in one answer;
+            // it mints no continuation, so a next page for it
+            // does not exist. Talk search pages by number.
+            if query.is_empty() && continuation.is_some() {
+                return Err(bad("home has no next page"));
+            }
             let request = if query.is_empty() {
                 ccc::ccc_home_request()
             } else {
-                ccc::ccc_search_request(query, ccc::CccSearchKind::Talks, None)
+                ccc::ccc_search_request(query, ccc::CccSearchKind::Talks, continuation)
             };
             match request {
                 ccc::CccRequest::Conferences { url } => Ok(get(url)),
@@ -5144,20 +5171,20 @@ fn external_home_requests(platform: &str, query: &str) -> Result<Vec<ExternalReq
         }
         "odysee" => {
             let request = if query.is_empty() {
-                od::odysee_home_request(None)
+                od::odysee_home_request(continuation)
             } else {
-                od::odysee_search_request(query, "videos", None)
+                od::odysee_search_request(query, "videos", continuation)
             }
-            .ok_or_else(|| bad("search query was rejected"))?;
+            .ok_or_else(|| bad("home/search could not be planned"))?;
             Ok(vec![request])
         }
         "rumble" => {
             let plan = if query.is_empty() {
-                rum::rumble_home_plan(None)
+                rum::rumble_home_plan(continuation)
             } else {
-                rum::rumble_search_plan(query, rum::RumbleListKind::Videos, None)
+                rum::rumble_search_plan(query, rum::RumbleListKind::Videos, continuation)
             }
-            .ok_or_else(|| bad("search query was rejected"))?;
+            .ok_or_else(|| bad("home/search could not be planned"))?;
             Ok(get(plan.url))
         }
         _ => Err(not_wired(platform, "home/search pages")),
@@ -5198,6 +5225,18 @@ fn is_challenge_text(doc: &Value) -> bool {
 /// text is not echoed, matching the JS modules, which throw the
 /// status or the browser-check error, not the body.
 pub fn external_trending_document(platform: &str, doc: &Value) -> Result<Value, String> {
+    external_trending_document_page(platform, doc, None)
+}
+
+/// [`external_trending_document`] for the page `continuation`
+/// planned (`None` is the first page): the parsers count the
+/// next token from that page, and a foreign token is the
+/// planner's error, not a first page.
+fn external_trending_document_page(
+    platform: &str,
+    doc: &Value,
+    continuation: Option<&str>,
+) -> Result<Value, String> {
     use crate::screens::{
         external_home_peertube as pt, external_home_rumble as rum, external_home_soundcloud as sc,
     };
@@ -5224,7 +5263,7 @@ pub fn external_trending_document(platform: &str, doc: &Value) -> Result<Value, 
                 .get("collection")
                 .and_then(Value::as_array)
                 .ok_or_else(no_list)?;
-            let plan = sc::soundcloud_trending_plan(None)?;
+            let plan = sc::soundcloud_trending_plan(continuation)?;
             let page = sc::soundcloud_cards_page(doc, plan.pathname);
             if !collection.is_empty() && page.cards.is_empty() {
                 return Err(unreadable());
@@ -5249,7 +5288,7 @@ pub fn external_trending_document(platform: &str, doc: &Value) -> Result<Value, 
             {
                 return Err(no_list());
             }
-            let page = pt::peertube_trending_page(doc, None, None);
+            let page = pt::peertube_trending_page(doc, None, continuation);
             if !entries.is_empty() && page.cards.is_empty() {
                 return Err(unreadable());
             }
@@ -5259,7 +5298,7 @@ pub fn external_trending_document(platform: &str, doc: &Value) -> Result<Value, 
             }))
         }
         "rumble" => {
-            let plan = rum::rumble_home_plan(None)
+            let plan = rum::rumble_home_plan(continuation)
                 .ok_or_else(|| "Rumble home could not be planned".to_owned())?;
             // A shell answer envelope keeps its challenge outcome;
             // page text and the 404 `null` fold as documents.
@@ -5284,14 +5323,21 @@ pub fn external_trending_document(platform: &str, doc: &Value) -> Result<Value, 
     }
 }
 
-/// Fold one platform home/search answer into `{cards}` for
-/// `ExternalHomeScreen`. Odysee search answers arrive as the
-/// lighthouse hits plus the follow-up claim lookup.
+/// Fold one platform home/search answer into
+/// `{cards, continuation}` for `ExternalHomeScreen`, for the
+/// page `continuation` planned (`None` is the first page).
+/// Every platform keeps its next-page token (`null` at the
+/// end, the trending shape), parsed with the page or token
+/// the request used, so load-more can plan from it with
+/// [`external_home_next_requests`]. Odysee search answers
+/// arrive as the lighthouse hits plus the follow-up claim
+/// lookup, on every page alike.
 fn external_home_document(
     platform: &str,
     query: &str,
     docs: &[Value],
     now_ms: i64,
+    continuation: Option<&str>,
 ) -> Result<Value, String> {
     use crate::screens::{
         external_home_bilibili as bili, external_home_ccc as ccc, external_home_dailymotion as dm,
@@ -5303,84 +5349,242 @@ fn external_home_document(
     // Trending answers are validated, so a challenge or a
     // rejected request is its error, not an empty home page.
     if query.is_empty() && matches!(platform, "soundcloud" | "peertube" | "rumble") {
-        return external_trending_document(platform, &doc);
+        return external_trending_document_page(platform, &doc, continuation);
     }
-    let cards: Vec<Value> = match platform {
+    // Page-numbered platforms name the loaded page in the
+    // continuation itself; the first page has no token.
+    let page_number = |platform: &str| -> Result<u32, String> {
+        match continuation {
+            None => Ok(1),
+            Some(token) => token.parse().map_err(|_| {
+                format!(
+                    "{} continuation was rejected",
+                    platform_display_name(platform)
+                )
+            }),
+        }
+    };
+    let (cards, next): (Vec<Value>, Option<String>) = match platform {
         "soundcloud" => {
             let plan = if query.is_empty() {
-                sc::soundcloud_trending_plan(None)?
+                sc::soundcloud_trending_plan(continuation)?
             } else {
-                sc::soundcloud_search_plan(query, "tracks", None)?
+                sc::soundcloud_search_plan(query, "tracks", continuation)?
                     .ok_or_else(|| "SoundCloud search needs a query".to_owned())?
             };
-            sc::soundcloud_cards_page(&doc, plan.pathname)
-                .cards
-                .iter()
-                .map(screen_card_value)
-                .collect()
+            let page = sc::soundcloud_cards_page(&doc, plan.pathname);
+            (
+                page.cards.iter().map(screen_card_value).collect(),
+                page.continuation,
+            )
         }
         "bilibili" => {
             let page = if query.is_empty() {
-                bili::parse_bilibili_home(&doc, bili::BilibiliHomeFeed::Popular, 1)?
+                bili::parse_bilibili_home(
+                    &doc,
+                    bili::BilibiliHomeFeed::Popular,
+                    page_number(platform)?,
+                )?
             } else {
-                bili::parse_bilibili_search(&doc, bili::BilibiliSearchKind::Videos, 1)?
+                bili::parse_bilibili_search(
+                    &doc,
+                    bili::BilibiliSearchKind::Videos,
+                    page_number(platform)?,
+                )?
             };
-            page.cards().iter().map(data_card_value).collect()
+            (
+                page.cards().iter().map(data_card_value).collect(),
+                page.continuation,
+            )
         }
-        "dailymotion" => dm::dailymotion_video_cards(&doc, None, now_ms)
-            .0
-            .iter()
-            .map(data_card_value)
-            .collect(),
+        "dailymotion" => {
+            let (cards, next) = dm::dailymotion_video_cards(&doc, continuation, now_ms);
+            (cards.iter().map(data_card_value).collect(), next)
+        }
         "peertube" => {
             let page = if query.is_empty() {
-                pt::peertube_trending_page(&doc, None, None)
+                pt::peertube_trending_page(&doc, None, continuation)
             } else {
-                pt::peertube_search_page(&doc, "videos", None)
+                pt::peertube_search_page(&doc, "videos", continuation)
             };
-            page.cards.iter().map(screen_card_value).collect()
+            (
+                page.cards.iter().map(screen_card_value).collect(),
+                page.continuation,
+            )
         }
         "mediaccc" => {
-            let cards = if query.is_empty() {
-                ccc::ccc_recent_conference_cards(&doc, 20)
+            if query.is_empty() {
+                // One conference list, no next page.
+                (
+                    ccc::ccc_recent_conference_cards(&doc, 20)
+                        .iter()
+                        .map(data_card_value)
+                        .collect(),
+                    None,
+                )
             } else {
-                ccc::ccc_talk_search_cards(&doc, None, None, 1).0
-            };
-            cards.iter().map(data_card_value).collect()
+                let (cards, next) =
+                    ccc::ccc_talk_search_cards(&doc, None, None, page_number(platform)? as i64);
+                (cards.iter().map(data_card_value).collect(), next)
+            }
         }
         "odysee" => {
             let page = if query.is_empty() {
-                od::odysee_home_page(&doc, None, now_ms)?
+                od::odysee_home_page(&doc, continuation, now_ms)?
             } else {
                 let ids = od::odysee_search_ids(&doc)?;
                 let claims = docs.get(1).cloned().unwrap_or(Value::Null);
-                od::odysee_search_page(&ids, &claims, "videos", ids.len(), None, now_ms)?
+                // A full hit page continues, counted on the hits
+                // themselves, not the IDs that survived filtering.
+                let hits = doc.as_array().map_or(ids.len(), Vec::len);
+                od::odysee_search_page(&ids, &claims, "videos", hits, continuation, now_ms)?
             };
-            page.cards().iter().map(data_card_value).collect()
+            (
+                page.cards().iter().map(data_card_value).collect(),
+                page.continuation,
+            )
         }
         "rumble" => {
             let plan = if query.is_empty() {
-                rum::rumble_home_plan(None)
+                rum::rumble_home_plan(continuation)
             } else {
-                rum::rumble_search_plan(query, rum::RumbleListKind::Videos, None)
+                rum::rumble_search_plan(query, rum::RumbleListKind::Videos, continuation)
             }
-            .ok_or_else(|| "Rumble search query was rejected".to_owned())?;
-            rum::rumble_list_page_from_document(&plan, &doc)?
-                .cards
-                .iter()
-                .map(|card| match card {
-                    rum::RumbleCard::Item(item) => screen_card_value(
-                        &crate::screens::external::ExternalCard::Item(item.clone()),
-                    ),
-                    rum::RumbleCard::Channel(channel) => screen_card_value(
-                        &crate::screens::external::ExternalCard::Channel(channel.clone()),
-                    ),
-                })
-                .collect()
+            .ok_or_else(|| "Rumble home/search could not be planned".to_owned())?;
+            let page = rum::rumble_list_page_from_document(&plan, &doc)?;
+            (
+                page.cards
+                    .iter()
+                    .map(|card| match card {
+                        rum::RumbleCard::Item(item) => screen_card_value(
+                            &crate::screens::external::ExternalCard::Item(item.clone()),
+                        ),
+                        rum::RumbleCard::Channel(channel) => screen_card_value(
+                            &crate::screens::external::ExternalCard::Channel(channel.clone()),
+                        ),
+                    })
+                    .collect(),
+                page.continuation,
+            )
         }
         _ => return Err(not_wired(platform, "home/search pages")),
     };
-    Ok(serde_json::json!({ "cards": cards }))
+    Ok(serde_json::json!({ "cards": cards, "continuation": next }))
+}
+
+/// The load-more requests for an external home/search page:
+/// the next page `continuation` (the token the shown
+/// document carried) plans, through the same per-platform
+/// planners as the first page. Only [`ExternalTarget::Home`]
+/// pages this way; any other target, an empty token, a
+/// platform with no next page, and a token the platform did
+/// not mint are errors, never a replanned first page.
+/// Odysee search keeps its second round: hand the answer to
+/// [`external_followup_requests`] with this same target, as
+/// on the first page, then fold both answers with
+/// [`external_home_next_document`].
+pub fn external_home_next_requests(
+    target: &ExternalTarget,
+    continuation: &str,
+) -> Result<Vec<ExternalRequest>, String> {
+    let ExternalTarget::Home { platform, query } = target else {
+        return Err("Only an external home/search page loads more this way".to_owned());
+    };
+    let continuation = continuation.trim();
+    if continuation.is_empty() {
+        return Err(format!(
+            "{} has no next page to load",
+            platform_display_name(platform)
+        ));
+    }
+    external_home_requests(platform, query, Some(continuation))
+}
+
+/// Fold a load-more answer (plus its follow-up round, for
+/// Odysee search) into the `{cards, continuation}` document
+/// [`merge_external_home_documents`] appends. `continuation`
+/// is the token the page was planned with; it is validated
+/// against the platform planner first, so a foreign token
+/// is an error instead of a page counted from the wrong
+/// place.
+pub fn external_home_next_document(
+    target: &ExternalTarget,
+    docs: &[Value],
+    now_ms: i64,
+    continuation: &str,
+) -> Result<Value, String> {
+    let ExternalTarget::Home { platform, query } = target else {
+        return Err("Only an external home/search page loads more this way".to_owned());
+    };
+    // Planning validates the token; the request itself was
+    // already fetched by the caller.
+    external_home_next_requests(target, continuation)?;
+    external_home_document(platform, query, docs, now_ms, Some(continuation.trim()))
+}
+
+/// Append a load-more document to the one on screen: cards
+/// join in order with repeats dropped (same kind, platform,
+/// and ID; a card with no ID deduplicates by its address,
+/// and one with neither is never a repeat), the
+/// continuation becomes `next`'s (absent when `next` has
+/// none, so load-more ends), and every other key of
+/// `existing` is kept as it was.
+pub fn merge_external_home_documents(existing: &Value, next: &Value) -> Value {
+    fn card_key(card: &Value) -> Option<String> {
+        let kind = card.get("kind").and_then(Value::as_str).unwrap_or_default();
+        let body = card
+            .get(kind)
+            .filter(|body| body.is_object())
+            .unwrap_or(card);
+        let field = |key: &str| {
+            body.get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    card.get(key)
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                })
+                .unwrap_or_default()
+        };
+        let (platform, id, url) = (field("platform"), field("id"), field("url"));
+        if !id.is_empty() {
+            Some(format!("{kind}\u{1}{platform}\u{1}id\u{1}{id}"))
+        } else if !url.is_empty() {
+            Some(format!("{kind}\u{1}{platform}\u{1}url\u{1}{url}"))
+        } else {
+            None
+        }
+    }
+    let mut merged = existing.as_object().cloned().unwrap_or_default();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cards: Vec<Value> = Vec::new();
+    for card in [existing, next]
+        .iter()
+        .filter_map(|doc| doc.get("cards").and_then(Value::as_array))
+        .flatten()
+    {
+        if let Some(key) = card_key(card) {
+            if !seen.insert(key) {
+                continue;
+            }
+        }
+        cards.push(card.clone());
+    }
+    merged.insert("cards".to_owned(), Value::Array(cards));
+    match next
+        .get("continuation")
+        .and_then(Value::as_str)
+        .filter(|token| !token.trim().is_empty())
+    {
+        Some(token) => {
+            merged.insert("continuation".to_owned(), Value::String(token.to_owned()));
+        }
+        None => {
+            merged.remove("continuation");
+        }
+    }
+    Value::Object(merged)
 }
 
 /// The first requests that load one external target, in answer
@@ -5734,7 +5938,7 @@ pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRe
                 )])
             }
         }
-        ExternalTarget::Home { platform, query } => external_home_requests(platform, query),
+        ExternalTarget::Home { platform, query } => external_home_requests(platform, query, None),
     }
 }
 
@@ -8320,7 +8524,7 @@ pub fn external_document(
             }
         }
         ExternalTarget::Home { platform, query } => {
-            external_home_document(platform, query, docs, now_ms)
+            external_home_document(platform, query, docs, now_ms, None)
         }
     }
 }
@@ -13095,10 +13299,168 @@ mod tests {
         );
         // The home fold routes trending through the validator.
         assert_eq!(
-            external_home_document("rumble", "", &[json!(challenge)], 0),
+            external_home_document("rumble", "", &[json!(challenge)], 0, None),
             Err("Rumble presented a challenge the shell session has not passed yet".to_owned())
         );
         assert!(external_trending_document("twitch", &Value::Null).is_err());
+    }
+
+    #[test]
+    fn external_home_next_requests_plan_each_platform() {
+        let home = |platform: &str, query: &str| ExternalTarget::Home {
+            platform: platform.to_owned(),
+            query: query.to_owned(),
+        };
+        let url = |target: &ExternalTarget, continuation: &str| match &external_home_next_requests(
+            target,
+            continuation,
+        )
+        .unwrap()[0]
+        {
+            ExternalRequest::Get(url) => url.clone(),
+            other => panic!("expected a GET plan, got {other:?}"),
+        };
+        // Each platform pages through its own planner's token.
+        assert!(url(
+            &home("soundcloud", "lofi"),
+            "https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=20"
+        )
+        .contains("offset=20"));
+        assert!(url(&home("bilibili", ""), "2").contains("pn=2"));
+        assert!(url(&home("bilibili", "lofi"), "3").contains("pn=3"));
+        assert!(url(&home("dailymotion", "lofi"), "2").contains("page=2"));
+        assert!(url(&home("peertube", "lofi"), "20").contains("start=20"));
+        assert!(url(&home("peertube", ""), "20").contains("start=20"));
+        assert!(url(&home("mediaccc", "rust"), "2").contains("page=2"));
+        assert!(url(&home("rumble", "lofi"), "2").contains("page=2"));
+        // Odysee home is a claim_search POST for that page.
+        let odysee = external_home_next_requests(&home("odysee", ""), "2").unwrap();
+        let ExternalRequest::Post(request) = &odysee[0] else {
+            panic!("odysee home plans a POST");
+        };
+        assert_eq!(request.body["params"]["page"], json!(2));
+        // Odysee search still goes through the follow-up claim
+        // lookup on the next page, with the same target.
+        let search = home("odysee", "lofi");
+        assert!(url(&search, "20").contains("from=20"));
+        let hits = json!([{ "claimId": "0123456789abcdef0123456789abcdef01234567" }]);
+        let followups = external_followup_requests(&search, &[hits]).unwrap();
+        assert_eq!(followups.len(), 1);
+        // Anything that is not a next page is an honest error.
+        assert!(external_home_next_requests(&home("bilibili", ""), "").is_err());
+        assert!(external_home_next_requests(&home("bilibili", ""), "x").is_err());
+        assert!(external_home_next_requests(&home("peertube", ""), "x").is_err());
+        assert!(external_home_next_requests(&home("mediaccc", ""), "2").is_err());
+        assert!(external_home_next_requests(&home("twitch", ""), "2").is_err());
+        assert!(external_home_next_requests(
+            &ExternalTarget::Twitch {
+                tab: None,
+                query: String::new(),
+            },
+            "2"
+        )
+        .is_err());
+        assert!(external_home_next_document(&home("bilibili", ""), &[], 0, "").is_err());
+    }
+
+    #[test]
+    fn external_home_first_page_keeps_continuation_and_next_page_counts_on() {
+        // Non-trending first pages carry their token too.
+        let daily = external_home_document(
+            "dailymotion",
+            "lofi",
+            &[json!({ "list": [{}], "has_more": true })],
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(daily["continuation"], json!("2"));
+        let bili_doc = json!({
+            "code": 0,
+            "data": { "list": [{}], "no_more": false },
+        });
+        let first = external_home_document("bilibili", "", &[bili_doc.clone()], 0, None).unwrap();
+        assert_eq!(first["continuation"], json!("2"));
+        // The next page counts from the token it was planned
+        // with, for page-numbered platforms alike.
+        let target = ExternalTarget::Home {
+            platform: "bilibili".to_owned(),
+            query: String::new(),
+        };
+        let next = external_home_next_document(&target, &[bili_doc], 0, "2").unwrap();
+        assert_eq!(next["continuation"], json!("3"));
+        let ccc_target = ExternalTarget::Home {
+            platform: "mediaccc".to_owned(),
+            query: "rust".to_owned(),
+        };
+        let talks = json!({ "events": vec![json!({}); 25] });
+        let ccc_next = external_home_next_document(&ccc_target, &[talks], 0, "2").unwrap();
+        assert_eq!(ccc_next["continuation"], json!("3"));
+        // The media.ccc.de home list is one page: no token.
+        let ccc_home =
+            external_home_document("mediaccc", "", &[json!({ "conferences": [] })], 0, None)
+                .unwrap();
+        assert_eq!(ccc_home["continuation"], Value::Null);
+    }
+
+    #[test]
+    fn merge_external_home_documents_dedupes_and_ends() {
+        let card = |kind: &str, platform: &str, id: &str, url: &str| {
+            json!({ "kind": kind, kind: {
+                "platform": platform, "id": id, "url": url, "title": id,
+            }})
+        };
+        let existing = json!({
+            "cards": [
+                card("item", "bilibili", "BV1", "https://example.test/1"),
+                card("item", "bilibili", "", "https://example.test/2"),
+                card("channel", "bilibili", "BV1", "https://example.test/c1"),
+            ],
+            "continuation": "2",
+            "heading": "kept",
+        });
+        let next = json!({
+            "cards": [
+                // Same kind, platform, and ID: a repeat.
+                card("item", "bilibili", "BV1", "https://example.test/1"),
+                // Same ID on another platform: a different card.
+                card("item", "odysee", "BV1", "https://example.test/o1"),
+                // No ID: the address is the identity.
+                card("item", "bilibili", "", "https://example.test/2"),
+                card("item", "bilibili", "BV2", "https://example.test/3"),
+            ],
+            "continuation": "3",
+        });
+        let merged = merge_external_home_documents(&existing, &next);
+        let ids: Vec<&str> = merged["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|card| {
+                let kind = card["kind"].as_str().unwrap();
+                card[kind]["url"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "https://example.test/1",
+                "https://example.test/2",
+                "https://example.test/c1",
+                "https://example.test/o1",
+                "https://example.test/3",
+            ]
+        );
+        assert_eq!(merged["continuation"], json!("3"));
+        assert_eq!(merged["heading"], json!("kept"));
+        // A next page with no token ends load-more: the key
+        // goes, it does not keep the stale token.
+        let ended = merge_external_home_documents(
+            &merged,
+            &json!({ "cards": [], "continuation": Value::Null }),
+        );
+        assert!(ended.get("continuation").is_none());
+        assert_eq!(ended["cards"], merged["cards"]);
     }
 
     #[test]

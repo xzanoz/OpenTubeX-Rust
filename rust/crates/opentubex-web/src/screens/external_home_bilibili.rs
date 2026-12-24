@@ -95,6 +95,19 @@ fn continuation_page(continuation: Option<&str>) -> Option<u32> {
     }
 }
 
+/// Whether a page may mint the next page's continuation: both
+/// pages must be ones the planners above accept, so a minted
+/// token always plans a request. The last accepted page mints
+/// none (its successor's token would be rejected), and a page
+/// no planner could have requested (0, past the last) mints
+/// none either instead of looping back or overflowing.
+fn can_continue(page_number: u32) -> bool {
+    bili::is_page(&page_number.to_string())
+        && page_number
+            .checked_add(1)
+            .is_some_and(|next| bili::is_page(&next.to_string()))
+}
+
 /// Plans one home page. Popular pages by continuation; the
 /// ranking is a single list, so a continuation plans nothing.
 pub fn bilibili_home_request(
@@ -402,6 +415,7 @@ pub fn parse_bilibili_home(
     let continuation = match feed {
         BilibiliHomeFeed::Popular
             if !entries.is_empty()
+                && can_continue(page_number)
                 && data.get("no_more").and_then(Value::as_bool) != Some(true) =>
         {
             Some((page_number + 1).to_string())
@@ -485,7 +499,9 @@ pub fn parse_bilibili_search(
             let results = entries.iter().filter_map(search_video).collect();
             Ok(page(
                 results,
-                bili::video_search_continuation(entries.len(), page_number),
+                can_continue(page_number)
+                    .then(|| bili::video_search_continuation(entries.len(), page_number))
+                    .flatten(),
             ))
         }
         BilibiliSearchKind::Channels => {
@@ -497,11 +513,15 @@ pub fn parse_bilibili_search(
             let results = entries.iter().filter_map(search_channel).collect();
             Ok(page(
                 results,
-                bili::channel_search_continuation(
-                    entries.len(),
-                    page_number,
-                    data.get("pages").and_then(Value::as_f64),
-                ),
+                can_continue(page_number)
+                    .then(|| {
+                        bili::channel_search_continuation(
+                            entries.len(),
+                            page_number,
+                            data.get("pages").and_then(Value::as_f64),
+                        )
+                    })
+                    .flatten(),
             ))
         }
     }
@@ -775,6 +795,104 @@ mod tests {
         // The last page offers no continuation.
         let page = parse_bilibili_search(&doc, BilibiliSearchKind::Channels, 2).unwrap();
         assert_eq!(page.continuation, None);
+    }
+
+    #[test]
+    fn continuation_ends_at_the_last_accepted_page() {
+        // The largest page a continuation may name still plans,
+        // and the page before it mints exactly that token.
+        let plan = bilibili_home_request(BilibiliHomeFeed::Popular, Some("99999")).unwrap();
+        assert_eq!(plan.page, 99999);
+        let page = parse_bilibili_home(&home_fixture(), BilibiliHomeFeed::Popular, 99998).unwrap();
+        assert_eq!(page.continuation.as_deref(), Some("99999"));
+        assert!(
+            bilibili_home_request(BilibiliHomeFeed::Popular, page.continuation.as_deref())
+                .is_some()
+        );
+
+        // The last accepted page mints no successor token the
+        // planners would reject, in home or either search kind.
+        let page = parse_bilibili_home(&home_fixture(), BilibiliHomeFeed::Popular, 99999).unwrap();
+        assert_eq!(page.results.len(), 1);
+        assert_eq!(page.continuation, None);
+        let videos = json!({
+            "code": 0,
+            "data": { "item": [{ "goto": "live", "title": "Streaming" }] }
+        });
+        let page = parse_bilibili_search(&videos, BilibiliSearchKind::Videos, 99999).unwrap();
+        assert_eq!(page.continuation, None);
+        let channels = json!({
+            "code": 0,
+            "data": {
+                "pages": 100000,
+                "items": [{ "goto": "author", "param": "42", "title": "Ann" }]
+            }
+        });
+        let page = parse_bilibili_search(&channels, BilibiliSearchKind::Channels, 99999).unwrap();
+        assert_eq!(page.results.len(), 1);
+        assert_eq!(page.continuation, None);
+
+        // A page no planner could have requested mints nothing
+        // instead of looping to page 1 or overflowing.
+        for page_number in [0, 100000, u32::MAX] {
+            let page = parse_bilibili_home(&home_fixture(), BilibiliHomeFeed::Popular, page_number)
+                .unwrap();
+            assert_eq!(page.continuation, None, "{page_number}");
+            let page =
+                parse_bilibili_search(&videos, BilibiliSearchKind::Videos, page_number).unwrap();
+            assert_eq!(page.continuation, None, "{page_number}");
+        }
+    }
+
+    #[test]
+    fn empty_and_malformed_pages_end_the_list() {
+        // An empty popular list ends even without `no_more`,
+        // and a missing or non-array list is an empty page.
+        for data in [
+            json!({ "list": [], "no_more": false }),
+            json!({ "no_more": false }),
+            json!({ "list": "nope", "no_more": false }),
+        ] {
+            let doc = json!({ "code": 0, "data": data });
+            let page = parse_bilibili_home(&doc, BilibiliHomeFeed::Popular, 1).unwrap();
+            assert!(page.results.is_empty());
+            assert_eq!(page.continuation, None);
+        }
+
+        // Channel search ends without a usable page count, and
+        // an empty item list ends even when pages remain.
+        for data in [
+            json!({ "items": [{ "goto": "author", "param": "42", "title": "Ann" }] }),
+            json!({ "pages": 0, "items": [{ "goto": "author", "param": "42", "title": "Ann" }] }),
+            json!({ "pages": 5, "items": [] }),
+        ] {
+            let doc = json!({ "code": 0, "data": data });
+            let page = parse_bilibili_search(&doc, BilibiliSearchKind::Channels, 1).unwrap();
+            assert_eq!(page.continuation, None);
+        }
+
+        // Tokens of any other shape plan nothing, home or
+        // search; the ranking takes no token at all, not even
+        // the first page's.
+        for bad in ["+2", " 2", "2 ", "2.0", "999999", ""] {
+            assert_eq!(
+                bilibili_home_request(BilibiliHomeFeed::Popular, Some(bad)),
+                None,
+                "{bad}"
+            );
+            assert_eq!(
+                bilibili_search_request("test", BilibiliSearchKind::Videos, Some(bad)),
+                None,
+                "{bad}"
+            );
+        }
+        for token in ["1", ""] {
+            assert_eq!(
+                bilibili_home_request(BilibiliHomeFeed::Ranking, Some(token)),
+                None,
+                "{token}"
+            );
+        }
     }
 
     #[test]

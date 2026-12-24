@@ -84,6 +84,72 @@ fn encode_query(value: &str) -> String {
     encoded
 }
 
+/// Characters a planned URL never carries: the JS `URL` parser
+/// would encode or reinterpret them (a fragment would swallow
+/// the parameters appended after it), so a continuation holding
+/// one is not the server-issued address it claims to be. Same
+/// rule as `has_url_hazard` in core's `platform_fetch`.
+fn has_url_hazard(url: &str) -> bool {
+    url.bytes().any(|byte| {
+        byte <= b' ' || byte == 0x7f || matches!(byte, b'#' | b'\\' | b'"' | b'<' | b'>' | b'`')
+    })
+}
+
+/// One query pair's key, percent-decoded, so an encoded or
+/// differently cased spelling (`client%5Fid`, `Client_Id`) is
+/// still recognized as the parameter the server decodes it to.
+fn pair_key(pair: &str) -> String {
+    let raw = pair.split('=').next().unwrap_or_default();
+    let bytes = raw.as_bytes();
+    let mut key = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let decoded = (bytes[index] == b'%' && index + 2 < bytes.len())
+            .then(|| {
+                let hex = |byte: u8| (byte as char).to_digit(16);
+                Some((hex(bytes[index + 1])? * 16 + hex(bytes[index + 2])?) as u8)
+            })
+            .flatten();
+        match decoded {
+            Some(byte) => {
+                key.push(byte);
+                index += 3;
+            }
+            None => {
+                key.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&key).into_owned()
+}
+
+fn pair_is(pair: &str, key: &str) -> bool {
+    pair_key(pair).eq_ignore_ascii_case(key)
+}
+
+/// Whether `next` can be this list's next page: on the list (as
+/// `nextPageUrl` in soundcloud.js checks), free of URL hazards,
+/// and carrying a progress parameter. A `next_href` holding only
+/// the first page's own parameters (`q`, `limit`,
+/// `linked_partitioning`, `client_id`) would plan the first page
+/// again, so load-more would loop instead of advancing.
+fn is_valid_continuation(next: &str, pathname: &str) -> bool {
+    if has_url_hazard(next) || !sc::is_next_page_url(next, pathname) {
+        return false;
+    }
+    let Some((_, query)) = next.split_once('?') else {
+        return false;
+    };
+    query.split('&').any(|pair| {
+        !pair.is_empty()
+            && !pair_key(pair).is_empty()
+            && !["q", "limit", "linked_partitioning", "client_id"]
+                .iter()
+                .any(|key| pair_is(pair, key))
+    })
+}
+
 /// `url` with one query parameter set, replacing any earlier
 /// value, as `searchParams.set` in soundcloud.js does.
 fn set_query_param(url: &str, key: &str, value: &str) -> String {
@@ -93,7 +159,7 @@ fn set_query_param(url: &str, key: &str, value: &str) -> String {
     };
     let mut pairs: Vec<String> = query
         .split('&')
-        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some(key))
+        .filter(|pair| !pair.is_empty() && !pair_is(pair, key))
         .map(str::to_owned)
         .collect();
     pairs.push(format!("{key}={}", encode_query(value)));
@@ -108,7 +174,7 @@ fn strip_client_id(url: &str) -> String {
     };
     let pairs: Vec<&str> = query
         .split('&')
-        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some("client_id"))
+        .filter(|pair| !pair.is_empty() && !pair_is(pair, "client_id"))
         .collect();
     if pairs.is_empty() {
         base.to_owned()
@@ -127,7 +193,7 @@ fn list_plan(
 ) -> Result<SoundCloudRequestPlan, String> {
     let url = match continuation {
         None => first_url,
-        Some(next) if sc::is_next_page_url(next, pathname) => {
+        Some(next) if is_valid_continuation(next, pathname) => {
             let url = strip_client_id(next);
             let url = set_query_param(&url, "limit", &PAGE_SIZE.to_string());
             set_query_param(&url, "linked_partitioning", "1")
@@ -375,7 +441,7 @@ pub fn soundcloud_cards_page(doc: &Value, pathname: &str) -> SoundCloudCardsPage
     let continuation = doc
         .get("next_href")
         .and_then(Value::as_str)
-        .filter(|next| sc::is_next_page_url(next, pathname))
+        .filter(|next| is_valid_continuation(next, pathname))
         .map(strip_client_id);
     SoundCloudCardsPage {
         cards,
@@ -617,6 +683,114 @@ mod tests {
                     item_count: Some(12),
                 }),
             ]
+        );
+    }
+
+    #[test]
+    fn parser_continuation_round_trips_through_both_planners() {
+        // Trending: the parser strips every client ID spelling,
+        // the planner re-applies the page size.
+        let doc = json!({
+            "collection": [],
+            "next_href": "https://api-v2.soundcloud.com/mixed-selections\
+                          ?offset=20&client_id=secret&Client_Id=secret2\
+                          &client%5Fid=secret3&limit=100"
+        });
+        let page = soundcloud_cards_page(&doc, "/mixed-selections");
+        assert_eq!(
+            page.continuation.as_deref(),
+            Some("https://api-v2.soundcloud.com/mixed-selections?offset=20&limit=100")
+        );
+        let plan = soundcloud_trending_plan(page.continuation.as_deref()).unwrap();
+        assert_eq!(
+            plan.url,
+            "https://api-v2.soundcloud.com/mixed-selections?offset=20\
+             &limit=20&linked_partitioning=1"
+        );
+        assert!(!plan.url.contains("secret"));
+
+        // Search: same round trip on its own list.
+        let doc = json!({
+            "collection": [track()],
+            "next_href": "https://api-v2.soundcloud.com/search/tracks\
+                          ?q=lofi&offset=20&client_id=secret"
+        });
+        let page = soundcloud_cards_page(&doc, "/search/tracks");
+        let plan = soundcloud_search_plan("lofi", "tracks", page.continuation.as_deref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            plan.url,
+            "https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=20\
+             &limit=20&linked_partitioning=1"
+        );
+    }
+
+    #[test]
+    fn broken_or_foreign_next_href_ends_paging_and_plans_nothing() {
+        // Last page and broken answers: no continuation at all.
+        for doc in [
+            json!({ "collection": [track()], "next_href": null }),
+            json!({ "collection": [track()] }),
+            json!({ "collection": [track()], "next_href": "" }),
+            json!({ "collection": [track()], "next_href": 20 }),
+            // Foreign list, host, scheme, and credentials.
+            json!({ "collection": [], "next_href":
+                "https://api-v2.soundcloud.com/search/users?q=x&offset=20" }),
+            json!({ "collection": [], "next_href":
+                "https://evil.example/search/tracks?q=x&offset=20" }),
+            json!({ "collection": [], "next_href":
+                "http://api-v2.soundcloud.com/search/tracks?q=x&offset=20" }),
+            // A fragment would swallow the appended page size,
+            // and raw spaces are not a server-issued address.
+            json!({ "collection": [], "next_href":
+                "https://api-v2.soundcloud.com/search/tracks?q=x&offset=20#frag" }),
+            json!({ "collection": [], "next_href":
+                "https://api-v2.soundcloud.com/search/tracks?q=x y&offset=20" }),
+            // No progress parameter: planning this would fetch
+            // the first page again and loop load-more.
+            json!({ "collection": [], "next_href":
+                "https://api-v2.soundcloud.com/search/tracks" }),
+            json!({ "collection": [], "next_href":
+                "https://api-v2.soundcloud.com/search/tracks?q=lofi&limit=20" }),
+        ] {
+            assert_eq!(
+                soundcloud_cards_page(&doc, "/search/tracks").continuation,
+                None,
+                "{doc}"
+            );
+        }
+        // The planner rejects the same shapes handed to it
+        // directly, including an empty continuation.
+        for next in [
+            "",
+            "https://api-v2.soundcloud.com/mixed-selections?offset=20#client_id=secret",
+            "https://api-v2.soundcloud.com/mixed-selections?offset=2 0",
+            "https://api-v2.soundcloud.com/mixed-selections",
+            "https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=20",
+        ] {
+            assert_eq!(
+                soundcloud_trending_plan(Some(next)),
+                Err("Invalid SoundCloud continuation".to_owned()),
+                "{next}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_page_still_offers_its_continuation() {
+        // SoundCloud pages can be empty in the middle of a list
+        // (private entries filtered out); the continuation, not
+        // the card count, says whether more pages exist.
+        let doc = json!({
+            "collection": [],
+            "next_href": "https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=20"
+        });
+        let page = soundcloud_cards_page(&doc, "/search/tracks");
+        assert!(page.cards.is_empty());
+        assert_eq!(
+            page.continuation.as_deref(),
+            Some("https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=20")
         );
     }
 

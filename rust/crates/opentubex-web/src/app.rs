@@ -77,7 +77,10 @@
 //! `loadExternal` command is translated here to the bridge's
 //! `mountExternal` host command (embed iframe or direct stream in
 //! the same `#player-bridge` container), so no second embed player
-//! renders beside it. The Twitch screens get the account from the
+//! renders beside it. An external home/search document's
+//! `continuation` drives its Load more button through the same
+//! fetch path as its first page; a failed next page keeps the
+//! cards already shown. The Twitch screens get the account from the
 //! `twitchAccount` settings carrier (identity only, never the
 //! token) with rewards and the send/redeem/sign-in/out callbacks
 //! as explicit `None`s until the shell wires them, so signed-out
@@ -170,6 +173,8 @@ use crate::data::external_document;
 #[cfg(target_arch = "wasm32")]
 use crate::data::external_followup_requests;
 #[cfg(target_arch = "wasm32")]
+use crate::data::external_home_next_document;
+#[cfg(target_arch = "wasm32")]
 use crate::data::innertube_document_for_route;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::data::innertube_request_for_route;
@@ -186,11 +191,11 @@ use crate::data::{
 };
 use crate::data::{
     channel_search_url, comments_next_page_url, continuation_from_document,
-    external_fetch_requests, external_platforms, feed_cache_after_response,
-    feed_cache_revalidation, innertube_context_from_settings, invidious_instance, merge_page_items,
-    next_page_url, page_items, paged_route_url, parse_route, route_backend_plan, AppData, Backend,
-    ExternalRequest, ExternalTarget, FeedCache, FeedCacheError, FeedRevalidation, InnertubeContext,
-    Route,
+    external_fetch_requests, external_home_next_requests, external_platforms,
+    feed_cache_after_response, feed_cache_revalidation, innertube_context_from_settings,
+    invidious_instance, merge_external_home_documents, merge_page_items, next_page_url, page_items,
+    paged_route_url, parse_route, route_backend_plan, AppData, Backend, ExternalRequest,
+    ExternalTarget, FeedCache, FeedCacheError, FeedRevalidation, InnertubeContext, Route,
 };
 use crate::screens::external::cards_from_value;
 use crate::screens::external::{
@@ -4068,6 +4073,56 @@ fn load_more_channel_search(
     }
 }
 
+/// The next page an external fetch starts with: only a Home
+/// (home/search) document pages, by its `continuation`; every
+/// other target keeps no next page, token or not.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn external_initial_next(target: &ExternalTarget, doc: &Value) -> Option<NextPage> {
+    matches!(target, ExternalTarget::Home { .. })
+        .then(|| continuation_from_document(doc))
+        .flatten()
+        .map(NextPage::Continuation)
+}
+
+/// Cards one external home document holds.
+fn external_home_card_count(doc: &Value) -> usize {
+    doc.get("cards")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+}
+
+/// Folds one fetched external home page into the state, like
+/// [`apply_next_page`]: success merges the cards and advances
+/// to the new continuation, except a repeated token or a page
+/// with no new cards ends the list instead of looping; failure,
+/// including an `error` field, records the message and keeps
+/// the cards and marker, so Load more stays as the retry.
+fn apply_external_home_next(page: &mut RoutePage, previous: &str, result: Result<Value, String>) {
+    page.loading_more = false;
+    let doc = match result.and_then(|doc| match doc.get("error") {
+        Some(Value::String(message)) => Err(message.clone()),
+        Some(other) => Err(other.to_string()),
+        None => Ok(doc),
+    }) {
+        Ok(doc) => doc,
+        Err(message) => {
+            page.load_error = Some(message);
+            return;
+        }
+    };
+    page.load_error = None;
+    let held = external_home_card_count(&page.doc);
+    let next = continuation_from_document(&doc)
+        .filter(|token| token != previous)
+        .map(NextPage::Continuation);
+    page.doc = merge_external_home_documents(&page.doc, &doc);
+    page.next = if external_home_card_count(&page.doc) > held {
+        next
+    } else {
+        None
+    };
+}
+
 /// Fetch state for one external/Twitch target, same cache and
 /// no-refetch rule as [`route_fetch`]: the target path is the
 /// key, a plan the data layer cannot serve (unwired platform,
@@ -4094,17 +4149,16 @@ fn external_fetch(cache: RouteFetchCache, target: &ExternalTarget) -> FetchState
     FetchState::Loading
 }
 
+/// One round of external requests, in order. SoundCloud api-v2
+/// and Bilibili API GETs go through the shell commands when
+/// present (client_id scrape, origin strip); everything else is
+/// plain web fetch, and plain-web failure for those hosts is
+/// reported honestly.
 #[cfg(target_arch = "wasm32")]
-fn start_external_fetch(
-    key: String,
-    target: ExternalTarget,
+fn fetch_external_requests(
     requests: Vec<ExternalRequest>,
-    cache: RouteFetchCache,
+    done: Box<dyn FnOnce(Result<Vec<Value>, String>)>,
 ) {
-    // SoundCloud api-v2 and Bilibili API GETs go through the
-    // shell commands when present (client_id scrape, origin
-    // strip); everything else is plain web fetch, and plain-web
-    // failure for those hosts is reported honestly.
     fetch_all(
         requests,
         std::rc::Rc::new(|request, done| match request {
@@ -4117,6 +4171,19 @@ fn start_external_fetch(
             }
             ExternalRequest::Post(request) => fetch_post_json(request, done),
         }),
+        done,
+    );
+}
+
+#[cfg(target_arch = "wasm32")]
+fn start_external_fetch(
+    key: String,
+    target: ExternalTarget,
+    requests: Vec<ExternalRequest>,
+    cache: RouteFetchCache,
+) {
+    fetch_external_requests(
+        requests,
         Box::new(move |result| {
             // Dependent second round (SoundCloud permalink resolve,
             // Bilibili series meta): fetch follow-ups, then fold all.
@@ -4132,9 +4199,9 @@ fn start_external_fetch(
                             .and_then(|docs| external_document(&finish_target, &docs, now_ms()))
                         {
                             Ok(doc) => FetchState::Ready(RoutePage {
+                                next: external_initial_next(&finish_target, &doc),
                                 doc,
                                 items: Vec::new(),
-                                next: None,
                                 loading_more: false,
                                 load_error: None,
                             }),
@@ -4146,18 +4213,8 @@ fn start_external_fetch(
             match result {
                 Ok(docs) => match external_followup_requests(&target, &docs) {
                     Ok(followups) if !followups.is_empty() => {
-                        fetch_all(
+                        fetch_external_requests(
                             followups,
-                            std::rc::Rc::new(|request, done| match request {
-                                ExternalRequest::Get(url) => {
-                                    if shell_fetch_platform(&url).is_some() {
-                                        fetch_external_shell_get(url, done);
-                                    } else {
-                                        fetch_json(url, done)
-                                    }
-                                }
-                                ExternalRequest::Post(request) => fetch_post_json(request, done),
-                            }),
                             Box::new(move |rest| {
                                 finish(rest.map(|mut more| {
                                     let mut all = docs;
@@ -4190,6 +4247,119 @@ fn start_external_fetch(
                 .to_owned(),
         ),
     )));
+}
+
+/// Load more click on an external home/search page: marks the
+/// cached page loading and fetches its continuation through the
+/// same transport as the first page, follow-up round included.
+/// A target that is not Home, a page already loading, or a page
+/// with no continuation starts nothing. The outcome folds back
+/// only while the cache still holds this target's page awaiting
+/// that same token, so a late answer never lands elsewhere.
+fn load_more_external_home(cache: RouteFetchCache, target: ExternalTarget) {
+    if !matches!(target, ExternalTarget::Home { .. }) {
+        return;
+    }
+    let base = format!("external|{}", target.to_path());
+    let mut attempt = None;
+    cache.update(|cached| {
+        if let Some((cached_key, FetchState::Ready(page))) = cached {
+            if fetch_key_matches(cached_key, &base)
+                && matches!(page.next, Some(NextPage::Continuation(_)))
+            {
+                if let Some(NextPage::Continuation(token)) = begin_load_more(page) {
+                    attempt = Some((cached_key.clone(), token));
+                }
+            }
+        }
+    });
+    let Some((key, token)) = attempt else {
+        return;
+    };
+    match external_home_next_requests(&target, &token) {
+        Ok(requests) => start_load_more_external_home(cache, key, target, token, requests),
+        Err(message) => finish_load_more_external_home(cache, key, token, Err(message)),
+    }
+}
+
+fn finish_load_more_external_home(
+    cache: RouteFetchCache,
+    key: String,
+    token: String,
+    result: Result<Value, String>,
+) {
+    cache.update(|cached| {
+        if let Some((cached_key, FetchState::Ready(page))) = cached {
+            if *cached_key == key
+                && page.loading_more
+                && matches!(&page.next, Some(NextPage::Continuation(current)) if current == &token)
+            {
+                apply_external_home_next(page, &token, result);
+            }
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn start_load_more_external_home(
+    cache: RouteFetchCache,
+    key: String,
+    target: ExternalTarget,
+    token: String,
+    requests: Vec<ExternalRequest>,
+) {
+    fetch_external_requests(
+        requests,
+        Box::new(move |result| {
+            // Same dependent second round as the first page,
+            // then fold every answer into the next document.
+            let finish_target = target.clone();
+            let finish = move |result: Result<Vec<Value>, String>| {
+                let result = result.and_then(|docs| {
+                    external_home_next_document(&finish_target, &docs, now_ms(), &token)
+                });
+                finish_load_more_external_home(cache, key, token, result);
+            };
+            match result {
+                Ok(docs) => match external_followup_requests(&target, &docs) {
+                    Ok(followups) if !followups.is_empty() => {
+                        fetch_external_requests(
+                            followups,
+                            Box::new(move |rest| {
+                                finish(rest.map(|mut more| {
+                                    let mut all = docs;
+                                    all.append(&mut more);
+                                    all
+                                }))
+                            }),
+                        );
+                    }
+                    Ok(_) => finish(Ok(docs)),
+                    Err(message) => finish(Err(message)),
+                },
+                Err(message) => finish(Err(message)),
+            }
+        }),
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn start_load_more_external_home(
+    cache: RouteFetchCache,
+    key: String,
+    _target: ExternalTarget,
+    token: String,
+    _requests: Vec<ExternalRequest>,
+) {
+    finish_load_more_external_home(
+        cache,
+        key,
+        token,
+        Err(
+            "Fetching needs the browser or the Tauri shell; this host build has neither."
+                .to_owned(),
+        ),
+    );
 }
 
 /// The three card lists one external channel document carries, for
@@ -4961,15 +5131,32 @@ fn external_view(
                     />
                 }
                 .into_any(),
-                FetchState::Ready(page) => view! {
-                    <ExternalHomeScreen
-                        platform=platform
-                        query=query
-                        cards=cards_from_value(page.doc.get("cards").unwrap_or(&Value::Null))
-                        on_search=on_search
-                    />
+                FetchState::Ready(page) => {
+                    let has_more = page.next.is_some();
+                    // The screen only renders the button when
+                    // `has_more`, so the callback can always be
+                    // passed; Leptos optional props take the value
+                    // itself, not an `Option`.
+                    let on_load_more = {
+                        let target = target.clone();
+                        Callback::new(move |()| {
+                            load_more_external_home(fetch_cache, target.clone());
+                        })
+                    };
+                    view! {
+                        <ExternalHomeScreen
+                            platform=platform
+                            query=query
+                            cards=cards_from_value(page.doc.get("cards").unwrap_or(&Value::Null))
+                            on_search=on_search
+                            has_more=has_more
+                            loading_more=page.loading_more
+                            load_error=page.load_error.clone().unwrap_or_default()
+                            on_load_more=on_load_more
+                        />
+                    }
+                    .into_any()
                 }
-                .into_any(),
             }
         }
         ExternalTarget::Twitch { .. } => {
@@ -10896,6 +11083,113 @@ mod tests {
         assert_eq!(page.items.len(), 2);
         assert_eq!(page.next, None);
         assert_eq!(page.load_error, None);
+    }
+
+    #[test]
+    fn external_home_next_starts_only_from_home_continuation() {
+        let home = ExternalTarget::Home {
+            platform: "peertube".into(),
+            query: String::new(),
+        };
+        assert_eq!(
+            external_initial_next(&home, &json!({"cards": [], "continuation": "tok1"})),
+            Some(NextPage::Continuation("tok1".into()))
+        );
+        assert_eq!(
+            external_initial_next(&home, &json!({"cards": [], "continuation": ""})),
+            None
+        );
+        assert_eq!(external_initial_next(&home, &json!({"cards": []})), None);
+        // Other targets never page from here, token or not.
+        let channel = ExternalTarget::Channel {
+            platform: "peertube".into(),
+            id: "c1".into(),
+            tab: None,
+        };
+        assert_eq!(
+            external_initial_next(&channel, &json!({"continuation": "tok1"})),
+            None
+        );
+    }
+
+    #[test]
+    fn apply_external_home_next_merges_and_ends_on_repeat_or_no_new_cards() {
+        let card = |id: &str| {
+            json!({"kind": "item", "item": {
+                "platform": "peertube",
+                "id": id,
+                "url": format!("https://example.com/{id}"),
+            }})
+        };
+        let page_with = |cards: Value, token: &str| RoutePage {
+            doc: json!({"cards": cards, "continuation": token}),
+            items: Vec::new(),
+            next: Some(NextPage::Continuation(token.into())),
+            loading_more: false,
+            load_error: None,
+        };
+        let mut page = page_with(json!([card("v1")]), "tok1");
+        assert_eq!(
+            begin_load_more(&mut page),
+            Some(NextPage::Continuation("tok1".into()))
+        );
+        // A second click while loading starts nothing.
+        assert_eq!(begin_load_more(&mut page), None);
+        apply_external_home_next(
+            &mut page,
+            "tok1",
+            Ok(json!({"cards": [card("v1"), card("v2")], "continuation": "tok2"})),
+        );
+        assert_eq!(external_home_card_count(&page.doc), 2);
+        assert_eq!(page.next, Some(NextPage::Continuation("tok2".into())));
+        assert!(!page.loading_more);
+        assert_eq!(page.load_error, None);
+        // A repeated token ends the list, new cards or not.
+        begin_load_more(&mut page);
+        apply_external_home_next(
+            &mut page,
+            "tok2",
+            Ok(json!({"cards": [card("v3")], "continuation": "tok2"})),
+        );
+        assert_eq!(external_home_card_count(&page.doc), 3);
+        assert_eq!(page.next, None);
+        // A page with no new cards ends it, fresh token or not.
+        let mut page = page_with(json!([card("v1")]), "tok1");
+        begin_load_more(&mut page);
+        apply_external_home_next(
+            &mut page,
+            "tok1",
+            Ok(json!({"cards": [card("v1")], "continuation": "tok2"})),
+        );
+        assert_eq!(external_home_card_count(&page.doc), 1);
+        assert_eq!(page.next, None);
+        assert!(!page.loading_more);
+    }
+
+    #[test]
+    fn apply_external_home_next_failure_keeps_cards_and_marker() {
+        let mut page = RoutePage {
+            doc: json!({"cards": [{"kind": "item", "item": {"id": "v1"}}],
+                        "continuation": "tok1"}),
+            items: Vec::new(),
+            next: Some(NextPage::Continuation("tok1".into())),
+            loading_more: false,
+            load_error: None,
+        };
+        begin_load_more(&mut page);
+        apply_external_home_next(&mut page, "tok1", Err("HTTP 500".into()));
+        assert_eq!(external_home_card_count(&page.doc), 1);
+        assert_eq!(page.next, Some(NextPage::Continuation("tok1".into())));
+        assert_eq!(page.load_error.as_deref(), Some("HTTP 500"));
+        assert!(!page.loading_more);
+        // An error document is a failure too, and the retry works.
+        begin_load_more(&mut page);
+        assert_eq!(page.load_error, None);
+        apply_external_home_next(&mut page, "tok1", Ok(json!({"error": "quota"})));
+        assert_eq!(external_home_card_count(&page.doc), 1);
+        assert_eq!(page.next, Some(NextPage::Continuation("tok1".into())));
+        assert_eq!(page.load_error.as_deref(), Some("quota"));
+        assert!(!page.loading_more);
     }
 
     #[test]

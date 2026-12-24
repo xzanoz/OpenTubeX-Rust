@@ -114,19 +114,27 @@ pub fn ccc_conference_search_cards(doc: &Value, query: &str) -> Vec<ExternalCard
 /// plus the response's `total` and `per-page` headers, as item
 /// cards in the API's order, with the next page's continuation
 /// (`None` at the end). Talks without a GUID or a talk page on
-/// media.ccc.de drop out.
+/// media.ccc.de drop out. `page` is the page
+/// [`ccc_search_request`] planned (1 to six digits); anything
+/// else still parses its cards but mints no continuation,
+/// rather than a restart or a token the planner rejects.
 pub fn ccc_talk_search_cards(
     doc: &Value,
     total_header: Option<&str>,
     per_page_header: Option<&str>,
     page: i64,
 ) -> (Vec<ExternalCard>, Option<String>) {
-    cards_from_page(mediaccc::talk_search_page(
+    let planned = (1..=999_999).contains(&page);
+    let (cards, continuation) = cards_from_page(mediaccc::talk_search_page(
         &event_inputs(doc),
         total_header,
         per_page_header,
-        page,
-    ))
+        if planned { page } else { 1 },
+    ));
+    // Page 999999 would mint a seven-digit token, which the
+    // planner does not take back; that ends load-more honestly.
+    let continuation = continuation.filter(|token| planned && token.len() <= 6);
+    (cards, continuation)
 }
 
 /// The newest talks of an `{events: [...]}` document (one
@@ -494,5 +502,65 @@ mod tests {
         assert_eq!(hits[0].id, "guid-new");
         assert_eq!(ccc_local_search_cards(&cards, "").len(), cards.len());
         assert!(ccc_local_search_cards(&cards, "keynote closing").is_empty());
+    }
+
+    #[test]
+    fn talk_search_continuation_edges() {
+        let doc = events_doc();
+        // The exact last page ends; the page before it continues.
+        assert_eq!(
+            ccc_talk_search_cards(&doc, Some("50"), Some("25"), 2).1,
+            None
+        );
+        assert_eq!(
+            ccc_talk_search_cards(&doc, Some("50"), Some("25"), 1)
+                .1
+                .as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            ccc_talk_search_cards(&doc, Some("51"), Some("25"), 2)
+                .1
+                .as_deref(),
+            Some("3")
+        );
+        // An empty page never continues, whatever the total says,
+        // and a short page without headers is the last one.
+        let (cards, continuation) =
+            ccc_talk_search_cards(&json!({ "events": [] }), Some("100"), Some("25"), 1);
+        assert!(cards.is_empty());
+        assert_eq!(continuation, None);
+        assert_eq!(ccc_talk_search_cards(&doc, None, None, 1).1, None);
+        assert_eq!(
+            ccc_talk_search_cards(&json!({}), Some("100"), None, 1).1,
+            None
+        );
+        // A page the planner never made parses its cards but
+        // mints no restart or rejected token, and cannot overflow.
+        for page in [0, -1, 1_000_000, i64::MAX] {
+            let (cards, continuation) = ccc_talk_search_cards(&doc, Some("60"), Some("25"), page);
+            assert_eq!(cards.len(), 2, "page {page}");
+            assert_eq!(continuation, None, "page {page}");
+        }
+        // The largest planned page would mint a seven-digit
+        // token the planner rejects, so load-more ends there.
+        assert_eq!(
+            ccc_talk_search_cards(&doc, Some("999999999"), Some("25"), 999_999).1,
+            None
+        );
+        // Broken tokens plan nothing, for talks or conferences;
+        // the conference home has no second page at all.
+        for broken in ["", "01", "-1", " 2", "2.0", "1234567"] {
+            assert_eq!(
+                ccc_search_request("keynote", CccSearchKind::Talks, Some(broken)),
+                CccRequest::None,
+                "talk token {broken:?}"
+            );
+            assert_eq!(
+                ccc_search_request("congress", CccSearchKind::Conferences, Some(broken)),
+                CccRequest::None,
+                "conference token {broken:?}"
+            );
+        }
     }
 }

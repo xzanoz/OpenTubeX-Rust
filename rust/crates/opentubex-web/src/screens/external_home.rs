@@ -170,6 +170,18 @@ pub fn external_home_heading(platform: &str, title: &str) -> String {
     }
 }
 
+/// Whether the Load more button renders under the list: only
+/// when another page exists, the shell can load it, and cards
+/// are already shown, so there is never a dead button and never
+/// a pager under an empty, loading, or error body.
+pub fn external_home_load_more_visible(
+    has_more: bool,
+    has_callback: bool,
+    card_count: usize,
+) -> bool {
+    has_more && has_callback && card_count > 0
+}
+
 /// One platform's home or search results: platform title, a
 /// search box when the shell can search, and the card list with
 /// its loading/error/empty states. A blank query on SoundCloud,
@@ -179,6 +191,10 @@ pub fn external_home_heading(platform: &str, title: &str) -> String {
 /// does nothing; without `on_retry` the error state shows no
 /// Retry button. A custom `empty_text` replaces the mode's own
 /// empty line only once the load has settled with no cards.
+/// With `has_more` and `on_load_more`, a Load more button under
+/// the cards reports through the callback and disables while
+/// `loading_more`; a `load_error` from that page load shows
+/// above the button with the loaded cards kept.
 #[component]
 pub fn ExternalHomeScreen(
     platform: String,
@@ -190,11 +206,16 @@ pub fn ExternalHomeScreen(
     #[prop(optional)] on_search: Option<Callback<String>>,
     #[prop(optional)] on_retry: Option<Callback<()>>,
     #[prop(default = String::new())] empty_text: String,
+    #[prop(default = false)] has_more: bool,
+    #[prop(default = false)] loading_more: bool,
+    #[prop(default = String::new())] load_error: String,
+    #[prop(optional)] on_load_more: Option<Callback<()>>,
 ) -> impl IntoView {
     let heading = external_home_heading(&platform, &title);
     let mode = external_home_mode(&platform, &query);
     let mode_label = external_home_mode_label(&platform, mode);
-    let body = external_home_body(&status, cards.len());
+    let card_count = cards.len();
+    let body = external_home_body(&status, card_count);
     let busy = (status == FeedStatus::Loading).to_string();
     // Only a settled load with no cards may claim empty; while
     // loading or after an error the card list's status speaks.
@@ -227,6 +248,36 @@ pub fn ExternalHomeScreen(
         }
         .into_any(),
     };
+    let load_error = load_error.trim().to_owned();
+    let load_more = if external_home_load_more_visible(has_more, on_load_more.is_some(), card_count)
+    {
+        on_load_more
+    } else {
+        None
+    }
+    .map(|load_more| {
+        let label = if loading_more {
+            tr("Global.Loading", "Loading…")
+        } else {
+            tr("Theme Discovery.Load More", "Load more")
+        };
+        view! {
+            {(!load_error.is_empty()).then(|| view! {
+                <p class="externalLoadMoreError" role="alert">{load_error}</p>
+            })}
+            <button
+                type="button"
+                class="externalLoadMore"
+                disabled=loading_more
+                on:click=move |_| load_more.run(())
+            >
+                <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16">
+                    <path d="M3.5 6 8 10.5 12.5 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                {label}
+            </button>
+        }
+    });
     view! {
         <section
             class="externalHomePage"
@@ -260,6 +311,7 @@ pub fn ExternalHomeScreen(
                 </form>
             })}
             {list}
+            {load_more}
         </section>
     }
 }
@@ -406,5 +458,17 @@ mod tests {
         assert_eq!(external_home_heading("mediaccc", "  "), "media.ccc.de");
         // Unknown platforms still name themselves.
         assert_eq!(external_home_heading("newtube", ""), "newtube");
+    }
+
+    #[test]
+    fn load_more_needs_another_page_a_callback_and_cards() {
+        assert!(external_home_load_more_visible(true, true, 1));
+        assert!(external_home_load_more_visible(true, true, 24));
+        // No next page, no callback, or nothing loaded yet:
+        // no button, so none of them can render a dead one.
+        assert!(!external_home_load_more_visible(false, true, 24));
+        assert!(!external_home_load_more_visible(true, false, 24));
+        assert!(!external_home_load_more_visible(true, true, 0));
+        assert!(!external_home_load_more_visible(false, false, 0));
     }
 }

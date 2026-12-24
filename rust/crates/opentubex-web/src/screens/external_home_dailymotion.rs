@@ -96,7 +96,12 @@ pub fn dailymotion_video_cards(
         }
     }
     let has_more = doc.get("has_more").and_then(Value::as_bool) == Some(true);
-    (cards, dm::next_continuation(entries.len(), has_more, page))
+    // A minted token must plan the next request: the last
+    // accepted page mints none, since its successor's token
+    // would be rejected as a continuation.
+    let continuation =
+        dm::next_continuation(entries.len(), has_more, page).filter(|next| dm::is_page(next));
+    (cards, continuation)
 }
 
 /// One API video row as the data layer's item, through the
@@ -300,5 +305,58 @@ mod tests {
         let (cards, none) = dailymotion_video_cards(&videos_doc(), Some("0"), NOW_MS);
         assert!(cards.is_empty());
         assert_eq!(none, None);
+    }
+
+    #[test]
+    fn continuation_ends_at_the_last_accepted_page() {
+        // The page before the largest accepted one mints
+        // exactly that token, and both planners accept it.
+        let (cards, next) = dailymotion_video_cards(&videos_doc(), Some("99998"), NOW_MS);
+        assert!(!cards.is_empty());
+        assert_eq!(next.as_deref(), Some("99999"));
+        assert!(dailymotion_home_request(next.as_deref()).is_some());
+        assert!(dailymotion_search_request("lofi", next.as_deref()).is_some());
+
+        // The last accepted page keeps its cards but mints no
+        // successor token the planners would reject.
+        let (cards, none) = dailymotion_video_cards(&videos_doc(), Some("99999"), NOW_MS);
+        assert!(!cards.is_empty());
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn malformed_answers_and_tokens_end_the_list() {
+        // Only a boolean `has_more` continues the list.
+        for has_more in [json!(1), json!("true"), json!(null)] {
+            let mut doc = videos_doc();
+            doc["has_more"] = has_more;
+            let (cards, none) = dailymotion_video_cards(&doc, None, NOW_MS);
+            assert!(!cards.is_empty());
+            assert_eq!(none, None);
+        }
+        let mut doc = videos_doc();
+        doc.as_object_mut().unwrap().remove("has_more");
+        let (_, none) = dailymotion_video_cards(&doc, None, NOW_MS);
+        assert_eq!(none, None);
+
+        // A page whose rows all drop still advances while the
+        // API says more, so filtering cannot stall load-more.
+        let doc = json!({
+            "has_more": true,
+            "list": [{ "id": "xprivate1", "title": "Hidden", "private": true }]
+        });
+        let (cards, next) = dailymotion_video_cards(&doc, Some("2"), NOW_MS);
+        assert!(cards.is_empty());
+        assert_eq!(next.as_deref(), Some("3"));
+
+        // Tokens of any other shape plan nothing and parse as
+        // an empty page, home and search alike.
+        for bad in ["+2", " 2", "2 ", "2.0"] {
+            assert_eq!(dailymotion_home_request(Some(bad)), None, "{bad}");
+            assert_eq!(dailymotion_search_request("lofi", Some(bad)), None, "{bad}");
+            let (cards, none) = dailymotion_video_cards(&videos_doc(), Some(bad), NOW_MS);
+            assert!(cards.is_empty(), "{bad}");
+            assert_eq!(none, None, "{bad}");
+        }
     }
 }

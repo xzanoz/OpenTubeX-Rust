@@ -887,3 +887,43 @@ input[type="checkbox"], input[type="radio"] {
 .platformBadge { display: inline-block; margin-inline-start: 0.4em; padding: 0 0.4em; border: 1px solid currentColor; border-radius: 0.6em; font-size: 0.8em; }
 .streamCategory, .streamCategoryLink { margin-inline-start: 0.4em; }
 .autoplay-countdown { display: flex; gap: 0.6em; align-items: center; flex-wrap: wrap; padding: 0.6em 0; }
+
+/* External home "Load more": same pill as .route-retry/.load-more
+   (the generic button rule above), centered under the cards with
+   a phone-sized touch target. The error note stays compact, so a
+   failed page load only nudges the button, never the cards. */
+.externalLoadMore {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 44px;
+  margin: 20px auto 0;
+  padding: 0.6em 1.4em;
+}
+
+.externalLoadMore svg { flex: none; }
+
+.externalLoadMore:disabled {
+  color: var(--text-muted);
+  cursor: progress;
+}
+
+.externalLoadMore:disabled:hover { background: var(--bg-hover); }
+
+.externalLoadMoreError {
+  max-width: 640px;
+  margin: 16px auto 0;
+  padding: 0 12px;
+  color: var(--error);
+  font-size: 0.9rem;
+  line-height: 1.4;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+  .externalLoadMore { width: 100%; }
+}
