@@ -1948,6 +1948,31 @@ pub fn rumble_session_label(status: &FeedStatus) -> String {
     }
 }
 
+/// The error line for a failed external load: the shell's own
+/// message when it gave one, else a sentence naming the platform.
+/// A blank message or a blank platform (the card list's default,
+/// which names none) must not render as a blank alert or as
+/// "could not be loaded from .", so both fall back honestly.
+pub fn external_load_error_text(platform: &str, message: &str) -> String {
+    let message = message.trim();
+    if !message.is_empty() {
+        return message.to_owned();
+    }
+    let platform = platform.trim();
+    if platform.is_empty() {
+        tr(
+            "Platforms.Load Error Generic",
+            "This page could not be loaded.",
+        )
+    } else {
+        tr_format(
+            "Platforms.Load Error",
+            "This page could not be loaded from {platform}.",
+            &[("platform", platform_name(platform))],
+        )
+    }
+}
+
 fn status_view(
     status: &FeedStatus,
     platform: &str,
@@ -1967,15 +1992,7 @@ fn status_view(
             .into_any(),
         ),
         FeedStatus::Error(message) => {
-            let message = if message.is_empty() {
-                tr_format(
-                    "Platforms.Load Error",
-                    "This page could not be loaded from {platform}.",
-                    &[("platform", platform_name(platform))],
-                )
-            } else {
-                message.clone()
-            };
+            let message = external_load_error_text(platform, message);
             let session = (platform == "rumble").then(|| rumble_session_label(status));
             Some(
                 view! {
@@ -5201,6 +5218,30 @@ mod tests {
         assert_eq!(
             rumble_session_label(&FeedStatus::Ready),
             "Rumble page loaded."
+        );
+    }
+
+    #[test]
+    fn load_error_text_never_renders_blank_or_nameless() {
+        // The shell's message wins, trimmed.
+        assert_eq!(
+            external_load_error_text("soundcloud", "  HTTP 503  "),
+            "HTTP 503"
+        );
+        // A blank message names the platform; a blank platform
+        // (the card list default) names none instead of trailing
+        // off after "from".
+        assert_eq!(
+            external_load_error_text("soundcloud", ""),
+            "This page could not be loaded from SoundCloud."
+        );
+        assert_eq!(
+            external_load_error_text("", "   "),
+            "This page could not be loaded."
+        );
+        assert_eq!(
+            external_load_error_text("  ", ""),
+            "This page could not be loaded."
         );
     }
 

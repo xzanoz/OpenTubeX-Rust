@@ -52,13 +52,17 @@
 //! a followed `/att/get` 307/308 would re-send the `eacrToken`
 //! body to an unchecked `Location`, and the caps bind while the
 //! body is read, not after it is fully in memory.
+//!
+//! Shell entry: [`produce_raw_attestation_anonymous`] (or a kept
+//! [`anonymous_transport`] with [`produce_raw_attestation`]), then
+//! [`RawAttestation::to_json`] under the bridge's field names.
 
 use std::fmt;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::http::{Error as HttpError, Request, Transport};
+use crate::http::{Error as HttpError, Request, Transport, UreqTransport};
 
 /// Where a missing interpreter URL is fetched from
 /// (`botGuardScript.js`, bridge `mintPoToken`).
@@ -181,10 +185,52 @@ impl fmt::Debug for RawAttestation {
 impl RawAttestation {
     /// The BotGuard interpreter URL, protocol-relative pinned to
     /// HTTPS. `None` when the challenge carries none yet (the
-    /// `/att/get` case); an error when it carries a non-string.
+    /// `/att/get` case); an error when it carries a non-string or
+    /// a non-HTTPS value, so a shell reading it directly never
+    /// receives a URL [`resolve_attestation`] would refuse.
     pub fn interpreter_url(&self) -> Result<Option<String>, Error> {
-        interpreter_url(&self.initial_attestation_data)
+        let url = interpreter_url(&self.initial_attestation_data)?;
+        if let Some(url) = &url {
+            validate_interpreter_url(url)?;
+        }
+        Ok(url)
     }
+
+    /// The bridge's own field names (`mintPoToken` options, the
+    /// watch document's mint fields), so a shell merges or forwards
+    /// this object without re-typing the camelCase keys. The values
+    /// are session material: serialize toward the mint only, never
+    /// into a log.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "initialAttestationData": self.initial_attestation_data,
+            "ytConfig": self.yt_config,
+            "context": self.context,
+            "challengeFromAttGet": self.challenge_from_att_get,
+        })
+    }
+}
+
+/// The production transport for attestation: the crate's anonymous
+/// ureq agent, exactly as the shell builds it for Invidious and
+/// SABR. It keeps no cookies and deliberately reads no proxy from
+/// the environment ([`UreqTransport::new`]): the `/att/get` body
+/// carries the `eacrToken`, so an environment-named proxy must
+/// never route it. A shell that produces repeatedly keeps one of
+/// these and passes it to [`produce_raw_attestation`].
+pub fn anonymous_transport() -> UreqTransport {
+    UreqTransport::new()
+}
+
+/// [`produce_raw_attestation`] over [`anonymous_transport`]: the
+/// one call a shell command needs, with no transport choice left
+/// to get wrong.
+pub fn produce_raw_attestation_anonymous(
+    video_id: &str,
+    language: &str,
+    timeout: Option<Duration>,
+) -> Result<RawAttestation, Error> {
+    produce_raw_attestation(&anonymous_transport(), video_id, language, timeout)
 }
 
 /// Produce raw attestation for one video: fetch the watch page
@@ -219,11 +265,13 @@ pub fn fetch_watch_attestation(
     {
         return Err(Error::Protocol("video id has an unexpected shape".into()));
     }
+    // Digits pass after the first letter: `es-419` is a real `hl`.
     if language.len() < 2
         || language.len() > 16
+        || !language.as_bytes()[0].is_ascii_alphabetic()
         || !language
             .bytes()
-            .all(|byte| byte.is_ascii_alphabetic() || byte == b'-')
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
     {
         return Err(Error::Protocol("language has an unexpected shape".into()));
     }
@@ -297,6 +345,14 @@ pub fn resolve_attestation(
     mut raw: RawAttestation,
     timeout: Option<Duration>,
 ) -> Result<RawAttestation, Error> {
+    // A caller-built value gets the same shape promise
+    // `parse_watch_page` makes, or the mint fails on it later.
+    if !raw.yt_config.is_object() {
+        return Err(Error::Protocol("ytConfig must be an object".into()));
+    }
+    if !raw.context.is_object() {
+        return Err(Error::Protocol("context must be an object".into()));
+    }
     validate_attestation_shape(&raw.initial_attestation_data)?;
     if let Some(url) = interpreter_url(&raw.initial_attestation_data)? {
         validate_interpreter_url(&url)?;
@@ -320,19 +376,24 @@ pub fn resolve_attestation(
         .get("client")
         .filter(|client| client.is_object())
         .ok_or_else(|| Error::Protocol("context.client must be an object".into()))?;
+    // Both values become headers; a page-issued value with a line
+    // break or other non-visible byte would otherwise surface as
+    // an opaque transport failure (or, on a lax transport, a
+    // smuggled header), so the shape is judged here, by field.
     let client_version = client
         .get("clientVersion")
         .and_then(Value::as_str)
-        .filter(|version| !version.is_empty() && version.len() <= 256)
+        .filter(|version| version.len() <= 256 && header_safe(version))
         .ok_or_else(|| Error::Protocol("context.client.clientVersion is missing".into()))?
         .to_owned();
     // Anonymous: the visitor id the page itself issued rides along
     // when present, as in the source; no cookie or authorization
-    // header is ever added.
+    // header is ever added. An unusable one is omitted, not fatal:
+    // the header is optional in the source too.
     let visitor_data = client
         .get("visitorData")
         .and_then(Value::as_str)
-        .filter(|visitor| !visitor.is_empty() && visitor.len() <= MAX_EACR_TOKEN_BYTES)
+        .filter(|visitor| visitor.len() <= MAX_EACR_TOKEN_BYTES && header_safe(visitor))
         .map(str::to_owned);
 
     let body = json!({
@@ -421,10 +482,26 @@ fn interpreter_url(initial: &Value) -> Result<Option<String>, Error> {
     }
 }
 
+/// Visible ASCII only, no spaces: the shape every header value
+/// this module sends from page data must have.
+fn header_safe(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+}
+
 /// The interpreter is code the mint evaluates; only an HTTPS URL
-/// within the size cap may name it.
+/// within the size cap may name it, with a real host and no
+/// userinfo, whitespace, control byte, or backslash a URL parser
+/// downstream might read differently than this check did.
 fn validate_interpreter_url(url: &str) -> Result<(), Error> {
-    if url.len() > MAX_INTERPRETER_URL_BYTES || !url.starts_with("https://") {
+    let authority = url
+        .strip_prefix("https://")
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default());
+    let valid = url.len() <= MAX_INTERPRETER_URL_BYTES
+        && authority.is_some_and(|host| !host.is_empty() && !host.contains('@'))
+        && url
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b'\\');
+    if !valid {
         return Err(Error::Protocol(
             "bgChallenge interpreterUrl is not an https URL".into(),
         ));
@@ -1020,6 +1097,92 @@ mod tests {
                 what: "att/get answer"
             })
         );
+    }
+
+    #[test]
+    fn shell_entry_points_and_serialization_shape() {
+        // `to_json` carries the bridge's field names verbatim, so
+        // the shell merge cannot typo a camelCase key.
+        let raw = parse_watch_page(WATCH_PAGE).unwrap();
+        let json = raw.to_json();
+        assert_eq!(json["initialAttestationData"], raw.initial_attestation_data);
+        assert_eq!(json["ytConfig"], raw.yt_config);
+        assert_eq!(json["context"], raw.context);
+        assert_eq!(json["challengeFromAttGet"], false);
+        assert_eq!(json.as_object().unwrap().len(), 4);
+
+        // The anonymous one-shot validates before any request: a
+        // smuggled id is refused offline, no network touched.
+        let error = produce_raw_attestation_anonymous("abc&hl=fr", "en", None).unwrap_err();
+        assert!(error.to_string().contains("video id"), "{error}");
+        // The constructor is the crate's anonymous agent; building
+        // it reads no proxy and sends nothing.
+        let _transport = anonymous_transport();
+
+        // `es-419` is a real `hl`; digits after the first letter
+        // must not be refused, and the header carries it verbatim.
+        let transport = QueueTransport::ok(vec![WATCH_PAGE]);
+        produce_raw_attestation(&transport, "dQw4w9WgXcQ", "es-419", None).unwrap();
+        let seen = transport.seen.borrow();
+        assert!(seen[0].url.ends_with("&hl=es-419"), "{}", seen[0].url);
+        assert_eq!(header(&seen[0], "Accept-Language"), Some("es-419"));
+    }
+
+    #[test]
+    fn page_issued_headers_and_interpreter_url_are_judged_here() {
+        // A clientVersion with a line break names its field and
+        // never reaches the network as a smuggled header.
+        let mut raw = parse_watch_page(WATCH_PAGE_NO_INTERPRETER).unwrap();
+        raw.context["client"]["clientVersion"] = json!("2.0\r\nX-Evil: secret");
+        let transport = QueueTransport::ok(vec![]);
+        let error = resolve_attestation(&transport, raw, None).unwrap_err();
+        assert!(error.to_string().contains("clientVersion"), "{error}");
+        assert!(!error.to_string().contains("secret"), "{error}");
+        assert!(transport.seen.borrow().is_empty());
+
+        // An unusable visitorData is omitted; /att/get still runs.
+        let answer = concat!(
+            "{\"bgChallenge\":{\"program\":\"p\",\"globalName\":\"BgVm\",",
+            "\"interpreterUrl\":{\"privateDoNotAccessOrElseTrustedResourceUrlWrappedValue\":",
+            "\"https://www.youtube.com/x.js\"}}}"
+        );
+        let mut raw = parse_watch_page(WATCH_PAGE_NO_INTERPRETER).unwrap();
+        raw.context["client"]["visitorData"] = json!("bad visitor\r\nsecret");
+        let transport = QueueTransport::ok(vec![answer]);
+        resolve_attestation(&transport, raw, None).unwrap();
+        let seen = transport.seen.borrow();
+        assert_eq!(header(&seen[0], "X-Goog-Visitor-Id"), None);
+
+        // The public interpreter_url refuses what resolve refuses:
+        // plain http, an empty host, and userinfo naming another
+        // authority than the one a reader sees.
+        for wrapped in [
+            "http://www.youtube.com/x.js",
+            "https:///x.js",
+            "https://www.youtube.com@evil.example/x.js",
+            "https://www.youtube.com\\@evil.example/x.js",
+        ] {
+            let mut raw = parse_watch_page(WATCH_PAGE_NO_INTERPRETER).unwrap();
+            raw.initial_attestation_data["R"]["bgChallenge"]["interpreterUrl"] =
+                json!({ "privateDoNotAccessOrElseTrustedResourceUrlWrappedValue": wrapped });
+            let error = raw.interpreter_url().unwrap_err();
+            assert!(error.to_string().contains("interpreterUrl"), "{error}");
+            assert!(!error.to_string().contains("evil"), "{error}");
+        }
+
+        // A caller-built raw with a shapeless context or ytConfig
+        // fails in resolve, not inside the mint.
+        for mutate in [
+            (|raw: &mut RawAttestation| raw.context = json!("secret")) as fn(&mut RawAttestation),
+            |raw: &mut RawAttestation| raw.yt_config = json!(null),
+        ] {
+            let mut raw = parse_watch_page(WATCH_PAGE).unwrap();
+            mutate(&mut raw);
+            let transport = QueueTransport::ok(vec![]);
+            let error = resolve_attestation(&transport, raw, None).unwrap_err();
+            assert!(!error.to_string().contains("secret"), "{error}");
+            assert!(transport.seen.borrow().is_empty());
+        }
     }
 
     #[test]

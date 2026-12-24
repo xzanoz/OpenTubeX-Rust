@@ -32,8 +32,15 @@
 //! reload signal, LOGIN_REQUIRED classification/backoff,
 //! the plain-web UMP notice, Twitch account carrier
 //! wiring, `po_token_status`, and the CI macOS queue and
-//! gen/apple artifact; the other items stand as last
-//! audited).
+//! gen/apple artifact), and `e6e67a4` (the attestation
+//! producer caller, external home/search and the Twitch
+//! shell callbacks, and the five live-proof P0 gates
+//! only; the other items stand as last audited). At
+//! `e6e67a4` the web crate has 411 tests and CI
+//! Conflicts, web, rust, tvos, android, and shell on
+//! Ubuntu and Windows succeeded, with iOS and macOS
+//! still pending; pending is not a pass, and none of
+//! that closes a P0 below.
 //!
 //! This module is documentation plus the pure decisions the wiring
 //! uses (`menu_spec`, `menu_item_visible`, `tauri_accelerator`,
@@ -41,7 +48,7 @@
 //! the network.
 //!
 //! Headline finding, refreshed at `76f5cad` and, for the
-//! stale `NEXT_GAPS` entries, at `56d21cc`: the shell wires the
+//! stale `NEXT_GAPS` entries, at `e6e67a4`: the shell wires the
 //! application menu, multi-window tab hosts with per-window
 //! tab-session persistence, the tray with per-window submenus
 //! (rebuilt on signature change; Tauri replaces a tray menu on
@@ -64,11 +71,15 @@
 //! (the shell injects `window.OpenTubeXHost.bgutilsUrls`
 //! naming the vendored bgutils-js 4.0.3 dist assets, and
 //! the plain web falls back to the same bundle in its
-//! dist), but attestation is not wired: the net crate's
-//! raw attestation producer (watch-page ytAtN/ytcfg plus
-//! the `/att/get` fallback) has no caller, so no shipped
-//! build puts `initialAttestationData`/`ytConfig` on the
-//! watch document and `sabr_mint_request` stays `None`;
+//! dist), but attestation is wired in code: the shell
+//! `attestation_produce` command calls the net crate's raw
+//! attestation producer (watch-page ytAtN/ytcfg plus the
+//! `/att/get` fallback) and the renderer merges its output
+//! into the watch document so `sabr_mint_request` can fill;
+//! a live packaged mint is still unproven; external home/search for the non-Twitch
+//! platforms and the Twitch account shell callbacks are
+//! wired since `56d21cc` (see the external item), which
+//! closes code gaps only, not live proof;
 //! the plain web has no `sabrUmpRequest`
 //! host and rejects SABR segments (since `56d21cc` the
 //! watch page says so in plain language, naming a
@@ -83,7 +94,18 @@
 //! has no device run or signed build, and live-desktop
 //! proof (deep-link delivery, PO mint, SABR/UMP playback
 //! in a packaged shell, presentation transitions) is
-//! missing. A headless-Chromium harness run did decode
+//! missing. The five live-proof P0 gates in
+//! `RUST-MIGRATION.md` all stay open at `e6e67a4`:
+//! (1) a PO-token mint inside the packaged app, now
+//! blocked only by live proof, not by missing wiring;
+//! (2) YouTube/SABR playback end to end, sustained and
+//! fully attested; (3) the real-phone browser gate and
+//! the yt.nazuaf.com switch-over it unlocks; (4) mobile
+//! and tvOS installs on a device or emulator/simulator;
+//! (5) external platforms and Twitch rendered and
+//! played live. Web 411 tests and the CI successes at
+//! `e6e67a4` (iOS/macOS pending) close none of them.
+//! A headless-Chromium harness run did decode
 //! real SABR segments (`currentTime` 2.398 s,
 //! `playbackProven: true`), but `STREAM_PROTECTION_STATUS`
 //! stayed 2 (attestation pending), so that proof does
@@ -540,13 +562,13 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      watch page anonymously, extracts \
                      ytAtN/ytcfg, and completes a challenge \
                      without an interpreter URL through \
-                     /att/get, but nothing calls it: no shell \
-                     command or renderer fetch merges its \
-                     output into the watch document, and \
-                     data.rs innertube_player_document only \
-                     passes through fields a raw answer \
-                     already carries, which a bare /player \
-                     answer does not. So \
+                     /att/get, and the shell attestation_produce \
+                     command now calls it while the \
+                     renderer merges its output into the \
+                     watch document (data.rs \
+                     merge_raw_attestation_into_player_document), \
+                     so sabr_mint_request can fill; a live \
+                     packaged mint is still unproven. So \
                      initialAttestationData/ytConfig still \
                      reach no shipped mint and \
                      sabr_mint_request stays None. (3) \
@@ -617,18 +639,16 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      sign-in, one attested retry at most, \
                      retry_delay backoff with Retry-After; \
                      classification only, it mints nothing \
-                     while attestation stays unwired), and \
+                     while attestation is unproven live), and \
                      there is no Electron partition \
                      session, referer/CORS header rewrite, \
                      or copied user agent.",
         status: ParityStatus::Partial,
-        next_step: "P0: wire the net attestation producer \
-                    (a shell command or renderer fetch \
-                    merging ytAtN/ytcfg into the watch \
-                    document) so initialAttestationData \
-                    reaches sabr_mint_request; until then \
-                    no shipped build mints, bgutilsUrls \
-                    injection notwithstanding. P0 plain \
+        next_step: "P0 live proof: run the packaged \
+                    desktop session so the wired \
+                    attestation_produce merge and mint are \
+                    proven live, bgutilsUrls injection \
+                    notwithstanding. P0 plain \
                     web: decide a sabrUmpRequest host for \
                     it (a proxy the page may POST through) \
                     or keep the honest sabr-unsupported \
@@ -659,7 +679,23 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      them, external cards link the hash routes, \
                      and the media route mounts the embed/direct \
                      bridge host (frame-src https: in \
-                     tauri.conf.json). SoundCloud api-v2, \
+                     tauri.conf.json). Since e6e67a4 the \
+                     non-Twitch platforms also have a generic \
+                     home/search route (ExternalTarget::Home, \
+                     screens/external_home.rs \
+                     ExternalHomeScreen, reached from the \
+                     Platform lain platform page): an empty \
+                     query loads the home list and a submitted \
+                     query reloads it as search results, for \
+                     SoundCloud, Bilibili, Dailymotion, \
+                     PeerTube, media.ccc, Odysee (lighthouse \
+                     hits plus the claim follow-up), and \
+                     Rumble, planned and folded in data.rs \
+                     external_home_requests/\
+                     external_home_document over the same \
+                     external_fetch path; Twitch keeps its \
+                     own live/categories/search screen. \
+                     SoundCloud api-v2, \
                      Bilibili API, and Rumble page GETs route \
                      through fetch_external_shell_get \
                      (screens/external.rs, called from app.rs) \
@@ -676,37 +712,39 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      TwitchChat.vue does) and the rewards \
                      panel, the account row, and the follow \
                      toggle, and the Twitch page mounts the \
-                     account row. Since 56d21cc external_view \
-                     supplies the account from the \
-                     twitchAccount settings carrier (app.rs \
-                     twitch_account_from_data/twitch_shell_ \
-                     state: identity only, the token is \
-                     shape-checked and never crosses to a \
-                     screen; absent/malformed is signed out), \
-                     while rewards and the send/redeem/ \
-                     sign-in/sign-out/follow callbacks stay \
-                     explicit Nones, so rewards render \
-                     not-wired and the follow toggle renders \
-                     unknown-state/not-wired instead of \
-                     guessing (categories are Twitch-only \
-                     in the original too). Live proof in a desktop \
-                     build is still missing: no platform has a \
-                     recorded open/challenge/play run, and live \
-                     playback there is unproven.",
+                     account row. Since 5abca00 the Twitch \
+                     account is wired in the shell \
+                     (rust/shell/src/twitch_account.rs: \
+                     device-code sign-in start/poll/cancel, \
+                     validate, sign-out, channel rewards, \
+                     redeem, set-follow with followedChannels \
+                     persisted, and send-chat; the token \
+                     never reaches the renderer), and app.rs \
+                     twitch_shell_state supplies account, \
+                     rewards, and the sign-in/sign-out/\
+                     send/redeem/follow callbacks as Some \
+                     inside the shell; on the plain web the \
+                     callbacks stay None and the screens \
+                     render their honest not-wired states, \
+                     with only the twitchAccount carrier \
+                     identity showing (categories are \
+                     Twitch-only in the original too). Live \
+                     proof in a desktop build is still \
+                     missing: no platform has a recorded \
+                     home/search, open/challenge/play, or \
+                     Twitch sign-in/send/redeem/follow run, \
+                     and live playback there is unproven.",
         status: ParityStatus::Partial,
         next_step: "P1: prove one platform end to end in a \
-                    desktop build first (Rumble: open a \
-                    channel, pass the challenge, play), with a \
-                    screenshot; then the SoundCloud/Bilibili \
-                    shell invokes the same way. Wire the \
-                    remaining Twitch seams next: rewards \
-                    (token-carrying GraphQL fetch) and the \
-                    sign-in/send/redeem/sign-out/follow \
-                    callbacks behind twitch_shell_state's \
-                    explicit Nones; the account identity \
-                    alone does not make them work. Do not \
-                    raise this past Partial \
-                    on unit tests alone.",
+                    desktop build first (Rumble: home/search, \
+                    open a channel, pass the challenge, \
+                    play), with a screenshot; then the \
+                    SoundCloud/Bilibili shell invokes and \
+                    one Twitch device-code sign-in plus \
+                    send/redeem/follow the same way. The \
+                    home/search and Twitch wiring is code, \
+                    not proof; do not raise this past \
+                    Partial on unit tests alone.",
     },
     ParityItem {
         area: "RSS conditional refresh",
@@ -790,7 +828,10 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      and iOS job share one FIFO queue per ref \
                      with queue: max, so a waiting job stays \
                      pending in the open instead of being \
-                     replaced; pending is not a pass). \
+                     replaced; pending is not a pass; at \
+                     e6e67a4 android succeeded and iOS and \
+                     the macOS shell leg were still \
+                     pending). \
                      No emulator, simulator, or device run, no \
                      signed release/IPA, other Android ABIs \
                      unbuilt. Mobile limits: config-created \
@@ -815,7 +856,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     },
 ];
 
-/// The remaining gaps at HEAD `56d21cc`, ranked P0 (SABR
+/// The remaining gaps at HEAD `e6e67a4`, ranked P0 (SABR
 /// playback cannot start in a shipped build) through P3
 /// (polish and dedupe). Each entry is (priority, area in
 /// `PARITY_AUDIT`, file evidence), in priority order. The
@@ -823,31 +864,50 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// Twitch chat, gen/android, RSS) were refreshed at
 /// `fc9a484`, the RSS renderer invoke, the SABR
 /// Chromium decode proof, and the test counts at
-/// `9b29650`, and the SABR live window/segment-index,
+/// `9b29650`, the SABR live window/segment-index,
 /// reload signal, LOGIN_REQUIRED backoff, plain-web
 /// notice, Twitch account carrier, `po_token_status`,
-/// and CI queue/gen/apple artifact at `56d21cc`; the
-/// rest stand as last audited. Closed and therefore
-/// absent: the renderer PO-mint dispatch (opentubex-web
+/// and CI queue/gen/apple artifact at `56d21cc`, and
+/// the attestation producer caller (wired in
+/// this batch, live mint unproven), external
+/// home/search, the Twitch shell
+/// callbacks, and the CI state at `e6e67a4` (web 411
+/// tests; Conflicts, web, rust, tvos, android, and
+/// shell on Ubuntu and Windows succeeded, iOS and
+/// macOS pending, which is not a pass); the rest stand
+/// as last audited. Closed and therefore absent: the
+/// renderer PO-mint dispatch (opentubex-web
 /// screens/misc.rs, player.rs), the tray_cancel_closing
 /// invoke (app.rs), the bgutilsUrls source (shell
 /// injection in lib.rs ump_host_injection_script plus
 /// the plain-web dist fallback in app.rs
-/// bgutils_urls_config), and the renderer RSS shell
-/// invoke (app.rs fetch_rss_feed), the Twitch account
-/// identity (app.rs twitch_shell_state; rewards and
-/// callbacks remain below), and the live-manifest
+/// bgutils_urls_config), the renderer RSS shell invoke
+/// (app.rs fetch_rss_feed), the Twitch account identity
+/// and, since `5abca00`, its shell rewards and
+/// sign-in/sign-out/send/redeem/follow callbacks
+/// (live proof remains below), the live-manifest
 /// rejection (bridge SabrLiveWindow; live proof remains
-/// below). Neither P0 is closed:
-/// what is left of the mint is the unwired attestation
-/// producer, and the plain web still has no UMP host,
-/// both named below. The Chromium decode proof
+/// below), and, since `e6e67a4`, generic external
+/// home/search for the non-Twitch platforms (live
+/// proof remains below). One P0 code entry is closed by the
+/// attestation wiring; what is left is the plain web
+/// still having no UMP host, named below, plus the
+/// live-proof gates. The five live-proof P0 gates in
+/// `RUST-MIGRATION.md` are a wider ranking than these
+/// two code entries and all five stay open: (1) PO
+/// mint in the packaged app (live proof of the wired
+/// attestation chain plus the Innertube P1), (2) SABR playback end to
+/// end, sustained and fully attested (the plain-web
+/// P0 and Innertube P1 below), (3) the real-phone
+/// browser gate and yt.nazuaf.com switch-over (a
+/// renderer gate with no shell entry below), (4)
+/// mobile/tvOS device installs (the mobile P1 below),
+/// and (5) external/Twitch live rendering and playback
+/// (the external P1 below). The Chromium decode proof
 /// (`currentTime` 2.398 s, `playbackProven: true`,
 /// `STREAM_PROTECTION_STATUS` 2) is recorded in the
 /// Innertube P1, not as a P0 closure.
 pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
-    ("P0", "Innertube and SABR data path",
-     "initialAttestationData/ytConfig have a producer but no caller: opentubex-net attestation.rs produce_raw_attestation/fetch_watch_attestation fetches the watch page ytAtN/ytcfg and completes it through youtubei/v1/att/get, yet no shell command or renderer fetch calls it or merges its output into the watch document, and innertube_player_document in rust/crates/opentubex-web/src/data.rs only passes through raw-carried fields a bare /player answer lacks, so no attestation reaches sabr_mint_request and no shipped build mints."),
     ("P0", "Innertube and SABR data path",
      "sabrUmpRequest exists only in the shell (ump_host_injection_script and sabr_ump_request in rust/shell/src/lib.rs); the plain web has no injected hook and no fetch fallback, so bridge segment requests reject player/sabr-unsupported (rust/bridge/player-bridge.js) and plain-web BotGuard would run in the page, not an isolated session. The plain-language watch notice (plain_web_ump_notice in rust/crates/opentubex-web/src/app.rs) names the fallback or the desktop app; it does not supply a host."),
     ("P1", "Session, permissions, proxy, and request hooks",
@@ -859,11 +919,11 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P1", "RSS conditional refresh",
      "Conditional refresh is wired in opentubex-web app.rs/persist.rs (persisted ETag/Last-Modified, 304 serves cached rows); in the Tauri shell the renderer invokes the shell rss_refresh_feed command (app.rs fetch_rss_feed, rust/shell/src/rss_refresh.rs calling opentubex-net refresh_rss_feed) and on the plain web it fetches conditionally itself, but neither path is proven live in a desktop build."),
     ("P1", "Innertube and SABR data path",
-     "SABR live and segment indexes are code, not proof: the bridge (rust/bridge/player-bridge.js buildMinimalSabrManifest, parseSabrSegmentIndex, SabrLiveWindow over the LIVE_METADATA head) and the structured reload signal (net UmpHostSignal::ReloadPlayer in rust/crates/opentubex-net/src/ump.rs, bridge sabr:reload-player) are mock/unit-tested only, LOGIN_REQUIRED classification and retry backoff (rust/crates/opentubex-net/src/innertube.rs) mint nothing while attestation is unwired, and no live SABR stream or live reload has played for real. The harness --browser run (rust/bridge/youtubei-harness.mjs, rust/bridge/README.md) decoded real SABR segments in headless Chromium (currentTime 2.398 s, playbackProven true) anonymously with no PO token, but STREAM_PROTECTION_STATUS stayed 2, sustained long-video playback is not live-verified, and no real mint or SABR/UMP playback is proven in a desktop or packaged shell build."),
+     "SABR live and segment indexes are code, not proof (live-proof P0 gates 1 and 2): the bridge (rust/bridge/player-bridge.js buildMinimalSabrManifest, parseSabrSegmentIndex, SabrLiveWindow over the LIVE_METADATA head) and the structured reload signal (net UmpHostSignal::ReloadPlayer in rust/crates/opentubex-net/src/ump.rs, bridge sabr:reload-player) are mock/unit-tested only, LOGIN_REQUIRED classification and retry backoff (rust/crates/opentubex-net/src/innertube.rs) mint nothing while attestation is unwired, and no live SABR stream or live reload has played for real. The harness --browser run (rust/bridge/youtubei-harness.mjs, rust/bridge/README.md) decoded real SABR segments in headless Chromium (currentTime 2.398 s, playbackProven true) anonymously with no PO token, but STREAM_PROTECTION_STATUS stayed 2, sustained long-video playback is not live-verified, and no real mint or SABR/UMP playback is proven in a desktop or packaged shell build."),
     ("P1", "External routes (Twitch and friends)",
-     "Twitch live chat reads anonymously over the IRC WebSocket (TwitchChatPanel in screens/external.rs), the rewards/account/follow panels mount, and external_view in app.rs now supplies the account identity from the twitchAccount settings carrier (twitch_shell_state, token never crosses to a screen), but rewards and the sign-in/send/redeem/sign-out/follow callbacks are explicit Nones, so rewards render not-wired and follow renders unknown-state/not-wired; no platform has a recorded desktop open/challenge/play run and embed/live playback is unproven there. (SoundCloud permalink, Odysee reference and playlist, and Bilibili series load through external_followup_requests in rust/crates/opentubex-web/src/data.rs; categories are Twitch-only in the original too.)"),
+     "External home/search and Twitch are wired code, not live proof (live-proof P0 gate 5): since e6e67a4 the non-Twitch platforms (SoundCloud, Bilibili, Dailymotion, PeerTube, media.ccc, Odysee, Rumble) load home and search through ExternalTarget::Home and screens/external_home.rs ExternalHomeScreen, planned and folded by external_home_requests/external_home_document in rust/crates/opentubex-web/src/data.rs, and since 5abca00 twitch_shell_state in app.rs supplies rewards and the sign-in/sign-out/send/redeem/follow callbacks as Some in the shell (rust/shell/src/twitch_account.rs, token never reaches the renderer; None and honest not-wired states on the plain web), with Twitch live chat reading anonymously over the IRC WebSocket (TwitchChatPanel in screens/external.rs); yet no platform has a recorded desktop home/search, open/challenge/play, or Twitch sign-in/send/redeem/follow run and embed/live playback is unproven there. (SoundCloud permalink, Odysee reference and playlist, and Bilibili series load through external_followup_requests in rust/crates/opentubex-web/src/data.rs; categories are Twitch-only in the original too.)"),
     ("P1", "Mobile (Android/iOS)",
-     "CI builds only: Android debug APK from the tracked rust/shell/gen/android project and unsigned iOS simulator app with gen/apple generated in-job on macOS, not yet committed (CI uploads the generated gen/apple project as a review artifact and queues the macOS shell leg and iOS job FIFO per ref with queue: max, .github/workflows/rust.yml; a pending job is not a pass), no emulator/simulator/device run and no signed release; mobile window takes no session proxy, PO webview refuses Android and iOS and po_token_status reports the play-without-po-token fallback with no renderer caller yet (rust/shell/src/po_token.rs), deep-link delivery unproven, tvOS has no Tauri target."),
+     "CI builds only (live-proof P0 gate 4): Android debug APK from the tracked rust/shell/gen/android project and unsigned iOS simulator app with gen/apple generated in-job on macOS, not yet committed (CI uploads the generated gen/apple project as a review artifact and queues the macOS shell leg and iOS job FIFO per ref with queue: max, .github/workflows/rust.yml; at e6e67a4 android succeeded and iOS and macOS were still pending, and a pending job is not a pass), no emulator/simulator/device run and no signed release; mobile window takes no session proxy, PO webview refuses Android and iOS and po_token_status reports the play-without-po-token fallback with no renderer caller yet (rust/shell/src/po_token.rs), deep-link delivery unproven, tvOS has no Tauri target."),
     ("P2", "Tray, dock, and taskbar media controls",
      "Media items, new-window item, SET_TRAY_ICON selectable/monochrome icons, dock/thumbnail-toolbar buttons, and quit confirmation absent from rust/shell/src/tray.rs; labels English only."),
     ("P2", "Application menu",
@@ -1523,25 +1583,24 @@ mod tests {
                 "no {priority} gap listed"
             );
         }
-        // The P0s at 56d21cc, in rank order: the unwired
-        // attestation producer and the missing plain-web
-        // UMP host. The mint dispatch, tray_cancel_closing
-        // invoke, and bgutilsUrls source landed, so none is
-        // P0 any more; if attestation wiring or a plain-web
-        // UMP host lands, this list must shrink with it.
+        // The remaining P0 entry: the missing plain-web
+        // UMP host. Attestation wiring landed, so its
+        // code entry is gone; live mint proof remains a
+        // gate in RUST-MIGRATION.md.
+        // The mint dispatch, tray_cancel_closing invoke,
+        // bgutilsUrls source, external home/search, and
+        // Twitch shell callbacks landed, so none is a P0
+        // entry any more; if attestation wiring or a
+        // plain-web UMP host lands, this list must shrink
+        // with it. The five live-proof P0 gates stay open
+        // as the P1 entries named in the NEXT_GAPS doc.
         let p0: Vec<&str> = NEXT_GAPS
             .iter()
             .filter(|gap| gap.0 == "P0")
             .map(|gap| gap.1)
             .collect();
-        assert_eq!(
-            p0,
-            [
-                "Innertube and SABR data path",
-                "Innertube and SABR data path",
-            ]
-        );
-        for needle in ["att/get", "sabrUmpRequest"] {
+        assert_eq!(p0, ["Innertube and SABR data path"]);
+        for needle in ["sabrUmpRequest"] {
             let gap = NEXT_GAPS
                 .iter()
                 .find(|gap| gap.0 == "P0" && gap.2.contains(needle))
@@ -1580,13 +1639,14 @@ mod tests {
                 item.area
             );
         }
-        // Refreshed at fc9a484, 9b29650, and 56d21cc:
-        // bgutilsUrls is injected, so no gap may still claim
-        // it reaches no renderer; gen/android is tracked,
-        // not generated in-job; the RSS renderer invoke,
-        // the SABR live window, and the Twitch account
-        // identity have landed; and the Chromium SABR
-        // decode proof (currentTime 2.398 s,
+        // Refreshed at fc9a484, 9b29650, 56d21cc, and
+        // e6e67a4: bgutilsUrls is injected, so no gap may
+        // still claim it reaches no renderer; gen/android
+        // is tracked, not generated in-job; the RSS
+        // renderer invoke, the SABR live window, the
+        // Twitch account identity and shell callbacks,
+        // and external home/search have landed; and the
+        // Chromium SABR decode proof (currentTime 2.398 s,
         // playbackProven true, status 2) must be named
         // without closing a P0.
         for (_, _, evidence) in NEXT_GAPS {
@@ -1597,8 +1657,30 @@ mod tests {
                     && !evidence.contains("or the browser gate")
                     && !evidence.contains("rejects live manifests")
                     && !evidence.contains("supplies no twitch_account")
+                    && !evidence.contains("callbacks are explicit Nones")
                     && !evidence.contains("errors on RELOAD_PLAYER_RESPONSE"),
                 "NEXT_GAPS still claims landed work is missing"
+            );
+        }
+        // The external P1 at e6e67a4 names the landed
+        // home/search route and keeps the live-proof
+        // limit; the audit item must not still send the
+        // reader to wire the Twitch callbacks.
+        let external_gap = NEXT_GAPS
+            .iter()
+            .find(|gap| gap.0 == "P1" && gap.1 == "External routes (Twitch and friends)")
+            .expect("external gap listed");
+        assert!(
+            external_gap.2.contains("ExternalHomeScreen")
+                && external_gap.2.contains("no platform has a recorded"),
+            "external gap must name home/search and its proof limit"
+        );
+        for item in PARITY_AUDIT {
+            assert!(
+                !item.shell_rust.contains("callbacks stay explicit")
+                    && !item.next_step.contains("Wire the remaining Twitch"),
+                "{} still claims landed Twitch wiring is missing",
+                item.area
             );
         }
         let sabr_p1 = NEXT_GAPS

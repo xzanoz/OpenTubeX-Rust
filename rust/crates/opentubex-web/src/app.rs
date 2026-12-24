@@ -2658,6 +2658,143 @@ pub fn autoplay_host_config(data: &AppData) -> AutoplayHostConfig {
     }
 }
 
+/// Whether a watch document is on the SABR route: its
+/// `playbackRoute` says `sabr` (the Innertube classification in
+/// `data::innertube_player_document`), or, without that field, it
+/// carries a `serverAbrStreamingUrl` or a populated `sabrData`.
+fn sabr_active(doc: &Value) -> bool {
+    fn text(value: Option<&Value>) -> Option<&str> {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    }
+    match text(doc.get("playbackRoute")) {
+        Some(route) => route == "sabr",
+        None => {
+            text(doc.get("serverAbrStreamingUrl")).is_some()
+                || text(
+                    doc.get("streamingData")
+                        .and_then(|data| data.get("serverAbrStreamingUrl")),
+                )
+                .is_some()
+                || doc
+                    .get("sabrData")
+                    .is_some_and(|data| data.is_object() && !data.as_object().unwrap().is_empty())
+        }
+    }
+}
+
+/// Attestation the mint can use: an object whose `R` challenge
+/// is an object, the same shape `PoTokenMintRequest::new`
+/// accepts. Anything else counts as missing.
+fn attestation_usable(value: Option<&Value>) -> bool {
+    value
+        .and_then(|value| value.get("R"))
+        .is_some_and(Value::is_object)
+}
+
+/// Whether a SABR watch document still lacks mint inputs the
+/// shell's attestation producer can supply: usable
+/// `initialAttestationData`, or the `ytConfig` a bare `/player`
+/// answer also omits. Non-SABR documents never need it.
+fn attestation_needed(doc: &Value) -> bool {
+    sabr_active(doc)
+        && (!attestation_usable(doc.get("initialAttestationData"))
+            || !doc.get("ytConfig").is_some_and(Value::is_object))
+}
+
+/// The watch document with produced attestation merged in.
+/// `produced` is the shell `attestation_produce` reply, the
+/// `produce_raw_attestation` output: `initialAttestationData`,
+/// `ytConfig`, and `context` (snake_case spellings and a bare
+/// `{ R: ... }` attestation object are accepted too). Produced
+/// values only fill gaps; usable document values win, and junk
+/// produced values change nothing.
+fn merge_attestation(doc: &Value, produced: &Value) -> Value {
+    let mut merged = doc.clone();
+    let Some(object) = merged.as_object_mut() else {
+        return merged;
+    };
+    let produced_attestation = produced
+        .get("initialAttestationData")
+        .or_else(|| produced.get("initial_attestation_data"))
+        .or_else(|| attestation_usable(Some(produced)).then_some(produced));
+    if !attestation_usable(object.get("initialAttestationData"))
+        && attestation_usable(produced_attestation)
+    {
+        object.insert(
+            "initialAttestationData".into(),
+            produced_attestation.unwrap().clone(),
+        );
+    }
+    for (key, snake) in [("ytConfig", "yt_config"), ("context", "context")] {
+        if !object.get(key).is_some_and(Value::is_object) {
+            if let Some(value) = produced
+                .get(key)
+                .or_else(|| produced.get(snake))
+                .filter(|value| value.is_object())
+            {
+                object.insert(key.into(), value.clone());
+            }
+        }
+    }
+    merged
+}
+
+/// Produced attestation for one video: the cache key is the
+/// video id, the value `None` while the shell call is in flight
+/// or after it failed, `Some` once it answered. The entry is
+/// written before invoking, so re-renders never invoke twice
+/// for the same video, and a reply only lands while its video
+/// is still the cached one, so a late answer for a video the
+/// user left is dropped instead of merging into the next one.
+type AttestationCache = RwSignal<Option<(String, Option<Value>)>>;
+
+/// The watch document merged with produced attestation, asking
+/// the shell's `attestation_produce` command (videoId, locale)
+/// once per video when a SABR document lacks it. `None` while
+/// the call is in flight, after it failed (no retry, no error
+/// surface: playback continues without a mint, as before), and
+/// on the plain web, where there is no shell to ask and the
+/// caller keeps the document as-is so `sabr_mint_request`
+/// stays an honest `None`. Reading the cache subscribes the
+/// caller, so the answer re-renders the watch page with the
+/// mint request filled in, like the sponsor fetch.
+fn attestation_merged_doc(
+    cache: AttestationCache,
+    doc: &Value,
+    video_id: &str,
+    locale: &str,
+) -> Option<Value> {
+    if video_id.trim().is_empty() || !attestation_needed(doc) || !in_tauri_shell() {
+        return None;
+    }
+    if let Some((cached_id, produced)) = cache.get() {
+        if cached_id == video_id {
+            return produced.map(|produced| merge_attestation(doc, &produced));
+        }
+    }
+    cache.set(Some((video_id.to_owned(), None)));
+    let video_id = video_id.to_owned();
+    invoke_shell(
+        "attestation_produce",
+        json!({ "videoId": video_id, "locale": locale }),
+        Box::new(move |reply| {
+            if let Ok(produced) = reply {
+                cache.update(|cached| {
+                    if let Some((cached_id, slot)) = cached {
+                        if *cached_id == video_id {
+                            *slot = Some(produced);
+                        }
+                    }
+                });
+            }
+        }),
+    );
+    None
+}
+
 /// The PO-token mint request for one watch page, or `None` when
 /// playback is not SABR or the watch document lacks the data a
 /// mint needs. SABR is active when the document's
@@ -2761,21 +2898,7 @@ fn sabr_mint_request_from(
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
     };
-    let sabr_active = match text(doc.get("playbackRoute")) {
-        Some(route) => route == "sabr",
-        None => {
-            text(doc.get("serverAbrStreamingUrl")).is_some()
-                || text(
-                    doc.get("streamingData")
-                        .and_then(|data| data.get("serverAbrStreamingUrl")),
-                )
-                .is_some()
-                || doc
-                    .get("sabrData")
-                    .is_some_and(|data| data.is_object() && !data.as_object().unwrap().is_empty())
-        }
-    };
-    if !sabr_active {
+    if !sabr_active(doc) {
         return None;
     }
     let configured = bgutils_urls_config(data, host_bgutils);
@@ -6523,6 +6646,7 @@ fn render_destination(
     fetch_cache: RouteFetchCache,
     comments_cache: RouteFetchCache,
     sponsor_cache: SponsorCache,
+    attestation_cache: AttestationCache,
     channel_search_cache: ChannelSearchCache,
     invidious_instances: RwSignal<InvidiousInstancesState>,
     applied_theme: RwSignal<Option<ThemeChange>>,
@@ -7464,8 +7588,21 @@ fn render_destination(
                                 );
                             });
                         let autoplay = autoplay_host_config(&snapshot);
-                        let sabr_request =
-                            sabr_mint_request(&snapshot, Some(&page.doc), &info.video_id);
+                        // A SABR document without attestation asks
+                        // the shell to produce it (once per video);
+                        // until it lands, and on the plain web,
+                        // the document stands as fetched.
+                        let attestation_doc = attestation_merged_doc(
+                            attestation_cache,
+                            &page.doc,
+                            &info.video_id,
+                            &current_locale_code(&snapshot),
+                        );
+                        let sabr_request = sabr_mint_request(
+                            &snapshot,
+                            Some(attestation_doc.as_ref().unwrap_or(&page.doc)),
+                            &info.video_id,
+                        );
                         // Plain web without the UMP hook: say so in
                         // plain language above the player, whether a
                         // fallback stream plays or none can.
@@ -7753,6 +7890,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     let fetch_cache: RouteFetchCache = RwSignal::new(None);
     let comments_cache: RouteFetchCache = RwSignal::new(None);
     let sponsor_cache: SponsorCache = RwSignal::new(None);
+    let attestation_cache: AttestationCache = RwSignal::new(None);
     let channel_search_cache: ChannelSearchCache = RwSignal::new(None);
     let invidious_instances = RwSignal::new(InvidiousInstancesState::Idle);
     // Shell-owned Settings state: the last applied theme
@@ -8242,6 +8380,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         fetch_cache,
                         comments_cache,
                         sponsor_cache,
+                        attestation_cache,
                         channel_search_cache,
                         invidious_instances,
                         applied_theme,
@@ -8298,10 +8437,12 @@ mod tests {
 
     #[test]
     fn sabr_mint_request_only_for_sabr_with_mint_data() {
+        // App-local spellings: a mint request only forms with
+        // the vendored bgutils asset, never a remote URL.
         let urls = json!({
-            "botguard": "https://example.invalid/botguard.js",
-            "utils": "https://example.invalid/utils.js",
-            "webpo": "https://example.invalid/webpo.js",
+            "botguard": "./bgutils/botguard.js",
+            "utils": "./bgutils/utils.js",
+            "webpo": "./bgutils/webpo.js",
         });
         let doc = json!({
             "videoId": "v1",
@@ -8316,11 +8457,11 @@ mod tests {
         let mut data = AppData::default();
         data.settings.insert(
             "bgutilsUrls".into(),
-            json!({ "botguard": "https://example.invalid/botguard.js" }),
+            json!({ "botguard": "./bgutils/botguard.js" }),
         );
         let host = json!({
-            "utils": "https://example.invalid/utils.js",
-            "webpo": "https://example.invalid/webpo.js",
+            "utils": "./bgutils/utils.js",
+            "webpo": "./bgutils/webpo.js",
         });
         let request = sabr_mint_request_from(&data, Some(&doc), "v1", Some(&host))
             .expect("SABR doc with mint data builds a request");
@@ -8353,7 +8494,7 @@ mod tests {
         assert_eq!(
             bgutils_urls_config(&data, None),
             Some(json!({
-                "botguard": "https://example.invalid/botguard.js",
+                "botguard": "./bgutils/botguard.js",
                 "utils": "./bgutils/utils.js",
                 "webpo": "./bgutils/webpo.js",
             }))
@@ -8368,7 +8509,7 @@ mod tests {
         );
         assert_eq!(
             bgutils_urls_config_for(&data, None, false),
-            Some(json!({ "botguard": "https://example.invalid/botguard.js" }))
+            Some(json!({ "botguard": "./bgutils/botguard.js" }))
         );
 
         // Not SABR, no document, and missing mint data all stay
@@ -8491,7 +8632,7 @@ mod tests {
         // then host; a filled document key wins over both.
         let mut split = full.clone();
         split["bgutilsUrls"] = json!({
-            "botguard": " https://example.invalid/doc-botguard.js ",
+            "botguard": " ./bgutils/botguard.js ",
             "utils": " ",
             "webpo": "",
         });
@@ -8499,25 +8640,94 @@ mod tests {
         settings.settings.insert(
             "bgutilsUrls".into(),
             json!({
-                "botguard": "https://example.invalid/settings-botguard.js",
-                "utils": "https://example.invalid/settings-utils.js",
+                "botguard": "bgutils/botguard.js",
+                "utils": "bgutils/utils.js",
             }),
         );
-        let host = json!({ "webpo": "https://example.invalid/host-webpo.js" });
+        let host = json!({ "webpo": "/bgutils/webpo.js" });
         let request = sabr_mint_request_from(&settings, Some(&split), "v1", Some(&host))
             .expect("blank keys fall back per key");
+        assert_eq!(request.bgutils_urls.botguard, "./bgutils/botguard.js");
+        assert_eq!(request.bgutils_urls.utils, "bgutils/utils.js");
+        assert_eq!(request.bgutils_urls.webpo, "/bgutils/webpo.js");
+    }
+
+    #[test]
+    fn attestation_produce_merge_fills_sabr_mint_request() {
+        // A bare SABR /player document: no attestation, no
+        // ytConfig, so no mint request until produced data lands.
+        let bare = json!({
+            "videoId": "v1",
+            "playbackRoute": "sabr",
+            "serverAbrStreamingUrl": "https://example.invalid/sabr",
+            "bgutilsUrls": {
+                "botguard": "./bgutils/botguard.js",
+                "utils": "./bgutils/utils.js",
+                "webpo": "./bgutils/webpo.js",
+            },
+        });
+        assert!(attestation_needed(&bare));
+        assert!(sabr_mint_request_from(&AppData::default(), Some(&bare), "v1", None).is_none());
+
+        // The shell reply merges in and the mint request fills.
+        let produced = json!({
+            "initialAttestationData": { "R": { "bgChallenge": {} }, "T": "token" },
+            "ytConfig": { "EVENT_ID": "e1" },
+            "context": { "client": { "visitorData": "visitor" } },
+        });
+        let merged = merge_attestation(&bare, &produced);
+        assert!(!attestation_needed(&merged));
+        let request = sabr_mint_request_from(&AppData::default(), Some(&merged), "v1", None)
+            .expect("merged attestation builds a mint request");
+        assert_eq!(request.yt_config["EVENT_ID"], "e1");
+        assert_eq!(request.context["client"]["visitorData"], "visitor");
+
+        // Snake_case reply keys and a bare attestation object
+        // merge the same way.
+        let snake = merge_attestation(
+            &bare,
+            &json!({
+                "initial_attestation_data": { "R": {} },
+                "yt_config": { "EVENT_ID": "e2" },
+            }),
+        );
+        assert_eq!(snake["ytConfig"]["EVENT_ID"], "e2");
+        assert!(attestation_usable(snake.get("initialAttestationData")));
+        let raw = merge_attestation(&bare, &json!({ "R": { "bgChallenge": {} } }));
+        assert!(attestation_usable(raw.get("initialAttestationData")));
+
+        // Usable document values win; junk produced values and
+        // non-SABR documents change nothing.
+        let mut full = merged.clone();
+        full["ytConfig"] = json!({ "EVENT_ID": "doc" });
         assert_eq!(
-            request.bgutils_urls.botguard,
-            "https://example.invalid/doc-botguard.js"
+            merge_attestation(&full, &produced)["ytConfig"]["EVENT_ID"],
+            "doc"
         );
         assert_eq!(
-            request.bgutils_urls.utils,
-            "https://example.invalid/settings-utils.js"
+            merge_attestation(&bare, &json!({ "ytConfig": "junk" })),
+            bare
         );
-        assert_eq!(
-            request.bgutils_urls.webpo,
-            "https://example.invalid/host-webpo.js"
-        );
+        let mut direct = bare.clone();
+        direct["playbackRoute"] = json!("direct");
+        assert!(!attestation_needed(&direct));
+        // Shapeless attestation counts as missing; attestation
+        // without ytConfig still needs the producer.
+        let mut shapeless = bare.clone();
+        shapeless["initialAttestationData"] = json!({ "R": null });
+        shapeless["ytConfig"] = json!({});
+        assert!(attestation_needed(&shapeless));
+        shapeless["initialAttestationData"] = json!({ "R": {} });
+        assert!(!attestation_needed(&shapeless));
+        shapeless.as_object_mut().unwrap().remove("ytConfig");
+        assert!(attestation_needed(&shapeless));
+
+        // No shell in this native build (the plain-web case):
+        // no invoke, no cache entry, the document stands and
+        // the mint request stays None without an error.
+        let cache: AttestationCache = RwSignal::new(None);
+        assert_eq!(attestation_merged_doc(cache, &bare, "v1", "en-US"), None);
+        assert_eq!(cache.get_untracked(), None);
     }
 
     #[test]

@@ -485,7 +485,7 @@ pub enum ViewingPlatform {
 /// `player-bridge.js`; the shell validates the same three keys
 /// before its isolated webview mints). All three must be non-empty,
 /// exactly as the bridge requires, so a bad request never crosses.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BgutilsUrls {
     pub botguard: String,
     pub utils: String,
@@ -546,6 +546,25 @@ impl BgutilsUrls {
     }
 }
 
+impl std::fmt::Debug for BgutilsUrls {
+    /// A configured URL that is not the app-local asset can carry
+    /// credentials (`https://user:pass@...`); only the validated
+    /// local spelling is printable, the rest is redacted.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let botguard = validated_bgutils_url("botguard", &self.botguard)
+            .unwrap_or_else(|_| "<redacted>".to_owned());
+        let utils =
+            validated_bgutils_url("utils", &self.utils).unwrap_or_else(|_| "<redacted>".to_owned());
+        let webpo =
+            validated_bgutils_url("webpo", &self.webpo).unwrap_or_else(|_| "<redacted>".to_owned());
+        f.debug_struct("BgutilsUrls")
+            .field("botguard", &botguard)
+            .field("utils", &utils)
+            .field("webpo", &webpo)
+            .finish()
+    }
+}
+
 /// One PO-token mint request for the bridge hook: the options
 /// `mintPoToken` in `player-bridge.js` takes (`videoId`,
 /// `bgutilsUrls`, `context`, `initialAttestationData`, `ytConfig`)
@@ -554,7 +573,11 @@ impl BgutilsUrls {
 /// document and hands the minted token straight back through
 /// [`SabrSession::on_token_minted`], which keeps only its length
 /// class. Validation mirrors the bridge/shell checks, so an
-/// unusable request is refused here instead of starting BotGuard.
+/// unusable request is refused here instead of starting BotGuard:
+/// `initialAttestationData.R` must be an object and every bgutils
+/// URL the app-local asset ([`BgutilsUrls::validated`], stored
+/// trimmed), so a request naming remote or inline code never
+/// forms at all, on any route.
 #[derive(Clone, PartialEq)]
 pub struct PoTokenMintRequest {
     pub video_id: String,
@@ -580,9 +603,12 @@ impl PoTokenMintRequest {
             && initial_attestation_data
                 .get("R")
                 .is_some_and(Value::is_object);
-        usable.then(|| Self {
+        if !usable {
+            return None;
+        }
+        Some(Self {
             video_id: video_id.to_owned(),
-            bgutils_urls,
+            bgutils_urls: bgutils_urls.validated().ok()?,
             context,
             initial_attestation_data,
             yt_config,
@@ -621,9 +647,9 @@ impl PoTokenMintRequest {
     /// Options for the bridge's `mintPoToken` hook on the plain
     /// web, where there is no shell webview to isolate the
     /// BotGuard run in. No proxy (the bridge has none) and no
-    /// reason; the URLs go as supplied, and the bridge itself
-    /// refuses any that is not its vendored app-local asset
-    /// ([`BgutilsUrls::validated`] is the same check here).
+    /// reason; the URLs were validated app-local when the
+    /// request formed ([`PoTokenMintRequest::new`]), and the
+    /// bridge re-checks the same rule before importing.
     pub fn bridge_options(&self) -> Value {
         json!({
             "videoId": self.video_id,
@@ -2575,9 +2601,12 @@ impl SabrSession {
         self.token_generation += 1;
         self.token_attested = token.len() <= SABR_MAX_ATTESTED_PO_TOKEN_LENGTH;
         self.invalid_po_token = false;
-        if let Some(expiry) = expiry_ms(now_ms, valid_for_secs) {
-            self.attestation_expires_at_ms = Some(expiry);
-        }
+        // The fresh token's expiry replaces the old one, and an
+        // unreported lifetime clears it: keeping the stale expiry
+        // would make `refresh_due` re-mint at once, every tick,
+        // however fresh the token just accepted is. Unknown
+        // expiry never guesses; the status-2 path still recovers.
+        self.attestation_expires_at_ms = expiry_ms(now_ms, valid_for_secs);
         if self.token_attested {
             self.media_withheld = false;
             self.pending_attestation_mints = 0;
@@ -8027,6 +8056,25 @@ mod tests {
         assert_eq!(session.pending_attestation_mints, 0);
         assert_eq!(session.next_mint_at_ms, None);
         assert_eq!(session.reload_action(0.0), SabrSessionAction::None);
+        // A refresh mint that reports no lifetime clears the
+        // stale expiry instead of keeping it: the fresh token
+        // must not make the next tick re-mint at once, forever.
+        let expiry = session.attestation_expires_at_ms.unwrap();
+        assert_eq!(
+            session.refresh_due(expiry - SABR_TOKEN_REFRESH_LEAD_MS),
+            SabrSessionAction::MintPoToken {
+                reason: SabrMintReason::Expiring
+            }
+        );
+        assert_eq!(
+            session.on_token_minted(Some("fresh"), expiry, None),
+            SabrSessionAction::None
+        );
+        assert_eq!(session.attestation_expires_at_ms, None);
+        assert_eq!(
+            session.refresh_due(expiry + 60_000),
+            SabrSessionAction::None
+        );
         // Cleanup blocks any further mint and drops the schedule.
         session.cleanup();
         assert_eq!(
@@ -8142,6 +8190,58 @@ mod tests {
             SabrMintReason::Expiring,
         )
         .is_none());
+        // A request only forms with a valid attestation object
+        // and app-local bgutils on every key: remote, inline, or
+        // swapped code is refused at formation, not left for the
+        // bridge/shell to catch, and the wire form inherits that.
+        for attestation in [json!({}), json!({ "R": null }), json!({ "R": [] })] {
+            assert!(PoTokenMintRequest::new(
+                "v1",
+                request.bgutils_urls.clone(),
+                json!({}),
+                attestation,
+                json!({}),
+                SabrMintReason::Expiring,
+            )
+            .is_none());
+        }
+        for refused in [
+            "https://cdn.example.invalid/bgutils/botguard.js",
+            "data:text/javascript,evil()",
+            "bgutils/utils.js",
+        ] {
+            let urls = BgutilsUrls::new(refused, "bgutils/utils.js", "bgutils/webpo.js").unwrap();
+            assert!(PoTokenMintRequest::new(
+                "v1",
+                urls,
+                json!({}),
+                json!({ "R": { "bgChallenge": {} }, "T": "attestation-secret" }),
+                json!({}),
+                SabrMintReason::Expiring,
+            )
+            .is_none());
+        }
+        let mut remote = wire.clone();
+        remote["bgutilsUrls"]["botguard"] =
+            json!("https://cdn.example.invalid/bgutils/botguard.js");
+        assert_eq!(BridgeCommand::from_json(&remote), None);
+        // Debug never prints a non-local bgutils URL, which can
+        // carry credentials, even on a literally built request.
+        let credentialed = BgutilsUrls::new(
+            "https://user:hunter2@cdn.example.invalid/botguard.js",
+            "bgutils/utils.js",
+            "bgutils/webpo.js",
+        )
+        .unwrap();
+        let literal = PoTokenMintRequest {
+            bgutils_urls: credentialed.clone(),
+            ..request.clone()
+        };
+        for printed in [format!("{credentialed:?}"), format!("{literal:?}")] {
+            assert!(!printed.contains("hunter2"), "{printed}");
+            assert!(!printed.contains("cdn.example.invalid"), "{printed}");
+            assert!(printed.contains("<redacted>"), "{printed}");
+        }
 
         // Queued before the bridge is ready, only the latest mint
         // request survives; it flushes in place on ready.

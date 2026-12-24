@@ -2669,6 +2669,57 @@ pub fn innertube_player_document(
     Ok(doc)
 }
 
+/// Merges raw attestation produced for one video (the net
+/// crate's `produce_raw_attestation`, handed over as
+/// `{initialAttestationData, ytConfig, context}` because this
+/// crate cannot depend on the net crate) into a player document
+/// from [`innertube_player_document`], under the names
+/// `sabr_mint_request` reads. Each field fills only when the
+/// document's value is missing or unusable and the produced
+/// value is usable: `initialAttestationData` must pass
+/// [`raw_attestation`] on both sides, `ytConfig` and `context`
+/// must be non-empty objects. A field the document already
+/// carries validly is never overwritten, and a field with no
+/// usable produced value is left untouched. Only the three
+/// mint fields are read from `produced`; anything else it
+/// carries (`bgutilsUrls`, `sabrData`, a token, junk keys) is
+/// dropped, so the document's own `bgutilsUrls` and `sabrData`
+/// survive the merge exactly as built. A non-object document
+/// or produced value merges nothing. Returns whether the
+/// document changed.
+pub fn merge_raw_attestation_into_player_document(
+    player_document: &mut Value,
+    produced: &Value,
+) -> bool {
+    let (Some(document), Some(produced)) = (player_document.as_object_mut(), produced.as_object())
+    else {
+        return false;
+    };
+    let mut changed = false;
+    if document
+        .get("initialAttestationData")
+        .is_none_or(|value| raw_attestation(value).is_err())
+    {
+        if let Some(attestation) = produced
+            .get("initialAttestationData")
+            .and_then(|value| raw_attestation(value).ok())
+        {
+            document.insert("initialAttestationData".to_owned(), attestation.data);
+            changed = true;
+        }
+    }
+    let usable_object = |value: &Value| value.as_object().is_some_and(|object| !object.is_empty());
+    for key in ["ytConfig", "context"] {
+        if document.get(key).is_none_or(|value| !usable_object(value)) {
+            if let Some(value) = produced.get(key).filter(|value| usable_object(value)) {
+                document.insert(key.to_owned(), value.clone());
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 // ---- Home / Subscriptions / Trending / Popular feeds ----
 //
 // The fetch/parse layer the four feed screens share. Popular is
@@ -10363,6 +10414,148 @@ mod tests {
         ] {
             let error = raw_attestation(&value).unwrap_err();
             assert!(error.contains(missing), "{error}");
+        }
+    }
+
+    #[test]
+    fn merge_raw_attestation_fills_only_missing_or_unusable_fields() {
+        let attestation =
+            |token: &str| json!({ "R": { "bgChallenge": { "program": "p" } }, "T": token });
+        let produced = json!({
+            "initialAttestationData": attestation("produced"),
+            "ytConfig": { "EVENT_ID": "produced" },
+            "context": { "client": { "clientName": "WEB" } },
+            // Not mint fields the merge may carry: the document's
+            // own bgutils/SABR data wins by never being touched,
+            // and a token or junk key never enters the document.
+            "bgutilsUrls": { "botguard": "https://example.invalid/botguard.js" },
+            "sabrData": { "ustreamerConfig": "produced" },
+            "poToken": "token-secret",
+            "challengeFromAttGet": true,
+        });
+
+        // A bare player document gains exactly the three mint
+        // fields; merging the same result again changes nothing.
+        let mut doc = json!({ "videoId": "jNQXAC9IVRw", "playbackRoute": "sabr" });
+        assert!(merge_raw_attestation_into_player_document(
+            &mut doc, &produced
+        ));
+        assert_eq!(doc["initialAttestationData"], attestation("produced"));
+        assert_eq!(doc["ytConfig"], json!({ "EVENT_ID": "produced" }));
+        assert_eq!(doc["context"], json!({ "client": { "clientName": "WEB" } }));
+        assert!(doc.get("bgutilsUrls").is_none());
+        assert!(doc.get("sabrData").is_none());
+        assert!(!doc.to_string().contains("token-secret"), "{doc}");
+        assert!(!merge_raw_attestation_into_player_document(
+            &mut doc, &produced
+        ));
+
+        // Valid fields already on the document are kept, even
+        // when the produced values differ, and the document's
+        // bgutilsUrls/sabrData survive byte for byte.
+        let mut doc = json!({
+            "initialAttestationData": attestation("existing"),
+            "ytConfig": { "EVENT_ID": "existing" },
+            "context": { "client": { "clientName": "MWEB" } },
+            "bgutilsUrls": { "botguard": "./bgutils/botguard.js" },
+            "sabrData": { "ustreamerConfig": "existing" },
+        });
+        let before = doc.clone();
+        assert!(!merge_raw_attestation_into_player_document(
+            &mut doc, &produced
+        ));
+        assert_eq!(doc, before);
+
+        // Unusable fields are replaced per field: an attestation
+        // `raw_attestation` refuses, an empty ytConfig, and a
+        // non-object context do not block the produced values,
+        // while bgutilsUrls/sabrData stay the document's own.
+        let mut doc = json!({
+            "initialAttestationData": { "R": { "bgChallenge": {} } },
+            "ytConfig": {},
+            "context": "junk",
+            "bgutilsUrls": { "botguard": "./bgutils/botguard.js" },
+            "sabrData": { "ustreamerConfig": "existing" },
+        });
+        assert!(merge_raw_attestation_into_player_document(
+            &mut doc, &produced
+        ));
+        assert_eq!(doc["initialAttestationData"], attestation("produced"));
+        assert_eq!(doc["ytConfig"], json!({ "EVENT_ID": "produced" }));
+        assert_eq!(doc["context"], json!({ "client": { "clientName": "WEB" } }));
+        assert_eq!(
+            doc["bgutilsUrls"],
+            json!({ "botguard": "./bgutils/botguard.js" })
+        );
+        assert_eq!(doc["sabrData"], json!({ "ustreamerConfig": "existing" }));
+
+        // Fields merge independently: a valid ytConfig is kept
+        // while a missing attestation fills and a junk produced
+        // context stays absent.
+        let mut doc = json!({ "ytConfig": { "EVENT_ID": "existing" } });
+        let partial = json!({
+            "initialAttestationData": attestation("produced"),
+            "ytConfig": { "EVENT_ID": "produced" },
+            "context": [],
+        });
+        assert!(merge_raw_attestation_into_player_document(
+            &mut doc, &partial
+        ));
+        assert_eq!(doc["initialAttestationData"], attestation("produced"));
+        assert_eq!(doc["ytConfig"], json!({ "EVENT_ID": "existing" }));
+        assert!(doc.get("context").is_none());
+    }
+
+    #[test]
+    fn merge_raw_attestation_drops_junk_and_never_invents_fields() {
+        // Every produced field unusable: nothing fills, nothing
+        // is removed, and produced bgutilsUrls/sabrData do not
+        // replace the document's own.
+        let mut doc = json!({
+            "initialAttestationData": { "R": "challenge" },
+            "bgutilsUrls": { "botguard": "./bgutils/botguard.js" },
+            "sabrData": { "ustreamerConfig": "existing" },
+        });
+        let before = doc.clone();
+        let junk = json!({
+            "initialAttestationData": { "R": { "bgChallenge": {} } },
+            "ytConfig": "config",
+            "context": null,
+            "bgutilsUrls": { "botguard": "https://example.invalid/botguard.js" },
+            "sabrData": { "ustreamerConfig": "produced" },
+        });
+        assert!(!merge_raw_attestation_into_player_document(&mut doc, &junk));
+        assert_eq!(doc, before);
+
+        // Empty objects are not a config or a context, on either
+        // side of the merge.
+        let mut doc = json!({ "ytConfig": {}, "context": {} });
+        let empty = json!({ "ytConfig": {}, "context": {} });
+        assert!(!merge_raw_attestation_into_player_document(
+            &mut doc, &empty
+        ));
+        assert_eq!(doc, json!({ "ytConfig": {}, "context": {} }));
+
+        // A non-object produced value merges nothing, and a
+        // non-object document is left exactly as it was instead
+        // of being replaced by a mint-fields object.
+        let produced = json!({
+            "initialAttestationData":
+                { "R": { "bgChallenge": { "program": "p" } }, "T": "eacr" },
+            "ytConfig": { "EVENT_ID": "e1" },
+            "context": { "client": { "clientName": "WEB" } },
+        });
+        for junk in [json!(null), json!([]), json!("attestation"), json!(7)] {
+            let mut doc = json!({ "videoId": "jNQXAC9IVRw" });
+            assert!(!merge_raw_attestation_into_player_document(&mut doc, &junk));
+            assert_eq!(doc, json!({ "videoId": "jNQXAC9IVRw" }));
+        }
+        for mut doc in [json!(null), json!([]), json!("document")] {
+            let before = doc.clone();
+            assert!(!merge_raw_attestation_into_player_document(
+                &mut doc, &produced
+            ));
+            assert_eq!(doc, before);
         }
     }
 

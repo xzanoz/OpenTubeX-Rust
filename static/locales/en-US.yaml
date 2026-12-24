@@ -5024,6 +5024,7 @@ Platforms:
   Channel Not Found: This channel could not be found.
   Playlist Not Found: This playlist could not be found.
   Load Error: This page could not be loaded from {platform}.
+  Load Error Generic: This page could not be loaded.
   Empty Tab: There is nothing here yet.
   Browser Check: "{platform} asks you to verify that you're human before it shows this page."
   Verify: "Verify"

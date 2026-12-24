@@ -26,6 +26,7 @@ use opentubex_storage::datastores::{open_datastore, OpenedDatastore};
 use opentubex_storage::{Doc, DocId};
 use serde_json::Value;
 
+mod attestation_command;
 mod bilibili_proxy;
 mod invidious_route;
 pub mod native_media;
@@ -3757,6 +3758,7 @@ pub fn run() {
             twitch_account::twitch_send_chat_message,
             twitch_account::twitch_redeem_reward,
             twitch_account::twitch_set_follow,
+            attestation_command::attestation_produce,
         ])
         .run(context)
         .expect("error while running OpenTubeX shell");
