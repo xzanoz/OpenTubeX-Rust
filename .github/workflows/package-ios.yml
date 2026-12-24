@@ -16,8 +16,7 @@ on:
         description: Unsigned IPA artifact and filename
         value: ${{ jobs.archive.outputs.artifact-name }}
 
-permissions:
-  contents: read
+permissions: {}
 cache-mode: none
 
 jobs:
@@ -28,6 +27,8 @@ jobs:
     # more reliably than macOS 15 ones.
     runs-on: macos-26-intel
     timeout-minutes: 30
+    permissions:
+      contents: read
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     outputs:
@@ -169,3 +170,8 @@ jobs:
         path: ios/${{ steps.package.outputs.name }}
         if-no-files-found: error
         retention-days: 3
+    - name: Summarize iOS coverage honestly
+      if: always()
+      timeout-minutes: 5
+      run: |
+        echo "An unsigned iOS IPA was packaged and its contents verified only. It was not installed or launched on a device or simulator in this job, so a green run is not device verification." >> "$GITHUB_STEP_SUMMARY"

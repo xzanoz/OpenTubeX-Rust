@@ -47,14 +47,17 @@ jobs:
       issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 10
         with:
           persist-credentials: false
       - name: Limit frequent issue creation
+        timeout-minutes: 10
         id: limit
         run: node _scripts/github/issueRateLimit.mjs
         env:
           GH_TOKEN: ${{ github.token }}
       - name: Triage issue
+        timeout-minutes: 10
         if: steps.limit.outputs.allowed == 'true'
         run: node _scripts/github/issueTriage.mjs
         env:
@@ -70,13 +73,16 @@ jobs:
       issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 10
         with:
           persist-credentials: false
       - name: Close excess issues
+        timeout-minutes: 10
         run: node _scripts/github/issueRateLimit.mjs --sweep
         env:
           GH_TOKEN: ${{ github.token }}
       - name: Triage missed issues
+        timeout-minutes: 10
         run: node _scripts/github/issueTriage.mjs --sweep
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,9 +97,11 @@ jobs:
       issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 10
         with:
           persist-credentials: false
       - run: node _scripts/github/issueTriage.mjs --backfill ${{ inputs.reassess && '--reassess' || '' }} ${{ inputs.dry_run && '--dry-run' || '' }}
+        timeout-minutes: 110
         env:
           GH_TOKEN: ${{ github.token }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

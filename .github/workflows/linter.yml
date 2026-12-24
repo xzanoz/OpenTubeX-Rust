@@ -27,11 +27,13 @@ jobs:
 
     steps:
     - &checkout
+      timeout-minutes: 10
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
 
     - &setup-node
+      timeout-minutes: 10
       name: Use Node.js 24.x
       uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
@@ -39,12 +41,14 @@ jobs:
         package-manager-cache: false
 
     - &install-pnpm
+      timeout-minutes: 10
       name: Install pnpm
       uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       with:
         cache: false
 
     - &pnpm-cache-dir
+      timeout-minutes: 20
       name: Get pnpm cache directory
       id: cache_dir
       shell: bash
@@ -56,6 +60,7 @@ jobs:
         } >> "$GITHUB_OUTPUT"
 
     - &restore-pnpm-cache
+      timeout-minutes: 10
       name: Restore pnpm cache
       id: restore_cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -64,21 +69,28 @@ jobs:
         path: ${{ steps.cache_dir.outputs.cache_dir }}
 
     - &pnpm-install
+      timeout-minutes: 20
       run: pnpm install --frozen-lockfile
       shell: bash
     # The eslint-lint script's automatic concurrency uses half the cores,
     # which is slower on the 4-core runners than one worker per core.
     - run: pnpm run eslint-lint --concurrency=4
+      timeout-minutes: 20
       shell: bash
     - run: pnpm run lint-style
+      timeout-minutes: 20
       shell: bash
     - run: pnpm run lint-release-notes
+      timeout-minutes: 20
       shell: bash
     - run: pnpm run lint-json
+      timeout-minutes: 20
       shell: bash
     - run: pnpm run lint-yml
+      timeout-minutes: 20
       shell: bash
     - run: pnpm run typecheck
+      timeout-minutes: 20
       shell: bash
 
   unit-tests:
@@ -97,6 +109,7 @@ jobs:
     - *restore-pnpm-cache
     - *pnpm-install
     - name: Run unit tests
+      timeout-minutes: 20
       run: pnpm run test:unit
       shell: bash
 
@@ -110,12 +123,14 @@ jobs:
     steps:
     - *checkout
     - &setup-go
+      timeout-minutes: 10
       name: Set up Go for the Cast sender
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version-file: _scripts/go/cast-sender/go.mod
         cache: false
     - name: Test Android MP3 cover-art helper
+      timeout-minutes: 20
       run: |
         # Test against the yt-dlp release Android bundles, which vendored-dependencies.yml keeps
         # current, and the mutagen release in youtubedl-android 0.18.1's Python runtime.
@@ -124,9 +139,11 @@ jobs:
         "$RUNNER_TEMP/android-mp3-tests/bin/python" -m pip install "yt-dlp==$ytdlp" mutagen==1.47.0
         "$RUNNER_TEMP/android-mp3-tests/bin/python" -m unittest discover -s tests -p 'android_*_test.py'
     - name: Test Cast sender transport
+      timeout-minutes: 20
       run: go test -race ./...
       working-directory: _scripts/go/cast-sender
     - name: Test Android Rumble HTTP transport
+      timeout-minutes: 20
       run: go test -race ./...
       working-directory: _scripts/go/yt-dlp-http
 
@@ -140,6 +157,7 @@ jobs:
     steps:
     - *checkout
     - name: Set up Go for actionlint
+      timeout-minutes: 10
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version-file: _scripts/lint/actionlint/go.mod
@@ -147,11 +165,13 @@ jobs:
     # actionlint also runs ShellCheck, which the runner image includes, on the run: scripts.
     # It reads .github/actionlint.yaml, so run it from the repository root.
     - name: Lint workflows
+      timeout-minutes: 15
       run: |
         go build -C _scripts/lint/actionlint -o "$RUNNER_TEMP/actionlint" github.com/rhysd/actionlint/cmd/actionlint
         "$RUNNER_TEMP/actionlint" -color
       shell: bash
     - name: Lint shell scripts
+      timeout-minutes: 15
       run: git ls-files -z '*.sh' | xargs -0 shellcheck
       shell: bash
 
@@ -174,13 +194,16 @@ jobs:
     - *pnpm-install
     # let's verify that Rspack is able to package the project
     - run: pnpm run pack
+      timeout-minutes: 20
       shell: bash
     # verify that Rspack is able to package the project using the web config
     - run: pnpm run pack:web
+      timeout-minutes: 20
       shell: bash
     # The Android app's startup bundle must stay within its size budget, see
     # _scripts/rspack/capacitor.config.js
     - run: pnpm run pack:capacitor
+      timeout-minutes: 20
       shell: bash
 
   lint:
@@ -194,5 +217,6 @@ jobs:
 
     steps:
     - name: Check results
+      timeout-minutes: 5
       if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
       run: exit 1

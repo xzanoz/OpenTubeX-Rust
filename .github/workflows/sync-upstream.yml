@@ -13,8 +13,7 @@ on:
     - cron: "23 */6 * * *"
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: upstream-sync
@@ -33,13 +32,15 @@ jobs:
       sha: ${{ steps.push.outputs.sha }}
       analyze: ${{ steps.codeql.outputs.missing }}
     env:
-      GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
       SYNC_FORK: OpenTubeX/OpenTubeX-upstream-sync
     defaults:
       run:
         shell: bash
     steps:
       - name: Check authentication
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
         run: |
           if [[ -z "$GH_TOKEN" ]]; then
             echo "::error::Set the UPSTREAM_SYNC_TOKEN repository secret before running upstream sync."
@@ -47,6 +48,7 @@ jobs:
           fi
 
       - name: Checkout fork
+        timeout-minutes: 10
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: development
@@ -56,7 +58,10 @@ jobs:
       # The PR branch is upstream's development itself; merging it preserves fork
       # changes and upstream commit history, including on conflicting PRs.
       - name: Push upstream to the sync fork
+        timeout-minutes: 10
         id: push
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
         run: |
           git fetch --no-tags https://github.com/FreeTubeApp/FreeTube.git development
           if git merge-base --is-ancestor FETCH_HEAD HEAD; then
@@ -69,9 +74,11 @@ jobs:
           echo "sha=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Create upstream pull request
+        timeout-minutes: 10
         id: pull_request
         if: steps.push.outputs.pushed == 'true'
         env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
           BODY: |
             Sync [FreeTubeApp/FreeTube:development](https://github.com/FreeTubeApp/FreeTube/tree/development) into `development`.
 
@@ -102,9 +109,11 @@ jobs:
           echo "number=$number" >> "$GITHUB_OUTPUT"
 
       - name: Check for a CodeQL analysis
+        timeout-minutes: 10
         id: codeql
         if: steps.push.outputs.pushed == 'true'
         env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
           SHA: ${{ steps.push.outputs.sha }}
         run: |
           count=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?check_name=CodeQL" --jq .total_count)
@@ -114,6 +123,7 @@ jobs:
 
       # Assignment by the PAT owner is self-activity and does not notify them.
       - name: Assign new upstream pull request as the Actions bot
+        timeout-minutes: 10
         if: steps.pull_request.outputs.created == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -135,6 +145,7 @@ jobs:
         language: [actions, javascript-typescript]
     steps:
       - name: Checkout upstream
+        timeout-minutes: 10
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: FreeTubeApp/FreeTube
@@ -143,12 +154,14 @@ jobs:
 
       # Build mode none only extracts sources, so no upstream code runs here.
       - name: Initialize CodeQL
+        timeout-minutes: 20
         uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: ${{ matrix.language }}
           build-mode: none
 
       - name: Perform CodeQL Analysis
+        timeout-minutes: 20
         uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: "/language:${{ matrix.language }}"

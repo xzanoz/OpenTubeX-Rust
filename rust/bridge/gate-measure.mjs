@@ -60,12 +60,77 @@ const redact = (value) => String(value)
   .replace(/\b[\w-]*(token|password|passwd|passphrase|authorization|cookie|secret|user[-_]?code|device[-_]?code|api[-_]?key|client[-_]?id|session|credential|nonce|verifier|assertion|digest|proof|response|signature|magic[-_]?link|signed[-_]?url|presigned[-_]?url|reset[-_]?link|invite[-_]?link)(["' :=]+)[^\s"',}]+/gi,
     '$1$2[redacted]')
 
-function assetRefs(html) {
-  // Commented-out references load nothing: counting them inflates
-  // that build's bytes (or invents a cross-origin load) exactly
-  // like a live reference, so strip comments first, as the
-  // harness dist check already does.
+// Attribute values are entity-decoded by the browser before
+// loading: src="https&#58;//cdn.example/x.js" is a cross-origin
+// load, but the raw spelling resolves as a same-origin path and
+// the external count missed it.
+const codePoint = value => value <= 0x10ffff &&
+  !(value >= 0xd800 && value <= 0xdfff)
+  ? String.fromCodePoint(value) : '�'
+const decodeEntities = value => value
+  .replace(/&#x([0-9a-f]+);/gi, (_, hex) =>
+    codePoint(parseInt(hex, 16)))
+  .replace(/&#([0-9]+);/g, (_, dec) =>
+    codePoint(parseInt(dec, 10)))
+  .replace(/&(amp|lt|gt|quot|apos|colon|sol|tab|newline);/gi, (_, name) =>
+    ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'",
+       colon: ':', sol: '/', tab: '\t', newline: '\n' })[name.toLowerCase()])
+
+// References a JS-enabled phone browser never loads: comments,
+// <template> content (inert until cloned), <noscript> (parsed
+// as text when JS runs), <textarea>/<title>/<xmp> text, iframe
+// fallback content, and everything after <plaintext>. Counting
+// them let a fake './app_bg.wasm' mention inside any of those
+// satisfy the wasm requirement for a build that loads no wasm.
+function inertStripped(html) {
   html = html.replace(/<!--[\s\S]*?-->/g, '')
+  let out = ''
+  let rest = html
+  for (;;) {
+    const open = /<template\b[^>]*>/i.exec(rest)
+    if (!open) { out += rest; break }
+    out += rest.slice(0, open.index)
+    let depth = 1
+    let end = -1
+    const tag = /<\/?template\b[^>]*>/gi
+    tag.lastIndex = open.index + open[0].length
+    let match
+    while ((match = tag.exec(rest))) {
+      depth += match[0].startsWith('</') ? -1 : 1
+      if (!depth) { end = tag.lastIndex; break }
+    }
+    if (end === -1) break
+    rest = rest.slice(end)
+  }
+  return out
+    .replace(/<(noscript|textarea|title|xmp)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+    .replace(/(<iframe\b[^>]*>)[\s\S]*?<\/iframe\s*>/gi, '$1')
+    .replace(/<plaintext\b[\s\S]*$/i, '')
+}
+
+// Inline code that actually runs: a JS-typed (or untyped) script
+// block without src. A src script's inline body is ignored by
+// the browser, and a JSON-LD/importmap block is data, so a wasm
+// path mentioned in either loads nothing.
+function inlineScripts(html) {
+  const blocks = []
+  for (const match of html.matchAll(
+    /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
+    const attrs = match[1]
+    if (/(?:^|[\s/])src\s*=/i.test(attrs)) continue
+    const type = /(?:^|[\s/])type\s*=\s*(?:["']([^"']*)["']|([^\s>]+))/i
+      .exec(attrs)
+    const kind = (type?.[1] ?? type?.[2] ?? '').trim().toLowerCase()
+    if (kind && !['module', 'text/javascript', 'application/javascript',
+      'text/ecmascript', 'application/ecmascript'].includes(kind)) continue
+    blocks.push(match[2])
+  }
+  return blocks
+}
+
+function assetRefs(html) {
+  html = inertStripped(html)
+  const scripts = inlineScripts(html)
   // src/href on load tags, plus quoted relative .js/.css/.wasm/.json
   // paths: the dist index boots via an inline module
   // (import './opentubex-web.js'; init('./opentubex-web_bg.wasm')),
@@ -73,22 +138,26 @@ function assetRefs(html) {
   return [
     // poster (video) and data (object) load bytes too; a tag/attr
     // list without them understated a build shipping its weight
-    // there. So do an image input and the SVG image/use/feImage
-    // references, which load exactly like an <img>.
-    ...[...html.matchAll(/<(?:script|link|img|source|iframe|video|audio|embed|track|object|input|image|use|feimage)\b[^>]*?(?:src|href|poster|data)\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/gi)]
-      .map(match => match[1] ?? match[2]),
+    // there. So do an image input, the SVG image/use/feImage
+    // references, a frame/portal document, and a background
+    // image, which load exactly like an <img>. The attribute
+    // name needs a boundary: data-src/data-href load nothing,
+    // and counting them let a data-src wasm satisfy the gate.
+    ...[...html.matchAll(/<(?:script|link|img|source|iframe|frame|portal|fencedframe|video|audio|embed|track|object|input|image|use|feimage|body|table|td|th)\b[^>]*?[\s/](?:src|href|poster|data|background)\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/gi)]
+      .map(match => decodeEntities(match[1] ?? match[2])),
     // srcset candidates are named assets too, and a preload
     // link's imagesrcset names the same candidates. A data:
     // candidate is not a network asset and its commas are
     // payload, but skipping the whole srcset also dropped the
     // real candidates beside it; strip data: URIs first, then
     // split what is left.
-    ...[...html.matchAll(/<(?:img|source|link)\b[^>]*?(?:srcset|imagesrcset)\s*=\s*["']([^"']+)["']/gi)]
+    ...[...html.matchAll(/<(?:img|source|link)\b[^>]*?[\s/](?:imagesrcset|srcset)\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/gi)]
       .flatMap(match => {
         // Candidate = URL (no whitespace; a data: URL keeps its
-        // commas) plus descriptors up to the next comma.
+        // commas) plus descriptors up to the next comma. An
+        // unquoted srcset is one candidate and loads the same.
         const urls = []
-        let rest = match[1]
+        let rest = decodeEntities(match[1] ?? match[2])
         while (rest.trim()) {
           rest = rest.replace(/^[\s,]+/, '')
           const url = rest.split(/\s+/)[0].replace(/,$/, '')
@@ -104,9 +173,13 @@ function assetRefs(html) {
     // import('https://cdn.../x.js') or import(`./chunk.js`) is
     // not a src/href attribute, and missing it understates that
     // build (and hides the cross-origin load) exactly like
-    // missing the wasm.
-    ...[...html.matchAll(/["'`]((?:(?:https?:)?\/\/[\w\-./@%~+:\[\]]+|(?:\.\.?\/|\/)?[\w@~][\w\-./@%~+]*)\.(?:m?js|css|wasm|json)(?:[?#][^"'`]*)?)["'`]/gi)]
-      .map(match => match[1]),
+    // missing the wasm. Inline script blocks only: the same
+    // string in visible text, a data attribute, or a JSON-LD
+    // block loads nothing, and scanning the whole page let a
+    // text mention of './app_bg.wasm' pass as the wasm load.
+    ...scripts.flatMap(block =>
+      [...block.matchAll(/["'`]((?:(?:https?:)?\/\/[\w\-./@%~+:\[\]]+|(?:\.\.?\/|\/)?[\w@~][\w\-./@%~+]*)\.(?:m?js|css|wasm|json)(?:[?#][^"'`]*)?)["'`]/gi)]
+        .map(match => match[1])),
     // Extensionless import specifiers are loads too:
     // import 'https://esm.sh/lit' and import('./lazy-chunk')
     // name no .js, so the quoted-path pattern above missed both,
@@ -114,11 +187,20 @@ function assetRefs(html) {
     // path/URL spellings count; a bare specifier ('lit') resolves
     // through the import map, not against the page URL, and a
     // template with ${} names no single file to fetch.
-    ...[...html.matchAll(/\b(?:from|import|importScripts)\s*\(?\s*["'`]([^"'`]+)["'`]/g)]
-      .map(match => match[1])
+    ...scripts.flatMap(block =>
+      [...block.matchAll(/\b(?:from|import|importScripts)\s*\(?\s*["'`]([^"'`]+)["'`]/g)]
+        .map(match => match[1])
+        .filter(ref => !ref.includes('${') &&
+          (/^(?:https?:)?\/\//i.test(ref) || /^\.\.?\//.test(ref) ||
+            ref.startsWith('/')))),
+    // Load syntax inside an inline script (a worker, a service
+    // worker, a created element's src) loads like the same code
+    // in a fetched asset; only path/URL/file spellings count, a
+    // bare word is not an address.
+    ...scripts.flatMap(block => codeRefs(block, false)
       .filter(ref => !ref.includes('${') &&
-        (/^(?:https?:)?\/\//i.test(ref) || /^\.\.?\//.test(ref) ||
-          ref.startsWith('/'))),
+        (/^(?:https?:)?\/\//i.test(ref) || ref.includes('/') ||
+          /\.[a-z0-9]+(?:[?#].*)?$/i.test(ref)))),
     // An import map is where a bare specifier gets its address:
     // {"imports":{"lit":"https://esm.sh/lit"}} names an
     // extensionless CDN load no import statement spells out, so
@@ -210,8 +292,27 @@ function codeRefs(text, isCss) {
     refs.push(match[1])
   }
   for (const match of text.matchAll(
-    /\bnew\s+(?:URL|Worker)\s*\(\s*["'`]([^"'`]+)["'`]/g)) {
+    /\bnew\s+(?:URL|Worker|SharedWorker)\s*\(\s*["'`]([^"'`]+)["'`]/g)) {
     refs.push(match[1])
+  }
+  for (const match of text.matchAll(
+    /\bserviceWorker\s*\.\s*register\s*\(\s*["'`]([^"'`]+)["'`]/g)) {
+    refs.push(match[1])
+  }
+  // A created element loads when its src/href/srcset is set:
+  // const s = document.createElement('script');
+  // s.src = 'https://cdn.example/bundle' named no import and no
+  // attribute, so the CDN bundle vanished from both totals.
+  // location.href is navigation, not a load of build weight.
+  for (const match of text.matchAll(
+    /\.(?:src|href|srcset)\s*=\s*["'`]([^"'`]+)["'`]/g)) {
+    if (text.slice(Math.max(0, match.index - 8), match.index)
+      .endsWith('location')) continue
+    refs.push(match[1].trim().split(/[\s,]+/)[0])
+  }
+  for (const match of text.matchAll(
+    /\bsetAttribute\s*\(\s*["'`](?:src|href|srcset)["'`]\s*,\s*["'`]([^"'`]+)["'`]/g)) {
+    refs.push(match[1].trim().split(/[\s,]+/)[0])
   }
   for (const match of text.matchAll(
     /\bfetch\s*\(\s*["'`]([^"'`]+\.(?:m?js|css|wasm|json)(?:[?#][^"'`]*)?)["'`]/g)) {
@@ -330,6 +431,7 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
   const externalUrls = new Set()
   const unmeasuredUrls = new Set()
   let baseHref = false
+  let metaRefresh = false
   if (page.status === 200 && !page.error) {
     const html = new TextDecoder().decode(page.body)
     for (const url of externalAssetUrls(html, page.finalUrl)) {
@@ -337,7 +439,14 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
     }
     // A <base> retargets every relative reference; resolving
     // them against the page URL then measures the wrong files.
-    baseHref = /<base\b[^>]*\bhref\s*=/i.test(html)
+    // Inert copies (template/noscript) retarget nothing.
+    const live = inertStripped(html)
+    baseHref = /<base\b[^>]*?[\s/]href\s*=/i.test(live)
+    // A meta refresh navigates the phone away from the measured
+    // page: the numbers describe a shell the browser leaves,
+    // not the build it ends up running.
+    metaRefresh = /<meta\b[^>]*?[\s/]http-equiv\s*=\s*(?:["']\s*refresh\s*["']|refresh\b)/i
+      .test(live)
     const found = assetUrls(html, page.finalUrl)
     // assetUrls returns one sentinel past the cap; only over-cap
     // means the byte total is a floor, not the build size.
@@ -424,12 +533,22 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
       ...assets.map(asset =>
         `${reportUrl(asset.url)} ${asset.sha256 ?? 'fetch-failed'}`)
     ].join('\n'))),
+    // URL-free twin of the stamp above: page hash plus the
+    // sorted asset hashes. A copy of the new dist served at
+    // another path or host has a different contentSha256 but
+    // the same fingerprint, and comparing it against itself
+    // proves nothing however clean the fetches look.
+    contentFingerprint: sha256(new TextEncoder().encode([
+      page.sha256 ?? 'fetch-failed',
+      ...assets.map(asset => asset.sha256 ?? 'fetch-failed').sort()
+    ].join('\n'))),
     externalAssetCount: externalUrls.size,
     // Same-origin load references named inside fetched JS/CSS
     // that the initial HTML never named (lazy chunks, CSS
     // url() fonts/images): their bytes are not in the total.
     unmeasuredAssetCount: unmeasuredUrls.size,
     baseHref,
+    metaRefresh,
     // Assets that redirected (another origin, or another path on
     // this origin) were counted at their target's bytes under the
     // requested name; a same-origin hop to a different file is
@@ -551,6 +670,20 @@ export async function compareLoads(
     summary[label].runs.some(run => run.unmeasuredAssetCount > 0))
   const baseHref = ['new', 'old'].some(label =>
     summary[label].runs.some(run => run.baseHref))
+  const metaRefresh = ['new', 'old'].some(label =>
+    summary[label].runs.some(run => run.metaRefresh))
+  // Identical bytes under two URLs are one build compared
+  // against itself, whatever the paths or hosts say: the
+  // same-build identity check only catches the same address,
+  // not a copy of the dist served elsewhere.
+  const fingerprints = label =>
+    new Set(summary[label].runs.map(run => run.contentFingerprint))
+  const sameContent = !summary.new.failures.length &&
+    !summary.old.failures.length &&
+    summary.new.runs.every(run => run.assetCount > 0) &&
+    summary.old.runs.every(run => run.assetCount > 0) &&
+    fingerprints('new').size === 1 && fingerprints('old').size === 1 &&
+    [...fingerprints('new')][0] === [...fingerprints('old')][0]
   const anyFailures = summary.new.failures.length > 0 ||
     summary.old.failures.length > 0
   const assetIssue = ['new', 'old'].some(label =>
@@ -572,9 +705,9 @@ export async function compareLoads(
   // change, an understated asset set, or no commit stamp. The
   // different-origin pair is the normal runbook shape and stays
   // in its warning field without renaming the verdict.
-  const hasWarnings = sameBuild || contentChanged || redirected ||
-    externalAssets || unmeasuredAssets || baseHref || assetIssue ||
-    newNoWasm || tooFewRuns || !head
+  const hasWarnings = sameBuild || sameContent || contentChanged ||
+    redirected || externalAssets || unmeasuredAssets || baseHref ||
+    metaRefresh || assetIssue || newNoWasm || tooFewRuns || !head
   return {
     schemaVersion: 1,
     kind: 'opentubex-gate-load-comparison',
@@ -627,6 +760,16 @@ export async function compareLoads(
       baseWarning: 'a build ships a <base href>: relative ' +
         'references were resolved against the page URL, not the ' +
         'base, so the measured asset set may be the wrong files'
+    } : {}),
+    ...(metaRefresh ? {
+      refreshWarning: 'a build ships a meta refresh: the phone ' +
+        'browser navigates away from the measured page, so the ' +
+        'numbers describe a shell it leaves, not the build it runs'
+    } : {}),
+    ...(sameContent ? {
+      sameContentWarning: 'new and old served identical bytes ' +
+        '(same page and asset hashes under different URLs): this ' +
+        'compares a build against a copy of itself and proves nothing'
     } : {}),
     ...(sameBuild ? {
       warning: 'new and old resolve to the same URL (origin + ' +
@@ -705,7 +848,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const json = JSON.stringify(report, null, 2)
     if (args.out) await writeFile(args.out, json + '\n')
     console.log(json)
-    if (report.new.failures.length || report.old.failures.length) process.exitCode = 1
+    // Exit status carries the verdict too: a script that checks
+    // only $? must not read a warned or failed measurement as
+    // success. The JSON above is still written either way.
+    if (report.verdict !== 'measured-manual-pending') process.exitCode = 1
   } catch (error) {
     console.error(`gate-measure: ${error.message}`)
     process.exitCode = 2

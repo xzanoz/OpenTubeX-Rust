@@ -34,11 +34,13 @@ jobs:
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      timeout-minutes: 10
       with:
         persist-credentials: false
         ref: ${{ inputs.target }}
 
     - name: Resolve target commit
+      timeout-minutes: 10
       id: target
       run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
@@ -68,19 +70,22 @@ jobs:
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      timeout-minutes: 10
       with:
         fetch-depth: 0
-        persist-credentials: true
+        persist-credentials: false
         ref: ${{ needs.resolve-target.outputs.sha }}
         token: ${{ secrets.PUSH_TOKEN }}
 
     - name: Generate release notes
+      timeout-minutes: 20
       env:
         GH_TOKEN: ${{ github.token }}
         TARGET_BRANCH: ${{ inputs.target }}
       run: node _scripts/release/releaseNotes.mjs generate release-notes.md
 
     - name: Bump package version
+      timeout-minutes: 20
       id: release
       env:
         VERSION: ${{ inputs.version }}
@@ -127,19 +132,27 @@ jobs:
         echo "tag=v${VERSION}-beta" >> "$GITHUB_OUTPUT"
 
     - name: Resolve release target
+      timeout-minutes: 20
       id: target
       run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
     # The target branch may have moved while the E2E tests ran. Merge the release
     # commit into its latest state so the release stays pinned to the tested commit.
     - name: Push package version
+      timeout-minutes: 20
       env:
+        PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
         TARGET_BRANCH: ${{ inputs.target }}
         TARGET_SHA: ${{ steps.target.outputs.sha }}
       shell: bash
       run: |
         set -euo pipefail
 
+        # persist-credentials is false, so the token is not in
+        # .git/config while earlier steps run repository code;
+        # add the auth header back only for this push.
+        git config --local http.https://github.com/.extraheader \
+          "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 -w0)"
         git fetch origin "$TARGET_BRANCH"
         git checkout -B "$TARGET_BRANCH" FETCH_HEAD
         git -c user.name='github-actions[bot]' \
@@ -148,6 +161,7 @@ jobs:
         git push origin "HEAD:$TARGET_BRANCH"
 
     - name: Create draft release
+      timeout-minutes: 20
       env:
         GH_TOKEN: ${{ github.token }}
         TAG: ${{ steps.release.outputs.tag }}

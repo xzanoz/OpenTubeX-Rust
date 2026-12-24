@@ -57,12 +57,12 @@
 //! returns, seals the privacy transfer (carrying the
 //! fresh session token the claim mints for the new
 //! device, as the source does, never this device's own
-//! token) under the comparison code, and approves. Two
-//! honest limits: the claim's encrypted device info is
-//! an envelope-shaped placeholder, not AES-GCM ciphertext
-//! (the shell has no direct `aes-gcm` dependency to seal
-//! it with), so the new device's name is not recoverable
-//! from the account device list until that lands; and
+//! token) under the comparison code, and approves. The
+//! claim's encrypted device info is the real thing: the
+//! recipient's name sealed AES-256-GCM under the privacy
+//! key exactly as the source's
+//! `encryptSyncServerDeviceInfo`, proven offline against
+//! a WebCrypto vector with a fixed IV. One honest limit:
 //! the approver path is proven only against a fake
 //! transport offline, not against a live sync server.
 //! [`pairing_handler`] is the legacy synchronous entry
@@ -95,7 +95,7 @@ use opentubex_core::sync_server_pairing::{
 };
 use opentubex_core::sync_server_protocol::{bytes_to_base64, standard_base64_to_base64_url};
 use opentubex_core::sync_server_sessions::{
-    GCM_TAG_BYTES, IV_BYTES, PADDED_DEVICE_INFO_BYTES, SESSION_INFO_VERSION,
+    additional_data, is_valid_device_name, padded_plaintext, IV_BYTES, SESSION_INFO_VERSION,
 };
 
 /// The one suite this adapter runs, named once so seal and
@@ -1194,35 +1194,232 @@ impl std::fmt::Debug for ApproverInputs<'_> {
     }
 }
 
-/// The claim's `encrypted_device_info`, envelope-shaped
-/// like the source's `encryptSyncServerDeviceInfo`
-/// output (`{version, iv, ciphertext}`, standard base64,
-/// padded-plaintext-plus-tag length) but not yet real
-/// AES-256-GCM ciphertext: the shell has no direct
-/// `aes-gcm` dependency to seal the recipient's device
-/// info under the privacy key with, and scope here is
-/// this file alone. The pairing itself does not depend
-/// on it; what is lost until the dependency lands is the
-/// new device's name in the account device list, whose
-/// decryption of this placeholder fails and drops the
-/// entry, exactly as it drops any undecryptable record.
-/// The IV is still drawn from the OS source so no two
-/// claims send the same envelope.
-fn approver_device_info() -> Option<String> {
+/// AES-256 block encryption (FIPS 197), written out here
+/// because the shell has no direct `aes-gcm` dependency
+/// and this file is the whole scope; the `hpke` crate's
+/// AES-256-GCM is reachable only as its HPKE suite, not
+/// as a raw AEAD. The S-box is computed (GF(2^8) inverse
+/// plus the affine transform) rather than transcribed,
+/// so there is no 256-entry table to mistype; the price
+/// is table-free but not constant-time substitution,
+/// which the offline interop vector below pins for
+/// correctness. Swap this for the `aes-gcm` crate if the
+/// shell ever takes it as a direct dependency.
+fn aes256_encrypt_block(key: &[u8; AES_256_KEY_BYTES], block: &[u8; 16]) -> [u8; 16] {
+    fn xtime(value: u8) -> u8 {
+        (value << 1) ^ if value & 0x80 != 0 { 0x1b } else { 0 }
+    }
+    fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut product = 0u8;
+        while b != 0 {
+            if b & 1 != 0 {
+                product ^= a;
+            }
+            a = xtime(a);
+            b >>= 1;
+        }
+        product
+    }
+    let mut sbox = [0u8; 256];
+    for (value, entry) in sbox.iter_mut().enumerate() {
+        let value = value as u8;
+        // Multiplicative inverse by Fermat (a^254), 0 maps
+        // to 0, then the affine transform s = 0x63 ^ a ^
+        // rotl(a,1) ^ rotl(a,2) ^ rotl(a,3) ^ rotl(a,4).
+        let inverse = (0..254).fold(1u8, |acc, _| gf_mul(acc, value));
+        let inverse = if value == 0 { 0 } else { inverse };
+        *entry = 0x63
+            ^ inverse
+            ^ inverse.rotate_left(1)
+            ^ inverse.rotate_left(2)
+            ^ inverse.rotate_left(3)
+            ^ inverse.rotate_left(4);
+    }
+    // Key expansion: 60 words for Nk=8, Nr=14.
+    let mut round_keys = [0u8; 240];
+    round_keys[..AES_256_KEY_BYTES].copy_from_slice(key);
+    let mut rcon = 1u8;
+    for word in 8..60 {
+        let mut temp = [
+            round_keys[4 * (word - 1)],
+            round_keys[4 * (word - 1) + 1],
+            round_keys[4 * (word - 1) + 2],
+            round_keys[4 * (word - 1) + 3],
+        ];
+        if word % 8 == 0 {
+            temp = [
+                sbox[temp[1] as usize] ^ rcon,
+                sbox[temp[2] as usize],
+                sbox[temp[3] as usize],
+                sbox[temp[0] as usize],
+            ];
+            rcon = xtime(rcon);
+        } else if word % 8 == 4 {
+            temp = temp.map(|byte| sbox[byte as usize]);
+        }
+        for index in 0..4 {
+            round_keys[4 * word + index] = round_keys[4 * (word - 8) + index] ^ temp[index];
+        }
+    }
+    let mut state = *block;
+    for round in 0..=14 {
+        for index in 0..16 {
+            state[index] ^= round_keys[16 * round + index];
+        }
+        if round == 14 {
+            break;
+        }
+        for byte in &mut state {
+            *byte = sbox[*byte as usize];
+        }
+        // ShiftRows: row r rotates left by r (state is
+        // column-major, index = row + 4 * column).
+        let before = state;
+        for row in 0..4 {
+            for column in 0..4 {
+                state[row + 4 * column] = before[row + 4 * ((column + row) % 4)];
+            }
+        }
+        // MixColumns, skipped in the final round.
+        if round == 13 {
+            continue;
+        }
+        for column in 0..4 {
+            let a = [
+                state[4 * column],
+                state[4 * column + 1],
+                state[4 * column + 2],
+                state[4 * column + 3],
+            ];
+            state[4 * column] = gf_mul(a[0], 2) ^ gf_mul(a[1], 3) ^ a[2] ^ a[3];
+            state[4 * column + 1] = a[0] ^ gf_mul(a[1], 2) ^ gf_mul(a[2], 3) ^ a[3];
+            state[4 * column + 2] = a[0] ^ a[1] ^ gf_mul(a[2], 2) ^ gf_mul(a[3], 3);
+            state[4 * column + 3] = gf_mul(a[0], 3) ^ a[1] ^ a[2] ^ gf_mul(a[3], 2);
+        }
+    }
+    wipe(&mut round_keys);
+    state
+}
+
+/// GHASH multiplication in GF(2^128) with the GCM
+/// polynomial (SP 800-38D), bit-reflected as specified.
+fn ghash_mul(x: u128, y: u128) -> u128 {
+    const R: u128 = 0xe100_0000_0000_0000_0000_0000_0000_0000;
+    let mut product = 0u128;
+    let mut shifted = y;
+    for bit in (0..128).rev() {
+        if (x >> bit) & 1 != 0 {
+            product ^= shifted;
+        }
+        shifted = if shifted & 1 != 0 {
+            (shifted >> 1) ^ R
+        } else {
+            shifted >> 1
+        };
+    }
+    product
+}
+
+/// AES-256-GCM seal with a 96-bit IV, returning
+/// ciphertext with the 16-byte tag appended, as
+/// WebCrypto's `subtle.encrypt` returns it.
+fn aes256_gcm_seal(
+    key: &[u8; AES_256_KEY_BYTES],
+    iv: &[u8; IV_BYTES],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let hash_key = u128::from_be_bytes(aes256_encrypt_block(key, &[0u8; 16]));
+    let mut counter = [0u8; 16];
+    counter[..IV_BYTES].copy_from_slice(iv);
+    counter[15] = 1;
+    let tag_mask = aes256_encrypt_block(key, &counter);
+    let mut ciphertext = Vec::with_capacity(plaintext.len() + 16);
+    for chunk in plaintext.chunks(16) {
+        let next = u32::from_be_bytes(counter[12..].try_into().expect("counter")) + 1;
+        counter[12..].copy_from_slice(&next.to_be_bytes());
+        let keystream = aes256_encrypt_block(key, &counter);
+        ciphertext.extend(
+            chunk
+                .iter()
+                .zip(keystream)
+                .map(|(byte, stream)| byte ^ stream),
+        );
+    }
+    let mut hash = 0u128;
+    for data in [aad, &ciphertext] {
+        for chunk in data.chunks(16) {
+            let mut block = [0u8; 16];
+            block[..chunk.len()].copy_from_slice(chunk);
+            hash = ghash_mul(hash ^ u128::from_be_bytes(block), hash_key);
+        }
+    }
+    let lengths = ((aad.len() as u128 * 8) << 64) | (ciphertext.len() as u128 * 8);
+    hash = ghash_mul(hash ^ lengths, hash_key);
+    let tag = hash ^ u128::from_be_bytes(tag_mask);
+    ciphertext.extend(tag.to_be_bytes());
+    ciphertext
+}
+
+/// The claim's `encrypted_device_info`, exactly the
+/// source's `encryptSyncServerDeviceInfo` as the approver
+/// calls it (`approvePairing` in `SyncPairing.vue`): the
+/// recipient's device name with empty system fields,
+/// JSON in the source's key order, padded by core to
+/// 514 bytes, sealed AES-256-GCM under the privacy key
+/// with the recipient device ID bound as additional
+/// data, envelope `{version, iv, ciphertext}` in
+/// standard base64. An invalid name, key, or device ID
+/// refuses, as the source throws.
+fn encrypt_device_info(
+    recipient_name: &str,
+    privacy_key: &str,
+    recipient_device_id: &str,
+    iv: &[u8; IV_BYTES],
+) -> Option<String> {
+    if !is_valid_device_name(recipient_name) {
+        return None;
+    }
+    let key_url = standard_base64_to_base64_url(privacy_key, Some(AES_256_KEY_BYTES)).ok()?;
+    let mut key_bytes = base64_url_to_bytes(&key_url, Some(AES_256_KEY_BYTES))?;
+    let mut key: [u8; AES_256_KEY_BYTES] = key_bytes.as_slice().try_into().ok()?;
+    wipe(&mut key_bytes);
+    let encoded = serde_json::json!({
+        "version": SESSION_INFO_VERSION,
+        "name": recipient_name,
+        "platform": "",
+        "architecture": "",
+        "release": "",
+    })
+    .to_string();
+    let mut plaintext = padded_plaintext(encoded.as_bytes())?;
+    let aad = additional_data(recipient_device_id)?;
+    let ciphertext = aes256_gcm_seal(&key, iv, &aad, &plaintext);
+    wipe(&mut key);
+    wipe(&mut plaintext);
+    Some(
+        serde_json::json!({
+            "version": SESSION_INFO_VERSION,
+            "iv": bytes_to_base64(iv),
+            "ciphertext": bytes_to_base64(&ciphertext),
+        })
+        .to_string(),
+    )
+}
+
+/// [`encrypt_device_info`] with the IV drawn from the OS
+/// source, as the source draws it from WebCrypto, so no
+/// two claims send the same envelope.
+fn approver_device_info(
+    recipient_name: &str,
+    privacy_key: &str,
+    recipient_device_id: &str,
+) -> Option<String> {
     let mut iv = [0u8; IV_BYTES];
     if !OsEntropy.fill(&mut iv) || is_all_zero(&iv) {
         return None;
     }
-    Some(
-        serde_json::json!({
-            "version": SESSION_INFO_VERSION,
-            "iv": bytes_to_base64(&iv),
-            "ciphertext": bytes_to_base64(
-                &vec![0u8; PADDED_DEVICE_INFO_BYTES + 2 + GCM_TAG_BYTES],
-            ),
-        })
-        .to_string(),
-    )
+    encrypt_device_info(recipient_name, privacy_key, recipient_device_id, &iv)
 }
 
 /// The `pairing_action` command body, generic over the
@@ -1383,8 +1580,12 @@ fn pairing_action_with<T: PairingTransport>(
             };
             let comparison_code = pairing_comparison_code(&request)
                 .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
-            let encrypted_device_info = approver_device_info()
-                .ok_or_else(|| "The pairing approval could not be prepared.".to_owned())?;
+            let encrypted_device_info = approver_device_info(
+                &request.recipient_device_name,
+                privacy_key,
+                &request.recipient_device_id,
+            )
+            .ok_or_else(|| "The pairing approval could not be prepared.".to_owned())?;
 
             let replaced = state.begin()?;
             cancel_replaced(replaced, &mut make_transport);
@@ -2915,6 +3116,49 @@ mod tests {
     }
 
     #[test]
+    fn device_info_matches_the_webcrypto_vector() {
+        // Offline interop vector: WebCrypto AES-256-GCM
+        // over the source scheme (padded JSON, device-ID
+        // additional data) with key bytes 0..32, IV bytes
+        // 12..24, the vector recipient name and device ID.
+        // Generated with Node's crypto.subtle, the same
+        // WebCrypto the renderer runs; any drift in key
+        // order, padding, AAD, or the cipher breaks it.
+        let iv: [u8; IV_BYTES] = [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23];
+        let sealed = encrypt_device_info(
+            "Vector laptop",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            "MDEyMzQ1Njc4OTo7PD0-Pw",
+            &iv,
+        )
+        .expect("sealed");
+        assert_eq!(
+            sealed,
+            "{\"version\":1,\"iv\":\"DA0ODxAREhMUFRYX\",\"ciphertext\":\"mK8S+gkTjiBeRSb3q7oKxTtigIvURxn8/sGOj5aArJtcgwVVw+kEEXOSejSB3nf4tnSZ/YuVZtAmlg452Zk/yn4IeunTnv4jkBTSGjNpKLIYCrFHUdYANpYtz8sepCWbtaPe6D02WqRpjSul6Z4k8GEvfDz1fy10ZeDEmmP95C4/5+t9d0CMMRHVF6FP2Vckg48SCJDRzkk5pAyfWP/NU2JkW+DSPD2d7N3TNpjp7NpvebHJeb85z0IhI/vD3+sosLNCrX4UAm76Q07bI0hcR5dOi1EIUexMLPK9xsDqs2kKzVY4MnzJGhFwh93y7Yo08I+PL3ooN5ESvqS5jgOhdb0SXFHa4VYByB0Z06SGYkp2Q8IuOlqNQZ2ks31pz4O+xkrb7g7x1h+ixSlfx1g3XidYt2l9JOWORFP3iVGAWQhG5qOJBkjwK2AFrWm4+vYkANxYmc+lzWTWKnPxHjlokA5QQSipgVUVZWOdh8C0Asq+gicGf0OeYQG87JJ3VJcdtNDwGkVbkypEQEoR9aSy1zqZKhzX/CvTiFkKbj6UsGgOA1XMc+yOn04uJv956N+bxWG43kGtD2H2V90XMpjvZLHA1Cdz0LWmM566VmxtMGZ2KAGWmg0yCiTIoqBabjEO3YGaqzadUxX9FJuSd8vNJAVpdXDr2Lx9ldXf2Zt813b0028ohuXLZhrfDL2AWbSp7Vw=\"}"
+        );
+        // The source throws on an invalid name, key, or
+        // device ID; here each refuses.
+        assert!(encrypt_device_info(
+            "",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            "MDEyMzQ1Njc4OTo7PD0-Pw",
+            &iv
+        )
+        .is_none());
+        assert!(
+            encrypt_device_info("Vector laptop", "not-a-key", "MDEyMzQ1Njc4OTo7PD0-Pw", &iv)
+                .is_none()
+        );
+        assert!(encrypt_device_info(
+            "Vector laptop",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            "nope",
+            &iv
+        )
+        .is_none());
+    }
+
+    #[test]
     fn approver_claims_seals_and_approves() {
         let state = PairingFlowState::default();
         let fake = FlowTransport::default();
@@ -2955,8 +3199,9 @@ mod tests {
         let claim_sent: serde_json::Value =
             serde_json::from_str(sent[0].3.as_deref().expect("claim body")).expect("json");
         assert_eq!(claim_sent["recipient_device_name"], "Vector laptop");
-        // The device-info envelope is shape-valid (the
-        // documented placeholder until AES-GCM lands).
+        // The device-info envelope is the real AES-256-GCM
+        // seal (530 bytes: padded plaintext plus tag); the
+        // fixed-IV vector test below pins its exact bytes.
         let device_info: serde_json::Value = serde_json::from_str(
             claim_sent["encrypted_device_info"]
                 .as_str()
@@ -2965,6 +3210,13 @@ mod tests {
         .expect("envelope");
         assert_eq!(device_info["version"], 1);
         assert_eq!(device_info["iv"].as_str().expect("iv").len(), 16);
+        assert_eq!(
+            device_info["ciphertext"]
+                .as_str()
+                .expect("ciphertext")
+                .len(),
+            708
+        );
         assert_eq!(sent[1].0, "PUT");
         let approve_sent: serde_json::Value =
             serde_json::from_str(sent[1].3.as_deref().expect("approve body")).expect("json");

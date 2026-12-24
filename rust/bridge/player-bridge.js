@@ -4494,9 +4494,10 @@ export async function mintPoToken(options = {}) {
 export async function mintFromAttestation(videoId) {
   requirePoVideoId(videoId)
   if (!poMinter) return null
+  const minter = poMinter
   const discardSeq = poDiscardSeq
   try {
-    const token = await poMinter.mintAsWebsafeString(videoId)
+    const token = await minter.mintAsWebsafeString(videoId)
     // Discarded while minting: the token attests the old route.
     if (discardSeq !== poDiscardSeq) return null
     if (!isPoToken(token)) {
@@ -4506,7 +4507,10 @@ export async function mintFromAttestation(videoId) {
       // Same untrusted-attestation rule as a full mint: drop the
       // minter and answer null, so the caller runs BotGuard again
       // instead of reusing a session YouTube only half-serves.
-      discardAttestation()
+      // Only this mint's own minter is dropped: a fresh mintPoToken
+      // may have replaced it while this mint was in flight, and
+      // that newer attestation is not this token's to discard.
+      if (poMinter === minter) discardAttestation()
       return null
     }
     return token

@@ -2903,6 +2903,75 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
   }
 })
 
+// A mint-from-attestation still in flight when a fresh mintPoToken
+// replaces the minter (no discard between) must not drop the new
+// attestation when its own long, untrusted token finally lands:
+// only the minter it minted from is its to discard, the same
+// guard mintPoTokenInner already applies to itself.
+test('po-token: stale mint-from-attestation cannot discard the new minter', async () => {
+  const bgutilsUrls = mockBgutilsUrls({
+    botguard: `
+      export const BotGuardClient = {
+        async create() {
+          return { async snapshot({ webPoSignalOutput }) {
+            webPoSignalOutput.push('signal')
+            return 'botguard-response'
+          } }
+        }
+      }`,
+    utils: `
+      export const GOOG_API_KEY = 'mock-key'
+      export const buildURL = () => 'https://example.invalid/GenerateIT'`,
+    webpo: `
+      export const WebPoMinter = {
+        async create() {
+          const id = ++globalThis.__poMinterSeq
+          return { mintAsWebsafeString: async videoId => {
+            if (id === 1 && globalThis.__poHoldMint) {
+              await globalThis.__poHoldMint
+              return 'x'.repeat(121)
+            }
+            return \`token-\${id}-for-\${videoId}\`
+          } }
+        }
+      }`
+  })
+  const base = {
+    bgutilsUrls, videoId: 'vid1',
+    context: { client: { clientVersion: 'mock' } }, ytConfig: {},
+    initialAttestationData: { R: { bgChallenge: {
+      program: 'p', globalName: 'MockBgVm',
+      interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
+        'https://example.invalid/interpreter.js' }
+    } } }
+  }
+  const realFetch = globalThis.fetch
+  globalThis.window = {}
+  globalThis.__poMinterSeq = 0
+  try {
+    globalThis.fetch = async url => url.includes('interpreter')
+      ? { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
+      : { ok: true, status: 200, json: async () => ['integrity-token', 3700, 100] }
+    assert.equal(await mintPoToken(base), 'token-1-for-vid1')
+    let release
+    globalThis.__poHoldMint = new Promise(resolve => { release = resolve })
+    const stale = mintFromAttestation('vid1')
+    // A fresh BotGuard run replaces the minter while the stale
+    // mint is still waiting on the old one.
+    assert.equal(await mintPoToken(base), 'token-2-for-vid1')
+    release()
+    assert.equal(await stale, null)
+    // The new attestation survives the stale long token.
+    assert.equal(await mintFromAttestation('vid2'), 'token-2-for-vid2')
+  } finally {
+    globalThis.fetch = realFetch
+    delete globalThis.window
+    delete globalThis.__poMinterSeq
+    delete globalThis.__poHoldMint
+    discardAttestation()
+  }
+})
+
 // Mint hardening: a bogus GenerateIT lifetime is capped (an
 // uncapped one would overflow setTimeout's 32-bit delay in the
 // re-mint timer and reset it to 1ms), an oversized interpreter

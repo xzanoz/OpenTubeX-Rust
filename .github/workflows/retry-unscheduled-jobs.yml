@@ -26,6 +26,7 @@ jobs:
 
     steps:
     - name: Rerun failed jobs
+      timeout-minutes: 10
       env:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}

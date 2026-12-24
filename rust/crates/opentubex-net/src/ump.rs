@@ -266,7 +266,11 @@ impl UmpHostRequest {
             sequence_number: if self.is_init || self.is_live_head {
                 None
             } else {
-                self.sequence_number
+                // Hand-built requests get the bridge parse's
+                // bound: a negative sequence matches no header
+                // (the parser rejects those), so it would burn
+                // every attempt on a segment that cannot arrive.
+                self.sequence_number.filter(|sequence| *sequence >= 0)
             },
         }
     }
@@ -1178,6 +1182,28 @@ mod tests {
         haystack
             .windows(needle.len())
             .any(|window| window == needle)
+    }
+
+    #[test]
+    fn empty_complete_segment_stops_after_one_attempt() {
+        // A header and MEDIA_END around zero media bytes is a
+        // terminal answer: one POST, not a handshake loop to the
+        // attempt cap re-sending the token.
+        let transport =
+            QueueTransport::new(vec![segment_ump(248, 1_700_000_000_000, 1, false, b"")]);
+        let error = host().handle(&transport, &bridge_request()).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Protocol(message) if message.contains("empty")
+        ));
+        assert_eq!(transport.seen.borrow().len(), 1);
+
+        // A hand-built negative sequence names no segment; it is
+        // dropped like the bridge parse drops it, not matched
+        // against nothing for every attempt.
+        let mut request = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
+        request.sequence_number = Some(-1);
+        assert_eq!(request.wanted().sequence_number, None);
     }
 
     #[test]

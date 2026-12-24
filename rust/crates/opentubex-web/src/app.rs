@@ -1693,13 +1693,15 @@ fn pairing_reply_str<'a>(reply: &'a Value, key: &str) -> Result<&'a str, String>
 /// the created code, or the approval this device just
 /// gave. `approving` marks an approving `Use`
 /// (`invite: false`), the only request an `approved` reply
-/// may answer. The screen's reply parser validates both
+/// may answer, and the only request a `created` reply may
+/// not answer: an approver seals a transfer, it never mints
+/// a code to show. The screen's reply parser validates both
 /// shapes; a paired or waiting reply here carries no
 /// transfer to save, so it is an error, never a faked
 /// pairing.
 fn pairing_action_state(reply: &Value, approving: bool) -> Result<PairingState, String> {
     match pairing_state_from_reply(reply) {
-        Ok(state @ PairingState::Created { .. }) => Ok(state),
+        Ok(state @ PairingState::Created { .. }) if !approving => Ok(state),
         Ok(state @ PairingState::Approved { .. }) if approving => Ok(state),
         Ok(_) => Err("The shell returned an unexpected pairing reply.".to_owned()),
         Err(message) => Err(message),
@@ -1718,59 +1720,112 @@ enum PairingStatus {
     },
 }
 
-fn pairing_status_outcome(reply: &Value) -> Result<PairingStatus, String> {
+/// One transfer field in the shape the core validators
+/// accept (mirrored caps/charsets; the web crate does not
+/// depend on core): bounded, no whitespace or controls, and
+/// only `allowed` bytes. The error names no value.
+fn pairing_transfer_field(
+    reply: &Value,
+    key: &str,
+    max: usize,
+    allowed: impl Fn(u8) -> bool,
+) -> Result<String, String> {
+    let value = pairing_reply_str(reply, key)?;
+    if value.len() > max || !value.bytes().all(allowed) {
+        return Err("The shell returned an unexpected pairing reply.".to_owned());
+    }
+    Ok(value.to_owned())
+}
+
+/// What one `pairing_status` reply means for the invite
+/// this device used, whose `expected_origin` came from the
+/// code the user entered: a waiting or paired reply for any
+/// other origin is not this flow's outcome and saves
+/// nothing. Paired fields are validated before they reach
+/// the settings store, so a malformed reply cannot park an
+/// unbounded or control-bearing token, key, or device name
+/// there.
+fn pairing_status_outcome(reply: &Value, expected_origin: &str) -> Result<PairingStatus, String> {
+    let unexpected = || "The shell returned an unexpected pairing reply.".to_owned();
+    if pairing_reply_str(reply, "origin")? != expected_origin {
+        return Err(unexpected());
+    }
     match reply.get("state").and_then(Value::as_str) {
         Some("waiting") => Ok(PairingStatus::Waiting),
         Some("paired") => {
-            let origin = pairing_reply_str(reply, "origin")?;
-            let transfer = reply
-                .get("transfer")
-                .ok_or_else(|| "The shell returned an unexpected pairing reply.".to_owned())?;
+            let transfer = reply.get("transfer").ok_or_else(unexpected)?;
             // The verification code proves the transfer is the
-            // one this device asked for; it is checked for
-            // presence and never stored or logged.
-            pairing_reply_str(transfer, "verificationCode")?;
+            // one this device asked for; it must be the
+            // six-digit shape and is never stored or logged.
+            let code = pairing_reply_str(transfer, "verificationCode")?;
+            if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(unexpected());
+            }
+            let username = pairing_reply_str(transfer, "username")?;
+            if username.len() > 512
+                || username.trim() != username
+                || username.chars().any(char::is_control)
+            {
+                return Err(unexpected());
+            }
+            // A device may honestly have no name yet; the
+            // field must still be a bounded, control-free
+            // string (core caps names at 240 bytes).
+            let device_name = reply
+                .get("recipientDeviceName")
+                .and_then(Value::as_str)
+                .filter(|name| name.len() <= 240 && !name.chars().any(char::is_control))
+                .ok_or_else(unexpected)?;
             Ok(PairingStatus::Paired {
-                origin: origin.to_owned(),
+                origin: expected_origin.to_owned(),
                 settings: vec![
-                    ("syncServerUrl", origin.to_owned()),
-                    (
-                        "syncServerUsername",
-                        pairing_reply_str(transfer, "username")?.to_owned(),
-                    ),
+                    ("syncServerUrl", expected_origin.to_owned()),
+                    ("syncServerUsername", username.to_owned()),
                     (
                         "syncServerToken",
-                        pairing_reply_str(transfer, "token")?.to_owned(),
+                        pairing_transfer_field(transfer, "token", 4096, |byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')
+                        })?,
                     ),
                     (
                         "syncServerPrivacyKey",
-                        pairing_reply_str(transfer, "key")?.to_owned(),
+                        pairing_transfer_field(transfer, "key", 64, |byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+                        })?,
                     ),
                     (
                         "syncServerPrivacySalt",
-                        pairing_reply_str(transfer, "salt")?.to_owned(),
+                        pairing_transfer_field(transfer, "salt", 64, |byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+                        })?,
                     ),
                     (
                         "syncServerDeviceId",
-                        pairing_reply_str(reply, "recipientDeviceId")?.to_owned(),
+                        pairing_transfer_field(reply, "recipientDeviceId", 128, |byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+                        })?,
                     ),
-                    (
-                        "syncServerDeviceName",
-                        // A device may honestly have no name yet;
-                        // the field must still be a string.
-                        reply
-                            .get("recipientDeviceName")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| {
-                                "The shell returned an unexpected pairing reply.".to_owned()
-                            })?
-                            .to_owned(),
-                    ),
+                    ("syncServerDeviceName", device_name.to_owned()),
                 ],
             })
         }
-        _ => Err("The shell returned an unexpected pairing reply.".to_owned()),
+        _ => Err(unexpected()),
     }
+}
+
+/// Consecutive shell errors one poll tolerates before
+/// surfacing the failure: the shell restores its recipient
+/// flow after a failed status check, so a transient network
+/// error is worth a few retries, while a terminal refusal
+/// (request changed, unverifiable transfer) still surfaces
+/// within a few intervals instead of at the poll timeout.
+const PAIRING_POLL_ERROR_RETRIES: u32 = 3;
+
+/// The poll budget after one shell error, or `None` when
+/// the error must surface: retries and attempts both run
+/// down, so error retries never extend the overall wait.
+fn pairing_poll_after_error(attempts_left: u32, retries_left: u32) -> Option<(u32, u32)> {
+    (attempts_left > 1 && retries_left > 0).then(|| (attempts_left - 1, retries_left - 1))
 }
 
 /// Runs one pairing request: pending at once, the shell's
@@ -1790,6 +1845,12 @@ fn start_pairing(
     }
     pairing_state.set(PairingState::pending(&action));
     let poll_after = matches!(&action, PairingAction::Use { invite: true, .. });
+    // The origin the used invite named; poll replies for
+    // any other origin are not this flow's outcome.
+    let poll_origin = match &action {
+        PairingAction::Use { origin, .. } => origin.clone(),
+        PairingAction::Create { .. } => String::new(),
+    };
     // An approving `Use` sends this device's sync account
     // for the shell to seal; every other request sends
     // nulls. Filled at send time, in the shell only, and
@@ -1812,7 +1873,9 @@ fn start_pairing(
                                 data,
                                 pairing_state,
                                 generation,
+                                poll_origin,
                                 PAIRING_POLL_ATTEMPTS,
+                                PAIRING_POLL_ERROR_RETRIES,
                             );
                         }
                     }
@@ -1831,7 +1894,9 @@ fn poll_pairing_status(
     data: RwSignal<AppData>,
     pairing_state: RwSignal<PairingState>,
     generation: u64,
+    expected_origin: String,
     attempts_left: u32,
+    retries_left: u32,
 ) {
     if attempts_left == 0 {
         if pairing_generation_current(generation) {
@@ -1855,12 +1920,17 @@ fn poll_pairing_status(
                         return;
                     }
                     match reply {
-                        Ok(reply) => match pairing_status_outcome(&reply) {
+                        Ok(reply) => match pairing_status_outcome(&reply, &expected_origin) {
+                            // A waiting reply proves the shell
+                            // flow is alive, so the transient
+                            // error budget starts over.
                             Ok(PairingStatus::Waiting) => poll_pairing_status(
                                 data,
                                 pairing_state,
                                 generation,
+                                expected_origin,
                                 attempts_left - 1,
+                                PAIRING_POLL_ERROR_RETRIES,
                             ),
                             Ok(PairingStatus::Paired { origin, settings }) => {
                                 data.update(|data| {
@@ -1872,7 +1942,19 @@ fn poll_pairing_status(
                             }
                             Err(message) => pairing_state.set(PairingState::Error(message)),
                         },
-                        Err(message) => pairing_state.set(PairingState::Error(message)),
+                        Err(message) => {
+                            match pairing_poll_after_error(attempts_left, retries_left) {
+                                Some((attempts_left, retries_left)) => poll_pairing_status(
+                                    data,
+                                    pairing_state,
+                                    generation,
+                                    expected_origin,
+                                    attempts_left,
+                                    retries_left,
+                                ),
+                                None => pairing_state.set(PairingState::Error(message)),
+                            }
+                        }
                     }
                 }),
             );
@@ -13784,14 +13866,18 @@ mod tests {
         // Waiting keeps polling; paired maps the transfer onto
         // the sync settings, verification code excluded.
         assert_eq!(
-            pairing_status_outcome(&json!({
-                "state": "waiting",
-                "origin": "https://sync.example",
-            })),
+            pairing_status_outcome(
+                &json!({
+                    "state": "waiting",
+                    "origin": "https://sync.example",
+                }),
+                "https://sync.example",
+            ),
             Ok(PairingStatus::Waiting)
         );
         assert_eq!(
-            pairing_status_outcome(&json!({
+            pairing_status_outcome(
+                &json!({
                 "state": "paired",
                 "origin": "https://sync.example",
                 "recipientDeviceId": "dev-2",
@@ -13799,19 +13885,21 @@ mod tests {
                 "transfer": {
                     "username": "zan",
                     "token": "tok",
-                    "key": "privacy-key",
-                    "salt": "privacy-salt",
+                    "key": "privacykey",
+                    "salt": "privacysalt",
                     "verificationCode": "123456",
                 },
-            })),
+                }),
+                "https://sync.example",
+            ),
             Ok(PairingStatus::Paired {
                 origin: "https://sync.example".into(),
                 settings: vec![
                     ("syncServerUrl", "https://sync.example".into()),
                     ("syncServerUsername", "zan".into()),
                     ("syncServerToken", "tok".into()),
-                    ("syncServerPrivacyKey", "privacy-key".into()),
-                    ("syncServerPrivacySalt", "privacy-salt".into()),
+                    ("syncServerPrivacyKey", "privacykey".into()),
+                    ("syncServerPrivacySalt", "privacysalt".into()),
                     ("syncServerDeviceId", "dev-2".into()),
                     ("syncServerDeviceName", "phone".into()),
                 ],
@@ -13819,24 +13907,32 @@ mod tests {
         );
         // A paired reply missing a secret is an error, and the
         // error carries none of the values it did carry.
-        let error = pairing_status_outcome(&json!({
+        let error = pairing_status_outcome(
+            &json!({
             "state": "paired",
             "origin": "https://sync.example",
             "recipientDeviceId": "dev-2",
             "recipientDeviceName": "phone",
             "transfer": {
                 "username": "zan",
-                "key": "privacy-key",
-                "salt": "privacy-salt",
+                "key": "privacykey",
+                "salt": "privacysalt",
                 "verificationCode": "123456",
             },
-        }))
+            }),
+            "https://sync.example",
+        )
         .unwrap_err();
-        assert!(!error.contains("privacy-key"));
-        assert!(pairing_status_outcome(&json!({ "state": "mystery" })).is_err());
+        assert!(!error.contains("privacykey"));
+        assert!(pairing_status_outcome(
+            &json!({ "state": "mystery", "origin": "https://sync.example" }),
+            "https://sync.example",
+        )
+        .is_err());
         // An unnamed recipient device still pairs; only the
         // name setting lands empty.
-        let unnamed = pairing_status_outcome(&json!({
+        let unnamed = pairing_status_outcome(
+            &json!({
             "state": "paired",
             "origin": "https://sync.example",
             "recipientDeviceId": "dev-2",
@@ -13844,17 +13940,74 @@ mod tests {
             "transfer": {
                 "username": "zan",
                 "token": "tok",
-                "key": "privacy-key",
-                "salt": "privacy-salt",
+                "key": "privacykey",
+                "salt": "privacysalt",
                 "verificationCode": "123456",
             },
-        }))
+            }),
+            "https://sync.example",
+        )
         .expect("paired");
         assert!(matches!(
             unnamed,
             PairingStatus::Paired { settings, .. }
                 if settings.contains(&("syncServerDeviceName", String::new()))
         ));
+        // A created reply never answers an approving `Use`:
+        // the approver seals, it does not mint a code.
+        assert!(
+            pairing_action_state(&json!({ "state": "created", "code": "abc" }), true,).is_err()
+        );
+        // Poll replies for another origin are not this
+        // invite's outcome, waiting or paired, and save
+        // nothing.
+        for state in ["waiting", "paired"] {
+            assert!(pairing_status_outcome(
+                &json!({ "state": state, "origin": "https://other.example" }),
+                "https://sync.example",
+            )
+            .is_err());
+        }
+        // Malformed transfer fields never reach the settings
+        // store: a non-six-digit verification code, a
+        // whitespace-bearing token, an oversized key, and a
+        // control-bearing device name all error.
+        let paired_with = |transfer: Value, name: &str| {
+            pairing_status_outcome(
+                &json!({
+                    "state": "paired",
+                    "origin": "https://sync.example",
+                    "recipientDeviceId": "dev-2",
+                    "recipientDeviceName": name,
+                    "transfer": transfer,
+                }),
+                "https://sync.example",
+            )
+        };
+        let good = json!({
+            "username": "zan",
+            "token": "tok",
+            "key": "privacykey",
+            "salt": "privacysalt",
+            "verificationCode": "123456",
+        });
+        for (field, value) in [
+            ("verificationCode", json!("12345")),
+            ("verificationCode", json!("12345a")),
+            ("token", json!("tok en")),
+            ("key", json!("k".repeat(65))),
+            ("username", json!(" zan")),
+        ] {
+            let mut transfer = good.clone();
+            transfer[field] = value;
+            assert!(paired_with(transfer, "phone").is_err(), "{field}");
+        }
+        assert!(paired_with(good, "ph\u{7}one").is_err());
+        // Transient shell errors retry within the attempt
+        // budget; exhausted retries or attempts surface.
+        assert_eq!(pairing_poll_after_error(60, 3), Some((59, 2)));
+        assert_eq!(pairing_poll_after_error(60, 0), None);
+        assert_eq!(pairing_poll_after_error(1, 3), None);
     }
 
     #[test]

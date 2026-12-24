@@ -25,20 +25,23 @@ jobs:
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      timeout-minutes: 10
       with:
         path: app
         persist-credentials: false
         sparse-checkout: docs/screenshots
 
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      timeout-minutes: 10
       with:
         repository: OpenTubeX/opentubex.github.io
         path: site
         token: ${{ secrets.PUSH_TOKEN }}
-        persist-credentials: true
+        persist-credentials: false
 
     # The same encoder version reproduces unchanged images byte for byte.
     - name: Install WebP encoder
+      timeout-minutes: 15
       shell: bash
       run: |
         set -euo pipefail
@@ -50,6 +53,7 @@ jobs:
         mv cwebp "$RUNNER_TEMP/cwebp"
 
     - name: Convert screenshots
+      timeout-minutes: 15
       shell: bash
       run: |
         set -euo pipefail
@@ -65,9 +69,11 @@ jobs:
         done
 
     - name: Commit and push
+      timeout-minutes: 15
       working-directory: site
       shell: bash
       env:
+        PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
         SHA: ${{ github.sha }}
       run: |
         set -euo pipefail
@@ -83,4 +89,9 @@ jobs:
             commit -m "chore: refresh the screenshots" \
             -m "From OpenTubeX/OpenTubeX docs/screenshots at ${SHA:0:9}." \
             --signoff
+        # persist-credentials is false, so the token is not in
+        # .git/config while earlier steps run repository code;
+        # add the auth header back only for this push.
+        git config --local http.https://github.com/.extraheader \
+          "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 -w0)"
         git push origin HEAD:master

@@ -1123,3 +1123,97 @@ test('live/fixture labels, wrapper ending shapes, new secret shapes veto', () =>
   assert.deepEqual(
     [hexReport.passed, hexReport.sections.chat.ids], [false, []])
 })
+
+test('phase, http code, failed count, is-flag, fixture kind veto', () => {
+  // Failure claims in shapes beside the success status veto
+  // the section, or the whole pass at the top level.
+  for (const mutate of [
+    (s) => { s.chat.failedCount = 1 },
+    (s) => { s.chat.phase = 'failed' },
+    (s) => { s.chat.health = 'error' },
+    (s) => { s.chat.httpStatus = 500 },
+    (s) => { s.chat.resultCode = '503' },
+    (s) => { s.chat.isPending = true },
+    (s) => { s.kind = 'fixture' },
+    (s) => { s.mode = 'mock' },
+    (s) => { s.chat.kind = 'simulated' }
+  ]) {
+    const snapshot = complete({ live: true })
+    mutate(snapshot)
+    assert.equal(recordTwitchAccountEvidence(snapshot).passed, false)
+  }
+  // The same fields clean, and near-miss names, do not veto.
+  const clean = complete({ live: true })
+  Object.assign(clean.chat, {
+    failedCount: 0, phase: 'complete', health: 'ok',
+    httpStatus: 200, isPending: false, kind: 'track', mode: 'home'
+  })
+  assert.equal(recordTwitchAccountEvidence(clean).passed, true)
+})
+
+test('stream-key shapes scrub; secret slices and spellings scrub', () => {
+  // Credential names a Twitch session actually carries are
+  // secret-shaped, so their value posing as a follow id is
+  // scrubbed; near-miss names are not secrets.
+  for (const key of [
+    'streamKey', 'sshKey', 'decryptionKey', 'recoverySeed',
+    'userPin', 'channelCode', 'tok\u200ben'
+  ]) {
+    const snapshot = complete({ live: true })
+    snapshot[key] = '456'
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual(
+      [report.passed, report.sections.follow.ids], [false, []], key)
+  }
+  for (const key of ['publicKey', 'monkey', 'keyboard', 'spin']) {
+    const snapshot = complete({ live: true })
+    snapshot[key] = '456'
+    assert.equal(recordTwitchAccountEvidence(snapshot).passed, true, key)
+  }
+  // A head, tail, joined, or base64 spelling of a secret
+  // posing as an id is that secret, not an identity.
+  const cases = [
+    ['A'.repeat(40) + 'B'.repeat(60), 'A'.repeat(40)],
+    ['A'.repeat(60) + 'tailsecret123456', 'tailsecret123456'],
+    ['abcd efgh ijkl', 'abcdefghijkl'],
+    ['hello-secret', Buffer.from('hello-secret').toString('base64url')]
+  ]
+  for (const [secret, id] of cases) {
+    const snapshot = complete({ live: true, accessToken: secret })
+    snapshot.follow.follows = [{ id }]
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual(
+      [report.passed, report.sections.follow.ids], [false, []], id)
+    assert.ok(!JSON.stringify(report).includes(id))
+  }
+})
+
+test('wrapper log present but empty or clickless vetoes the pass', () => {
+  const wrap = (extra) => ({
+    passed: false, verdict: 'manual-pending', errors: [],
+    ...extra, recorderSnapshot: complete({ live: true })
+  })
+  const events = [{ signedIn: true, followPressed: true, chatError: null }]
+  const clicks = [
+    { kind: 'chat-send', disabled: false },
+    { kind: 'redeem', disabled: false },
+    { kind: 'follow', disabled: false }
+  ]
+  // The console skeleton only claims its statuses from
+  // bracketed enabled clicks in a recorded session, so a
+  // present-but-empty log, or clicks missing an enabled
+  // chat-send, redeem, or follow, cannot back a pass.
+  for (const extra of [
+    { events: [], clicks },
+    { events, clicks: [] },
+    { events, clicks: clicks.slice(0, 2) },
+    { events, clicks: [...clicks.slice(0, 2),
+      { kind: 'follow', disabled: true }] },
+    { events, clicks: 'follow' }
+  ]) {
+    assert.equal(recordTwitchAccountEvidence(wrap(extra)).passed,
+      false, JSON.stringify(extra))
+  }
+  assert.equal(
+    recordTwitchAccountEvidence(wrap({ events, clicks })).passed, true)
+})

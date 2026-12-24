@@ -48,7 +48,10 @@
 //   reported error vetoes its section even beside identified
 //   items, as does a contradictory ok/success false, failed
 //   true, or failure status anywhere inside the section (any
-//   key casing), a second alias for the same section in any
+//   key casing), a phase/health failure, an HTTP-style status
+//   code of 400 or more, a nonzero failed count, an is-prefixed
+//   failure flag, a fixture/mock kind or mode label, a second
+//   alias for the same section in any
 //   shape, a malformed (non-list) item list, conflicting ids
 //   for one item or the signed-in user, or a follow whose only
 //   target is the signed-in user themself, by id or by login.
@@ -65,14 +68,21 @@
 //   statuses, counts); raw error text and unknown fields are
 //   dropped, secret-shaped fields are only counted, and a
 //   whitelisted id or login that equals a secret value elsewhere
-//   in the snapshot is scrubbed rather than echoed.
+//   in the snapshot is scrubbed rather than echoed, as is one
+//   that is a substring, a separator-free joining, or a
+//   base64 spelling of that secret. A wrapper whose event or
+//   click log is present but empty, or whose clicks show no
+//   enabled chat-send, redeem, and follow, vetoes the pass:
+//   the console skeleton only claims those statuses from
+//   bracketed enabled clicks, so the log beside a passing
+//   skeleton must show them.
 // Exit code: 0 passed, 1 recorded but not passed, 2 bad input.
 
 import { createReadStream } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 const SECRET_KEY =
-  /token|secret|passkey|keystore|hmac|password|passwd|passphrase|passcode|pincode|authorization|cookie|device[-_]?code|user[-_]?code|verification[-_]?code|auth[-_]?code|api[-_]?key|client[-_]?id|credential|session|bearer|private[-_]?key|one[-_]?time[-_]?code|oauth|jwt|otp|totp|mfa|2fa|two[-_]?factor|csrf|xsrf|signature|signing|encryption[-_]?key|master[-_]?key|access[-_]?key|verifier|nonce|assertion|attestation|digest|proof|entropy|magic[-_]?link|signed[-_]?url|presigned|(?:reset|invite)[-_]?link|(?:confirmation|activation|login|security|recovery|backup|authentication)[-_]?code|(?:recovery|backup)[-_]?phrase|(^|[-_])(?:auth|pass|pwd|pin|salt)($|[-_])/i
+  /token|secret|passkey|keystore|hmac|password|passwd|pass[-_]?word|passphrase|passcode|pincode|authorization|cookie|device[-_]?code|user[-_]?code|verification[-_]?code|auth[-_]?code|api[-_]?key|client[-_]?id|credential|session|bearer|private[-_]?key|one[-_]?time[-_]?code|oauth|jwt|otp|totp|mfa|2fa|two[-_]?factor|csrf|xsrf|signature|signing|encryption[-_]?key|master[-_]?key|access[-_]?key|verifier|nonce|assertion|attestation|digest|proof|entropy|magic[-_]?link|signed[-_]?url|presigned|(?:reset|invite)[-_]?link|(?:confirmation|activation|login|security|recovery|backup|authentication)[-_]?code|(?:recovery|backup)[-_]?phrase|(?:stream|ssh|decryption|auth|login|recovery|backup|channel|device|user)[-_]?key|(?:channel|stream|redeem|gift|promo|invite|join|access)[-_]?code|(?:recovery|backup|master)[-_]?seed|webhook|dsn|(^|[-_])(?:auth|pass|pwd|pin|salt)($|[-_])/i
 // The short names a device-code snapshot actually uses (code,
 // passcode, pinCode, authValue, key, mfa, seed) at a word edge
 // or camel boundary, without matching author, monkey,
@@ -80,12 +90,30 @@ const SECRET_KEY =
 // camel boundary is the capital letter itself.
 const SECRET_KEY_SHORT =
   /(^|[-_])(?:[Aa]uth|[Pp]ass|[Pp]wd|[Pp]in|[Ss]alt|[Cc]ode|[Kk]ey|[Mm]fa|[Ss]eed|[Mm]nemonic|[Pp]rivate|[Ee]ncryption)($|[-_]|(?=[A-Z]))|(^|[-_])(?:AUTH|PASS|PWD|PIN|SALT|CODE|KEY|MFA|SEED)($|[-_])/
-const isSecretKey = (key) =>
-  SECRET_KEY.test(key) || SECRET_KEY_SHORT.test(key)
+// A camel or separated *Key, *Pin, *Salt, or *Seed tail is
+// that credential (streamKey, userPin, recoverySeed), without
+// matching monkey, keyboard, spin, or seedling; a public key
+// is the one *Key that is not a secret. Zero-width and
+// fullwidth spellings normalize to the name they pose as.
+const SECRET_KEY_TAIL =
+  /(?:[a-z]Key|[-_][Kk]ey|[-_]KEY|[a-z]Pin|[-_][Pp]in|[-_]PIN|[a-z]Salt|[-_][Ss]alt|[-_]SALT|[a-z]Seed|[-_][Ss]eed|[-_]SEED)$/
+const isSecretKey = (key) => {
+  const name = key.normalize('NFKC')
+    .replace(/[\u00ad\u200b-\u200d\u2060\ufeff]/g, '')
+  if (/^public[-_]?key$/i.test(name)) return false
+  return SECRET_KEY.test(name) || SECRET_KEY_SHORT.test(name) ||
+    SECRET_KEY_TAIL.test(name)
+}
 // The scan stores case-folded secret values; an id or login
 // matches in any case it is written in.
-const secretMatch = (values, value) =>
-  values.has(value) || values.has(value.toLowerCase())
+const secretMatch = (secrets, value) =>
+  secrets.values.has(value) ||
+  secrets.values.has(value.toLowerCase()) ||
+  // A head, tail, or middle slice of a secret, long enough
+  // to be that secret and not a coincidence, is still it.
+  (value.length >= 8 &&
+    secrets.longs.some((secret) =>
+      secret.includes(value.toLowerCase())))
 const ID_PATTERN = /^[\w-]{1,64}$/
 const LOGIN_PATTERN = /^[A-Za-z0-9_]{1,25}$/
 const MAX_ITEMS = 1000
@@ -121,6 +149,7 @@ function scanSecrets (value) {
   const seenTainted = new WeakSet()
   const stack = [[value, false]]
   const values = new Set()
+  const longs = []
   let count = 0
   let budget = 100_000
   let complete = true
@@ -159,6 +188,30 @@ function scanSecrets (value) {
         .split(/[^A-Za-z0-9]+/)) {
         if (word.length >= 4 && word.length <= 64) {
           values.add(word.toLowerCase())
+        }
+      }
+      // The words joined without their separators pose as
+      // one id just as the spaced phrase poses as a login.
+      const joined = trimmed.replace(/[^A-Za-z0-9]/g, '')
+      if (joined.length >= 4) {
+        values.add(joined.slice(0, 64).toLowerCase())
+      }
+      if (trimmed.length >= 8) {
+        longs.push(trimmed.slice(0, 10_000).toLowerCase())
+      }
+      // Base64 is an id-shaped spelling too, in either
+      // direction, padding or not.
+      if (trimmed.length <= 48) {
+        const encoded = Buffer.from(trimmed).toString('base64')
+        values.add(encoded)
+        values.add(encoded.replace(/=+$/, ''))
+        values.add(Buffer.from(trimmed).toString('base64url'))
+      }
+      if (/^[A-Za-z0-9_-]{8,64}={0,2}$/.test(trimmed)) {
+        const decoded = Buffer.from(trimmed, 'base64url')
+          .toString('utf8')
+        if (/^[\x21-\x7e]+$/.test(decoded)) {
+          values.add(decoded.toLowerCase())
         }
       }
       // Hex is an id-shaped spelling of the same secret, in
@@ -205,7 +258,7 @@ function scanSecrets (value) {
       }
     }
   }
-  return { count, values, complete }
+  return { count, values, longs, complete }
 }
 
 // A contradictory failure field anywhere inside a section --
@@ -295,6 +348,9 @@ function deepError (section) {
       // choice, not evidence: Error, FAILED, and error_code
       // veto exactly like their lowercase forms.
       const name = key.toLowerCase().replace(/[-_]/g, '')
+      // isPending, hasFailed, wasDenied name the same claim
+      // as their bare forms.
+      const bare = name.replace(/^(?:is|has|was)(?=[a-z])/, '')
       const present = Array.isArray(entry)
         ? entry.length > 0
         : Boolean(entry)
@@ -311,25 +367,44 @@ function deepError (section) {
           (name === 'errorcode' && present &&
             !['0', 'ok', 'success', 'none'].includes(
               String(entry).toLowerCase())) ||
-          (CLAIM_FIELDS.has(name) &&
+          (CLAIM_FIELDS.has(bare) &&
             (entry === false || entry === 0 ||
               (typeof entry === 'string' &&
                 ['false', 'no', 'off', '0'].includes(
                   entry.trim().toLowerCase())))) ||
-          (FAILURE_FIELDS.has(name) &&
+          (FAILURE_FIELDS.has(bare) &&
             (entry === true || entry === 1 ||
               (typeof entry === 'string' &&
                 ['true', 'yes', 'on', '1'].includes(
                   entry.trim().toLowerCase())))) ||
-          (['failed', 'hasfailed', 'isfailed', 'wasfailed',
-            'failedat'].includes(name) && present &&
+          (['failed', 'failedat'].includes(bare) && present &&
             !(typeof entry === 'string' &&
               ['false', 'no', 'off', '0'].includes(
                 entry.trim().toLowerCase()))) ||
           ((name === 'status' || name === 'state' ||
               name === 'result' || name === 'outcome' ||
-              name === 'verdict') &&
+              name === 'verdict' || name === 'phase' ||
+              name === 'health' || name === 'stage') &&
             isFailureStatus(entry)) ||
+          // An HTTP-style code beside a success status is the
+          // failure it names, as a number or its spelling.
+          ((name === 'httpstatus' || name === 'statuscode' ||
+              name === 'resultcode' || name === 'responsecode' ||
+              name === 'status' || name === 'state') &&
+            Number(entry) >= 400) ||
+          ((name === 'failedcount' || name === 'deniedcount' ||
+              name === 'rejectedcount' || name === 'cancelledcount' ||
+              name === 'canceledcount') &&
+            Number(entry) > 0) ||
+          // A kind or mode labelling the evidence fixture,
+          // mock, simulated, a replay, or a dry run
+          // contradicts the live claim beside it; other
+          // kinds and modes (track, home) name no claim.
+          ((name === 'kind' || name === 'mode') &&
+            typeof entry === 'string' &&
+            ['fixture', 'mock', 'simulated', 'replay', 'dryrun',
+              'dry-run', 'manual-pending', 'fetch',
+              'live-incomplete'].includes(entry.toLowerCase())) ||
           // A section (or the snapshot) labelling its own
           // evidence anything but live contradicts a live pass.
           ((name === 'evidencetier' || name === 'tier') &&
@@ -703,16 +778,17 @@ export function recordTwitchAccountEvidence (snapshot) {
   if (hasWrapper && !ambiguousWrapper) {
     const wrapper = scanSecrets(snapshot)
     for (const value of wrapper.values) secrets.values.add(value)
+    secrets.longs.push(...wrapper.longs)
     secrets.complete = secrets.complete && wrapper.complete
   }
   for (const section of Object.values(sections)) {
-    const kept = section.ids.filter((id) => !secretMatch(secrets.values, id))
+    const kept = section.ids.filter((id) => !secretMatch(secrets, id))
     if (kept.length !== section.ids.length) {
       section.ids = kept
       section.items = kept.length
       if (section.entries) {
         section.entries = section.entries.filter(
-          (entry) => !secretMatch(secrets.values, entry.id))
+          (entry) => !secretMatch(secrets, entry.id))
       }
       if (section.ok && kept.length === 0) {
         section.ok = false
@@ -724,10 +800,10 @@ export function recordTwitchAccountEvidence (snapshot) {
       // intact for the follow-self check and are never reported.
       section.logins = (section.entries ?? [])
         .flatMap((entry) => entry.logins)
-        .filter((login) => !secretMatch(secrets.values, login))
+        .filter((login) => !secretMatch(secrets, login))
     }
   }
-  if (sections.signIn.login && secretMatch(secrets.values, sections.signIn.login)) {
+  if (sections.signIn.login && secretMatch(secrets, sections.signIn.login)) {
     sections.signIn.login = null
   }
   // An incomplete scan cannot clear any identity it carries: an
@@ -853,6 +929,7 @@ export function recordTwitchAccountEvidence (snapshot) {
   // passed/verdict exemption is the top level's alone.
   const wrapperEntryVeto = (key, value, top) => {
     const name = key.toLowerCase().replace(/[-_]/g, '')
+    const bare = name.replace(/^(?:is|has|was)(?=[a-z])/, '')
     const present = Array.isArray(value)
       ? value.length > 0 : Boolean(value)
     return ((name.startsWith('err') ||
@@ -870,12 +947,24 @@ export function recordTwitchAccountEvidence (snapshot) {
         value.toLowerCase() !== (top ? 'manual-pending' : 'passed')) ||
       ((name === 'result' || name === 'outcome') &&
         isFailureStatus(value)) ||
-      (FAILURE_FIELDS.has(name) &&
+      (FAILURE_FIELDS.has(bare) &&
         (value === true || value === 1 ||
           (typeof value === 'string' &&
             ['true', 'yes', 'on', '1'].includes(
               value.trim().toLowerCase())))) ||
-      ((CLAIM_FIELDS.has(name) || name === 'live' ||
+      ((name === 'phase' || name === 'health' ||
+          name === 'stage') && isFailureStatus(value)) ||
+      ((name === 'httpstatus' || name === 'statuscode' ||
+          name === 'resultcode' || name === 'responsecode') &&
+        Number(value) >= 400) ||
+      ((name === 'failedcount' || name === 'deniedcount' ||
+          name === 'rejectedcount') && Number(value) > 0) ||
+      ((name === 'kind' || name === 'mode') &&
+        typeof value === 'string' &&
+        ['fixture', 'mock', 'simulated', 'replay', 'dryrun',
+          'dry-run', 'manual-pending', 'fetch',
+          'live-incomplete'].includes(value.toLowerCase())) ||
+      ((CLAIM_FIELDS.has(bare) || name === 'live' ||
           name === 'islive') &&
         !(top && (name === 'passed' || name === 'verdict')) &&
         (value === false || value === 0 ||
@@ -923,6 +1012,27 @@ export function recordTwitchAccountEvidence (snapshot) {
     // the same way they do everywhere else in this file.
     if (snapshot.events != null && !Array.isArray(snapshot.events)) {
       return true
+    }
+    // A present but empty log is a session that recorded
+    // nothing: the skeleton beside it could not have claimed
+    // its statuses from that session. An absent log is the
+    // skeleton alone, judged on its own claims.
+    if (Array.isArray(snapshot.events) &&
+        snapshot.events.filter(isObject).length === 0) {
+      return true
+    }
+    if (snapshot.clicks != null) {
+      if (!Array.isArray(snapshot.clicks)) return true
+      const clickedKind = (kind) => snapshot.clicks.some((click) =>
+        isObject(click) && click.kind === kind &&
+        !(click.disabled === true || click.disabled === 1 ||
+          (typeof click.disabled === 'string' &&
+            ['true', 'yes', 'on', '1'].includes(
+              click.disabled.trim().toLowerCase()))))
+      if (!clickedKind('chat-send') || !clickedKind('redeem') ||
+          !clickedKind('follow')) {
+        return true
+      }
     }
     const events = Array.isArray(snapshot.events)
       ? snapshot.events.filter(isObject)

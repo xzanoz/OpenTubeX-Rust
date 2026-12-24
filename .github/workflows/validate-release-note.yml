@@ -40,10 +40,12 @@ jobs:
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      timeout-minutes: 10
       with:
         persist-credentials: false
 
     - name: Validate release note
+      timeout-minutes: 10
       env:
         GH_TOKEN: ${{ github.token }}
       run: node _scripts/release/releaseNotes.mjs validate-event "$GITHUB_EVENT_PATH"

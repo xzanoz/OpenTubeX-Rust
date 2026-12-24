@@ -323,6 +323,18 @@ pub fn is_denied_custom_argument(argument: &str) -> bool {
 pub const LOCAL_PLAYLIST_INDEX_METADATA: &str =
     "original_url:[?&]index=(?P<opentubex_playlist_index>[0-9]+)(?:&|$)";
 
+/// A Python pattern for `--replace-in-metadata` matching field
+/// values yt-dlp may turn into `.` or `..`, verbatim from
+/// `DOT_FIELD_PATTERN` in the source. yt-dlp keeps such a value
+/// as a directory name, which then leaves the download folder.
+/// Sanitizing can drop control characters and, with
+/// `--restrict-filenames`, non-ASCII ones, but never ASCII
+/// letters or digits; titles are cut to 200 bytes, which keeps
+/// at least their first 50 characters, so only a letter or
+/// digit among those counts. The character class holds `.` and
+/// the dot-like characters restricted names normalize to dots.
+pub const DOT_FIELD_PATTERN: &str = r"^(?![\s\S]{0,49}[A-Za-z0-9])(?=[\s\S]*[.\u2024\u2025\u2026\ufe19\ufe30\ufe52\uff0e])[\s\S]*\Z";
+
 /// The destination folder for a local playlist: its title with the
 /// characters yt-dlp or the filesystem would reinterpret replaced,
 /// as in the source.
@@ -567,6 +579,23 @@ pub fn build_download_args(
          %(progress._speed_str)s\t%(progress._eta_str)s\t%(info.vcodec|)s\t%(info.acodec|)s"
             .to_string(),
     );
+    if remote_playlist {
+        // The playlist title names the destination folder, and
+        // yt-dlp keeps a dot-only title (`..`, or dot-like
+        // characters restricted names normalize to dots) as that
+        // directory name, which would write the entries outside
+        // the download folder. The source appends this at spawn,
+        // after the custom arguments, so `--no-restrict-filenames`
+        // also overrides a custom `--restrict-filenames`:
+        // restricted names apply Unicode normalization, which can
+        // join an ASCII letter with a following mark into a
+        // character that sanitizing removes.
+        args.push("--replace-in-metadata".to_string());
+        args.push("playlist_title".to_string());
+        args.push(DOT_FIELD_PATTERN.to_string());
+        args.push("_".to_string());
+        args.push("--no-restrict-filenames".to_string());
+    }
     args.extend(urls);
     Ok(args)
 }
@@ -4557,6 +4586,37 @@ mod tests {
             args.last().unwrap(),
             "https://www.youtube.com/playlist?list=PLabcdefghij1234567890"
         );
+        // A dot-only playlist title would name the parent folder,
+        // so the source's dot-field guard rides along, after any
+        // custom `--restrict-filenames` it must override.
+        let guard = [
+            "--replace-in-metadata",
+            "playlist_title",
+            DOT_FIELD_PATTERN,
+            "_",
+            "--no-restrict-filenames",
+        ];
+        assert!(args
+            .windows(guard.len())
+            .any(|window| window == guard.as_slice()));
+        let restricted = DownloadRequest {
+            custom_args: vec!["--restrict-filenames".to_string()],
+            ..playlist_request()
+        };
+        let restricted_args = build_download_args(&restricted, Path::new("/dl"), "t").unwrap();
+        let custom_at = restricted_args
+            .iter()
+            .position(|arg| arg == "--restrict-filenames")
+            .unwrap();
+        let guard_at = restricted_args
+            .iter()
+            .position(|arg| arg == "--replace-in-metadata")
+            .unwrap();
+        assert!(guard_at > custom_at);
+        // Only the remote playlist template puts a field in a
+        // directory component; a single video needs no guard.
+        let single = build_download_args(&video_request(), Path::new("/dl"), "t").unwrap();
+        assert!(!single.iter().any(|arg| arg == "--replace-in-metadata"));
         assert_eq!(playlist_part_limit(&request, &args), 12);
         let parts = split_download_args(&request, &args, 4);
         assert_eq!(parts.len(), 4);
@@ -4567,6 +4627,7 @@ mod tests {
                 .unwrap();
             assert_eq!(part[items + 1], format!("{}::4", index + 1));
             assert_eq!(part.last().unwrap(), args.last().unwrap());
+            assert!(part.iter().any(|arg| arg == "--replace-in-metadata"));
         }
         // Order options and concatenation keep one process.
         for custom in [

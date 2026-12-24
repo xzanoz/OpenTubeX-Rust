@@ -14,8 +14,7 @@ on:
   schedule:
     - cron: '17 3 * * *'
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: gitlab-repository-mirror
@@ -26,6 +25,8 @@ jobs:
     if: github.repository == 'OpenTubeX/OpenTubeX'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
 
     env:
       SOURCE_URL: https://github.com/OpenTubeX/OpenTubeX.git
@@ -33,6 +34,7 @@ jobs:
 
     steps:
       - name: Validate mirror credentials
+        timeout-minutes: 15
         env:
           GITLAB_MIRROR_TOKEN: ${{ secrets.GITLAB_MIRROR_TOKEN }}
         run: |
@@ -44,6 +46,7 @@ jobs:
           fi
 
       - name: Mirror and verify branches and tags
+        timeout-minutes: 15
         env:
           GITLAB_MIRROR_TOKEN: ${{ secrets.GITLAB_MIRROR_TOKEN }}
         run: |

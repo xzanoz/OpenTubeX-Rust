@@ -1319,6 +1319,38 @@ pub fn post_segment(
     // Validate before `url()` clones the query into pairs, and
     // budget the body before `encode()` copies it.
     validate_sabr_url(&request.server_abr_url)?;
+    // The UMP host filters these on its way in; a hand-built
+    // request must not wrap them onto the wire either (a negative
+    // player time encodes as a near-2^64 varint, itag 0 names no
+    // format, a NaN rate sends its bit pattern).
+    let bad_format = |format: &FormatId| format.itag <= 0;
+    if bad_format(&request.audio_format)
+        || request.video_format.as_ref().is_some_and(bad_format)
+        || request.caption_format.as_ref().is_some_and(bad_format)
+        || request.initialization_format_ids.iter().any(bad_format)
+        || request
+            .buffered_ranges
+            .iter()
+            .any(|range| bad_format(&range.format_id))
+        || !(0..=MAX_SAFE_INTEGER).contains(&request.player_time_ms)
+        || request
+            .playback_rate
+            .is_some_and(|rate| !rate.is_finite() || rate <= 0.0)
+        || request.sticky_resolution.is_some_and(|value| value < 0)
+        || request.viewport_width.is_some_and(|value| value < 0)
+        || request.viewport_height.is_some_and(|value| value < 0)
+        || request.enabled_track_types_bitfield < 0
+        || request.buffered_ranges.iter().any(|range| {
+            range.start_time_ms < 0
+                || range.duration_ms < 0
+                || range.start_segment_index < 0
+                || range.end_segment_index < 0
+        })
+    {
+        return Err(Error::Protocol(
+            "SABR segment request fields are out of range".into(),
+        ));
+    }
     let url = request.url();
     validate_sabr_url(&url)?;
     request.check_request_budget()?;
@@ -1763,6 +1795,14 @@ fn parse_ump_response_inner(
                 if media_len > 0 {
                     parsed.segment_error = Some(Error::IncompleteSegment);
                 }
+            } else if media_len == 0 {
+                // A MEDIA_END closing a segment that carried no
+                // bytes (declared length zero, or media that
+                // arrived before its header and was dropped) is
+                // a terminal answer, not a handshake: without
+                // this the UMP host re-POSTed the identical
+                // request until its attempts ran out.
+                parsed.segment_error = Some(Error::Protocol("segment is empty".into()));
             } else if let Some(expected) = selected.segment_length_bytes {
                 if media_len as i64 != expected {
                     parsed.segment_error = Some(Error::Protocol(format!(
@@ -2401,6 +2441,12 @@ fn parse_sidx(box_bytes: &[u8], sidx_offset: u64) -> Result<Sidx, Error> {
     let first_offset = read_time(&mut cursor)?;
     let _reserved = take(&mut cursor, 2)?;
     let reference_count = u16::from_be_bytes(take(&mut cursor, 2)?.try_into().unwrap());
+    if reference_count == 0 {
+        // An index naming no segment is not a measured index;
+        // returning it empty let `apply_to` erase a format's
+        // segments and read as success.
+        return Err(Error::Protocol("sidx box has no references".into()));
+    }
     // Judged before the allocation: a tiny box declaring 65_535
     // references must not reserve the list it cannot fill. Each
     // reference is three 32-bit words.
@@ -2811,6 +2857,13 @@ fn parse_webm_cues(
         }
         points.push((ebml_uint(&cue_time)?, cluster_offset));
     }
+    if points.is_empty() {
+        // As with a reference-less sidx: a Cues element naming no
+        // segment is not a measured index.
+        return Err(Error::Protocol(
+            "WebM Cues element has no cue points".into(),
+        ));
+    }
     let to_ms = |ticks: f64| -> u64 {
         // Math.round(ticks * timecodeScale * 1000) in the source.
         let ms = ticks * timecode_scale_ns as f64 / 1_000_000.0;
@@ -2907,10 +2960,23 @@ pub fn dash_manifest(
     options: &ManifestOptions,
 ) -> Option<DashManifest> {
     // Lengths before the trim scan, as in the bridge request.
+    // The session URL rides beside the manifest toward the POST
+    // path, so it passes the same allowlist there; the scheme
+    // becomes every segment URI, so it must be one URI scheme
+    // token, not a path or authority in disguise.
     if server_abr_streaming_url.len() > MAX_SABR_URL_BYTES
         || options.scheme.len() > MAX_MANIFEST_SCHEME_BYTES
         || formats.len() > MAX_MANIFEST_FORMATS
-        || server_abr_streaming_url.trim().is_empty()
+        || validate_sabr_url(server_abr_streaming_url).is_err()
+        || !options
+            .scheme
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic())
+        || !options
+            .scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
         || options.segment_duration_ms == 0
     {
         return None;
@@ -2924,13 +2990,18 @@ pub fn dash_manifest(
         // Itag 0 names no format, and an over-long xtags (a
         // hand-built format; received ones cap at the bridge)
         // must not be copied into every manifest string.
+        // Control bytes survive `xml_escape` and make the whole
+        // MPD unparseable XML; a format carrying them in its mime
+        // type or xtags is skipped like an over-long one.
+        let control = |text: &str| text.bytes().any(|byte| byte < b' ' || byte == 0x7f);
         if format.format_id.itag <= 0
             || format.mime_type.len() > MAX_MIME_TYPE_BYTES
+            || control(&format.mime_type)
             || format
                 .format_id
                 .xtags
                 .as_ref()
-                .is_some_and(|xtags| xtags.len() > MAX_XTAGS_BYTES)
+                .is_some_and(|xtags| xtags.len() > MAX_XTAGS_BYTES || control(xtags))
         {
             continue;
         }
@@ -3510,6 +3581,31 @@ mod tests {
     }
 
     #[test]
+    fn complete_empty_segment_is_terminal_not_a_handshake() {
+        // MEDIA_END with no media bytes, declared or not: the
+        // segment is unusable, recorded like a mismatch, so the
+        // UMP host stops instead of re-POSTing to its attempt cap.
+        for declared in [Some(0), None] {
+            let mut body = media_header(2, &wanted().format_id, 2, false, declared);
+            body.extend(media_part(part_id::MEDIA_END, 2, b""));
+            let parsed = parse_ump_response(&body, &wanted()).unwrap();
+            assert_eq!(parsed.media, None);
+            assert!(matches!(
+                parsed.segment_error,
+                Some(Error::Protocol(message)) if message.contains("empty")
+            ));
+        }
+        // Media that arrived before its header was dropped; the
+        // header and end marker after it still close empty.
+        let mut body = media_part(part_id::MEDIA, 2, b"early");
+        body.extend(media_header(2, &wanted().format_id, 2, false, None));
+        body.extend(media_part(part_id::MEDIA_END, 2, b""));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        assert!(parsed.segment_error.is_some());
+    }
+
+    #[test]
     fn handshake_parts_update_the_session() {
         let mut policy = Vec::new();
         put_varint_field(&mut policy, 4, 250);
@@ -4077,6 +4173,33 @@ mod tests {
                 .pop_front()
                 .expect("queue ran out")
         }
+    }
+
+    #[test]
+    fn post_segment_refuses_out_of_range_fields_before_sending() {
+        // Hand-built requests bypass the UMP host's filters: none
+        // of these may reach the transport (and the token with
+        // them), let alone wrap onto the wire.
+        let fake = FakeTransport {
+            response: BytesResponse {
+                status: 200,
+                body: Vec::new(),
+            },
+            seen: RefCell::new(Vec::new()),
+        };
+        let mut bad = request();
+        bad.player_time_ms = -1;
+        assert!(post_segment(&fake, &bad).is_err());
+        let mut bad = request();
+        bad.audio_format = FormatId::new(0);
+        assert!(post_segment(&fake, &bad).is_err());
+        let mut bad = request();
+        bad.playback_rate = Some(f32::NAN);
+        assert!(post_segment(&fake, &bad).is_err());
+        let mut bad = request();
+        bad.buffered_ranges[0].end_segment_index = -1;
+        assert!(post_segment(&fake, &bad).is_err());
+        assert!(fake.seen.borrow().is_empty());
     }
 
     #[test]
@@ -4876,6 +4999,42 @@ mod tests {
             None
         );
 
+        // The session URL must pass the POST allowlist, the
+        // scheme must be one URI scheme token, and control bytes
+        // in a mime type or xtags (invalid XML past xml_escape)
+        // skip the format.
+        assert_eq!(
+            dash_manifest(
+                &one,
+                "https://evil.example/videoplayback",
+                &ManifestOptions::default()
+            ),
+            None
+        );
+        assert_eq!(
+            dash_manifest(
+                &one,
+                url,
+                &ManifestOptions {
+                    scheme: "https://evil.example/x#".to_owned(),
+                    ..ManifestOptions::default()
+                }
+            ),
+            None
+        );
+        let mut control_mime = timeline_format(None);
+        control_mime.mime_type = "audio/mp4\u{1}".to_owned();
+        assert_eq!(
+            dash_manifest(&[control_mime], url, &ManifestOptions::default()),
+            None
+        );
+        let mut control_xtags = timeline_format(None);
+        control_xtags.format_id.xtags = Some("a\u{7f}b".to_owned());
+        assert_eq!(
+            dash_manifest(&[control_xtags], url, &ManifestOptions::default()),
+            None
+        );
+
         // A hand-built session past the entry and byte budgets is
         // cut before its contexts are cloned for a request, and
         // its active list is cut before `apply` copies it into
@@ -5563,6 +5722,14 @@ mod tests {
             Err(Error::Protocol(message)) if message.contains("truncated sidx")
         ));
 
+        // A sidx naming no references is not a measured index.
+        let mut raw = moov.clone();
+        raw.extend(sidx_box(0, 1000, 0, 0, &[]));
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("no references")
+        ));
+
         // Zero timescale and a hierarchical reference are refused,
         // as the source parser refuses them.
         let mut raw = moov.clone();
@@ -5783,6 +5950,13 @@ mod tests {
         assert!(matches!(
             parse_init_index(&raw),
             Err(Error::Protocol(message)) if message.contains("no Cues")
+        ));
+
+        // A Cues element with no cue points names no segment.
+        let (raw, _, _) = webm_raw(&info, &[]);
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("no cue points")
         ));
 
         // Backwards cluster positions are refused, not wrapped.

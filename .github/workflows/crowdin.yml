@@ -32,10 +32,12 @@ jobs:
       contents: read
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      timeout-minutes: 10
       with:
         persist-credentials: false
 
     - uses: crowdin/github-action@c056ce8775da27bb0648edc1b2164349b2a25cc0 # v3.6.1
+      timeout-minutes: 10
       with:
         upload_sources: true
         upload_translations: false
@@ -45,23 +47,27 @@ jobs:
         CROWDIN_PERSONAL_TOKEN: ${{ secrets.CROWDIN_PERSONAL_TOKEN }}
 
     - if: github.event_name == 'push'
+      timeout-minutes: 10
       uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: 24.x
         package-manager-cache: false
 
     - if: github.event_name == 'push'
+      timeout-minutes: 10
       uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       with:
         cache: false
 
     - if: github.event_name == 'push'
+      timeout-minutes: 10
       run: pnpm install --frozen-lockfile --ignore-scripts
 
     # Only the strings that commits since the last upload changed, apart
     # from Crowdin's own, so that they don't outrank translations changed on
     # Crowdin since the last download.
     - id: translations
+      timeout-minutes: 10
       if: github.event_name == 'push'
       env:
         BEFORE: ${{ github.event.before }}
@@ -87,6 +93,7 @@ jobs:
     # keeps the older translation, which the next download would bring back.
     # prepare-upload leaves only deliberate changes, so import those too.
     - if: steps.translations.outputs.count != '' && steps.translations.outputs.count != '0'
+      timeout-minutes: 10
       uses: crowdin/github-action@c056ce8775da27bb0648edc1b2164349b2a25cc0 # v3.6.1
       with:
         upload_sources: false
@@ -110,11 +117,13 @@ jobs:
       contents: read
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      timeout-minutes: 10
       with:
         ref: development
         persist-credentials: false
 
     - uses: crowdin/github-action@c056ce8775da27bb0648edc1b2164349b2a25cc0 # v3.6.1
+      timeout-minutes: 15
       with:
         upload_sources: false
         upload_translations: false
@@ -127,22 +136,28 @@ jobs:
         CROWDIN_PERSONAL_TOKEN: ${{ secrets.CROWDIN_PERSONAL_TOKEN }}
 
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      timeout-minutes: 10
       with:
         node-version: 24.x
         package-manager-cache: false
 
     - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      timeout-minutes: 10
       with:
         cache: false
 
     - run: pnpm install --frozen-lockfile --ignore-scripts
+      timeout-minutes: 15
 
     - run: node _scripts/i18n/crowdinPostprocess.mjs download
+      timeout-minutes: 15
 
     - run: node _scripts/i18n/aiTranslations.mjs cleanup --all --write
+      timeout-minutes: 15
 
     - env:
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      timeout-minutes: 15
       run: |
         {
           echo "Translations from [Crowdin](https://translate.opentubex.org), downloaded by [this Crowdin workflow run]($RUN_URL)."
@@ -157,6 +172,7 @@ jobs:
     # until the squash merge. The branch is rebuilt from development on every
     # run, so its pull request can be squash-merged.
     - uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+      timeout-minutes: 15
       with:
         token: ${{ secrets.PUSH_TOKEN }}
         branch: l10n_development

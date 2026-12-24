@@ -28,7 +28,10 @@
 // it keeps (heading, empty, alert, errors) is redacted for
 // anything token-shaped first and bounded (500 chars; at most
 // 100 errors, 300 manual steps, 100 media entries, past which
-// truncated is set), and hashes are recorded without
+// truncated is set; errors past the cap still count, so an
+// error flood cannot exhaust the rendered veto, and a media
+// entry carries its own page-error count), and hashes are
+// recorded without
 // their query string, which can name the item or carry a
 // credential. The verdict is always manual-pending: a human
 // closes the session, not this.
@@ -70,8 +73,11 @@
   // evidence. Bearer/Basic first, so the authorization pattern
   // cannot eat the scheme word and leave the credential behind.
   const redact = value => value == null ? null : value.slice(0, 2000)
+    // Zero-width characters split a label or a credential
+    // past every pattern below; they carry no evidence.
+    .replace(/[\u00ad\u200b-\u200d\u2060\ufeff]/g, '')
     .replace(/\b(Bearer|Basic)(?:\s*:\s*|\s+)[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
-    .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
+    .replace(/oauth:[A-Za-z0-9._~+/=-]+/gi, 'oauth:[redacted]')
     // The shapes the shell redactor in desktop-session.sh
     // already strips: a bare JWT, URL userinfo, an auth
     // scheme other than Bearer/Basic (the
@@ -80,7 +86,7 @@
     // not only the first; both eat to end of line, since
     // stopping at a quote would expose a quoted secret
     // whose label was eaten), and credential query parameters.
-    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
+    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?/g,
       '[redacted]')
     // Bare credential formats need no label to be secrets: a
     // provider token in a heading or alert is still that
@@ -91,37 +97,47 @@
     // unterminated body alike, never only its first line.
     .replace(/-----BEGIN[^-]*-----[\s\S]*?(?:-----END[^-]*-----|$)/g,
       '[redacted]')
-    .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@\s"]+@/g, '$1[redacted]@')
-    .replace(/\b(authorization["' ]*[:=]["' ]*)(?!(?:Bearer|Basic)\b)[^\n\r]*/gi,
+    .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/\s"]+@/g, '$1[redacted]@')
+    .replace(/(^|[\s"'(\[#=;:<>])\/\/[^/\s"]+@/g, '$1//[redacted]@')
+    // A credential in a path segment needs no label either:
+    // /reset/<token> is that token in the evidence.
+    .replace(/(\/(?:reset|invite|magic[-_]?link|verify|verification|confirm|confirmation|recovery|token|secret|webhook|auth|session|signed|presigned)\/)[^\s/"'?&#]+/gi,
       '$1[redacted]')
-    .replace(/\b(cookie["' ]*[:=]["' ]*)[^\n\r]*/gi,
+    .replace(/\b(authorization["'\s]*[:=]["'\s]*)(?!(?:Bearer|Basic)\b)[^\n\r]*/gi,
       '$1[redacted]')
-    .replace(/([?&](?:code|otp|sig|signature|auth|key)=)[^&\s"]+/gi,
+    .replace(/\b(cookie["'\s]*[:=]["'\s]*)[^\n\r]*/gi,
+      '$1[redacted]')
+    .replace(/([?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|password|session|secret)=)[^&\s"]+/gi,
       '$1[redacted]')
     // An unquoted passphrase or recovery phrase is spaces
     // and all: eating only its first word leaves the rest.
     // Quoted values are left to the quoted pattern below.
-    .replace(/\b(pass(?:word|phrase))(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(?!\s*["'])[^\n\r}]+/gi,
+    .replace(/\b(pass(?:word|phrase))(["']?\s*(?:[:=]\s*|(?:is|was)\s+|\s+))(?!\s*["'])[^\n\r}]+/gi,
       '$1$2[redacted]')
     .replace(/\b((?:recovery|seed)[-_ ]phrase|mnemonic|private[-_ ]key)(?:["']?\s*(?:[:=]\s*|(?:is|was)\s+)|\s+)(?!\s*["'])[^\n\r}]+/gi,
       '$1 [redacted]')
     // Bare labels too: a device code reported as plain
     // "code:", "key:", "auth:", or "pass:" is still a
     // credential. Word-edged, so author/keyboard survive.
-    .replace(/\b(code|key|auth|pass|mnemonic)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:(?!\3)[\s\S])*?(?:\3|$)/gi,
+    .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:(?!\3)[\s\S])*?(?:\3|$)/gi,
       '$1$2$3[redacted]$3')
-    .replace(/\b(code|key|auth|pass|mnemonic)(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
+    .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn)(["':=\s]+(?:(?:is|was)["':=\s]+)?)[^\s"',}]+/gi,
       '$1$2[redacted]')
     // A quoted secret value can contain spaces, and an
     // unterminated quote (or one past the kept-text cap)
     // must not leave its later words behind.
-    .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:(?!\3)[\s\S])*?(?:\3|$)/gi,
+    .replace(/\b([\w-]*(?:api[-_ ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook|dsn|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:(?!\3)[\s\S])*?(?:\3|$)/gi,
       '$1$2$3[redacted]$3')
-    .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
+    .replace(/\b([\w-]*(?:api[-_ ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook|dsn|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["':=\s]+(?:(?:is|was)["':=\s]+)?)[^\s"',}]+/gi,
       '$1$2[redacted]').slice(0, 500)
   // Errors are capped like every other kept list: a page error
   // loop must not grow the evidence without bound.
+  // Stored errors cap at 100; the count never does. The
+  // rendered veto compares counts, so a flood past the cap
+  // cannot make later errors invisible to it.
+  let totalErrors = 0
   const pushError = message => {
+    totalErrors += 1
     if (report.errors.length >= 100) { report.truncated = true; return }
     report.errors.push({ t: at(), message: redact(message) })
   }
@@ -194,6 +210,7 @@
   // Errors recorded while a step was on screen veto that
   // step's rendered claim, however many cards it shows.
   let errorsAtLastRecord = 0
+  let errorsAtMediaStart = 0
   const advance = snap => {
     stepIndex += 1
     if (stepIndex >= steps.length) {
@@ -234,13 +251,15 @@
           // page, so playedSeconds stays 0 for it and the human
           // record of moving picture is the evidence.
           embedFrame: false,
-          playedSeconds: 0, alert: snap.alert
+          playedSeconds: 0, alert: snap.alert, pageErrors: 0
         }
+        errorsAtMediaStart = totalErrors
         if (report.media.length < 100) report.media.push(media)
         else report.truncated = true
         lastTime = null
       }
       media.alert = snap.alert
+      media.pageErrors = totalErrors - errorsAtMediaStart
       media.embedFrame = Boolean(
         document.querySelector('.externalEmbedFrame'))
       const mediaEl = document.querySelector('video, audio')
@@ -263,10 +282,10 @@
         t: at(), ...step, timedOut, ...snap,
         hash: recordedHash(snap.hash),
         rendered: !timedOut &&
-          report.errors.length === errorsAtLastRecord &&
+          totalErrors === errorsAtLastRecord &&
           rendered(step.page, snap)
       })
-      errorsAtLastRecord = report.errors.length
+      errorsAtLastRecord = totalErrors
       console.log('[external-desktop] recorded', step.platform,
         step.page, 'cards', snap.cards,
         snap.alert ? `alert: ${snap.alert}` : '')
@@ -285,10 +304,10 @@
         report.steps.push({
           t: at(), platform: null, page: 'manual', timedOut: false,
           ...snap, hash: recordedHash(snap.hash),
-          rendered: report.errors.length === errorsAtLastRecord &&
+          rendered: totalErrors === errorsAtLastRecord &&
             rendered('manual', snap)
         })
-        errorsAtLastRecord = report.errors.length
+        errorsAtLastRecord = totalErrors
       }
     }
   }, 500)

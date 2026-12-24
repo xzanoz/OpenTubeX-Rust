@@ -41,17 +41,20 @@ jobs:
 
     steps:
     - name: Checkout repository
+      timeout-minutes: 10
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
 
     - name: Initialize CodeQL
+      timeout-minutes: 30
       uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
       with:
         languages: ${{ matrix.language }}
         build-mode: ${{ matrix.build-mode }}
 
     - name: Perform CodeQL Analysis
+      timeout-minutes: 45
       uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
       with:
         category: "/language:${{matrix.language}}"
@@ -71,6 +74,7 @@ jobs:
 
     steps:
     - name: Delete all but the newest overlay-base database
+      timeout-minutes: 10
       env:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}

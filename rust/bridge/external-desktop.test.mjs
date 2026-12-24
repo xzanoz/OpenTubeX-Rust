@@ -709,3 +709,77 @@ test('a page error during a step vetoes its rendered claim', () => {
     [false, 'manual-pending'])
   report.finish()
 })
+
+test('error flood past the cap still vetoes; media counts its errors', () => {
+  const { context, scene, tick, listeners } = runSnippet()
+  walkClean({ context, scene, tick })
+  const report = context.__externalDesktop
+  // The stored list caps at 100, but the veto counts every
+  // error: a flood cannot make later errors invisible.
+  for (let i = 0; i < 150; i++) {
+    listeners.error({ message: `boom ${i}`, type: 'error' })
+  }
+  context.location.hash = '#/external-home?platform=rumble'
+  Object.assign(scene, {
+    cards: 3, heading: 'Rumble', alert: null, empty: null,
+    note: false, homeState: 'cards'
+  })
+  tick()
+  assert.equal(report.steps.at(-1).rendered, false)
+  listeners.error({ message: 'one more past the cap', type: 'error' })
+  scene.cards = 4
+  tick()
+  assert.equal(report.steps.at(-1).rendered, false)
+  assert.equal(report.errors.length, 100)
+  assert.equal(report.truncated, true)
+
+  // A media entry carries the page errors seen while it was
+  // open, however clean its clock and alert read.
+  context.location.hash = '#/external-media?url=https%3A%2F%2Fexample.invalid%2Fv'
+  Object.assign(scene, {
+    media: 'Twitch', cards: 0, heading: 'Watch',
+    video: { paused: false, currentTime: 10 }
+  })
+  tick()
+  listeners.error({ message: 'player boom', type: 'error' })
+  scene.video.currentTime = 11
+  tick()
+  assert.equal(report.media.at(-1).pageErrors, 1)
+  report.finish()
+})
+
+test('whitespace-separated and path-shaped secrets never reach the report', () => {
+  const { context, scene, tick, listeners } = runSnippet()
+  walkClean({ context, scene, tick })
+  const report = context.__externalDesktop
+  context.location.hash = '#/external-home?platform=rumble'
+  Object.assign(scene, {
+    cards: 3,
+    heading: 'token\tplanted-tab stream_key=planted-stream ' +
+      'seed=planted-seed webhook=planted-hook dsn=planted-dsn ' +
+      'tok\u200ben=planted-zw',
+    alert: 'Cookie\t: a=planted-cookie password\tplanted-pw ' +
+      '//user:planted-relative@example.invalid/ ' +
+      'https://user:p@planted-tail@example.invalid/ ' +
+      'https://example.invalid/reset/planted-path ' +
+      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0',
+    empty: null, note: false, homeState: 'cards'
+  })
+  tick()
+  listeners.error({ message: 'token:\nplanted-newline', type: 'error' })
+  // A credential as a hash path segment is redacted too; only
+  // the route shape is evidence.
+  context.location.hash = '#/reset/planted-hash'
+  Object.assign(scene, {
+    media: 'Twitch', cards: 0, alert: null, heading: 'Watch',
+    video: { paused: false, currentTime: 10 }
+  })
+  tick()
+  assert.equal(report.media.at(-1).hash, '#/reset/[redacted]')
+  context.location.hash = '#//user:planted-hash2@example.invalid/'
+  tick()
+  assert.equal(report.media.at(-1).hash, '#//[redacted]@example.invalid/')
+  const json = JSON.stringify(report.finish())
+  assert.ok(!json.includes('planted'), json)
+  assert.ok(!json.includes('eyJhbGci'), json)
+})

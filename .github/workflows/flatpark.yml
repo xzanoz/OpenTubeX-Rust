@@ -10,8 +10,7 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: flatpark-${{ github.event.release.tag_name || inputs.releaseTag }}
@@ -22,6 +21,8 @@ jobs:
     if: github.repository == 'OpenTubeX/OpenTubeX'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    permissions:
+      contents: read
 
     outputs:
       needed: ${{ steps.prepare.outputs.needed }}
@@ -30,6 +31,7 @@ jobs:
 
     steps:
     - name: Resolve release
+      timeout-minutes: 30
       id: release
       env:
         GH_TOKEN: ${{ github.token }}
@@ -93,6 +95,7 @@ jobs:
         } >> "$GITHUB_OUTPUT"
 
     - name: Check for an open pull request
+      timeout-minutes: 30
       if: steps.release.outputs.eligible == 'true'
       id: duplicate
       env:
@@ -121,6 +124,7 @@ jobs:
         echo 'needed=true' >> "$GITHUB_OUTPUT"
 
     - name: Check out OpenTubeX release automation
+      timeout-minutes: 10
       if: steps.duplicate.outputs.needed == 'true'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -129,6 +133,7 @@ jobs:
         persist-credentials: false
 
     - name: Check out download readiness helper
+      timeout-minutes: 10
       if: steps.duplicate.outputs.needed == 'true'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -139,6 +144,7 @@ jobs:
         persist-credentials: false
 
     - name: Resolve official Flatpak packaging revision
+      timeout-minutes: 20
       if: steps.duplicate.outputs.needed == 'true'
       id: flatpak
       env:
@@ -167,6 +173,7 @@ jobs:
         exit 1
 
     - name: Check out official Flatpak packaging
+      timeout-minutes: 10
       if: steps.duplicate.outputs.needed == 'true'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -176,6 +183,7 @@ jobs:
         persist-credentials: false
 
     - name: Check out FlatPark
+      timeout-minutes: 10
       if: steps.duplicate.outputs.needed == 'true'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -184,6 +192,7 @@ jobs:
         persist-credentials: false
 
     - name: Prepare FlatPark pins
+      timeout-minutes: 60
       if: steps.duplicate.outputs.needed == 'true'
       id: prepare
       env:
@@ -300,15 +309,19 @@ jobs:
     if: needs.prepare.outputs.needed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
 
     steps:
     - name: Download the prepared update
+      timeout-minutes: 10
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         name: flatpark-update-${{ github.run_id }}
         path: submission
 
     - name: Validate package submission credentials
+      timeout-minutes: 10
       env:
         PACKAGE_SUBMISSION_TOKEN: ${{ secrets.PACKAGE_SUBMISSION_TOKEN }}
       shell: bash
@@ -323,6 +336,7 @@ jobs:
         echo "::add-mask::${PACKAGE_SUBMISSION_TOKEN}"
 
     - name: Create or synchronize the organization fork
+      timeout-minutes: 10
       env:
         GH_TOKEN: ${{ secrets.PACKAGE_SUBMISSION_TOKEN }}
       shell: bash
@@ -367,6 +381,7 @@ jobs:
           >/dev/null
 
     - name: Create the signed update commit
+      timeout-minutes: 10
       env:
         BRANCH: org.opentubex.OpenTubeX-${{ needs.prepare.outputs.version }}
         GH_TOKEN: ${{ secrets.PACKAGE_SUBMISSION_TOKEN }}
@@ -451,6 +466,7 @@ jobs:
         fi
 
     - name: Open FlatPark pull request
+      timeout-minutes: 10
       env:
         BRANCH: org.opentubex.OpenTubeX-${{ needs.prepare.outputs.version }}
         GH_TOKEN: ${{ secrets.PACKAGE_SUBMISSION_TOKEN }}

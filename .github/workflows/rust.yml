@@ -48,8 +48,7 @@ on:
       - 'tvos/**'
       - '.github/workflows/tvos.yml'
 
-permissions:
-  contents: read
+permissions: {}
 
 # Pull request runs share one group per branch and cancel in
 # progress: a newer commit makes the old result worthless.
@@ -79,6 +78,8 @@ jobs:
   rust:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: rust
@@ -125,6 +126,8 @@ jobs:
   web:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
@@ -305,6 +308,8 @@ jobs:
     # successful cold-cache run stays well under it, so its
     # actions/cache post step still saves.
     timeout-minutes: 110
+    permissions:
+      contents: read
     env:
       # Steps with working-directory rust/shell would otherwise pick
       # rust/rust-toolchain.toml (1.85); shell deps need newer rustc.
@@ -610,6 +615,8 @@ jobs:
     # the shell lockfile, Gradle caches keyed on the committed
     # gen/android Gradle files plus the shell lockfile.
     timeout-minutes: 110
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
@@ -945,7 +952,11 @@ jobs:
           disk-size: 6G
           disable-animations: true
           emulator-options: -no-window -no-snapshot -noaudio -no-boot-anim -gpu swangle -skin 720x1600
-          script: bash rust/ci/android-emulator-smoke.sh
+          script: |
+            # Prove this is an emulator, not a device: a green run
+            # must never be read as physical-device verification.
+            test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+            bash rust/ci/android-emulator-smoke.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload-android
         if: ${{ !cancelled() }}
@@ -1008,6 +1019,8 @@ jobs:
     # lockfile) keeps a successful cold-cache run well under
     # this total so its cache post step still saves.
     timeout-minutes: 70
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
@@ -1311,6 +1324,8 @@ jobs:
   tvos:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
@@ -1366,7 +1381,7 @@ jobs:
     timeout-minutes: 5
     # No checkout and no API call: this job only reads needs
     # results from the env below, so it gets no token scope
-    # at all instead of inheriting contents: read.
+    # at all, unlike the jobs above with contents: read.
     permissions: {}
     env:
       RUST_RESULT: ${{ needs.rust.result }}

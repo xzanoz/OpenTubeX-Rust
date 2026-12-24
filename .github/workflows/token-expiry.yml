@@ -19,6 +19,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 10
         with:
           repository: OpenTubeX/OpenTubeX
           # Callers use the workflow from development, so the script comes from there too.
@@ -27,6 +28,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        timeout-minutes: 10
         id: app-token
         with:
           client-id: ${{ vars.TOKEN_CHECK_APP_CLIENT_ID }}
@@ -34,6 +36,7 @@ jobs:
           owner: OpenTubeX
           repositories: OpenTubeX
       - name: Check secrets
+        timeout-minutes: 10
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REPOSITORY: ${{ github.repository }}
