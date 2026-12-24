@@ -1757,6 +1757,22 @@ test('ROT13 labels scrub; ROT13 claims veto', () => {
     assert.ok(!JSON.stringify(report).includes('planted-secret-9'),
       JSON.stringify(extra))
   }
+  // The secret itself in ROT13 posing as an id or login
+  // is scrubbed the same way its reversal already was,
+  // embedded joined form included.
+  for (const id of ['cynagrq-frperg-9', 'xxcynagrqfrperg9xx']) {
+    const byId = complete({ live: true, token: 'planted-secret-9' })
+    byId.chat.messages = [{ id }]
+    const report = recordTwitchAccountEvidence(byId)
+    assert.deepEqual([report.passed, report.sections.chat.ids],
+      [false, []], id)
+    assert.ok(!JSON.stringify(report).includes(id), id)
+  }
+  const byLogin = complete({ live: true, token: 'plantedsecret' })
+  byLogin.signIn.user.login = 'cynagrqfrperg'
+  const loginReport = recordTwitchAccountEvidence(byLogin)
+  assert.equal(loginReport.sections.signIn.login, null)
+  assert.ok(!JSON.stringify(loginReport).includes('cynagrqfrperg'))
   // The same spelling on a failure claim vetoes beside clean
   // sections, as a field name, a compound half, a spaced
   // name, and a claim value.

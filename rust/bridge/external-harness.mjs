@@ -807,10 +807,16 @@ async function odyseeSteps (config, fetchImpl) {
     // resolved channel, and an RPC error vetoes the step even
     // when a claim rode along with it.
     // The claim must be the channel that was asked for, not
-    // some other channel riding in the resolve answer.
-    const wanted = config.odyseeChannel.split(':')[0].toLowerCase()
+    // some other channel riding in the resolve answer. The
+    // name alone does not settle it when a prefix was given:
+    // the prefix is what tells same-named channels apart, so
+    // the claim id must carry it.
+    const [wantedName, wantedPrefix] = config.odyseeChannel.split(':')
+    const wanted = wantedName.toLowerCase()
     const isChannel = claim?.value_type === 'channel' &&
       isClaimId(claim?.claim_id) &&
+      (!wantedPrefix ||
+        claim.claim_id.startsWith(wantedPrefix.toLowerCase())) &&
       typeof claim?.name === 'string' &&
       claim.name.toLowerCase() === wanted &&
       !hasErrorShape(claim)

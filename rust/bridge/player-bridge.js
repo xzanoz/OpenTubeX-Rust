@@ -4449,9 +4449,15 @@ export async function createExtractor(options = {}) {
     fetch: fetchFunc, evalShim, poToken, poTokenHook
   } = options ?? {}
   for (const [value, name] of [
-    [globalName, 'globalName'], [youtubeiUrl, 'youtubeiUrl'], [poToken, 'poToken']
+    [globalName, 'globalName'], [youtubeiUrl, 'youtubeiUrl']
   ]) {
     if (value != null) requireNonEmptyString(value, name)
+  }
+  // Same token shape the mint entry points enforce (isPoToken,
+  // below): a session token is copied into Innertube requests, so
+  // an oversized or non-websafe one is refused, not forwarded.
+  if (poToken != null && !isPoToken(poToken)) {
+    throw invalidArgument('poToken must be a websafe PO token')
   }
   for (const [value, name] of [
     [fetchFunc, 'fetch'], [evalShim, 'evalShim'], [poTokenHook, 'poTokenHook']
@@ -4499,11 +4505,21 @@ export async function createExtractor(options = {}) {
 
   const runPoHook = async videoId => {
     if (!poHook) return null
+    let token
     try {
-      return await poHook.fn.call(poHook.thisArg, videoId, { context: session.context }) ?? null
+      token = await poHook.fn.call(poHook.thisArg, videoId, { context: session.context })
     } catch (error) {
       throw bridgeFail('extractor/po-token-failed', 'PO token hook failed', error)
     }
+    if (token == null) return null
+    // Same rule as a custom re-mint: an oversized or non-websafe
+    // hook answer is not a token to hand the host or Innertube,
+    // which copies it into requests. It never rides the error.
+    if (!isPoToken(token)) {
+      throw bridgeFail('extractor/po-token-failed',
+        'PO token hook returned no usable token')
+    }
+    return token
   }
 
   /** Raw Innertube call: execute('/player', { videoId, client, ... }). */
@@ -4573,6 +4589,9 @@ export async function createExtractor(options = {}) {
      */
     async getBasicInfo(videoId, { client, poToken: explicitPoToken, skipPoTokenHook = false } = {}) {
       requireNonEmptyString(videoId, 'videoId')
+      if (explicitPoToken != null && !isPoToken(explicitPoToken)) {
+        throw invalidArgument('poToken must be a websafe PO token')
+      }
       let token = explicitPoToken
       if (token == null && !skipPoTokenHook) token = await runPoHook(videoId)
       let info

@@ -1590,6 +1590,54 @@ mod cast_mux_tests {
         proxy.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // A mux process that exits 0 without writing anything (a seek
+    // past the end of both sources) is a failed cast, as in
+    // `dlnaMux.js`: the receiver gets a 502 and `mux_failed` is
+    // set, not an empty reply it cannot tell from a dropped cast.
+    #[cfg(unix)]
+    #[test]
+    fn mux_that_produces_nothing_is_a_failure_not_an_empty_reply() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let failed = Arc::new(AtomicBool::new(false));
+        let server = {
+            let failed = Arc::clone(&failed);
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let config = MuxConfig {
+                    // Exits 0 at once, writing nothing: the empty mux.
+                    ffmpeg: PathBuf::from("/bin/true"),
+                    args: Vec::new(),
+                    content_type: "video/mp4",
+                    path: "/token/video.mp4".to_string(),
+                    device_ip: loopback,
+                    remaining_seconds: 0.0,
+                };
+                handle_mux_client(
+                    stream,
+                    loopback,
+                    &config,
+                    &AtomicBool::new(false),
+                    &failed,
+                    &AtomicUsize::new(0),
+                );
+            })
+        };
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        client
+            .write_all(b"GET /token/video.mp4 HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        server.join().unwrap();
+        assert!(response.starts_with("HTTP/1.1 502"), "{response:?}");
+        assert!(failed.load(Ordering::Relaxed));
+    }
 }
 
 /// A running cast media server for one cast, whichever shape
@@ -2110,7 +2158,11 @@ fn handle_mux_client(
                     }
                 }
                 let success = child.wait().is_ok_and(|status| status.success());
-                if !success {
+                // Exit 0 with nothing written (a seek past the
+                // end of both sources) sent no head either: that
+                // is a failed cast with a 502, as in
+                // `dlnaMux.js`, not an empty reply.
+                if !success || !head_sent {
                     if !stop.load(Ordering::Relaxed) {
                         failed.store(true, Ordering::Relaxed);
                     }

@@ -1170,3 +1170,42 @@ test('computed element-src loads are flagged like computed imports', async () =>
   assert.match(report.dynamicWarning, /element src\/href/)
   assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
 })
+
+test('quoted url() in an inline style is counted like unquoted', async () => {
+  // style="background:url(https://cdn.example/big.png)" was
+  // counted, but the idiomatic quoted spelling
+  // style="background:url('https://cdn.example/big.png')" ended
+  // the attribute capture at the inner quote, before the
+  // address: a cross-origin hero image (or a same-origin one)
+  // vanished from both totals under the clean verdict. Either
+  // nesting of the two quote kinds loads the same file.
+  const page = 'http://127.0.0.1:9/app/'
+  assert.equal(externalAssetCount(
+    '<div style="background:url(\'https://cdn.example/big.png\')"></div>',
+    page), 1)
+  assert.equal(externalAssetCount(
+    "<div style='background:url(\"https://cdn.example/big.png\")'></div>",
+    page), 1)
+  assert.deepEqual(assetUrls(
+    '<div style="background:url(\'hero.png\')"></div>', page),
+    ['http://127.0.0.1:9/app/hero.png'])
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 5, head: 'abcdef0',
+    fetchImpl: async url => url.endsWith('.wasm')
+      ? new Response('\0asm' + 'x'.repeat(70000),
+          { headers: { 'content-type': 'application/wasm' } })
+      : url.includes('app.js')
+        ? new Response(url.includes('/old/') ? 'y' : 'x')
+        : htmlRes('<script src="app.js"></script>' +
+            "<script>init('./app_bg.wasm')</script>" +
+            (url.includes('/new/')
+              ? '<div style="background:' +
+                "url('https://cdn.example/big.png')\"></div>"
+              : '')) })
+  assert.equal(report.passed, false)
+  assert.equal(report.new.runs[0].externalAssetCount, 1)
+  assert.equal(report.old.runs[0].externalAssetCount, 0)
+  assert.match(report.externalWarning, /cross-origin assets/)
+  assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
+})

@@ -223,6 +223,40 @@ test('challenge, stream claim, and RPC error never read as ok', async () => {
   assert.ok(!JSON.stringify(fourth).includes('planted'))
 })
 
+test('Odysee channel prefix must match the resolved claim id', async () => {
+  // Same name, different claim id: the prefix asked for is
+  // what tells same-named channels apart, so a resolve answer
+  // whose id does not carry it is another channel, and its
+  // page must not run. A matching prefix (any case) resolves.
+  for (const [claimId, resolveOk] of [
+    ['b'.repeat(40), false],
+    ['a'.repeat(40), true]
+  ]) {
+    const fetchImpl = async (url) => {
+      if (url.includes('rumble.com')) return new Response('', { status: 403 })
+      if (url.includes('lighthouse')) return Response.json([])
+      if (url.includes('m=resolve')) {
+        return Response.json({ result: { 'lbry://@Odysee#AAA': {
+          claim_id: claimId, value_type: 'channel', name: '@Odysee'
+        } } })
+      }
+      if (!resolveOk) {
+        throw new Error('channel page must not run for another channel')
+      }
+      return Response.json({ result: { items: [{
+        claim_id: 'c'.repeat(40),
+        signing_channel: { claim_id: claimId },
+        name: 'one'
+      }] } })
+    }
+    const report = await run(
+      parseArgs(['--odysee-channel', '@Odysee:AAA']), fetchImpl)
+    assert.equal(report.verdict.odysee.resolveOk, resolveOk)
+    assert.equal(report.verdict.odysee.channelPageOk,
+      resolveOk ? true : null)
+  }
+})
+
 test('cookie jar is capped and scoped; oversized body fails closed', async () => {
   const seen = []
   const fetchImpl = async (url, options = {}) => {

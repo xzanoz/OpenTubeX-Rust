@@ -503,6 +503,61 @@ fn custom_args_have_positional(arguments: &[String]) -> bool {
     expecting_value
 }
 
+/// Whether a custom argument carries a credential in its value:
+/// an `Authorization`, `Proxy-Authorization`, or `Cookie` header
+/// added with `--add-header(s)`, or userinfo in a `--proxy` or
+/// `--geo-verification-proxy` URL. The denied options above keep
+/// passwords and cookies out of the argument vector (and so out
+/// of the process list and the persisted queue file), and the
+/// configured cookie source is the only way cookies reach
+/// yt-dlp; these values would walk the same credential back in,
+/// and yt-dlp sends an added authorization header to every
+/// domain it requests, not just the media host. Ordinary
+/// headers and proxies without userinfo stay allowed, as do
+/// unambiguous abbreviations of the option names.
+fn custom_args_have_credential(arguments: &[String]) -> bool {
+    for (index, argument) in arguments.iter().enumerate() {
+        let Some(long) = argument.strip_prefix("--").filter(|rest| !rest.is_empty()) else {
+            continue;
+        };
+        let (option, attached) = match long.split_once('=') {
+            Some((option, value)) => (option, Some(value)),
+            None => (long, None),
+        };
+        let header = ["add-header", "add-headers"]
+            .iter()
+            .any(|name| name.starts_with(option));
+        let proxy = ["proxy", "geo-verification-proxy"]
+            .iter()
+            .any(|name| name.starts_with(option));
+        if !header && !proxy {
+            continue;
+        }
+        let Some(value) = attached.or_else(|| arguments.get(index + 1).map(String::as_str)) else {
+            continue;
+        };
+        if header {
+            let name = value.split(':').next().unwrap_or_default().trim();
+            if ["authorization", "proxy-authorization", "cookie", "cookie2"]
+                .iter()
+                .any(|credential| name.eq_ignore_ascii_case(credential))
+            {
+                return true;
+            }
+        } else {
+            let authority = value.split("://").nth(1).unwrap_or(value);
+            let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
+            if authority
+                .rsplit_once('@')
+                .is_some_and(|(userinfo, _)| !userinfo.is_empty())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Reads a local playlist entry's position from the `index`
 /// parameter of its URL, verbatim from the source.
 pub const LOCAL_PLAYLIST_INDEX_METADATA: &str =
@@ -584,6 +639,7 @@ pub fn build_download_args(
         .iter()
         .any(|arg| is_denied_custom_argument(arg))
         || custom_args_have_positional(&request.custom_args)
+        || custom_args_have_credential(&request.custom_args)
     {
         return Err("unsupported-custom-argument".to_string());
     }
@@ -4870,6 +4926,50 @@ mod tests {
             vec!["-xf", "best"],
             vec!["-fbest", "--write-thumbnail"],
             vec!["--netrc", "--write-thumbnail"],
+        ] {
+            let request = DownloadRequest {
+                custom_args: custom.iter().map(|arg| arg.to_string()).collect(),
+                ..video_request()
+            };
+            assert!(
+                build_download_args(&request, Path::new("/dl"), "t").is_ok(),
+                "{custom:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_custom_argument_values_are_refused() {
+        // The denied `--password`/`--cookies` options keep
+        // credentials out of the argument vector and the
+        // persisted queue; a credential header or proxy
+        // userinfo would carry the same secret back in, in
+        // separate, attached, and abbreviated forms alike.
+        for custom in [
+            vec!["--add-header", "Authorization: Bearer secret"],
+            vec!["--add-headers=Cookie: session=secret"],
+            vec!["--add-header", " proxy-authorization : Basic secret"],
+            vec!["--proxy", "http://user:pass@127.0.0.1:8080"],
+            vec!["--prox=socks5://user@127.0.0.1:1080"],
+            vec!["--geo-verification-proxy", "https://user:pass@example.com"],
+        ] {
+            let request = DownloadRequest {
+                custom_args: custom.iter().map(|arg| arg.to_string()).collect(),
+                ..video_request()
+            };
+            assert_eq!(
+                build_download_args(&request, Path::new("/dl"), "t").unwrap_err(),
+                "unsupported-custom-argument",
+                "{custom:?}"
+            );
+        }
+        // Ordinary headers and proxies without userinfo are
+        // still the user's to configure.
+        for custom in [
+            vec!["--add-header", "X-Test: 1"],
+            vec!["--add-header", "Referer: https://example.com/"],
+            vec!["--proxy", "https://127.0.0.1:8080"],
+            vec!["--proxy", "socks5://[::1]:1080"],
         ] {
             let request = DownloadRequest {
                 custom_args: custom.iter().map(|arg| arg.to_string()).collect(),

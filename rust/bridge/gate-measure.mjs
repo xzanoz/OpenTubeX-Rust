@@ -172,10 +172,13 @@ function assetRefs(html) {
     }),
     // An inline style loads like a <style> block: a hero image in
     // style="background:url(...)" named no attribute or block the
-    // scans above see, so it vanished from both totals.
-    ...[...html.matchAll(/<[a-z][^>]*?[\s/]style\s*=\s*(?:["']([^"']*)["']|([^\s>]+))/gi)]
+    // scans above see, so it vanished from both totals. The
+    // capture must respect the attribute delimiter: the idiomatic
+    // url('...') spelling ended a ["']...["'] capture at the
+    // inner quote, before the address, and vanished the same way.
+    ...[...html.matchAll(/<[a-z][^>]*?[\s/]style\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)]
       .flatMap(match => codeRefs(
-        decodeEntities(match[1] ?? match[2]), true)),
+        decodeEntities(match[1] ?? match[2] ?? match[3]), true)),
     // srcset candidates are named assets too, and a preload
     // link's imagesrcset names the same candidates. A data:
     // candidate is not a network asset and its commas are

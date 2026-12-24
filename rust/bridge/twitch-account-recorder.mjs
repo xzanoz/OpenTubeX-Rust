@@ -95,7 +95,7 @@
 //   that is a substring, a separator-free joining, or a
 //   base64 spelling of that secret, one embedding the whole
 //   secret between padding or separators, its reversal, or
-//   its Atbash spelling;
+//   its ROT13 or Atbash spelling;
 //   a credential shape (Bearer/Basic/oauth, a JWT, a
 //   labelled or query value)
 //   sitting in a neutral field is collected the same way
@@ -540,12 +540,15 @@ function scanSecrets (value) {
         values.add([...joined].reverse().join('')
           .slice(0, 64).toLowerCase())
       }
-      // An Atbash secret posing as an id is still that
-      // secret, readable with the alphabet flipped.
+      // A ROT13 or Atbash secret posing as an id is still
+      // that secret, readable with the alphabet shifted
+      // or flipped.
       if (trimmed.length >= 4 && trimmed.length <= 64) {
+        values.add(rot13(trimmed.toLowerCase()))
         values.add(atbash(trimmed.toLowerCase()))
       }
       if (joined.length >= 4) {
+        values.add(rot13(joined.toLowerCase()).slice(0, 64))
         values.add(atbash(joined.toLowerCase()).slice(0, 64))
       }
       if (trimmed.length >= 8) {

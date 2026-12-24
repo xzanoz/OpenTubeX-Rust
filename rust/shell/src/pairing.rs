@@ -2379,10 +2379,17 @@ fn pairing_action_with<T: PairingTransport>(
             let request = code
                 .and_then(|code| parse_pairing_qr_payload(code.trim()))
                 .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+            // The renderer must name this device's sync
+            // server, and it must be the code's origin: the
+            // claim sends the account token to
+            // `request.origin` and the sealed transfer
+            // carries the privacy key, so an absent origin
+            // must not let a scanned code choose the server
+            // those secrets go to.
             if origin
                 .map(str::trim)
                 .filter(|origin| !origin.is_empty())
-                .is_some_and(|origin| origin != request.origin)
+                .is_none_or(|origin| origin != request.origin)
             {
                 return Err("This pairing code is for a different sync server.".to_owned());
             }
@@ -5778,19 +5785,29 @@ mod tests {
                 Err(PAIRING_UNAVAILABLE.to_owned())
             );
         }
-        // A code for another sync server refuses too.
-        let refused = flow_action_approver(
-            &state,
-            &fake,
-            "usePairingCode",
-            Some(&code),
+        // A code for another sync server refuses too, as
+        // does an approval naming no server at all: the
+        // scanned code must not choose where the account
+        // token and sealed privacy key are sent.
+        for origin in [
+            None,
+            Some(""),
+            Some("   "),
             Some("https://other.example.com"),
-            Some(false),
-            Some(ACCOUNT_ID),
-            full,
-        )
-        .expect_err("origin mismatch");
-        assert!(refused.contains("different sync server"), "{refused}");
+        ] {
+            let refused = flow_action_approver(
+                &state,
+                &fake,
+                "usePairingCode",
+                Some(&code),
+                origin,
+                Some(false),
+                Some(ACCOUNT_ID),
+                full,
+            )
+            .expect_err("origin mismatch");
+            assert!(refused.contains("different sync server"), "{refused}");
+        }
         assert!(fake.requests().is_empty());
     }
 

@@ -6,9 +6,9 @@ be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
 first ported module; the application still runs the existing JavaScript/Vue
 code unchanged.
 
-## Status snapshot (2026-12-25, HEAD `2cbab159`)
+## Status snapshot (2026-12-25, HEAD `662a3ae6`)
 
-This is a phase report, not "full Rust done". As of HEAD `2cbab159`
+This is a phase report, not "full Rust done". As of HEAD `662a3ae6`
 (2026-12-25): logic and wiring keep moving, but no P0 below is closed.
 YouTube stays in front, the external platforms sit behind the one
 "Platform lain" menu, and watching needs no account. yt.nazuaf.com
@@ -944,16 +944,16 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    run and no live Twitch account run is recorded, so this
    P0 stays open.
 
-Next code gaps, largest first (last audited at `8aabf6d`,
-carried forward at `68ceeae3` without a fresh audit; code
-gaps, separate from the live evidence each P0 waits on):
+Next code gaps, largest first (fresh audit at `662a3ae6`;
+code gaps, separate from the live evidence each P0 waits on):
 
 1. Plain web has a UMP fetch transport, but its CORS
-   path to googlevideo is unproven and the Rust
-   `sabr_ump_request` path still rejects plain web.
-   Until a real-browser run
-   exists, the 60-second SABR item cannot run in a
-   phone browser (P0 2 and 3).
+   path to googlevideo is unproven in a real browser
+   and a rejected fetch has no runtime fallback to a
+   direct or manifest source, so the player can fail
+   outright. Until a real-browser run exists, the
+   60-second SABR item cannot run in a phone browser
+   (P0 2 and 3).
 2. Pairing is shell-only: plain web reports it
    unavailable, and the approver/recipient flows are
    proven against a fake transport, not a live sync

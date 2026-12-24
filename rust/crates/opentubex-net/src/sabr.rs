@@ -2523,7 +2523,11 @@ pub struct ByteRange {
 
 impl ByteRange {
     pub fn len(&self) -> u64 {
-        self.end.saturating_sub(self.start).saturating_add(1)
+        if self.is_empty() {
+            0
+        } else {
+            self.end.saturating_sub(self.start).saturating_add(1)
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2533,6 +2537,11 @@ impl ByteRange {
     /// The bytes this range names inside `raw`, `None` when the
     /// range is empty or reaches past the buffer.
     pub fn slice<'a>(&self, raw: &'a [u8]) -> Option<&'a [u8]> {
+        // Exactly one-before-start would otherwise slice as
+        // `start..start`, an empty segment the caller accepts.
+        if self.is_empty() {
+            return None;
+        }
         let start = usize::try_from(self.start).ok()?;
         let end = usize::try_from(self.end).ok()?.checked_add(1)?;
         raw.get(start..end)
@@ -6459,6 +6468,22 @@ mod tests {
             &raw,
             ByteRange { start: 0, end: 15 },
             ByteRange { start: 0, end: 15 },
+        )
+        .is_err());
+        // An empty init range (end one before start) names no
+        // init bytes: it must not slice as an empty init segment
+        // beside an otherwise valid sidx.
+        let empty = ByteRange { start: 16, end: 15 };
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.slice(&raw), None);
+        assert!(InitIndex::from_ranges(
+            &raw,
+            empty,
+            ByteRange {
+                start: 16,
+                end: raw.len() as u64 - 1
+            },
         )
         .is_err());
     }

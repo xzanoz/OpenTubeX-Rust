@@ -224,6 +224,45 @@ test('options.poTokenHook and session poToken pass through', async () => {
   assert.equal(await extractor.getPoToken('vid9'), 'hook-vid9')
 })
 
+// Every PO token entering the extractor gets the mint entry
+// points' shape rule: an oversized or non-websafe session,
+// explicit, or hook token is refused instead of being copied
+// into Innertube requests, and never rides the error.
+test('extractor PO tokens must be websafe and within the cap', async () => {
+  for (const badToken of ['A'.repeat(16_385), 'bad token!', '', 42]) {
+    const { library, calls } = mockLibrary({ poHook: async () => badToken })
+    const extractor = await createExtractor({ library })
+    await assert.rejects(extractor.getPoToken('vid1'), error => {
+      assert.equal(error.code, 'extractor/po-token-failed')
+      assert.ok(!error.message.includes('bad token'))
+      assert.ok(!error.message.includes('AAAA'))
+      return true
+    })
+    await rejectsWithCode(extractor.getBasicInfo('vid1'),
+      'extractor/po-token-failed')
+    assert.deepEqual(calls.getBasicInfo, [], 'bad hook token never reaches Innertube')
+  }
+  // A hook answering null is still "no token", not a failure.
+  const noToken = await createExtractor({
+    library: mockLibrary({ poHook: async () => null }).library
+  })
+  assert.equal(await noToken.getPoToken('vid1'), null)
+
+  const session = mockLibrary()
+  await rejectsWithCode(
+    createExtractor({ library: session.library, poToken: 'bad token!' }),
+    'extractor/invalid-argument')
+  assert.deepEqual(session.calls.create, [], 'bad session token refused before init')
+
+  const { library, calls } = mockLibrary({ poHook: async () => 'from-hook' })
+  const extractor = await createExtractor({ library })
+  await rejectsWithCode(
+    extractor.getBasicInfo('vid1', { poToken: 'A'.repeat(16_385) }),
+    'extractor/invalid-argument')
+  assert.deepEqual(calls.poHook, [], 'bad explicit token fails before the hook')
+  assert.deepEqual(calls.getBasicInfo, [])
+})
+
 test('host global holding the Innertube class alone, via globalName', async () => {
   const { library } = mockLibrary()
   globalThis.MyYoutubei = library.Innertube
