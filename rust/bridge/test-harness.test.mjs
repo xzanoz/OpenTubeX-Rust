@@ -56,6 +56,14 @@ test('runbook reaches a real phone honestly', () => {
   // passed cannot be flipped from the console.
   assert.match(html,
     /Object\.defineProperty\(gate, 'passed', \{ value: false/)
+  // The internal gate object is never handed out: __bridgeGate is a
+  // getter returning a fresh copy, so the console cannot replace the
+  // whole object or mutate checks/manualPending between publishes
+  // and copy that as harness output.
+  assert.match(html,
+    /Object\.defineProperty\(window, '__bridgeGate', \{/)
+  assert.match(html, /get: \(\) => JSON\.parse\(JSON\.stringify\(gate\)\)/)
+  assert.ok(!html.includes('window.__bridgeGate = gate'))
 })
 
 test('no false pass: secure context, clean downgrade, dist stamp', () => {

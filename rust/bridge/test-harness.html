@@ -489,8 +489,17 @@ const gate = {
 // passed is a non-writable false, not just a value publishGate
 // restores: assigning window.__bridgeGate.passed in the console
 // cannot flip a copied JSON to a pass this page never earned.
+// The internal gate object is never handed out either: assigning
+// it to window directly would let the console replace the
+// whole object (or mutate checks/manualPending between publishes)
+// and copy that as harness output. The getter returns a fresh JSON
+// copy per access, so mutating a copy changes nothing, and with no
+// setter the property itself cannot be reassigned.
 Object.defineProperty(gate, 'passed', { value: false, enumerable: true })
-window.__bridgeGate = gate
+Object.defineProperty(window, '__bridgeGate', {
+  enumerable: true,
+  get: () => JSON.parse(JSON.stringify(gate))
+})
 
 function publishGate () {
   // Which page/origin produced the evidence; pathname only, so a
