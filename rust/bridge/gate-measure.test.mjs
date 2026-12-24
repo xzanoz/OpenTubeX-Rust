@@ -1469,3 +1469,43 @@ test('image-set string candidates are counted, not clean', async () => {
   assert.match(report.externalWarning, /cross-origin assets/)
   assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
 })
+
+test('declarative shadow DOM loads are counted, not clean', async () => {
+  // A plain <template> is inert until cloned, but
+  // shadowrootmode makes the parser attach the content as a
+  // shadow root with no JS: an <img>/stylesheet/script inside
+  // loads like light DOM, and stripping it with the inert
+  // templates hid that weight from both totals. A plain
+  // template nested inside the shadow content stays inert.
+  const page = 'http://127.0.0.1:9/app/'
+  const shadow = '<div><template shadowrootmode="open">' +
+    '<img src="https://cdn.example/hero.png">' +
+    '<link rel="stylesheet" href="https://cdn.example/x.css">' +
+    "<script>import('https://cdn.example/bundle')</script>" +
+    '<template><img src="https://cdn.example/inert.png"></template>' +
+    '</template></div>'
+  assert.equal(externalAssetCount(shadow, page), 3)
+  assert.deepEqual(assetUrls(
+    '<div><template shadowrootmode="closed">' +
+    '<img src="hero.png"></template></div>', page),
+    ['http://127.0.0.1:9/app/hero.png'])
+  assert.equal(externalAssetCount(
+    '<template><img src="https://cdn.example/hero.png"></template>',
+    page), 0)
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 5, head: 'abcdef0',
+    fetchImpl: async url => url.endsWith('.wasm')
+      ? new Response('\0asm' + 'x'.repeat(70000),
+          { headers: { 'content-type': 'application/wasm' } })
+      : url.includes('app.js')
+        ? new Response(url.includes('/old/') ? 'y' : 'x')
+        : htmlRes('<script src="app.js"></script>' +
+            "<script>init('./app_bg.wasm')</script>" +
+            (url.includes('/old/') ? '' : shadow)) })
+  assert.equal(report.passed, false)
+  assert.equal(report.new.runs[0].externalAssetCount, 3)
+  assert.equal(report.old.runs[0].externalAssetCount, 0)
+  assert.match(report.externalWarning, /cross-origin assets/)
+  assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
+})

@@ -416,9 +416,14 @@ test('console-shaped secrets and normalized claims fail closed', async () => {
   // The harness redactor is the desktop console's: fullwidth,
   // entity, invisible, path, and stream-key shapes, plus an
   // arrow/dash separator and a dotted label, never keep the
-  // value behind them.
+  // value behind them. A percent-encoded, homoglyph, or
+  // small-cap letter inside the label hides it the same way.
   for (const title of [
     'ｔｏｋｅｎ：planted-fw',
+    'tok%65n=planted-percent-letter',
+    't\u03bfken=planted-greek',
+    'p\u0430ssword=planted-cyrillic',
+    '\u1d1b\u1d0f\u1d0b\u1d07\u0274=planted-smallcaps',
     'token&#61planted-entity',
     'tok\u{e0100}en=planted-vs',
     'token -> planted-arrow',
@@ -449,6 +454,8 @@ test('console-shaped secrets and normalized claims fail closed', async () => {
   const claim = 'a'.repeat(40)
   for (const extra of [
     { 'ｃｏｄｅ': 403 },
+    { 'st\u0430tus': 'failed' },
+    { 'st%61tus': 'failed' },
     { 'de\u200btail': 'gone' },
     { result: { meta: { 'ｅｒｒｏｒ': 'gone' } } },
     { '3rr0r': 'gone' },

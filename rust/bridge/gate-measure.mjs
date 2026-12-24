@@ -93,6 +93,11 @@ const decodeEntities = value => value
 // fallback content, and everything after <plaintext>. Counting
 // them let a fake './app_bg.wasm' mention inside any of those
 // satisfy the wasm requirement for a build that loads no wasm.
+// A declarative shadow DOM template is the exception: with
+// shadowrootmode the parser attaches its content as a shadow
+// root with no JS at all, so an <img> or stylesheet link inside
+// loads exactly like one in the light DOM, and stripping it
+// like a plain template hid that weight from both totals.
 function inertStripped(html) {
   html = html.replace(/<!--[\s\S]*?-->/g, '')
   let out = ''
@@ -103,14 +108,19 @@ function inertStripped(html) {
     out += rest.slice(0, open.index)
     let depth = 1
     let end = -1
+    let closeStart = -1
     const tag = /<\/?template\b[^>]*>/gi
     tag.lastIndex = open.index + open[0].length
     let match
     while ((match = tag.exec(rest))) {
       depth += match[0].startsWith('</') ? -1 : 1
-      if (!depth) { end = tag.lastIndex; break }
+      if (!depth) { end = tag.lastIndex; closeStart = match.index; break }
     }
     if (end === -1) break
+    if (/[\s/]shadowrootmode\s*=/i.test(open[0])) {
+      out += inertStripped(
+        rest.slice(open.index + open[0].length, closeStart))
+    }
     rest = rest.slice(end)
   }
   return out

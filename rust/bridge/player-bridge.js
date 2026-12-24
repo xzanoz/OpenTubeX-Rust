@@ -106,7 +106,7 @@ const positionView = video => ({
  * invalid-argument, po-token-failed, request-failed, no-player),
  * player/* (library-missing, library-invalid, invalid-argument,
  * init-failed, operation-failed, destroyed, sabr-unsupported,
- * external-unsupported),
+ * sabr-transport-unavailable, external-unsupported),
  * po-token/* (invalid-argument,
  * library-missing, library-invalid, challenge-failed, mint-failed),
  * bridge/* (invalid-argument, no-player).
@@ -193,6 +193,15 @@ function requireFunction(value, name, code) {
 // naming the injection points instead of faking a segment.
 
 const sabrUnsupported = message => bridgeFail('player/sabr-unsupported', message)
+
+// Classification marker on the one plain-web transport failure a
+// caller can recover from without a segment: the page fetch itself
+// was rejected (network or CORS) before any UMP bytes arrived.
+// HTTP answers and host-hook failures do not carry it, so they never
+// trigger the direct/manifest fallback in loadSabr.
+const SABR_PLAIN_WEB_FETCH_REJECTED = 'plain-web-ump-fetch-rejected'
+const isPlainWebUmpFetchRejected = error =>
+  error?.sabrTransportFailure === SABR_PLAIN_WEB_FETCH_REJECTED
 
 let hostSabrUmpRequest = null
 
@@ -2622,9 +2631,11 @@ export function createWebSabrUmpRequest({ fetch: fetchImpl, formats } = {}) {
         throw bridgeFail('player/operation-failed',
           'SABR segment request aborted')
       }
-      throw bridgeFail('player/operation-failed',
+      const failure = bridgeFail('player/operation-failed',
         'plain-web SABR UMP POST failed (network or CORS); ' +
         'no segment was received')
+      failure.sabrTransportFailure = SABR_PLAIN_WEB_FETCH_REJECTED
+      throw failure
     }
     if (!response?.ok) {
       throw bridgeFail('player/operation-failed',
@@ -2701,11 +2712,14 @@ export function createSabrSchemePlugin(sabrData, {
   segmentRequest = null, umpRequest = null, innertubeClientVersion = null,
   shaka = null, initIndexRequest = null, initIndexDocuments = null,
   requestInitIndex = null, manifestData = null, hasInitIndexSource = null,
-  onSabrEvent = null, sessionRetryLimit = 6, sessionRetryBudgetMs = 20_000
+  onSabrEvent = null, onTransportFailure = null,
+  sessionRetryLimit = 6, sessionRetryBudgetMs = 20_000
 } = {}) {
   requireFunction(segmentRequest, 'sabrSegmentRequest', 'player/invalid-argument')
   requireFunction(umpRequest, 'sabrUmpRequest', 'player/invalid-argument')
   requireFunction(onSabrEvent, 'onSabrEvent', 'player/invalid-argument')
+  requireFunction(onTransportFailure, 'onTransportFailure',
+    'player/invalid-argument')
   for (const [value, name] of [
     [sessionRetryLimit, 'sessionRetryLimit'],
     [sessionRetryBudgetMs, 'sessionRetryBudgetMs']
@@ -2800,6 +2814,12 @@ export function createSabrSchemePlugin(sabrData, {
     }
   }
   let cleanedUp = false
+  // Plain-web fallback gate: only a fetch rejection before the
+  // first media segment is delivered may switch sources; after
+  // media arrived the failure stands as a playback error instead
+  // of silently restarting on another source mid-stream.
+  let mediaDelivered = false
+  let transportFailureNotified = false
   // Set on RELOAD_PLAYER_RESPONSE: the session is done, other
   // in-flight requests abort and later ones fail fast (the app's
   // playerReloadRequested), instead of POSTing withheld media
@@ -2908,6 +2928,7 @@ export function createSabrSchemePlugin(sabrData, {
       const cached = !isLiveHead && formatId && segmentCache.get(
         `${formatId}|${isInit ? 'init' : hostSequenceNumber}`)
       if (cached) {
+        if (!isInit) mediaDelivered = true
         if (targetDurationMs) {
           noteLiveSegment(streamKind, sequenceNumber,
             windowGeneration ?? 0, cached)
@@ -2971,6 +2992,11 @@ export function createSabrSchemePlugin(sabrData, {
             aborted
           ])
         } catch (error) {
+          if (isPlainWebUmpFetchRejected(error) && !mediaDelivered &&
+              !transportFailureNotified) {
+            transportFailureNotified = true
+            try { onTransportFailure?.(error) } catch { /* caller sink gone */ }
+          }
           if (error instanceof BridgeError) throw error
           throw bridgeFail('player/operation-failed',
             'SABR segment request failed', error)
@@ -3005,6 +3031,7 @@ export function createSabrSchemePlugin(sabrData, {
               fromCache: false
             }
           }
+          if (!isInit) mediaDelivered = true
           return {
             uri: result.uri ?? uri,
             originalUri: uri,
@@ -3059,6 +3086,7 @@ export function createSabrSchemePlugin(sabrData, {
               `SABR segment for ${formatId} is ${segment.byteLength} bytes, ` +
               `MediaHeader promised ${segment.expectedBytes}`)
           }
+          if (!isInit) mediaDelivered = true
           if (targetDurationMs) {
             noteLiveSegment(streamKind, sequenceNumber,
               windowGeneration ?? 0, segment)
@@ -3188,7 +3216,12 @@ export function createSabrSchemePlugin(sabrData, {
  * initIndexRequest / initIndexDocuments (raw init/index documents for
  * the parser and the scheme plugin, shared and cached; documents also
  * read from sabrData.initIndexDocuments), liveHeadRequest (live head
- * source; default asks the scheme plugin's scheme:live request).
+ * source; default asks the scheme plugin's scheme:live request),
+ * onTransportFailure (called once when the plain-web UMP fetch is
+ * rejected, network or CORS, before any media segment arrived;
+ * loadSabr uses it for its direct/manifest fallback, a standalone
+ * caller decides itself; a ready sabrSchemePlugin cannot be wired
+ * for it).
  * cleanup also aborts in-flight init/index requests and drops caches.
  */
 export function setupSabr(shaka, sabrData, options = {}) {
@@ -3196,14 +3229,16 @@ export function setupSabr(shaka, sabrData, options = {}) {
     segmentRequest = null, umpRequest = null, parseManifest = null,
     sabrManifestParser = null, sabrSchemePlugin = null, manifestData = null,
     innertubeClientVersion = null, initIndexRequest = null,
-    initIndexDocuments = null, onSabrEvent = null, liveHeadRequest = null
+    initIndexDocuments = null, onSabrEvent = null, liveHeadRequest = null,
+    onTransportFailure = null
   } = options ?? {}
   for (const [value, name] of [
     [segmentRequest, 'sabrSegmentRequest'], [umpRequest, 'sabrUmpRequest'],
     [parseManifest, 'parseSabrManifest'],
     [sabrManifestParser, 'sabrManifestParser'], [sabrSchemePlugin, 'sabrSchemePlugin'],
     [initIndexRequest, 'sabrInitIndexRequest'], [onSabrEvent, 'onSabrEvent'],
-    [liveHeadRequest, 'sabrLiveHeadRequest']
+    [liveHeadRequest, 'sabrLiveHeadRequest'],
+    [onTransportFailure, 'onTransportFailure']
   ]) {
     requireFunction(value, name, 'player/invalid-argument')
   }
@@ -3236,7 +3271,7 @@ export function setupSabr(shaka, sabrData, options = {}) {
   }
   const schemePlugin = sabrSchemePlugin ?? createSabrSchemePlugin(data, {
     segmentRequest, umpRequest: umpRequest ?? fallbackUmpRequest,
-    shaka, manifestData, onSabrEvent,
+    shaka, manifestData, onSabrEvent, onTransportFailure,
     requestInitIndex: initIndex.resolve,
     hasInitIndexSource: initIndex.hasSource
   })
@@ -3440,6 +3475,71 @@ function resolveExternalSource(url, { kind, embed, mimeType }) {
       'so it cannot be told from a page URL; supply mimeType from the source')
   }
   return { kind: 'direct', mimeType: resolved }
+}
+
+// Direct/manifest source a loadSabr caller already has, for the
+// plain-web UMP fetch-rejection fallback: an explicit fallbackSource
+// (a URL string, or { url, mimeType, kind }) wins, then a
+// fallbackSource / dashManifestUrl / hlsManifestUrl / manifestSrc /
+// directUrl the caller embedded in the manifest or sabrData. An
+// explicit source that cannot play is an invalid argument before
+// anything is torn down; an embedded candidate that cannot play is
+// skipped, since it was never promised as a fallback. Returns
+// { url, mimeType } or null; never invents a source.
+function resolveSabrFallbackSource(explicit, manifest, sabrData) {
+  const resolve = candidate => {
+    const source = typeof candidate === 'string'
+      ? { url: candidate } : candidate
+    if (!source || typeof source !== 'object' || Array.isArray(source)) {
+      throw invalidArgument(
+        'fallbackSource must be a URL string or { url, mimeType }',
+        'player/invalid-argument')
+    }
+    const resolved = resolveExternalSource(source.url, {
+      kind: source.kind, mimeType: source.mimeType
+    })
+    return { url: source.url, mimeType: resolved.mimeType }
+  }
+  if (explicit != null) {
+    try {
+      return resolve(explicit)
+    } catch (error) {
+      if (error instanceof BridgeError &&
+          error.code === 'player/invalid-argument') throw error
+      throw invalidArgument(
+        `fallbackSource is not playable here: ${error.message}`,
+        'player/invalid-argument')
+    }
+  }
+  const embedded = []
+  for (const holder of [manifest, sabrData]) {
+    if (!holder || typeof holder !== 'object') continue
+    if (holder.fallbackSource != null) embedded.push(holder.fallbackSource)
+    if (typeof holder.dashManifestUrl === 'string') {
+      embedded.push({ url: holder.dashManifestUrl,
+        mimeType: 'application/dash+xml' })
+    }
+    if (typeof holder.dashUrl === 'string') {
+      embedded.push({ url: holder.dashUrl, mimeType: 'application/dash+xml' })
+    }
+    if (typeof holder.hlsManifestUrl === 'string') {
+      embedded.push({ url: holder.hlsManifestUrl,
+        mimeType: 'application/x-mpegurl' })
+    }
+    if (typeof holder.hlsUrl === 'string') {
+      embedded.push({ url: holder.hlsUrl, mimeType: 'application/x-mpegurl' })
+    }
+    for (const name of ['manifestSrc', 'directUrl']) {
+      if (typeof holder[name] === 'string') {
+        embedded.push({ url: holder[name],
+          mimeType: holder.fallbackMimeType ?? holder.mimeType })
+      }
+    }
+  }
+  for (const candidate of embedded) {
+    try { return resolve(candidate) } catch { /* not a usable fallback */ }
+  }
+  return null
 }
 
 /**
@@ -3851,9 +3951,22 @@ async function createPlayerOnce(options, forget) {
      * innertubeClientVersion (or a per-load one) is injected into
      * sabrData.clientInfo and forwarded segment requests. Without
      * sabrData the host must already have registered the parser and
-     * scheme itself. This only wires the plugins up: whether the
-     * SABR session then plays is Shaka's and YouTube's answer, and no
-     * test here proves real YouTube playback.
+     * scheme itself. Plain-web only: when the page UMP fetch itself
+     * is rejected (network or CORS) before any media segment
+     * arrived, the player switches once to the direct/manifest
+     * fallbackSource the caller already has (explicit option, else
+     * one embedded in the manifest/sabrData; see
+     * resolveSabrFallbackSource) and emits sabr:transport-fallback,
+     * whether the rejection lands during this load or on the first
+     * segment request after it resolved. With no fallback source
+     * the load rejects player/sabr-transport-unavailable (and
+     * sabr:transport-failed fires when it lands after the load
+     * resolved) instead of a generic Shaka failure. Host-hook and
+     * HTTP failures never switch sources, and neither does a
+     * rejection after media arrived. Whether the SABR session then
+     * plays is Shaka's and YouTube's answer, and no test here
+     * proves real YouTube playback or that googlevideo answers a
+     * cross-origin POST from the app origin.
      */
     async loadSabr(manifest, {
       startTime = null, sabrData = null, sabrSegmentRequest: loadSegmentRequest,
@@ -3862,7 +3975,8 @@ async function createPlayerOnce(options, forget) {
       sabrInitIndexRequest: loadInitIndexRequest,
       sabrInitIndexDocuments: loadInitIndexDocuments,
       onSabrEvent: loadOnSabrEvent,
-      innertubeClientVersion: loadClientVersion
+      innertubeClientVersion: loadClientVersion,
+      fallbackSource = null
     } = {}) {
       const bad = message => invalidArgument(message, 'player/invalid-argument')
       if (startTime != null &&
@@ -3892,10 +4006,72 @@ async function createPlayerOnce(options, forget) {
       requireFunction(loadInitIndexRequest, 'sabrInitIndexRequest',
         'player/invalid-argument')
       requireFunction(loadOnSabrEvent, 'onSabrEvent', 'player/invalid-argument')
+      // Validated before teardown, like loadExternal: a malformed
+      // explicit fallback must not kill the stream already playing.
+      const fallback = resolveSabrFallbackSource(
+        fallbackSource, manifest, sabrData)
       assertAlive()
       teardownCurrentStream()
       const generation = streamGeneration
       const superseded = () => generation !== streamGeneration
+      const emitSabr = (type, detail) => {
+        emit(type, detail)
+        try { (loadOnSabrEvent ?? onSabrEvent)?.(type, detail) } catch { /* sink gone */ }
+      }
+      // Plain-web fetch rejection before any media segment (the
+      // scheme plugin gates on that and calls once). It can land
+      // while player.load below is still awaiting the manifest
+      // parse, or on the first segment request after that load
+      // already resolved; both paths funnel into the one fallback
+      // switch, and a superseded/destroyed stream never switches.
+      let transportFailure = null
+      let sabrLoadSettled = false
+      let fallbackStarted = false
+      const fallbackAfterTransportFailure = async () => {
+        if (fallbackStarted || superseded() || destroyed) return undefined
+        fallbackStarted = true
+        const detail = {
+          scheme: manifest.scheme,
+          reason: SABR_PLAIN_WEB_FETCH_REJECTED
+        }
+        teardownCurrentStream()
+        if (!fallback) {
+          emitSabr('sabr:transport-failed', { ...detail, fallback: false })
+          throw bridgeFail('player/sabr-transport-unavailable',
+            'plain-web SABR UMP fetch was rejected (network or CORS) ' +
+            'before any segment arrived and no direct/manifest ' +
+            'fallback source was supplied')
+        }
+        const fallbackGeneration = streamGeneration
+        let loaded
+        try {
+          loaded = await player.load(fallback.url, startTime, fallback.mimeType)
+        } catch (error) {
+          emitSabr('sabr:transport-failed',
+            { ...detail, fallback: true, fallbackFailed: true })
+          throw bridgeFail('player/operation-failed',
+            'plain-web SABR UMP fetch was rejected (network or CORS) ' +
+            'before any segment arrived and the direct/manifest ' +
+            'fallback load failed', error)
+        }
+        if (fallbackGeneration !== streamGeneration) {
+          throw bridgeFail('player/operation-failed',
+            'SABR fallback load superseded by a newer load, unload or destroy')
+        }
+        emitSabr('sabr:transport-fallback',
+          { ...detail, fallback: true, fallbackMimeType: fallback.mimeType })
+        return loaded
+      }
+      const onTransportFailure = error => {
+        if (transportFailure || superseded() || destroyed) return
+        transportFailure = error
+        if (sabrLoadSettled) {
+          // loadSabr already resolved; the switch (or its honest
+          // failure event) is the outcome now, never an unhandled
+          // rejection in the segment request that reported it.
+          fallbackAfterTransportFailure().catch(() => {})
+        }
+      }
       if (sabrData != null) {
         const clientVersion = loadClientVersion ?? bridgeClientVersion
         let cleanup
@@ -3932,7 +4108,8 @@ async function createPlayerOnce(options, forget) {
                 ;(loadOnSabrEvent ?? onSabrEvent)?.(type, detail)
               },
               manifestData: manifest,
-              innertubeClientVersion: clientVersion
+              innertubeClientVersion: clientVersion,
+              onTransportFailure
             })
         } catch (error) {
           if (error instanceof BridgeError) throw error
@@ -3952,12 +4129,27 @@ async function createPlayerOnce(options, forget) {
       const uri = `data:${SABR_MANIFEST_MIME_TYPE},${encodeURIComponent(JSON.stringify(manifest))}`
       try {
         const loaded = await player.load(uri, startTime, SABR_MANIFEST_MIME_TYPE)
+        sabrLoadSettled = true
         if (superseded()) {
           throw bridgeFail('player/operation-failed',
             'SABR load superseded by a newer load, unload or destroy')
         }
+        // The fetch was rejected during the load but Shaka still
+        // resolved it (no segment will follow): switch now rather
+        // than report a SABR load that cannot play.
+        if (transportFailure) return await fallbackAfterTransportFailure()
         return loaded
       } catch (error) {
+        sabrLoadSettled = true
+        // Plain-web fetch rejected before any segment: Shaka wraps
+        // the segment failure in its own error, so the recorded
+        // transport failure, not this error's shape, decides.
+        if (!superseded() && transportFailure && !fallbackStarted) {
+          return await fallbackAfterTransportFailure()
+        }
+        if (error instanceof BridgeError &&
+            (error.code === 'player/sabr-transport-unavailable' ||
+             fallbackStarted)) throw error
         // Only the current stream's failure tears its registration
         // down; a superseded load's late rejection must not
         // unregister the newer stream.
@@ -6619,7 +6811,16 @@ export async function send(json) {
         startTime: command.startTime ?? 0,
         sabrData: command.sabrData ?? null,
         sabrInitIndexDocuments: command.initIndexDocuments ?? undefined,
-        innertubeClientVersion: command.innertubeClientVersion ?? undefined
+        innertubeClientVersion: command.innertubeClientVersion ?? undefined,
+        // Direct/manifest source the caller already resolved, for
+        // the plain-web UMP fetch-rejection fallback; plain data,
+        // so it crosses JSON like sabrData does.
+        fallbackSource: command.fallbackSource ??
+          (command.fallbackUrl != null
+            ? { url: command.fallbackUrl, mimeType: command.fallbackMimeType }
+            : command.manifestSrc != null
+              ? { url: command.manifestSrc, mimeType: command.mimeType }
+              : undefined)
       })
       if (command.autoplay) await player.play()
       return loaded

@@ -470,14 +470,15 @@ fn custom_args_have_positional(arguments: &[String]) -> bool {
                 Some((option, _)) => (format!("--{option}"), true),
                 None => (argument.clone(), false),
             };
-            // `--netrc` and `--progress` are booleans whose names
-            // prefix value options (`--netrc-location`,
-            // `--progress-template`); every other exact option
+            // `--netrc`, `--progress`, and `--geo-bypass` are
+            // booleans whose names prefix value options
+            // (`--netrc-location`, `--progress-template`,
+            // `--geo-bypass-country`); every other exact option
             // here that prefixes a value option takes a value
             // itself, and an abbreviation yt-dlp finds ambiguous
             // errors out before anything downloads.
             expecting_value = !attached
-                && !matches!(option.as_str(), "--netrc" | "--progress")
+                && !matches!(option.as_str(), "--netrc" | "--progress" | "--geo-bypass")
                 && VALUE_CUSTOM_ARGS
                     .iter()
                     .any(|value| value.starts_with(&option));
@@ -4993,14 +4994,16 @@ mod tests {
         // media-URL validation and with the configured cookies
         // sent to it, so it is refused wherever it sits: alone,
         // after a boolean, after an attached value, and after
-        // the boolean `--netrc`/`--progress` whose names prefix
-        // value options. A search prefix is a positional too.
+        // the boolean `--netrc`/`--progress`/`--geo-bypass` whose
+        // names prefix value options. A search prefix is a
+        // positional too.
         for custom in [
             vec!["https://example.com/watch"],
             vec!["--no-playlist", "https://example.com/watch"],
             vec!["--format=best", "ytsearch:term"],
             vec!["--netrc", "https://example.com/watch"],
             vec!["--progress", "https://example.com/watch"],
+            vec!["--geo-bypass", "https://example.com/watch"],
             vec!["-x", "example.com/watch"],
             vec!["-"],
             // An option still waiting for its value would take
@@ -5033,6 +5036,8 @@ mod tests {
             vec!["-xf", "best"],
             vec!["-fbest", "--write-thumbnail"],
             vec!["--netrc", "--write-thumbnail"],
+            vec!["--geo-bypass", "--write-thumbnail"],
+            vec!["--geo-bypass-country", "ID"],
         ] {
             let request = DownloadRequest {
                 custom_args: custom.iter().map(|arg| arg.to_string()).collect(),

@@ -1902,7 +1902,8 @@ fn parse_ump_response_inner(
                             });
                         }
                     }
-                } else if parsed.segment_error.is_none()
+                } else if !complete
+                    && parsed.segment_error.is_none()
                     && MediaHeader::decode(payload).is_some_and(|candidate| {
                         candidate.header_id == header.as_ref().expect("header selected").header_id
                     })
@@ -1934,12 +1935,19 @@ fn parse_ump_response_inner(
                 // cannot loop unbounded inside the media cap.
                 // Contributing parts are bounded by the bytes
                 // they carry.
-                let contributes = match &header {
-                    Some(selected) => read_ump_varint(payload).is_some_and(|(header_id, used)| {
-                        selected.names(header_id) && used < payload.len()
-                    }),
-                    None => false,
-                };
+                // Bytes after MEDIA_END never join the finished
+                // segment (the bridge parser's rule): with no
+                // promised length to catch them, they would ride
+                // into the player as part of it.
+                let contributes = !complete
+                    && match &header {
+                        Some(selected) => {
+                            read_ump_varint(payload).is_some_and(|(header_id, used)| {
+                                selected.names(header_id) && used < payload.len()
+                            })
+                        }
+                        None => false,
+                    };
                 if !contributes {
                     charge_metadata(1, 0)?;
                     if let Some((header_id, _)) = read_ump_varint(payload) {
@@ -1951,7 +1959,7 @@ fn parse_ump_response_inner(
                         }
                     }
                 }
-                if let Some(selected) = &header {
+                if let Some(selected) = header.as_ref().filter(|_| !complete) {
                     // A part too short to name its header is
                     // skipped whole, like the other malformed
                     // parts: it was charged above, and one stray
@@ -2030,9 +2038,18 @@ fn parse_ump_response_inner(
                         selected.names(header_id) && used == payload.len()
                     }) {
                         complete = true;
-                        // Later parts in the same response are ignored,
-                        // as the source aborts the response here.
-                        break;
+                        // The segment is closed, but the answer
+                        // is not over: session parts after
+                        // MEDIA_END (next-request policy cookie
+                        // and backoff, context updates, cuepoints,
+                        // redirect, protection status) still
+                        // belong to this response, as both JS
+                        // whole-body parsers read them. Dropping
+                        // them left the next request echoing stale
+                        // state and hid the attestation-pending
+                        // cue that arrives beside a delivered
+                        // segment. Only further media is shut
+                        // out, by the `complete` guards above.
                     }
                 }
             }
@@ -3985,7 +4002,8 @@ mod tests {
         body.extend(media_part(part_id::MEDIA, 2, b"aud"));
         body.extend(media_part(part_id::MEDIA, 2, b"io"));
         body.extend(media_part(part_id::MEDIA_END, 2, b""));
-        // Parts after MEDIA_END are ignored, even a redirect.
+        // Session parts after MEDIA_END still belong to the
+        // answer, even a redirect.
         let mut redirect = Vec::new();
         put_bytes_field(
             &mut redirect,
@@ -4000,7 +4018,42 @@ mod tests {
         assert_eq!(media.sequence_number, 2);
         assert_eq!(media.start_ms, 10_000);
         assert_eq!(media.duration_ms, Some(5_000));
-        assert_eq!(parsed.redirect_url, None);
+        assert_eq!(
+            parsed.redirect_url.as_deref(),
+            Some("https://rr1---sn-abc.googlevideo.com/late")
+        );
+    }
+
+    #[test]
+    fn session_parts_after_media_end_are_not_dropped() {
+        // The policy cookie and the attestation-pending status
+        // can ride after the segment they belong to; stopping
+        // the parse at MEDIA_END dropped both, so the next
+        // request echoed the stale cookie and no fresh token
+        // was minted before SABR withheld media. Media after
+        // the end marker still must not join the segment.
+        let mut body = media_header(1, &wanted().format_id, 2, false, Some(5));
+        body.extend(media_part(part_id::MEDIA, 1, b"audio"));
+        body.extend(media_part(part_id::MEDIA_END, 1, b""));
+        body.extend(media_part(part_id::MEDIA, 1, b"extra"));
+        let mut policy = Vec::new();
+        put_varint_field(&mut policy, 4, 250);
+        put_bytes_field(&mut policy, 7, b"cookie-bytes");
+        body.extend(part(part_id::NEXT_REQUEST_POLICY, &policy));
+        let mut protection = Vec::new();
+        put_varint_field(&mut protection, 1, 2);
+        body.extend(part(part_id::STREAM_PROTECTION_STATUS, &protection));
+
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media.unwrap().data, b"audio");
+        assert_eq!(parsed.segment_error, None);
+        assert_eq!(parsed.stream_protection_status, Some(2));
+        let policy = parsed.next_request_policy.unwrap();
+        assert_eq!(policy.backoff_time_ms, 250);
+        assert_eq!(
+            policy.playback_cookie.as_deref(),
+            Some(&b"cookie-bytes"[..])
+        );
     }
 
     #[test]

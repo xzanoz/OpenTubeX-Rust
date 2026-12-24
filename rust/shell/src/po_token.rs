@@ -1147,32 +1147,44 @@ fn require_object(value: &Value, name: &str) -> Result<(), String> {
     }
 }
 
-/// Whether a parsed interpreter host is a YouTube/Google host
-/// the interpreter is served from (`www.youtube.com` in every
-/// captured challenge). Suffix match on a dot boundary, so
-/// `evilyoutube.com` and `youtube.com.evil.invalid` fail; the
-/// URL parser has already lowercased and punycoded the host,
-/// so case and Unicode spellings cannot slip past. User-content
-/// domains (`googleusercontent.com`) are deliberately absent:
-/// code someone else uploaded is not Google's interpreter.
-/// `googleapis.com` is absent for the same reason: its storage
-/// hosts (`storage.googleapis.com`, a bucket's own
+/// Whether a parsed interpreter host is one the interpreter is
+/// served from (`www.youtube.com` in every captured challenge),
+/// matched exactly, never by domain suffix: a suffix match on
+/// `google.com` also admits its user-content subdomains
+/// (`drive.google.com`, `docs.google.com`, `sites.google.com`),
+/// which serve files someone else uploaded, and the youtube and
+/// gstatic wildcards are likewise wider than any captured
+/// challenge. That is the same uploaded-code class
+/// `googleusercontent.com` and `googleapis.com` are absent for:
+/// its storage hosts (`storage.googleapis.com`, a bucket's own
 /// `<bucket>.storage.googleapis.com`, `firebasestorage.googleapis.com`,
 /// the `www.googleapis.com` download endpoint) serve raw
 /// user-uploaded files with no redirect, so a renderer-chosen
 /// challenge naming one would run arbitrary uploaded code in
-/// the mint window. The GenerateIT API host
-/// (`jnn-pa.googleapis.com`) is unaffected: the bridge builds
-/// that URL itself, it never arrives as an interpreter URL.
+/// the mint window. The URL parser has already lowercased and
+/// punycoded the host, so case and Unicode spellings cannot
+/// slip past the exact match, and lookalikes (`evilyoutube.com`,
+/// `youtube.com.evil.invalid`) fail it outright. Widening this
+/// list is a deliberate shell change backed by a captured
+/// challenge naming the new host, never a renderer choice. The
+/// GenerateIT API host (`jnn-pa.googleapis.com`) is unaffected:
+/// the bridge builds that URL itself, it never arrives as an
+/// interpreter URL.
 fn interpreter_host(host: &str) -> bool {
-    [
-        "youtube.com",
-        "youtube-nocookie.com",
-        "google.com",
-        "gstatic.com",
-    ]
-    .iter()
-    .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+    matches!(
+        host,
+        "youtube.com"
+            | "www.youtube.com"
+            | "m.youtube.com"
+            | "music.youtube.com"
+            | "youtube-nocookie.com"
+            | "www.youtube-nocookie.com"
+            | "google.com"
+            | "www.google.com"
+            | "gstatic.com"
+            | "www.gstatic.com"
+            | "ssl.gstatic.com"
+    )
 }
 
 /// The challenge the bridge will run, judged before enqueueing.
@@ -3294,6 +3306,17 @@ mod tests {
             serde_json::json!(
                 "https://www.googleapis.com/download/storage/v1/b/bucket/o/i.js?alt=media"
             ),
+            // The same uploaded-code class under google.com
+            // itself: a domain-suffix pin admitted its
+            // user-content subdomains, so the pin is the exact
+            // host list, and every other subdomain of an allowed
+            // domain is refused however trusted it looks.
+            serde_json::json!("https://drive.google.com/uc?export=download&id=x"),
+            serde_json::json!("https://docs.google.com/document/d/x/export?format=txt"),
+            serde_json::json!("https://sites.google.com/site/x/i.js"),
+            serde_json::json!("https://accounts.google.com/i.js"),
+            serde_json::json!("https://studio.youtube.com/i.js"),
+            serde_json::json!("https://encrypted-tbn0.gstatic.com/i.js"),
             serde_json::json!("https://www.youtube.com:8443/i.js"),
             serde_json::json!("data:text/javascript,evil()"),
             serde_json::json!("https://user:secret@example.invalid/i.js"),
@@ -3316,8 +3339,12 @@ mod tests {
         for url in [
             "//www.youtube.com/s/player/botguard.js",
             "https://music.youtube.com/s/player/botguard.js",
+            "https://m.youtube.com/s/player/botguard.js",
+            "https://www.youtube-nocookie.com/s/player/botguard.js",
             "https://www.youtube.com:443/s/player/botguard.js",
             "https://www.google.com/js/th/botguard.js",
+            "https://www.gstatic.com/js/th/botguard.js",
+            "https://ssl.gstatic.com/js/th/botguard.js",
         ] {
             assert!(
                 bad(

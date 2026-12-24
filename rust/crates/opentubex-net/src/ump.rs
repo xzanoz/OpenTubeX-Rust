@@ -1825,8 +1825,7 @@ mod tests {
         encode_ump_part(&mut reload, part_id::RELOAD_PLAYER_RESPONSE, &[10, 0]);
         let media = segment_ump(248, 1_700_000_000_000, 1, false, &[21]);
         // A segment in the same answer as the reload still rides
-        // along raw. (Reload first: parts after MEDIA_END are
-        // ignored, as in the source, which aborts there.)
+        // along raw.
         let mut both = reload.clone();
         both.extend_from_slice(&media);
         let transport = QueueTransport::new(vec![

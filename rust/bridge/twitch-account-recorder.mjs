@@ -86,9 +86,12 @@
 //   one half of a compound (gbxra, g b x r a, accessGbxra,
 //   chatSnvyrq, result: 'snvyrq'), an Atbash spelling
 //   the same ways (glpvm, g l p v m, accessGlpvm,
-//   chatUzrovw, result: 'uzrovw'), and a Caesar shift by
+//   chatUzrovw, result: 'uzrovw'), a Caesar shift by
 //   any amount the same ways (uplfo, u p l f o,
-//   accessUplfo, chatGbjmfe, result: 'gbjmfe').
+//   accessUplfo, chatGbjmfe, result: 'gbjmfe'), and a
+//   base64 or hex spelling the same ways (dG9rZW4,
+//   d G 9 r Z W 4, accessdG9rZW4, 746f6b656e,
+//   result: 'ZmFpbGVk').
 // - Input is bounded: the CLI reads the snapshot as a stream and
 //   refuses it over 2 MiB (a growing file or a device such as
 //   /dev/zero cannot slip past a size check), a section over
@@ -343,6 +346,21 @@ const caesarWord = (word) =>
   /^[a-z]{3,}$/.test(word) && !LEET_WORDS.has(word)
     ? CAESAR.get(caesarSignature(word)) ?? null
     : null
+// A base64 or hex spelling (dG9rZW4, ZmFpbGVk, 746f6b656e)
+// names the same label or failure as its plain form, the
+// way the secret value itself already scrubbed in those
+// spellings. Exact decodings of known words only, so an
+// ordinary identifier or hex colour keeps its spelling;
+// base64 is case-sensitive, so its lookup keeps the case
+// as written while hex compares lowercased.
+const ENCODED = new Map()
+for (const word of LEET_WORDS) {
+  ENCODED.set(
+    Buffer.from(word).toString('base64').replace(/=+$/, ''), word)
+  ENCODED.set(Buffer.from(word).toString('hex'), word)
+}
+const encodedWord = (original, lower) =>
+  ENCODED.get(original) ?? ENCODED.get(lower) ?? null
 const leetForms = (word) => {
   let forms = ['']
   for (const ch of word) {
@@ -352,9 +370,13 @@ const leetForms = (word) => {
   }
   return forms
 }
-const foldWord = (lower, exactOnly) => {
-  if (lower.length < 2 || lower.length > 32 ||
-      LEET_WORDS.has(lower)) return null
+const foldWord = (lower, exactOnly, original = lower) => {
+  if (LEET_WORDS.has(lower)) return null
+  // Before the length cap: a long compound label in hex
+  // (authenticationcode) runs past it and still decodes.
+  const encoded = encodedWord(original, lower)
+  if (encoded) return encoded
+  if (lower.length < 2 || lower.length > 32) return null
   const candidates = []
   if (/[0123456789@$!+€|]/.test(lower)) {
     candidates.push(...leetForms(lower))
@@ -378,10 +400,11 @@ const foldWord = (lower, exactOnly) => {
   const exact = candidates.find((candidate) =>
     LEET_WORDS.has(candidate))
   if (exact) return exact
-  // A compound with one half reversed, ROT13, Atbash, or
-  // Caesar-shifted (nekotAccess, accessNekot, hasDeliaf,
-  // yekValue, accessGbxra, xrlValue, accessGlpvm,
-  // pvbValue, accessUplfo, uplfoValue) names the same
+  // A compound with one half reversed, ROT13, Atbash,
+  // Caesar-shifted, or base64/hex-encoded (nekotAccess,
+  // accessNekot, hasDeliaf, yekValue, accessGbxra,
+  // xrlValue, accessGlpvm, pvbValue, accessUplfo,
+  // uplfoValue, accessdG9rZW4, 746f6b656eValue) names the same
   // label or claim as its plain compound. A Caesar half
   // needs four letters: a three-letter half shifts to a
   // short label by chance too often (the exc of
@@ -408,6 +431,14 @@ const foldWord = (lower, exactOnly) => {
           lower.slice(i), true],
         [lower.length - i >= 4
           ? caesarWord(lower.slice(i)) ?? '' : '',
+          lower.slice(0, i), false],
+        [original.length === lower.length
+          ? encodedWord(original.slice(0, i), lower.slice(0, i)) ?? ''
+          : '',
+          lower.slice(i), true],
+        [original.length === lower.length
+          ? encodedWord(original.slice(i), lower.slice(i)) ?? ''
+          : '',
           lower.slice(0, i), false]
       ]
       for (const [knownSide, rest, knownFirst] of sides) {
@@ -446,10 +477,11 @@ const foldLeetReversed = (value) => value
   // joining to no known word (a b c, Top 10) stays as written.
   .replace(/\b[A-Za-z0-9@$!+€|](?:\s[A-Za-z0-9@$!+€|]){2,}\b/g,
     (match) => {
-      const joined = match.replace(/\s/g, '').toLowerCase()
+      const spaced = match.replace(/\s/g, '')
+      const joined = spaced.toLowerCase()
       return LEET_WORDS.has(joined)
         ? joined
-        : foldWord(joined, false) ?? match
+        : foldWord(joined, false, spaced) ?? match
     })
   // A separator-joined spelling (4pi-k3y, yek_ipa,
   // nekot-ssecca) joins to the label it poses as; exact
@@ -457,9 +489,10 @@ const foldLeetReversed = (value) => value
   // their spelling.
   .replace(/\b[A-Za-z0-9@$!+€|]+(?:[-_.][A-Za-z0-9@$!+€|]+)+\b/g,
     (joined) => foldWord(
-      joined.toLowerCase().replace(/[-_.]/g, ''), true) ?? joined)
+      joined.toLowerCase().replace(/[-_.]/g, ''), true,
+      joined.replace(/[-_.]/g, '')) ?? joined)
   .replace(/[!+]?[A-Za-z0-9@$€|]+(?:[!+][A-Za-z0-9@$€|]+)*/g,
-    (token) => foldWord(token.toLowerCase(), false) ?? token)
+    (token) => foldWord(token.toLowerCase(), false, token) ?? token)
 const stripInvisible = (value) => foldLeetReversed(
   foldLookalikes(decodeEscapes(
   value.normalize('NFKD').replace(INVISIBLE, '')

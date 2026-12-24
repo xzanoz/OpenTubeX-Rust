@@ -2207,3 +2207,75 @@ test('delivered and fulfilled false veto like sent and redeemed', () => {
       false, JSON.stringify(over))
   }
 })
+
+test('base64 and hex labels scrub; base64 and hex claims veto', () => {
+  // A base64 or hex spelling names the same credential as
+  // its plain form, as a secret key and in a neutral field:
+  // whole (padding or not, hex in either case), short,
+  // spaced, separator-joined, and as one half of a compound.
+  for (const extra of [
+    { 'dG9rZW4=': 'planted-secret-9' },
+    { dG9rZW4: 'planted-secret-9' },
+    { 'cGFzc3dvcmQ=': 'planted-secret-9' },
+    { a2V5: 'planted-secret-9' },
+    { '746f6b656e': 'planted-secret-9' },
+    { '746F6B656E': 'planted-secret-9' },
+    { '6b6579': 'planted-secret-9' },
+    { 'd G 9 r Z W 4': 'planted-secret-9' },
+    { 'dG9r-ZW4': 'planted-secret-9' },
+    { '746f-6b65-6e': 'planted-secret-9' },
+    { accessdG9rZW4: 'planted-secret-9' },
+    { dG9rZW4Value: 'planted-secret-9' },
+    { access746f6b656e: 'planted-secret-9' },
+    { '746f6b656eValue': 'planted-secret-9' },
+    { note: 'dG9rZW4=planted-secret-9' },
+    { note: '746f6b656e: planted-secret-9' }
+  ]) {
+    const snapshot = complete({ live: true, ...extra })
+    snapshot.chat.messages = [{ id: 'planted-secret-9' }]
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual([report.passed, report.sections.chat.ids],
+      [false, []], JSON.stringify(extra))
+    assert.ok(!JSON.stringify(report).includes('planted-secret-9'),
+      JSON.stringify(extra))
+  }
+  // The same spelling on a failure claim vetoes beside
+  // clean sections, as a field name, a compound half, a
+  // spaced value, and a claim value.
+  for (const extra of [
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      'ZXJyb3I=': 'boom' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      '6572726f72': 'boom' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      chatZmFpbGVk: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'ZmFpbGVk' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: '6661696c6564' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'Z m F p b G V k' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: 'ZmFsc2U=' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      kind: 'Zml4dHVyZQ==' } }
+  ]) {
+    assert.equal(
+      recordTwitchAccountEvidence(complete({ live: true, ...extra }))
+        .passed,
+      false, JSON.stringify(extra))
+  }
+  // Ordinary identifiers and hex that decode to no known
+  // label or claim keep their spelling: the clean snapshot
+  // still passes, even with the kept value posing as the
+  // chat id.
+  const neighbours = complete({
+    live: true,
+    note: 'author=keepme keyboard=keepme deadbeef=keepme ' +
+      'cafe1234=keepme sign-in channel-points',
+    deadbeef: 'keepme',
+    cafe1234: 'keepme',
+    chat: { status: 'sent', messages: [{ id: 'keepme' }] }
+  })
+  assert.equal(recordTwitchAccountEvidence(neighbours).passed, true)
+})

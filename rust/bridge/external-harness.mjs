@@ -236,12 +236,39 @@ const foldLeetReversed = (value) => value
 // their plain forms (a fullwidth token label, Bearer, or
 // colon), and an HTML-entity or percent-encoded letter,
 // space, or separator hides the same assignment
-// (tok&#101;n, token&#32;, access_token%3D): normalize
+// (tok&#101;n, tok%65n, token&#32;, access_token%3D): normalize
 // all before any pattern runs, as the recorder's claim
-// scan already does. Format characters (zero-width, bidi
+// scan already does. A Cyrillic or Greek homoglyph, or a
+// small-cap letter, names the same label too (a Greek
+// omicron inside token, a Cyrillic a inside password or
+// status): fold those lookalikes to the Latin letter they
+// pose as, by code point so the map itself cannot be
+// mistyped. Format characters (zero-width, bidi
 // marks and isolates), variation selectors, and combining
 // marks split a label or a credential past every pattern
 // below; they carry no evidence.
+const CONFUSABLES = new Map([
+  // Cyrillic lookalikes, lower then upper.
+  ...[0x430, 0x435, 0x43e, 0x440, 0x441, 0x445, 0x443, 0x456,
+    0x458, 0x455].map((point, i) =>
+    [String.fromCodePoint(point), 'aeopcxyijs'[i]]),
+  ...[0x410, 0x412, 0x415, 0x41a, 0x41c, 0x41d, 0x41e, 0x420,
+    0x421, 0x422, 0x425, 0x406, 0x408, 0x405].map((point, i) =>
+    [String.fromCodePoint(point), 'ABEKMHOPCTXIJS'[i]]),
+  // Greek lookalikes, lower then upper.
+  ...[0x3bf, 0x3b1, 0x3b5, 0x3b9, 0x3ba, 0x3bd, 0x3c1, 0x3c4,
+    0x3c5, 0x3c7, 0x3c9, 0x3c2].map((point, i) =>
+    [String.fromCodePoint(point), 'oaeikvptuxwc'[i]]),
+  ...[0x391, 0x392, 0x395, 0x397, 0x399, 0x39a, 0x39c, 0x39d,
+    0x39f, 0x3a1, 0x3a4, 0x3a7, 0x396].map((point, i) =>
+    [String.fromCodePoint(point), 'ABEHIKMNOPTXZ'[i]]),
+  // Small-cap letters (no q or x form exists).
+  ...[0x1d00, 0x299, 0x1d04, 0x1d05, 0x1d07, 0xa730, 0x262,
+    0x29c, 0x26a, 0x1d0a, 0x1d0b, 0x29f, 0x1d0d, 0x274, 0x1d0f,
+    0x1d18, 0x280, 0xa731, 0x1d1b, 0x1d1c, 0x1d20, 0x1d21, 0x28f,
+    0x1d22].map((point, i) =>
+    [String.fromCodePoint(point), 'abcdefghijklmnoprstuvwyz'[i]])
+])
 const normalizeFreeText = (value) => {
   // Decompose first, or NFKC composes a combining mark
   // back into the letter it was splitting (toke + acute).
@@ -255,10 +282,17 @@ const normalizeFreeText = (value) => {
         (point >= 32 && point <= 126)
         ? String.fromCharCode(point) : entity
     })
-  // Twice, so a double-encoded separator (%253D) also lands.
+    .replace(/[^\x00-\x7f]/g, (ch) => CONFUSABLES.get(ch) ?? ch)
+  // Twice, so a double-encoded separator (%253D) or letter
+  // (tok%2565n) also lands. Any printable ASCII, not only
+  // the separator: a percent-encoded letter inside the
+  // label hides the assignment the same way.
   for (let pass = 0; pass < 2; pass++) {
-    text = text.replace(/%25/gi, '%').replace(/%(3d|3a|20|09)/gi,
-      (encoded, hex) => String.fromCharCode(parseInt(hex, 16)))
+    text = text.replace(/%([0-9a-f]{2})/gi, (encoded, hex) => {
+      const point = parseInt(hex, 16)
+      return point === 9 || (point >= 32 && point <= 126)
+        ? String.fromCharCode(point) : encoded
+    })
   }
   return text.replace(
     /[\p{Cf}\p{Mn}\p{Me}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '')

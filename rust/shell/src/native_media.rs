@@ -1437,6 +1437,63 @@ mod cast_mux_tests {
         proxy.stop();
     }
 
+    // The media proxies are LAN-only at their own boundary, not
+    // just at discovery: a public (or otherwise non-LAN) device
+    // address is refused before any socket binds, for the muxed
+    // cast server and the plain proxy alike, while private,
+    // link-local, unique-local, and loopback receivers pass.
+    #[test]
+    fn cast_proxies_refuse_non_lan_receivers() {
+        for address in [
+            "8.8.8.8",
+            "100.64.0.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "0.0.0.0",
+            "::ffff:8.8.8.8",
+            "2606:4700:4700::1111",
+        ] {
+            match start_media_proxy("https://example.com/v.mp4", address) {
+                Err(error) => assert!(error.contains("not a LAN address"), "{error}"),
+                Ok(proxy) => {
+                    proxy.stop();
+                    panic!("non-LAN receiver {address} was served");
+                }
+            }
+            assert!(
+                start_cast_media_proxy(
+                    Some(stream(
+                        "https://example.com/v.mp4",
+                        "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                    )),
+                    None,
+                    address,
+                    None,
+                    0.0,
+                    0.0,
+                )
+                .is_err(),
+                "non-LAN receiver {address} was served"
+            );
+        }
+        for address in [
+            "192.168.1.5",
+            "10.0.0.5",
+            "172.16.0.1",
+            "169.254.1.1",
+            "127.0.0.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:192.168.1.5",
+        ] {
+            assert!(
+                is_lan_receiver(address.parse().unwrap()),
+                "{address} refused"
+            );
+        }
+    }
+
     /// Serves `files` by path on loopback with Range support,
     /// the way a googlevideo upstream answers the relays.
     fn serve_files(files: Vec<(&'static str, Vec<u8>)>) -> u16 {
@@ -1860,10 +1917,31 @@ impl CastMediaProxy {
     }
 }
 
+/// Whether `ip` can be a cast receiver: a private or link-local
+/// LAN address, or loopback for a receiver on this machine.
+/// Discovery already refuses SSDP/mDNS senders outside the LAN
+/// (`parse_ssdp_location`, `parse_mdns_response`); the media
+/// proxies check again at their own boundary, so a device
+/// address that reached them some other way (a stale or
+/// hand-built device record) cannot aim the token URL's
+/// allowlist, or the bind address chosen toward it, at a public
+/// host. A LAN numbered from public space is refused here just
+/// as discovery refuses its senders.
+fn is_lan_receiver(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            // Loopback, unique-local fc00::/7, link-local fe80::/10.
+            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 /// Starts the cast media server for `primary` plus an optional
 /// separate `audio` stream, bound to the local address that
 /// routes toward `device_address`; only that device address may
-/// fetch from it.
+/// fetch from it, and it must be a LAN (or loopback) address.
 ///
 /// This is the caller `plan_cast_mux` was waiting for: a single
 /// stream that already carries its audio is served through the
@@ -1887,6 +1965,9 @@ pub fn start_cast_media_proxy(
     let device_ip: IpAddr = device_address
         .parse()
         .map_err(|_| "casting device address is not an IP address".to_string())?;
+    if !is_lan_receiver(device_ip) {
+        return Err("casting device address is not a LAN address".to_string());
+    }
     let local_ip = local_address_toward(device_ip)?;
     start_cast_media_proxy_on(
         primary,
@@ -2610,11 +2691,15 @@ impl Drop for MediaProxy {
 /// Starts the proxy for `media_url` (already validated by the
 /// caller; revalidated here and on every redirect hop), bound to
 /// the local address that routes toward `device_address`, and only
-/// that device address may fetch from it.
+/// that device address may fetch from it. The device must be a
+/// LAN (or loopback) address, as in `start_cast_media_proxy`.
 pub fn start_media_proxy(media_url: &str, device_address: &str) -> Result<MediaProxy, String> {
     let device_ip: IpAddr = device_address
         .parse()
         .map_err(|_| "casting device address is not an IP address".to_string())?;
+    if !is_lan_receiver(device_ip) {
+        return Err("casting device address is not a LAN address".to_string());
+    }
     let local_ip = local_address_toward(device_ip)?;
     start_media_proxy_on(media_url, local_ip, device_ip, false)
 }

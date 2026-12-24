@@ -2744,8 +2744,9 @@ fn pairing_status_at<T: PairingTransport>(
         _ => unreachable!("take_pollable only returns recipient or inviter"),
     };
     let origin = flow.origin.clone();
-    // Set once the server hands the sealed transfer over:
-    // from there every failure is terminal for this flow
+    // Set once the server answers the consume, usable
+    // transfer or not: from there every failure is
+    // terminal for this flow
     // (the source releases the receiver on any poll error),
     // so a later poll cannot consume the spent session
     // again and pair under a payload swapped in after the
@@ -2799,9 +2800,33 @@ fn pairing_status_at<T: PairingTransport>(
                 bind_pairing_request_to_account(flow.request.clone(), account_id)
             })
             .ok_or_else(|| "The pairing request changed on the sync server.".to_owned())?;
-        let consumed_transfer = client
+        let consumed_transfer = match client
             .consume_session(&flow.recipient.session_id, &flow.recipient.recipient_token)
-            .map_err(exchange_error)?;
+        {
+            Ok(transfer) => transfer,
+            Err(error) => {
+                // A 2xx consume answer that is not the
+                // transfer record (`InvalidResponse`: a
+                // deviant shape, a non-JSON body, or a body
+                // past the cap) means the server answered
+                // the consume, so the session may already
+                // be spent server-side even though nothing
+                // usable arrived. Restoring the flow would
+                // let the next poll consume it again, and
+                // a payload swapped in after this answer
+                // could then complete the pairing without
+                // a fresh user action, the same swap the
+                // post-consume failures below already refuse
+                // by clearing the flow. A status or
+                // transport failure may never have reached
+                // the consume, so those stay transient and
+                // the flow waits for the next poll.
+                if error == PairingExchangeError::InvalidResponse {
+                    consumed = true;
+                }
+                return Err(exchange_error(error));
+            }
+        };
         consumed = true;
         // The transfer must come from the approver the
         // session record named: a consume answer naming
@@ -5707,6 +5732,43 @@ mod tests {
             None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn deviant_consume_answer_clears_the_flow_instead_of_reconsuming() {
+        // The server answered the consume with a 2xx body
+        // that is not the transfer record, so the session
+        // may already be spent server-side: the flow is
+        // cleared, and a later poll cannot consume the
+        // session again under a payload swapped in after
+        // that answer. A consume the server refused with
+        // a status may never have applied, so that flow
+        // waits and the next poll can still complete it.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        register_receiver(&state, &fake);
+        fake.queue(vec![
+            FlowResponse::Session(Some(ACCOUNT_ID.to_owned()), true),
+            FlowResponse::Fixed(200, "{}".to_owned()),
+        ]);
+        assert!(flow_status(&state, &fake).is_err());
+        let requests = fake.requests().len();
+        assert!(flow_status(&state, &fake).is_err());
+        assert_eq!(fake.requests().len(), requests);
+
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        let created = register_receiver(&state, &fake);
+        fake.queue(vec![
+            FlowResponse::Session(Some(ACCOUNT_ID.to_owned()), true),
+            FlowResponse::Fixed(503, "busy".to_owned()),
+        ]);
+        assert!(flow_status(&state, &fake).is_err());
+        queue_approved_receiver(&fake, &created, "042731");
+        assert_eq!(
+            flow_status(&state, &fake).expect("verify")["state"],
+            "verify"
+        );
     }
 
     #[test]

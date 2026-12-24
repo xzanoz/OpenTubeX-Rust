@@ -1262,6 +1262,11 @@ pub enum BridgeCommand {
         video_id: String,
         manifest: Value,
         sabr_data: Value,
+        /// Direct/manifest source the bridge switches to once if
+        /// the plain-web UMP fetch is rejected before any media
+        /// segment (CORS/network); `None` keeps the classified
+        /// transport error instead of a silent dead player.
+        fallback_source: Option<Value>,
         start_time: f64,
         autoplay: bool,
     },
@@ -1330,6 +1335,7 @@ impl std::fmt::Debug for BridgeCommand {
                 video_id,
                 manifest,
                 sabr_data,
+                fallback_source,
                 start_time,
                 autoplay,
             } => f
@@ -1337,6 +1343,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("video_id", video_id)
                 .field("manifest", manifest)
                 .field("sabr_data", &redacted_sabr_data(sabr_data))
+                .field("fallback_source", fallback_source)
                 .field("start_time", start_time)
                 .field("autoplay", autoplay)
                 .finish(),
@@ -1429,13 +1436,20 @@ impl BridgeCommand {
                 video_id,
                 manifest,
                 sabr_data,
+                fallback_source,
                 start_time,
                 autoplay,
-            } => json!({
-                "type": "loadSabr", "videoId": video_id,
-                "manifest": manifest, "sabrData": sabr_data,
-                "startTime": start_time, "autoplay": autoplay,
-            }),
+            } => {
+                let mut command = json!({
+                    "type": "loadSabr", "videoId": video_id,
+                    "manifest": manifest, "sabrData": sabr_data,
+                    "startTime": start_time, "autoplay": autoplay,
+                });
+                if let Some(fallback) = fallback_source {
+                    command["fallbackSource"] = fallback.clone();
+                }
+                command
+            }
             Self::Play => json!({ "type": "play" }),
             Self::Pause => json!({ "type": "pause" }),
             Self::Seek { seconds } => json!({ "type": "seek", "seconds": seconds }),
@@ -1504,6 +1518,10 @@ impl BridgeCommand {
                 video_id: text(doc, &["videoId"]),
                 manifest: doc.get("manifest")?.clone(),
                 sabr_data: doc.get("sabrData").cloned().unwrap_or(Value::Null),
+                fallback_source: doc
+                    .get("fallbackSource")
+                    .filter(|value| !value.is_null())
+                    .cloned(),
                 start_time: number(doc, "startTime").unwrap_or(0.0),
                 autoplay: flag(doc, "autoplay"),
             },
@@ -1926,6 +1944,17 @@ pub enum BridgeEvent {
     SabrRedirect {
         scheme: String,
     },
+    /// Plain-web UMP fetch rejected before any media segment and
+    /// the bridge switched to the direct/manifest fallback
+    /// (`sabr:transport-fallback`); the SABR session is over.
+    SabrTransportFallback {
+        scheme: String,
+    },
+    /// Same rejection with no usable fallback
+    /// (`sabr:transport-failed`); playback honestly failed.
+    SabrTransportFailed {
+        scheme: String,
+    },
 }
 
 impl BridgeEvent {
@@ -2013,6 +2042,14 @@ impl BridgeEvent {
             }),
             Self::SabrRedirect { scheme } => json!({
                 "type": "sabr:redirect", "scheme": scheme, "redirect": true,
+            }),
+            Self::SabrTransportFallback { scheme } => json!({
+                "type": "sabr:transport-fallback", "scheme": scheme,
+                "fallback": true,
+            }),
+            Self::SabrTransportFailed { scheme } => json!({
+                "type": "sabr:transport-failed", "scheme": scheme,
+                "fallback": false,
             }),
         }
     }
@@ -2198,6 +2235,12 @@ impl BridgeEvent {
             "sabr:redirect" => Self::SabrRedirect {
                 scheme: text(doc, &["scheme"]),
             },
+            "sabr:transport-fallback" => Self::SabrTransportFallback {
+                scheme: text(doc, &["scheme"]),
+            },
+            "sabr:transport-failed" => Self::SabrTransportFailed {
+                scheme: text(doc, &["scheme"]),
+            },
             _ => return None,
         })
     }
@@ -2228,6 +2271,9 @@ pub struct SabrSource {
     pub url: String,
     pub manifest: Value,
     pub sabr_data: Value,
+    /// Direct/manifest source from the same document, handed to
+    /// the bridge as the one-shot plain-web transport fallback.
+    pub fallback_source: Option<Box<PlaybackSource>>,
 }
 
 impl std::fmt::Debug for SabrSource {
@@ -2239,6 +2285,7 @@ impl std::fmt::Debug for SabrSource {
             .field("url", &self.url)
             .field("manifest", &self.manifest)
             .field("sabr_data", &redacted_sabr_data(&self.sabr_data))
+            .field("fallback_source", &self.fallback_source)
             .finish()
     }
 }
@@ -2257,6 +2304,14 @@ impl SabrSource {
             video_id: video_id.to_owned(),
             manifest: self.manifest.clone(),
             sabr_data: self.sabr_data.clone(),
+            fallback_source: self.fallback_source.as_deref().and_then(|fallback| {
+                let (url, mime_type, kind) = match fallback {
+                    PlaybackSource::Direct { url, mime_type } => (url, mime_type, "direct"),
+                    PlaybackSource::Manifest { url, mime_type } => (url, mime_type, "manifest"),
+                    _ => return None,
+                };
+                Some(json!({ "url": url, "mimeType": mime_type, "kind": kind }))
+            }),
             start_time,
             autoplay,
         }
@@ -3328,6 +3383,7 @@ pub fn sabr_source_from_innertube(
         url,
         manifest,
         sabr_data: Value::Object(sabr_data),
+        fallback_source: innertube_fallback_source(doc, streaming).map(Box::new),
     })
 }
 
@@ -3362,6 +3418,14 @@ pub fn playback_source_from_innertube(
         Ok(sabr) => return Ok(PlaybackSource::Sabr(sabr)),
         Err(error) => error,
     };
+    innertube_fallback_source(doc, streaming).ok_or(sabr_error)
+}
+
+/// The direct/manifest source in an Innertube document, in the
+/// order playback falls back: muxed format, DASH/HLS manifest,
+/// then an adaptive URL. Shared by the non-SABR fallback above
+/// and the plain-web transport fallback a SABR load carries.
+fn innertube_fallback_source(doc: &Value, streaming: Option<&Value>) -> Option<PlaybackSource> {
     let direct = |formats: Vec<&Value>| {
         formats
             .into_iter()
@@ -3385,7 +3449,7 @@ pub fn playback_source_from_innertube(
         streaming,
         &["formats", "formatStreams"],
     )) {
-        return Ok(source);
+        return Some(source);
     }
     for (keys, mime) in [
         (&["dashManifestUrl", "dashUrl"][..], "application/dash+xml"),
@@ -3395,20 +3459,17 @@ pub fn playback_source_from_innertube(
             .and_then(|data| first_text(data, keys))
             .or_else(|| first_text(doc, keys))
         {
-            return Ok(PlaybackSource::Manifest {
+            return Some(PlaybackSource::Manifest {
                 url,
                 mime_type: Some(mime.to_owned()),
             });
         }
     }
-    if let Some(source) = direct(innertube_list(
+    direct(innertube_list(
         doc,
         streaming,
         &["adaptiveFormats", "adaptive_formats"],
-    )) {
-        return Ok(source);
-    }
-    Err(sabr_error)
+    ))
 }
 
 /// An external URL this player will hand the host: `http(s)` with
@@ -5813,6 +5874,35 @@ impl Player {
             // The host's UMP hook follows the redirect; the
             // session state does not change.
             BridgeEvent::SabrRedirect { .. } => Vec::new(),
+            // Plain-web transport fallback: the bridge already
+            // switched sources, so the SABR session ends here and
+            // the stored fallback becomes the current source;
+            // mint/reload machinery must not keep servicing a
+            // stream that no longer exists.
+            BridgeEvent::SabrTransportFallback { scheme } => {
+                if self.sabr_event_current(&scheme) {
+                    self.sabr_session = None;
+                    self.sabr_action = None;
+                    self.sabr_backoff_rounds = 0;
+                    self.sabr_backoff_ms = 0;
+                    if let Some(PlaybackSource::Sabr(sabr)) = self.source.take() {
+                        self.source = sabr.fallback_source.map(|fallback| *fallback);
+                    }
+                }
+                Vec::new()
+            }
+            BridgeEvent::SabrTransportFailed { scheme } => {
+                if self.sabr_event_current(&scheme) {
+                    self.sabr_session = None;
+                    self.sabr_action = None;
+                    self.state = PlayerState::Error(
+                        "SABR transport unavailable on the plain web                          (network or CORS) and no direct/manifest                          fallback source was supplied"
+                            .to_owned(),
+                    );
+                    self.autoplay_countdown = None;
+                }
+                Vec::new()
+            }
         }
     }
 }
@@ -7856,6 +7946,57 @@ mod tests {
             player.bridge.queued()[0],
             BridgeCommand::LoadSabr { .. }
         ));
+    }
+
+    #[test]
+    fn sabr_load_carries_plain_web_fallback_and_event_ends_session() {
+        // Same document, plus a DASH manifest: the SABR load must
+        // carry it as the bridge's one-shot transport fallback.
+        let mut doc = sabr_document();
+        doc["streamingData"]["dashManifestUrl"] = json!("https://rr.example/manifest.mpd");
+        let mut player = Player::new();
+        let commands = player
+            .load_from_innertube("v1", &doc, SabrUmpHost::Web, 0.0, true)
+            .unwrap();
+        let wire = commands[0].to_json();
+        assert_eq!(wire["type"], "loadSabr");
+        assert_eq!(
+            wire["fallbackSource"],
+            json!({
+                "url": "https://rr.example/manifest.mpd",
+                "mimeType": "application/dash+xml",
+                "kind": "manifest",
+            })
+        );
+        assert_eq!(BridgeCommand::from_json(&wire), Some(commands[0].clone()));
+        assert!(player.sabr_session.is_some());
+        // The bridge switched: session ends, fallback is current.
+        let scheme = player.sabr_session.as_ref().unwrap().scheme.clone();
+        let event = BridgeEvent::from_json(&json!({
+            "type": "sabr:transport-fallback", "scheme": scheme,
+            "fallback": true,
+        }))
+        .unwrap();
+        assert!(player.apply_event(event).is_empty());
+        assert!(player.sabr_session.is_none());
+        assert_eq!(
+            player
+                .source
+                .as_ref()
+                .and_then(PlaybackSource::manifest_src),
+            Some("https://rr.example/manifest.mpd".into())
+        );
+        // No fallback in the document: no fallbackSource on the
+        // wire, and the failed event is an honest error state.
+        let mut player = Player::new();
+        let commands = player
+            .load_from_innertube("v1", &sabr_document(), SabrUmpHost::Web, 0.0, true)
+            .unwrap();
+        assert!(commands[0].to_json().get("fallbackSource").is_none());
+        let scheme = player.sabr_session.as_ref().unwrap().scheme.clone();
+        player.apply_event(BridgeEvent::SabrTransportFailed { scheme });
+        assert!(player.sabr_session.is_none());
+        assert!(matches!(player.state, PlayerState::Error(_)));
     }
 
     #[test]

@@ -1630,6 +1630,159 @@ test('createWebSabrUmpRequest: encode, session echo, allowlist, failures', async
       error.message.includes('no selected audio format'))
 })
 
+// Plain-web UMP fetch rejection (network/CORS) before any media
+// segment: loadSabr switches once to the direct/manifest fallback
+// the caller already has, or rejects player/sabr-transport-
+// unavailable when it has none. Mock fetch + mock Shaka only; this
+// does not prove googlevideo answers (or refuses) a cross-origin
+// POST from the app origin, and no P0 gate item passes on it.
+test('loadSabr plain-web UMP rejection: fallback, classified error, media gate',
+  async () => {
+    const formats = [
+      { itag: 140, lastModified: '1700000000000', mimeType: 'audio/mp4',
+        bitrate: 128000, isOriginal: true },
+      { itag: 248, lastModified: '1700000000000', mimeType: 'video/webm',
+        bitrate: 2500000 }
+    ]
+    const manifest = { scheme: 'sabr0', duration: 60, formats, captions: [] }
+    const sabrData = {
+      scheme: 'sabr0',
+      url: 'https://rr1---sn-example.googlevideo.com/videoplayback?cpn=mock',
+      poToken: Buffer.from([5]).toString('base64'),
+      ustreamerConfig: Buffer.from([7]).toString('base64')
+    }
+    const initUri = 'sabr0:video?formatId=248-1700000000000-&init'
+    const savedWindow = globalThis.window
+    const savedFetch = globalThis.fetch
+    // The plain-web shape setupSabr detects: window is the global
+    // and fetch is the page's, here a CORS-style rejection.
+    globalThis.window = globalThis
+    globalThis.fetch = async () => { throw new TypeError('Failed to fetch') }
+    try {
+      // Rejection during the load (Shaka wraps the segment failure
+      // in its own error): the explicit DASH fallback loads instead
+      // and loadSabr resolves, with the switch on the event stream.
+      await withMockPlayer({}, async ({ player, calls, events }) => {
+        let loads = 0
+        calls.lastPlayer.load = async (url, startTime, mimeType) => {
+          calls.load.push([url, startTime, mimeType])
+          if (++loads > 1) return
+          const plugin = calls.schemes.get('sabr0')
+          await assert.rejects(
+            plugin(initUri, { method: 'GET', headers: {} }, 1, () => {}).promise,
+            error => error.sabrTransportFailure ===
+              'plain-web-ump-fetch-rejected')
+          throw new Error('Shaka wrapped segment failure')
+        }
+        await player.loadSabr(manifest, {
+          sabrData, startTime: 3,
+          fallbackSource: { url: 'https://example.invalid/fallback.mpd',
+            mimeType: 'application/dash+xml' }
+        })
+        assert.deepEqual(calls.load.map(([url, startTime, mimeType]) =>
+          [String(url).startsWith('data:'), startTime, mimeType]), [
+          [true, 3, SABR_MANIFEST_MIME_TYPE],
+          [false, 3, 'application/dash+xml']
+        ])
+        assert.equal(calls.load[1][0], 'https://example.invalid/fallback.mpd')
+        assert.ok(!calls.schemes.has('sabr0'), 'SABR scheme torn down')
+        const fallbackEvents = events.filter(
+          ([type]) => type === 'sabr:transport-fallback')
+        assert.equal(fallbackEvents.length, 1)
+        assert.equal(fallbackEvents[0][1].reason,
+          'plain-web-ump-fetch-rejected')
+        assert.equal(fallbackEvents[0][1].fallbackMimeType,
+          'application/dash+xml')
+        assert.ok(!JSON.stringify(fallbackEvents).includes('example.invalid'))
+        await player.destroy()
+      })
+
+      // Rejection on the first segment request after the load
+      // already resolved: the embedded HLS fallback still switches.
+      await withMockPlayer({}, async ({ player, calls, events }) => {
+        await player.loadSabr(
+          { ...manifest, hlsManifestUrl: 'https://example.invalid/live.m3u8' },
+          { sabrData })
+        const plugin = calls.schemes.get('sabr0')
+        await assert.rejects(
+          plugin(initUri, { method: 'GET', headers: {} }, 1, () => {}).promise,
+          /network or CORS/)
+        await new Promise(resolve => setTimeout(resolve, 0))
+        assert.deepEqual(calls.load.at(-1),
+          ['https://example.invalid/live.m3u8', null, 'application/x-mpegurl'])
+        assert.equal(events.filter(
+          ([type]) => type === 'sabr:transport-fallback').length, 1)
+        await player.destroy()
+      })
+
+      // No fallback anywhere: classified rejection, not a generic
+      // Shaka failure, and a malformed explicit fallback is refused
+      // before anything loads.
+      await withMockPlayer({}, async ({ player, calls, events }) => {
+        await rejectsWithCode(player.loadSabr(manifest, {
+          sabrData, fallbackSource: { url: 'https://example.invalid/page' }
+        }), 'player/invalid-argument')
+        assert.equal(calls.load.length, 0)
+        let loads = 0
+        calls.lastPlayer.load = async (url, startTime, mimeType) => {
+          calls.load.push([url, startTime, mimeType])
+          if (++loads > 1) return
+          const plugin = calls.schemes.get('sabr0')
+          await plugin(initUri, { method: 'GET', headers: {} }, 1, () => {})
+            .promise.catch(() => {})
+          throw new Error('Shaka wrapped segment failure')
+        }
+        await rejectsWithCode(
+          player.loadSabr(manifest, { sabrData }),
+          'player/sabr-transport-unavailable')
+        assert.equal(calls.load.length, 1, 'no fallback load attempted')
+        assert.equal(events.filter(
+          ([type]) => type === 'sabr:transport-failed').length, 1)
+        await player.destroy()
+      })
+    } finally {
+      if (savedWindow === undefined) delete globalThis.window
+      else globalThis.window = savedWindow
+      globalThis.fetch = savedFetch
+    }
+
+    // After a media segment arrived, a later fetch rejection is a
+    // playback error, never a source switch mid-stream.
+    let fetches = 0
+    const webHook = createWebSabrUmpRequest({
+      formats,
+      fetch: async () => {
+        if (++fetches > 1) throw new TypeError('Failed to fetch')
+        const body = new Uint8Array(umpSegment(1, formats[1],
+          { sequence: 1, data: [21] }))
+        return {
+          ok: true, status: 200, headers: { get: () => null },
+          arrayBuffer: async () => body.buffer.slice(
+            body.byteOffset, body.byteOffset + body.byteLength)
+        }
+      }
+    })
+    await withMockPlayer({}, async ({ player, calls, events }) => {
+      await player.loadSabr(manifest, {
+        sabrData, sabrUmpRequest: webHook,
+        fallbackSource: 'https://example.invalid/fallback.mpd'
+      })
+      const plugin = calls.schemes.get('sabr0')
+      const segment = await plugin(
+        'sabr0:video?formatId=248-1700000000000-&sq=1&startTimeMs=0',
+        { method: 'GET', headers: {} }, 1, () => {}).promise
+      assert.deepEqual([...new Uint8Array(segment.data)], [21])
+      await assert.rejects(plugin(
+        'sabr0:video?formatId=248-1700000000000-&sq=2&startTimeMs=5000',
+        { method: 'GET', headers: {} }, 1, () => {}).promise, /network or CORS/)
+      await new Promise(resolve => setTimeout(resolve, 0))
+      assert.equal(calls.load.length, 1, 'no fallback after media arrived')
+      assert.equal(events.filter(([type]) =>
+        type.startsWith('sabr:transport-')).length, 0)
+      await player.destroy()
+    })
+  })
+
 // Plain-web SSAP echo: a CUEPOINT_LIST break is reported as an
 // ssapPlaybackInfo (field 24) on every later POST, as the net host
 // reports it, because SABR withholds the segment that ends the

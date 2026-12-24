@@ -164,6 +164,7 @@ mod tests {
             url: "https://example.invalid/videoplayback".to_owned(),
             manifest: json!({}),
             sabr_data: json!({ "poToken": "short" }),
+            fallback_source: None,
         };
         SabrSession::from_source(&source, 0, None)
     }

@@ -8687,6 +8687,7 @@ mod tests {
                     url: "https://example.invalid/sabr".into(),
                     manifest: json!({ "scheme": "sabr1" }),
                     sabr_data: json!({ "scheme": "sabr1", "poToken": "token-1" }),
+                    fallback_source: None,
                 }),
                 0.0,
                 true,

@@ -6,9 +6,9 @@ be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
 first ported module; the application still runs the existing JavaScript/Vue
 code unchanged.
 
-## Status snapshot (2026-12-25, HEAD `10904353`)
+## Status snapshot (2026-12-25, HEAD `8b1a893b`)
 
-This is a phase report, not "full Rust done". As of HEAD `10904353`
+This is a phase report, not "full Rust done". As of HEAD `8b1a893b`
 (2026-12-25): logic and wiring keep moving, but no P0 below is closed.
 YouTube stays in front, the external platforms sit behind the one
 "Platform lain" menu, and watching needs no account. yt.nazuaf.com
@@ -595,6 +595,25 @@ a pass, and that report is not a result for
 `10904353`. The tvos success is the existing Swift
 workflow, not a Rust tvOS build.
 
+The batch after `8b1a893b` is P0 hardening in code and
+harness only: the plain-web UMP transport fallback above
+(bridge switch plus Rust caller wiring and session-ending
+events), SABR session parts after `MEDIA_END` no longer
+dropped in net, pairing deviant consume answers clearing
+the flow, an exact-host interpreter pin for mint, cast
+proxies refusing non-LAN receivers at the proxy door,
+downloads refusing a positional URL after `--geo-bypass`,
+gate declarative-shadow-DOM loads counted, and external/
+Twitch recorder label decoding widened (percent, homoglyph,
+base64, hex). No live mint, SABR, phone, device, pairing,
+cast, downloads, or external desktop run is recorded for
+it, watching still needs no account, YouTube stays in
+front with the external platforms behind the one
+"Platform lain" menu, yt.nazuaf.com has not been switched,
+and all five P0s below stay open; no P0 status rises.
+Local counts for this batch: web 478, net 205, bridge
+265/265.
+
 - **Pure logic (phase 2): ported in code, not the shipped
   renderer.** Every `src/` JavaScript, Vue, CSS, and SCSS file has a Rust module in `opentubex-core`: 1,908 modules,
   10,402 tests. Module-for-module presence is not parity proof, and
@@ -721,7 +740,7 @@ workflow, not a Rust tvOS build.
 
 ### Remaining gates
 
-Open P0s at HEAD `10904353`, in impact order; all five stay open, none is closed:
+Open P0s at HEAD `8b1a893b`, in impact order; all five stay open, none is closed:
 
 External trending live check (once, anonymous, 24 Dec 2026,
 `rust/bridge/external-trending-live.mjs`): Odysee, Dailymotion,
@@ -953,16 +972,17 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    run and no live Twitch account run is recorded, so this
    P0 stays open.
 
-Next code gaps, largest first (label refresh at `10904353` over the `ca1d4bf2` audit;
+Next code gaps, largest first (label refresh at `8b1a893b`;
 code gaps, separate from the live evidence each P0 waits on):
 
-1. Plain web has a UMP fetch transport, but its CORS
-   path to googlevideo is unproven in a real browser
-   and a rejected fetch has no runtime fallback to a
-   direct or manifest source, so the player can fail
-   outright. Until a real-browser run exists, the
-   60-second SABR item cannot run in a phone browser
-   (P0 2 and 3).
+1. Plain web has a UMP fetch transport and, since this
+   batch, a one-shot runtime fallback: a fetch rejected
+   before any media segment switches to the direct or
+   manifest source the Rust load now carries, or fails
+   with a classified transport error. Its CORS path to
+   googlevideo is still unproven in a real browser.
+   Until a real-browser run exists, the 60-second SABR
+   item cannot run in a phone browser (P0 2 and 3).
 2. Pairing is shell-only: plain web reports it
    unavailable, and the approver/recipient flows are
    proven against a fake transport, not a live sync
