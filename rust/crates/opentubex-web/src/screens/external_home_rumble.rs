@@ -1,0 +1,798 @@
+//! Anonymous Rumble home and search lists, as plan plus parser.
+//!
+//! The source platform module (`src/platforms/rumble.js`) has search
+//! but no home list; its search reads plain HTML result blocks, and
+//! `opentubex-net`'s `rumble_text` ported that parser for the shell
+//! session. The web crate does not depend on `opentubex-net`, so this
+//! file carries the same result-block reading against the card types
+//! the screens already render ([`ExternalItem`], [`ExternalChannel`]),
+//! reusing the pure helpers in `opentubex_core::rumble_parse_helpers`
+//! and `opentubex_core::platform_normalize` instead of copying them.
+//! Home is the generic front page (`https://rumble.com/`) read with
+//! the same `video-item` blocks search uses; that shape is a fixture
+//! assumption, not a live-verified one, because Rumble sits behind a
+//! Cloudflare challenge and nothing here touches the network.
+//!
+//! Caller boundary: this file never fetches. The caller hands
+//! [`RumbleListPlan::url`] to the existing shell path
+//! (`fetch_external_shell_get` in `screens::external`, which routes
+//! Rumble pages through the shell's `rumble_fetch`, opens the
+//! challenge window once, and retries) and folds the answer with
+//! [`rumble_list_page_from_document`], or hands a raw `rumble_fetch`
+//! answer to [`rumble_list_page_from_shell_answer`]. A challenge that
+//! survives the retry, a challenge page body, and any other failure
+//! status stay errors; only a real 404 folds to an empty page, as
+//! `request` in rumble.js returns null for one. No account, cookie,
+//! or credential is read or sent by anything here: the anonymous
+//! session stays inside the shell.
+//!
+//! Wiring is the coordinator's: register this module in
+//! `screens/mod.rs`, plan with [`rumble_home_plan`] or
+//! [`rumble_search_plan`], fetch `plan.url`, fold the document, and
+//! render `page.cards`; `page.continuation` feeds the next plan.
+
+use serde_json::Value;
+
+use opentubex_core::platform_normalize as normalize;
+use opentubex_core::rumble_parse_helpers as rum;
+
+use super::external::{rumble_shell_document, ExternalChannel, ExternalItem};
+
+/// Which anonymous Rumble list a plan loads. Search serves videos
+/// and channels (`searchTypes` in rumble.js); home is videos only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RumbleListKind {
+    Home,
+    Videos,
+    Channels,
+}
+
+impl RumbleListKind {
+    /// Page path of the list, the source's `SEARCH_PATHS` plus `/`.
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Home => "/",
+            Self::Videos => "/search/video",
+            Self::Channels => "/search/channel",
+        }
+    }
+}
+
+/// One planned Rumble page load: hand `url` to the shell fetch, then
+/// fold its answer with this same plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RumbleListPlan {
+    pub kind: RumbleListKind,
+    pub url: String,
+    /// 1-based page the URL loads.
+    pub page: u32,
+}
+
+/// The anonymous front page. `continuation` is the previous page's
+/// [`RumbleListPage::continuation`]; `None` is page 1, and a foreign
+/// continuation plans nothing.
+pub fn rumble_home_plan(continuation: Option<&str>) -> Option<RumbleListPlan> {
+    let page = rum::page_number(continuation)?;
+    let url = if page > 1 {
+        format!("{}/?page={page}", rum::ORIGIN)
+    } else {
+        format!("{}/", rum::ORIGIN)
+    };
+    Some(RumbleListPlan {
+        kind: RumbleListKind::Home,
+        url,
+        page,
+    })
+}
+
+/// One anonymous search page, mirroring `search` in rumble.js: the
+/// query is trimmed, an empty query or a foreign continuation plans
+/// nothing, and only the video and channel lists exist. The query
+/// rides in the URL, so errors built from a plan must not echo it.
+pub fn rumble_search_plan(
+    query: &str,
+    kind: RumbleListKind,
+    continuation: Option<&str>,
+) -> Option<RumbleListPlan> {
+    if kind == RumbleListKind::Home {
+        return None;
+    }
+    let terms = query.trim();
+    if terms.is_empty() {
+        return None;
+    }
+    let page = rum::page_number(continuation)?;
+    let mut url = format!("{}{}?q={}", rum::ORIGIN, kind.path(), encode_query(terms));
+    if page > 1 {
+        url.push_str(&format!("&page={page}"));
+    }
+    Some(RumbleListPlan { kind, url, page })
+}
+
+/// `URLSearchParams` encoding, as the source builds its search URL:
+/// space as `+`, everything outside `[A-Za-z0-9*-._]` percent-encoded.
+fn encode_query(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                encoded.push(byte as char)
+            }
+            b' ' => encoded.push('+'),
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// One result card, in the shapes the external screens render.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RumbleCard {
+    Item(ExternalItem),
+    Channel(ExternalChannel),
+}
+
+/// One parsed list page: cards in page order, deduplicated by ID,
+/// and the continuation for the next page when the page links to it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RumbleListPage {
+    pub cards: Vec<RumbleCard>,
+    pub continuation: Option<String>,
+}
+
+/// Fold the document `fetch_external_shell_get` answers with: page
+/// text parses, `null` is the 404 the source reads as an empty page,
+/// anything else is a malformed answer, never an empty list.
+pub fn rumble_list_page_from_document(
+    plan: &RumbleListPlan,
+    document: &Value,
+) -> Result<RumbleListPage, String> {
+    match document {
+        Value::Null => Ok(RumbleListPage::default()),
+        Value::String(html) => parse_rumble_list_page(plan, html),
+        _ => Err("Rumble document was not page text".to_owned()),
+    }
+}
+
+/// Fold a raw shell `rumble_fetch` answer (`{status, text,
+/// challenge}`) through the existing [`rumble_shell_document`]: a
+/// challenge the session has not passed and other failure statuses
+/// are errors, a 404 is an empty page, page text parses.
+pub fn rumble_list_page_from_shell_answer(
+    plan: &RumbleListPlan,
+    answer: &Value,
+) -> Result<RumbleListPage, String> {
+    let document = rumble_shell_document(answer)?;
+    rumble_list_page_from_document(plan, &document)
+}
+
+/// Parse one home or search page body into cards. A body that is a
+/// Cloudflare challenge page instead of a list is an error, so a
+/// challenged fetch never reads as "no results"; a readable page
+/// with no result blocks is an empty list.
+pub fn parse_rumble_list_page(plan: &RumbleListPlan, html: &str) -> Result<RumbleListPage, String> {
+    let cards = match plan.kind {
+        RumbleListKind::Home | RumbleListKind::Videos => parse_video_results(html),
+        RumbleListKind::Channels => parse_channel_results(html),
+    };
+    if cards.is_empty() && is_challenge_page(html) {
+        return Err("Rumble presented a challenge the shell session has not passed yet".to_owned());
+    }
+    Ok(RumbleListPage {
+        cards,
+        continuation: links_to_page(html, plan.kind.path(), plan.page + 1)
+            .then(|| (plan.page + 1).to_string()),
+    })
+}
+
+/// Cloudflare challenge markers in a page head, the same three
+/// `rumble_text` reads on a failed response. Only the start of the
+/// body is read, where the markers live.
+fn is_challenge_page(html: &str) -> bool {
+    let mut end = 64_000.min(html.len());
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = html[..end].to_ascii_lowercase();
+    prefix.contains("challenges.cloudflare.com")
+        || prefix.contains("_cf_chl_opt")
+        || prefix.contains("<title>just a moment...</title>")
+}
+
+/// Whether the page links to `page` of `path`, the source's
+/// `linksToPage`: an anchor or link element on a Rumble host whose
+/// query carries that page number.
+fn links_to_page(html: &str, path: &str, page: u32) -> bool {
+    for tag_name in ["a", "link"] {
+        for (_, tag) in opening_tags(html, tag_name) {
+            let Some(href) = attribute(tag, "href") else {
+                continue;
+            };
+            let href = href.split('#').next().unwrap_or_default();
+            let (base, query) = match href.split_once('?') {
+                Some((base, query)) => (base, query),
+                None => continue,
+            };
+            let linked_path = if let Some(rest) = base
+                .strip_prefix("https://")
+                .or_else(|| base.strip_prefix("http://"))
+            {
+                let (host, rest) = match rest.find('/') {
+                    Some(at) => (&rest[..at], &rest[at..]),
+                    None => (rest, "/"),
+                };
+                if !rum::HOSTS.contains(&host.to_ascii_lowercase().as_str()) {
+                    continue;
+                }
+                rest.to_owned()
+            } else if base.starts_with('/') {
+                base.to_owned()
+            } else {
+                continue;
+            };
+            let linked_path = if linked_path.is_empty() {
+                "/".to_owned()
+            } else {
+                linked_path
+            };
+            if !linked_path.eq_ignore_ascii_case(path) {
+                continue;
+            }
+            let linked_page = query.split('&').find_map(|pair| {
+                pair.split_once('=')
+                    .filter(|(name, _)| *name == "page")
+                    .map(|(_, value)| value)
+            });
+            if linked_page == Some(page.to_string().as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// ------------------------------------------------------------ HTML reading
+
+/// Opening tags of one element kind with their byte offsets, in
+/// order. Rumble mixes quoted and unquoted attributes, and a tag
+/// name must end at a non-alphanumeric boundary, as in the source's
+/// patterns.
+fn opening_tags<'a>(html: &'a str, tag_name: &str) -> Vec<(usize, &'a str)> {
+    let lower = html.to_ascii_lowercase();
+    let needle = format!("<{tag_name}");
+    let mut tags = Vec::new();
+    let mut search_from = 0;
+    while let Some(found) = lower[search_from..].find(&needle) {
+        let at = search_from + found;
+        let after = at + needle.len();
+        search_from = after;
+        if html[after..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        if let Some(end) = html[at..].find('>') {
+            tags.push((at, &html[at..at + end + 1]));
+            search_from = at + end + 1;
+        }
+    }
+    tags
+}
+
+/// One attribute of an opening tag, entity-decoded, quoted or bare.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(found) = lower[search_from..].find(name) {
+        let at = search_from + found;
+        search_from = at + name.len();
+        if at == 0 || !tag.as_bytes()[at - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let rest = tag[at + name.len()..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let value = if let Some(stripped) = rest.strip_prefix('"') {
+            stripped.split('"').next().unwrap_or_default()
+        } else if let Some(stripped) = rest.strip_prefix('\'') {
+            stripped.split('\'').next().unwrap_or_default()
+        } else {
+            rest.split(|ch: char| ch.is_whitespace() || "\"'=<>`".contains(ch))
+                .next()
+                .unwrap_or_default()
+        };
+        return Some(normalize::decode_entities(value));
+    }
+    None
+}
+
+/// The first element with the class: its opening tag and its content
+/// up to the first closing tag of its kind, the source's `element`.
+fn element<'a>(html: &'a str, tag_name: &str, class: &str) -> Option<(&'a str, &'a str)> {
+    let (start, tag) = opening_tags(html, tag_name)
+        .into_iter()
+        .find(|(_, tag)| rum::has_class(attribute(tag, "class").as_deref(), class))?;
+    let content_start = start + tag.len();
+    let content_end = html[content_start..]
+        .to_ascii_lowercase()
+        .find(&format!("</{tag_name}"))
+        .map_or(html.len(), |found| content_start + found);
+    Some((tag, &html[content_start..content_end]))
+}
+
+/// The text of an HTML fragment: icons, scripts and styles go first,
+/// since their titles are not part of names (`text` in rumble.js).
+fn text_content(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut kept = String::new();
+    let mut rest = html;
+    let mut rest_lower = lower.as_str();
+    loop {
+        let skip = ["<svg", "<script", "<style"]
+            .iter()
+            .filter_map(|open| rest_lower.find(open).map(|at| (at, &open[1..])))
+            .min_by_key(|(at, _)| *at);
+        let Some((at, name)) = skip else {
+            kept.push_str(rest);
+            break;
+        };
+        kept.push_str(&rest[..at]);
+        let close = format!("</{name}");
+        match rest_lower[at..].find(&close) {
+            Some(end) => {
+                let after = at + end + close.len();
+                let after = rest[after..]
+                    .find('>')
+                    .map_or(rest.len(), |gt| after + gt + 1);
+                rest = &rest[after..];
+                rest_lower = &rest_lower[after..];
+            }
+            None => break,
+        }
+    }
+    let mut text = String::new();
+    let mut in_tag = false;
+    for ch in kept.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                text.push(' ');
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => text.push(ch),
+            _ => {}
+        }
+    }
+    normalize::decode_entities(&text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Rumble's own image hosts only; an image elsewhere is not contacted.
+fn image_url(value: Option<&str>) -> String {
+    let url = normalize::https_url(value);
+    let host = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .unwrap_or_default();
+    if rum::is_image_host(host) {
+        url
+    } else {
+        String::new()
+    }
+}
+
+/// Article blocks of a page, opening tag plus content, in order.
+fn articles(html: &str) -> Vec<(&str, &str)> {
+    opening_tags(html, "article")
+        .into_iter()
+        .map(|(start, tag)| {
+            let content_start = start + tag.len();
+            let content_end = html[content_start..]
+                .to_ascii_lowercase()
+                .find("</article")
+                .map_or(html.len(), |found| content_start + found);
+            (tag, &html[content_start..content_end])
+        })
+        .collect()
+}
+
+/// Video result blocks, the source's `parseVideoResults`, shared by
+/// search and the front page. Results that do not parse and repeats
+/// of an ID already shown are skipped. An upcoming stream keeps no
+/// duration, as in the source; `ExternalItem` has no upcoming flag,
+/// so it reads as a plain not-live card with its scheduled date.
+fn parse_video_results(html: &str) -> Vec<RumbleCard> {
+    let mut cards: Vec<RumbleCard> = Vec::new();
+    for (tag, block) in articles(html) {
+        if !rum::has_class(attribute(tag, "class").as_deref(), "video-item") {
+            continue;
+        }
+        let Some(item) = parse_video_result(tag, block) else {
+            continue;
+        };
+        let seen = cards
+            .iter()
+            .any(|card| matches!(card, RumbleCard::Item(seen) if seen.id == item.id));
+        if !seen {
+            cards.push(RumbleCard::Item(item));
+        }
+    }
+    cards
+}
+
+/// One video result block, the source's `parseVideoResult`.
+fn parse_video_result(article_tag: &str, block: &str) -> Option<ExternalItem> {
+    let (id, url) = opening_tags(block, "a")
+        .into_iter()
+        .find_map(|(_, tag)| rum::parse_video_link(attribute(tag, "href").as_deref()))?;
+    // Live/upcoming markers sit on the article tag itself as
+    // well as on inner wrappers, so both are read.
+    let mut classes = rum::class_names(block);
+    if let Some(class) = attribute(article_tag, "class") {
+        classes.extend(class.split_whitespace().map(str::to_owned));
+    }
+    let has = |class: &str| classes.iter().any(|name| name == class);
+    let is_live = has("video-item--live") || has("video-item--img-wrapper--live");
+    let is_upcoming =
+        !is_live && (has("video-item--upcoming") || has("video-item--img-wrapper--upcoming"));
+    let image = element(block, "img", "video-item--img").map(|(tag, _)| tag);
+    let heading = element(block, "h3", "video-item--title");
+    let by_link = element(block, "a", "video-item--by-a");
+    let views = element(block, "div", "video-item--views");
+    let watching = element(block, "span", "video-item--watching");
+    let counted = if is_live && watching.is_some() {
+        watching
+    } else {
+        views
+    };
+    Some(ExternalItem {
+        platform: rum::PLATFORM.to_owned(),
+        title: heading
+            .map(|(_, content)| text_content(content))
+            .filter(|title| !title.is_empty())
+            .or_else(|| {
+                image
+                    .and_then(|tag| attribute(tag, "alt"))
+                    .filter(|alt| !alt.trim().is_empty())
+                    .map(|alt| alt.trim().to_owned())
+            })
+            .unwrap_or_else(|| id.clone()),
+        author: by_link.map_or_else(String::new, |(_, content)| text_content(content)),
+        channel_id: rum::channel_id_from_link(
+            by_link
+                .and_then(|(tag, _)| attribute(tag, "href"))
+                .as_deref(),
+        )
+        .unwrap_or_default(),
+        thumbnail: image_url(image.and_then(|tag| attribute(tag, "src")).as_deref()),
+        published: normalize::date_timestamp(
+            opening_tags(block, "time")
+                .first()
+                .and_then(|(_, tag)| attribute(tag, "datetime"))
+                .as_deref(),
+        ),
+        duration: if is_live || is_upcoming {
+            None
+        } else {
+            element(block, "span", "video-item--duration")
+                .and_then(|(tag, _)| attribute(tag, "data-value"))
+                .and_then(|value| rum::parse_duration(Some(&value)))
+                .filter(|duration| *duration > 0)
+                .map(|duration| duration as i64)
+        },
+        view_count: rum::parse_count(Some(&text_content(
+            counted.map_or("", |(_, content)| content),
+        ))),
+        is_live,
+        id,
+        url,
+        category: String::new(),
+        category_id: String::new(),
+    })
+}
+
+/// Channel result blocks, the source's `parseChannelResults`.
+/// Avatars are background images of classes like
+/// `user-image--img--id-0`, defined in the page's styles.
+fn parse_channel_results(html: &str) -> Vec<RumbleCard> {
+    let mut avatars: Vec<(String, String)> = Vec::new();
+    let mut from = 0;
+    while let Some(found) = html[from..].find(".user-image--img--id-") {
+        let key_start = from + found + ".user-image--img--id-".len();
+        let key_end = html[key_start..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .map_or(html.len(), |end| key_start + end);
+        let key = &html[key_start..key_end];
+        let rest = html[key_end..].trim_start();
+        let url = rest
+            .strip_prefix('{')
+            .map(str::trim_start)
+            .and_then(|rest| rest.strip_prefix("background-image:"))
+            .map(str::trim_start)
+            .and_then(|rest| rest.strip_prefix("url("))
+            .map(str::trim_start)
+            .map(|rest| rest.trim_start_matches(['"', '\'']))
+            .and_then(|rest| {
+                let end = rest
+                    .find(['"', '\'', ')'])
+                    .or_else(|| rest.find(char::is_whitespace))?;
+                Some(&rest[..end])
+            });
+        if let Some(url) = url {
+            avatars.push((key.to_owned(), image_url(Some(url))));
+        }
+        from = key_end.max(from + found + 1);
+    }
+
+    let mut cards: Vec<RumbleCard> = Vec::new();
+    for (_, block) in articles(html) {
+        let Some(id) = opening_tags(block, "a")
+            .into_iter()
+            .find_map(|(_, tag)| rum::channel_id_from_link(attribute(tag, "href").as_deref()))
+        else {
+            continue;
+        };
+        let seen = cards
+            .iter()
+            .any(|card| matches!(card, RumbleCard::Channel(seen) if seen.id == id));
+        if seen {
+            continue;
+        }
+        let heading = first_element_text(block, "h3");
+        let paragraph = first_element_text(block, "p");
+        let avatar = block
+            .find("user-image--img--id-")
+            .map(|at| &block[at + "user-image--img--id-".len()..])
+            .and_then(|rest| {
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                    .unwrap_or(rest.len());
+                avatars
+                    .iter()
+                    .find(|(key, _)| key == &rest[..end])
+                    .map(|(_, url)| url.clone())
+            })
+            .unwrap_or_default();
+        cards.push(RumbleCard::Channel(ExternalChannel {
+            platform: rum::PLATFORM.to_owned(),
+            name: heading
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| id.split('/').nth(1).unwrap_or_default().to_owned()),
+            url: format!("{}/{id}", rum::ORIGIN),
+            avatar,
+            description: paragraph.unwrap_or_default(),
+            follower_count: follower_count(&text_content(block)),
+            id,
+        }));
+    }
+    cards
+}
+
+/// Text of the first element of a kind in a fragment, if it has one.
+fn first_element_text(html: &str, tag_name: &str) -> Option<String> {
+    let (start, tag) = opening_tags(html, tag_name).into_iter().next()?;
+    let content_start = start + tag.len();
+    let content_end = html[content_start..]
+        .to_ascii_lowercase()
+        .find(&format!("</{tag_name}"))
+        .map_or(html.len(), |found| content_start + found);
+    Some(text_content(&html[content_start..content_end]))
+}
+
+/// The count before "Follower(s)" in a channel block's text.
+fn follower_count(text: &str) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    let at = lower.find("follower")?;
+    text[..at]
+        .split_whitespace()
+        .next_back()
+        .and_then(|count| rum::parse_count(Some(count)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // Fixture pages mirror `tests/unit/platform-rumble.test.mjs`
+    // through the `rumble_text` port: same blocks, same values.
+    const VIDEO_SEARCH_PAGE: &str = r#"<html><head><link rel=next href="https://rumble.com/search/video?page=2&q=example"></head><body><ol>
+<li><article class="video-item "><a class="video-item--a" href="/v1srch1-example-video.html?e9s=src"><div><img class="video-item--img" src="https://cdn.rumble.cloud/search.jpg" alt="Example &amp; video"></div><span class="video-item--duration" data-value="1:09:51"></span></a><div><time datetime=2026-11-10T22:34:42-04:00>1 day ago</time><h3 class=video-item--title>Example &amp; video &#39;one&#39; &#x2014; part &#8470;2 & more</h3><address><a rel=author class="video-item--by-a" href="/user/ExampleUser?e9s=src"><div>Example User<svg><title>Verified</title></svg></div></a></address><footer><div class="video-counters--item video-item--views"><svg></svg>1.32K</div></footer></div></article></li>
+<li><article class="video-item "><a href="/v1srch2-example-live.html"><div class="video-item--img-wrapper video-item--img-wrapper--live"><img class="video-item--img" src="https://cdn.rumble.cloud/live.jpg" alt="Example live"><span class="video-item--watching">21 watching</span></div></a><div><time datetime=2026-11-11T22:40:50-04:00>9 hours ago</time><h3 class=video-item--title>Example live</h3><address><a class="video-item--by-a" href="/c/ExampleChannel"><div>Example Channel</div></a></address><footer><div class="video-item--views">267</div></footer></div></article></li>
+<li><article class="video-item "><div><h3 class=video-item--title>Removed video</h3></div></article></li>
+</ol></body></html>"#;
+
+    const CHANNEL_SEARCH_PAGE: &str = r#"<html><head><style>.user-image--img--id-0 {
+	background-image: url(https://cdn.rumble.cloud/channel-avatar.jpeg);
+}
+.user-image--img--id-1 {
+	background-image: url(https://social.example.test/picture?type=small);
+}</style></head><body>
+<article><a href="/c/ExampleChannel?e9s=src"><i class='user-image user-image--img user-image--img--id-0'></i></a>
+<a href="/c/ExampleChannel"><h3><span>Example O&#39;Channel</span><svg><title>Verified</title></svg></h3>
+<span>1,308,083&nbsp; Follower</span><p>Example description.
+
+Second line</p></a></article>
+<article><a href="/user/example_user.2"><i class='user-image--img--id-1'></i></a>
+<a href="/user/example_user.2"><h3>example_user.2</h3><span>15&nbsp; Follower </span></a></article>
+<article><a href="/category/example-news"><h3>Example News</h3><span>20,330&nbsp; Follower</span></a></article>
+<a href="/search/channel?page=2&q=example">2</a>
+</body></html>"#;
+
+    fn item(card: &RumbleCard) -> &ExternalItem {
+        match card {
+            RumbleCard::Item(item) => item,
+            RumbleCard::Channel(_) => panic!("channel card in a video list"),
+        }
+    }
+
+    #[test]
+    fn plans_home_and_search_pages() {
+        let home = rumble_home_plan(None).unwrap();
+        assert_eq!(home.url, "https://rumble.com/");
+        assert_eq!(home.page, 1);
+        assert_eq!(
+            rumble_home_plan(Some("2")).unwrap().url,
+            "https://rumble.com/?page=2"
+        );
+        assert_eq!(rumble_home_plan(Some("1")), None);
+        assert_eq!(rumble_home_plan(Some("x")), None);
+
+        let search = rumble_search_plan(" example query ", RumbleListKind::Videos, None).unwrap();
+        assert_eq!(
+            search.url,
+            "https://rumble.com/search/video?q=example+query"
+        );
+        assert_eq!(
+            rumble_search_plan("a&b~c", RumbleListKind::Channels, Some("3"))
+                .unwrap()
+                .url,
+            "https://rumble.com/search/channel?q=a%26b%7Ec&page=3"
+        );
+        assert_eq!(rumble_search_plan("  ", RumbleListKind::Videos, None), None);
+        assert_eq!(
+            rumble_search_plan("example", RumbleListKind::Home, None),
+            None
+        );
+        assert_eq!(
+            rumble_search_plan("example", RumbleListKind::Videos, Some("10001")),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_video_search_results() {
+        let plan = rumble_search_plan("example", RumbleListKind::Videos, None).unwrap();
+        let page = parse_rumble_list_page(&plan, VIDEO_SEARCH_PAGE).unwrap();
+        assert_eq!(page.continuation.as_deref(), Some("2"));
+        assert_eq!(page.cards.len(), 2);
+
+        let first = item(&page.cards[0]);
+        assert_eq!(first.platform, "rumble");
+        assert_eq!(first.id, "v1srch1");
+        assert_eq!(first.url, "https://rumble.com/v1srch1-example-video.html");
+        assert_eq!(first.title, "Example & video 'one' — part №2 & more");
+        assert_eq!(first.author, "Example User");
+        assert_eq!(first.channel_id, "user/ExampleUser");
+        assert_eq!(first.thumbnail, "https://cdn.rumble.cloud/search.jpg");
+        assert_eq!(first.duration, Some(4191));
+        assert_eq!(first.view_count, Some(1320));
+        assert_eq!(
+            first.published,
+            normalize::date_timestamp(Some("2026-11-10T22:34:42-04:00"))
+        );
+        assert!(!first.is_live);
+
+        let live = item(&page.cards[1]);
+        assert!(live.is_live);
+        assert_eq!(live.view_count, Some(21));
+        assert_eq!(live.duration, None);
+    }
+
+    #[test]
+    fn parses_channel_search_results() {
+        let plan = rumble_search_plan("example", RumbleListKind::Channels, None).unwrap();
+        let page = parse_rumble_list_page(&plan, CHANNEL_SEARCH_PAGE).unwrap();
+        assert_eq!(page.continuation.as_deref(), Some("2"));
+        assert_eq!(page.cards.len(), 2);
+
+        let RumbleCard::Channel(first) = &page.cards[0] else {
+            panic!("first card is not a channel")
+        };
+        assert_eq!(first.platform, "rumble");
+        assert_eq!(first.id, "c/ExampleChannel");
+        assert_eq!(first.name, "Example O'Channel");
+        assert_eq!(first.url, "https://rumble.com/c/ExampleChannel");
+        assert_eq!(first.avatar, "https://cdn.rumble.cloud/channel-avatar.jpeg");
+        assert_eq!(first.description, "Example description. Second line");
+        assert_eq!(first.follower_count, Some(1_308_083));
+
+        let RumbleCard::Channel(second) = &page.cards[1] else {
+            panic!("second card is not a channel")
+        };
+        // An avatar on another site is not contacted.
+        assert_eq!(second.avatar, "");
+        assert_eq!(second.follower_count, Some(15));
+    }
+
+    #[test]
+    fn parses_the_front_page_and_deduplicates() {
+        let html = format!(
+            "{VIDEO_SEARCH_PAGE}<article class=\"video-item\"><a href=\"/v1srch1-again.html\">\
+             <h3 class=video-item--title>Again</h3></a></article>\
+             <article class=\"video-item video-item--upcoming\">\
+             <a href=\"/v1next1-example-premiere.html\">\
+             <span class=\"video-item--duration\" data-value=\"4:05\"></span></a>\
+             <h3 class=video-item--title>Example premiere</h3></article>\
+             <a href=\"/?page=2\">2</a>"
+        );
+        let plan = rumble_home_plan(None).unwrap();
+        let page = parse_rumble_list_page(&plan, &html).unwrap();
+        assert_eq!(page.continuation.as_deref(), Some("2"));
+        let ids: Vec<&str> = page
+            .cards
+            .iter()
+            .map(|card| item(card).id.as_str())
+            .collect();
+        assert_eq!(ids, ["v1srch1", "v1srch2", "v1next1"]);
+        let upcoming = item(&page.cards[2]);
+        assert!(!upcoming.is_live);
+        assert_eq!(upcoming.duration, None);
+    }
+
+    #[test]
+    fn challenge_and_failure_answers_stay_errors() {
+        let plan = rumble_search_plan("example", RumbleListKind::Videos, None).unwrap();
+
+        let challenged = json!({ "status": 403, "text": "", "challenge": true });
+        assert_eq!(
+            rumble_list_page_from_shell_answer(&plan, &challenged),
+            Err("Rumble presented a challenge the shell session has not passed yet".to_owned())
+        );
+        assert_eq!(
+            rumble_list_page_from_shell_answer(&plan, &json!({ "status": 503, "text": "" })),
+            Err("Rumble returned HTTP 503".to_owned())
+        );
+        // A 404 is the one answer that reads as an empty page.
+        assert_eq!(
+            rumble_list_page_from_shell_answer(&plan, &json!({ "status": 404, "text": "" })),
+            Ok(RumbleListPage::default())
+        );
+        assert_eq!(
+            rumble_list_page_from_document(&plan, &Value::Null),
+            Ok(RumbleListPage::default())
+        );
+        assert!(rumble_list_page_from_document(&plan, &json!({ "items": [] })).is_err());
+
+        // A challenge body that reached the parser is an error, not
+        // an empty result list; a readable empty page stays empty.
+        let challenge = "<html><head><title>Just a moment...</title></head>\
+                         <body>challenges.cloudflare.com</body></html>";
+        assert_eq!(
+            parse_rumble_list_page(&plan, challenge),
+            Err("Rumble presented a challenge the shell session has not passed yet".to_owned())
+        );
+        assert_eq!(
+            parse_rumble_list_page(&plan, "<html><body>No results</body></html>"),
+            Ok(RumbleListPage::default())
+        );
+    }
+
+    #[test]
+    fn folds_shell_and_document_answers() {
+        let plan = rumble_search_plan("example", RumbleListKind::Videos, None).unwrap();
+        let answer = json!({ "status": 200, "text": VIDEO_SEARCH_PAGE, "challenge": false });
+        let from_shell = rumble_list_page_from_shell_answer(&plan, &answer).unwrap();
+        let from_document =
+            rumble_list_page_from_document(&plan, &Value::String(VIDEO_SEARCH_PAGE.to_owned()))
+                .unwrap();
+        assert_eq!(from_shell, from_document);
+        assert_eq!(from_shell.cards.len(), 2);
+    }
+}

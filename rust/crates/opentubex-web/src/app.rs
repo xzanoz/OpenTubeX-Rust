@@ -192,6 +192,7 @@ use crate::data::{
     ExternalRequest, ExternalTarget, FeedCache, FeedCacheError, FeedRevalidation, InnertubeContext,
     Route,
 };
+use crate::screens::external::cards_from_value;
 use crate::screens::external::{
     categories_from_value, channels_from_value, items_from_value, playlists_from_value,
     twitch_channel_login, twitch_channel_rewards_from_value, twitch_chat_target, ExternalCategory,
@@ -201,6 +202,7 @@ use crate::screens::external::{
 };
 #[cfg(target_arch = "wasm32")]
 use crate::screens::external::{fetch_external_shell_get, shell_fetch_platform};
+use crate::screens::external_home::ExternalHomeScreen;
 use crate::screens::extra::{
     cast_protocols, channel_search_results_from_value, community_page_from_value, date_key,
     downloads_from_value, normalize_hashtag, normalize_timestamp_notes, normalize_trending_tab,
@@ -4526,6 +4528,26 @@ fn platform_view(
             <p class="platform-note">
                 "Watching needs no account. An account is optional, for following, chat, rewards, and private playlists."
             </p>
+            {(!is_twitch).then(|| {
+                let platform = platform.clone();
+                let name = name.clone();
+                view! {
+                    <button
+                        type="button"
+                        class="platform-open"
+                        on:click=move |_| {
+                            navigate.run(Destination::Route(Route::External(
+                                ExternalTarget::Home {
+                                    platform: platform.clone(),
+                                    query: String::new(),
+                                },
+                            )))
+                        }
+                    >
+                        {format!("Open {name} home and search")}
+                    </button>
+                }
+            })}
             {is_twitch.then(|| {
                 view! {
                     <button
@@ -4777,6 +4799,51 @@ fn external_view(
                         items=items_from_value(
                             page.doc.get("items").unwrap_or(&Value::Null),
                         )
+                    />
+                }
+                .into_any(),
+            }
+        }
+        ExternalTarget::Home { platform, query } => {
+            let platform = platform.clone();
+            let query = query.clone();
+            let on_search = {
+                let platform = platform.clone();
+                Callback::new(move |query: String| {
+                    go.run(Route::External(ExternalTarget::Home {
+                        platform: platform.clone(),
+                        query: query.trim().to_owned(),
+                    }));
+                })
+            };
+            match external_fetch(fetch_cache, &target) {
+                FetchState::Loading => view! {
+                    <ExternalHomeScreen
+                        platform=platform
+                        query=query
+                        cards=Vec::new()
+                        status=FeedStatus::Loading
+                        on_search=on_search
+                    />
+                }
+                .into_any(),
+                FetchState::Error(message) => view! {
+                    <ExternalHomeScreen
+                        platform=platform
+                        query=query
+                        cards=Vec::new()
+                        status=FeedStatus::Error(message)
+                        on_search=on_search
+                        on_retry=retry
+                    />
+                }
+                .into_any(),
+                FetchState::Ready(page) => view! {
+                    <ExternalHomeScreen
+                        platform=platform
+                        query=query
+                        cards=cards_from_value(page.doc.get("cards").unwrap_or(&Value::Null))
+                        on_search=on_search
                     />
                 }
                 .into_any(),

@@ -1,0 +1,567 @@
+//! Anonymous SoundCloud home (trending) and search, for the
+//! "other platforms" menu: YouTube stays in front, and watching
+//! or listening here needs no account.
+//!
+//! This file only plans requests and parses answers; it never
+//! fetches. A plan's URL deliberately carries no `client_id`:
+//! api-v2 requires the web app's public client ID, which only
+//! the shell scrapes (`soundcloud_client_id` in
+//! `rust/shell/src/soundcloud.rs`), so the coordinator hands the
+//! URL to `fetch_external_shell_get` in `super::external` and
+//! the shell fills the ID in (`soundcloud_url_with_client_id`).
+//! No OAuth token, cookie, or account is involved at any step.
+//! A `next_href` continuation may arrive with a client ID baked
+//! in; it is stripped here so plans and logs never carry one,
+//! and the shell re-adds the current ID on the next fetch.
+//!
+//! Search paths and the track/user/playlist parsing mirror
+//! `search`, `listPage`, `parseTrack`, `parseUser`, and
+//! `parsePlaylist` in `src/platforms/soundcloud.js`, producing
+//! the existing `ExternalCard` types instead of new ones. The
+//! trending home has no JS counterpart: it plans api-v2's
+//! `/charts` list (top, all music), whose collection entries
+//! wrap each track as `{ "track": { ... } }`; the parser also
+//! accepts bare track entries, so either shape lands as item
+//! cards. The coordinator must verify `/charts` live before
+//! wiring it, since this file was written without network
+//! access and Context7's SoundCloud docs cover only the public
+//! OAuth API, not api-v2.
+
+use serde_json::Value;
+
+use opentubex_core::{platform_normalize as norm, soundcloud_path as sc};
+
+use super::external::{ExternalCard, ExternalChannel, ExternalItem, ExternalPlaylist};
+
+const API_ORIGIN: &str = "https://api-v2.soundcloud.com";
+/// `PAGE_SIZE` in soundcloud.js.
+const PAGE_SIZE: u32 = 20;
+const TRENDING_PATH: &str = "/charts";
+
+/// One planned anonymous api-v2 GET. `url` has no `client_id`;
+/// `needs_shell_client_id` tells the coordinator to route it
+/// through the shell fetch, which supplies the ID, instead of
+/// a plain web fetch. `pathname` is the list the answer's
+/// `next_href` must stay on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoundCloudRequestPlan {
+    pub url: String,
+    pub pathname: &'static str,
+    pub needs_shell_client_id: bool,
+}
+
+/// One parsed page: cards in answer order, plus the validated
+/// continuation for the next page (`None` at the end, or when
+/// `next_href` leaves this list, as `listPage` treats it).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SoundCloudCardsPage {
+    pub cards: Vec<ExternalCard>,
+    pub continuation: Option<String>,
+}
+
+/// Percent-encode one query value; everything outside the
+/// unreserved set goes, so a query survives as a single value.
+fn encode_query(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// `url` with one query parameter set, replacing any earlier
+/// value, as `searchParams.set` in soundcloud.js does.
+fn set_query_param(url: &str, key: &str, value: &str) -> String {
+    let (base, query) = match url.split_once('?') {
+        Some((base, query)) => (base, query),
+        None => (url, ""),
+    };
+    let mut pairs: Vec<String> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some(key))
+        .map(str::to_owned)
+        .collect();
+    pairs.push(format!("{key}={}", encode_query(value)));
+    format!("{base}?{}", pairs.join("&"))
+}
+
+/// `url` without any `client_id` parameter; the shell adds the
+/// current one at fetch time.
+fn strip_client_id(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_owned();
+    };
+    let pairs: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some("client_id"))
+        .collect();
+    if pairs.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{}", pairs.join("&"))
+    }
+}
+
+/// The plan for one list page: the first page's URL, or a
+/// validated continuation with the page size re-applied, as
+/// `listPage` does on every request.
+fn list_plan(
+    pathname: &'static str,
+    first_url: String,
+    continuation: Option<&str>,
+) -> Result<SoundCloudRequestPlan, String> {
+    let url = match continuation {
+        None => first_url,
+        Some(next) if sc::is_next_page_url(next, pathname) => {
+            let url = strip_client_id(next);
+            let url = set_query_param(&url, "limit", &PAGE_SIZE.to_string());
+            set_query_param(&url, "linked_partitioning", "1")
+        }
+        Some(_) => return Err("Invalid SoundCloud continuation".to_owned()),
+    };
+    Ok(SoundCloudRequestPlan {
+        url,
+        pathname,
+        needs_shell_client_id: true,
+    })
+}
+
+/// The trending home: api-v2's top chart across all music,
+/// anonymous. `continuation` is the previous page's
+/// `SoundCloudCardsPage::continuation`.
+pub fn soundcloud_trending_plan(
+    continuation: Option<&str>,
+) -> Result<SoundCloudRequestPlan, String> {
+    let first = format!(
+        "{API_ORIGIN}{TRENDING_PATH}?kind=top&genre={}&limit={PAGE_SIZE}&linked_partitioning=1",
+        encode_query("soundcloud:genres:all-music")
+    );
+    list_plan(TRENDING_PATH, first, continuation)
+}
+
+/// One search page. `search_type` is `"tracks"`, `"channels"`,
+/// or `"playlists"` (`searchTypes` in soundcloud.js); anything
+/// else is its `SoundCloud can't search for ...` error. An
+/// empty query plans nothing, like its empty page.
+pub fn soundcloud_search_plan(
+    query: &str,
+    search_type: &str,
+    continuation: Option<&str>,
+) -> Result<Option<SoundCloudRequestPlan>, String> {
+    let pathname = sc::search_path(search_type)
+        .ok_or_else(|| format!("SoundCloud can't search for {search_type}"))?;
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(None);
+    }
+    let first = format!(
+        "{API_ORIGIN}{pathname}?q={}&limit={PAGE_SIZE}&linked_partitioning=1",
+        encode_query(query)
+    );
+    list_plan(pathname, first, continuation).map(Some)
+}
+
+fn text(doc: &Value, key: &str) -> String {
+    norm::text(doc.get(key).and_then(Value::as_str))
+}
+
+fn count(doc: &Value, key: &str) -> Option<i64> {
+    norm::count(doc.get(key).and_then(Value::as_f64)).map(|value| value as i64)
+}
+
+/// SoundCloud IDs are numbers in its JSON (`idString`).
+fn id(doc: &Value, key: &str) -> String {
+    match doc.get(key) {
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .map_or_else(String::new, sc::id_string_number),
+        Some(Value::String(text)) => sc::id_string(text).to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// Page addresses playback opens must be SoundCloud's own.
+fn page_url(doc: &Value) -> String {
+    let url = norm::https_url(doc.get("permalink_url").and_then(Value::as_str));
+    if url == "https://soundcloud.com" || url.starts_with("https://soundcloud.com/") {
+        url
+    } else {
+        String::new()
+    }
+}
+
+fn image(doc: &Value, key: &str) -> String {
+    sc::image(&norm::https_url(doc.get(key).and_then(Value::as_str)))
+}
+
+fn is_private(doc: &Value) -> bool {
+    sc::is_private(
+        doc.get("public").and_then(Value::as_bool),
+        doc.get("sharing").and_then(Value::as_str),
+    )
+}
+
+fn channel_id(doc: &Value, user: &Value) -> String {
+    let channel = id(user, "id");
+    if channel.is_empty() {
+        id(doc, "user_id")
+    } else {
+        channel
+    }
+}
+
+/// `parseTrack` in soundcloud.js, as an item card.
+fn track_card(doc: &Value) -> Option<ExternalCard> {
+    let track_id = id(doc, "id");
+    let url = page_url(doc);
+    if text(doc, "kind") != "track" || track_id.is_empty() || url.is_empty() || is_private(doc) {
+        return None;
+    }
+    let user = doc.get("user").cloned().unwrap_or(Value::Null);
+    let author = text(&user, "username");
+    let avatar = image(&user, "avatar_url");
+    let artwork = image(doc, "artwork_url");
+    let title = text(doc, "title");
+    Some(ExternalCard::Item(ExternalItem {
+        platform: "soundcloud".to_owned(),
+        id: track_id,
+        url,
+        title: if title.is_empty() {
+            author.clone()
+        } else {
+            title
+        },
+        author,
+        channel_id: channel_id(doc, &user),
+        thumbnail: if artwork.is_empty() { avatar } else { artwork },
+        published: ["display_date", "created_at"]
+            .iter()
+            .find_map(|key| norm::date_timestamp(doc.get(key).and_then(Value::as_str))),
+        duration: norm::count(doc.get("duration").and_then(Value::as_f64))
+            .map(|ms| (ms / 1000.0).round() as i64),
+        view_count: count(doc, "playback_count"),
+        ..ExternalItem::default()
+    }))
+}
+
+/// `parseUser` in soundcloud.js, as a channel card.
+fn user_card(doc: &Value) -> Option<ExternalCard> {
+    let user_id = id(doc, "id");
+    let url = page_url(doc);
+    if text(doc, "kind") != "user" || user_id.is_empty() || url.is_empty() {
+        return None;
+    }
+    let name = text(doc, "username");
+    let name = if name.is_empty() {
+        text(doc, "permalink")
+    } else {
+        name
+    };
+    Some(ExternalCard::Channel(ExternalChannel {
+        platform: "soundcloud".to_owned(),
+        id: user_id.clone(),
+        name: if name.is_empty() { user_id } else { name },
+        url,
+        avatar: image(doc, "avatar_url"),
+        description: text(doc, "description"),
+        follower_count: count(doc, "followers_count"),
+    }))
+}
+
+/// `parsePlaylist` in soundcloud.js, as a playlist card.
+fn playlist_card(doc: &Value) -> Option<ExternalCard> {
+    let playlist_id = id(doc, "id");
+    let url = page_url(doc);
+    if text(doc, "kind") != "playlist"
+        || playlist_id.is_empty()
+        || url.is_empty()
+        || is_private(doc)
+    {
+        return None;
+    }
+    let user = doc.get("user").cloned().unwrap_or(Value::Null);
+    let avatar = image(&user, "avatar_url");
+    let artwork = image(doc, "artwork_url");
+    // Like SoundCloud, sets without artwork show the artwork of
+    // their first track that has one.
+    let thumbnail = if !artwork.is_empty() {
+        artwork
+    } else {
+        let track_artwork = doc
+            .get("tracks")
+            .and_then(Value::as_array)
+            .and_then(|tracks| {
+                tracks
+                    .iter()
+                    .map(|track| image(track, "artwork_url"))
+                    .find(|artwork| !artwork.is_empty())
+            })
+            .unwrap_or_default();
+        if track_artwork.is_empty() {
+            avatar
+        } else {
+            track_artwork
+        }
+    };
+    let title = text(doc, "title");
+    let title = if title.is_empty() {
+        text(doc, "permalink")
+    } else {
+        title
+    };
+    Some(ExternalCard::Playlist(ExternalPlaylist {
+        platform: "soundcloud".to_owned(),
+        id: playlist_id.clone(),
+        url,
+        title: if title.is_empty() { playlist_id } else { title },
+        author: text(&user, "username"),
+        channel_id: channel_id(doc, &user),
+        thumbnail,
+        item_count: count(doc, "track_count"),
+    }))
+}
+
+/// One collection entry as a card (`parseResult`), unwrapping
+/// the trending chart's `{ "track": ... }` rows first.
+fn entry_card(entry: &Value) -> Option<ExternalCard> {
+    let doc = match entry.get("track") {
+        Some(track) if track.is_object() && text(entry, "kind") != "track" => track,
+        _ => entry,
+    };
+    match text(doc, "kind").as_str() {
+        "track" => track_card(doc),
+        "user" => user_card(doc),
+        "playlist" => playlist_card(doc),
+        _ => None,
+    }
+}
+
+/// One api-v2 list answer (`listPage`'s collection) as cards.
+/// `pathname` is the plan's, so a `next_href` that leaves the
+/// list ends paging instead of wandering; entries that cannot
+/// name a public SoundCloud page drop out, as in the JS.
+pub fn soundcloud_cards_page(doc: &Value, pathname: &str) -> SoundCloudCardsPage {
+    let cards = doc
+        .get("collection")
+        .and_then(Value::as_array)
+        .map(|collection| collection.iter().filter_map(entry_card).collect())
+        .unwrap_or_default();
+    let continuation = doc
+        .get("next_href")
+        .and_then(Value::as_str)
+        .filter(|next| sc::is_next_page_url(next, pathname))
+        .map(strip_client_id);
+    SoundCloudCardsPage {
+        cards,
+        continuation,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn track() -> Value {
+        json!({
+            "kind": "track",
+            "id": 123456789,
+            "permalink_url": "https://soundcloud.com/artist-one/first-track",
+            "title": " First Track ",
+            "artwork_url": "https://i1.sndcdn.com/artworks-0001-large.jpg",
+            "display_date": "2026-12-20T00:00:00Z",
+            "duration": 213_499,
+            "playback_count": 4200,
+            "public": true,
+            "sharing": "public",
+            "user": {
+                "id": 98765,
+                "username": "Artist One",
+                "avatar_url": "https://i1.sndcdn.com/avatars-0001-large.jpg"
+            }
+        })
+    }
+
+    #[test]
+    fn trending_plan_is_anonymous_and_shell_filled() {
+        let plan = soundcloud_trending_plan(None).unwrap();
+        assert_eq!(
+            plan.url,
+            "https://api-v2.soundcloud.com/charts?kind=top\
+             &genre=soundcloud%3Agenres%3Aall-music&limit=20&linked_partitioning=1"
+        );
+        assert_eq!(plan.pathname, "/charts");
+        assert!(plan.needs_shell_client_id);
+        assert!(!plan.url.contains("client_id"));
+    }
+
+    #[test]
+    fn search_plans_match_soundcloud_js_paths() {
+        for (search_type, path) in [
+            ("tracks", "/search/tracks"),
+            ("channels", "/search/users"),
+            ("playlists", "/search/playlists"),
+        ] {
+            let plan = soundcloud_search_plan(" lofi beats ", search_type, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                plan.url,
+                format!(
+                    "https://api-v2.soundcloud.com{path}?q=lofi%20beats\
+                     &limit=20&linked_partitioning=1"
+                )
+            );
+            assert_eq!(plan.pathname, path);
+        }
+        assert_eq!(soundcloud_search_plan("  ", "tracks", None), Ok(None));
+        assert_eq!(
+            soundcloud_search_plan("lofi", "albums", None),
+            Err("SoundCloud can't search for albums".to_owned())
+        );
+    }
+
+    #[test]
+    fn continuation_must_stay_on_the_list_and_loses_its_client_id() {
+        let next = "https://api-v2.soundcloud.com/search/tracks?q=lofi\
+                    &client_id=secret-id&offset=20";
+        let plan = soundcloud_search_plan("lofi", "tracks", Some(next))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            plan.url,
+            "https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=20\
+             &limit=20&linked_partitioning=1"
+        );
+        assert_eq!(
+            soundcloud_trending_plan(Some("https://api-v2.soundcloud.com/search/tracks?q=x")),
+            Err("Invalid SoundCloud continuation".to_owned())
+        );
+        assert_eq!(
+            soundcloud_trending_plan(Some("https://evil.example/charts?offset=20")),
+            Err("Invalid SoundCloud continuation".to_owned())
+        );
+    }
+
+    #[test]
+    fn trending_page_unwraps_chart_rows_and_drops_private_tracks() {
+        let mut private = track();
+        private["id"] = json!(222);
+        private["sharing"] = json!("private");
+        let doc = json!({
+            "collection": [
+                { "track": track(), "score": 99 },
+                { "track": private, "score": 1 },
+                { "kind": "system-playlist", "id": 7 }
+            ],
+            "next_href": "https://api-v2.soundcloud.com/charts?offset=20&client_id=secret-id"
+        });
+        let page = soundcloud_cards_page(&doc, "/charts");
+        assert_eq!(
+            page.cards,
+            vec![ExternalCard::Item(ExternalItem {
+                platform: "soundcloud".to_owned(),
+                id: "123456789".to_owned(),
+                url: "https://soundcloud.com/artist-one/first-track".to_owned(),
+                title: "First Track".to_owned(),
+                author: "Artist One".to_owned(),
+                channel_id: "98765".to_owned(),
+                thumbnail: "https://i1.sndcdn.com/artworks-0001-t500x500.jpg".to_owned(),
+                published: Some(1_797_724_800_000),
+                duration: Some(213),
+                view_count: Some(4200),
+                ..ExternalItem::default()
+            })]
+        );
+        assert_eq!(
+            page.continuation.as_deref(),
+            Some("https://api-v2.soundcloud.com/charts?offset=20")
+        );
+    }
+
+    #[test]
+    fn search_page_parses_users_and_playlists_like_the_js() {
+        let doc = json!({
+            "collection": [
+                {
+                    "kind": "user",
+                    "id": 98765,
+                    "permalink_url": "https://soundcloud.com/artist-one",
+                    "permalink": "artist-one",
+                    "username": "",
+                    "avatar_url": "https://i1.sndcdn.com/avatars-0001-large.jpg",
+                    "description": " Beats ",
+                    "followers_count": 1500
+                },
+                {
+                    "kind": "playlist",
+                    "id": "555",
+                    "permalink_url": "https://soundcloud.com/artist-one/sets/first-set",
+                    "permalink": "first-set",
+                    "title": "",
+                    "artwork_url": null,
+                    "track_count": 12,
+                    "user_id": 98765,
+                    "user": { "username": "Artist One" },
+                    "tracks": [
+                        { "artwork_url": null },
+                        { "artwork_url": "https://i1.sndcdn.com/artworks-0002-large.jpg" }
+                    ]
+                },
+                {
+                    "kind": "track",
+                    "id": 333,
+                    "permalink_url": "https://evil.example/artist-one/first-track",
+                    "title": "Foreign page",
+                    "user": { "username": "Artist One" }
+                }
+            ],
+            "next_href": "https://api-v2.soundcloud.com/search/users?q=artist&offset=20"
+        });
+        // A next page for another list ends paging.
+        let page = soundcloud_cards_page(&doc, "/search/tracks");
+        assert_eq!(page.continuation, None);
+        assert_eq!(
+            page.cards,
+            vec![
+                ExternalCard::Channel(ExternalChannel {
+                    platform: "soundcloud".to_owned(),
+                    id: "98765".to_owned(),
+                    name: "artist-one".to_owned(),
+                    url: "https://soundcloud.com/artist-one".to_owned(),
+                    avatar: "https://i1.sndcdn.com/avatars-0001-t500x500.jpg".to_owned(),
+                    description: "Beats".to_owned(),
+                    follower_count: Some(1500),
+                }),
+                ExternalCard::Playlist(ExternalPlaylist {
+                    platform: "soundcloud".to_owned(),
+                    id: "555".to_owned(),
+                    url: "https://soundcloud.com/artist-one/sets/first-set".to_owned(),
+                    title: "first-set".to_owned(),
+                    author: "Artist One".to_owned(),
+                    channel_id: "98765".to_owned(),
+                    thumbnail: "https://i1.sndcdn.com/artworks-0002-t500x500.jpg".to_owned(),
+                    item_count: Some(12),
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_and_malformed_answers_are_empty_pages() {
+        assert_eq!(
+            soundcloud_cards_page(&json!({ "collection": [] }), "/charts"),
+            SoundCloudCardsPage::default()
+        );
+        assert_eq!(
+            soundcloud_cards_page(&Value::Null, "/charts"),
+            SoundCloudCardsPage::default()
+        );
+    }
+}

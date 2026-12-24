@@ -4380,6 +4380,13 @@ pub enum ExternalTarget {
         tab: Option<String>,
         query: String,
     },
+    /// One non-Twitch platform's anonymous home/search page
+    /// (empty query is its home list), reached from the
+    /// "Platform lain" menu. Watching needs no account.
+    Home {
+        platform: String,
+        query: String,
+    },
 }
 
 impl ExternalTarget {
@@ -4436,6 +4443,13 @@ impl ExternalTarget {
                 } else {
                     format!("/twitch?{}", parts.join("&"))
                 }
+            }
+            Self::Home { platform, query } => {
+                let mut path = format!("/external-home?platform={}", encode(platform));
+                if !query.is_empty() {
+                    path.push_str(&format!("&query={}", encode(query)));
+                }
+                path
             }
         }
     }
@@ -4509,6 +4523,15 @@ pub fn parse_external_target(path: &str) -> Option<ExternalTarget> {
             let tab =
                 param("tab").filter(|tab| matches!(tab.as_str(), "live" | "videos" | "clips"));
             Some(ExternalTarget::Category { platform, id, tab })
+        }
+        "/external-home" => {
+            let platform = param("platform")?;
+            (external_platform(&platform).is_some() && platform != "twitch").then(|| {
+                ExternalTarget::Home {
+                    platform,
+                    query: param("query").unwrap_or_default().trim().to_owned(),
+                }
+            })
         }
         "/twitch" => Some(ExternalTarget::Twitch {
             tab: param("tab")
@@ -4956,6 +4979,234 @@ fn peertube_split(id: &str, media: bool) -> Option<(String, String)> {
     )
 }
 
+/// One screens card as the `{kind, item|channel|playlist}`
+/// document `cards_from_value` reads back.
+fn screen_card_value(card: &crate::screens::external::ExternalCard) -> Value {
+    use crate::screens::external::ExternalCard as Card;
+    match card {
+        Card::Item(item) => serde_json::json!({ "kind": "item", "item": {
+            "platform": item.platform, "id": item.id, "url": item.url,
+            "title": item.title, "author": item.author,
+            "channelId": item.channel_id, "thumbnail": item.thumbnail,
+            "published": item.published, "duration": item.duration,
+            "viewCount": item.view_count, "isLive": item.is_live,
+            "category": item.category, "categoryId": item.category_id,
+        }}),
+        Card::Channel(channel) => serde_json::json!({ "kind": "channel", "channel": {
+            "platform": channel.platform, "id": channel.id,
+            "name": channel.name, "url": channel.url,
+            "avatar": channel.avatar, "description": channel.description,
+            "followerCount": channel.follower_count,
+        }}),
+        Card::Playlist(playlist) => serde_json::json!({ "kind": "playlist", "playlist": {
+            "platform": playlist.platform, "id": playlist.id,
+            "url": playlist.url, "title": playlist.title,
+            "author": playlist.author, "channelId": playlist.channel_id,
+            "thumbnail": playlist.thumbnail, "itemCount": playlist.item_count,
+        }}),
+    }
+}
+
+/// One data-layer card in the same document shape.
+fn data_card_value(card: &ExternalCard) -> Value {
+    match card.kind {
+        ExternalCardKind::Channel => serde_json::json!({ "kind": "channel", "channel": {
+            "platform": card.platform, "id": card.id, "name": card.title,
+            "url": card.url, "avatar": card.thumbnail,
+        }}),
+        ExternalCardKind::Playlist => serde_json::json!({ "kind": "playlist", "playlist": {
+            "platform": card.platform, "id": card.id, "url": card.url,
+            "title": card.title, "author": card.channel_name,
+            "channelId": card.channel_id, "thumbnail": card.thumbnail,
+            "itemCount": card.item_count,
+        }}),
+        _ => serde_json::json!({ "kind": "item", "item": {
+            "platform": card.platform, "id": card.id, "url": card.url,
+            "title": card.title, "author": card.channel_name,
+            "channelId": card.channel_id, "thumbnail": card.thumbnail,
+            "duration": card.duration_seconds, "viewCount": card.view_count,
+            "isLive": card.is_live, "category": card.category,
+        }}),
+    }
+}
+
+/// First request for one platform's anonymous home/search page:
+/// the per-platform plan modules under `screens::external_home_*`
+/// name it, this only routes. Empty query is the home list.
+fn external_home_requests(platform: &str, query: &str) -> Result<Vec<ExternalRequest>, String> {
+    use crate::screens::{
+        external_home_bilibili as bili, external_home_ccc as ccc, external_home_dailymotion as dm,
+        external_home_odysee as od, external_home_peertube as pt, external_home_rumble as rum,
+        external_home_soundcloud as sc,
+    };
+    let get = |url: String| vec![ExternalRequest::Get(url)];
+    let query = query.trim();
+    let bad = |what: &str| format!("{} {what}", platform_display_name(platform));
+    match platform {
+        "soundcloud" => {
+            let plan = if query.is_empty() {
+                sc::soundcloud_trending_plan(None)?
+            } else {
+                sc::soundcloud_search_plan(query, "tracks", None)?
+                    .ok_or_else(|| bad("search needs a query"))?
+            };
+            Ok(get(plan.url))
+        }
+        "bilibili" => {
+            let plan = if query.is_empty() {
+                bili::bilibili_home_request(bili::BilibiliHomeFeed::Popular, None)
+            } else {
+                bili::bilibili_search_request(query, bili::BilibiliSearchKind::Videos, None)
+            }
+            .ok_or_else(|| bad("home/search could not be planned"))?;
+            Ok(get(plan.url))
+        }
+        "dailymotion" => {
+            let url = if query.is_empty() {
+                dm::dailymotion_home_request(None)
+            } else {
+                dm::dailymotion_search_request(query, None)
+            }
+            .ok_or_else(|| bad("search query was rejected"))?;
+            Ok(get(url))
+        }
+        "peertube" => {
+            if query.is_empty() {
+                Ok(get(pt::peertube_trending_url(None, None)))
+            } else {
+                pt::peertube_search_url(None, query, "videos", None)
+                    .map(get)
+                    .ok_or_else(|| bad("search query was rejected"))
+            }
+        }
+        "mediaccc" => {
+            let request = if query.is_empty() {
+                ccc::ccc_home_request()
+            } else {
+                ccc::ccc_search_request(query, ccc::CccSearchKind::Talks, None)
+            };
+            match request {
+                ccc::CccRequest::Conferences { url } => Ok(get(url)),
+                ccc::CccRequest::Talks { url, .. } => Ok(get(url)),
+                ccc::CccRequest::None => Err(bad("search query was rejected")),
+            }
+        }
+        "odysee" => {
+            let request = if query.is_empty() {
+                od::odysee_home_request(None)
+            } else {
+                od::odysee_search_request(query, "videos", None)
+            }
+            .ok_or_else(|| bad("search query was rejected"))?;
+            Ok(vec![request])
+        }
+        "rumble" => {
+            let plan = if query.is_empty() {
+                rum::rumble_home_plan(None)
+            } else {
+                rum::rumble_search_plan(query, rum::RumbleListKind::Videos, None)
+            }
+            .ok_or_else(|| bad("search query was rejected"))?;
+            Ok(get(plan.url))
+        }
+        _ => Err(not_wired(platform, "home/search pages")),
+    }
+}
+
+/// Fold one platform home/search answer into `{cards}` for
+/// `ExternalHomeScreen`. Odysee search answers arrive as the
+/// lighthouse hits plus the follow-up claim lookup.
+fn external_home_document(
+    platform: &str,
+    query: &str,
+    docs: &[Value],
+    now_ms: i64,
+) -> Result<Value, String> {
+    use crate::screens::{
+        external_home_bilibili as bili, external_home_ccc as ccc, external_home_dailymotion as dm,
+        external_home_odysee as od, external_home_peertube as pt, external_home_rumble as rum,
+        external_home_soundcloud as sc,
+    };
+    let doc = docs.first().cloned().unwrap_or(Value::Null);
+    let query = query.trim();
+    let cards: Vec<Value> = match platform {
+        "soundcloud" => {
+            let plan = if query.is_empty() {
+                sc::soundcloud_trending_plan(None)?
+            } else {
+                sc::soundcloud_search_plan(query, "tracks", None)?
+                    .ok_or_else(|| "SoundCloud search needs a query".to_owned())?
+            };
+            sc::soundcloud_cards_page(&doc, plan.pathname)
+                .cards
+                .iter()
+                .map(screen_card_value)
+                .collect()
+        }
+        "bilibili" => {
+            let page = if query.is_empty() {
+                bili::parse_bilibili_home(&doc, bili::BilibiliHomeFeed::Popular, 1)?
+            } else {
+                bili::parse_bilibili_search(&doc, bili::BilibiliSearchKind::Videos, 1)?
+            };
+            page.cards().iter().map(data_card_value).collect()
+        }
+        "dailymotion" => dm::dailymotion_video_cards(&doc, None, now_ms)
+            .0
+            .iter()
+            .map(data_card_value)
+            .collect(),
+        "peertube" => {
+            let page = if query.is_empty() {
+                pt::peertube_trending_page(&doc, None, None)
+            } else {
+                pt::peertube_search_page(&doc, "videos", None)
+            };
+            page.cards.iter().map(screen_card_value).collect()
+        }
+        "mediaccc" => {
+            let cards = if query.is_empty() {
+                ccc::ccc_recent_conference_cards(&doc, 20)
+            } else {
+                ccc::ccc_talk_search_cards(&doc, None, None, 1).0
+            };
+            cards.iter().map(data_card_value).collect()
+        }
+        "odysee" => {
+            let page = if query.is_empty() {
+                od::odysee_home_page(&doc, None, now_ms)?
+            } else {
+                let ids = od::odysee_search_ids(&doc)?;
+                let claims = docs.get(1).cloned().unwrap_or(Value::Null);
+                od::odysee_search_page(&ids, &claims, "videos", ids.len(), None, now_ms)?
+            };
+            page.cards().iter().map(data_card_value).collect()
+        }
+        "rumble" => {
+            let plan = if query.is_empty() {
+                rum::rumble_home_plan(None)
+            } else {
+                rum::rumble_search_plan(query, rum::RumbleListKind::Videos, None)
+            }
+            .ok_or_else(|| "Rumble search query was rejected".to_owned())?;
+            rum::rumble_list_page_from_document(&plan, &doc)?
+                .cards
+                .iter()
+                .map(|card| match card {
+                    rum::RumbleCard::Item(item) => screen_card_value(
+                        &crate::screens::external::ExternalCard::Item(item.clone()),
+                    ),
+                    rum::RumbleCard::Channel(channel) => screen_card_value(
+                        &crate::screens::external::ExternalCard::Channel(channel.clone()),
+                    ),
+                })
+                .collect()
+        }
+        _ => return Err(not_wired(platform, "home/search pages")),
+    };
+    Ok(serde_json::json!({ "cards": cards }))
+}
+
 /// The first requests that load one external target, in answer
 /// order for [`external_document`]. Media needs none: its page
 /// renders from the URL until the shell supplies playback. A
@@ -5307,6 +5558,7 @@ pub fn external_fetch_requests(target: &ExternalTarget) -> Result<Vec<ExternalRe
                 )])
             }
         }
+        ExternalTarget::Home { platform, query } => external_home_requests(platform, query),
     }
 }
 
@@ -5421,6 +5673,18 @@ pub fn external_followup_requests(
                     "no_totals": true,
                 }),
             )])
+        }
+        ExternalTarget::Home { platform, query }
+            if platform == "odysee" && !query.trim().is_empty() =>
+        {
+            let ids = crate::screens::external_home_odysee::odysee_search_ids(&first)?;
+            Ok(
+                crate::screens::external_home_odysee::odysee_search_followup_request(
+                    &ids, "videos",
+                )
+                .into_iter()
+                .collect(),
+            )
         }
         _ => Ok(Vec::new()),
     }
@@ -7878,6 +8142,9 @@ pub fn external_document(
                     .collect();
                 Ok(serde_json::json!({ "items": items, "categories": [] }))
             }
+        }
+        ExternalTarget::Home { platform, query } => {
+            external_home_document(platform, query, docs, now_ms)
         }
     }
 }

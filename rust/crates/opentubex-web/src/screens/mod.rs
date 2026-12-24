@@ -1,4 +1,12 @@
 pub mod external;
+pub mod external_home;
+pub mod external_home_bilibili;
+pub mod external_home_ccc;
+pub mod external_home_dailymotion;
+pub mod external_home_odysee;
+pub mod external_home_peertube;
+pub mod external_home_rumble;
+pub mod external_home_soundcloud;
 pub mod extra;
 pub mod home;
 pub mod library;
