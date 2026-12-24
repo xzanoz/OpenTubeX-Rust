@@ -229,16 +229,24 @@ pub fn media_state(status: &ReceiverStatus) -> MediaState {
     let player_state = status.player_state.as_deref();
     MediaState {
         connected: true,
-        current_time: status.current_time.filter(|t| t.is_finite()).unwrap_or(0.0),
+        // Receiver numbers are untrusted: the UI contract is times >= 0
+        // (duration 0 = unknown/live) and volume within 0..=1.
+        current_time: status
+            .current_time
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .unwrap_or(0.0),
         duration: status
             .media_duration
-            .filter(|t| t.is_finite())
+            .filter(|t| t.is_finite() && *t >= 0.0)
             .unwrap_or(0.0),
         paused: player_state == Some("PAUSED")
             || (player_state == Some("IDLE") && !is_loading(status)),
         buffering: player_state == Some("BUFFERING") || is_loading(status),
         ended: player_state == Some("IDLE") && status.idle_reason.as_deref() == Some("FINISHED"),
-        volume: status.volume_level.unwrap_or(1.0),
+        volume: status
+            .volume_level
+            .filter(|v| v.is_finite())
+            .map_or(1.0, |v| v.clamp(0.0, 1.0)),
         muted: status.volume_muted.unwrap_or(false),
         active_track_ids: status.active_track_ids.clone().unwrap_or_default(),
     }
@@ -527,6 +535,69 @@ mod tests {
             ..Default::default()
         }));
         assert!(!should_block_power_save(&interrupted));
+    }
+
+    #[test]
+    fn media_state_sanitizes_receiver_numbers() {
+        // Parity with the control side: what `volume`/`seek` reject as input
+        // must not reach the UI as state either.
+        let state = media_state(&ReceiverStatus {
+            player_state: Some("PLAYING".into()),
+            current_time: Some(-5.0),
+            media_duration: Some(-1.0),
+            volume_level: Some(1.5),
+            ..Default::default()
+        });
+        assert_eq!(state.current_time, 0.0);
+        assert_eq!(state.duration, 0.0);
+        assert_eq!(state.volume, 1.0);
+
+        let state = media_state(&ReceiverStatus {
+            current_time: Some(f64::INFINITY),
+            media_duration: Some(f64::NAN),
+            volume_level: Some(-0.25),
+            ..Default::default()
+        });
+        assert_eq!(state.current_time, 0.0);
+        assert_eq!(state.duration, 0.0);
+        assert_eq!(state.volume, 0.0);
+
+        // Non-finite volume falls back to the missing-volume default;
+        // zero duration stays zero (unknown/live), valid values pass raw.
+        let state = media_state(&ReceiverStatus {
+            current_time: Some(12.5),
+            media_duration: Some(0.0),
+            volume_level: Some(f64::NAN),
+            ..Default::default()
+        });
+        assert_eq!(state.current_time, 12.5);
+        assert_eq!(state.duration, 0.0);
+        assert_eq!(state.volume, 1.0);
+        assert_eq!(
+            media_state(&ReceiverStatus {
+                volume_level: Some(f64::INFINITY),
+                ..Default::default()
+            })
+            .volume,
+            1.0
+        );
+
+        for bad in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
+            assert_eq!(
+                cast_control_payload("volume", CastControlValue::Number(bad), 7, None, 0),
+                Err(CastControlError::InvalidRequest)
+            );
+        }
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                cast_control_payload("seek", CastControlValue::Number(bad), 7, None, 0),
+                Err(CastControlError::InvalidRequest)
+            );
+            assert_eq!(
+                cast_control_payload("caption", CastControlValue::Number(bad), 7, None, 2),
+                Err(CastControlError::InvalidSubtitles)
+            );
+        }
     }
 
     #[test]

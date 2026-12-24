@@ -4278,6 +4278,10 @@ pub fn cast_picker_icon_path(action: &str) -> Option<&'static str> {
     match action {
         "device" => Some("M2 3.5h12v8H2zM5.5 14h5M8 11.5V14"),
         "refresh" | "retry" => Some("M13 8a5 5 0 1 1-1.5-3.5M13 2v3h-3"),
+        "play" => Some("M5 3.5v9l7-4.5z"),
+        "pause" => Some("M5.5 3.5v9M10.5 3.5v9"),
+        "volume" => Some("M2.5 6h2.5L8.5 3v10L5 10H2.5zM11 5.5a3.5 3.5 0 0 1 0 5"),
+        "mute" => Some("M2.5 6h2.5L8.5 3v10L5 10H2.5zM11 6l3 4M14 6l-3 4"),
         _ => None,
     }
 }
@@ -4536,6 +4540,317 @@ pub fn CastMenu(
             }}
         </section>
     }
+}
+
+/// Receiver playback state from the shell's
+/// `remote_cast_status` reply, for the connected Google Cast /
+/// FCast session. Times are seconds, volume is 0..=1.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CastMediaState {
+    pub connected: bool,
+    pub current_time: f64,
+    pub duration: f64,
+    pub paused: bool,
+    pub buffering: bool,
+    pub ended: bool,
+    pub volume: f64,
+    pub muted: bool,
+}
+
+/// Parse a `remote_cast_status` reply: an `{error}` reply is an
+/// error with a bounded message, a disconnected receiver is
+/// `Ok(None)`, and a connected one has its numbers clamped to
+/// finite, non-negative values (volume to 0..=1). Missing or
+/// mistyped fields read as zero/false, never as a guess.
+pub fn cast_media_state_from_value(reply: &Value) -> Result<Option<CastMediaState>, String> {
+    if let Some(error) = reply.get("error").filter(|error| !error.is_null()) {
+        let cleaned: String = error
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let bounded: String = cleaned.trim().chars().take(200).collect();
+        if !bounded.is_empty() {
+            return Err(bounded);
+        }
+        let code: String = reply
+            .get("errorCode")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        return Err(if code.trim().is_empty() {
+            "Cast status failed".to_owned()
+        } else {
+            format!("Cast status failed ({})", code.trim())
+        });
+    }
+    if !reply.is_object() {
+        return Err("Invalid cast status reply".to_owned());
+    }
+    if !flag(reply, "connected") {
+        return Ok(None);
+    }
+    let non_negative = |key: &str| {
+        reply
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|number| number.is_finite())
+            .map_or(0.0, |number| number.max(0.0))
+    };
+    Ok(Some(CastMediaState {
+        connected: true,
+        current_time: non_negative("currentTime"),
+        duration: non_negative("duration"),
+        paused: flag(reply, "paused"),
+        buffering: flag(reply, "buffering"),
+        ended: flag(reply, "ended"),
+        volume: non_negative("volume").min(1.0),
+        muted: flag(reply, "muted"),
+    }))
+}
+
+/// Arguments for the shell's `remote_cast_control` command, or
+/// `None` when anything is out of bounds: only the Google Cast
+/// and FCast protocols, a short control-free receiver id, a
+/// whitelisted action, and a value of the shape that action
+/// takes (none for play/pause, finite non-negative seconds for
+/// seek, 0..=1 for volume, a bool for mute, a non-negative
+/// integer track id for caption).
+pub fn cast_control_args(
+    protocol: &str,
+    cast_id: &str,
+    action: &str,
+    value: Option<Value>,
+) -> Option<Value> {
+    if !matches!(protocol, "google" | "fcast")
+        || cast_id.trim().is_empty()
+        || cast_id.len() > 128
+        || cast_id.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let number = value.as_ref().and_then(Value::as_f64);
+    let valid = match action {
+        "play" | "pause" => value.is_none(),
+        "seek" => number.is_some_and(|number| number.is_finite() && number >= 0.0),
+        "volume" => number.is_some_and(|number| (0.0..=1.0).contains(&number)),
+        "mute" => value.as_ref().is_some_and(Value::is_boolean),
+        "caption" => value.as_ref().is_some_and(|value| {
+            value.as_u64().is_some() || value.as_i64().is_some_and(|track| track >= 0)
+        }),
+        _ => false,
+    };
+    valid.then(|| {
+        serde_json::json!({
+            "protocol": protocol,
+            "castId": cast_id,
+            "action": action,
+            "value": value,
+        })
+    })
+}
+
+/// Playback time as `m:ss`, or `h:mm:ss` from an hour up.
+/// Negative and non-finite values read as zero.
+pub fn cast_time_label(seconds: f64) -> String {
+    let total = if seconds.is_finite() && seconds > 0.0 {
+        seconds as u64
+    } else {
+        0
+    };
+    if total >= 3600 {
+        format!(
+            "{}:{:02}:{:02}",
+            total / 3600,
+            total % 3600 / 60,
+            total % 60
+        )
+    } else {
+        format!("{}:{:02}", total / 60, total % 60)
+    }
+}
+
+/// Playback controls for a connected cast receiver: position,
+/// play/pause, ten-second seeks, mute and volume, reported to
+/// the caller as `(action, value)` for its
+/// `remote_cast_control` call. Renders nothing while no
+/// receiver is connected; every control is disabled while a
+/// command is in flight or no callback is wired.
+#[component]
+pub fn CastControls(
+    #[prop(default = None)] state: Option<CastMediaState>,
+    #[prop(default = false)] busy: bool,
+    #[prop(optional)] on_control: Option<Callback<(String, Option<Value>)>>,
+    #[prop(optional)] on_refresh: Option<Callback<()>>,
+) -> impl IntoView {
+    let icon = |action: &'static str| {
+        cast_picker_icon_path(action).map(|path| {
+            view! {
+                <svg
+                    aria-hidden="true"
+                    focusable="false"
+                    width="16"
+                    height="16"
+                    viewBox="0 0 16 16"
+                >
+                    <path
+                        d=path
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.6"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                    />
+                </svg>
+            }
+        })
+    };
+    state.filter(|state| state.connected).map(|state| {
+        let disabled = busy || on_control.is_none();
+        let (play_action, play_label) = if state.paused {
+            ("play", tr("Video.Player.Play", "Play"))
+        } else {
+            ("pause", tr("Video.Player.Pause", "Pause"))
+        };
+        let seek_target = |delta: f64| {
+            let target = (state.current_time + delta).max(0.0);
+            if state.duration > 0.0 {
+                target.min(state.duration)
+            } else {
+                target
+            }
+        };
+        let seek_back = seek_target(-10.0);
+        let seek_forward = seek_target(10.0);
+        let muted = state.muted;
+        let mute_label = if muted {
+            tr("Video.Player.Unmute", "Unmute")
+        } else {
+            tr("Video.Player.Mute", "Mute")
+        };
+        let volume_percent = (state.volume.clamp(0.0, 1.0) * 100.0).round() as i64;
+        view! {
+            <section class="castControls">
+                <div class="castControlsRow">
+                    <button
+                        type="button"
+                        disabled=disabled
+                        aria-label=play_label
+                        on:click=move |_| {
+                            if let Some(on_control) = on_control {
+                                on_control.run((play_action.to_owned(), None));
+                            }
+                        }
+                    >
+                        {icon(play_action)}
+                    </button>
+                    <button
+                        type="button"
+                        disabled=disabled
+                        aria-label=tr(
+                            "Video.Player.Seek Back",
+                            "Seek back 10 seconds",
+                        )
+                        on:click=move |_| {
+                            if let Some(on_control) = on_control {
+                                on_control.run((
+                                    "seek".to_owned(),
+                                    Some(serde_json::json!(seek_back)),
+                                ));
+                            }
+                        }
+                    >
+                        "-10"
+                    </button>
+                    <span class="castTime">
+                        {format!(
+                            "{} / {}",
+                            cast_time_label(state.current_time),
+                            cast_time_label(state.duration),
+                        )}
+                    </span>
+                    <button
+                        type="button"
+                        disabled=disabled
+                        aria-label=tr(
+                            "Video.Player.Seek Forward",
+                            "Seek forward 10 seconds",
+                        )
+                        on:click=move |_| {
+                            if let Some(on_control) = on_control {
+                                on_control.run((
+                                    "seek".to_owned(),
+                                    Some(serde_json::json!(seek_forward)),
+                                ));
+                            }
+                        }
+                    >
+                        "+10"
+                    </button>
+                    {on_refresh.map(|on_refresh| {
+                        view! {
+                            <button
+                                type="button"
+                                disabled=busy
+                                aria-label=tr(
+                                    "Video.Player.Cast Refresh Status",
+                                    "Refresh cast status",
+                                )
+                                on:click=move |_| on_refresh.run(())
+                            >
+                                {icon("refresh")}
+                            </button>
+                        }
+                    })}
+                </div>
+                <div class="castControlsRow">
+                    <button
+                        type="button"
+                        disabled=disabled
+                        aria-label=mute_label
+                        aria-pressed=muted
+                        on:click=move |_| {
+                            if let Some(on_control) = on_control {
+                                on_control.run((
+                                    "mute".to_owned(),
+                                    Some(serde_json::json!(!muted)),
+                                ));
+                            }
+                        }
+                    >
+                        {icon(if muted { "mute" } else { "volume" })}
+                    </button>
+                    <input
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="1"
+                        value=volume_percent.to_string()
+                        disabled=disabled
+                        aria-label=tr("Video.Player.Volume", "Volume")
+                        on:change=move |ev| {
+                            if let (Some(on_control), Ok(percent)) =
+                                (on_control, event_target_value(&ev).parse::<f64>())
+                            {
+                                if percent.is_finite() {
+                                    on_control.run((
+                                        "volume".to_owned(),
+                                        Some(serde_json::json!(
+                                            percent.clamp(0.0, 100.0) / 100.0
+                                        )),
+                                    ));
+                                }
+                            }
+                        }
+                    />
+                </div>
+            </section>
+        }
+    })
 }
 
 // ----------------------------------------------------------- removed videos
@@ -8792,6 +9107,147 @@ mod tests {
             "Buffering on TV…"
         );
         assert_eq!(cast_progress_label(None, true, false, "TV"), "");
+    }
+
+    #[test]
+    fn cast_media_state_args_and_time_label() {
+        // Connected reply parses whole; out-of-range numbers clamp.
+        let state = cast_media_state_from_value(&json!({
+            "connected": true,
+            "currentTime": 65.5,
+            "duration": 600,
+            "paused": true,
+            "buffering": false,
+            "ended": false,
+            "volume": 0.4,
+            "muted": true,
+            "activeTrackIds": [1],
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            state,
+            CastMediaState {
+                connected: true,
+                current_time: 65.5,
+                duration: 600.0,
+                paused: true,
+                buffering: false,
+                ended: false,
+                volume: 0.4,
+                muted: true,
+            }
+        );
+        let clamped = cast_media_state_from_value(&json!({
+            "connected": true,
+            "currentTime": -5,
+            "duration": "600",
+            "volume": 1.7,
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(clamped.current_time, 0.0);
+        assert_eq!(clamped.duration, 0.0, "mistyped numbers read as zero");
+        assert_eq!(clamped.volume, 1.0);
+        assert!(!clamped.paused && !clamped.muted);
+        let negative_volume = cast_media_state_from_value(&json!({
+            "connected": true,
+            "volume": -0.5,
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(negative_volume.volume, 0.0);
+
+        // Disconnected (or no connected flag) is Ok(None).
+        assert_eq!(
+            cast_media_state_from_value(&json!({"connected": false, "currentTime": 9})),
+            Ok(None)
+        );
+        assert_eq!(cast_media_state_from_value(&json!({})), Ok(None));
+
+        // Errors win over a connected flag and stay bounded.
+        assert_eq!(
+            cast_media_state_from_value(&json!({
+                "error": "receiver gone",
+                "errorCode": "CAST_TIMEOUT",
+                "connected": true,
+            })),
+            Err("receiver gone".to_owned())
+        );
+        let long = "x".repeat(500);
+        let err = cast_media_state_from_value(&json!({"error": long})).unwrap_err();
+        assert_eq!(err.chars().count(), 200);
+        assert_eq!(
+            cast_media_state_from_value(&json!({"error": "", "errorCode": "NO_ROUTE"})),
+            Err("Cast status failed (NO_ROUTE)".to_owned())
+        );
+        assert_eq!(
+            cast_media_state_from_value(&json!({"error": true})),
+            Err("Cast status failed".to_owned())
+        );
+        assert!(cast_media_state_from_value(&json!(null)).is_err());
+        assert!(cast_media_state_from_value(&json!([1, 2])).is_err());
+
+        // Control args: every whitelisted action in shape.
+        assert_eq!(
+            cast_control_args("google", "tv1", "play", None),
+            Some(json!({
+                "protocol": "google",
+                "castId": "tv1",
+                "action": "play",
+                "value": null,
+            }))
+        );
+        assert!(cast_control_args("fcast", "tv1", "pause", None).is_some());
+        assert_eq!(
+            cast_control_args("google", "tv1", "seek", Some(json!(42.5))).unwrap()["value"],
+            json!(42.5)
+        );
+        assert!(cast_control_args("google", "tv1", "seek", Some(json!(0))).is_some());
+        assert!(cast_control_args("google", "tv1", "volume", Some(json!(0))).is_some());
+        assert!(cast_control_args("google", "tv1", "volume", Some(json!(1))).is_some());
+        assert!(cast_control_args("google", "tv1", "mute", Some(json!(true))).is_some());
+        assert!(cast_control_args("google", "tv1", "caption", Some(json!(0))).is_some());
+        assert!(cast_control_args("google", "tv1", "caption", Some(json!(3))).is_some());
+        assert!(cast_control_args("google", &"t".repeat(128), "play", None).is_some());
+
+        // Out of bounds in any dimension is refused.
+        for args in [
+            cast_control_args("dlna", "tv1", "play", None),
+            cast_control_args("", "tv1", "play", None),
+            cast_control_args("google", "", "play", None),
+            cast_control_args("google", "   ", "play", None),
+            cast_control_args("google", &"t".repeat(129), "play", None),
+            cast_control_args("google", "tv\n1", "play", None),
+            cast_control_args("google", "tv1", "stop", None),
+            cast_control_args("google", "tv1", "play", Some(json!(1))),
+            cast_control_args("google", "tv1", "pause", Some(json!(null))),
+            cast_control_args("google", "tv1", "seek", None),
+            cast_control_args("google", "tv1", "seek", Some(json!(-1))),
+            cast_control_args("google", "tv1", "seek", Some(json!("42"))),
+            cast_control_args("google", "tv1", "volume", Some(json!(1.01))),
+            cast_control_args("google", "tv1", "volume", Some(json!(-0.1))),
+            cast_control_args("google", "tv1", "mute", Some(json!(1))),
+            cast_control_args("google", "tv1", "caption", Some(json!(-1))),
+            cast_control_args("google", "tv1", "caption", Some(json!(1.5))),
+            cast_control_args("google", "tv1", "caption", None),
+        ] {
+            assert_eq!(args, None);
+        }
+
+        assert_eq!(cast_time_label(0.0), "0:00");
+        assert_eq!(cast_time_label(9.9), "0:09");
+        assert_eq!(cast_time_label(65.0), "1:05");
+        assert_eq!(cast_time_label(3599.0), "59:59");
+        assert_eq!(cast_time_label(3600.0), "1:00:00");
+        assert_eq!(cast_time_label(3661.7), "1:01:01");
+        assert_eq!(cast_time_label(-3.0), "0:00");
+        assert_eq!(cast_time_label(f64::NAN), "0:00");
+        assert_eq!(cast_time_label(f64::INFINITY), "0:00");
+
+        for action in ["play", "pause", "mute", "volume", "refresh"] {
+            assert!(cast_picker_icon_path(action).is_some(), "{action} icon");
+        }
     }
 
     #[test]

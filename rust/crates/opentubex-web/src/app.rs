@@ -215,10 +215,11 @@ use crate::screens::external::{
 use crate::screens::external::{fetch_external_shell_get, shell_fetch_platform};
 use crate::screens::external_home::ExternalHomeScreen;
 use crate::screens::extra::{
-    cast_protocols, channel_search_results_from_value, community_page_from_value, date_key,
-    downloads_from_value, normalize_hashtag, normalize_timestamp_notes, normalize_trending_tab,
-    select_dlna_source, stats_from_value, videos_from_value, About, AboutInfo, CastFormat,
-    CastMenu, CastOption, CastProtocolState, ChannelCommunity, ChannelSearchPanel,
+    cast_control_args, cast_media_state_from_value, cast_protocols,
+    channel_search_results_from_value, community_page_from_value, date_key, downloads_from_value,
+    normalize_hashtag, normalize_timestamp_notes, normalize_trending_tab, select_dlna_source,
+    stats_from_value, videos_from_value, About, AboutInfo, CastControls, CastFormat,
+    CastMediaState, CastMenu, CastOption, CastProtocolState, ChannelCommunity, ChannelSearchPanel,
     ChannelSearchResult, Download, Downloads, Hashtag, HashtagInfo, Popular, Post, PostInfo,
     PostStatus, RemovedVideos, Stats, TimestampNotes, Trending,
 };
@@ -2722,6 +2723,101 @@ fn remote_cast_reply(reply: Result<Value, String>) -> Result<Option<String>, Str
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .map(str::to_owned))
+}
+
+/// A `remote_cast_status`/`remote_cast_control` reply as media
+/// state: in-band `{error}` and transport failures are errors,
+/// a disconnected session is `None`, never a pretend state.
+fn cast_media_reply(reply: Result<Value, String>) -> Result<Option<CastMediaState>, String> {
+    Ok(match cast_media_state_from_value(&reply?)? {
+        Some(state) if state.connected => Some(state),
+        _ => None,
+    })
+}
+
+/// Drops one remote cast session everywhere it shows: picker
+/// state, stored session id, and the media controls when they
+/// belong to this protocol.
+fn clear_remote_cast_session(
+    cast_states: RwSignal<Vec<CastProtocolState>>,
+    cast_ids: RwSignal<Vec<(String, String)>>,
+    cast_media: RwSignal<Option<(String, CastMediaState)>>,
+    protocol: &str,
+) {
+    cast_states.update(|states| {
+        if let Some(state) = states
+            .iter_mut()
+            .find(|state| state.protocol.id() == protocol)
+        {
+            state.busy = false;
+            state.casting = false;
+            for option in &mut state.options {
+                option.active = false;
+            }
+        }
+    });
+    cast_ids.update(|ids| ids.retain(|(id_protocol, _)| id_protocol != protocol));
+    cast_media.update(|media| {
+        if media
+            .as_ref()
+            .is_some_and(|(media_protocol, _)| media_protocol == protocol)
+        {
+            *media = None;
+        }
+    });
+}
+
+/// One status/control round trip for a remote cast session.
+/// The busy flag guards double clicks and is always released;
+/// a fresh state fills the controls, a disconnected reply
+/// clears the session like a stop, and an error is shown
+/// without dropping the session. A reply for a session that
+/// was stopped (or superseded) meanwhile is ignored.
+#[allow(clippy::too_many_arguments)]
+fn request_cast_media(
+    command: &'static str,
+    args: Value,
+    protocol: String,
+    cast_states: RwSignal<Vec<CastProtocolState>>,
+    cast_ids: RwSignal<Vec<(String, String)>>,
+    cast_media: RwSignal<Option<(String, CastMediaState)>>,
+    cast_error: RwSignal<String>,
+    cast_control_busy: RwSignal<bool>,
+) {
+    if cast_control_busy.get_untracked() {
+        return;
+    }
+    cast_control_busy.set(true);
+    invoke_shell(
+        command,
+        args,
+        Box::new(move |reply| {
+            cast_control_busy.set(false);
+            let registered = cast_ids
+                .with_untracked(|ids| ids.iter().any(|(id_protocol, _)| id_protocol == &protocol));
+            if !registered {
+                return;
+            }
+            match cast_media_reply(reply) {
+                Ok(Some(state)) => {
+                    cast_media.update(|media| {
+                        if media
+                            .as_ref()
+                            .is_none_or(|(media_protocol, _)| media_protocol == &protocol)
+                        {
+                            *media = Some((protocol.clone(), state));
+                        }
+                    });
+                    cast_error.set(String::new());
+                }
+                Ok(None) => {
+                    clear_remote_cast_session(cast_states, cast_ids, cast_media, &protocol);
+                    cast_error.set("Cast session disconnected.".to_owned());
+                }
+                Err(message) => cast_error.set(message),
+            }
+        }),
+    );
 }
 
 /// DeArrow correction and SponsorBlock segments fetched for one
@@ -9619,6 +9715,12 @@ fn render_destination(
                         // casts by protocol id, for their stop
                         // command; DLNA's slot needs none.
                         let cast_ids = RwSignal::new(Vec::<(String, String)>::new());
+                        // Media state of the remote cast the
+                        // controls drive, by protocol id; DLNA
+                        // has no shell control command, so it
+                        // never lands here.
+                        let cast_media = RwSignal::new(None::<(String, CastMediaState)>);
+                        let cast_control_busy = RwSignal::new(false);
                         let cast_doc = page.doc.clone();
                         let cast_title = info.title.clone();
                         // DLNA runs through the shell's
@@ -9677,26 +9779,22 @@ fn render_destination(
                                             }),
                                             Box::new(move |reply| {
                                                 let stopped = remote_cast_reply(reply);
-                                                cast_states.update(|states| {
-                                                    if let Some(state) =
-                                                        states.iter_mut().find(|state| {
-                                                            state.protocol.id() == protocol
-                                                        })
-                                                    {
-                                                        state.busy = false;
-                                                        if stopped.is_ok() {
-                                                            state.casting = false;
-                                                            for option in &mut state.options {
-                                                                option.active = false;
-                                                            }
-                                                        }
-                                                    }
-                                                });
                                                 if stopped.is_ok() {
-                                                    cast_ids.update(|ids| {
-                                                        ids.retain(|(id_protocol, _)| {
-                                                            id_protocol != &protocol
-                                                        });
+                                                    clear_remote_cast_session(
+                                                        cast_states,
+                                                        cast_ids,
+                                                        cast_media,
+                                                        &protocol,
+                                                    );
+                                                } else {
+                                                    cast_states.update(|states| {
+                                                        if let Some(state) =
+                                                            states.iter_mut().find(|state| {
+                                                                state.protocol.id() == protocol
+                                                            })
+                                                        {
+                                                            state.busy = false;
+                                                        }
                                                     });
                                                 }
                                                 cast_error.set(match stopped {
@@ -9763,18 +9861,38 @@ fn render_destination(
                                                     }
                                                 }
                                             });
-                                            if let Ok(cast_id) = &started {
-                                                cast_ids.update(|ids| {
-                                                    ids.retain(|(id_protocol, _)| {
-                                                        id_protocol != &protocol
+                                            match started {
+                                                Ok(cast_id) => {
+                                                    cast_ids.update(|ids| {
+                                                        ids.retain(|(id_protocol, _)| {
+                                                            id_protocol != &protocol
+                                                        });
+                                                        ids.push((
+                                                            protocol.clone(),
+                                                            cast_id.clone(),
+                                                        ));
                                                     });
-                                                    ids.push((protocol.clone(), cast_id.clone()));
-                                                });
+                                                    cast_error.set(String::new());
+                                                    // Fill the media
+                                                    // controls once;
+                                                    // refresh is the
+                                                    // user's from there.
+                                                    request_cast_media(
+                                                        "remote_cast_status",
+                                                        json!({
+                                                            "protocol": protocol.clone(),
+                                                            "castId": cast_id,
+                                                        }),
+                                                        protocol.clone(),
+                                                        cast_states,
+                                                        cast_ids,
+                                                        cast_media,
+                                                        cast_error,
+                                                        cast_control_busy,
+                                                    );
+                                                }
+                                                Err(message) => cast_error.set(message),
                                             }
-                                            cast_error.set(match started {
-                                                Ok(_) => String::new(),
-                                                Err(message) => message,
-                                            });
                                         }),
                                     );
                                     return;
@@ -9877,6 +9995,70 @@ fn render_destination(
                                     }),
                                 );
                             });
+                        // The session the media controls drive:
+                        // protocol from the shown state, session
+                        // id from the registry.
+                        let active_cast_session = move || -> Option<(String, String)> {
+                            let protocol = cast_media.with_untracked(|media| {
+                                media.as_ref().map(|(protocol, _)| protocol.clone())
+                            })?;
+                            cast_ids.with_untracked(|ids| {
+                                ids.iter()
+                                    .find(|(id_protocol, _)| id_protocol == &protocol)
+                                    .map(|(_, id)| (protocol.clone(), id.clone()))
+                            })
+                        };
+                        let on_cast_control =
+                            Callback::new(move |(action, value): (String, Option<Value>)| {
+                                if cast_control_busy.get_untracked() {
+                                    return;
+                                }
+                                let Some((protocol, cast_id)) = active_cast_session() else {
+                                    cast_error.set("Cast session is unavailable.".to_owned());
+                                    return;
+                                };
+                                let Some(args) =
+                                    cast_control_args(&protocol, &cast_id, &action, value)
+                                else {
+                                    cast_error.set(format!(
+                                        "Cast control \"{action}\" is not available \
+                                         for {protocol}."
+                                    ));
+                                    return;
+                                };
+                                request_cast_media(
+                                    "remote_cast_control",
+                                    args,
+                                    protocol,
+                                    cast_states,
+                                    cast_ids,
+                                    cast_media,
+                                    cast_error,
+                                    cast_control_busy,
+                                );
+                            });
+                        let on_cast_refresh = Callback::new(move |()| {
+                            if cast_control_busy.get_untracked() {
+                                return;
+                            }
+                            let Some((protocol, cast_id)) = active_cast_session() else {
+                                cast_error.set("Cast session is unavailable.".to_owned());
+                                return;
+                            };
+                            request_cast_media(
+                                "remote_cast_status",
+                                json!({
+                                    "protocol": protocol.clone(),
+                                    "castId": cast_id,
+                                }),
+                                protocol,
+                                cast_states,
+                                cast_ids,
+                                cast_media,
+                                cast_error,
+                                cast_control_busy,
+                            );
+                        });
                         let autoplay = autoplay_host_config(&snapshot);
                         // A SABR document without attestation asks
                         // the shell to produce it (bounded attempts
@@ -9927,6 +10109,18 @@ fn render_destination(
                                                 states=states
                                                 error=cast_error.get()
                                                 on_choose=on_cast_choose
+                                            />
+                                        }
+                                    })
+                                }}
+                                {move || {
+                                    cast_media.get().map(|(_, state)| {
+                                        view! {
+                                            <CastControls
+                                                state=Some(state)
+                                                busy=cast_control_busy.get()
+                                                on_control=on_cast_control
+                                                on_refresh=on_cast_refresh
                                             />
                                         }
                                     })
@@ -13584,6 +13778,19 @@ mod tests {
         );
         assert_eq!(
             remote_cast_reply(Err("unknown window".to_owned())),
+            Err("unknown window".to_owned())
+        );
+        // Status/control replies share the in-band error rule;
+        // transport failures pass through untouched.
+        assert_eq!(
+            cast_media_reply(Ok(json!({
+                "error": "Receiver went away",
+                "errorCode": "CAST_GONE",
+            }))),
+            Err("Receiver went away".to_owned())
+        );
+        assert_eq!(
+            cast_media_reply(Err("unknown window".to_owned())),
             Err("unknown window".to_owned())
         );
     }

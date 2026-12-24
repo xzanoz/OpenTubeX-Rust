@@ -7,6 +7,9 @@
 //! `JSON.stringify` produced and `JSON.parse` would read. The one
 //! discovery piece here is pure too: turning an assembled `_fcast._tcp`
 //! mDNS record into a device entry, with the browsing itself left out.
+//! The playback state and control decisions from `src/fcastSession.js`
+//! are pure in the same way and live here too; the caller owns sending
+//! the planned packet and only then applying it, as the session does.
 
 /// The FCast opcodes, as frozen in `fcastSession.js`.
 pub mod opcode {
@@ -207,6 +210,280 @@ fn unescape_dns_label(label: &str) -> Option<String> {
     String::from_utf8(result).ok()
 }
 
+pub use crate::chromecast_session::CastControlValue as FcastControlValue;
+/// The media state shape the UI polls, shared with Google Cast.
+pub use crate::chromecast_session::MediaState as FcastMediaState;
+
+const STATE_IDLE: i64 = 0;
+const STATE_PLAYING: i64 = 1;
+const STATE_PAUSED: i64 = 2;
+
+/// The receiver playback state `FcastSession` keeps beside the socket:
+/// last reported position, duration and volume, plus the sender-side
+/// `ended`/`muted` bookkeeping FCast itself has no fields for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FcastPlayback {
+    state: i64,
+    time: f64,
+    duration: f64,
+    volume: f64,
+    loading: bool,
+    started: bool,
+    ended: bool,
+    muted: bool,
+    unmuted_volume: f64,
+}
+
+impl FcastPlayback {
+    /// A session about to load at `start_seconds`, already validated
+    /// finite and non-negative by the caller as `start` validates it;
+    /// anything else reads as 0 rather than poisoning the UI state.
+    pub fn new(start_seconds: f64) -> Self {
+        Self {
+            state: STATE_IDLE,
+            time: if start_seconds.is_finite() && start_seconds >= 0.0 {
+                start_seconds
+            } else {
+                0.0
+            },
+            duration: 0.0,
+            volume: 1.0,
+            loading: false,
+            started: false,
+            ended: false,
+            muted: false,
+            unmuted_volume: 1.0,
+        }
+    }
+
+    /// The PLAY packet is being sent; playback updates may now mark
+    /// the session started.
+    pub fn begin_loading(&mut self) {
+        self.loading = true;
+    }
+
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
+    /// `mediaState` in `src/fcastSession.js`: paused is anything but
+    /// playing, and a muted receiver reports the volume unmuting
+    /// would restore, not the 0 it was sent.
+    pub fn media_state(&self, connected: bool) -> FcastMediaState {
+        FcastMediaState {
+            connected,
+            current_time: self.time,
+            duration: self.duration,
+            paused: self.state != STATE_PLAYING,
+            buffering: false,
+            ended: self.ended,
+            volume: if self.muted {
+                self.unmuted_volume
+            } else {
+                self.volume
+            },
+            muted: self.muted,
+            active_track_ids: Vec::new(),
+        }
+    }
+
+    /// One PLAYBACK_UPDATE body. Returns whether the session should
+    /// be cleaned up: the receiver went idle mid-video, which is a
+    /// receiver-side stop, not a finish. Non-finite or negative
+    /// positions and durations are ignored, keeping the last good
+    /// value, and idle updates carry no position at all.
+    pub fn apply_playback_update(
+        &mut self,
+        state: i64,
+        time: Option<f64>,
+        duration: Option<f64>,
+    ) -> bool {
+        if ![STATE_IDLE, STATE_PLAYING, STATE_PAUSED].contains(&state) {
+            return false;
+        }
+        if state != STATE_IDLE {
+            if let Some(time) = time.filter(|t| t.is_finite() && *t >= 0.0) {
+                self.time = time;
+            }
+            if let Some(duration) = duration.filter(|d| d.is_finite() && *d >= 0.0) {
+                self.duration = duration;
+            }
+        }
+        self.state = state;
+        // The Android receiver reports playing with no position or
+        // duration while it buffers, so either one appearing is what
+        // marks playback started.
+        if self.loading
+            && state != STATE_IDLE
+            && (duration.is_some_and(|d| d > 0.0) || time.is_some_and(|t| t > 0.0))
+        {
+            self.started = true;
+        }
+        if !self.started {
+            return false;
+        }
+        // Receivers pause at the end; receivers without events only
+        // report this. One that goes idle at the end finished too:
+        // leaving it neither ended nor cleaned up strands the UI
+        // paused at the end with no completion to act on.
+        let finished = self.duration > 0.0 && self.time >= self.duration - 0.5;
+        if finished && state != STATE_PLAYING {
+            self.ended = true;
+        } else if state == STATE_PLAYING && !finished {
+            // Playback resumed (our play control, or the receiver's
+            // own remote/seek): ended must not outlive it, or the UI
+            // poll stops the session and reports completion for a
+            // video that is playing again.
+            self.ended = false;
+        } else if state == STATE_IDLE && !self.ended && !finished {
+            return true;
+        }
+        false
+    }
+
+    /// One VOLUME_UPDATE body: clamped to 0..=1, non-finite ignored,
+    /// and any audible volume from the receiver unmutes.
+    pub fn apply_volume_update(&mut self, volume: Option<f64>) {
+        if let Some(volume) = volume.filter(|v| v.is_finite()) {
+            self.volume = volume.clamp(0.0, 1.0);
+            if self.volume > 0.0 {
+                self.muted = false;
+            }
+        }
+    }
+
+    /// A MEDIA_ITEM_END event for this session's media; the caller
+    /// checks the item URL, as the session does.
+    pub fn apply_media_item_end(&mut self) {
+        if self.started {
+            self.ended = true;
+        }
+    }
+
+    /// Validate one control action and plan its packet, without
+    /// touching the state: the caller sends the packet first and
+    /// applies the plan only on success, as `control` does. `None`
+    /// is a mute already in the requested state, which sends nothing.
+    pub fn plan_control(
+        &self,
+        action: &str,
+        value: FcastControlValue,
+    ) -> Result<Option<FcastControlPlan>, FcastControlError> {
+        let plan = |opcode, time, volume, apply| {
+            Ok(Some(FcastControlPlan {
+                opcode,
+                time,
+                volume,
+                apply,
+            }))
+        };
+        match (action, value) {
+            ("play", _) => plan(opcode::RESUME, None, None, ControlApply::Play),
+            ("pause", _) => plan(opcode::PAUSE, None, None, ControlApply::Pause),
+            ("seek", FcastControlValue::Number(time)) if time.is_finite() && time >= 0.0 => {
+                plan(opcode::SEEK, Some(time), None, ControlApply::Seek(time))
+            }
+            ("seek", _) => Err(FcastControlError("Invalid FCast seek position")),
+            ("volume", FcastControlValue::Number(volume))
+                if volume.is_finite() && (0.0..=1.0).contains(&volume) =>
+            {
+                plan(
+                    opcode::SET_VOLUME,
+                    None,
+                    Some(volume),
+                    ControlApply::Volume(volume),
+                )
+            }
+            ("volume", _) => Err(FcastControlError("Invalid FCast volume")),
+            ("mute", FcastControlValue::Bool(muted)) => {
+                if muted == self.muted {
+                    return Ok(None);
+                }
+                // FCast has no mute, so restore the previous volume
+                // afterwards.
+                let volume = if muted { 0.0 } else { self.unmuted_volume };
+                plan(
+                    opcode::SET_VOLUME,
+                    None,
+                    Some(volume),
+                    ControlApply::Mute { muted, volume },
+                )
+            }
+            ("mute", _) => Err(FcastControlError("Invalid FCast mute state")),
+            _ => Err(FcastControlError("Unsupported FCast control")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ControlApply {
+    Play,
+    Pause,
+    Seek(f64),
+    Volume(f64),
+    Mute { muted: bool, volume: f64 },
+}
+
+/// A validated control packet: send `opcode` with a `{time}` or
+/// `{volume}` body when present, then [`Self::apply`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FcastControlPlan {
+    pub opcode: u8,
+    pub time: Option<f64>,
+    pub volume: Option<f64>,
+    apply: ControlApply,
+}
+
+impl FcastControlPlan {
+    /// The optimistic state update `control` makes once the packet
+    /// is sent, before the receiver confirms it.
+    pub fn apply(self, playback: &mut FcastPlayback) {
+        match self.apply {
+            // Resuming clears ended like seeking does; if the
+            // receiver is really at the end it pauses there again
+            // and the update re-marks it.
+            ControlApply::Play => {
+                playback.state = STATE_PLAYING;
+                playback.ended = false;
+            }
+            ControlApply::Pause => playback.state = STATE_PAUSED,
+            ControlApply::Seek(time) => {
+                playback.time = time;
+                playback.ended = false;
+            }
+            ControlApply::Volume(volume) => {
+                playback.volume = volume;
+                playback.muted = false;
+            }
+            ControlApply::Mute { muted, volume } => {
+                if muted {
+                    playback.unmuted_volume = playback.volume;
+                }
+                playback.volume = volume;
+                playback.muted = muted;
+            }
+        }
+    }
+}
+
+/// A rejected control action; every one carries the same code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FcastControlError(pub &'static str);
+
+impl FcastControlError {
+    pub fn code(self) -> &'static str {
+        "CAST_INVALID_REQUEST"
+    }
+}
+
+impl std::fmt::Display for FcastControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for FcastControlError {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +616,138 @@ mod tests {
             ]
         );
         assert!(fcast_devices([]).is_empty());
+    }
+
+    fn started_playback() -> FcastPlayback {
+        let mut playback = FcastPlayback::new(12.0);
+        playback.begin_loading();
+        assert!(!playback.apply_playback_update(STATE_PLAYING, Some(12.0), Some(120.0)));
+        assert!(playback.started());
+        playback
+    }
+
+    #[test]
+    fn playback_updates_ignore_bad_numbers_and_keep_ended_consistent() {
+        // Before loading, updates neither start nor end the session.
+        let mut playback = FcastPlayback::new(f64::NAN);
+        assert_eq!(playback.media_state(true).current_time, 0.0);
+        assert!(!playback.apply_playback_update(STATE_IDLE, Some(0.0), Some(0.0)));
+        assert!(!playback.started());
+
+        let mut playback = started_playback();
+        // NaN, infinite and negative positions/durations keep the
+        // last good value; an unknown state is ignored outright.
+        playback.apply_playback_update(STATE_PLAYING, Some(f64::NAN), Some(-1.0));
+        playback.apply_playback_update(STATE_PLAYING, Some(-5.0), Some(f64::INFINITY));
+        playback.apply_playback_update(9, Some(60.0), Some(60.0));
+        let state = playback.media_state(true);
+        assert_eq!((state.current_time, state.duration), (12.0, 120.0));
+        assert!(!state.paused && !state.ended);
+
+        // Pausing at the end is a finish; resuming clears it, both
+        // from the receiver reporting playing again mid-video and
+        // from our own play control.
+        playback.apply_playback_update(STATE_PAUSED, Some(119.8), Some(120.0));
+        let state = playback.media_state(true);
+        assert!(state.paused && state.ended);
+        playback.apply_playback_update(STATE_PLAYING, Some(30.0), Some(120.0));
+        let state = playback.media_state(true);
+        assert!(!state.paused && !state.ended);
+        playback.apply_playback_update(STATE_PAUSED, Some(120.0), Some(120.0));
+        assert!(playback.media_state(true).ended);
+        playback
+            .plan_control("play", FcastControlValue::None)
+            .unwrap()
+            .unwrap()
+            .apply(&mut playback);
+        let state = playback.media_state(true);
+        assert!(!state.paused && !state.ended);
+
+        // An end event while still playing at the end stays ended,
+        // and idle at the end finishes instead of stranding the UI;
+        // idle mid-video is a receiver stop and asks for cleanup.
+        playback.apply_media_item_end();
+        playback.apply_playback_update(STATE_PLAYING, Some(120.0), Some(120.0));
+        assert!(playback.media_state(true).ended);
+        assert!(!playback.apply_playback_update(STATE_IDLE, Some(0.0), Some(0.0)));
+        assert!(playback.media_state(true).ended);
+        playback
+            .plan_control("seek", FcastControlValue::Number(10.0))
+            .unwrap()
+            .unwrap()
+            .apply(&mut playback);
+        assert!(!playback.media_state(true).ended);
+        assert!(playback.apply_playback_update(STATE_IDLE, None, None));
+    }
+
+    #[test]
+    fn controls_validate_and_mute_restores_the_previous_volume() {
+        let mut playback = started_playback();
+        for (action, value, message) in [
+            (
+                "seek",
+                FcastControlValue::Number(f64::NAN),
+                "Invalid FCast seek position",
+            ),
+            (
+                "seek",
+                FcastControlValue::Number(-1.0),
+                "Invalid FCast seek position",
+            ),
+            (
+                "volume",
+                FcastControlValue::Number(1.5),
+                "Invalid FCast volume",
+            ),
+            (
+                "volume",
+                FcastControlValue::Number(f64::INFINITY),
+                "Invalid FCast volume",
+            ),
+            (
+                "mute",
+                FcastControlValue::Number(1.0),
+                "Invalid FCast mute state",
+            ),
+            (
+                "caption",
+                FcastControlValue::Number(1.0),
+                "Unsupported FCast control",
+            ),
+        ] {
+            let error = playback.plan_control(action, value).unwrap_err();
+            assert_eq!(error.0, message);
+            assert_eq!(error.code(), "CAST_INVALID_REQUEST");
+        }
+
+        let plan = playback
+            .plan_control("volume", FcastControlValue::Number(0.4))
+            .unwrap()
+            .unwrap();
+        assert_eq!((plan.opcode, plan.volume), (opcode::SET_VOLUME, Some(0.4)));
+        plan.apply(&mut playback);
+        // Muting sends 0 but reports the volume unmuting restores;
+        // repeating the same mute sends nothing.
+        let plan = playback
+            .plan_control("mute", FcastControlValue::Bool(true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.volume, Some(0.0));
+        plan.apply(&mut playback);
+        let state = playback.media_state(true);
+        assert_eq!((state.volume, state.muted), (0.4, true));
+        assert_eq!(
+            playback.plan_control("mute", FcastControlValue::Bool(true)),
+            Ok(None)
+        );
+        // A receiver volume update is clamped, ignores NaN, and any
+        // audible volume unmutes.
+        playback.apply_volume_update(Some(f64::NAN));
+        assert!(playback.media_state(true).muted);
+        playback.apply_volume_update(Some(2.0));
+        let state = playback.media_state(true);
+        assert_eq!((state.volume, state.muted), (1.0, false));
+        playback.apply_volume_update(Some(-1.0));
+        assert_eq!(playback.media_state(true).volume, 0.0);
     }
 }

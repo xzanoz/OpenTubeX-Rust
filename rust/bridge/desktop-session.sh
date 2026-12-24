@@ -13,6 +13,7 @@
 #        desktop-session.sh --external [--debug-devtools] [--dry-run]
 #        desktop-session.sh --twitch-account [--debug-devtools]
 #                           [--dry-run]
+#        desktop-session.sh --cast [--debug-devtools] [--dry-run]
 # --external runs the P0-5 external/Twitch render session instead
 # of the Watch session: same build and fresh anonymous profile,
 # but the checklist and console snippet walk the eight external
@@ -31,6 +32,15 @@
 # it reaches app.log, and the fresh profile -- the only place a
 # session token could rest -- is deleted when the app exits,
 # crash included. No VIDEO_ID; not combinable with --external.
+# --cast runs the cast-control session: same build and fresh
+# anonymous profile, but the checklist walks discover, start,
+# play/pause, seek, volume, mute, and stop against a real
+# receiver by hand. Record state and counts only, never a
+# device name, address, account, pairing code, or token; app
+# output is redacted and the profile is deleted on exit, as in
+# the Twitch account session. No VIDEO_ID; not combinable with
+# --external or --twitch-account. Without that live run the
+# verdict stays manual-pending (passed: false).
 # VIDEO_ID defaults to a public video longer than 60 s already used
 # in this repo's tests. --debug-devtools builds the debug binary
 # instead of the release one so the shell's devtools menu works and
@@ -42,6 +52,7 @@ video_id=aqz-KE-bpKQ
 video_id_set=0
 external=0
 twitch_account=0
+cast=0
 # PLATFORM_METADATA order (find_platform_by_host.rs); the console
 # snippet carries the same list and its test fails on drift.
 external_platforms='twitch soundcloud odysee rumble dailymotion bilibili mediaccc peertube'
@@ -56,11 +67,12 @@ while [ $# -gt 0 ]; do
     --dry-run) dry_run=1 ;;
     --external) external=1 ;;
     --twitch-account) twitch_account=1 ;;
+    --cast) cast=1 ;;
     --log-dir)
       [ $# -ge 2 ] || { echo "--log-dir needs a directory" >&2; exit 2; }
       shift; log_dir=$1 ;;
     --help|-h)
-      sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *)
@@ -79,6 +91,12 @@ fi
 if [ "$twitch_account" = 1 ] && [ "$external" = 1 ]; then
   echo "--twitch-account and --external are separate sessions" >&2; exit 2
 fi
+if [ "$cast" = 1 ] && [ "$video_id_set" = 1 ]; then
+  echo "--cast takes no VIDEO_ID" >&2; exit 2
+fi
+if [ "$cast" = 1 ] && { [ "$external" = 1 ] || [ "$twitch_account" = 1 ]; }; then
+  echo "--cast, --external and --twitch-account are separate sessions" >&2; exit 2
+fi
 case $video_id in
   *[!A-Za-z0-9_-]*|'') echo "bad video id: $video_id" >&2; exit 2 ;;
 esac
@@ -96,7 +114,12 @@ bin=$shell/target/$profile/opentubex-shell
 [ -f "$bin.exe" ] && bin=$bin.exe
 
 plan() {
-  if [ "$twitch_account" = 1 ]; then
+  if [ "$cast" = 1 ]; then
+    echo "session:    cast controls (anonymous, no sign-in; real receiver on the same network)"
+    echo "route:      one playable video by hand, then the cast control"
+    echo "proof:      discover, start, play/pause, seek, volume, mute, stop"
+    echo "privacy:    state and counts only; no device name/address, account, pairing code or token kept; app output redacted; profile deleted on exit"
+  elif [ "$twitch_account" = 1 ]; then
     echo "session:    Twitch account (optional sign-in; watching needs no account)"
     echo "route:      #/twitch, then one live channel by hand"
     echo "proof:      sign-in state, one chat send, one redeem, follow toggle"
@@ -127,7 +150,10 @@ plan() {
     echo "shell:      cargo build --release --manifest-path $shell/Cargo.toml (no tauri CLI: plain cargo binary, no installer bundle)"
   fi
   echo "binary:     $bin"
-  if [ "$twitch_account" = 1 ]; then
+  if [ "$cast" = 1 ]; then
+    echo "launch:     fresh profile under the log dir (XDG + HOME + APPDATA), deleted when the app exits; pick the receiver by hand"
+    echo "record:     build.log, app.log (redacted), signals.txt, summary.txt, cast-notes.txt (human, state only)"
+  elif [ "$twitch_account" = 1 ]; then
     echo "launch:     fresh profile under the log dir (XDG + HOME + APPDATA), deleted when the app exits; sign in to Twitch by hand"
     echo "record:     build.log, app.log (redacted), signals.txt, summary.txt, twitch-account-console.js (paste-ready), twitch-account-snapshot.json (skeleton, empty id placeholders), twitch-account-evidence.json (recorder verdict)"
   elif [ "$external" = 1 ]; then
@@ -158,7 +184,9 @@ mkdir -p "$log_dir/profile"
 # Paste-ready console snippet: the external or Twitch-account
 # recorder as-is, or the Watch recorder with this run's video
 # id filled in.
-if [ "$twitch_account" = 1 ]; then
+if [ "$cast" = 1 ]; then
+  : # no console snippet; the printed checklist is the guide
+elif [ "$twitch_account" = 1 ]; then
   cp "$bridge_dir/twitch-account-desktop-console.js" \
     "$log_dir/twitch-account-console.js"
 elif [ "$external" = 1 ]; then
@@ -291,6 +319,47 @@ cat <<EOF
    as $log_dir/external-console.json, then close the app. This
    script then greps the app log into signals.txt.
 EOF
+elif [ "$cast" = 1 ]; then
+cat <<EOF
+
+== checklist (human, in order) ==
+Record each step in $log_dir/cast-notes.txt as state, count, and
+time only. Never write or screenshot a device name, network
+address, account, pairing code, or token; crop screenshots so
+none shows. A missing, disabled, or erroring control is recorded
+verbatim as itself, never rounded up to working. Until this
+live run is recorded the verdict is manual-pending,
+passed: false; a dry run proves nothing.
+1. The app opens on a fresh anonymous profile. Do NOT sign in.
+   Put a real cast receiver on the same network and open one
+   playable video by hand; note only that it plays locally.
+2. Discover: open the cast control and wait for the receiver
+   list to settle. Record how many receivers it offered and
+   the empty or error text verbatim if it offered none; if
+   none appears, stop here and record that as the result.
+3. Start: pick the receiver and start casting. Record the
+   time, whether playback moved to the receiver (picture and
+   sound there, local player state here), and any error text.
+   If a pairing code is asked for, enter it by hand and do
+   not record it.
+4. Play/pause: pause from the app, confirm the receiver
+   pauses; play again, confirm it resumes. Record both
+   states with times.
+5. Seek: seek forward, then back, from the app. Record the
+   position shown before and after each seek and whether
+   the receiver followed; note any stall or error.
+6. Volume: raise and lower the cast volume from the app.
+   Record the level shown at each step and that the
+   receiver loudness followed.
+7. Mute: mute from the app, confirm silence on the receiver
+   while playback continues; unmute and confirm sound
+   returns. Record both states.
+8. Stop: stop casting from the app. Record that the receiver
+   stopped, what the local player shows afterwards, and any
+   error. Leave the receiver volume as you found it, save
+   cast-notes.txt, then close the app. This script then
+   greps signals.txt and deletes the profile.
+EOF
 else
 cat <<EOF
 
@@ -329,7 +398,7 @@ echo "== launch (close the app to finish) =="
 # anonymous. Output goes through a fifo so tee still streams it
 # live while $? stays the app's own exit status (in a pipeline
 # POSIX sh reports tee's status, which is almost always 0).
-# The Twitch account session inserts a redactor in that stream:
+# The Twitch account and cast sessions insert a redactor:
 # token-shaped output is stripped before it reaches the terminal
 # or app.log, so no credential is written to disk even if the
 # app logs one. Without a fifo there is no redacted stream, so
@@ -339,7 +408,7 @@ set +e
 fifo=$log_dir/.app-output.fifo
 rm -f "$fifo"
 if mkfifo "$fifo" 2>/dev/null; then
-  if [ "$twitch_account" = 1 ]; then
+  if [ "$twitch_account" = 1 ] || [ "$cast" = 1 ]; then
     sed -u -E "$redact" < "$fifo" | tee "$log_dir/app.log" &
   else
     tee "$log_dir/app.log" < "$fifo" &
@@ -356,9 +425,9 @@ if mkfifo "$fifo" 2>/dev/null; then
   app_status=$?
   wait "$tee_pid"
   rm -f "$fifo"
-elif [ "$twitch_account" = 1 ]; then
-  echo "no fifo available, refusing to launch the Twitch account" >&2
-  echo "session with unredacted app output" >&2
+elif [ "$twitch_account" = 1 ] || [ "$cast" = 1 ]; then
+  echo "no fifo available, refusing to launch this session" >&2
+  echo "with unredacted app output" >&2
   app_status=1
   : > "$log_dir/app.log"
 else
@@ -374,23 +443,23 @@ else
   cat "$log_dir/app.log"
 fi
 set -e
-grep -iE 'cors|mint|sabr|attestation|po-token|botguard|external|twitch|platform|error' \
+grep -iE 'cors|mint|sabr|attestation|po-token|botguard|external|twitch|platform|cast|error' \
   "$log_dir/app.log" > "$log_dir/signals.txt" || true
-# The Twitch session profile is the one place a session token
-# could rest, so it goes when the app exits -- crash included,
+# The Twitch/cast session profile is the one place a session
+# token or cast pairing could rest, so it goes on exit -- crash included,
 # which is why this runs before the summary either way. A
 # profile that cannot be deleted fails the session below even
 # when the app itself exited cleanly.
 cleanup_status=0
 profile_note=
-if [ "$twitch_account" = 1 ]; then
+if [ "$twitch_account" = 1 ] || [ "$cast" = 1 ]; then
   case $log_dir in
     /*|?:*)
       if [ -L "$log_dir/profile" ]; then
         profile_note="profile: NOT deleted (symlink, refusing): $log_dir/profile"
         cleanup_status=1
       elif rm -rf "$log_dir/profile"; then
-        profile_note="profile: deleted (no session token kept on disk)"
+        profile_note="profile: deleted (no session token or cast pairing kept on disk)"
       else
         profile_note="profile: NOT deleted (rm failed): $log_dir/profile"
         cleanup_status=1
@@ -436,6 +505,8 @@ fi
     echo "verdict: account-half-passed; complete live evidence in twitch-account-evidence.json"
   elif [ "$twitch_account" = 1 ]; then
     echo "verdict: manual-pending; record sign-in, chat send, redeem and follow results from the checklist before calling account features proven"
+  elif [ "$cast" = 1 ]; then
+    echo "verdict: manual-pending (passed: false); record discover, start, play/pause, seek, volume, mute and stop from the checklist before calling cast controls proven"
   elif [ "$external" = 1 ]; then
     echo "verdict: manual-pending; record per-platform render, search, load-more and played-card results from the checklist before calling P0-5 proven"
   else
@@ -444,7 +515,7 @@ fi
 } | tee -a "$log_dir/summary.txt"
 echo "logs: $log_dir"
 # A crashed app must not exit 0 behind a manual-pending summary,
-# and neither must a Twitch profile left undeleted.
+# and neither must a Twitch/cast profile left undeleted.
 if [ "$app_status" -eq 0 ] && [ "$cleanup_status" -ne 0 ]; then
   exit 1
 fi

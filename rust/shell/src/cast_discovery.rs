@@ -51,12 +51,30 @@
 //! for it, and browse errors reach the renderer as a fixed
 //! category string, never with the OS error detail (which can
 //! carry local addresses) attached.
+//!
+//! The session commands apply the same boundary discipline in
+//! both directions. Inbound, a control action must be one of
+//! the six the host implements, with the value shape that
+//! action takes (the bounds the web `cast_control_args`
+//! already enforces), and a cast id must be short and
+//! whitespace-free; anything else is refused before it can
+//! queue behind the host lock. At most
+//! [`MAX_SESSION_CALLS`] status/control/stop calls may be in
+//! flight or queued at once, so a renderer flooding them
+//! cannot pile up blocking threads behind a slow receiver
+//! and delay another window's stop. Outbound, a session reply
+//! is rebuilt from the media-state fields the UI reads, with
+//! error text passed through only when it is one of the
+//! host's own fixed messages: a receiver-supplied playback
+//! error (which can echo the media proxy URL and its token,
+//! or a LAN address) collapses to a fixed message per error
+//! code, like a browse error.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use opentubex_core::chromecast_session::{CastControlValue, CastSource, CastStartRequest};
 
@@ -344,30 +362,205 @@ fn start_request(
     })
 }
 
-/// A control value from the renderer: a finite number, a
-/// boolean, or nothing. Anything else is refused here instead
-/// of reaching the host as a made-up default.
-fn control_value(value: Option<Value>) -> Result<CastControlValue, String> {
-    match value {
-        None | Some(Value::Null) => Ok(CastControlValue::None),
-        Some(Value::Bool(muted)) => Ok(CastControlValue::Bool(muted)),
-        Some(Value::Number(number)) => number
-            .as_f64()
-            .filter(|number| number.is_finite())
+/// One control from the renderer, validated at the boundary:
+/// only the six actions the host implements, each with the
+/// value shape it takes, mirroring the web
+/// `cast_control_args` bounds and the host's own checks (the
+/// host still bounds `caption` by the session's track count
+/// and refuses it for FCast). Refusing here keeps junk from
+/// queueing behind the host lock, and the refusal never echoes
+/// the action or value back.
+fn control_request(action: &str, value: Option<Value>) -> Result<CastControlValue, String> {
+    let invalid = || "invalid cast control".to_string();
+    let number = match &value {
+        Some(Value::Number(number)) => number.as_f64(),
+        _ => None,
+    };
+    match action {
+        "play" | "pause" if matches!(value, None | Some(Value::Null)) => Ok(CastControlValue::None),
+        "seek" => number
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
             .map(CastControlValue::Number)
-            .ok_or_else(|| "invalid cast control value".to_string()),
-        Some(_) => Err("invalid cast control value".to_string()),
+            .ok_or_else(invalid),
+        "volume" => number
+            .filter(|level| (0.0..=1.0).contains(level))
+            .map(CastControlValue::Number)
+            .ok_or_else(invalid),
+        "mute" => match value {
+            Some(Value::Bool(muted)) => Ok(CastControlValue::Bool(muted)),
+            _ => Err(invalid()),
+        },
+        "caption" => number
+            .filter(|track| {
+                track.is_finite()
+                    && *track >= 0.0
+                    && *track <= i64::MAX as f64
+                    && track.fract() == 0.0
+            })
+            .map(CastControlValue::Number)
+            .ok_or_else(invalid),
+        _ => Err(invalid()),
     }
 }
 
-/// A cast id as the host issued it: bounded and control-free,
-/// like the device fields discovery remembers.
+/// A cast id as the host issued it: short (the web control
+/// bound), whitespace- and control-free. The host still
+/// matches it exactly against the owner's session; this only
+/// keeps junk from queueing behind the host lock.
 fn clean_cast_id(cast_id: &str) -> Result<(), String> {
-    if clean_field(cast_id) {
+    if cast_id.len() <= 128 && !cast_id.chars().any(char::is_whitespace) && clean_field(cast_id) {
         Ok(())
     } else {
         Err("invalid cast id".to_string())
     }
+}
+
+/// Most status/control/stop calls in flight or queued behind
+/// the host lock at once. The UI runs one at a time; this
+/// leaves headroom for both protocols and windows while
+/// bounding the blocking threads a flooding renderer can
+/// stack up behind a receiver that takes seconds to answer.
+const MAX_SESSION_CALLS: usize = 8;
+
+/// One admitted session call, held inside its blocking thread
+/// until the host answers, like [`DiscoverySlot`].
+struct SessionCall(&'static AtomicUsize);
+
+impl SessionCall {
+    fn try_acquire() -> Option<Self> {
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let running = RUNNING.load(Ordering::Acquire);
+            if running >= MAX_SESSION_CALLS {
+                return None;
+            }
+            if RUNNING
+                .compare_exchange(running, running + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(Self(&RUNNING));
+            }
+        }
+    }
+}
+
+impl Drop for SessionCall {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The host's own fixed session error messages, the only error
+/// text a session reply may carry to the renderer.
+const SESSION_ERROR_MESSAGES: [&str; 16] = [
+    "Cast session is unavailable",
+    "FCast session is unavailable",
+    "Invalid Cast seek position",
+    "Invalid Cast volume",
+    "Invalid Cast mute state",
+    "Invalid Cast subtitle track",
+    "Unsupported Cast control",
+    "Invalid FCast seek position",
+    "Invalid FCast volume",
+    "Invalid FCast mute state",
+    "Unsupported FCast control",
+    "Chromecast disconnected",
+    "Cast device disconnected",
+    "Cast device did not respond",
+    "FCast receiver disconnected",
+    "FCast message is too large",
+];
+
+/// The error codes a session reply may carry; anything else
+/// is dropped rather than passed through.
+const SESSION_ERROR_CODES: [&str; 6] = [
+    "CAST_DISCONNECTED",
+    "CAST_INVALID_REQUEST",
+    "CAST_INVALID_SUBTITLES",
+    "CAST_TIMEOUT",
+    "CAST_LOAD_FAILED",
+    "CAST_LAUNCH_FAILED",
+];
+
+/// A session reply as the renderer may see it, rebuilt from
+/// the media-state fields the UI reads with their expected
+/// types. Error text passes only when it is one of the
+/// host's fixed messages above; a receiver-supplied playback
+/// error, which can echo the media proxy URL (and its token)
+/// or a LAN address, collapses to a fixed message for its
+/// code. A reply that is not an object at all reads as
+/// disconnected, never as success.
+fn sanitize_session_reply(reply: Value) -> Value {
+    let Value::Object(fields) = reply else {
+        return json!({"connected": false});
+    };
+    let mut clean = serde_json::Map::new();
+    for key in ["connected", "paused", "buffering", "ended", "muted"] {
+        if let Some(flag) = fields.get(key).and_then(Value::as_bool) {
+            clean.insert(key.to_string(), json!(flag));
+        }
+    }
+    for key in ["currentTime", "duration", "volume"] {
+        if let Some(number) = fields
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|number| number.is_finite())
+        {
+            clean.insert(key.to_string(), json!(number));
+        }
+    }
+    if let Some(tracks) = fields.get("activeTrackIds").and_then(Value::as_array) {
+        let tracks: Vec<Value> = tracks
+            .iter()
+            .take(128)
+            .filter_map(Value::as_i64)
+            .map(|track| json!(track))
+            .collect();
+        clean.insert("activeTrackIds".to_string(), Value::Array(tracks));
+    }
+    let code = fields
+        .get("errorCode")
+        .and_then(Value::as_str)
+        .filter(|code| SESSION_ERROR_CODES.contains(code));
+    if let Some(error) = fields.get("error") {
+        if !error.is_null() {
+            let message = error
+                .as_str()
+                .filter(|message| SESSION_ERROR_MESSAGES.contains(message))
+                .unwrap_or(match code {
+                    Some("CAST_LOAD_FAILED") => "Cast playback failed",
+                    Some("CAST_LAUNCH_FAILED") => "Cast launch failed",
+                    Some("CAST_TIMEOUT") => "Cast device did not respond",
+                    Some("CAST_DISCONNECTED") => "Cast session is unavailable",
+                    _ => "Cast session failed",
+                });
+            clean.insert("error".to_string(), json!(message));
+        }
+    }
+    if let Some(code) = code {
+        clean.insert("errorCode".to_string(), json!(code));
+    }
+    Value::Object(clean)
+}
+
+/// Runs one validated status/control/stop call against the
+/// host: admitted under [`MAX_SESSION_CALLS`], serialized on
+/// the host lock on a blocking thread, and answered with the
+/// sanitized reply.
+async fn run_session_call(
+    call: impl FnOnce(&mut PresentationHost) -> Value + Send + 'static,
+    failure: &'static str,
+) -> Result<Value, String> {
+    let Some(guard) = SessionCall::try_acquire() else {
+        return Err("cast session busy".to_string());
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        with_host(call)
+    })
+    .await
+    .map_err(|_| failure.to_string())?
+    .map(sanitize_session_reply)
 }
 
 /// Runs one session call against the one host. The lock is
@@ -466,11 +659,11 @@ pub async fn remote_cast_status(
     let owner = owner_id(window.label()).ok_or_else(|| "unknown window".to_string())?;
     let kind = parse_session_protocol(&protocol)?;
     clean_cast_id(&cast_id)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        with_host(|host| host.status(owner, kind, &cast_id))
-    })
+    run_session_call(
+        move |host| host.status(owner, kind, &cast_id),
+        "cast status failed",
+    )
     .await
-    .map_err(|_| "cast status failed".to_string())?
 }
 
 /// One control (`play`, `pause`, `seek`, `volume`, `mute`,
@@ -487,15 +680,12 @@ pub async fn remote_cast_control(
     let owner = owner_id(window.label()).ok_or_else(|| "unknown window".to_string())?;
     let kind = parse_session_protocol(&protocol)?;
     clean_cast_id(&cast_id)?;
-    if action.len() > 16 {
-        return Err("invalid cast control".to_string());
-    }
-    let value = control_value(value)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        with_host(|host| host.control(owner, kind, &cast_id, &action, value))
-    })
+    let value = control_request(&action, value)?;
+    run_session_call(
+        move |host| host.control(owner, kind, &cast_id, &action, value),
+        "cast control failed",
+    )
     .await
-    .map_err(|_| "cast control failed".to_string())?
 }
 
 /// Stops this window's `protocol` session and its media proxy,
@@ -510,9 +700,11 @@ pub async fn remote_cast_stop(
     let owner = owner_id(window.label()).ok_or_else(|| "unknown window".to_string())?;
     let kind = parse_session_protocol(&protocol)?;
     clean_cast_id(&cast_id)?;
-    tauri::async_runtime::spawn_blocking(move || with_host(|host| host.stop(owner, kind, &cast_id)))
-        .await
-        .map_err(|_| "cast stop failed".to_string())?
+    run_session_call(
+        move |host| host.stop(owner, kind, &cast_id),
+        "cast stop failed",
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -800,29 +992,128 @@ mod tests {
     }
 
     #[test]
-    fn control_values_and_cast_ids_are_checked() {
-        assert_eq!(control_value(None).unwrap(), CastControlValue::None);
+    fn control_actions_and_values_are_whitelisted() {
+        // The six host actions with the value shape each takes,
+        // mirroring the web `cast_control_args` bounds.
         assert_eq!(
-            control_value(Some(json!(null))).unwrap(),
+            control_request("play", None).unwrap(),
             CastControlValue::None
         );
         assert_eq!(
-            control_value(Some(json!(true))).unwrap(),
+            control_request("pause", Some(json!(null))).unwrap(),
+            CastControlValue::None
+        );
+        assert_eq!(
+            control_request("seek", Some(json!(12.5))).unwrap(),
+            CastControlValue::Number(12.5)
+        );
+        assert_eq!(
+            control_request("volume", Some(json!(0.5))).unwrap(),
+            CastControlValue::Number(0.5)
+        );
+        assert_eq!(
+            control_request("mute", Some(json!(true))).unwrap(),
             CastControlValue::Bool(true)
         );
         assert_eq!(
-            control_value(Some(json!(0.5))).unwrap(),
-            CastControlValue::Number(0.5)
+            control_request("caption", Some(json!(2))).unwrap(),
+            CastControlValue::Number(2.0)
         );
-        for value in [json!("play"), json!([1]), json!({"level": 1})] {
+        // Unknown actions, stray values on play/pause, and
+        // out-of-shape values refuse without echoing the input.
+        for (action, value) in [
+            ("stop", None),
+            ("PLAY", None),
+            ("play ", None),
+            ("", None),
+            ("play", Some(json!(1))),
+            ("pause", Some(json!(true))),
+            ("seek", None),
+            ("seek", Some(json!(-1))),
+            ("seek", Some(json!("12"))),
+            ("volume", Some(json!(1.5))),
+            ("volume", Some(json!(-0.1))),
+            ("volume", Some(json!(true))),
+            ("mute", Some(json!(1))),
+            ("mute", None),
+            ("caption", Some(json!(1.5))),
+            ("caption", Some(json!(-1))),
+            ("caption", Some(json!(true))),
+        ] {
             assert_eq!(
-                control_value(Some(value)).unwrap_err(),
-                "invalid cast control value"
+                control_request(action, value).unwrap_err(),
+                "invalid cast control",
+                "{action}"
             );
         }
         assert!(clean_cast_id("cast-1").is_ok());
         assert!(clean_cast_id("").is_err());
         assert!(clean_cast_id("bad\nid").is_err());
+        assert!(clean_cast_id("bad id").is_err());
+        assert!(clean_cast_id(&"x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn session_replies_keep_only_known_fields_and_fixed_errors() {
+        // A media state passes with its fields; anything the
+        // host did not mean for the renderer is dropped.
+        let reply = sanitize_session_reply(json!({
+            "connected": true,
+            "currentTime": 12.5,
+            "duration": 60.0,
+            "paused": false,
+            "buffering": false,
+            "ended": false,
+            "volume": 0.5,
+            "muted": false,
+            "activeTrackIds": [1, "junk", 2],
+            "proxyUrl": "http://192.168.1.20:9000/secret-token",
+        }));
+        assert_eq!(reply["connected"], true);
+        assert_eq!(reply["currentTime"], 12.5);
+        assert_eq!(reply["activeTrackIds"], json!([1, 2]));
+        assert!(reply.get("proxyUrl").is_none());
+
+        // The host's fixed messages pass; a receiver-supplied
+        // playback error echoing the proxy URL collapses to the
+        // fixed message for its code.
+        let reply = sanitize_session_reply(json!({
+            "error": "Invalid Cast seek position",
+            "errorCode": "CAST_INVALID_REQUEST",
+        }));
+        assert_eq!(reply["error"], "Invalid Cast seek position");
+        assert_eq!(reply["errorCode"], "CAST_INVALID_REQUEST");
+        let reply = sanitize_session_reply(json!({
+            "connected": false,
+            "error": "failed http://192.168.1.20:9000/secret-token\nretry",
+            "errorCode": "CAST_LOAD_FAILED",
+        }));
+        assert_eq!(reply["error"], "Cast playback failed");
+        assert_eq!(reply["errorCode"], "CAST_LOAD_FAILED");
+        // An unknown code is dropped, not passed through.
+        let reply = sanitize_session_reply(json!({
+            "error": "boom 192.168.1.20",
+            "errorCode": "CAST_WHATEVER",
+        }));
+        assert_eq!(reply["error"], "Cast session failed");
+        assert!(reply.get("errorCode").is_none());
+        // A non-object reply reads as disconnected.
+        assert_eq!(
+            sanitize_session_reply(json!("nope")),
+            json!({"connected": false})
+        );
+    }
+
+    #[test]
+    fn session_calls_are_bounded_in_flight() {
+        let guards: Vec<SessionCall> = (0..MAX_SESSION_CALLS)
+            .map(|_| SessionCall::try_acquire().expect("under the cap"))
+            .collect();
+        // One more would queue unboundedly behind the host
+        // lock; it is refused instead.
+        assert!(SessionCall::try_acquire().is_none());
+        drop(guards);
+        assert!(SessionCall::try_acquire().is_some());
     }
 
     #[test]

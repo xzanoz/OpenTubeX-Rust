@@ -1094,7 +1094,7 @@ not sign in. Logs land in
 `${TMPDIR:-/tmp}/opentubex-desktop-session-<timestamp>/` (or
 `--log-dir`): `build.log`, `app.log`, `signals.txt` (app-log lines
 matching cors/mint/sabr/attestation/po-token/botguard/external/
-twitch/platform/error; empty proves nothing either way), and
+twitch/platform/cast/error; empty proves nothing either way), and
 `summary.txt` with the repo HEAD, mode, and the still-manual
 verdict.
 
@@ -1249,6 +1249,49 @@ chain, the shell redactor, dry-run plan and mode exclusions):
 ```sh
 node --test rust/bridge/twitch-account-desktop.test.mjs rust/bridge/twitch-account-recorder.test.mjs
 ```
+
+### Cast control session
+
+The same script with `--cast` runs the desktop evidence
+session for the cast controls instead of a platform page:
+same dist and shell build, same fresh anonymous profile, no
+sign-in, and a real cast receiver on the same network,
+driven by hand. There is no console snippet; the checklist
+printed at launch is the guide, and the human records each
+step in `cast-notes.txt` in the log directory.
+
+```sh
+rust/bridge/desktop-session.sh --cast --dry-run  # plan, no build
+rust/bridge/desktop-session.sh --cast            # release build
+rust/bridge/desktop-session.sh --cast --debug-devtools
+```
+
+The checklist, in order: open one playable video and confirm
+it plays locally; **discover** (open the cast control, record
+how many receivers it offered, or the empty/error text
+verbatim; none offered ends the session as that result);
+**start** (pick the receiver, record the time and whether
+picture and sound moved there); **play/pause** (pause and
+resume from the app, receiver following both); **seek**
+(forward, then back, positions shown before and after);
+**volume** (raise and lower from the app, level shown each
+step); **mute** (silence on the receiver while playback
+continues, then sound back on unmute); **stop** (receiver
+stopped, local player state afterwards, receiver volume
+left as found). A missing, disabled, or erroring control is
+recorded verbatim as itself, never as working.
+
+Notes and screenshots carry state, counts, positions, and
+times only: never a device name, network address, account,
+pairing code, or token, and screenshots are cropped so none
+shows. App output is redacted before it reaches `app.log`
+(the session refuses to launch unredacted), and the fresh
+profile, the only place a cast pairing could rest, is
+deleted when the app exits, crash included. Preparing or
+dry-running this session proves nothing about cast controls:
+without a recorded live run against a real receiver the
+verdict stays `manual-pending` with `passed: false`, and no
+automated result here flips it.
 
 ## Updating a vendored or pinned bundle (rescan required)
 
