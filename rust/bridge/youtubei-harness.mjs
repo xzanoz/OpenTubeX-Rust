@@ -411,6 +411,12 @@ function buildVerdict(steps) {
             videoWidth: browser.videoWidth ?? null,
             videoHeight: browser.videoHeight ?? null,
             playbackProven: browser.playbackProven ?? null,
+            // Sustained playback is its own tier: decode proof
+            // past 0.5 s must never be read as the 60 s session.
+            sustained60sProven: browser.sustained60sProven ?? null,
+            sustainedTargetSeconds:
+              browser.sustainedTargetSeconds ?? null,
+            manifestDuration: browser.manifestDuration ?? null,
             blockers: browser.blockers ?? null
           }
         }
@@ -1602,8 +1608,12 @@ function sabrManifestAndHook(info, detail, scheme) {
   // The raw UMP bytes go back to the bridge, which extracts the
   // wanted segment and emits the sabr:* session events.
   const sabrUmpRequest = async (request, { signal } = {}) => {
-    if (detail.umpRequests.length >= 60) {
-      throw new Error('harness UMP request cap (60) reached')
+    // The cap bounds a runaway hook, but must not be what stops
+    // a sustained measurement: 65 s of audio+video at short
+    // segment durations, plus init/index and retries, passes 60
+    // requests easily. 240 still bounds the run.
+    if (detail.umpRequests.length >= 240) {
+      throw new Error('harness UMP request cap (240) reached')
     }
     // Exact format, not just itag: one itag can carry several
     // variants (original/DRC/voice-boost) told apart only by
@@ -2055,6 +2065,8 @@ if (flags.has('--browser')) {
       readyState: null,
       buffered: null,
       playbackProven: false,
+      sustained60sProven: false,
+      sustainedTargetSeconds: null,
       blockers: []
     }
     const fail = message => {
@@ -2268,21 +2280,36 @@ try {
   }
   // Sample until playback is sustained, not just started: past
   // 65 s when the video is that long (the unattested-session
-  // withholding window the app notes), else to near the end. A
-  // stall is reported as sampled, not retried around.
-  const deadline = Date.now() + 150000
+  // withholding window the app notes), else to near the end. The
+  // target comes from the manifest duration, never
+  // video.duration: under MSE that value is the buffered end and
+  // grows as segments append, so a target derived from it is met
+  // after the first segments and sampling stops at a few seconds
+  // (the 2.398 s run). The target is seconds advanced from the
+  // start position, not an absolute currentTime. A stall is
+  // reported as sampled, not retried around.
+  const manifestDuration = config.manifest.duration || 0
+  result.manifestDuration = manifestDuration || null
+  result.sustainedTargetSeconds = manifestDuration > 0
+    ? Math.min(65, Math.max(0,
+        manifestDuration - 1.5 - result.currentTimeStart))
+    : 65
+  const deadline = Date.now() + 180000
   while (Date.now() < deadline) {
     result.currentTimeSamples.push(video.currentTime)
     const quality = video.getVideoPlaybackQuality?.()
     result.decodedFrames = quality?.totalVideoFrames ?? null
     result.droppedFrames = quality?.droppedVideoFrames ?? null
     const advanced = video.currentTime - result.currentTimeStart
-    const target = Math.min(65, (video.duration || 0) - 1.5)
     if (advanced > 2 && (result.decodedFrames ?? 0) > 0 &&
-        (video.ended || video.currentTime >= target)) break
+        (video.ended || advanced >= result.sustainedTargetSeconds)) break
     if (!result.loadOk && result.currentTimeSamples.length >= 4) break
     await new Promise(resolve => setTimeout(resolve, 500))
   }
+  result.playedSeconds =
+    Math.max(0, video.currentTime - result.currentTimeStart)
+  result.sustained60sProven = !!result.loadOk &&
+    result.playedSeconds >= 60 && (result.decodedFrames ?? 0) > 0
   result.ended = video.ended
   result.duration = video.duration
   result.currentTimeEnd = video.currentTime
@@ -2438,9 +2465,12 @@ await finish()
       await cdp('Log.enable', {}, sessionId).catch(() => {})
       await cdp('Page.navigate', { url: pageUrl }, sessionId)
 
+      // Page budget: load race 90 s + play race 10 s + sampling
+      // 180 s = 280 s; the host wait must cover all of it or a
+      // legitimate sustained run reads as a page timeout.
       let page = await Promise.race([
         resultPromise,
-        new Promise(resolve => setTimeout(() => resolve(null), 240000))
+        new Promise(resolve => setTimeout(() => resolve(null), 300000))
       ])
       if (!page) {
         // The page hung somewhere its own races did not cover; pull
@@ -2454,7 +2484,7 @@ await finish()
           }, sessionId)
           page = JSON.parse(evaluated.result?.value ?? 'null')
         } catch { page = null }
-        if (!page) throw new Error('browser page did not report a result in 240 s')
+        if (!page) throw new Error('browser page did not report a result in 300 s')
         page.timedOut = true
       }
       Object.assign(detail, {
@@ -2483,7 +2513,8 @@ await finish()
         paused: page.paused ?? null,
         ended: page.ended ?? null,
         duration: page.duration ?? null,
-        buffered: page.buffered ?? null
+        buffered: page.buffered ?? null,
+        sustainedTargetSeconds: page.sustainedTargetSeconds ?? null
       })
     } catch (error) {
       detail.blockers.push('browser-run-failed')
@@ -2511,6 +2542,17 @@ await finish()
     if (!(detail.decodedFrames > 0)) detail.blockers.push('no-decoded-frames')
     detail.playbackProven = detail.loadOk && detail.currentTimeAdvanced &&
       detail.decodedFrames > 0 && !detail.mseStub
+    // Derived host-side from the raw numbers, not the page's own
+    // claim: a 60 s session needs 60 s of media time advanced
+    // with decoded frames in the real browser. A video shorter
+    // than that can never prove it, however clean the decode.
+    detail.sustained60sProven = !!detail.playbackProven &&
+      detail.currentTimeEnd - detail.currentTimeStart >= 60
+    if (detail.manifestDuration > 0 && detail.manifestDuration < 61.5) {
+      detail.blockers.push('video-too-short-for-60s')
+    } else if (detail.playbackProven && !detail.sustained60sProven) {
+      detail.blockers.push('sustained-60s-not-reached')
+    }
     return detail
   })
   mintedToken = null

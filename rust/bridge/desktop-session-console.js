@@ -7,16 +7,24 @@
 // appears and let it run at least 60 seconds; the snippet finishes
 // on its own after 65 s of actual playback or 240 s of wall time,
 // restores emitEvent, and prints one JSON block to save as
-// console.json next to the session logs.
+// console.json next to the session logs. Played time is measured
+// against the wall clock and playbackRate, so a seek (forward,
+// backward, or while paused) is recorded as a seek and never
+// counted as watched time; a stall counts only the media time
+// that actually advanced.
 //
-// It records no token and no streaming URL. CORS refusals are not
-// visible to page JavaScript (they are console-only, and the mint
-// runs in a hidden isolated window), so copy any CORS console line
-// verbatim by hand; "none seen" here is not a CORS pass. The verdict
-// is always manual-pending: a human closes the session, not this.
+// It records no token and no streaming URL: sabr:* events keep
+// only whitelisted scalar fields. CORS refusals are not visible
+// to page JavaScript (they are console-only, and the mint runs in
+// a hidden isolated window), so copy any CORS console line
+// verbatim by hand; "none seen" here is not a CORS pass. The
+// verdict is always manual-pending: a human closes the session,
+// not this.
 (() => {
   const videoId = '__VIDEO_ID__'
-  if (window.__desktopSession) return 'already recording'
+  if (window.__desktopSession && !window.__desktopSession.finished) {
+    return 'already recording'
+  }
   const started = Date.now()
   const at = () => Math.round((Date.now() - started) / 100) / 10
   const report = {
@@ -25,58 +33,112 @@
     anonymous: true,
     passed: false,
     verdict: 'manual-pending',
+    finished: false,
     sabrEvents: [],
     statusLine: [],
     errors: [],
     playedSeconds: 0,
+    seeksDetected: 0,
+    startCurrentTime: null,
+    maxCurrentTime: null,
+    duration: null,
     mint: 'not-observed'
   }
   window.__desktopSession = report
 
   // The bridge object may be a stub until Watch mounts; wrap
   // emitEvent as soon as the real one appears, and re-wrap if the
-  // mount replaces it.
+  // mount replaces it. Restore only while our wrapper is still
+  // installed, so a newer emitEvent is never clobbered.
   let wrapped = null
+  let wrappedBridge = null
+  let wrappedInner = null
   const wrap = () => {
     const bridge = window.OpenTubeXBridge
     if (!bridge || typeof bridge.emitEvent !== 'function') return
-    if (bridge.emitEvent === wrapped) return
+    if (bridge === wrappedBridge && bridge.emitEvent === wrapped) return
     const inner = bridge.emitEvent
-    wrapped = (type, detail = {}) => {
+    wrappedBridge = bridge
+    wrappedInner = inner
+    wrapped = (type, detail) => {
       if (String(type).startsWith('sabr:')) {
+        const d = detail && typeof detail === 'object' ? detail : {}
         report.sabrEvents.push({
           t: at(), type,
-          streamProtectionStatus: detail.streamProtectionStatus ?? null,
-          sabrError: detail.sabrError ?? null
+          streamProtectionStatus: d.streamProtectionStatus ?? null,
+          sabrError: d.sabrError ?? null,
+          backoffTimeMs: d.backoffTimeMs ?? null,
+          reloadPlayer: d.reloadPlayer ?? null,
+          redirect: d.redirect ?? null
         })
-        console.log('[desktop-session]', type, detail)
+        console.log('[desktop-session]', type,
+          d.streamProtectionStatus ?? '')
       }
       return inner(type, detail)
     }
     bridge.emitEvent = wrapped
-    report.restoreEmitEvent = () => { bridge.emitEvent = inner }
   }
   wrap()
 
-  addEventListener('error', e =>
-    report.errors.push({ t: at(), message: String(e.message || e.type) }))
-  addEventListener('unhandledrejection', e =>
-    report.errors.push({ t: at(), message: String(e.reason?.message || e.reason) }))
-  document.addEventListener('securitypolicyviolation', e =>
-    report.errors.push({ t: at(), message: `CSP ${e.violatedDirective} ${e.blockedURI}` }))
+  const onError = e =>
+    report.errors.push({ t: at(), message: String(e.message || e.type) })
+  const onRejection = e =>
+    report.errors.push({ t: at(), message: String(e.reason?.message || e.reason) })
+  const onCsp = e =>
+    report.errors.push({ t: at(), message: `CSP ${e.violatedDirective} ${e.blockedURI}` })
+  addEventListener('error', onError)
+  addEventListener('unhandledrejection', onRejection)
+  document.addEventListener('securitypolicyviolation', onCsp)
 
   let lastStatus = null
+  let lastVideo = null
   let lastTime = null
+  let lastWall = null
   const finish = why => {
+    if (report.finished) return report
+    report.finished = true
     clearInterval(timer)
-    report.restoreEmitEvent?.()
-    delete report.restoreEmitEvent
+    removeEventListener('error', onError)
+    removeEventListener('unhandledrejection', onRejection)
+    document.removeEventListener('securitypolicyviolation', onCsp)
+    if (wrappedBridge && wrappedBridge.emitEvent === wrapped) {
+      wrappedBridge.emitEvent = wrappedInner
+    }
+    report.playedSeconds = Math.round(report.playedSeconds * 10) / 10
     const codes = report.statusLine.flatMap(s => s.codes)
-    report.mint = codes.includes('minting')
-      ? (codes.some(c => c === 'attestation-failed' || c === 'mint-retries-exhausted')
-          ? 'failed (status line)'
-          : 'answered (status line; accepted only if status 1 seen)')
-      : 'not-observed'
+    const statuses = report.sabrEvents
+      .map(e => e.streamProtectionStatus).filter(s => s != null)
+    // A failure code is a failure even when the minting code was
+    // never polled (mint started and failed between samples, or
+    // before this snippet ran). Minting alone is not an answer:
+    // only an accepted status, or a pending/required answer seen
+    // after minting, says the mint answered.
+    if (codes.some(c => c === 'attestation-failed' ||
+        c === 'mint-retries-exhausted')) {
+      report.mint = 'failed (status line)'
+    } else if (codes.includes('attestation-accepted') ||
+        statuses.includes(1)) {
+      report.mint = 'answered (attestation accepted, status 1 seen)'
+    } else if (codes.includes('minting') &&
+        // Pending/required only counts after minting was seen:
+        // the status-2 answer that triggered the mint must not
+        // be read back as the mint's own answer.
+        (report.statusLine.some((s, i) =>
+            (s.codes.includes('attestation-pending') ||
+              s.codes.includes('attestation-required')) &&
+            report.statusLine.slice(0, i)
+              .some(p => p.codes.includes('minting'))) ||
+          report.sabrEvents.some(e =>
+            (e.streamProtectionStatus === 2 ||
+              e.streamProtectionStatus === 3) &&
+            e.t > (report.statusLine
+              .find(s => s.codes.includes('minting'))?.t ?? Infinity)))) {
+      report.mint = 'answered (attestation pending/required after minting)'
+    } else if (codes.includes('minting')) {
+      report.mint = 'minting observed, no answer recorded'
+    } else {
+      report.mint = 'not-observed'
+    }
     report.finishedBecause = why
     console.log('[desktop-session] done; save this JSON as console.json')
     console.log(JSON.stringify(report, null, 2))
@@ -87,20 +149,59 @@
     const el = document.querySelector('[data-sabr-status]')
     const codes = (el?.dataset.sabrStatus || '').split(',').filter(Boolean)
     if (codes.join(',') !== lastStatus) {
-      lastStatus = codes.join(',')
-      if (codes.length) {
-        report.statusLine.push({ t: at(), codes, text: el.textContent.trim() })
+      // Record the line clearing too: a status that disappears
+      // is evidence, not a gap to hide.
+      if (lastStatus !== null || codes.length) {
+        report.statusLine.push({
+          t: at(), codes, text: el ? el.textContent.trim() : ''
+        })
         console.log('[desktop-session] status', codes)
       }
+      lastStatus = codes.join(',')
     }
     const video = document.querySelector('video')
-    if (video && !video.paused && lastTime != null) {
-      const delta = video.currentTime - lastTime
-      if (delta > 0 && delta < 2) report.playedSeconds += delta
+    const now = Date.now()
+    if (video) {
+      if (video !== lastVideo) {
+        // A replaced element starts a new clock; never diff
+        // across elements.
+        lastVideo = video
+        lastTime = null
+        lastWall = null
+        if (report.startCurrentTime == null) {
+          report.startCurrentTime = video.currentTime
+        }
+      }
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        report.duration = video.duration
+      }
+      report.maxCurrentTime = Math.max(
+        report.maxCurrentTime ?? video.currentTime, video.currentTime)
+      if (lastTime != null && lastWall != null) {
+        const elapsed = (now - lastWall) / 1000
+        const expected = video.paused
+          ? 0
+          : elapsed * (video.playbackRate || 1)
+        const delta = video.currentTime - lastTime
+        if (delta > expected + 0.35 || delta < -0.35) {
+          report.seeksDetected++
+          report.playedSeconds += Math.max(0, Math.min(delta, expected))
+        } else if (delta > 0) {
+          // Normal advance or a partial stall: count only the
+          // media time that moved, capped at the wall-clock
+          // expectation so jitter cannot inflate it.
+          report.playedSeconds += Math.min(delta, expected + 0.35)
+        }
+      }
+      lastTime = video.currentTime
+      lastWall = now
+    } else {
+      lastVideo = null
+      lastTime = null
+      lastWall = null
     }
-    lastTime = video?.currentTime ?? null
     if (report.playedSeconds >= 65) finish('played >= 65 s')
-    else if (Date.now() - started > 240000) finish('240 s wall time')
+    else if (now - started > 240000) finish('240 s wall time')
   }, 1000)
 
   location.hash = `#/watch/${videoId}`

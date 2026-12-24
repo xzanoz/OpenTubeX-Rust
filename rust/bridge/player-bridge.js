@@ -3975,10 +3975,40 @@ async function mintPoTokenInner(options = {}) {
     throw bridgeFail('po-token/challenge-failed', 'BotGuard interpreter URL is not a string')
   }
   if (interpreterUrl.startsWith('//')) interpreterUrl = `https:${interpreterUrl}`
+  // The interpreter answer is evaluated below, so its URL gets
+  // the net producer's rule even when the challenge came
+  // straight from a watch document: https only, a real host, no
+  // credentials, whitespace, or backslash a URL parser might
+  // read differently. The URL itself never rides the error.
+  let parsedInterpreter
+  try {
+    parsedInterpreter = new URL(interpreterUrl)
+  } catch {
+    parsedInterpreter = null
+  }
+  if (!parsedInterpreter || parsedInterpreter.protocol !== 'https:' ||
+      !parsedInterpreter.hostname || parsedInterpreter.username ||
+      parsedInterpreter.password || interpreterUrl.length > 8192 ||
+      /[\s\\]/.test(interpreterUrl)) {
+    throw bridgeFail('po-token/challenge-failed',
+      'BotGuard interpreter URL is not an https URL')
+  }
+  if (typeof challengeData.bgChallenge.program !== 'string' ||
+      !challengeData.bgChallenge.program ||
+      typeof challengeData.bgChallenge.globalName !== 'string' ||
+      !challengeData.bgChallenge.globalName) {
+    throw bridgeFail('po-token/challenge-failed',
+      'BotGuard challenge has no program/globalName')
+  }
 
   let interpreterJavascript
   try {
-    interpreterJavascript = await poRequest(deadline, interpreterUrl, {}, response => response.text())
+    interpreterJavascript = await poRequest(deadline, interpreterUrl, {}, async response => {
+      // An error page is not interpreter code; evaluating it
+      // would only fail later and less honestly.
+      if (!response.ok) throw new Error(`interpreter failed with status ${response.status}`)
+      return response.text()
+    })
   } catch (error) {
     throw bridgeFail('po-token/challenge-failed', 'Could not load BotGuard interpreter', error)
   }
@@ -4007,7 +4037,10 @@ async function mintPoTokenInner(options = {}) {
       'x-user-agent': 'grpc-web-javascript/0.1'
     },
     body: JSON.stringify([requestKey, botGuardResponse])
-  }, r => r.json())
+  }, async r => {
+    if (!r.ok) throw new Error(`GenerateIT failed with status ${r.status}`)
+    return r.json()
+  })
   if (typeof response?.[0] !== 'string' || !response[0]) {
     throw bridgeFail('po-token/mint-failed', 'Could not get integrity token')
   }
@@ -4838,7 +4871,8 @@ export async function browserGate(options = {}) {
   const viewportOk = viewport.phoneViewport &&
     viewport.maxTouchPoints > 0 &&
     viewport.horizontalOverflow !== true &&
-    (viewport.visualScale == null || viewport.visualScale <= 1.01)
+    (viewport.visualScale == null ||
+      (viewport.visualScale >= 0.99 && viewport.visualScale <= 1.01))
   viewport.note = viewportOk
     ? 'phone-sized touch viewport, no horizontal overflow'
     : 'not a phone viewport run: need short side <= 480, long side ' +
@@ -5020,7 +5054,10 @@ export async function browserGate(options = {}) {
       const playing = state.paused === false && state.ended === false &&
         state.readyState >= 3 && Number.isFinite(state.currentTime) &&
         !state.error
-      liveObserved = playing && (!sample.sampled || sample.advancing)
+      // A single snapshot (sampleMs 0) never earns the live verdict:
+      // paused === false on a frozen frame would otherwise read as
+      // observed playback. Only a measured advance counts.
+      liveObserved = playing && sample.sampled && sample.advancing
       // External evidence for the tiered verdict below: the loaded
       // external source (kind/mimeType only, never the URL) and an
       // advancing position measured over the sample window. A
@@ -5042,6 +5079,7 @@ export async function browserGate(options = {}) {
             : playing && sample.sampled &&
                 sample.currentTimeDeltaSec > sample.expectedDeltaSec * 2 + 0.25
               ? 'position-jumped'
+              : playing && !sample.sampled ? 'playing-snapshot-not-sampled'
               : playing ? 'not-advancing'
             : state.isBuffering ? 'buffering'
             : state.manifestType ? 'loaded-not-playing' : 'not-loaded',
@@ -5086,6 +5124,15 @@ export async function browserGate(options = {}) {
     kind: 'opentubex-browser-gate',
     version: 1,
     generatedAt: new Date().toISOString(),
+    // Which page produced this evidence (dist app vs harness page
+    // must not be confusable in a copied JSON). Origin + pathname
+    // only: query and hash can carry signed or personal values.
+    page: {
+      origin: typeof win?.location?.origin === 'string'
+        ? win.location.origin : null,
+      path: typeof win?.location?.pathname === 'string'
+        ? win.location.pathname : null
+    },
     passed: false,
     // Playback advancing on a desktop window is not the phone gate:
     // the live verdict also needs the phone viewport check above.

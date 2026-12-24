@@ -9,7 +9,10 @@
 //! `attestation_command::attestation_produce` to
 //! `generate_handler!` in `lib.rs`. No state needs managing. The
 //! renderer invokes `attestation_produce` with `{ videoId, locale }`
-//! (`locale` may be `null`) and merges the returned object into
+//! (`locale` may be `null`) from a shell window (`main` /
+//! `window-<n>`, checked here like the `po_token` commands, so
+//! the isolated mint window can never invoke it itself) and
+//! merges the returned object into
 //! the watch document verbatim; `sabr_mint_request` then reads
 //! `initialAttestationData`, `ytConfig`, and `context` from it
 //! under exactly those names.
@@ -56,6 +59,18 @@ const DEFAULT_LOCALE: &str = "en";
 /// tens of kilobytes on a real watch page, with `context`
 /// duplicated out of it; four mebibytes is headroom, not a target.
 const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Shell windows a renderer command may come from, mirroring
+/// `renderer_window` in `po_token.rs`; the `po-token` mint
+/// window itself is not one, so BotGuard code running there
+/// cannot ask for fresh attestation (or amplify watch-page
+/// requests) even if an ACL entry ever lets it reach IPC.
+fn renderer_window(label: &str) -> bool {
+    label == "main"
+        || label
+            .strip_prefix("window-")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// Validates the renderer's inputs and returns them in the shape
 /// the producer takes. Errors never echo the input: a rejected
@@ -207,9 +222,13 @@ fn fetch_attestation(video_id: &str, locale: &str) -> Result<Value, String> {
 #[cfg(not(attestation_command_standalone))]
 #[tauri::command]
 pub async fn attestation_produce(
+    window: tauri::WebviewWindow,
     video_id: String,
     locale: Option<String>,
 ) -> Result<Value, String> {
+    if !renderer_window(window.label()) {
+        return Err(format!("unknown window label {:?}", window.label()));
+    }
     let (video_id, locale) = validate_inputs(&video_id, locale.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || fetch_attestation(&video_id, &locale))
         .await
@@ -220,6 +239,16 @@ pub async fn attestation_produce(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_shell_windows_may_ask() {
+        assert!(renderer_window("main"));
+        assert!(renderer_window("window-2"));
+        assert!(!renderer_window("po-token"));
+        assert!(!renderer_window("window-"));
+        assert!(!renderer_window("window-x"));
+        assert!(!renderer_window(""));
+    }
 
     #[test]
     fn valid_inputs_pass_and_locale_normalizes() {

@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Install, launch, and deep-link the unsigned simulator .app.
+
+Proves the simulator build installs and starts on an iPhone
+simulator whose runtime meets the app's MinimumOSVersion. It
+is not a device build, signing, IPA, or playback test.
+APP_PATH overrides the search (used by the local stub test).
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BUNDLE_ID = "org.opentubex.app"
+MIN_OS = (17, 4)  # bundle.iOS.minimumSystemVersion in tauri.conf.json
+
+
+def run(*args, timeout=120):
+    print("+", " ".join(args), flush=True)
+    out = subprocess.run(args, check=True, text=True,
+                         capture_output=True, timeout=timeout)
+    print(out.stdout, end="")
+    return out.stdout
+
+
+def find_app():
+    override = os.environ.get("APP_PATH")
+    if override:
+        return Path(override)
+    apps = sorted(Path("rust/shell/gen/apple/build").rglob("*.app"))
+    apps = [a for a in apps if a.is_dir()]
+    if not apps:
+        sys.exit("no simulator .app found")
+    # The verify step already asserted every .app; install
+    # the first. More than one would share the bundle id.
+    print(f"{len(apps)} .app bundle(s), installing {apps[0]}")
+    return apps[0]
+
+
+def pick_device():
+    data = json.loads(run("xcrun", "simctl", "list", "devices",
+                          "available", "--json"))
+    candidates = []
+    for runtime, group in data["devices"].items():
+        match = re.search(r"\.iOS-(\d+)-(\d+)", runtime)
+        if not match:
+            continue
+        version = (int(match.group(1)), int(match.group(2)))
+        if version < MIN_OS:
+            continue
+        for device in group:
+            if device.get("isAvailable", True):
+                candidates.append((version, device))
+    if not candidates:
+        sys.exit("no available iOS simulator at or above "
+                 f"{MIN_OS[0]}.{MIN_OS[1]}")
+    # Newest runtime, iPhone before iPad: the phone layout is
+    # the gate that matters, and an iPad-only pass would hide it.
+    candidates.sort(key=lambda c: (c[0],
+                                   c[1]["name"].startswith("iPhone")))
+    version, device = candidates[-1]
+    print(f"simulator: {device['name']} iOS {version[0]}.{version[1]} "
+          f"({device['udid']})")
+    return device["udid"]
+
+
+def launch_and_check_alive(udid):
+    out = run("xcrun", "simctl", "launch", udid, BUNDLE_ID)
+    if not re.search(rf"{re.escape(BUNDLE_ID)}: \d+", out):
+        sys.exit(f"launch did not report a pid: {out!r}")
+    time.sleep(5)
+    # terminate fails when nothing is running, so success here
+    # means the app was still alive after the wait, not merely
+    # that launch spawned a process that crashed at once.
+    run("xcrun", "simctl", "terminate", udid, BUNDLE_ID)
+
+
+def main():
+    app = find_app()
+    if not app.is_dir():
+        sys.exit(f"app bundle missing: {app}")
+    udid = pick_device()
+    run("xcrun", "simctl", "bootstatus", udid, "-b", timeout=420)
+    run("xcrun", "simctl", "install", udid, str(app), timeout=180)
+    listed = run("xcrun", "simctl", "listapps", udid)
+    if BUNDLE_ID not in listed:
+        sys.exit("installed app not listed by simctl listapps")
+    launch_and_check_alive(udid)
+    # Deep-link delivery, not just the Info.plist claim.
+    run("xcrun", "simctl", "openurl", udid, "opentubex://home")
+    time.sleep(3)
+    run("xcrun", "simctl", "terminate", udid, BUNDLE_ID)
+    print("simulator install, launch, and deep link ok")
+
+
+if __name__ == "__main__":
+    main()

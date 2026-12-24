@@ -1,0 +1,199 @@
+// Paste into the shell devtools console (debug build only: the
+// release build has no devtools menu) for the P0-5 external/Twitch
+// desktop render session. It walks every external platform the
+// "Platform lain" menu offers, in the platform metadata's order:
+// the landing page (#/platform/<id>, which must state watching
+// needs no account), then the page its open button leads to
+// (#/twitch for Twitch, #/external-home?platform=<id> for the
+// rest). Each step waits for the screen to settle (cards, empty,
+// or an error alert; 30 s at most) and records what rendered:
+// heading, card count, load-more presence, search box, and the
+// error or empty text verbatim. A platform that answers with a
+// challenge or an error is recorded as exactly that, never
+// rounded up to rendered.
+//
+// After the walk it keeps recording: open one card per platform,
+// press play, and let it run; media pages (.externalMediaPage)
+// and played seconds from the media clock (<video>, or <audio>
+// for SoundCloud tracks) are appended as they
+// are seen, and a search submitted by hand is snapshotted the
+// same way. Call __externalDesktop.finish() at the end and save
+// the printed JSON as external-console.json next to the session
+// logs. Do not sign in anywhere: watching needs no account, and
+// Twitch chat send, rewards, and follow are account features
+// outside this anonymous session. The "Platform lain" menu click
+// itself is a human checklist item; this snippet navigates by
+// hash to the same destinations the menu lands on and says so in
+// the report. It reads no token, cookie, or storage. The verdict
+// is always manual-pending: a human closes the session, not this.
+(() => {
+  if (window.__externalDesktop) return 'already recording'
+  // Platform ids in PLATFORM_METADATA order
+  // (rust/crates/opentubex-core/src/find_platform_by_host.rs);
+  // external-desktop.test.mjs fails if this list drifts from it.
+  const platforms = [
+    'twitch', 'soundcloud', 'odysee', 'rumble',
+    'dailymotion', 'bilibili', 'mediaccc', 'peertube'
+  ]
+  const steps = platforms.flatMap(id => [
+    { platform: id, page: 'landing', hash: `#/platform/${id}` },
+    {
+      platform: id,
+      page: id === 'twitch' ? 'twitch' : 'home',
+      hash: id === 'twitch' ? '#/twitch' : `#/external-home?platform=${id}`
+    }
+  ])
+  const started = Date.now()
+  const at = () => Math.round((Date.now() - started) / 100) / 10
+  const report = {
+    kind: 'opentubex-external-desktop-session',
+    anonymous: true,
+    passed: false,
+    verdict: 'manual-pending',
+    menu: 'not-observed (human checklist: open "Platform lain" by hand)',
+    steps: [],
+    media: [],
+    errors: []
+  }
+  window.__externalDesktop = report
+
+  addEventListener('error', e =>
+    report.errors.push({ t: at(), message: String(e.message || e.type) }))
+  addEventListener('unhandledrejection', e =>
+    report.errors.push({ t: at(), message: String(e.reason?.message || e.reason) }))
+  document.addEventListener('securitypolicyviolation', e =>
+    report.errors.push({ t: at(), message: `CSP ${e.violatedDirective} ${e.blockedURI}` }))
+
+  const text = selector =>
+    document.querySelector(selector)?.textContent.trim() || null
+  const snapshot = () => {
+    const home = document.querySelector('.externalHomePage')
+    const loadMore = document.querySelector('.externalLoadMore')
+    return {
+      hash: location.hash,
+      heading: text('.platform-page h1') || text('.externalHomePage h2') ||
+        text('.twitchPage h2') || text('.externalMediaPage h2'),
+      noAccountNote: (text('.platform-note') || '')
+        .includes('Watching needs no account') || null,
+      homeState: home?.dataset.state ?? null,
+      homeMode: home?.dataset.mode ?? null,
+      cards: document.querySelectorAll('.externalItemCard').length,
+      searchBox: Boolean(document.querySelector(
+        '.externalHomeSearch input, .twitchSearch input')),
+      loadMore: loadMore ? !loadMore.disabled : null,
+      empty: text('.externalEmpty'),
+      alert: text('.externalStatus[role="alert"]') ||
+        text('.externalLoadMoreError') || text('.externalPlayError'),
+      // aria-busy, not role=status: a ready Rumble channel
+      // keeps a role=status line ("Rumble page loaded.").
+      loading: Boolean(document.querySelector(
+        '.externalHomePage[aria-busy="true"], ' +
+        '.twitchPage[aria-busy="true"], ' +
+        '.externalCardList[aria-busy="true"], ' +
+        '.externalChannelPage[aria-busy="true"]')) ||
+        home?.dataset.state === 'loading'
+    }
+  }
+  // Settled means the screen stopped claiming to load and shows
+  // one of its end states. Cards under a load-more error still
+  // count as rendered, with the alert kept beside them.
+  const settled = snap => !snap.loading &&
+    (snap.cards > 0 || snap.empty || snap.alert ||
+      snap.noAccountNote !== null)
+
+  let stepIndex = -1
+  let stepStarted = 0
+  let lastHash = null
+  let lastSignature = null
+  let media = null
+  let lastTime = null
+  const advance = snap => {
+    stepIndex += 1
+    if (stepIndex >= steps.length) {
+      // Baseline for manual snapshots: the last walked screen
+      // itself is not recorded twice, but a load-more on it is.
+      if (snap) {
+        lastHash = snap.hash
+        lastSignature = [snap.hash, snap.cards, snap.alert].join('|')
+      }
+      console.log('[external-desktop] list walk done; open one card ' +
+        'per platform, press play, then __externalDesktop.finish()')
+      return
+    }
+    stepStarted = Date.now()
+    location.hash = steps[stepIndex].hash
+    console.log('[external-desktop] step', steps[stepIndex].platform,
+      steps[stepIndex].page, steps[stepIndex].hash)
+  }
+  report.finish = () => {
+    clearInterval(timer)
+    console.log('[external-desktop] done; save this JSON as ' +
+      'external-console.json')
+    console.log(JSON.stringify(report, null, 2))
+    return report
+  }
+  const timer = setInterval(() => {
+    const snap = snapshot()
+    // Media the human opened by hand, on any platform.
+    if (document.querySelector('.externalMediaPage')) {
+      if (!media || media.hash !== snap.hash) {
+        media = {
+          t: at(), hash: snap.hash, heading: snap.heading,
+          platform: text('.externalMediaPage .externalPlatform'),
+          playButton: Boolean(document.querySelector('.externalPlayButton')),
+          // An embed iframe (Twitch) exposes no clock to this
+          // page, so playedSeconds stays 0 for it and the human
+          // record of moving picture is the evidence.
+          embedFrame: false,
+          playedSeconds: 0, alert: snap.alert
+        }
+        report.media.push(media)
+        lastTime = null
+      }
+      media.alert = snap.alert
+      media.embedFrame = Boolean(
+        document.querySelector('.externalEmbedFrame'))
+      const mediaEl = document.querySelector('video, audio')
+      if (mediaEl && !mediaEl.paused && lastTime != null) {
+        const delta = mediaEl.currentTime - lastTime
+        if (delta > 0 && delta < 2) media.playedSeconds += delta
+      }
+      lastTime = mediaEl?.currentTime ?? null
+    } else {
+      media = null
+      lastTime = null
+    }
+    if (stepIndex >= 0 && stepIndex < steps.length) {
+      const step = steps[stepIndex]
+      if (snap.hash !== step.hash) return
+      const timedOut = Date.now() - stepStarted > 30000
+      if (!settled(snap) && !timedOut) return
+      report.steps.push({
+        t: at(), ...step, timedOut, ...snap,
+        rendered: !timedOut && settled(snap) && !snap.alert
+      })
+      console.log('[external-desktop] recorded', step.platform,
+        step.page, 'cards', snap.cards,
+        snap.alert ? `alert: ${snap.alert}` : '')
+      advance(snap)
+      return
+    }
+    // After the walk, snapshot settled screens the human reaches
+    // by hand (a submitted search, a channel page) once each.
+    if (stepIndex >= steps.length && settled(snap) &&
+        !document.querySelector('.externalMediaPage')) {
+      const signature = [snap.hash, snap.cards, snap.alert].join('|')
+      if (signature !== lastSignature) {
+        lastSignature = signature
+        lastHash = snap.hash
+        report.steps.push({
+          t: at(), platform: null, page: 'manual', timedOut: false,
+          ...snap, rendered: !snap.alert
+        })
+      }
+    }
+  }, 500)
+  advance()
+  return 'recording: list walk runs itself; do not sign in; ' +
+    'then open one card per platform and press play'
+})()

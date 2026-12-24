@@ -436,8 +436,10 @@ attached so a broken attach still reports. Its `passed` is always
 `live-playback-observed-manual-pending` (and only when the viewport
 check passes as a phone-sized touch viewport with no horizontal
 overflow and zoom reset, and the sampled position advances at
-roughly playback speed; a desktop window, a one-frame creep, or a
-seek jump caps it at `ready-for-manual-check`), its SABR part is an offline
+roughly playback speed; a desktop window, a one-frame creep, a
+seek jump, or an unsampled single snapshot (`sampleMs: 0`,
+classified `playing-snapshot-not-sampled`) caps it at
+`ready-for-manual-check`), its SABR part is an offline
 mock labeled `countsAsLivePlayback: false`, and its six
 `manual:*` checks are listed in `manualPending` for a human,
 split by surface (`surface` per check, `surfaces` in the report):
@@ -474,9 +476,15 @@ enabled, console open) changes the automated ones. The gate JSON
 `"passed": false`, a `verdict` that tops out at
 `automated-observed-manual-pending`, and `manualPending` naming
 every human item still owed; no button, run-all, or console call
-flips `passed`, the page refuses to mark a manual item itself, and
-publishing the JSON forces any console-mutated manual status back
-to `manual-pending`.
+flips `passed` (it is a non-writable `false` on the gate object),
+the page refuses to mark a manual item itself, and publishing the
+JSON forces any console-mutated manual status back to
+`manual-pending`. The JSON also names its `page` (origin +
+pathname, no query/hash), as does the dist-app `browserGate`
+report, so harness evidence and app evidence cannot be confused
+in a copied block. `test-harness.test.mjs` guards this shape
+offline (initial JSON, manual list, checklist, and runbook agree);
+it runs no browser and proves nothing about a phone.
 Only human evidence the parent records outside the page closes the
 gate. Record the browser, device or emulation (an emulated viewport
 is not a real phone; say which it was), viewport, date, and the page
@@ -509,10 +517,28 @@ there):
 - Harness: `http://127.0.0.1:8765/rust/bridge/test-harness.html`
 - App dist: `http://127.0.0.1:8765/rust/crates/opentubex-web/dist/`
 
+On a real phone those URLs reach nothing by themselves:
+`127.0.0.1` on the phone is the phone, not the desktop serving
+the repo. Android: enable USB debugging, connect the phone, run
+`adb reverse tcp:8765 tcp:8765` on the desktop, then open the
+same `127.0.0.1` URLs in the phone browser; loopback stays a
+secure context, which MSE/EME need. Attach remote DevTools from
+the desktop (`chrome://inspect` for Chromium browsers on Android,
+Safari Web Inspector on iOS) before running anything: a phone
+browser has no console of its own, and the `browserGate` console
+step below needs that attached console; without it that item
+stays `manual-pending`. Plain `http://<LAN-IP>:8765` is not a
+substitute: a LAN address over http is not a secure context (the
+gate reports `secure-context` FAIL, MSE/EME/service workers may
+be blocked), so that origin gives a layout-only look, never gate
+evidence. An HTTPS origin with a certificate the phone trusts is
+the other honest route.
+
 Parent run, exact order (the harness page repeats this as its
 runbook):
 
-1. Set the phone viewport with touch and open the console before
+1. Reach the pages from the phone as above, set the phone
+   viewport with touch, and attach the remote console before
    running anything.
 2. On the harness page tap **Run automated gate checks**, then run
    the extractor and bgutils buttons separately (outside run-all).
@@ -521,7 +547,8 @@ runbook):
    `passed` is `false` and read `manualPending`; a full automated
    count is not a gate pass.
 3. In the dist app at the same phone viewport, open a watch page,
-   let the player load, tap play, then in that page's console run
+   let the player load, tap play, then in the remote DevTools
+   console attached to that phone page run
    `await window.OpenTubeXBridge.browserGate({ sampleMs: 2000 })`
    and copy the returned JSON whole. Running it on the harness page
    instead proves nothing about the app. Its `passed` is also
@@ -547,14 +574,20 @@ each item as not run / manual-pending / pass / FAIL with the log as
 evidence. **Run automated gate checks** runs items 1-5 and 8 in
 order and judges item 9 last; items 6 and 7 are separate buttons;
 items 10-13 are human only and stay `manual-pending` in the JSON.
+Run-all disables every other button while it runs, refuses to
+start while a manually started check is still running, and a
+step timeout aborts the remaining steps as FAIL instead of racing
+them against the still-running check; rerun it from the top once
+that check settles.
 
 1. **Check phone viewport + overflow.** Reports inner size, pixel
    ratio, touch points, `navigator.language(s)`, and whether the page
    scrolls sideways. Passes only at a phone width (<= 480 CSS px)
    with the single expected viewport meta, touch points, pinch zoom
-   reset (`visualViewport.scale` ~1), and no horizontal overflow, so
-   a narrow desktop window cannot earn it. Resizing past phone width
-   afterwards invalidates the pass as stale until rerun. It checks
+   reset (`visualViewport.scale` ~1, neither zoomed in nor out),
+   and no horizontal overflow, so a narrow desktop window cannot
+   earn it. Resizing past phone width or pinch-zooming afterwards
+   invalidates the pass as stale until rerun. It checks
    this page, not the app.
 2. **Check dist assets + locales.** Fetches `dist/index.html`,
    requires its single CSP meta (no wildcard script source) and
@@ -1080,6 +1113,57 @@ are recorded. Status 2 persisting past 60 s with media still
 flowing, status 1 arriving, and media being withheld are all
 recordable outcomes; none is rounded up to "attested playback
 works" beyond what was seen.
+
+### External/Twitch render session (P0-5)
+
+The same script with `--external` runs the desktop evidence
+session for the eight external platforms instead of the Watch
+page: same dist and shell build, same fresh anonymous profile,
+no sign-in anywhere (watching needs no account; Twitch chat
+send, rewards, and follow are account features and stay out).
+
+```sh
+rust/bridge/desktop-session.sh --external --dry-run  # routes, no build
+rust/bridge/desktop-session.sh --external            # release build
+rust/bridge/desktop-session.sh --external --debug-devtools
+```
+
+The plan and `summary.txt` list every route in platform order:
+the landing page (`#/platform/<id>`, which states the
+no-account rule) and the page behind it (`#/twitch`, or
+`#/external-home?platform=<id>`). The human checklist printed
+at launch opens the "Platform lain" menu by hand first (the
+eight platforms behind one menu, YouTube in front), then per
+platform records heading, rendered card count or the empty or
+error text verbatim, search box, one Load more attempt where
+the button shows, one search on Twitch and one on a non-Twitch
+platform, and one opened card played at least 15 seconds. A
+challenge page (Rumble) or an error is recorded as itself,
+never as rendered.
+
+In a debug build, paste the generated `external-console.js`
+(`external-desktop-console.js`) into devtools: it walks the
+sixteen routes by hash, waits for each screen to settle (30 s
+cap), and records heading, card count, load-more and search
+presence, and alert or empty text; after the walk it appends
+media pages the human opens, with played seconds from the
+media clock (an embed iframe such as Twitch exposes no clock,
+so `embedFrame` is recorded and the human note of moving
+picture is the evidence), plus settled screens reached by hand
+such as a submitted search. `__externalDesktop.finish()` prints
+the JSON to save as `external-console.json`. It reads no
+token, cookie, or storage, and its verdict is always
+`manual-pending`. Preparing or dry-running this harness proves
+nothing about a live platform; only a recorded run on a
+desktop build closes the render half of P0-5, and a platform
+that fails in that run stays recorded as failed. Offline
+contract tests (route list against `PLATFORM_METADATA`,
+selector drift against the Rust screens, fake-DOM walk, alert
+and timeout steps):
+
+```sh
+node --test rust/bridge/external-desktop.test.mjs
+```
 
 ## Updating a vendored or pinned bundle (rescan required)
 

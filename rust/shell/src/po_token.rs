@@ -769,6 +769,77 @@ fn require_object(value: &Value, name: &str) -> Result<(), String> {
     }
 }
 
+/// The challenge the bridge will run, judged before enqueueing.
+/// The renderer can hand over attestation data straight from a
+/// watch document, bypassing the net crate producer's checks
+/// (`opentubex_net::attestation`), so the same shape is required
+/// here: `R.bgChallenge` an object; with an interpreter URL,
+/// `program`/`globalName` present and the URL HTTPS (a
+/// protocol-relative one is pinned by the bridge) with a real
+/// host and no userinfo, whitespace, control byte, or backslash,
+/// because the bridge fetches it and evaluates the answer in the
+/// mint window; without one, the bridge's `/att/get` fallback
+/// needs the `T` eacrToken and a `context.client` object. Errors
+/// name the field, never its value: the URL can carry session
+/// parameters.
+fn validate_challenge(initial: &Value, context: &Value) -> Result<(), String> {
+    let challenge = &initial["R"]["bgChallenge"];
+    if !challenge.is_object() {
+        return Err("initialAttestationData.R.bgChallenge must be an object".to_string());
+    }
+    let wrapped =
+        &challenge["interpreterUrl"]["privateDoNotAccessOrElseTrustedResourceUrlWrappedValue"];
+    let interpreter_url = match wrapped {
+        Value::Null => None,
+        Value::String(url) if url.is_empty() => None,
+        Value::String(url) => Some(url.as_str()),
+        _ => return Err("bgChallenge interpreterUrl is not a string".to_string()),
+    };
+    let Some(url) = interpreter_url else {
+        let has_token = initial
+            .get("T")
+            .and_then(Value::as_str)
+            .is_some_and(|token| !token.is_empty() && token.len() <= 16 * 1024);
+        if !has_token {
+            return Err(
+                "initialAttestationData.T is missing, so /att/get cannot be asked".to_string(),
+            );
+        }
+        if !context.get("client").is_some_and(Value::is_object) {
+            return Err("context.client must be an object".to_string());
+        }
+        return Ok(());
+    };
+    for field in ["program", "globalName"] {
+        if !challenge[field]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+        {
+            return Err(format!("bgChallenge {field} is missing"));
+        }
+    }
+    let pinned;
+    let url = match url.strip_prefix("//") {
+        Some(rest) => {
+            pinned = format!("https://{rest}");
+            pinned.as_str()
+        }
+        None => url,
+    };
+    let authority = url
+        .strip_prefix("https://")
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default());
+    let valid = url.len() <= 8 * 1024
+        && authority.is_some_and(|host| !host.is_empty() && !host.contains('@'))
+        && url
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b'\\');
+    if !valid {
+        return Err("bgChallenge interpreterUrl is not an https URL".to_string());
+    }
+    Ok(())
+}
+
 /// The bridge's own argument checks, done before enqueueing so a
 /// bad call never starts a BotGuard run or opens the window.
 fn validate_generate(
@@ -790,6 +861,7 @@ fn validate_generate(
     {
         return Err("initialAttestationData.R must be an object".to_string());
     }
+    validate_challenge(&initial_attestation_data, &context)?;
     let bgutils_urls = validate_bgutils_urls(&bgutils_urls)?;
     Ok(GenerateArgs {
         video_id,
@@ -1798,7 +1870,14 @@ mod tests {
         validate_generate(
             "dQw4w9WgXcQ".to_string(),
             serde_json::json!({"client": {"clientName": "WEB"}}),
-            serde_json::json!({"R": {"bgChallenge": {}}}),
+            serde_json::json!({"R": {"bgChallenge": {
+                "program": "p",
+                "globalName": "BgVm",
+                "interpreterUrl": {
+                    "privateDoNotAccessOrElseTrustedResourceUrlWrappedValue":
+                        "//www.youtube.com/s/player/botguard.js"
+                }
+            }}}),
             serde_json::json!({"EVENT_ID": "x"}),
             serde_json::json!({
                 "botguard": "tauri://localhost/bgutils/botguard.js",
@@ -2218,7 +2297,14 @@ mod tests {
             "utils": "tauri://localhost/bgutils/utils.js",
             "webpo": "tauri://localhost/bgutils/webpo.js",
         });
-        let initial = serde_json::json!({"R": {}});
+        let initial = serde_json::json!({"R": {"bgChallenge": {
+            "program": "p",
+            "globalName": "BgVm",
+            "interpreterUrl": {
+                "privateDoNotAccessOrElseTrustedResourceUrlWrappedValue":
+                    "https://www.youtube.com/s/player/botguard.js"
+            }
+        }}});
         assert!(bad("", serde_json::json!({}), initial.clone(), urls.clone()).is_err());
         assert!(bad("v", serde_json::json!([]), initial.clone(), urls.clone()).is_err());
         assert!(bad(
@@ -2245,6 +2331,74 @@ mod tests {
             defaulted.bgutils_urls["webpo"],
             default_bgutils_url("webpo")
         );
+        // A challenge the bridge would fetch and evaluate is
+        // judged here first: only an https interpreter (or the
+        // /att/get fallback's T plus context.client) may queue,
+        // so a watch document naming http/data/credentialed
+        // interpreter code never opens the mint window, and the
+        // refusal never echoes the URL.
+        let challenge = |url: Value| {
+            serde_json::json!({"R": {"bgChallenge": {
+                "program": "p",
+                "globalName": "BgVm",
+                "interpreterUrl": {
+                    "privateDoNotAccessOrElseTrustedResourceUrlWrappedValue": url
+                }
+            }}})
+        };
+        for url in [
+            serde_json::json!("http://example.invalid/i.js"),
+            serde_json::json!("data:text/javascript,evil()"),
+            serde_json::json!("https://user:secret@example.invalid/i.js"),
+            serde_json::json!("https://example.invalid\\@evil.invalid/i.js"),
+            serde_json::json!(123),
+        ] {
+            let error = bad("v", serde_json::json!({}), challenge(url), urls.clone())
+                .expect_err("bad interpreter refused");
+            assert!(!error.contains("secret"), "{error}");
+        }
+        // No program/globalName with an interpreter, and no
+        // bgChallenge at all, are refused by field.
+        assert!(bad(
+            "v",
+            serde_json::json!({}),
+            serde_json::json!({"R": {"bgChallenge": {
+                "interpreterUrl": {
+                    "privateDoNotAccessOrElseTrustedResourceUrlWrappedValue":
+                        "https://example.invalid/i.js"
+                }
+            }}}),
+            urls.clone()
+        )
+        .is_err());
+        assert!(bad(
+            "v",
+            serde_json::json!({}),
+            serde_json::json!({"R": {}}),
+            urls.clone()
+        )
+        .is_err());
+        // Without an interpreter the /att/get fallback needs T
+        // and context.client; with both it queues.
+        let no_interpreter = serde_json::json!({
+            "R": {"bgChallenge": {"program": "p", "globalName": "BgVm"}},
+            "T": "eacr"
+        });
+        assert!(bad(
+            "v",
+            serde_json::json!({}),
+            no_interpreter.clone(),
+            urls.clone()
+        )
+        .is_err());
+        assert!(bad(
+            "v",
+            serde_json::json!({"client": {}}),
+            serde_json::json!({"R": {"bgChallenge": {}}}),
+            urls.clone()
+        )
+        .is_err());
+        assert!(bad("v", serde_json::json!({"client": {}}), no_interpreter, urls).is_ok());
     }
 
     #[test]

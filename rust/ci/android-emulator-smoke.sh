@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Install, launch, and deep-link the debug APK on the emulator
+# the CI step booted. This proves the x86_64 debug build
+# installs and starts on an emulator; it is not a device,
+# release, or playback test. APK_PATH overrides the search
+# (used by the local stub test).
+set -euo pipefail
+
+package=org.opentubex.app.dev
+activity=org.opentubex.app.MainActivity
+
+apk="${APK_PATH:-}"
+if [ -z "$apk" ]; then
+  mapfile -t apks < <(find rust/shell/gen/android/app/build/outputs/apk \
+    -path '*/debug/*.apk' -type f | sort)
+  if [ "${#apks[@]}" -ne 1 ]; then
+    echo "expected exactly one x86_64 debug APK, found ${#apks[@]}" >&2
+    exit 1
+  fi
+  apk="${apks[0]}"
+fi
+test -s "$apk"
+echo "installing $apk"
+
+adb wait-for-device
+install_out="$(adb install -r "$apk")"
+echo "$install_out"
+grep -qx 'Success' <<<"$install_out"
+adb shell pm path "$package" | grep -q '^package:'
+
+wait_pid() {
+  local pid=""
+  for _ in $(seq 1 30); do
+    pid="$(adb shell pidof "$package" | tr -d '\r' || true)"
+    [ -n "$pid" ] && { echo "$pid"; return 0; }
+    sleep 2
+  done
+  echo "$package did not stay running" >&2
+  adb shell dumpsys activity activities | grep -i -m 5 "$package" || true
+  return 1
+}
+
+start_out="$(adb shell am start -W -n "$package/$activity")"
+echo "$start_out"
+grep -q '^Status: ok' <<<"$start_out"
+echo "launched pid $(wait_pid)"
+
+# Deep-link delivery, not just the manifest claim: the VIEW
+# intent must resolve to this app and leave it running.
+link_out="$(adb shell am start -W -a android.intent.action.VIEW \
+  -d 'opentubex://home')"
+echo "$link_out"
+grep -q '^Status: ok' <<<"$link_out"
+sleep 3
+echo "still running after deep link, pid $(wait_pid)"
+activities="$(adb shell dumpsys activity activities)"
+grep -m 1 -E "topResumedActivity|ResumedActivity" <<<"$activities" \
+  | grep -q "$package"
+echo "emulator install, launch, and deep link ok"

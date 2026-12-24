@@ -48,8 +48,15 @@
 //! refresh only: Twitch continuation load-more wired
 //! in code at `9ac8078`, and the last known test
 //! counts; no item was re-audited and no P0 status
-//! rose). Test counts last known: web 452, bridge
-//! 64/64, and net 160 last known earlier; CI last
+//! rose), and `de4e891` (documentation alignment
+//! only here: the attestation failure surface, the
+//! watch renderer's `po_token_status` caller gating
+//! minting, SABR live-head decode in net UMP, Rumble
+//! browser-check detection with challenge/fetch
+//! user-agent alignment, and the harness manual
+//! items split by surface; no item was re-audited
+//! and no P0 status rose). Test counts at
+//! `de4e891`: web 456, net 162, bridge 64/64; CI last
 //! recorded at `e6e67a4` had Conflicts, web, rust,
 //! tvos, android, and shell on Ubuntu and Windows
 //! succeeded, with iOS and macOS still pending;
@@ -109,7 +116,7 @@
 //! proof (deep-link delivery, PO mint, SABR/UMP playback
 //! in a packaged shell, presentation transitions) is
 //! missing. The five live-proof P0 gates in
-//! `RUST-MIGRATION.md` all stay open at `9ac8078`:
+//! `RUST-MIGRATION.md` all stay open at `de4e891`:
 //! (1) a PO-token mint inside the packaged app, now
 //! blocked only by live proof, not by missing wiring;
 //! (2) YouTube/SABR playback end to end, sustained and
@@ -125,8 +132,8 @@
 //! load-more is wired in code for the non-Twitch and Twitch
 //! home/search routes (`f16d4bc`, Twitch at `9ac8078`), not yet proven
 //! live, so it closes none of the five
-//! P0 gates. Web 452 tests (net 160 last known earlier, bridge 64/64
-//! last known) and the CI successes last recorded at
+//! P0 gates. Web 456 tests (net 162, bridge 64/64)
+//! and the CI successes last recorded at
 //! `e6e67a4` (iOS/macOS pending) close none of them.
 //! A headless-Chromium harness run did decode
 //! real SABR segments (`currentTime` 2.398 s,
@@ -590,7 +597,16 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      renderer merges its output into the \
                      watch document (data.rs \
                      merge_raw_attestation_into_player_document), \
-                     so sabr_mint_request can fill; a live \
+                     so sabr_mint_request can fill, and \
+                     since de4e891 a failed produce shows \
+                     a fixed-code failure notice above the \
+                     player (app.rs attestation_failure_ \
+                     view, bounded retry, cleared on \
+                     leaving the video) while the watch \
+                     renderer calls po_token_status once \
+                     and gates minting on it (unsupported \
+                     platforms play without a PO token \
+                     instead of minting); a live \
                      packaged mint is still unproven, so \
                      the wiring is code-complete and only \
                      live proof is missing. (3) \
@@ -622,7 +638,11 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      live window over the LIVE_METADATA \
                      head (SabrLiveWindow, head/window/ \
                      continuation/retime mock-tested in \
-                     player-bridge.test.mjs; no live SABR \
+                     player-bridge.test.mjs; since \
+                     de4e891 the net UMP path also decodes \
+                     the live head itself (ump.rs \
+                     SabrLiveHead/live_head_only, \
+                     unit-tested); no live SABR \
                      stream has played for real), \
                      extracts init/media segments from raw \
                      UMP answers, and caches sent-ahead \
@@ -893,7 +913,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     },
 ];
 
-/// The remaining gaps at HEAD `9ac8078`, ranked P0 (SABR
+/// The remaining gaps at HEAD `de4e891`, ranked P0 (SABR
 /// playback cannot start in a shipped build) through P3
 /// (polish and dedupe). Each entry is (priority, area in
 /// `PARITY_AUDIT`, file evidence), in priority order. The
@@ -910,9 +930,11 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// home/search, the Twitch shell
 /// callbacks, and the CI state at `e6e67a4`, refreshed
 /// for stale wording only at `4c6f27c`, and at
-/// `9ac8078` for the Twitch load-more wording and
-/// last known test counts (web 452, bridge 64/64,
-/// net 160 last known earlier; the
+/// `9ac8078` for the Twitch load-more wording, and
+/// at `de4e891` for the attestation failure surface,
+/// `po_token_status` caller, SABR live-head decode,
+/// Rumble browser-check/user-agent alignment, and
+/// test counts (web 456, net 162, bridge 64/64; the
 /// SoundCloud/PeerTube/Rumble trending endpoint fixes
 /// from `96dd1a3` replace the endpoints that failed the
 /// earlier live check, with no new live or desktop
@@ -967,9 +989,9 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P1", "RSS conditional refresh",
      "Conditional refresh is wired in opentubex-web app.rs/persist.rs (persisted ETag/Last-Modified, 304 serves cached rows); in the Tauri shell the renderer invokes the shell rss_refresh_feed command (app.rs fetch_rss_feed, rust/shell/src/rss_refresh.rs calling opentubex-net refresh_rss_feed) and on the plain web it fetches conditionally itself, but neither path is proven live in a desktop build."),
     ("P1", "Innertube and SABR data path",
-     "SABR live and segment indexes are code, not proof (live-proof P0 gates 1 and 2): the bridge (rust/bridge/player-bridge.js buildMinimalSabrManifest, parseSabrSegmentIndex, SabrLiveWindow over the LIVE_METADATA head) and the structured reload signal (net UmpHostSignal::ReloadPlayer in rust/crates/opentubex-net/src/ump.rs, bridge sabr:reload-player) are mock/unit-tested only, LOGIN_REQUIRED classification and retry backoff (rust/crates/opentubex-net/src/innertube.rs) mint nothing on their own while a live attested mint is unproven, and no live SABR stream or live reload has played for real. The harness --browser run (rust/bridge/youtubei-harness.mjs, rust/bridge/README.md) decoded real SABR segments in headless Chromium (currentTime 2.398 s, playbackProven true) anonymously with no PO token, but STREAM_PROTECTION_STATUS stayed 2, sustained long-video playback is not live-verified, and no real mint or SABR/UMP playback is proven in a desktop or packaged shell build."),
+     "SABR live and segment indexes are code, not proof (live-proof P0 gates 1 and 2): the bridge (rust/bridge/player-bridge.js buildMinimalSabrManifest, parseSabrSegmentIndex, SabrLiveWindow over the LIVE_METADATA head), the net live-head decode (ump.rs SabrLiveHead/live_head_only since de4e891), the attestation failure surface and po_token_status mint gating in the watch renderer (de4e891), and the structured reload signal (net UmpHostSignal::ReloadPlayer in rust/crates/opentubex-net/src/ump.rs, bridge sabr:reload-player) are mock/unit-tested only, LOGIN_REQUIRED classification and retry backoff (rust/crates/opentubex-net/src/innertube.rs) mint nothing on their own while a live attested mint is unproven, and no live SABR stream or live reload has played for real. The harness --browser run (rust/bridge/youtubei-harness.mjs, rust/bridge/README.md) decoded real SABR segments in headless Chromium (currentTime 2.398 s, playbackProven true) anonymously with no PO token, but STREAM_PROTECTION_STATUS stayed 2, sustained long-video playback is not live-verified, and no real mint or SABR/UMP playback is proven in a desktop or packaged shell build."),
     ("P1", "External routes (Twitch and friends)",
-     "External home/search and Twitch are wired code, not live proof (live-proof P0 gate 5): since e6e67a4 the non-Twitch platforms (SoundCloud, Bilibili, Dailymotion, PeerTube, media.ccc, Odysee, Rumble) load home and search through ExternalTarget::Home and screens/external_home.rs ExternalHomeScreen, planned and folded by external_home_requests/external_home_document in rust/crates/opentubex-web/src/data.rs, and since 5abca00 twitch_shell_state in app.rs supplies rewards and the sign-in/sign-out/send/redeem/follow callbacks as Some in the shell (rust/shell/src/twitch_account.rs, token never reaches the renderer; None and honest not-wired states on the plain web), with Twitch live chat reading anonymously over the IRC WebSocket (TwitchChatPanel in screens/external.rs); the SoundCloud/PeerTube/Rumble trending endpoints were fixed in code at 96dd1a3 (formatted at 4c6f27c) after the earlier live check failed on the old endpoints, with no new live or desktop proof claimed, and continuation load-more is wired in code for non-Twitch home/search (f16d4bc) and Twitch live/search at 9ac8078 (data.rs twitch_page_requests, app.rs load_more_external, TwitchScreen props), not yet proven live, so load-more closes none of the five live-proof P0 gates and gate 5 stays open; yet no platform has a recorded desktop home/search, open/challenge/play, or Twitch sign-in/send/redeem/follow run and embed/live playback is unproven there. (SoundCloud permalink, Odysee reference and playlist, and Bilibili series load through external_followup_requests in rust/crates/opentubex-web/src/data.rs; categories are Twitch-only in the original too.)"),
+     "External home/search and Twitch are wired code, not live proof (live-proof P0 gate 5): since e6e67a4 the non-Twitch platforms (SoundCloud, Bilibili, Dailymotion, PeerTube, media.ccc, Odysee, Rumble) load home and search through ExternalTarget::Home and screens/external_home.rs ExternalHomeScreen, planned and folded by external_home_requests/external_home_document in rust/crates/opentubex-web/src/data.rs, and since 5abca00 twitch_shell_state in app.rs supplies rewards and the sign-in/sign-out/send/redeem/follow callbacks as Some in the shell (rust/shell/src/twitch_account.rs, token never reaches the renderer; None and honest not-wired states on the plain web), with Twitch live chat reading anonymously over the IRC WebSocket (TwitchChatPanel in screens/external.rs); the SoundCloud/PeerTube/Rumble trending endpoints were fixed in code at 96dd1a3 (formatted at 4c6f27c) after the earlier live check failed on the old endpoints, with no new live or desktop proof claimed, and continuation load-more is wired in code for non-Twitch home/search (f16d4bc) and Twitch live/search at 9ac8078 (data.rs twitch_page_requests, app.rs load_more_external, TwitchScreen props), not yet proven live, so load-more closes none of the five live-proof P0 gates and gate 5 stays open; Rumble browser-check detection from the page head (net rumble_text.rs is_browser_check) and challenge/fetch user-agent alignment landed in code at de4e891, still not proven live; yet no platform has a recorded desktop home/search, open/challenge/play, or Twitch sign-in/send/redeem/follow run and embed/live playback is unproven there. (SoundCloud permalink, Odysee reference and playlist, and Bilibili series load through external_followup_requests in rust/crates/opentubex-web/src/data.rs; categories are Twitch-only in the original too.)"),
     ("P1", "Mobile (Android/iOS)",
      "CI builds only (live-proof P0 gate 4): Android debug APK from the tracked rust/shell/gen/android project and unsigned iOS simulator app with gen/apple generated in-job on macOS, not yet committed (CI uploads the generated gen/apple project as a review artifact and queues the macOS shell leg and iOS job FIFO per ref with queue: max, .github/workflows/rust.yml; at e6e67a4 android succeeded and iOS and macOS were still pending, and a pending job is not a pass), no emulator/simulator/device run and no signed release; mobile window takes no session proxy, PO webview refuses Android and iOS and po_token_status reports the play-without-po-token fallback and the watch renderer now calls it once on mount and gates minting on it (rust/shell/src/po_token.rs), not yet proven on a device, deep-link delivery unproven, tvOS has no Tauri target."),
     ("P2", "Tray, dock, and taskbar media controls",

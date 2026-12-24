@@ -116,6 +116,11 @@ jobs:
         working-directory: rust/crates/opentubex-web
         timeout-minutes: 5
         run: ./build-dist.test.sh
+      # Offline bridge fixtures: player, external/Twitch desktop
+      # recorder, phone gate harness. No network, no live proof.
+      - name: Test bridge fixtures
+        timeout-minutes: 5
+        run: node --test rust/bridge/*.test.mjs
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -282,6 +287,7 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
       - name: Install Tauri Linux dependencies
         if: runner.os == 'Linux'
         timeout-minutes: 10
@@ -289,6 +295,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev build-essential
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
         with:
           components: clippy, rustfmt
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -329,9 +336,15 @@ jobs:
         timeout-minutes: 15
       # Forward signing secrets only when set (see the job
       # comment above for what each one does). Values stay masked
-      # by GitHub; nothing is printed.
+      # by GitHub; nothing is printed. Apple secrets go only to
+      # the macOS leg, the one leg that can use them; exporting
+      # them into the Linux and Windows legs too would widen
+      # where a certificate and API key sit in the environment
+      # for no benefit. The updater key is forwarded everywhere
+      # because every leg can produce updater artifacts.
       - name: Forward signing secrets that are set
         shell: bash
+        timeout-minutes: 5
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -349,14 +362,26 @@ jobs:
               APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER \
               TAURI_SIGNING_PRIVATE_KEY \
               TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
+            case "$name" in
+              APPLE_*)
+                [ "$RUNNER_OS" = "macOS" ] || continue
+                ;;
+            esac
             if [ -n "${!name}" ]; then
               # Heredoc form: TAURI_SIGNING_PRIVATE_KEY is
               # multi-line, and name=value would truncate it at
-              # the first newline.
+              # the first newline. The delimiter is random and
+              # checked against the value, so a secret that
+              # happens to contain a fixed delimiter line cannot
+              # end the heredoc early and inject extra env vars.
+              delimiter="EOF_SIGNING_ENV_${RANDOM}_${RANDOM}"
+              while case "${!name}" in *"$delimiter"*) true ;; *) false ;; esac; do
+                delimiter="EOF_SIGNING_ENV_${RANDOM}_${RANDOM}"
+              done
               {
-                echo "$name<<EOF_SIGNING_ENV"
+                echo "$name<<$delimiter"
                 printf '%s\n' "${!name}"
-                echo "EOF_SIGNING_ENV"
+                echo "$delimiter"
               } >> "$GITHUB_ENV"
               echo "signing env set: $name"
             fi
@@ -402,15 +427,36 @@ jobs:
       # tauri-plugin-deep-link, now a shell dependency whose
       # build script rewrites the generated
       # AndroidManifest/Info.plist; the android/ios jobs below
-      # assert the scheme landed there.
-      - name: Verify opentubex:// scheme claim in bundle
+      # assert the scheme landed there. Every format in the
+      # matrix bundles list is also asserted present and
+      # non-empty here: the upload below is warn-only, so
+      # without this a leg that produced only one of its two
+      # formats (no dmg, no msi, no AppImage) would still pass
+      # green. The bundle directory was deleted before the
+      # build, so anything found here came from this run.
+      # macos-latest is Apple silicon, so the macOS leg is an
+      # arm64 build only; the executable arch is asserted so
+      # that stays a stated fact, not an assumption, and no
+      # Intel or universal macOS build is claimed.
+      - name: Verify bundle formats and opentubex:// scheme claim
         shell: bash
         timeout-minutes: 5
         run: |
+          set -euo pipefail
           node -e "const d=require('./rust/shell/tauri.conf.json').plugins['deep-link'];if(!d.desktop.schemes.includes('opentubex'))process.exit(1);if(!d.mobile.some(m=>m.scheme.includes('opentubex')))process.exit(1)"
+          bundle=rust/shell/target/release/bundle
+          require_file() {
+            if [ -z "$(find "$bundle" -type f -name "$1" -size +0c -print -quit)" ]; then
+              echo "missing or empty bundle artifact: $1" >&2
+              exit 1
+            fi
+            echo "bundle artifact present: $1"
+          }
           case "${{ runner.os }}" in
             Linux)
-              deb=$(echo rust/shell/target/release/bundle/deb/*.deb)
+              require_file '*.deb'
+              require_file '*.AppImage'
+              deb=$(echo "$bundle"/deb/*.deb)
               tmp=$(mktemp -d)
               dpkg-deb -x "$deb" "$tmp"
               grep -Eq '^MimeType=.*x-scheme-handler/opentubex(;|$)' \
@@ -419,12 +465,24 @@ jobs:
                 "$tmp"/usr/share/applications/*.desktop
               ;;
             macOS)
-              plist=$(echo rust/shell/target/release/bundle/macos/*.app/Contents/Info.plist)
+              require_file '*.dmg'
+              app=$(echo "$bundle"/macos/*.app)
+              test -d "$app"
+              plist="$app/Contents/Info.plist"
               /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' \
                 "$plist" | grep -Eq '^[[:space:]]*opentubex$'
+              test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = "org.opentubex.app"
+              exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")
+              case "$exe" in */*|'') echo "CFBundleExecutable escapes the bundle: $exe" >&2; exit 1 ;; esac
+              test -s "$app/Contents/MacOS/$exe" && test -x "$app/Contents/MacOS/$exe"
+              exe_type=$(file "$app/Contents/MacOS/$exe")
+              echo "$exe_type"
+              grep -Eq 'Mach-O.*arm64' <<<"$exe_type"
               ;;
             Windows)
-              echo "windows: config assert only, see step comment"
+              require_file '*.exe'
+              require_file '*.msi'
+              echo "windows: bundle formats asserted; scheme is config assert only, see step comment"
               ;;
           esac
       # Evidence, uploaded even when the verify step above
@@ -450,6 +508,7 @@ jobs:
       - name: Drop bundle installers before cache save
         if: always()
         shell: bash
+        timeout-minutes: 5
         run: rm -rf rust/shell/target/release/bundle
 
   # Mobile: build the committed Tauri Android project
@@ -534,13 +593,13 @@ jobs:
     # these numbers: cargo registry and shell target keyed on
     # the shell lockfile, Gradle caches keyed on the committed
     # gen/android Gradle files plus the shell lockfile.
-    timeout-minutes: 80
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android, x86_64-linux-android
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -593,6 +652,11 @@ jobs:
           llvm="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
           test -x "$llvm/aarch64-linux-android26-clang"
           test -x "$llvm/aarch64-linux-android26-clang++"
+          # The emulator build below is x86_64 (the hosted
+          # emulator image); its build scripts need the same
+          # API 26 wrappers for that target.
+          test -x "$llvm/x86_64-linux-android26-clang"
+          test -x "$llvm/x86_64-linux-android26-clang++"
           test -x "$llvm/llvm-ar"
           test -x "$llvm/llvm-ranlib"
           {
@@ -605,6 +669,11 @@ jobs:
             echo "AR_aarch64_linux_android=$llvm/llvm-ar"
             echo "RANLIB_aarch64_linux_android=$llvm/llvm-ranlib"
             echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$llvm/aarch64-linux-android26-clang"
+            echo "CC_x86_64_linux_android=$llvm/x86_64-linux-android26-clang"
+            echo "CXX_x86_64_linux_android=$llvm/x86_64-linux-android26-clang++"
+            echo "AR_x86_64_linux_android=$llvm/llvm-ar"
+            echo "RANLIB_x86_64_linux_android=$llvm/llvm-ranlib"
+            echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$llvm/x86_64-linux-android26-clang"
           } >> "$GITHUB_ENV"
           grep -E '^Pkg.Revision' "$ndk/source.properties" || true
           # sdkmanager needs JDK 17+; the runner default
@@ -647,10 +716,10 @@ jobs:
       # rustup-installs the remaining Android targets). A
       # template drift after a Tauri upgrade then fails here
       # instead of being silently regenerated away.
-      - name: Build debug APK and AAB from committed Android project
+      - name: Build debug APKs and AAB from committed Android project
         id: build-android
         working-directory: rust/shell
-        timeout-minutes: 30
+        timeout-minutes: 50
         run: |
           if [ ! -d gen/android ]; then
             cargo tauri android init
@@ -659,6 +728,16 @@ jobs:
           # packaging (split config, base module) assembleDebug
           # does not. Debug AAB is still not a signed release.
           cargo tauri android build --debug --apk --aab --target aarch64
+          # The Gradle project has no ABI flavors, so a second
+          # build overwrites the same universal APK path. Stage
+          # the arm64 APK before building the x86_64 APK the
+          # emulator step installs; the AAB is untouched by an
+          # --apk-only build. An arm64-only APK on the x86_64
+          # emulator would test ARM translation, not the app.
+          out=gen/android/app/build/outputs
+          rm -rf "$out/apk-arm64"
+          cp -a "$out/apk" "$out/apk-arm64"
+          cargo tauri android build --debug --apk --target x86_64
       # Assert the built artifacts, not just that an upload
       # glob matched: a green build that packaged no native
       # library, the wrong applicationId, or no deep-link
@@ -682,7 +761,7 @@ jobs:
       # in the APK only; the AAB is checked for the shell
       # library, dex, and base manifest presence (base/
       # module layout) and the summary says exactly that.
-      - name: Verify built APK and AAB contents
+      - name: Verify built APKs and AAB contents
         id: verify-android
         shell: bash
         timeout-minutes: 5
@@ -690,27 +769,43 @@ jobs:
           set -euo pipefail
           out=rust/shell/gen/android/app/build/outputs
           aapt2="$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)"
+          apksigner="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
           test -x "$aapt2"
-          apks=()
-          while IFS= read -r -d '' f; do apks+=("$f"); done \
-            < <(find "$out/apk" -path '*/debug/*.apk' -print0 | sort -z)
-          test "${#apks[@]}" -ge 1
-          for apk in "${apks[@]}"; do
+          test -x "$apksigner"
+          verify_apk() {
+            # $1 apk, $2 abi dir, $3 ELF e_machine (183 AArch64,
+            # 62 x86-64): the library must be a real ELF for the
+            # ABI its path claims, not any non-empty file, and
+            # the APK signature must verify, or it could never
+            # install however complete its contents look.
+            local apk="$1" abi="$2" machine="$3"
             test -s "$apk"
-            listing="$(unzip -l "$apk")"
-            # unzip -l columns: length date time name. Exact
-            # entry name in $4 with a non-zero length in $1.
-            awk '$4 == "lib/arm64-v8a/libopentubex_shell_lib.so" && $1 > 0 { found = 1 }
-              END { exit !found }' \
-              <<<"$listing"
-            awk '$4 ~ /^classes[0-9]*\.dex$/ && $1 > 0 { found = 1 }
-              END { exit !found }' <<<"$listing"
+            "$apksigner" verify "$apk"
+            APK="$apk" ABI="$abi" MACHINE="$machine" python3 - <<'PY'
+          import os, re, struct, sys, zipfile
+          apk, abi = os.environ["APK"], os.environ["ABI"]
+          machine = int(os.environ["MACHINE"])
+          with zipfile.ZipFile(apk) as z:
+              names = z.namelist()
+              lib = f"lib/{abi}/libopentubex_shell_lib.so"
+              if lib not in names:
+                  sys.exit(f"{apk}: missing {lib}")
+              head = z.read(lib)[:20]
+              if head[:4] != b"\x7fELF" or struct.unpack("<H", head[18:20])[0] != machine:
+                  sys.exit(f"{apk}: {lib} is not an ELF for e_machine {machine}")
+              dex = [n for n in names if re.fullmatch(r"classes[0-9]*\.dex", n)]
+              if not dex or not z.read(dex[0])[:4] == b"dex\n":
+                  sys.exit(f"{apk}: no dex entry with dex magic")
+          PY
+            local badging manifest
             badging="$("$aapt2" dump badging "$apk")"
             awk 'NR <= 5' <<<"$badging"
             grep -F "package: name='org.opentubex.app.dev'" \
               <<<"$badging" >/dev/null
             grep -F "minSdkVersion:'26'" <<<"$badging" >/dev/null
             grep -Eq '^application-debuggable$' <<<"$badging"
+            grep -F "launchable-activity: name='org.opentubex.app.MainActivity'" \
+              <<<"$badging" >/dev/null
             manifest="$("$aapt2" dump xmltree "$apk" \
               --file AndroidManifest.xml)"
             # One intent-filter must carry all three; separate
@@ -747,22 +842,43 @@ jobs:
                        "BROWSABLE and android:scheme opentubex")
           PY
             ls -lh "$apk"
-          done
+          }
+          arm_apks=()
+          while IFS= read -r -d '' f; do arm_apks+=("$f"); done \
+            < <(find "$out/apk-arm64" -path '*/debug/*.apk' -print0 | sort -z)
+          test "${#arm_apks[@]}" -ge 1
+          for apk in "${arm_apks[@]}"; do verify_apk "$apk" arm64-v8a 183; done
+          x86_apks=()
+          while IFS= read -r -d '' f; do x86_apks+=("$f"); done \
+            < <(find "$out/apk" -path '*/debug/*.apk' -print0 | sort -z)
+          test "${#x86_apks[@]}" -eq 1
+          for apk in "${x86_apks[@]}"; do verify_apk "$apk" x86_64 62; done
           aabs=()
           while IFS= read -r -d '' f; do aabs+=("$f"); done \
             < <(find "$out/bundle" -name '*.aab' -print0 | sort -z)
           test "${#aabs[@]}" -ge 1
           for aab in "${aabs[@]}"; do
             test -s "$aab"
-            listing="$(unzip -l "$aab")"
-            awk '$4 == "base/lib/arm64-v8a/libopentubex_shell_lib.so" && $1 > 0 { found = 1 }
-              END { exit !found }' \
-              <<<"$listing"
-            awk '$4 ~ /^base\/dex\/classes[0-9]*\.dex$/ && $1 > 0 { found = 1 }
-              END { exit !found }' <<<"$listing"
-            awk '$4 == "base/manifest/AndroidManifest.xml" && $1 > 0 { found = 1 }
-              END { exit !found }' \
-              <<<"$listing"
+            # BundleConfig.pb is what bundletool and Play read
+            # first; without it the AAB is a zip, not a bundle.
+            AAB="$aab" python3 - <<'PY'
+          import os, re, struct, sys, zipfile
+          aab = os.environ["AAB"]
+          with zipfile.ZipFile(aab) as z:
+              names = z.namelist()
+              for entry in ("BundleConfig.pb",
+                            "base/manifest/AndroidManifest.xml",
+                            "base/lib/arm64-v8a/libopentubex_shell_lib.so"):
+                  if entry not in names or z.getinfo(entry).file_size == 0:
+                      sys.exit(f"{aab}: missing or empty {entry}")
+              head = z.read("base/lib/arm64-v8a/libopentubex_shell_lib.so")[:20]
+              if head[:4] != b"\x7fELF" or struct.unpack("<H", head[18:20])[0] != 183:
+                  sys.exit(f"{aab}: shell library is not an AArch64 ELF")
+              dex = [n for n in names
+                     if re.fullmatch(r"base/dex/classes[0-9]*\.dex", n)]
+              if not dex or z.read(dex[0])[:4] != b"dex\n":
+                  sys.exit(f"{aab}: no base dex entry with dex magic")
+          PY
             ls -lh "$aab"
           done
       # Evidence even when the verify step above failed, like
@@ -774,6 +890,36 @@ jobs:
       # second failure; the summary records each step outcome
       # separately, and upload success never turns a failed
       # build or verify green.
+      # Install proof, emulator only: the same pinned action,
+      # image, and KVM setup android-tests.yml already runs.
+      # The x86_64 debug APK is installed, launched, and sent
+      # an opentubex:// VIEW intent; the arm64 APK/AAB above
+      # are content- and signature-verified only, because no
+      # arm64 device or emulator runs here.
+      - name: Enable KVM for the emulator
+        timeout-minutes: 5
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install and launch x86_64 debug APK on emulator
+        id: emulator-android
+        timeout-minutes: 25
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          # Same pin as android-tests.yml: 37.2.13 crashes
+          # partway through a session, 37.1.11 runs.
+          emulator-build: 15917651
+          profile: pixel_6
+          cores: 4
+          ram-size: 4096M
+          disk-size: 6G
+          disable-animations: true
+          emulator-options: -no-window -no-snapshot -noaudio -no-boot-anim -gpu swangle -skin 720x1600
+          script: bash rust/ci/android-emulator-smoke.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload-android
         if: ${{ !cancelled() }}
@@ -781,6 +927,7 @@ jobs:
         with:
           name: opentubex-shell-android-debug
           path: |
+            rust/shell/gen/android/app/build/outputs/apk-arm64/**/debug/*.apk
             rust/shell/gen/android/app/build/outputs/apk/**/debug/*.apk
             rust/shell/gen/android/app/build/outputs/bundle/**/*.aab
           if-no-files-found: error
@@ -792,13 +939,14 @@ jobs:
         env:
           BUILD_OUTCOME: ${{ steps.build-android.outcome }}
           VERIFY_OUTCOME: ${{ steps.verify-android.outcome }}
+          EMULATOR_OUTCOME: ${{ steps.emulator-android.outcome }}
           UPLOAD_OUTCOME: ${{ steps.upload-android.outcome }}
         run: |
           {
             echo "## Android (Tauri)"
-            echo "Build step outcome: $BUILD_OUTCOME; artifact verify step outcome: $VERIFY_OUTCOME; upload step outcome: $UPLOAD_OUTCOME. Only success for all three proves the artifacts below exist as described; failure, skipped, or cancelled proves nothing about them, even if an upload of partial output succeeded."
-            echo "Hard gate when those pass: cargo clippy for aarch64-linux-android plus debug APK and AAB builds (aarch64, Gradle debug key) from the committed gen/android project, uploaded as opentubex-shell-android-debug (retention 7 days). In every built debug APK: package id org.opentubex.app.dev, minSdk 26, debuggable flag, non-empty arm64 libopentubex_shell_lib.so and dex entries, and one VIEW/BROWSABLE intent-filter with android:scheme opentubex. In every built debug AAB: non-empty arm64 shell library, dex, and base manifest entries only; its protobuf manifest is not re-asserted for package or scheme."
-            echo "Not covered: install, launch, or deep-link tap-through on an emulator or device, other ABIs, release build (minify/R8) or signed release APK/AAB (the debug AAB is not Play-uploadable), Play upload."
+            echo "Build step outcome: $BUILD_OUTCOME; artifact verify step outcome: $VERIFY_OUTCOME; emulator install step outcome: $EMULATOR_OUTCOME; upload step outcome: $UPLOAD_OUTCOME. Only success for all four proves the artifacts below exist as described and the x86_64 APK installed and launched; failure, skipped, or cancelled proves nothing about them, even if an upload of partial output succeeded."
+            echo "Hard gate when those pass: cargo clippy for aarch64-linux-android plus debug builds from the committed gen/android project (arm64 APK and AAB, x86_64 APK, Gradle debug key), uploaded as opentubex-shell-android-debug (retention 7 days). In every built debug APK: verified signature, package id org.opentubex.app.dev, minSdk 26, debuggable flag, launchable MainActivity, a shell library that is an ELF for the ABI its path claims, a dex entry with dex magic, and one VIEW/BROWSABLE intent-filter with android:scheme opentubex. In every built debug AAB: BundleConfig.pb, base manifest, an AArch64 ELF shell library, and a base dex entry with dex magic only; its protobuf manifest is not re-asserted for package or scheme. The x86_64 APK was installed on an API 35 google_apis emulator, launched, and sent an opentubex:// VIEW intent, staying running and resumed."
+            echo "Not covered: install or launch of the arm64 APK/AAB on a device or arm64 emulator, other ABIs, release build (minify/R8) or signed release APK/AAB (the debug AAB is not Play-uploadable), Play upload, playback."
           } >> "$GITHUB_STEP_SUMMARY"
 
   ios:
@@ -835,7 +983,9 @@ jobs:
     timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
         with:
           components: clippy
           targets: aarch64-apple-ios, aarch64-apple-ios-sim
@@ -877,6 +1027,7 @@ jobs:
       # an empty value is not the same as unset for the CLI.
       - name: Forward Apple development team if set
         shell: bash
+        timeout-minutes: 5
         env:
           APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
         run: |
@@ -960,6 +1111,13 @@ jobs:
               sys.exit("CFBundleIdentifier is not org.opentubex.app")
           if info.get("DTPlatformName") != "iphonesimulator":
               sys.exit("DTPlatformName is not iphonesimulator")
+          # bundle.iOS.minimumSystemVersion in tauri.conf.json;
+          # a bundle claiming a lower floor would install on
+          # runtimes the config says are unsupported.
+          if info.get("MinimumOSVersion") != "17.4":
+              sys.exit("MinimumOSVersion is not 17.4")
+          if not info.get("CFBundleShortVersionString"):
+              sys.exit("CFBundleShortVersionString is empty")
           schemes = [s for t in info.get("CFBundleURLTypes", [])
                      if isinstance(t, dict)
                      for s in t.get("CFBundleURLSchemes", [])]
@@ -985,6 +1143,17 @@ jobs:
       # already-red run this can add a second failure; the job
       # was failing either way and the summary records both
       # step outcomes separately.
+      # Install proof, simulator only: boot an iPhone
+      # simulator at or above the bundle's MinimumOSVersion,
+      # install the unsigned .app, launch it, and send an
+      # opentubex:// URL. The runtime check above only proved
+      # a runtime exists; this proves the bundle installs and
+      # starts on one. Still no device, signing, or IPA.
+      - name: Install and launch simulator app
+        id: simulator-ios
+        shell: bash
+        timeout-minutes: 15
+        run: python3 rust/ci/ios-simulator-smoke.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload-ios-app
         if: ${{ !cancelled() }}
@@ -1060,19 +1229,21 @@ jobs:
           retention-days: 14
       - name: Summarize iOS coverage honestly
         if: always()
+        timeout-minutes: 5
         env:
           BUILD_OUTCOME: ${{ steps.build-ios.outcome }}
           VERIFY_OUTCOME: ${{ steps.verify-ios.outcome }}
+          SIMULATOR_OUTCOME: ${{ steps.simulator-ios.outcome }}
           APP_UPLOAD_OUTCOME: ${{ steps.upload-ios-app.outcome }}
           PROJECT_UPLOAD_OUTCOME: ${{ steps.upload-gen-apple.outcome }}
         run: |
           {
             echo "## iOS (Tauri)"
             echo "Hard gate on push and manual dispatch, skipped on pull requests: a green push or dispatch run means this simulator build passed; a green PR run says nothing about iOS."
-            echo "Build step outcome: $BUILD_OUTCOME; artifact verify step outcome: $VERIFY_OUTCOME; .app upload outcome: $APP_UPLOAD_OUTCOME; gen/apple upload outcome: $PROJECT_UPLOAD_OUTCOME. Only success for all four proves the artifacts below exist as described; failure, skipped, or cancelled proves nothing about them, even if an upload of partial output succeeded."
-            echo "When those pass: cargo clippy for aarch64-apple-ios plus an unsigned simulator build (aarch64-sim, --no-sign); in every built .app, bundle identifier org.opentubex.app, DTPlatformName iphonesimulator, an exact opentubex CFBundleURLSchemes entry, and an arm64 Mach-O executable are asserted."
+            echo "Build step outcome: $BUILD_OUTCOME; artifact verify step outcome: $VERIFY_OUTCOME; simulator install step outcome: $SIMULATOR_OUTCOME; .app upload outcome: $APP_UPLOAD_OUTCOME; gen/apple upload outcome: $PROJECT_UPLOAD_OUTCOME. Only success for all five proves the artifacts below exist as described and the .app installed and launched; failure, skipped, or cancelled proves nothing about them, even if an upload of partial output succeeded."
+            echo "When those pass: cargo clippy for aarch64-apple-ios plus an unsigned simulator build (aarch64-sim, --no-sign); in every built .app, bundle identifier org.opentubex.app, DTPlatformName iphonesimulator, MinimumOSVersion 17.4, a non-empty version string, an exact opentubex CFBundleURLSchemes entry, and an arm64 Mach-O executable are asserted, and the .app was installed on an iPhone simulator at or above iOS 17.4, launched, and sent an opentubex:// URL, staying running until terminated."
             echo "Evidence artifacts, when their upload outcomes above are success: opentubex-shell-ios-simulator (.app, retention 7 days) and opentubex-gen-apple-generated (gen/apple project without build/, Pods/, DerivedData/, .build/, .tauri/ or xcuserdata/ byproducts, generated in CI and not yet committed, for review and committing like gen/android, retention 14 days; the log step before its upload lists its files)."
-            echo "Not covered: device build, signing, IPA, TestFlight/App Store, x86_64 simulator build, install, launch, or deep-link tap-through on a simulator or device."
+            echo "Not covered: device build, signing, IPA, TestFlight/App Store, x86_64 simulator build, install or launch on a device, playback."
           } >> "$GITHUB_STEP_SUMMARY"
 
   # tvOS: documentation/check only, no build (see the mobile
@@ -1096,7 +1267,16 @@ jobs:
           # removed, this job must be revisited with that change,
           # not silently keep claiming it exists.
           test -d tvos
+          test -f tvos/OpenTubeX.xcodeproj/project.pbxproj
           test -f .github/workflows/tvos.yml
+          # The summary below names tvos.yml as where the
+          # native tests run, so fail if that workflow stops
+          # building and testing on a tvOS simulator, or if
+          # its repository gate changes without this summary
+          # being revisited.
+          grep -q 'xcodebuild-test.sh' .github/workflows/tvos.yml
+          grep -q 'platform=tvOS Simulator' .github/workflows/tvos.yml
+          grep -q "github.repository == 'OpenTubeX/OpenTubeX' || github.event_name == 'workflow_dispatch'" .github/workflows/tvos.yml
           test ! -d rust/shell/gen/tvos
           test ! -d rust/shell/gen/appletv
           # No tvOS target may be claimed in the Tauri config
@@ -1108,7 +1288,7 @@ jobs:
           {
             echo "## tvOS"
             echo "Not built by Tauri: Tauri supports Windows, macOS, Linux, iOS/iPadOS, and Android only (no tvOS platform or CLI target)."
-            echo "The native Swift app in tvos/ remains the only tvOS build; its tests run in tvos.yml, not here."
+            echo "The native Swift app in tvos/ remains the only tvOS build. Its simulator tests are in tvos.yml, not here, and that job is gated to the upstream repository or a manual dispatch, so a push or schedule in this fork does not run them; this job does not change that."
             echo "This job is a check that those facts stay true. It is not tvOS coverage."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -1169,6 +1349,7 @@ jobs:
           check android "$ANDROID_RESULT"
           check ios "$IOS_RESULT"
           check tvos "$TVOS_RESULT"
-          echo "macOS shell leg and ios share one FIFO queue per ref (queue: max, cancel-in-progress: false), so on push and manual runs a pending macOS/iOS job is not replaced or cancelled by a newer run; a superseded pull-request run is cancelled whole by workflow concurrency by design. Evidence artifacts: opentubex-shell-macOS, opentubex-shell-android-debug, opentubex-shell-ios-simulator (7 days each), opentubex-gen-apple-generated (14 days). A pending or cancelled macOS/iOS job produced no evidence and is not a pass, and no artifact here is an install or a device/simulator run." >> "$GITHUB_STEP_SUMMARY"
-          echo "Mobile not covered by a green run: Android is a debug APK/AAB only (no install, launch, or deep-link tap-through, no other ABIs, no signed release or Play upload); iOS is an unsigned arm64 simulator .app only (no device build, signing, IPA, TestFlight/App Store, x86_64 simulator build, or run); tvOS is not built by Tauri at all (the tvos job is a check only, the native Swift app in tvos/ is the only tvOS build)." >> "$GITHUB_STEP_SUMMARY"
+          echo "macOS shell leg and ios share one FIFO queue per ref (queue: max, cancel-in-progress: false), so on push and manual runs a pending macOS/iOS job is not replaced or cancelled by a newer run; a superseded pull-request run is cancelled whole by workflow concurrency by design. Evidence artifacts: opentubex-shell-macOS, opentubex-shell-android-debug, opentubex-shell-ios-simulator (7 days each), opentubex-gen-apple-generated (14 days). A pending or cancelled macOS/iOS job produced no evidence and is not a pass, and an artifact alone is not an install; the Android emulator and iOS simulator steps in their jobs are the install evidence, and neither is a device run." >> "$GITHUB_STEP_SUMMARY"
+          echo "Desktop shell not covered by a green run: the macOS leg builds on macos-latest (Apple silicon), so it is an arm64 .app/.dmg only, with no Intel or universal build, and signing/notarization happen only when the Apple secrets are set; no leg installs or launches the app." >> "$GITHUB_STEP_SUMMARY"
+          echo "Mobile covered by a green run: the x86_64 Android debug APK installed, launched, and took an opentubex:// intent on an API 35 emulator, and the unsigned iOS simulator .app installed, launched, and took an opentubex:// URL on an iPhone simulator. Mobile not covered: arm64 Android install on a device, other ABIs, signed release or Play upload; iOS device build, signing, IPA, TestFlight/App Store, or x86_64 simulator build; tvOS is not built by Tauri at all (the tvos job is a check only, the native Swift app in tvos/ is the only tvOS build, and its tvos.yml simulator tests are gated to upstream or manual dispatch, so this fork's pushes do not run them)." >> "$GITHUB_STEP_SUMMARY"
           exit "$fail"

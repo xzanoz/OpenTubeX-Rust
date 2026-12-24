@@ -1,0 +1,58 @@
+// test-harness.html offline drift guard: no browser, no network.
+// The harness page is gate evidence machinery, so its initial JSON,
+// its manual-item list, and its checklist must agree before anyone
+// runs it on a phone; a drift between them would let a copied JSON
+// omit a manual item still owed. This does not run the gate and
+// proves nothing about a real phone: passed stays false.
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import test from 'node:test'
+
+const html = await readFile(new URL('./test-harness.html', import.meta.url), 'utf8')
+
+function idList (name) {
+  const match = html.match(new RegExp(`const ${name} = \\[([\\s\\S]*?)\\]`))
+  assert.ok(match, `${name} list present`)
+  return [...match[1].matchAll(/'([^']+)'/g)].map(entry => entry[1])
+}
+
+test('initial gate JSON: passed false, manual items owed, surfaces split', () => {
+  const match = html.match(/<pre id="gate-json">([\s\S]*?)<\/pre>/)
+  assert.ok(match, 'gate-json block present')
+  const gate = JSON.parse(match[1])
+  assert.equal(gate.passed, false)
+  assert.deepEqual(gate.page, { origin: null, path: null })
+
+  const manualIds = idList('MANUAL_IDS')
+  const checkIds = idList('CHECK_IDS')
+  const shellIds = idList('SHELL_OR_DESKTOP_IDS')
+  assert.deepEqual(gate.manualPending, manualIds)
+  assert.deepEqual(Object.keys(gate.checks), checkIds)
+  for (const id of checkIds) {
+    assert.equal(gate.checks[id].status,
+      manualIds.includes(id) ? 'manual-pending' : 'not-run', id)
+    assert.ok(html.includes(`id="check-${id}"`), `checklist span for ${id}`)
+  }
+  // Every manual item is owed on exactly one surface, and the real
+  // SABR watch is never a plain-web-phone item.
+  assert.deepEqual(
+    [...gate.surfaces.plainWebPhone.manualPending,
+      ...gate.surfaces.shellOrDesktop.manualPending].sort(),
+    [...manualIds].sort())
+  assert.deepEqual(gate.surfaces.shellOrDesktop.manualPending, shellIds)
+  assert.ok(!gate.surfaces.plainWebPhone.manualPending
+    .includes('manual:real-sabr-video'))
+})
+
+test('runbook reaches a real phone honestly', () => {
+  // 127.0.0.1 on the phone is the phone itself: the runbook must
+  // name the port-forward/secure-context route and the remote
+  // console, or the phone run cannot be done as written.
+  assert.match(html, /adb reverse tcp:8765 tcp:8765/)
+  assert.match(html, /not a secure context/)
+  assert.match(html, /remote DevTools/)
+  assert.match(html, /manual-pending/)
+  // passed cannot be flipped from the console.
+  assert.match(html,
+    /Object\.defineProperty\(gate, 'passed', \{ value: false/)
+})

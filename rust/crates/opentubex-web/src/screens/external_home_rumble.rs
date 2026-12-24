@@ -39,10 +39,16 @@
 
 use serde_json::Value;
 
+use opentubex_core::browser_check;
 use opentubex_core::platform_normalize as normalize;
 use opentubex_core::rumble_parse_helpers as rum;
 
 use super::external::{rumble_shell_document, ExternalChannel, ExternalItem};
+
+/// Largest page body read, the net crate's `MAX_HTML_BYTES`. The
+/// shell fetch caps lower, but the plain-web fetch hands over
+/// whatever the page sent, so the parser refuses the rest.
+const MAX_PAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Which anonymous Rumble list a plan loads. Search serves videos
 /// and channels (`searchTypes` in rumble.js); home is videos only.
@@ -185,6 +191,9 @@ pub fn rumble_list_page_from_shell_answer(
 /// a readable grid is in the source, so a changed or challenged
 /// page never reads as an empty trending list.
 pub fn parse_rumble_list_page(plan: &RumbleListPlan, html: &str) -> Result<RumbleListPage, String> {
+    if html.len() > MAX_PAGE_BYTES {
+        return Err("Rumble page is too large".to_owned());
+    }
     let cards = match plan.kind {
         RumbleListKind::Home => parse_home_results(html),
         RumbleListKind::Videos => parse_video_results(html),
@@ -210,18 +219,16 @@ pub fn parse_rumble_list_page(plan: &RumbleListPlan, html: &str) -> Result<Rumbl
     })
 }
 
-/// Cloudflare challenge markers in a page head, the same three
-/// `rumble_text` reads on a failed response. Only the start of the
-/// body is read, where the markers live.
+/// Cloudflare challenge markers in a page head, the core
+/// browser-check reading `rumble_text` also applies to a failed
+/// response. Only the start of the body is read, where the
+/// markers live.
 fn is_challenge_page(html: &str) -> bool {
-    let mut end = 64_000.min(html.len());
+    let mut end = browser_check::CHALLENGE_PREFIX_BYTES.min(html.len());
     while !html.is_char_boundary(end) {
         end -= 1;
     }
-    let prefix = html[..end].to_ascii_lowercase();
-    prefix.contains("challenges.cloudflare.com")
-        || prefix.contains("_cf_chl_opt")
-        || prefix.contains("<title>just a moment...</title>")
+    browser_check::is_browser_check_body(&html[..end])
 }
 
 /// Whether the page links to `page` of `path`, the source's
@@ -400,8 +407,8 @@ fn decode_query_part(part: &str) -> Vec<u8> {
 
 /// Opening tags of one element kind with their byte offsets, in
 /// order. Rumble mixes quoted and unquoted attributes, and a tag
-/// name must end at a non-alphanumeric boundary, as in the source's
-/// patterns.
+/// name must end at a word boundary, as in the source's patterns:
+/// `<article_x>` is a longer name, not an article.
 fn opening_tags<'a>(html: &'a str, tag_name: &str) -> Vec<(usize, &'a str)> {
     let lower = html.to_ascii_lowercase();
     let needle = format!("<{tag_name}");
@@ -414,7 +421,7 @@ fn opening_tags<'a>(html: &'a str, tag_name: &str) -> Vec<(usize, &'a str)> {
         if html[after..]
             .chars()
             .next()
-            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
         {
             continue;
         }
@@ -654,9 +661,14 @@ fn parse_listed_video(video: &Value) -> Option<ExternalItem> {
         });
     let status = video.get("livestream_status").and_then(Value::as_f64);
     let is_live = status == Some(rum::LIVE_STATUS_LIVE as f64);
-    let is_upcoming = !is_live && status == Some(rum::LIVE_STATUS_UPCOMING as f64);
     let scheduled = normalize::date_timestamp(video.get("live_datetime").and_then(Value::as_str))
         .or_else(|| normalize::date_timestamp(video.get("upload_date").and_then(Value::as_str)));
+    // The source also requires the scheduled time to be in the
+    // future; this parser is handed no clock, so a premiere whose
+    // time has passed still reads as upcoming here. One with no
+    // readable date at all is not upcoming, as in the source.
+    let is_upcoming =
+        !is_live && status == Some(rum::LIVE_STATUS_UPCOMING as f64) && scheduled.is_some();
     let count = |name: &str| {
         normalize::count(video.get(name).and_then(Value::as_f64)).map(|count| count as i64)
     };
@@ -678,7 +690,7 @@ fn parse_listed_video(video: &Value) -> Option<ExternalItem> {
         duration: if is_live || is_upcoming {
             None
         } else {
-            count("duration").filter(|duration| *duration != 0)
+            count("duration").filter(|duration| *duration > 0)
         },
         view_count: count(if is_live { "watching_now" } else { "views" }),
         is_live,
@@ -788,7 +800,14 @@ fn parse_channel_results(html: &str) -> Vec<RumbleCard> {
                 Some(&rest[..end])
             });
         if let Some(url) = url {
-            avatars.push((key.to_owned(), image_url(Some(url))));
+            // A later rule for the same class replaces the
+            // earlier one, as the source's map and the CSS
+            // cascade both read it.
+            let url = image_url(Some(url));
+            match avatars.iter_mut().find(|(seen, _)| seen == key) {
+                Some((_, seen_url)) => *seen_url = url,
+                None => avatars.push((key.to_owned(), url)),
+            }
         }
         from = key_end.max(from + found + 1);
     }
@@ -1191,6 +1210,71 @@ Second line</p></a></article>
                 .continuation,
             None
         );
+    }
+
+    #[test]
+    fn oversized_and_lookalike_pages_do_not_parse() {
+        let plan = rumble_home_plan(None).unwrap();
+        assert_eq!(
+            parse_rumble_list_page(&plan, &"x".repeat(MAX_PAGE_BYTES + 1)),
+            Err("Rumble page is too large".to_owned())
+        );
+        // A longer tag name is not the element it starts with.
+        let lookalike = "<article_x class=\"video-item\">\
+                         <a href=\"/v1fake1-example.html\">\
+                         <h3 class=video-item--title>Fake</h3></a></article_x>";
+        assert_eq!(
+            parse_rumble_list_page(&plan, lookalike),
+            Err("The Rumble front page has no videos it can read".to_owned())
+        );
+        assert!(!links_to_page(
+            "<a_b href=\"/search/video?page=2\">2</a_b>",
+            "/search/video",
+            2
+        ));
+        // Challenge markers past the head prefix are not a
+        // challenge page, as in the source's prefix read.
+        let search = rumble_search_plan("example", RumbleListKind::Videos, None).unwrap();
+        let late_marker = format!(
+            "<html><body>{}challenges.cloudflare.com</body></html>",
+            "x".repeat(browser_check::CHALLENGE_PREFIX_BYTES)
+        );
+        assert_eq!(
+            parse_rumble_list_page(&search, &late_marker),
+            Ok(RumbleListPage::default())
+        );
+    }
+
+    #[test]
+    fn grid_upcoming_without_a_date_keeps_its_duration() {
+        // The source reads a premiere as upcoming only with a
+        // scheduled time; without one it is a plain video.
+        let html = r#"<rum-videos-grid><script type="application/json">{"items":[
+{"object_type":"video","url":"https://rumble.com/v1prem1-example.html","title":"Premiere","duration":486.9,"livestream_status":1,"views":12},
+{"object_type":"video","url":"https://rumble.com/v1prem2-example.html","title":"Dated premiere","duration":486,"live_datetime":"2999-01-01T00:00:00+00:00","livestream_status":1,"views":3}
+]}</script></rum-videos-grid>"#;
+        let plan = rumble_home_plan(None).unwrap();
+        let page = parse_rumble_list_page(&plan, html).unwrap();
+        assert_eq!(item(&page.cards[0]).duration, Some(486));
+        assert_eq!(item(&page.cards[0]).published, None);
+        assert_eq!(item(&page.cards[1]).duration, None);
+        assert!(item(&page.cards[1]).published.is_some());
+    }
+
+    #[test]
+    fn a_later_avatar_rule_replaces_the_earlier_one() {
+        let html = "<style>.user-image--img--id-0 {\
+                    background-image: url(https://cdn.rumble.cloud/old.jpg); }\
+                    .user-image--img--id-0 {\
+                    background-image: url(https://cdn.rumble.cloud/new.jpg); }</style>\
+                    <article><a href=\"/c/ExampleChannel\">\
+                    <i class='user-image--img--id-0'></i><h3>Example</h3></a></article>";
+        let plan = rumble_search_plan("example", RumbleListKind::Channels, None).unwrap();
+        let page = parse_rumble_list_page(&plan, html).unwrap();
+        let RumbleCard::Channel(channel) = &page.cards[0] else {
+            panic!("first card is not a channel")
+        };
+        assert_eq!(channel.avatar, "https://cdn.rumble.cloud/new.jpg");
     }
 
     #[test]

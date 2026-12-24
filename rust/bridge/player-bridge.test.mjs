@@ -2464,8 +2464,8 @@ test('po-token: globalObject is window, or globalThis when the VM landed there',
       globalThis.window = windowObject
       delete globalThis.MockBgVm
       globalThis.fetch = async url => url.includes('interpreter')
-        ? { text: async () => interpreter }
-        : { json: async () => ['integrity-token', 3700, 100] }
+        ? { ok: true, status: 200, text: async () => interpreter }
+        : { ok: true, status: 200, json: async () => ['integrity-token', 3700, 100] }
       const token = await mintPoToken({
         bgutilsUrls,
         videoId: 'vid1',
@@ -2549,8 +2549,8 @@ test('po-token: host bgutilsUrls, coded challenge errors, empty token', async ()
   globalThis.window = { OpenTubeXHost: { bgutilsUrls: urlsFor('host-token') } }
   try {
     globalThis.fetch = async url => url.includes('interpreter')
-      ? { text: async () => 'window.MockBgVm = {}' }
-      : { json: async () => ['integrity-token', 3700, 100] }
+      ? { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
+      : { ok: true, status: 200, json: async () => ['integrity-token', 3700, 100] }
     // No bgutilsUrls at all: the injected host URLs are used.
     assert.equal(await mintPoToken(base), 'host-token')
     discardAttestation()
@@ -2592,8 +2592,8 @@ test('po-token: host bgutilsUrls, coded challenge errors, empty token', async ()
     // Empty minted token: mint-failed, attestation dropped.
     globalThis.window.OpenTubeXHost.bgutilsUrls = urlsFor('')
     globalThis.fetch = async url => url.includes('interpreter')
-      ? { text: async () => 'window.MockBgVm = {}' }
-      : { json: async () => ['integrity-token', 3700, 100] }
+      ? { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
+      : { ok: true, status: 200, json: async () => ['integrity-token', 3700, 100] }
     await rejectsWithCode(mintPoToken(base), 'po-token/mint-failed')
     assert.equal(await mintFromAttestation('vid1'), null)
     assert.equal(poTokenValidForSecs(), 0)
@@ -2659,9 +2659,9 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
         } }) }
       }
       if (url.includes('interpreter')) {
-        return { text: async () => 'window.MockBgVm = {}' }
+        return { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
       }
-      return { json: async () => ['integrity-token', 50, 100] }
+      return { ok: true, status: 200, json: async () => ['integrity-token', 50, 100] }
     }
     assert.equal(await mintPoToken({
       ...base,
@@ -2702,6 +2702,29 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
     await rejectsWithCode(mintPoToken({
       ...base, initialAttestationData: withInterpreter(123)
     }), 'po-token/challenge-failed')
+    // The interpreter answer is evaluated, so only an https URL
+    // without credentials may name it, and a challenge without
+    // program/globalName fails before any fetch or eval.
+    for (const bad of ['http://example.invalid/interpreter.js',
+      'data:text/javascript,evil()',
+      'https://user:secret@example.invalid/interpreter.js']) {
+      await rejectsWithCode(mintPoToken({
+        ...base, initialAttestationData: withInterpreter(bad)
+      }), 'po-token/challenge-failed')
+    }
+    await rejectsWithCode(mintPoToken({
+      ...base,
+      initialAttestationData: { R: { bgChallenge: {
+        interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
+          'https://example.invalid/interpreter.js' }
+      } } }
+    }), 'po-token/challenge-failed')
+    // An interpreter error page is not evaluated as code.
+    globalThis.fetch = async () => ({
+      ok: false, status: 403, text: async () => 'window.MockBgVm = {}'
+    })
+    await rejectsWithCode(mintPoToken({ ...base, initialAttestationData: challenge }),
+      'po-token/challenge-failed')
     await rejectsWithCode(mintPoToken({
       ...base,
       bgutilsUrls: {
@@ -2721,13 +2744,13 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
     globalThis.fetch = async () => { throw new Error('connection refused') }
     await rejectsWithCode(mintPoToken({ ...base, initialAttestationData: challenge }),
       'po-token/challenge-failed')
-    globalThis.fetch = async () => ({ text: async () => '' })
+    globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => '' })
     await rejectsWithCode(mintPoToken({ ...base, initialAttestationData: challenge }),
       'po-token/challenge-failed')
     // Interpreter loads but GenerateIT returns no integrity token.
     globalThis.fetch = async url => url.includes('interpreter')
-      ? { text: async () => 'window.MockBgVm = {}' }
-      : { json: async () => [null, 3700, 100] }
+      ? { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
+      : { ok: true, status: 200, json: async () => [null, 3700, 100] }
     await rejectsWithCode(mintPoToken({ ...base, initialAttestationData: challenge }),
       'po-token/mint-failed')
     assert.equal(await mintFromAttestation('vid1'), null)
@@ -3043,8 +3066,8 @@ test('po-token remint: default mint, derived delay, throwing callbacks', async (
       const realFetch = globalThis.fetch
     globalThis.window = {}
     globalThis.fetch = async url => url.includes('interpreter')
-      ? { text: async () => 'window.MockBgVm = {}' }
-      : { json: async () => ['integrity-token', 3700, 100] }
+      ? { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
+      : { ok: true, status: 200, json: async () => ['integrity-token', 3700, 100] }
     try {
       assert.equal(await mintPoToken({
         bgutilsUrls: mockBgutilsUrls({
@@ -3207,6 +3230,11 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   const win = {
     innerWidth: 390, innerHeight: 844, devicePixelRatio: 3,
     isSecureContext: true,
+    location: {
+      origin: 'http://127.0.0.1:8765',
+      pathname: '/rust/crates/opentubex-web/dist/',
+      search: '?sig=must-not-ride', hash: '#/watch?v=must-not-ride'
+    },
     screen: { width: 390, height: 844, orientation: { type: 'portrait-primary' } },
     MediaSource: { isTypeSupported: mime => !mime.includes('av01') },
     OpenTubeXBridge
@@ -3288,6 +3316,30 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
     ['manual:real-sabr-video'])
   assert.ok(!live.surfaces.plainWebPhone.manualPending
     .includes('manual:real-sabr-video'))
+
+  // The report names the page that produced it (origin + path
+  // only), so dist-app evidence cannot be confused with a harness
+  // run and no query/hash value rides along.
+  assert.deepEqual(live.page, {
+    origin: 'http://127.0.0.1:8765',
+    path: '/rust/crates/opentubex-web/dist/'
+  })
+  assert.ok(!JSON.stringify(live).includes('must-not-ride'))
+
+  // A single snapshot (sampleMs 0) of a playing player is not
+  // observed playback: no live verdict without a measured advance.
+  const snapshot = await gate()
+  assert.equal(byId(snapshot)['player-live'].status, 'warn')
+  assert.equal(byId(snapshot)['player-live'].detail.classification,
+    'playing-snapshot-not-sampled')
+  assert.equal(snapshot.verdict, 'ready-for-manual-check')
+  assert.equal(snapshot.passed, false)
+
+  // Pinch zoomed out is not the layout a phone user gets either.
+  win.visualViewport = { width: 780, scale: 0.5 }
+  const zoomedOut = await gate()
+  assert.equal(byId(zoomedOut)['viewport'].status, 'warn')
+  delete win.visualViewport
 
   // Opt-in probe: summarized true-keys only.
   const probed = await gate({ probeSupport: true })
@@ -4088,4 +4140,129 @@ test('desktop session: dry-run plan and console snippet stay honest', () => {
   assert.match(snippet, /data-sabr-status/)
   assert.match(snippet, /passed: false/)
   assert.match(snippet, /__VIDEO_ID__/)
+  // Ambiguous invocations must fail, not silently pick a video or
+  // a log dir: the summary would name evidence for the wrong run.
+  for (const argv of [
+    ['--dry-run', 'aaaaaaaaaaa', 'bbbbbbbbbbb'],
+    ['--log-dir']
+  ]) {
+    const runBad = spawnSync('sh', [join(dir, 'desktop-session.sh'), ...argv], {
+      encoding: 'utf8'
+    })
+    assert.equal(runBad.status, 2, argv.join(' '))
+  }
+  // A reused log dir would mix profiles and evidence across runs.
+  const reused = mkdtempSync(join(tmpdir(), 'opentubex-session-'))
+  try {
+    writeFileSync(join(reused, 'summary.txt'), 'old run')
+    const runReused = spawnSync('sh', [
+      join(dir, 'desktop-session.sh'), '--log-dir', reused
+    ], { encoding: 'utf8' })
+    assert.equal(runReused.status, 2)
+    assert.match(runReused.stderr, /not empty/)
+  } finally {
+    rmSync(reused, { recursive: true, force: true })
+  }
+})
+
+// The console snippet is the 60 s evidence recorder, so run it
+// against a fake DOM/clock: a seek must not count as watched
+// time, minting alone must not read as an answered mint, and a
+// failure code must read as failed even when the minting code
+// was never polled.
+test('desktop session console: seek, mint verdict, cleanup', async () => {
+  const { createContext, runInContext } = await import('node:vm')
+  const dir = dirname(fileURLToPath(import.meta.url))
+  const snippet = readFileSync(join(dir, 'desktop-session-console.js'), 'utf8')
+    .replaceAll('__VIDEO_ID__', 'aaaaaaaaaaa')
+
+  const runScenario = steps => {
+    let now = 0
+    let tick = null
+    const statusEl = { dataset: { sabrStatus: '' }, textContent: '' }
+    const video = {
+      currentTime: 0, duration: 600, paused: false, playbackRate: 1
+    }
+    const emitted = []
+    const bridge = {
+      emitEvent: (type, detail) => emitted.push([type, detail])
+    }
+    const sandbox = {
+      console: { log: () => {} },
+      Date: { now: () => now },
+      setInterval: fn => { tick = fn; return 1 },
+      clearInterval: () => { tick = null },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      document: {
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        querySelector: sel =>
+          sel === 'video' ? video : statusEl
+      },
+      location: { hash: '' }
+    }
+    sandbox.window = sandbox
+    sandbox.OpenTubeXBridge = bridge
+    createContext(sandbox)
+    runInContext(snippet, sandbox)
+    for (const step of steps) {
+      now += 1000
+      if (step.codes != null) {
+        statusEl.dataset.sabrStatus = step.codes
+        statusEl.textContent = step.codes
+      }
+      if (step.time != null) video.currentTime = step.time
+      if (step.paused != null) video.paused = step.paused
+      if (step.emit) bridge.emitEvent(step.emit[0], step.emit[1])
+      tick?.()
+    }
+    return { report: sandbox.__desktopSession, bridge, emitted, sandbox }
+  }
+
+  // 3 s played, a +10 s seek, 2 s more, then wall-clock finish:
+  // played time excludes the seek and minting alone is no answer.
+  const seekSteps = [
+    { codes: 'minting', time: 0 },
+    { time: 1 }, { time: 2 }, { time: 3 },
+    { time: 13 }, { time: 14 }, { time: 15 }
+  ]
+  for (let i = 0; i < 240; i++) seekSteps.push({ paused: true })
+  const seekRun = runScenario(seekSteps)
+  assert.equal(seekRun.report.finished, true)
+  assert.equal(seekRun.report.seeksDetected, 1)
+  assert.ok(seekRun.report.playedSeconds <= 6,
+    `seek counted as played: ${seekRun.report.playedSeconds}`)
+  assert.equal(seekRun.report.mint,
+    'minting observed, no answer recorded')
+  assert.equal(seekRun.report.passed, false)
+
+  // Pending before minting is the trigger, not the answer;
+  // pending after minting is. A null detail must not throw.
+  const answered = runScenario([
+    { codes: 'attestation-pending', time: 0 },
+    { codes: 'attestation-pending,minting', time: 1,
+      emit: ['sabr:attestation-pending', null] },
+    { codes: 'attestation-pending', time: 2 },
+    ...Array.from({ length: 240 }, () => ({ paused: true }))
+  ])
+  assert.match(answered.report.mint, /^answered/)
+  assert.equal(answered.report.sabrEvents.length, 1)
+  assert.equal(answered.report.sabrEvents[0].streamProtectionStatus, null)
+
+  // Failure with no minting ever polled still reads as failed.
+  const failed = runScenario([
+    { codes: 'attestation-failed', time: 0 },
+    ...Array.from({ length: 240 }, () => ({ paused: true }))
+  ])
+  assert.equal(failed.report.mint, 'failed (status line)')
+  // Status line clearing is recorded, not dropped.
+  const cleared = runScenario([
+    { codes: 'active', time: 0 },
+    { codes: '', time: 1 },
+    ...Array.from({ length: 240 }, () => ({ paused: true }))
+  ])
+  assert.equal(
+    JSON.stringify(cleared.report.statusLine.map(s => s.codes)),
+    JSON.stringify([['active'], []]))
 })
