@@ -2639,6 +2639,62 @@ test('harness --json: unloadable library still emits structured JSON, exit 2', (
     { attempted: false, ok: null, windowStub: null })
 })
 
+test('harness --browser: dry-run lists it, mock run reports it unproven', () => {
+  const harness = join(dirname(fileURLToPath(import.meta.url)), 'youtubei-harness.mjs')
+  const dry = spawnSync(process.execPath, [harness, '--dry-run', '--browser'], {
+    encoding: 'utf8'
+  })
+  assert.equal(dry.status, 0, dry.stderr)
+  assert.equal(JSON.parse(dry.stdout).browser, true)
+  // Mock library whose adaptive formats carry no mimeType/ranges:
+  // the browser step must report attempted + playbackProven false,
+  // never a stubbed success, and must not launch Chromium for it.
+  const dir = mkdtempSync(join(tmpdir(), 'opentubex-harness-'))
+  try {
+    mkdirSync(join(dir, 'dist', 'src', 'platform'), { recursive: true })
+    writeFileSync(join(dir, 'package.json'), '{"version":"0.0.0-mock"}')
+    writeFileSync(join(dir, 'dist', 'src', 'platform', 'node.js'), `
+      export const Platform = { shim: {} }
+      export const Innertube = {
+        async create() {
+          return {
+            session: {
+              context: { client: { clientVersion: 'mock', visitorData: 'v' } },
+              player: { signature_timestamp: 1, decipher: async url => url }
+            },
+            async getBasicInfo(videoId) {
+              return {
+                playability_status: { status: 'OK' },
+                basic_info: { id: videoId, title: 'Mock', author: 'Mock' },
+                streaming_data: {
+                  formats: [],
+                  adaptive_formats: [{ itag: 140 }, { itag: 248 }],
+                  server_abr_streaming_url: 'https://example.invalid/sabr?sig=secret'
+                }
+              }
+            },
+            async search() { return { page: { contents: [] } } }
+          }
+        }
+      }
+    `)
+    const run = spawnSync(process.execPath, [harness, '--json', '--browser'], {
+      encoding: 'utf8',
+      env: { ...process.env, YOUTUBEI_PATH: dir, CHROME_PATH: join(dir, 'no-chrome') }
+    })
+    assert.equal(run.status, 0, run.stderr)
+    assert.ok(!run.stdout.includes('example.invalid'), 'streaming URLs are never printed')
+    const summary = JSON.parse(run.stdout)
+    assert.equal(summary.verdict.browser.attempted, true)
+    assert.equal(summary.verdict.browser.ok, false)
+    assert.equal(summary.verdict.browser.playbackProven, false)
+    assert.equal(summary.verdict.browser.mseStub, false)
+    assert.equal(summary.steps['browser-sabr'].playbackProven, false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 // Bridge-side re-mint timer: host-requested only, token goes solely to
 // onToken, failures are coded and never carry a token.
 test('po-token remint timer: repeats, replaces, cancels, coded failures', async () => {

@@ -127,13 +127,18 @@
 //! local backend, the instance's uploads-playlist feed on
 //! Invidious, never Yattee), and channels that fail on one
 //! backend retry once on the next backend in the plan, their
-//! rows merged over the first attempt's. Each RSS fetch is
+//! rows merged over the first attempt's. Each RSS refresh is
 //! conditional on the persisted feed cache (`rss:<feedUrl>` in
 //! [`crate::persist`]): stored `ETag`/`Last-Modified` go out as
 //! `If-None-Match`/`If-Modified-Since`, a 304 serves the cached
 //! rows, and a fresh body replaces the cached rows and
-//! validators. The trending carrier is
-//! the default (gaming) category; picking another tab fetches
+//! validators. In the Tauri shell the refresh is the shell's
+//! `rss_refresh_feed` command (outside the webview's CORS
+//! limits, validators in and out as invoke arguments/reply);
+//! on the plain web it is the conditional fetch itself. A shell
+//! failure is the channel's error, never a silent web retry.
+//! The trending carrier is the default (gaming) category;
+//! picking another tab fetches
 //! that category through the local API. Absent carriers keep the
 //! screens' empty states. Tray settings (`useTrayIcon`,
 //! `hideToTrayOnClose`, `hideToTrayOnMinimize`) also write
@@ -1428,12 +1433,13 @@ fn rss_cache_id(url: &str) -> String {
 /// validators as `If-None-Match`/`If-Modified-Since`, decided
 /// by [`feed_cache_revalidation`] with no freshness window
 /// (every Home/Subscriptions refresh revalidates, like the
-/// source). This is the renderer caller of the conditional
+/// source). This is the renderer side of the conditional
 /// refresh `refresh_rss_feed` in `opentubex-net`'s `rss.rs`
 /// models end to end; this crate does not depend on the net
 /// crate (its transport is synchronous, the renderer's fetch
-/// is not), so the shared rules live in [`crate::data`] and
-/// the fetch below supplies the request. Validators go out
+/// is not), so the shared rules live in [`crate::data`], the
+/// shell command supplies the request in Tauri, and the fetch
+/// below supplies it on the plain web. Validators go out
 /// only with cached rows to serve on a 304, and blank,
 /// overlong, or control-character values drop.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -1483,14 +1489,105 @@ fn rss_feed_outcome(
         fresh,
         now_ms(),
     )
-    .map_err(|error| match error {
+    .map_err(|error| feed_cache_error_text(error, status))?;
+    let doc = fresh_doc.unwrap_or_else(|| json!({ "videos": entry.items.clone() }));
+    Ok((doc, entry.to_persist_entry()))
+}
+
+/// A cache-fold failure as the channel's error text: the HTTP
+/// status the retry branches on, never an empty feed.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn feed_cache_error_text(error: FeedCacheError, status: i64) -> String {
+    match error {
         FeedCacheError::Http(status) => format!("HTTP {status}"),
         FeedCacheError::NotModifiedWithoutCache => "HTTP 304".to_owned(),
-        FeedCacheError::MissingItems | FeedCacheError::InvalidId => {
-            format!("HTTP {status}")
+        FeedCacheError::MissingItems | FeedCacheError::InvalidId => format!("HTTP {status}"),
+    }
+}
+
+/// `rss_refresh_feed` invoke arguments (camelCase keys, per
+/// Tauri's command macro) for one channel feed: the feed URL,
+/// the Invidious instance it must sit under (`null` for
+/// YouTube's feed), and the cached validators. Validators ride
+/// only with cached rows to serve on a 304 and drop when blank,
+/// overlong, or control-bearing, exactly as
+/// [`rss_conditional_headers`] decides for the web fetch; the
+/// feed type is `videos`, the one tab Home/Subscriptions read.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn rss_shell_args(
+    url: &str,
+    instance: Option<&str>,
+    channel_id: &str,
+    cached: Option<&FeedCache>,
+) -> Value {
+    let headers = rss_conditional_headers(cached);
+    let validator = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    json!({
+        "url": url,
+        "instance": instance,
+        "channelId": channel_id,
+        "feedType": "videos",
+        "etag": validator("If-None-Match"),
+        "lastModified": validator("If-Modified-Since"),
+    })
+}
+
+/// One `rss_refresh_feed` reply folded against the cache, the
+/// shell twin of [`rss_feed_outcome`]: `updated` replaces rows,
+/// seen IDs, and validators wholesale (a `null` validator pair
+/// clears the stored one, as a 2xx without validators does),
+/// `notModified` serves the cached rows and folds the reply's
+/// validators into the stored pair. Anything else, a missing
+/// video list, or a malformed validator is the channel's
+/// error, never an empty feed; the cache keeps its old entry.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn rss_shell_outcome(
+    reply: &Value,
+    url: &str,
+    cached: Option<&FeedCache>,
+) -> Result<(Value, crate::persist::FeedCacheEntry), String> {
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for (key, header) in [("etag", "etag"), ("lastModified", "last-modified")] {
+        match reply.get(key) {
+            Some(Value::String(value)) => headers.push((header.to_owned(), value.clone())),
+            Some(Value::Null) | None => {}
+            Some(_) => return Err("RSS shell reply had a malformed validator".to_owned()),
         }
-    })?;
-    let doc = fresh_doc.unwrap_or_else(|| json!({ "videos": entry.items.clone() }));
+    }
+    let (status, fresh) = match reply.get("status").and_then(Value::as_str) {
+        Some("updated") => {
+            let videos = reply
+                .get("videos")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "RSS shell reply had no videos".to_owned())?
+                .clone();
+            let seen = videos
+                .iter()
+                .filter_map(|video| video["videoId"].as_str().map(str::to_owned))
+                .collect();
+            (200, Some((videos, seen)))
+        }
+        Some("notModified") => match reply.get("videos") {
+            Some(Value::Null) | None => (304, None),
+            Some(_) => return Err("RSS shell reply was malformed".to_owned()),
+        },
+        _ => return Err("RSS shell reply had an unknown status".to_owned()),
+    };
+    let entry = feed_cache_after_response(
+        cached,
+        &rss_cache_id(url),
+        status,
+        &headers,
+        fresh,
+        now_ms(),
+    )
+    .map_err(|error| feed_cache_error_text(error, i64::from(status)))?;
+    let doc = json!({ "videos": entry.items.clone() });
     Ok((doc, entry.to_persist_entry()))
 }
 
@@ -4379,9 +4476,10 @@ fn attempt_route_fetch(
     match backend {
         Backend::Local => {
             // RSS needs no Innertube session: each channel's
-            // YouTube feed is a plain text GET (CORS-bound on
-            // the plain web, where the failure retries on the
-            // next backend like any channel failure).
+            // YouTube feed refreshes through the shell command
+            // in Tauri, or a plain text GET on the web
+            // (CORS-bound there, where the failure retries on
+            // the next backend like any channel failure).
             if use_rss && matches!(route, Route::Home | Route::Subscriptions) {
                 let items: Vec<(FeedChannel, (String, String))> =
                     subscription_channels(&snapshot, "videos")
@@ -4400,7 +4498,7 @@ fn attempt_route_fetch(
                 fetch_feed_answers(
                     items,
                     std::rc::Rc::new(move |(channel_id, url), done| {
-                        fetch_rss_feed(channel_id, url, done);
+                        fetch_rss_feed(channel_id, url, None, done);
                     }),
                     Box::new(move |answers| {
                         finish_feed(subscription_feed_document(answers, "videos", now_ms()));
@@ -4550,10 +4648,11 @@ fn attempt_route_fetch(
                         })
                         .collect();
                     let finish_feed = finish_feed.clone();
+                    let rss_instance = instance.clone();
                     fetch_feed_answers(
                         items,
                         std::rc::Rc::new(move |(channel_id, url), done| {
-                            fetch_rss_feed(channel_id, url, done);
+                            fetch_rss_feed(channel_id, url, Some(rss_instance.clone()), done);
                         }),
                         Box::new(move |answers| {
                             finish_feed(subscription_feed_document(answers, "videos", now_ms()));
@@ -5188,11 +5287,25 @@ fn fetch_text(url: String, done: Box<dyn FnOnce(Result<String, String>)>) {
 /// One channel's RSS feed, conditional on the persisted feed
 /// cache: stored validators go out as `If-None-Match`/
 /// `If-Modified-Since`, a 304 serves the cached rows, and a
-/// fresh body replaces the cached rows and validators (see
-/// [`rss_feed_outcome`]). A failure keeps the cache as it was,
-/// so the backend retry and the next refresh still see it.
+/// fresh body replaces the cached rows and validators. In the
+/// Tauri shell the shell's `rss_refresh_feed` command makes
+/// the conditional request outside the webview's CORS limits
+/// (`instance` is the Invidious instance an instance feed must
+/// sit under, `None` for YouTube's feed) and its reply folds
+/// through [`rss_shell_outcome`]; on the plain web the
+/// conditional fetch below does the same through
+/// [`rss_feed_outcome`]. A shell failure (its HTTP status,
+/// parse, or network line) is the channel's error as it
+/// stands, never a silent web retry that would mask it and
+/// hit CORS anyway. Any failure keeps the cache as it was, so
+/// the backend retry and the next refresh still see it.
 #[cfg(target_arch = "wasm32")]
-fn fetch_rss_feed(channel_id: String, url: String, done: Box<dyn FnOnce(Result<Value, String>)>) {
+fn fetch_rss_feed(
+    channel_id: String,
+    url: String,
+    instance: Option<String>,
+    done: Box<dyn FnOnce(Result<Value, String>)>,
+) {
     // The persisted feed cache is the validator store: the
     // entry for this feed URL, restored with unknown fetch
     // time (persist keeps no timestamp), so it revalidates.
@@ -5200,6 +5313,21 @@ fn fetch_rss_feed(channel_id: String, url: String, done: Box<dyn FnOnce(Result<V
         .into_iter()
         .find(|entry| entry.id == rss_cache_id(&url))
         .map(|entry| FeedCache::from_persist_entry(entry, 0));
+    if in_tauri_shell() {
+        let args = rss_shell_args(&url, instance.as_deref(), &channel_id, cached.as_ref());
+        invoke_shell(
+            "rss_refresh_feed",
+            args,
+            Box::new(move |result| {
+                done(result.and_then(|reply| {
+                    let (doc, entry) = rss_shell_outcome(&reply, &url, cached.as_ref())?;
+                    store_rss_feed_cache(entry);
+                    Ok(doc)
+                }));
+            }),
+        );
+        return;
+    }
     let headers = rss_conditional_headers(cached.as_ref());
     fetch_body_with_headers(
         url.clone(),
@@ -8041,6 +8169,134 @@ mod tests {
         let stored = cache.iter().find(|kept| kept.id == entry.id).unwrap();
         assert_eq!(stored.etag.as_deref(), Some("\"v2\""));
         assert_eq!(stored.items.len(), 1);
+    }
+
+    #[test]
+    fn rss_shell_refresh_args_and_outcome_match_the_command() {
+        let url = "https://inv.example/feed/playlist/UULFabc";
+        let cached = FeedCache::from_persist_entry(
+            crate::persist::FeedCacheEntry {
+                id: format!("rss:{url}"),
+                items: vec![json!({"videoId": "v1", "title": "Old"})],
+                seen: vec!["v1".to_owned()],
+                etag: Some("\"v1\"".to_owned()),
+                last_modified: Some("Wed, 23 Dec 2026 00:00:00 GMT".to_owned()),
+            },
+            0,
+        );
+
+        // Invoke arguments are camelCase, name the instance the
+        // feed must sit under, and carry the cached validators.
+        assert_eq!(
+            rss_shell_args(url, Some("https://inv.example"), "UCabc", Some(&cached)),
+            json!({
+                "url": url,
+                "instance": "https://inv.example",
+                "channelId": "UCabc",
+                "feedType": "videos",
+                "etag": "\"v1\"",
+                "lastModified": "Wed, 23 Dec 2026 00:00:00 GMT",
+            })
+        );
+        // No cache, and validators without cached rows (a quota
+        // trim), send no validators: a 304 would have nothing
+        // to serve, so the shell fetches in full.
+        let bare = rss_shell_args(
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UCabc",
+            None,
+            "UCabc",
+            None,
+        );
+        assert_eq!(bare["instance"], Value::Null);
+        assert_eq!(bare["etag"], Value::Null);
+        assert_eq!(bare["lastModified"], Value::Null);
+        let mut trimmed = cached.clone();
+        trimmed.items.clear();
+        let trimmed_args =
+            rss_shell_args(url, Some("https://inv.example"), "UCabc", Some(&trimmed));
+        assert_eq!(trimmed_args["etag"], Value::Null);
+        assert_eq!(trimmed_args["lastModified"], Value::Null);
+
+        // `updated` replaces rows, seen IDs, and validators.
+        let (doc, entry) = rss_shell_outcome(
+            &json!({
+                "status": "updated",
+                "videos": [{"videoId": "v2", "title": "New", "isRSS": true}],
+                "etag": "\"v2\"",
+                "lastModified": "Thu, 24 Dec 2026 00:00:00 GMT",
+            }),
+            url,
+            Some(&cached),
+        )
+        .expect("updated reply folds");
+        assert_eq!(doc["videos"][0]["videoId"], json!("v2"));
+        assert_eq!(entry.id, format!("rss:{url}"));
+        assert_eq!(entry.items, doc["videos"].as_array().unwrap().clone());
+        assert_eq!(entry.seen, ["v2"]);
+        assert_eq!(entry.etag.as_deref(), Some("\"v2\""));
+        assert_eq!(
+            entry.last_modified.as_deref(),
+            Some("Thu, 24 Dec 2026 00:00:00 GMT")
+        );
+
+        // An updated reply without validators clears the stored
+        // pair, like a 2xx that stops sending them.
+        let (_, cleared) = rss_shell_outcome(
+            &json!({
+                "status": "updated",
+                "videos": [{"videoId": "v3"}],
+                "etag": null,
+                "lastModified": null,
+            }),
+            url,
+            Some(&cached),
+        )
+        .expect("validator-free update folds");
+        assert_eq!(cleared.etag, None);
+        assert_eq!(cleared.last_modified, None);
+
+        // `notModified` serves the cached rows; a repeated
+        // validator replaces, an omitted one keeps the sent
+        // value, so the next refresh stays conditional.
+        let (doc, folded) = rss_shell_outcome(
+            &json!({
+                "status": "notModified",
+                "videos": null,
+                "etag": "\"v2\"",
+                "lastModified": null,
+            }),
+            url,
+            Some(&cached),
+        )
+        .expect("notModified serves the cache");
+        assert_eq!(doc["videos"][0]["videoId"], json!("v1"));
+        assert_eq!(folded.items, cached.items);
+        assert_eq!(folded.seen, ["v1"]);
+        assert_eq!(folded.etag.as_deref(), Some("\"v2\""));
+        assert_eq!(folded.last_modified, cached.last_modified);
+
+        // A 304 with nothing cached, an unknown status, a
+        // missing video list, and a malformed validator are
+        // the channel's error, never an empty feed.
+        assert_eq!(
+            rss_shell_outcome(
+                &json!({"status": "notModified", "videos": null, "etag": null, "lastModified": null}),
+                url,
+                None,
+            ),
+            Err("HTTP 304".to_owned())
+        );
+        for reply in [
+            json!({"status": "surprise", "videos": [], "etag": null, "lastModified": null}),
+            json!({"status": "updated", "videos": null, "etag": null, "lastModified": null}),
+            json!({"status": "updated", "videos": [], "etag": 7, "lastModified": null}),
+            json!({"status": "notModified", "videos": [], "etag": null, "lastModified": null}),
+        ] {
+            assert!(
+                rss_shell_outcome(&reply, url, Some(&cached)).is_err(),
+                "{reply}"
+            );
+        }
     }
 
     #[test]

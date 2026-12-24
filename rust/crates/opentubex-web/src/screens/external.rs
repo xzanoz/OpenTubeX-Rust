@@ -7,7 +7,8 @@
 //! `PlatformCategory` document shapes), `src/platforms/mediaccc.js`
 //! (the one platform carried end to end here: a conference document
 //! from `api.media.ccc.de` becomes a channel plus its talks, newest
-//! first, each talk linking to the external-media route), and the
+//! first, each talk linking to the external-media route and playing
+//! there through voctoweb's `/v/<slug>/oembed` iframe player), and the
 //! views `ExternalMedia`, `ExternalChannel`, `ExternalPlaylist`,
 //! `ExternalCategory`, `TwitchPage` under `src/renderer/views`.
 //!
@@ -409,6 +410,45 @@ fn mediaccc_talk_url(value: &str) -> String {
     } else {
         String::new()
     }
+}
+
+/// The embed player a media.ccc.de talk page names for itself:
+/// voctoweb serves its iframe player at `/v/<slug>/oembed` (the
+/// address its own embed code frames; verified live 24 Dec 2026,
+/// no framing denial header). A talk page, its trailing-slash
+/// form and the embed address itself all resolve to it; a
+/// conference page, another host, plain http, credentials, a port
+/// or a slug outside the characters voctoweb mints resolve to
+/// `None`, never a framed address the page merely mentioned.
+/// The route timestamp is not carried: voctoweb's embed start
+/// parameter is unverified, so playback starts at the beginning
+/// instead of guessing one.
+pub fn mediaccc_embed_url(url: &str) -> Option<String> {
+    if !url
+        .trim()
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        return None;
+    }
+    let page = site_page(url, false, |host| {
+        matches!(host, "media.ccc.de" | "www.media.ccc.de")
+    })?;
+    let segments: Vec<&str> = page
+        .pathname
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let slug = match segments.as_slice() {
+        ["v", slug] | ["v", slug, "oembed"] => *slug,
+        _ => return None,
+    };
+    let slug_ok = slug.len() <= 200
+        && !matches!(slug, "." | "..")
+        && slug
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'));
+    slug_ok.then(|| format!("https://media.ccc.de/v/{slug}/oembed"))
 }
 
 /// The acronym at the end of a conference's API URL.
@@ -2520,6 +2560,33 @@ pub enum ExternalPlayState {
     Error(String),
 }
 
+/// Why one item cannot play here, named plainly instead of a
+/// generic failure: a Bilibili live room has no embed this build
+/// can frame (its videos do), a media.ccc.de page that is not a
+/// talk has no player, and anything else names its platform.
+/// The original page stays linked under the error either way.
+pub fn external_unsupported_message(item: &ExternalItem) -> String {
+    let host = site_page(&item.url, false, |_| true).map(|page| page.host);
+    match host.as_deref() {
+        Some("live.bilibili.com") => "Bilibili live rooms cannot be played in this build yet; \
+             open the original page to watch."
+            .to_owned(),
+        Some("media.ccc.de" | "www.media.ccc.de") => {
+            "Only media.ccc.de talk pages can be played here; \
+             open the original page instead."
+                .to_owned()
+        }
+        _ if item.platform.is_empty() => "This media cannot be played in this build yet; \
+             open the original page instead."
+            .to_owned(),
+        _ => format!(
+            "This {} media cannot be played in this build yet; \
+             open the original page instead.",
+            platform_name(&item.platform)
+        ),
+    }
+}
+
 /// The `loadExternal` command for one item, built through the Rust
 /// player so its URL checks and state stay the single source: the
 /// page address first resolves the way the external player screen
@@ -2547,14 +2614,10 @@ fn external_player_load(
     if item.url.trim().is_empty() {
         return Err("external media has no URL to play".to_owned());
     }
-    let doc = match external_playback(
-        &item.platform,
-        &item.url,
-        "",
-        parent_host,
-        false,
-        start_seconds,
-    ) {
+    // The embed plan, not the raw derivation: the bridge load
+    // gets the same allowlist check and the same media.ccc.de
+    // embed the iframe UI renders.
+    let doc = match external_embed_plan(&item.platform, &item.url, parent_host, start_seconds) {
         ExternalPlayback::Embed { src } => json!({ "embedUrl": src }),
         ExternalPlayback::Native { src, .. } => {
             // The native source carries the start as a `#t=` media
@@ -2564,7 +2627,7 @@ fn external_player_load(
             json!({ "directUrl": src.strip_suffix(&fragment).unwrap_or(&src) })
         }
         ExternalPlayback::Unsupported => {
-            return Err("this media cannot be played in this build yet".to_owned());
+            return Err(external_unsupported_message(item));
         }
     };
     let video_id = if item.id.trim().is_empty() {
@@ -2728,6 +2791,7 @@ const EMBED_HOSTS: &[(&str, &[&str])] = &[
     ("rumble", &["rumble.com"]),
     ("dailymotion", &["www.dailymotion.com"]),
     ("bilibili", &["player.bilibili.com"]),
+    ("mediaccc", &["media.ccc.de"]),
 ];
 
 /// Whether an embed address may load in an iframe for this item:
@@ -2762,6 +2826,16 @@ pub fn external_embed_plan(
     parent_host: &str,
     start_seconds: f64,
 ) -> ExternalPlayback {
+    // media.ccc.de talks play through voctoweb's own embed
+    // player, which `extra` does not derive; the host decides,
+    // as there, and the allowlist check still applies.
+    if let Some(src) = mediaccc_embed_url(url) {
+        return if embed_src_allowed("mediaccc", url, &src) {
+            ExternalPlayback::Embed { src }
+        } else {
+            ExternalPlayback::Unsupported
+        };
+    }
     match external_playback(platform, url, "", parent_host, false, start_seconds) {
         ExternalPlayback::Embed { src } if !embed_src_allowed(platform, url, &src) => {
             ExternalPlayback::Unsupported
@@ -4051,10 +4125,28 @@ mod tests {
             external_embed_plan("", "https://example.com/movie.mp4", "", 0.0),
             ExternalPlayback::Native { audio: false, .. }
         ));
+        // A media.ccc.de talk plays through voctoweb's embed
+        // player; its conference page has no player to frame.
         assert_eq!(
             external_embed_plan("mediaccc", "https://media.ccc.de/v/talk-1", "", 0.0),
+            ExternalPlayback::Embed {
+                src: "https://media.ccc.de/v/talk-1/oembed".to_owned()
+            }
+        );
+        assert_eq!(
+            external_embed_plan("mediaccc", "https://media.ccc.de/c/38c3", "", 0.0),
             ExternalPlayback::Unsupported
         );
+        assert!(embed_src_allowed(
+            "mediaccc",
+            "https://media.ccc.de/v/talk-1",
+            "https://media.ccc.de/v/talk-1/oembed"
+        ));
+        assert!(!embed_src_allowed(
+            "mediaccc",
+            "https://media.ccc.de/v/talk-1",
+            "https://www.dailymotion.com/embed/video/x123abc"
+        ));
         // The iframe boundary itself: only the platform's own embed
         // hosts over https, PeerTube only on the item's instance.
         assert!(embed_src_allowed(
@@ -4092,6 +4184,68 @@ mod tests {
             "https://videos.example.org/w/12345678-1234-1234-1234-123456789abc",
             "https://other.example.org/videos/embed/12345678-1234-1234-1234-123456789abc"
         ));
+    }
+
+    #[test]
+    fn mediaccc_talk_embeds_end_to_end_and_the_rest_errors_honestly() {
+        let embed = Some("https://media.ccc.de/v/38c3-1-talk/oembed".to_owned());
+        for url in [
+            "https://media.ccc.de/v/38c3-1-talk",
+            "https://media.ccc.de/v/38c3-1-talk/",
+            "https://www.media.ccc.de/v/38c3-1-talk#video&t=60",
+            "https://media.ccc.de/v/38c3-1-talk/oembed",
+        ] {
+            assert_eq!(mediaccc_embed_url(url), embed, "{url}");
+        }
+        for url in [
+            "http://media.ccc.de/v/38c3-1-talk",
+            "https://media.ccc.de/c/38c3",
+            "https://media.ccc.de/v/",
+            "https://media.ccc.de/v/a/b",
+            "https://media.ccc.de/v/..",
+            "https://media.ccc.de/v/talk%2f..",
+            "https://user@media.ccc.de/v/talk-1",
+            "https://media.ccc.de:8443/v/talk-1",
+            "https://evil.example/v/talk-1",
+        ] {
+            assert_eq!(mediaccc_embed_url(url), None, "{url}");
+        }
+        // The bridge load carries the same embed the iframe
+        // renders, so a talk plays on both paths.
+        let talk = ExternalItem {
+            platform: "mediaccc".to_owned(),
+            id: "guid-1".to_owned(),
+            url: "https://media.ccc.de/v/38c3-1-talk".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            external_load_command(&talk, "", 0.0).unwrap(),
+            BridgeCommand::LoadExternal {
+                video_id: "guid-1".to_owned(),
+                url: "https://media.ccc.de/v/38c3-1-talk/oembed".to_owned(),
+                embed: true,
+                mime_type: None,
+                start_time: 0.0,
+                autoplay: true,
+            }
+        );
+        // What still cannot play says which platform and why,
+        // instead of one generic failure for everything.
+        let live = ExternalItem {
+            platform: "bilibili".to_owned(),
+            id: "live123_0".to_owned(),
+            url: "https://live.bilibili.com/123".to_owned(),
+            ..Default::default()
+        };
+        let error = external_load_command(&live, "", 0.0).unwrap_err();
+        assert!(error.starts_with("Bilibili live rooms"), "{error}");
+        let conference = ExternalItem {
+            url: "https://media.ccc.de/c/38c3".to_owned(),
+            ..talk
+        };
+        assert!(external_load_command(&conference, "", 0.0)
+            .unwrap_err()
+            .starts_with("Only media.ccc.de talk pages"));
     }
 
     #[test]

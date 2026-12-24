@@ -1342,9 +1342,13 @@ fn request_page(transport: &dyn Transport, url: &str) -> Result<Option<String>> 
     if !is_allowed_url(url) {
         return Err(Error::DisallowedHost);
     }
+    // Manual redirects: the wrapper below re-checks every hop
+    // against the Rumble allowlist, which only works if the
+    // transport hands the 3xx back instead of following it.
     let request = Request::get(url)
         .header("Accept", "text/html")
-        .timeout(REQUEST_TIMEOUT);
+        .timeout(REQUEST_TIMEOUT)
+        .manual_redirects();
     let headed = transport
         .send_with_headers(&request)
         .map_err(|error| match error {
@@ -1352,7 +1356,7 @@ fn request_page(transport: &dyn Transport, url: &str) -> Result<Option<String>> 
             http::Error::Http { status, .. } | http::Error::InvalidJson { status, .. } => {
                 Error::Http { status }
             }
-            http::Error::Network(_) => Error::Network,
+            http::Error::Network(_) | http::Error::TooLarge => Error::Network,
         })?;
     let declared_too_large = headed
         .header("content-length")

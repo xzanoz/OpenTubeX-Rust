@@ -19,7 +19,8 @@
 //! fingerprint is the source's JSON `[kind, size, mtimeMs]`, and
 //! document hashes are SHA-256 of the serialized document, base64, as
 //! the source computes them, so a database either app wrote opens in
-//! the other.
+//! the other. [`OpenedDatastore::remove_older_copies`] is the
+//! source's `removeOlderCopiesAsync` over the same files.
 //!
 //! Caller boundaries, where this port stops short of the source:
 //!
@@ -48,7 +49,8 @@
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::migrate::{LegacyChanges, LegacyFingerprint, MigrateError};
+use crate::legacy::legacy_lines_without;
+use crate::migrate::{key_of, LegacyChanges, LegacyFingerprint, MigrateError};
 use crate::{DocStore, StoreError};
 
 /// A one-time SQL update a datastore runs once, keyed in `meta` so it
@@ -336,6 +338,9 @@ pub enum DatastoresError {
     UnknownDatastore(String),
     /// The profile ID cannot name a separate profile's datastores.
     InvalidProfileId,
+    /// A backup beside the database could not be cleaned; the legacy
+    /// file was still cleaned, and the cleanup retries next start.
+    CleanBackups(String),
 }
 
 impl std::fmt::Display for DatastoresError {
@@ -346,6 +351,9 @@ impl std::fmt::Display for DatastoresError {
             DatastoresError::Io(error) => write!(f, "{error}"),
             DatastoresError::UnknownDatastore(name) => write!(f, "unknown datastore: {name}"),
             DatastoresError::InvalidProfileId => write!(f, "Invalid profile ID"),
+            DatastoresError::CleanBackups(error) => {
+                write!(f, "Unable to clean every backup: {error}")
+            }
         }
     }
 }
@@ -447,6 +455,220 @@ pub fn open_profile_datastores(
             })
         })
         .collect()
+}
+
+impl OpenedDatastore {
+    /// Removes documents from the copies kept for older versions and
+    /// recovery: the legacy datastore an older version opens, until
+    /// it is deleted, and the `<file>.backup-*` backups in
+    /// `backup_directory` made before applying its changes. The
+    /// source's `removeOlderCopiesAsync`, for secrets this database
+    /// now keeps encrypted: an older version then starts without
+    /// them, and this one does not apply their absence as a
+    /// deletion. `condition` is an SQL expression on a document's
+    /// serialized `data`, with `params` for its placeholders, so the
+    /// legacy datastore and the backups follow the same rule.
+    ///
+    /// Skipped while neither the rule nor the legacy data changed
+    /// since the last cleanup (`olderCopiesCleaned`). A backup that
+    /// cannot be cleaned does not stop the legacy cleanup; the error
+    /// is reported after it and the marker is left unset, so the
+    /// next start retries.
+    pub fn remove_older_copies(
+        &mut self,
+        backup_directory: &Path,
+        condition: &str,
+        params: &[&str],
+    ) -> Result<(), DatastoresError> {
+        let target = self.older_copies_key(condition, params);
+        if self.store.get_meta("olderCopiesCleaned")?.as_deref() == Some(target.as_str()) {
+            return Ok(());
+        }
+        let backup_failure = self
+            .clean_backups(backup_directory, condition, params)
+            .err();
+        if let Some(legacy) = self.legacy_path.clone() {
+            self.remove_legacy_copies(&legacy, condition, params)?;
+            // A retired legacy datastore that could not be deleted
+            // still holds them.
+            let retired = appended(&legacy, ".retired");
+            if retired.exists() {
+                std::fs::remove_file(retired)?;
+            }
+        }
+        if let Some(error) = backup_failure {
+            return Err(error);
+        }
+        let cleaned = self.older_copies_key(condition, params);
+        self.store.set_meta("olderCopiesCleaned", &cleaned)?;
+        Ok(())
+    }
+
+    /// What `olderCopiesCleaned` holds once a cleanup with this rule
+    /// covered the legacy data as it is now. A retired legacy
+    /// datastore that is left makes it differ, as it may still hold
+    /// what the cleanup removes.
+    fn older_copies_key(&self, condition: &str, params: &[&str]) -> String {
+        let fingerprint = self.legacy_path.as_deref().and_then(legacy_fingerprint);
+        let mut key = serde_json::json!([condition, params, fingerprint]);
+        if self
+            .legacy_path
+            .as_deref()
+            .is_some_and(|legacy| appended(legacy, ".retired").exists())
+        {
+            key.as_array_mut().unwrap().push("retired".into());
+        }
+        key.to_string()
+    }
+
+    /// The driver's `cleanBackups`: the delete statements run in
+    /// every backup, overwriting the deleted rows even if the
+    /// rebuild fails; one that cannot be changed does not stop the
+    /// others.
+    fn clean_backups(
+        &self,
+        backup_directory: &Path,
+        condition: &str,
+        params: &[&str],
+    ) -> Result<(), DatastoresError> {
+        let file_name = self
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let prefix = format!("{file_name}.backup-");
+        let names: Vec<String> = match std::fs::read_dir(backup_directory) {
+            Ok(entries) => entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(&prefix))
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let mut failure = None;
+        for name in names {
+            let cleaned = (|| -> Result<(), StoreError> {
+                let conn = rusqlite::Connection::open(backup_directory.join(&name))?;
+                conn.execute_batch("PRAGMA secure_delete = ON")?;
+                conn.execute(
+                    &format!(
+                        "DELETE FROM children WHERE parent IN (SELECT id FROM docs WHERE {condition})"
+                    ),
+                    rusqlite::params_from_iter(params.iter()),
+                )?;
+                conn.execute(
+                    &format!("DELETE FROM docs WHERE {condition}"),
+                    rusqlite::params_from_iter(params.iter()),
+                )?;
+                let freelist: i64 =
+                    conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+                if freelist > 0 {
+                    conn.execute_batch("VACUUM")?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = cleaned {
+                failure.get_or_insert(error.to_string());
+            }
+        }
+        match failure {
+            Some(error) => Err(DatastoresError::CleanBackups(error)),
+            None => Ok(()),
+        }
+    }
+
+    /// The source's `_removeLegacyCopies`: every version of a
+    /// matching document leaves the legacy datafile, replaced
+    /// versions included, since they can still hold a secret.
+    fn remove_legacy_copies(
+        &mut self,
+        legacy: &Path,
+        condition: &str,
+        params: &[&str],
+    ) -> Result<(), DatastoresError> {
+        let Some(source) = legacy_source(legacy) else {
+            return Ok(());
+        };
+        let text = String::from_utf8_lossy(&std::fs::read(&source)?).into_owned();
+        // Every record line, as the source's `records`: superseded
+        // and deleted versions count, not only the live documents.
+        let records: Vec<serde_json::Value> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|record| {
+                record
+                    .as_object()
+                    .is_some_and(|doc| doc.contains_key("_id"))
+            })
+            .collect();
+        let mut ids: Vec<serde_json::Value> = Vec::new();
+        {
+            let mut stmt = self
+                .store
+                .conn
+                .prepare(&format!(
+                    "SELECT json_extract(data, '$._id') FROM (SELECT value AS data FROM json_each(?)) WHERE {condition}"
+                ))
+                .map_err(StoreError::from)?;
+            let bound: Vec<String> = std::iter::once(serde_json::to_string(&records).unwrap())
+                .chain(params.iter().map(|param| (*param).to_owned()))
+                .collect();
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(bound.iter()), |row| {
+                    row.get::<_, rusqlite::types::Value>(0)
+                })
+                .map_err(StoreError::from)?;
+            for row in rows {
+                let id = match row.map_err(StoreError::from)? {
+                    rusqlite::types::Value::Text(text) => serde_json::Value::String(text),
+                    rusqlite::types::Value::Integer(number) => number.into(),
+                    rusqlite::types::Value::Real(number) => serde_json::Number::from_f64(number)
+                        .map_or(serde_json::Value::Null, Into::into),
+                    _ => serde_json::Value::Null,
+                };
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let fingerprint = legacy_fingerprint(legacy);
+        let applied =
+            fingerprint.as_deref() == self.store.get_meta("legacyFingerprint")?.as_deref();
+        // First, so an interrupted rewrite cannot look like an older
+        // version deleted them.
+        for id in &ids {
+            self.store.remove_legacy_base(&key_of(id)?)?;
+        }
+        let string_ids: Vec<String> = ids
+            .iter()
+            .filter_map(|id| id.as_str().map(str::to_owned))
+            .collect();
+        let Some(lines) = legacy_lines_without(Some(&text), &string_ids) else {
+            return Ok(());
+        };
+        // NeDB's crash-safe rewrite: the temporary file, then a
+        // rename over the datafile.
+        let temporary = appended(legacy, "~");
+        let mut rewritten = lines.join("\n");
+        if !rewritten.is_empty() {
+            rewritten.push('\n');
+        }
+        std::fs::write(&temporary, rewritten)?;
+        std::fs::rename(&temporary, legacy)?;
+        // Changes an older version made before still get applied on
+        // the next start.
+        if applied {
+            match legacy_fingerprint(legacy) {
+                Some(value) => self.store.set_meta("legacyFingerprint", &value)?,
+                None => self.store.remove_meta("legacyFingerprint")?,
+            }
+        }
+        Ok(())
+    }
 }
 
 fn now_ms() -> i64 {
@@ -1214,6 +1436,95 @@ mod tests {
         for expected in ["docs_child_videoId", "docs_child_playlistItemId"] {
             assert!(indexes.iter().any(|name| name == expected), "{indexes:?}");
         }
+        drop(opened);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secrets_removed_from_older_copies_are_not_applied_as_deletions() {
+        // The JS test of the same name in sqlite-datastore.test.mjs.
+        const BY_IDS: &str = "json_extract(data, '$._id') IN (SELECT value FROM json_each(?))";
+        let secrets = [r#"["proxyPassword","syncServerToken"]"#];
+        let dir = temp_dir("older-copies");
+        let legacy = dir.join("settings.db");
+        std::fs::write(
+            &legacy,
+            "{\"_id\":\"proxyPassword\",\"value\":\"first-secret\"}\n\
+             {\"_id\":\"theme\",\"value\":\"dark\"}\n\
+             {\"_id\":\"proxyPassword\",\"value\":\"second-secret\"}\n\
+             {\"_id\":\"syncServerToken\",\"value\":\"deleted-secret\"}\n\
+             {\"$$deleted\":true,\"_id\":\"syncServerToken\"}\n",
+        )
+        .unwrap();
+
+        // The session that imports the legacy file keeps it for
+        // older versions; the cleanup strips every secret version.
+        let mut opened = open_datastore(&dir, "settings").unwrap();
+        opened.remove_older_copies(&dir, BY_IDS, &secrets).unwrap();
+        let text = std::fs::read_to_string(&legacy).unwrap();
+        assert!(!text.contains("secret"), "{text}");
+        assert_eq!(text, "{\"_id\":\"theme\",\"value\":\"dark\"}\n");
+        // The database itself keeps the imported secret document.
+        assert_eq!(
+            doc_json(&opened.store, "proxyPassword")["value"],
+            "second-secret"
+        );
+        drop(opened);
+
+        // An older version edits the theme; applying that must not
+        // delete the secret document the cleanup took out.
+        std::fs::write(&legacy, "{\"_id\":\"theme\",\"value\":\"older\"}\n").unwrap();
+        let mut opened = open_datastore(&dir, "settings").unwrap();
+        assert_eq!(doc_json(&opened.store, "theme")["value"], "older");
+        assert_eq!(
+            doc_json(&opened.store, "proxyPassword")["value"],
+            "second-secret"
+        );
+        assert!(!legacy.exists(), "applied legacy file is removed");
+        // The pre-apply backup holds the secret; a corrupt backup
+        // beside it fails the cleanup without stopping the real one.
+        let backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("settings.sqlite.backup-")
+            })
+            .unwrap();
+        assert!(String::from_utf8_lossy(&std::fs::read(&backup).unwrap()).contains("secret"));
+        let corrupt = dir.join("settings.sqlite.backup-0");
+        std::fs::write(&corrupt, "not a database").unwrap();
+        assert!(matches!(
+            opened.remove_older_copies(&dir, BY_IDS, &secrets),
+            Err(DatastoresError::CleanBackups(_))
+        ));
+        assert!(
+            !String::from_utf8_lossy(&std::fs::read(&backup).unwrap()).contains("secret"),
+            "the cleanable backup was cleaned despite the corrupt one"
+        );
+        // The marker still holds the first cleanup's key, which no
+        // longer matches, so the next cleanup retries.
+        let marker = opened.store.get_meta("olderCopiesCleaned").unwrap();
+        assert!(marker.is_some());
+        assert_ne!(
+            marker.as_deref(),
+            Some(opened.older_copies_key(BY_IDS, &secrets).as_str())
+        );
+
+        // Once every copy is clean the marker is set, and a later
+        // cleanup with the same rule skips the work entirely.
+        std::fs::remove_file(&corrupt).unwrap();
+        opened.remove_older_copies(&dir, BY_IDS, &secrets).unwrap();
+        assert!(opened
+            .store
+            .get_meta("olderCopiesCleaned")
+            .unwrap()
+            .is_some());
+        std::fs::write(&corrupt, "not a database").unwrap();
+        opened.remove_older_copies(&dir, BY_IDS, &secrets).unwrap();
         drop(opened);
 
         let _ = std::fs::remove_dir_all(&dir);

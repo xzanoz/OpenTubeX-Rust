@@ -719,7 +719,9 @@ inferred. The earlier stub failure proves only that a stub window
 fingerprint is refused an integrity token.
 
 For a Rust consumer, `node rust/bridge/youtubei-harness.mjs --json`
-(add `--po` for the mint attempt, `--sabr` for the segment fetch)
+(add `--po` for the mint attempt, `--sabr` for the segment fetch,
+`--shaka` for the jsdom Shaka load, `--browser` for the headless
+Chromium decode run; `CHROME_PATH` or the Playwright cache)
 prints the same summary as one line
 and nothing else: `schemaVersion: 1`, `kind:
 "opentubex-youtubei-harness"`, `anonymous: true`, the raw `steps`,
@@ -804,22 +806,45 @@ SABR playback, as far as this VM has actually proven it:
   media, video av01 init+3 media) from 2 UMP requests, the server
   sending segments ahead into the scheme plugin cache. jsdom has no
   MediaSource, so a labeled stub (`mseStub: true` in the verdict)
-  received the appendBuffer calls; it decodes nothing.
-- Not proven: Shaka decoding/playing the result (`currentTime`
-  stayed 0 in jsdom, `playbackProven: false`), any of it in a browser or
-  Tauri webview, a fully attested session (`STREAM_PROTECTION_STATUS`
-  stayed 2, attestation pending, in both segment runs, so media
-  withholding after about a minute and token refresh over a long
-  session are still open), and sustained segment-by-segment
-  playback past the first response. The shell wiring exists on paper
+  received the appendBuffer calls; it decodes nothing. Further,
+  2026-12-24: the harness `--browser` step ran the same bridge
+  `createPlayer` + `loadSabr` in real headless Chromium
+  (Chrome/159.0.8154.6 from the Playwright cache, real MediaSource,
+  `mseStub: false`; page served on 127.0.0.1 by the harness, its
+  `sabrUmpRequest` hook POSTing back to the harness process, which
+  made the real UMP POSTs, so the SABR URL and any token never
+  reached the page). Anonymous, no PO token, public video
+  `jNQXAC9IVRw`: load resolved (16 variants, seek range
+  0-18.933 s), 2 UMP requests, and the real video element played:
+  `currentTime` 0 to 2.398 s when sampling stopped, 40 decoded
+  frames (`getVideoPlaybackQuality`), 320x240 av01 + mp4a.40.2,
+  `readyState` 4, buffered 0-19.033 s, `playbackProven: true` in
+  `verdict.browser`. That is Shaka appending and Chromium decoding
+  real SABR segments through the bridge. The same day a long-video
+  run (634 s) exposed a harness bug, since fixed: the host hook
+  picked the wanted format by itag only, so a DRC audio variant
+  (itag 251 with xtags) was answered with the original 251 and the
+  bridge's exact-formatId match never saw its init segment; the
+  hook now matches itag + lastModified + xtags exactly, as
+  `sabr.rs` already does. Retesting that run the same day was
+  blocked by YouTube answering `LOGIN_REQUIRED` to the anonymous
+  session after the repeated runs, so the fix is not yet
+  live-verified on a long video.
+- Not proven: any of it in a Tauri webview or packaged shell, a
+  fully attested session (`STREAM_PROTECTION_STATUS` stayed 2,
+  attestation pending, in the segment, jsdom, and browser runs, so
+  media withholding after about a minute and token refresh over a
+  long session are still open), and sustained segment-by-segment
+  playback past the first response on a long video (the proven
+  browser run buffered a 19 s video from 2 UMP answers). The shell wiring exists on paper
   (`sabrUmpRequest` injection plus `sabr_ump_request`, the isolated
   minting window with its pinned bgutils-js injection), but no real
   mint or SABR/UMP playback has been observed in a packaged desktop
   build, and whether the bgutils-js dynamic imports and BotGuard
   fetches pass CORS from the minting window's data-page origin is
   unproven until run there. On the plain web there is no UMP hook
-  and no source supplies `bgutilsUrls` yet (the vendored build ships
-  in `dist/bgutils/` but nothing points the mint at it), so SABR
+  although the renderer fills `bgutilsUrls` from the vendored
+  `dist/bgutils/` build, so SABR
   segment requests reject `player/sabr-unsupported` and no mint
   request is built until a host supplies both. The phone gate above is likewise unrun: no
   real-phone or phone-viewport browser run, and none of its six

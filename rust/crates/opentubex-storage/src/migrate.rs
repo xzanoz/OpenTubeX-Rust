@@ -163,7 +163,7 @@ pub enum LegacyChanges {
 /// The source's `keyOf`: strings and numbers keep their native SQLite
 /// value; every other `_id` uses a prefixed serialization, so it is
 /// still a text key here.
-fn key_of(id: &Value) -> MigrateResult<DocId> {
+pub(crate) fn key_of(id: &Value) -> MigrateResult<DocId> {
     match id {
         Value::String(text) => Ok(DocId::Text(text.clone())),
         Value::Number(number) => Ok(DocId::Number(number.as_f64().unwrap_or_default())),

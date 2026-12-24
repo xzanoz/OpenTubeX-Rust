@@ -92,11 +92,19 @@
 //! interpreter, GenerateIT) with CORS headers for the
 //! app-local origin is a runtime question CI cannot answer.
 //! So a mint that fails at the import or challenge stage
-//! (`po-token/library-missing`, `po-token/challenge-failed`)
-//! is retried exactly once on the old data page, whose `null`
-//! origin is the other spelling a CORS answer might accept,
-//! and a double failure says both origins were refused
-//! instead of reporting one opaque error. In dev the
+//! (`po-token/library-missing`, `po-token/challenge-failed`),
+//! on a network-shaped failure later in the run (a CORS
+//! refusal at the GenerateIT fetch surfaces as
+//! `po-token/mint-failed` with a fetch-shaped cause), or by
+//! hanging past the host timeout is retried exactly once on
+//! the old data page, whose `null` origin is the other
+//! spelling a CORS answer might accept, and a double failure
+//! says both origins were refused instead of reporting one
+//! opaque error. Each attempt also leaves one sanitized
+//! diagnostic line on stderr (origin, elapsed, coded cause;
+//! never the token, a URL, or the proxy), so a packaged run
+//! records which stage refused, and a success line records
+//! that a live mint happened and from which origin. In dev the
 //! app-local page is skipped: `on_web_resource_request` does
 //! not run for the dev server, so `WebviewUrl::App` would load
 //! the real app into the mint window; dev mints on the data
@@ -494,24 +502,94 @@ fn mint_page_attempts(dev: bool) -> &'static [MintPage] {
     }
 }
 
-/// Whether a failed mint is worth the one fallback attempt on
-/// the other origin: it died loading bgutils or fetching the
-/// BotGuard challenge, the two stages CORS can refuse before
-/// any attestation exists. Later failures (a rejected token,
-/// a timeout) would fail the same way on either origin and
-/// are not retried, so the fallback never doubles a BotGuard
-/// run that already got past the network gates.
+/// Whether a bridge error message reads like the webview
+/// refusing or failing a network request, the shape a CORS
+/// refusal takes in each engine (Chromium `Failed to fetch`,
+/// WebKit `Load failed`, Gecko `NetworkError ...`), a dynamic
+/// import the engine would not load, or a bridge request that
+/// timed out (a hung CORS preflight reads the same). The
+/// bridge appends the cause's message, so this is the only
+/// signal distinguishing a network refusal at the GenerateIT
+/// stage, which the bridge codes `po-token/mint-failed`, from
+/// a deterministic mint failure under the same code.
 #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
-fn cors_fallback_worthwhile(message: &str) -> bool {
+fn network_shaped(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "failed to fetch",
+        "load failed",
+        "networkerror",
+        "dynamically imported module",
+        "importing a module script failed",
+        "timed out",
+    ]
+    .iter()
+    .any(|shape| message.contains(shape))
+}
+
+/// Whether a failed mint is worth the one fallback attempt on
+/// the other origin: it died loading bgutils, fetching the
+/// BotGuard challenge, or on a network-shaped failure later
+/// in the run (the GenerateIT fetch is a different host from
+/// att/get, so its CORS answer can differ by origin spelling
+/// even after the challenge stage passed), or the whole run
+/// hung past the host timeout (an import that never resolves
+/// on one origin). Deterministic failures (no integrity
+/// token, a rejected mint) would fail the same way on either
+/// origin and are not retried, so the fallback never doubles
+/// a BotGuard run the network already answered.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn origin_fallback_worthwhile(message: &str) -> bool {
     message.starts_with("po-token/library-missing:")
         || message.starts_with("po-token/challenge-failed:")
+        || (message.starts_with("po-token/mint-failed:") && network_shaped(message))
+        || message.starts_with("PO token generation timed out")
+}
+
+/// Longest bridge error kept for the caller and the log; the
+/// coded prefix and cause shape survive well inside this.
+const MAX_ERROR_CHARS: usize = 300;
+
+/// A bridge error made safe to return and to log: the bridge
+/// appends the cause's message, and a dynamic-import or fetch
+/// failure there can carry the module or interpreter URL
+/// (which can ride session parameters), so URL-shaped words
+/// are dropped, whitespace and control characters collapse to
+/// single spaces (no forged log lines), and the result is
+/// capped. The token is never in an error to begin with; this
+/// keeps it that way for everything else.
+fn sanitize_mint_error(message: &str) -> String {
+    let mut sanitized = String::new();
+    for word in message.split_whitespace() {
+        if !sanitized.is_empty() {
+            sanitized.push(' ');
+        }
+        sanitized.push_str(if word.contains("://") { "<url>" } else { word });
+    }
+    if sanitized.chars().count() > MAX_ERROR_CHARS {
+        sanitized = sanitized.chars().take(MAX_ERROR_CHARS).collect();
+        sanitized.push_str("...");
+    }
+    sanitized
+}
+
+/// Whether a result-slot `code` is a bridge code worth
+/// forwarding; anything else the webview put there (a URL, a
+/// forged log line) is dropped rather than echoed.
+fn valid_bridge_code(code: &str) -> bool {
+    code.strip_prefix("po-token/").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'-' || b.is_ascii_digit())
+    })
 }
 
 /// The error when both origins were refused: names both
 /// failures and the likely cause, so the caller can tell a
-/// CORS wall from a broken mint. Neither message can carry a
-/// URL or token (the bridge codes them, this module never
-/// echoes either), so both ride along verbatim.
+/// CORS wall from a broken mint. Both messages passed
+/// `sanitize_mint_error` on their way out of the result slot,
+/// so neither can carry a URL or token and both ride along.
 #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 fn both_origins_refused(first: &str, second: &str) -> String {
     format!(
@@ -940,14 +1018,24 @@ fn parse_mint_result(raw: &str, expected_id: u64) -> MintPoll {
                 .unwrap_or(0.0),
         },
         Some("error") => {
-            let code = value.get("code").and_then(Value::as_str);
-            let message = value
-                .get("message")
+            let code = value
+                .get("code")
                 .and_then(Value::as_str)
-                .unwrap_or("PO token minting failed");
+                .filter(|code| valid_bridge_code(code));
+            let message = sanitize_mint_error(
+                value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("PO token minting failed"),
+            );
+            let message = if message.is_empty() {
+                "PO token minting failed".to_string()
+            } else {
+                message
+            };
             MintPoll::Failed(match code {
                 Some(code) => format!("{code}: {message}"),
-                None => message.to_string(),
+                None => message,
             })
         }
         _ => MintPoll::Pending,
@@ -1129,9 +1217,10 @@ impl Host {
             self.last_args = None;
             return;
         }
-        // The error is dropped with the token: nothing from a
-        // background run is printed, and the next generate
-        // reports its own failure to its caller.
+        // The error is dropped with the token: `attest` has
+        // already logged its sanitized diagnostic line, and
+        // the next generate reports its own failure to its
+        // caller.
         // `attest` discards first, which cancels the timer and
         // drops the kept arguments; restore them only while a
         // timer (first firing or backoff retry) is armed again.
@@ -1260,11 +1349,32 @@ impl Host {
         let attempts = mint_page_attempts(tauri::is_dev());
         let mut first_failure: Option<String> = None;
         for page in attempts {
+            let started = std::time::Instant::now();
             match self.attest_on_page(args, *page) {
-                Ok(token) => return Ok(token),
+                Ok(token) => {
+                    // The one record a packaged run leaves that
+                    // a live mint happened, and from which
+                    // origin; the token itself is never logged.
+                    eprintln!(
+                        "OpenTubeX: PO token mint succeeded from {} in {}ms",
+                        page.origin(),
+                        started.elapsed().as_millis()
+                    );
+                    return Ok(token);
+                }
                 Err(message) => {
+                    // Sanitized, so the stage and cause shape
+                    // are on record (timer re-mints included)
+                    // without a URL, proxy, or token riding
+                    // along.
+                    eprintln!(
+                        "OpenTubeX: PO token mint failed from {} in {}ms: {}",
+                        page.origin(),
+                        started.elapsed().as_millis(),
+                        sanitize_mint_error(&message)
+                    );
                     let fallback_left = first_failure.is_none() && attempts.len() > 1;
-                    if fallback_left && cors_fallback_worthwhile(&message) {
+                    if fallback_left && origin_fallback_worthwhile(&message) {
                         first_failure = Some(message);
                         continue;
                     }
@@ -1854,22 +1964,41 @@ mod tests {
             &[MintPage::AppLocal, MintPage::Data]
         );
         assert_eq!(mint_page_attempts(true), &[MintPage::Data]);
-        // Only the stages CORS can refuse before an attestation
-        // exists earn the fallback; a later failure is not
-        // retried into a second BotGuard run.
-        assert!(cors_fallback_worthwhile(
+        // The stages CORS can refuse earn the fallback: the
+        // bgutils import, the challenge fetch, and a
+        // network-shaped failure later in the run, which is
+        // how a CORS refusal at the GenerateIT fetch surfaces
+        // (each engine's fetch-refusal wording, and a bridge
+        // request timeout). A hung run earns it too.
+        assert!(origin_fallback_worthwhile(
             "po-token/library-missing: Could not load bgutils-js"
         ));
-        assert!(cors_fallback_worthwhile(
+        assert!(origin_fallback_worthwhile(
             "po-token/challenge-failed: Failed to get BotGuard challenge"
         ));
-        assert!(!cors_fallback_worthwhile(
-            "po-token/mint-failed: Could not get integrity token"
-        ));
-        assert!(!cors_fallback_worthwhile(
+        for network in [
+            "po-token/mint-failed: PO-token minting failed: Failed to fetch",
+            "po-token/mint-failed: PO-token minting failed: Load failed",
+            "po-token/mint-failed: PO-token minting failed: NetworkError when attempting to fetch resource.",
+            "po-token/mint-failed: PO-token minting failed: BotGuard request to jnn-pa.googleapis.com timed out",
+        ] {
+            assert!(origin_fallback_worthwhile(network), "{network}");
+        }
+        assert!(origin_fallback_worthwhile(
             "PO token generation timed out after 30000ms"
         ));
-        assert!(!cors_fallback_worthwhile("PO token queue is full"));
+        // Deterministic failures the network already answered
+        // are not retried into a second BotGuard run.
+        assert!(!origin_fallback_worthwhile(
+            "po-token/mint-failed: Could not get integrity token"
+        ));
+        assert!(!origin_fallback_worthwhile(
+            "po-token/mint-failed: PO-token minting returned no token"
+        ));
+        assert!(!origin_fallback_worthwhile("PO token queue is full"));
+        assert!(!origin_fallback_worthwhile(
+            "po-token/invalid-argument: context must be an object"
+        ));
         // A double refusal names both origins and keeps both
         // coded causes, without inventing a URL or token.
         let refused = both_origins_refused(
@@ -2314,6 +2443,37 @@ mod tests {
                 1
             ),
             MintPoll::Failed("po-token/mint-failed: boom".to_string())
+        );
+        // A cause message carrying a module or interpreter URL
+        // (dynamic-import failures name the URL) is sanitized
+        // before it reaches the caller or a log, control
+        // characters cannot forge a second log line, an
+        // overlong message is capped, and a code that is not a
+        // bridge code is dropped, not echoed.
+        assert_eq!(
+            parse_mint_result(
+                "{\"status\":\"error\",\"id\":1,\"code\":\"po-token/library-missing\",\"message\":\"Could not load bgutils-js: Failed to fetch dynamically imported module: tauri://localhost/bgutils/botguard.js\"}",
+                1
+            ),
+            MintPoll::Failed(
+                "po-token/library-missing: Could not load bgutils-js: Failed to fetch \
+                 dynamically imported module: <url>"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            sanitize_mint_error("failed\nOpenTubeX: forged https://example.invalid/x?k=secret"),
+            "failed OpenTubeX: forged <url>"
+        );
+        let capped = sanitize_mint_error(&"x ".repeat(400));
+        assert!(capped.chars().count() <= MAX_ERROR_CHARS + 3, "{capped}");
+        assert!(capped.ends_with("..."), "{capped}");
+        assert_eq!(
+            parse_mint_result(
+                "{\"status\":\"error\",\"id\":1,\"code\":\"https://example.invalid/\",\"message\":\"boom\"}",
+                1
+            ),
+            MintPoll::Failed("boom".to_string())
         );
         // Garbage never settles, a bogus lifetime reads as zero,
         // and a huge one is capped instead of attesting forever.

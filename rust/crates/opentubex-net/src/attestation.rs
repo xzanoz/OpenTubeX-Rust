@@ -46,10 +46,12 @@
 //! `getWatchHTMLWatchPage` uses when the watch page is blocked, and
 //! minting/refreshing the token, stay with the caller: a blocked
 //! watch page is [`Error::Blocked`] so the caller can decide.
-//! Response caps are checked on the body the transport returns;
-//! `crate::http::UreqTransport` still reads a body unbounded and
-//! follows redirects, so a transport-level cap and manual redirects
-//! are the coordinator's follow-up in `http.rs`.
+//! Both requests are manual-redirect and body-capped at the
+//! transport (`Request::manual_redirects` / `max_body_bytes`): a
+//! followed watch-page redirect would hide the block flow above,
+//! a followed `/att/get` 307/308 would re-send the `eacrToken`
+//! body to an unchecked `Location`, and the caps bind while the
+//! body is read, not after it is fully in memory.
 
 use std::fmt;
 use std::time::Duration;
@@ -138,9 +140,10 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-fn transport_error(error: HttpError) -> Error {
+fn transport_error(error: HttpError, what: &'static str) -> Error {
     match error {
         HttpError::Timeout => Error::Timeout,
+        HttpError::TooLarge => Error::TooLarge { what },
         // Every other transport message can embed a URL or a body.
         _ => Error::Network,
     }
@@ -229,8 +232,12 @@ pub fn fetch_watch_attestation(
     );
     let request = Request::get(url)
         .header("Accept-Language", language)
-        .timeout(timeout.unwrap_or(DEFAULT_TIMEOUT));
-    let response = transport.send(&request).map_err(transport_error)?;
+        .timeout(timeout.unwrap_or(DEFAULT_TIMEOUT))
+        .manual_redirects()
+        .max_body_bytes(MAX_WATCH_PAGE_BYTES);
+    let response = transport
+        .send(&request)
+        .map_err(|error| transport_error(error, "watch page"))?;
     if (300..400).contains(&response.status) || response.status == 429 {
         return Err(Error::Blocked {
             status: response.status,
@@ -338,11 +345,15 @@ pub fn resolve_attestation(
         .header("Content-Type", "application/json")
         .header("X-Youtube-Client-Version", &client_version)
         .header("X-Youtube-Client-Name", "1")
-        .timeout(timeout.unwrap_or(DEFAULT_TIMEOUT));
+        .timeout(timeout.unwrap_or(DEFAULT_TIMEOUT))
+        .manual_redirects()
+        .max_body_bytes(MAX_ATT_GET_BYTES);
     if let Some(visitor_data) = &visitor_data {
         request = request.header("X-Goog-Visitor-Id", visitor_data);
     }
-    let response = transport.send(&request).map_err(transport_error)?;
+    let response = transport
+        .send(&request)
+        .map_err(|error| transport_error(error, "att/get answer"))?;
     if !response.ok() {
         return Err(Error::Http {
             status: response.status,
@@ -786,6 +797,10 @@ mod tests {
         assert_eq!(header(&seen[0], "Authorization"), None);
         assert_eq!(header(&seen[0], "X-Cookie"), None);
         assert_eq!(seen[0].timeout, Some(DEFAULT_TIMEOUT));
+        // Manual redirects, or the block flow above is followed
+        // away before it can be reported; capped while reading.
+        assert!(!seen[0].follow_redirects);
+        assert_eq!(seen[0].max_body_bytes, Some(MAX_WATCH_PAGE_BYTES));
     }
 
     #[test]
@@ -828,6 +843,10 @@ mod tests {
         assert_eq!(body["engagementType"], "ENGAGEMENT_TYPE_UNBOUND");
         assert_eq!(body["eacrToken"], "eacr-secret");
         assert_eq!(body["context"]["client"]["clientName"], "WEB");
+        // The eacrToken body must never be re-sent to a redirect
+        // Location, and the answer is capped while reading.
+        assert!(!post.follow_redirects);
+        assert_eq!(post.max_body_bytes, Some(MAX_ATT_GET_BYTES));
     }
 
     #[test]
@@ -979,6 +998,27 @@ mod tests {
         assert_eq!(
             fetch_watch_attestation(&transport, "dQw4w9WgXcQ", "en", None),
             Err(Error::Timeout)
+        );
+
+        // A transport-level cap refusal keeps its identity and
+        // names which body, watch page or att/get answer.
+        let transport = QueueTransport::new(vec![Err(HttpError::TooLarge)]);
+        assert_eq!(
+            fetch_watch_attestation(&transport, "dQw4w9WgXcQ", "en", None),
+            Err(Error::TooLarge { what: "watch page" })
+        );
+        let transport = QueueTransport::new(vec![
+            Ok(Response {
+                status: 200,
+                body: WATCH_PAGE_NO_INTERPRETER.into(),
+            }),
+            Err(HttpError::TooLarge),
+        ]);
+        assert_eq!(
+            produce_raw_attestation(&transport, "dQw4w9WgXcQ", "en", None),
+            Err(Error::TooLarge {
+                what: "att/get answer"
+            })
         );
     }
 

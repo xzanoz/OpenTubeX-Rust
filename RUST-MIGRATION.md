@@ -6,13 +6,13 @@ be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
 first ported module; the application still runs the existing JavaScript/Vue
 code unchanged.
 
-## Status snapshot (2026-12-24, HEAD `1d00f9f`)
+## Status snapshot (2026-12-24, HEAD `fc9a484`)
 
-This is a phase report, not "full Rust done". As of HEAD `1d00f9f`
+This is a phase report, not "full Rust done". As of HEAD `fc9a484`
 (2026-12-24): logic and wiring keep moving, but no P0 below is closed;
 every P0 still waits on live evidence (real playback, a mint inside the
 packaged app, a real phone, real devices). Test counts at this HEAD:
-web 352, net 152, storage 88, bridge 51/51. Rising test counts close logic
+web 352, net 152, storage 88, bridge 56/56. Rising test counts close logic
 regressions, not P0s. CI at this HEAD: Conflicts, web, rust, tvos,
 android, and shell on Ubuntu and Windows succeeded; macOS and iOS were
 still queued, so neither is claimed green here. The tvos success is the
@@ -74,7 +74,7 @@ existing Swift workflow, not a Rust tvOS build.
   is the one documented bridge (Shaka Player, Innertube/youtubei.js
   extractor, PO-token/BotGuard hook); the Rust player state machine,
   queue, quality, caption, and SponsorBlock logic sits around it. The
-  bridge surface is mock-tested 51/51
+  bridge surface is mock-tested 56/56
   (`rust/bridge/player-bridge.test.mjs`). bgutils-js 4.0.3 is vendored
   under `rust/bridge/vendor/bgutils-js-4.0.3/` and synced to
   `dist/bgutils/`; minting is vendor-only everywhere (the bridge and
@@ -96,10 +96,13 @@ existing Swift workflow, not a Rust tvOS build.
   been proven end to end against live YouTube in the packaged app.
 - **Not switched over:** yt.nazuaf.com still serves the existing build
   and has not been pointed at the Rust build, and the repository
-  README has not been replaced (phase 8 gate below). The real-phone
-  browser gate has not passed.
+  README has not been replaced (phase 8 gate below). Telling the
+  original creator and starting the periodic upstream update schedule
+  (phase 9) also wait until the Rust build runs normally, with no
+  disruptive bugs and proven faster. The real-phone browser gate has
+  not passed.
 
-### Platform parity (honest status, 2026-12-24, HEAD `1d00f9f`)
+### Platform parity (honest status, 2026-12-24, HEAD `fc9a484`)
 
 | Platform | Proven so far | Not yet proven / not done |
 | --- | --- | --- |
@@ -111,7 +114,7 @@ existing Swift workflow, not a Rust tvOS build.
 
 ### Remaining gates
 
-Open P0s at HEAD `1d00f9f`, in impact order; none is closed:
+Open P0s at HEAD `fc9a484`, in impact order; none is closed:
 
 1. **PO-token mint inside the packaged app:** the code chain is wired
    (hidden incognito webview, Rust attestation producer, vendor-only
@@ -120,7 +123,7 @@ Open P0s at HEAD `1d00f9f`, in impact order; none is closed:
    packaged app is unproven, whether the local assets' dynamic
    `import()` and the bridge fetches pass CORS from the data-page
    origin is still a runtime question, macOS proxy needs the
-   inactive `macos-proxy` feature, and Android rejects the
+   default-on `macos-proxy` feature (macOS 14+ guard), and Android rejects the
    incognito webview.
 2. **YouTube/SABR playback end to end:** SABR segments, UMP, and
    timeline guards are wired; a jsdom harness ran real shaka-player
@@ -154,7 +157,7 @@ Open P0s at HEAD `1d00f9f`, in impact order; none is closed:
   phone (mobile layout included), and run the ready browser-gate
   harness. Green `cargo` runs and the Camoucat check do not close this.
 - **Real extractor libraries:** exercise youtubei.js and the PO-token
-  path against the real libraries and live YouTube; mock tests (51/51)
+  path against the real libraries and live YouTube; mock tests (56/56)
   do not close this.
 - **yt.nazuaf.com switch-over:** only after the live-browser gate above;
   it has not been pointed at the Rust build yet.
@@ -218,12 +221,12 @@ below keep the app working at every point.
    (desktop set and separate-profile files), and the unified backup
    format with its ZIP container and the FreeTube/Invidious/LibreTube/
    NewPipe/Takeout import conversions (88 storage tests at HEAD
-   `1d00f9f`, with desktop legacy datastore open since).
+   `fc9a484`, with desktop legacy datastore open since).
 4. **Networking and API backends.** Invidious/local API clients in Rust,
    behind the same interfaces the renderer already uses.
    Started 2026-12-23: `opentubex-net` holds the HTTP transport
    (ureq, fetch semantics), the Invidious client and parsers, and the
-   subscription RSS parser (152 tests at HEAD `1d00f9f`, with
+   subscription RSS parser (152 tests at HEAD `fc9a484`, with
    Innertube, SponsorBlock, SABR/UMP including fresh-token push, and
    attestation since). The
    local extractor stays in the JS bridge (phase 7).
@@ -238,7 +241,7 @@ below keep the app working at every point.
    native downloads over http and https, and DLNA discovery. CI job
    `shell` builds it with the webview libraries and the real Trunk
    dist embedded (stable toolchain because current Tauri deps need
-   rustc 1.92); at HEAD `1d00f9f` the Ubuntu and Windows shell jobs
+   rustc 1.92); at HEAD `fc9a484` the Ubuntu and Windows shell jobs
    succeeded and macOS was still queued. First green shell build
    2026-12-23 (run 51177968978). Android and iOS Tauri artifacts build
    in CI only (iOS queued at this HEAD), no device install is proven,
@@ -288,7 +291,7 @@ below keep the app working at every point.
    the bridge (currentTime advancing, 50 variant tracks, full event
    stream, no console errors). The extractor surface (host-global youtubei.js, getBasicInfo with
    deciphered DASH/HLS/format URLs, optional PO-token hook, coded
-   BridgeError) is implemented and mock-tested 51/51 at HEAD `1d00f9f` in
+   BridgeError) is implemented and mock-tested 56/56 at HEAD `fc9a484` in
    rust/bridge/player-bridge.test.mjs; youtubei.js/PO-token paths are
    not yet exercised against the real libraries or live YouTube. A
    browser-gate harness for the bridge is ready but has not been run

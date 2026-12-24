@@ -337,6 +337,16 @@ impl DocStore {
         Ok(())
     }
 
+    /// Rebuilds the database file, so it keeps no content of changed
+    /// or deleted documents in free pages, and truncates the
+    /// write-ahead log: the source's `vacuumAsync`, run after secrets
+    /// are encrypted or removed.
+    pub fn vacuum(&self) -> Result<()> {
+        self.conn
+            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE)")?;
+        Ok(())
+    }
+
     /// Empties every table in one transaction, for a legacy re-import.
     pub fn clear_all(&mut self) -> Result<()> {
         let tx = self.conn.transaction()?;

@@ -22,7 +22,8 @@
 //! vs 404 channel vs 429 pause) as the source does.
 //!
 //! Registered as `rss_refresh_feed` in `lib.rs`; the renderer
-//! does not invoke it yet. Caching the returned validators and entries, the
+//! invokes it in the Tauri shell (plain web keeps its conditional
+//! fetch). Caching the returned validators and entries, the
 //! refresh pause/outage bookkeeping, and premiere enrichment
 //! stay with the renderer.
 

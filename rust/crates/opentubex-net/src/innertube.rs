@@ -412,7 +412,11 @@ impl<T: crate::http::Transport> Transport for HttpTransport<T> {
         if let Some(visitor) = client.and_then(|client| str_field(client, "visitorData")) {
             headers.push(("X-Goog-Visitor-Id".into(), visitor));
         }
-        let mut request = crate::http::Request::post(self.url(endpoint)?, body.to_string());
+        // Manual redirects: the player body can carry a PO token,
+        // and a followed 307/308 would re-send it to an unchecked
+        // Location host.
+        let mut request =
+            crate::http::Request::post(self.url(endpoint)?, body.to_string()).manual_redirects();
         request.headers = headers;
         request.timeout = self.timeout;
         // Fetch semantics from http::Transport: a JSON body comes back

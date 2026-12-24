@@ -49,6 +49,19 @@ pub struct Request {
     /// Whole-operation budget (connect through body read), the
     /// blocking equivalent of the caller's abort deadline.
     pub timeout: Option<Duration>,
+    /// Follow HTTP redirects, as `fetch` does by default. Callers
+    /// whose body carries session material (attestation, Innertube
+    /// PO token) or who must see the redirect itself (watch-page
+    /// block detection, host allowlists) turn this off with
+    /// [`Request::manual_redirects`]: a followed 307/308 would
+    /// re-send the body to a `Location` host nobody checked.
+    pub follow_redirects: bool,
+    /// Refuse a response body over this many bytes while reading
+    /// it, instead of after it is fully in memory. `None` keeps
+    /// ureq's own default limit. A capped body is decoded as
+    /// lossy UTF-8, so this is for text formats that are UTF-8
+    /// by construction (HTML, JSON), not arbitrary charsets.
+    pub max_body_bytes: Option<usize>,
 }
 
 impl Request {
@@ -59,6 +72,8 @@ impl Request {
             headers: Vec::new(),
             body: None,
             timeout: None,
+            follow_redirects: true,
+            max_body_bytes: None,
         }
     }
 
@@ -69,6 +84,8 @@ impl Request {
             headers: Vec::new(),
             body: Some(body.into()),
             timeout: None,
+            follow_redirects: true,
+            max_body_bytes: None,
         }
     }
 
@@ -79,6 +96,20 @@ impl Request {
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    /// Return a 3xx answer as the response instead of following
+    /// it (`fetch`'s `redirect: 'manual'`).
+    pub fn manual_redirects(mut self) -> Self {
+        self.follow_redirects = false;
+        self
+    }
+
+    /// Cap the response body at `bytes` while it is read; over
+    /// the cap is [`Error::TooLarge`], never a truncated body.
+    pub fn max_body_bytes(mut self, bytes: usize) -> Self {
+        self.max_body_bytes = Some(bytes);
         self
     }
 
@@ -162,13 +193,16 @@ pub enum Error {
     /// response; the renderer's "unreachable" case.
     Network(String),
     Timeout,
+    /// Body over the request's [`Request::max_body_bytes`] cap,
+    /// refused while reading. Carries no body bytes.
+    TooLarge,
 }
 
 impl Error {
     pub fn status(&self) -> Option<u16> {
         match self {
             Error::Http { status, .. } | Error::InvalidJson { status, .. } => Some(*status),
-            Error::Network(_) | Error::Timeout => None,
+            Error::Network(_) | Error::Timeout | Error::TooLarge => None,
         }
     }
 }
@@ -180,6 +214,7 @@ impl fmt::Display for Error {
             Error::InvalidJson { message, .. } => write!(f, "invalid JSON response: {message}"),
             Error::Network(message) => write!(f, "network error: {message}"),
             Error::Timeout => write!(f, "request timed out"),
+            Error::TooLarge => write!(f, "response body exceeds the size limit"),
         }
     }
 }
@@ -388,18 +423,25 @@ impl UreqTransport {
                 for (name, value) in &request.headers {
                     builder = builder.header(name, value);
                 }
-                builder
-                    .config()
-                    .timeout_global(request.timeout)
-                    .build()
-                    .call()
+                let mut config = builder.config().timeout_global(request.timeout);
+                if !request.follow_redirects {
+                    config = config.max_redirects(0);
+                }
+                config.build().call()
             }
             Method::Post => {
                 let mut builder = self.agent.post(&request.url);
                 for (name, value) in &request.headers {
                     builder = builder.header(name, value);
                 }
-                let builder = builder.config().timeout_global(request.timeout).build();
+                let mut config = builder.config().timeout_global(request.timeout);
+                if !request.follow_redirects {
+                    // A followed 307/308 re-sends the body; the
+                    // attestation and Innertube bodies carry tokens
+                    // that must not reach an unchecked Location.
+                    config = config.max_redirects(0);
+                }
+                let builder = config.build();
                 match &request.body {
                     Some(body) => builder.send(body.as_str()),
                     None => builder.send_empty(),
@@ -421,10 +463,36 @@ impl UreqTransport {
                 )
             })
             .collect();
-        let body = response
-            .body_mut()
-            .read_to_string()
-            .map_err(map_ureq_error)?;
+        let body = match request.max_body_bytes {
+            Some(cap) => {
+                // Read at most cap+1 bytes: the cap is enforced
+                // while reading, so an over-cap body is refused
+                // without first holding all of it (the attestation
+                // caps were previously checked only afterwards).
+                use std::io::Read as _;
+                let mut bytes = Vec::new();
+                response
+                    .body_mut()
+                    .as_reader()
+                    .take((cap as u64).saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::TimedOut {
+                            Error::Timeout
+                        } else {
+                            Error::Network("network error".to_owned())
+                        }
+                    })?;
+                if bytes.len() > cap {
+                    return Err(Error::TooLarge);
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            None => response
+                .body_mut()
+                .read_to_string()
+                .map_err(map_ureq_error)?,
+        };
         Ok(ResponseWithHeaders {
             response: Response { status, body },
             headers,
@@ -849,6 +917,68 @@ mod tests {
             .unwrap_err();
         assert!(!error.to_string().contains("secret"), "{error}");
         assert!(!error.to_string().contains("127.0.0.1"), "{error}");
+    }
+
+    #[test]
+    fn manual_redirects_and_body_cap_bind_at_the_transport() {
+        let transport = UreqTransport::new();
+        // Manual: the 302 is the response, never followed to the
+        // dead Location (following it would fail to connect).
+        // This is what makes attestation's Blocked detection and
+        // the Rumble allowlist wrapper reachable in production.
+        let (url, server) =
+            serve_once_headed("302 Found", "Location: http://127.0.0.1:1/evil\r\n", "");
+        let response = transport
+            .send(&Request::get(format!("{url}/watch")).manual_redirects())
+            .unwrap();
+        assert_eq!(response.status, 302);
+        server.join().unwrap();
+
+        // Manual POST: a 307 must not re-send the token body to
+        // the Location host; exactly one request is made.
+        let (url, server) = serve_once_headed(
+            "307 Temporary Redirect",
+            "Location: http://127.0.0.1:1/evil\r\n",
+            "",
+        );
+        let response = transport
+            .send(
+                &Request::post(format!("{url}/att/get"), "{\"eacrToken\":\"secret\"}")
+                    .manual_redirects(),
+            )
+            .unwrap();
+        assert_eq!(response.status, 307);
+        let raw = server.join().unwrap();
+        assert!(raw.contains("eacrToken"), "{raw}");
+
+        // Default stays fetch-like: redirects are followed, so
+        // RSS/Invidious callers that rely on it are unchanged.
+        let (target, target_server) = serve_once("200 OK", "landed");
+        let (url, server) =
+            serve_once_headed("302 Found", &format!("Location: {target}/feed\r\n"), "");
+        let response = transport
+            .send(&Request::get(format!("{url}/feed")))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "landed");
+        server.join().unwrap();
+        target_server.join().unwrap();
+
+        // Body cap: exactly at the cap passes, one byte over is
+        // TooLarge with no status and no body carried.
+        let (url, server) = serve_once("200 OK", "abcd");
+        let response = transport
+            .send(&Request::get(url).max_body_bytes(4))
+            .unwrap();
+        assert_eq!(response.body, "abcd");
+        server.join().unwrap();
+        let (url, server) = serve_once("200 OK", "abcde");
+        let error = transport
+            .send(&Request::get(url).max_body_bytes(4))
+            .unwrap_err();
+        assert_eq!(error, Error::TooLarge);
+        assert_eq!(error.status(), None);
+        server.join().unwrap();
     }
 
     #[test]
