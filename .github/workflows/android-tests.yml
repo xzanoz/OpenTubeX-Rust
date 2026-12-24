@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   instrumentation:
-    name: Instrumentation tests (API 35, shard ${{ matrix.shard }})
+    name: Instrumentation tests on API 35 emulator (not a device run, shard ${{ matrix.shard }})
     if: github.repository == 'OpenTubeX/OpenTubeX' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     # At night, each shard also runs a third of the WebView script tests, the
@@ -48,16 +48,19 @@ jobs:
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      timeout-minutes: 10
       with:
         persist-credentials: false
 
     - name: Use Node.js 24
+      timeout-minutes: 15
       uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: 24.x
         package-manager-cache: false
 
     - name: Set up Go for the Cast sender
+      timeout-minutes: 15
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version-file: _scripts/go/cast-sender/go.mod
@@ -67,11 +70,13 @@ jobs:
           _scripts/go/yt-dlp-http/go.sum
 
     - name: Install pnpm
+      timeout-minutes: 15
       uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       with:
         cache: false
 
     - name: Use Java 21
+      timeout-minutes: 15
       uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
       with:
         distribution: temurin
@@ -80,6 +85,7 @@ jobs:
     # Maven Central sometimes fails a download, which fails the whole shard, so
     # reuse the Gradle distribution and dependencies of earlier runs.
     - name: Cache Gradle dependencies
+      timeout-minutes: 15
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         key: ${{ format('gradle-{0}-{1}-{2}', runner.os, runner.arch, hashFiles('android/**/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties', 'pnpm-lock.yaml')) }}
@@ -89,19 +95,23 @@ jobs:
           ~/.gradle/wrapper
 
     - name: Set up Android SDK
+      timeout-minutes: 15
       uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
       with:
         packages: platform-tools ndk;28.2.13676358
 
     - run: pnpm run ci
+      timeout-minutes: 30
       shell: bash
 
     - name: Build app and test APKs
+      timeout-minutes: 45
       run: |
         pnpm run capacitor:sync:android
         ./android/gradlew --project-dir android :app:assembleDebug :app:assembleDebugAndroidTest -PtestAbi=x86_64
 
     - name: Enable KVM
+      timeout-minutes: 5
       run: |
         echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
         sudo udevadm control --reload-rules
@@ -179,6 +189,7 @@ jobs:
     # The runner generates an audio fixture, and the SABR and picture-in-picture
     # tests encode and analyze media.
     - name: Install ffmpeg for the WebView script tests
+      timeout-minutes: 15
       if: ${{ !cancelled() && github.event_name != 'push' && steps.instrumentation.outcome == 'success' }}
       run: bash _scripts/github/install-ffmpeg.sh
 
@@ -224,6 +235,7 @@ jobs:
     # wait forever for its own emulator to stop. Save the stalled device's
     # state for the reports, then stop it.
     - name: Stop the emulator of a timed-out step
+      timeout-minutes: 10
       if: ${{ !cancelled() && github.event_name != 'push' && steps.instrumentation.outcome == 'success' }}
       run: |
         pgrep -f qemu-system >/dev/null || exit 0
@@ -279,6 +291,7 @@ jobs:
     # trusts a temporary root. It runs last, since the other tests need the
     # regular sender.
     - name: Build the Chromecast receiver test
+      timeout-minutes: 30
       id: cast-receiver-build
       if: ${{ !cancelled() && github.event_name != 'push' && matrix.shard == 1 && steps.instrumentation.outcome == 'success' }}
       env:
@@ -329,6 +342,7 @@ jobs:
           node _scripts/android/castReceiverTest.mjs run "$RUNNER_TEMP/cast-receiver"
 
     - name: Show why the emulator stopped
+      timeout-minutes: 10
       if: failure()
       run: |
         sudo dmesg --ctime | grep -iE 'out of memory|killed process|segfault|qemu' | tail -n 20 || true
@@ -344,6 +358,12 @@ jobs:
           timeout 60 adb shell ps -A -o PID,PPID,STAT,WCHAN,TIME,NAME > "$out/processes.txt" || true
         fi
 
+    # error, not ignore, like tvos.yml: a green run must prove the
+    # test reports were actually uploaded. On an already-red run
+    # that failed before testing this adds a second failure; it
+    # never turns a failed test green. (The flaky-tests upload
+    # below stays ignore: that file exists only when a test passed
+    # on retry.)
     - name: Upload test reports
       # Also after a timeout, to show which test was running.
       if: ${{ always() }}
@@ -354,7 +374,7 @@ jobs:
         path: |
           android/app/build/reports/androidTests/connected
           android/app/build/outputs/androidTest-results/connected
-        if-no-files-found: ignore
+        if-no-files-found: error
         retention-days: 7
 
     # Read by the Flaky Tests workflow.

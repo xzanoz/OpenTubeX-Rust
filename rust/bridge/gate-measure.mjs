@@ -66,15 +66,30 @@ function assetRefs(html) {
   // (import './opentubex-web.js'; init('./opentubex-web_bg.wasm')),
   // and missing the wasm would understate the new build by ~5 MB.
   return [
-    ...[...html.matchAll(/<(?:script|link|img|source|iframe|video|audio|embed|track)\b[^>]*?(?:src|href)\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/gi)]
+    // poster (video) and data (object) load bytes too; a tag/attr
+    // list without them understated a build shipping its weight
+    // there.
+    ...[...html.matchAll(/<(?:script|link|img|source|iframe|video|audio|embed|track|object)\b[^>]*?(?:src|href|poster|data)\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/gi)]
       .map(match => match[1] ?? match[2]),
-    // srcset candidates are named assets too; a data: srcset is
-    // skipped whole (its commas are payload, not separators, and
-    // a data image is not a network asset anyway).
+    // srcset candidates are named assets too. A data: candidate
+    // is not a network asset and its commas are payload, but
+    // skipping the whole srcset also dropped the real candidates
+    // beside it; strip data: URIs first, then split what is left.
     ...[...html.matchAll(/<(?:img|source)\b[^>]*?srcset\s*=\s*["']([^"']+)["']/gi)]
-      .flatMap(match => match[1].includes('data:')
-        ? []
-        : match[1].split(',').map(c => c.trim().split(/\s+/)[0]).filter(Boolean)),
+      .flatMap(match => {
+        // Candidate = URL (no whitespace; a data: URL keeps its
+        // commas) plus descriptors up to the next comma.
+        const urls = []
+        let rest = match[1]
+        while (rest.trim()) {
+          rest = rest.replace(/^[\s,]+/, '')
+          const url = rest.split(/\s+/)[0].replace(/,$/, '')
+          if (url && !/^data:/i.test(url)) urls.push(url)
+          const comma = rest.indexOf(',', url.length)
+          rest = comma === -1 ? '' : rest.slice(comma + 1)
+        }
+        return urls
+      }),
     // Quoted code/style/wasm paths in any spelling (./, ../,
     // bare, root-absolute, absolute, protocol-relative, backtick
     // template literal), not only ./: a bundle loaded by inline
@@ -372,9 +387,19 @@ export async function compareLoads(
       const parsed = new URL(reportUrl(url))
       let path = parsed.pathname
       try { path = decodeURIComponent(path) } catch { /* keep raw */ }
+      // localhost, 127.0.0.1, and [::1] on the same port are the
+      // same server wearing three names, and a trailing-dot host
+      // is the same host: comparing a build against itself across
+      // those spellings evaded the same-build warning and read as
+      // a merely different-origin pair with a clean verdict.
+      const host = ['localhost', '127.0.0.1', '[::1]']
+        .includes(parsed.hostname) ? 'loopback'
+        : parsed.hostname.replace(/\.$/, '')
+      const origin = `${parsed.protocol}//${host}` +
+        (parsed.port ? `:${parsed.port}` : '')
       // A doubled slash reaches the same directory on a static
       // server, so identity collapses it before comparing.
-      return parsed.origin + path.replace(/\/{2,}/g, '/')
+      return origin + path.replace(/\/{2,}/g, '/')
         .replace(/\/index\.html?$/i, '').replace(/\/+$/, '')
     } catch { return reportUrl(url) }
   }
@@ -404,6 +429,15 @@ export async function compareLoads(
   const assetIssue = ['new', 'old'].some(label =>
     summary[label].runs.some(
       run => run.assetCount === 0 || run.assetsTruncated))
+  // The new build is the Rust dist: a run naming no wasm asset is
+  // a broken or JS-only shell whose byte total understates the
+  // build the gate is about, however clean its fetches look. The
+  // old build legitimately ships no wasm, so only `new` is held.
+  const newNoWasm = summary.new.runs.some(
+    run => run.wasmAssets.length === 0)
+  // The runbook measures 5 runs; a median of one lucky fetch is
+  // an anecdote, so fewer runs cannot earn the clean verdict.
+  const tooFewRuns = runs < 5
   // The verdict string itself must carry the warnings: a reader
   // (or script) that checks only verdict/passed must not see the
   // clean measured-manual-pending beside a same-build comparison,
@@ -412,7 +446,8 @@ export async function compareLoads(
   // different-origin pair is the normal runbook shape and stays
   // in its warning field without renaming the verdict.
   const hasWarnings = sameBuild || contentChanged || redirected ||
-    externalAssets || baseHref || assetIssue || !head
+    externalAssets || baseHref || assetIssue || newNoWasm ||
+    tooFewRuns || !head
   return {
     schemaVersion: 1,
     kind: 'opentubex-gate-load-comparison',
@@ -472,6 +507,15 @@ export async function compareLoads(
     ...(assetIssue ? {
       assetWarning: 'at least one run found zero assets or hit the ' +
         `${MAX_ASSETS}-asset cap: its byte total understates that build`
+    } : {}),
+    ...(newNoWasm ? {
+      wasmWarning: 'the new build named no .wasm asset in at ' +
+        'least one run: a Rust dist without its wasm is a broken ' +
+        'or JS-only shell, and its byte total understates the build'
+    } : {}),
+    ...(tooFewRuns ? {
+      runsWarning: `only ${runs} run(s): the runbook measures 5, ` +
+        'and a median of fewer is not gate evidence'
     } : {}),
     newUrl: reportUrl(newUrl), oldUrl: reportUrl(oldUrl), runs,
     ...summary,

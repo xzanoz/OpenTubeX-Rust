@@ -994,7 +994,12 @@ pub fn parse_progress_line(line: &str) -> Option<Progress> {
         if fields.len() < 4 {
             return None;
         }
-        let percent: f64 = fields[1].trim().trim_end_matches('%').parse().ok()?;
+        let percent: f64 = fields[1]
+            .trim()
+            .trim_end_matches('%')
+            .parse::<f64>()
+            .ok()
+            .filter(|percent| percent.is_finite())?;
         let value = |field: &str| {
             let field = field.trim();
             (!field.is_empty() && field != "NA" && field != "Unknown").then(|| field.to_string())
@@ -1022,8 +1027,9 @@ pub fn parse_finished_file(line: &str, line_token: &str) -> Option<String> {
 
 /// One yt-dlp output line made safe for the log command: the
 /// sentinel token and finished-file path, the download folder and
-/// any other absolute path, credential values (`token=...`,
-/// `Bearer ...`), and long hex tokens are redacted, and the line
+/// any other absolute path, URL userinfo and query strings,
+/// credential values (`token=...`, `Bearer ...`), and long hex
+/// tokens are redacted, and the line
 /// is cut to `MAX_LOG_LINE_CHARS`. Pure, so tests cover it without
 /// a download.
 pub fn sanitize_log_line(line: &str, secrets: &[&str], download_dir: &Path) -> String {
@@ -1049,10 +1055,72 @@ pub fn sanitize_log_line(line: &str, secrets: &[&str], download_dir: &Path) -> S
             text.replace_range(at..at + dir.len() + tail_len, "[downloads]");
         }
     }
+    let text = redact_urls(&text);
     let text = redact_credential_values(&text);
     let text = redact_absolute_paths(&text);
     let text = redact_long_hex(&text);
     text.chars().take(MAX_LOG_LINE_CHARS).collect()
+}
+
+/// A URL keeps its scheme, host, and path, but userinfo
+/// (`https://user:pass@host/`) and the whole query and fragment
+/// go: signed media URLs carry their credential there under
+/// names no key list can enumerate (`lsig`, `sparams`, a site's
+/// own `key`), and an external URL the user pasted can hold a
+/// token in either place.
+fn redact_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        // The authority runs to the first path, query, or
+        // fragment delimiter; an `@` inside it ends userinfo.
+        let authority_end = tail
+            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let authority = &tail[..authority_end];
+        out.push_str(head);
+        match authority.rfind('@') {
+            Some(userinfo_end) => {
+                out.push_str("[redacted]@");
+                out.push_str(&authority[userinfo_end + 1..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = &tail[authority_end..];
+        // Path stays; query and fragment are cut to the first
+        // delimiter that cannot be part of them.
+        if let Some(query_at) = rest.find(['?', '#']) {
+            let before = &rest[..query_at];
+            if !before.chars().any(char::is_whitespace) {
+                out.push_str(before);
+                out.push_str(&rest[query_at..query_at + 1]);
+                out.push_str("[redacted]");
+                let after = &rest[query_at + 1..];
+                let end = after
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']')
+                    })
+                    .unwrap_or(after.len());
+                rest = &after[end..];
+                continue;
+            }
+        }
+        // No query in this URL: copy up to the next URL (or the
+        // end) and let the loop look again from there.
+        if rest.is_empty() {
+            break;
+        }
+        match rest[1..].find("://") {
+            Some(next) => {
+                out.push_str(&rest[..next + 1]);
+                rest = &rest[next + 1..];
+            }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `token=...`, `sig: ...`, `Bearer ...` and friends lose their
@@ -1061,9 +1129,15 @@ fn redact_credential_values(text: &str) -> String {
     const KEYS: &[&str] = &[
         "access_token",
         "refresh_token",
+        "po_token",
+        "client_secret",
         "token",
         "signature",
+        "lsig",
         "sig",
+        "secret",
+        "session",
+        "authorization",
         "auth",
         "password",
         "passwd",
@@ -1084,7 +1158,7 @@ fn redact_credential_values(text: &str) -> String {
                     || !lower[..index]
                         .chars()
                         .next_back()
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'))
+                        .is_some_and(|c| c.is_ascii_alphanumeric()))
         });
         let Some(key) = matched else {
             let ch = text[index..].chars().next().unwrap_or_default();
@@ -1124,8 +1198,10 @@ fn redact_credential_values(text: &str) -> String {
         }
         let value_start = after_key + separator;
         // A cookie header carries every cookie after the first
-        // `;` too, so its value runs to the end of the line.
-        let value_len = if matches!(*key, "cookie" | "set-cookie") {
+        // `;` too, and an authorization header's credential is
+        // the token after its scheme (`Basic ...`), so both
+        // values run to the end of the line.
+        let value_len = if matches!(*key, "cookie" | "set-cookie" | "authorization") {
             text.len() - value_start
         } else {
             text[value_start..]
@@ -1148,7 +1224,10 @@ fn redact_absolute_paths(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut index = 0;
     while index < chars.len() {
+        // A drive letter stands alone: the `s` of `https://`
+        // is preceded by the rest of the scheme, not a boundary.
         let windows = chars[index].is_ascii_alphabetic()
+            && (index == 0 || !chars[index - 1].is_ascii_alphanumeric())
             && chars.get(index + 1) == Some(&':')
             && matches!(chars.get(index + 2), Some('\\' | '/'));
         let posix = chars[index] == '/'
@@ -1793,6 +1872,12 @@ struct Registry {
     /// Whether the persisted queue was already restored into this
     /// registry; restoring twice would duplicate every job.
     restored: AtomicBool,
+    /// Held for the whole restore: a second caller (the setup
+    /// hook and a download command racing at startup) waits for
+    /// the first instead of proceeding with an empty registry,
+    /// starting a download, and persisting it over the queue
+    /// file the first caller has not read yet.
+    restore_lock: Mutex<()>,
 }
 
 impl Registry {
@@ -1804,6 +1889,7 @@ impl Registry {
             persist_path: Mutex::new(None),
             persist_lock: Mutex::new(()),
             restored: AtomicBool::new(false),
+            restore_lock: Mutex::new(()),
         })
     }
 }
@@ -2266,6 +2352,9 @@ pub fn restore_persisted_queue(app_data_dir: &Path, notify: Notify) -> usize {
 }
 
 fn restore_in(registry: &Arc<Registry>, app_data_dir: &Path, notify: Notify) -> usize {
+    let Ok(_restore_guard) = registry.restore_lock.lock() else {
+        return 0;
+    };
     if registry.restored.swap(true, Ordering::Relaxed) {
         return 0;
     }
@@ -2407,6 +2496,14 @@ enum Line {
     Stderr(String),
 }
 
+/// One yt-dlp output line kept at most this long. Progress and
+/// sentinel lines are far shorter (a finished-file path fits the
+/// persisted path cap); the rest of a longer line is read and
+/// dropped, so output with no newline in it cannot grow the
+/// buffer, the log sanitizer's copies, or a destination string
+/// without bound.
+const MAX_OUTPUT_LINE_BYTES: usize = 64 * 1024;
+
 fn read_lines(
     pipe: impl std::io::Read + Send + 'static,
     sender: std::sync::mpsc::Sender<Line>,
@@ -2414,24 +2511,49 @@ fn read_lines(
 ) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(pipe);
-        let mut buffer = Vec::new();
-        loop {
+        let mut buffer: Vec<u8> = Vec::new();
+        'lines: loop {
             buffer.clear();
-            match reader.read_until(b'\n', &mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buffer);
-                    let line = line.trim_end_matches(['\r', '\n']).to_string();
-                    let message = if stdout {
-                        Line::Stdout(line)
-                    } else {
-                        Line::Stderr(line)
-                    };
-                    if sender.send(message).is_err() {
-                        break;
-                    }
+            // Fill one line, keeping only its first
+            // `MAX_OUTPUT_LINE_BYTES` and consuming the rest up
+            // to the newline so the next line starts clean.
+            loop {
+                let chunk = match reader.fill_buf() {
+                    Ok([]) => break 'lines,
+                    Ok(chunk) => chunk,
+                    Err(_) => break 'lines,
+                };
+                let (take, done) = match chunk.iter().position(|byte| *byte == b'\n') {
+                    Some(at) => (at + 1, true),
+                    None => (chunk.len(), false),
+                };
+                let room = MAX_OUTPUT_LINE_BYTES.saturating_sub(buffer.len());
+                buffer.extend_from_slice(&chunk[..take.min(room)]);
+                reader.consume(take);
+                if done {
+                    break;
                 }
             }
+            let line = String::from_utf8_lossy(&buffer);
+            let line = line.trim_end_matches(['\r', '\n']).to_string();
+            let message = if stdout {
+                Line::Stdout(line)
+            } else {
+                Line::Stderr(line)
+            };
+            if sender.send(message).is_err() {
+                break;
+            }
+        }
+        // A final line with no newline still counts.
+        if !buffer.is_empty() {
+            let line = String::from_utf8_lossy(&buffer);
+            let line = line.trim_end_matches(['\r', '\n']).to_string();
+            let _ = sender.send(if stdout {
+                Line::Stdout(line)
+            } else {
+                Line::Stderr(line)
+            });
         }
     });
 }
@@ -2517,6 +2639,11 @@ fn run_part(
     part: usize,
     percents: &Mutex<Vec<f64>>,
 ) -> (bool, Vec<String>) {
+    // A part that has not spawned yet when the cancel lands
+    // never spawns; `run` reports the job cancelled.
+    if job.cancel.load(Ordering::Relaxed) {
+        return (false, Vec::new());
+    }
     // Each part gets a private cookie-file copy, merged back below.
     let mut args = args.to_vec();
     let mut cookies = CookieCheckout::checkout(&mut args);
@@ -2574,9 +2701,18 @@ fn run_part(
         // server text can reach stderr, as the source notes.
         if stdout {
             if let Some(path) = parse_finished_file(&text, line_token) {
-                if let Ok(mut slot) = job.destinations.lock() {
-                    if !slot.contains(&path) {
-                        slot.push(path);
+                // Capped like the persisted queue: a remote
+                // playlist has no entry limit, so destinations
+                // (cloned into every snapshot) must not grow
+                // without bound, and a job past the cap would
+                // drop out of the persisted queue entirely.
+                if path.chars().count() <= MAX_PERSISTED_PATH_CHARS
+                    && !path.chars().any(char::is_control)
+                {
+                    if let Ok(mut slot) = job.destinations.lock() {
+                        if slot.len() < MAX_PERSISTED_DESTINATIONS && !slot.contains(&path) {
+                            slot.push(path);
+                        }
                     }
                 }
                 notify(job.snapshot());
@@ -2689,6 +2825,17 @@ fn spawn_launch(registry: &Arc<Registry>, job: &Arc<Job>, launch: Launch) {
     let job = Arc::clone(job);
     std::thread::spawn(move || {
         let mut launch = launch;
+        // A cancel that landed after the claim but before this
+        // worker ran must not spawn yt-dlp at all: signalling a
+        // process that should never have started is too late.
+        if job.cancel.load(Ordering::Relaxed) {
+            job.set_status("cancelled");
+            (launch.notify)(job.snapshot());
+            discard_temporary_folder(&job, &std::env::temp_dir());
+            persist_queue(&registry);
+            drain_queue(&registry);
+            return;
+        }
         // Partial files are isolated from finished files with the
         // same title, and a resumed download continues in the
         // folder its earlier run left. The folder is persisted
@@ -3931,6 +4078,11 @@ mod tests {
 
         assert!(parse_progress_line("[info] Downloading webpage").is_none());
         assert!(parse_progress_line("__OPENTUBEX_DOWNLOAD__:downloading").is_none());
+        // A non-finite percent would poison the job mean and
+        // serialize as null in the snapshot.
+        assert!(
+            parse_progress_line("__OPENTUBEX_DOWNLOAD__:downloading\tNaN%\tNA\tNA\t\t").is_none()
+        );
     }
 
     #[test]
@@ -4025,6 +4177,67 @@ mod tests {
         assert!(job.signal_parts("TERM"));
         thread.join().unwrap();
         assert_eq!(job.snapshot()["status"], "cancelled");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cancel landing after the claim but before the worker
+    /// spawns must not run the binary at all, and a playlist
+    /// reporting more finished files than the persisted cap
+    /// keeps only that many destinations.
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_before_spawn_never_runs_and_destinations_are_capped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-ytdlp-cancel-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("ran");
+        let script = dir.join("yt-dlp");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ntouch '{}'\n\
+                 i=0\nwhile [ $i -lt {} ]; do\n\
+                 printf '__OPENTUBEX_FILE_tok__:\"/dl/file-%s.mp4\"\\n' \"$i\"\n\
+                 i=$((i+1))\ndone\n",
+                marker.display(),
+                MAX_PERSISTED_DESTINATIONS + 5
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let notify: Notify = Arc::new(|_| {});
+
+        let registry = Registry::new();
+        let job = Arc::new(Job::new(1));
+        job.cancel.store(true, Ordering::Relaxed);
+        spawn_launch(
+            &registry,
+            &job,
+            Launch {
+                executable: script.clone(),
+                parts: vec![Vec::new()],
+                line_token: "tok".to_string(),
+                notify: Arc::clone(&notify),
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while job.status() != "cancelled" {
+            assert!(Instant::now() < deadline, "never cancelled");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!marker.exists(), "cancelled job spawned the binary");
+
+        let job = Arc::new(Job::new(2));
+        run(&job, &script, &[Vec::new()], "tok", &notify);
+        assert_eq!(job.snapshot()["status"], "completed");
+        assert_eq!(
+            job.destinations.lock().unwrap().len(),
+            MAX_PERSISTED_DESTINATIONS
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
     fn playlist_request() -> DownloadRequest {
@@ -5114,6 +5327,33 @@ mod tests {
                 "saved to \\\\server\\share\\title.mp4".to_string(),
                 "title.mp4",
             ),
+            // URL userinfo and query strings carry credentials
+            // under names no key list enumerates.
+            (
+                "GET https://user:hunter2secret@example.com/v?id=1 failed".to_string(),
+                "hunter2secret",
+            ),
+            (
+                "GET https://rr1---sn.example/videoplayback?lsig=abcsecret&expire=1 failed"
+                    .to_string(),
+                "abcsecret",
+            ),
+            (
+                "Extracting URL: https://example.com/watch#access_token=fragsecret".to_string(),
+                "fragsecret",
+            ),
+            // The credential after an authorization scheme, and
+            // keys behind a `_`/`-` prefix, redact too.
+            (
+                "Authorization: Basic dXNlcjpwYXNzsecret".to_string(),
+                "dXNlcjpwYXNzsecret",
+            ),
+            ("po_token=posecret retry".to_string(), "posecret"),
+            (
+                "client_secret=clientsecret retry".to_string(),
+                "clientsecret",
+            ),
+            ("session=sessionsecret retry".to_string(), "sessionsecret"),
         ] {
             let clean = sanitize_log_line(&line, &[token], dir);
             assert!(!clean.contains(forbidden), "{line} -> {clean}");
@@ -5124,12 +5364,39 @@ mod tests {
             sanitize_log_line("[download] 42.5% of dQw4w9WgXcQ", &[token], dir),
             "[download] 42.5% of dQw4w9WgXcQ"
         );
+        // A plain URL at the end of a line survives whole.
+        assert_eq!(
+            sanitize_log_line("see https://example.com/watch", &[token], dir),
+            "see https://example.com/watch"
+        );
         // One line is capped however long yt-dlp made it.
         let long = "x".repeat(MAX_LOG_LINE_CHARS * 3);
         assert_eq!(
             sanitize_log_line(&long, &[], dir).chars().count(),
             MAX_LOG_LINE_CHARS
         );
+    }
+
+    #[test]
+    fn output_lines_are_capped_and_the_next_line_survives() {
+        // A line with no newline for megabytes (a server title
+        // yt-dlp echoes, a stuck progress rewrite) is kept only
+        // to the cap; the line after it still arrives whole, and
+        // a final line without a newline is not lost.
+        let mut input = vec![b'x'; MAX_OUTPUT_LINE_BYTES * 4];
+        input.extend_from_slice(b"\n[download] done\npartial tail");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        read_lines(std::io::Cursor::new(input), sender, true);
+        let lines: Vec<String> = receiver
+            .iter()
+            .map(|line| match line {
+                Line::Stdout(text) | Line::Stderr(text) => text,
+            })
+            .collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0].len(), MAX_OUTPUT_LINE_BYTES);
+        assert_eq!(lines[1], "[download] done");
+        assert_eq!(lines[2], "partial tail");
     }
 
     /// A finished job in an isolated registry, downloading into
@@ -5631,6 +5898,72 @@ mod tests {
             find_job(&registry, 3).unwrap().snapshot()["error"],
             Value::Null
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The setup hook and a download command can race to restore
+    /// at startup: the second caller waits for the first instead
+    /// of proceeding with an empty registry and persisting over
+    /// the queue file the first has not finished reading.
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_restore_waits_and_restores_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-queue-race-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("yt-dlp");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut entry = queue_entry(1, "queued", false);
+        entry["executable"] = serde_json::json!(script.to_string_lossy());
+        entry["downloadDir"] = serde_json::json!(dir.to_string_lossy());
+        std::fs::write(
+            dir.join(QUEUE_FILE),
+            serde_json::json!({ "version": 1, "jobs": [entry] }).to_string(),
+        )
+        .unwrap();
+
+        // The first restore blocks in its drain notify, holding
+        // the restore claim open.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let first = AtomicBool::new(true);
+        let notify: Notify = Arc::new(move |_| {
+            if first.swap(false, Ordering::Relaxed) {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        });
+        let registry = Registry::new();
+        let first_registry = Arc::clone(&registry);
+        let first_dir = dir.clone();
+        let first_notify = Arc::clone(&notify);
+        let first_thread =
+            std::thread::spawn(move || restore_in(&first_registry, &first_dir, first_notify));
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("first restore never drained");
+        let second_registry = Arc::clone(&registry);
+        let second_dir = dir.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
+        let second_thread = std::thread::spawn(move || {
+            let restored = restore_in(&second_registry, &second_dir, notify);
+            let _ = done_tx.send(restored);
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "second restore proceeded during the first"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(first_thread.join().unwrap(), 1);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)).unwrap(), 0);
+        second_thread.join().unwrap();
+        assert_eq!(registry.jobs.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

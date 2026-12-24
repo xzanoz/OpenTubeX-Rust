@@ -256,6 +256,11 @@ test('recorder tracks sign-in/chat/redeem/follow state, no secrets', () => {
     'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.planted-jwt' +
     ' session_id=planted-session deviceCode=planted-device verification_code=planted-verification passwd=planted-passwd'
   tick()
+  const errorEvent = report.events.at(-1)
+  // The error clears before finish; one still on screen at
+  // finish would ride into the skeleton as errorCount.
+  scene.chatError = null
+  tick()
 
   const done = report.finish()
   assert.deepEqual([...done.clicks.map(c => c.kind)],
@@ -267,14 +272,14 @@ test('recorder tracks sign-in/chat/redeem/follow state, no secrets', () => {
   assert.ok(states.some(e => e.redeemEnabled === 0 && e.rewards === 2))
   assert.equal(states.at(-1).followPressed, true)
   assert.equal(states.at(-1).hash, '#/external-media')
-  assert.ok(!states.at(-1).chatError.includes('abc.def'))
-  assert.ok(!states.at(-1).chatError.includes('xyz'))
-  assert.ok(!states.at(-1).chatError.includes('hunter2'))
-  assert.ok(!states.at(-1).chatError.includes('sekret8'))
-  assert.ok(!states.at(-1).chatError.includes('dXNlcjpwYXNz'))
-  assert.ok(!states.at(-1).chatError.includes('sekret13'))
-  assert.ok(!states.at(-1).chatError.includes('sekret9'))
-  assert.ok(!states.at(-1).chatError.includes('planted'))
+  assert.ok(!errorEvent.chatError.includes('abc.def'))
+  assert.ok(!errorEvent.chatError.includes('xyz'))
+  assert.ok(!errorEvent.chatError.includes('hunter2'))
+  assert.ok(!errorEvent.chatError.includes('sekret8'))
+  assert.ok(!errorEvent.chatError.includes('dXNlcjpwYXNz'))
+  assert.ok(!errorEvent.chatError.includes('sekret13'))
+  assert.ok(!errorEvent.chatError.includes('sekret9'))
+  assert.ok(!errorEvent.chatError.includes('planted'))
   const json = JSON.stringify(done)
   for (const secret of [
     'SecretName', 'ABCD-EFGH', 'secret chat text', '12345', 'someone'
@@ -392,7 +397,8 @@ test('error flood and long error text are bounded', () => {
   const done = report.finish()
   // The skeleton carries the flood with it: filling its ids
   // cannot launder a truncated, errored session into a pass.
-  assert.equal(done.recorderSnapshot.errorCount, 100)
+  // 100 window errors plus the chat error still on screen.
+  assert.equal(done.recorderSnapshot.errorCount, 101)
   assert.equal(done.recorderSnapshot.truncated, true)
   const filled = structuredClone(done.recorderSnapshot)
   filled.signIn.status = 'signed-in'
@@ -404,4 +410,33 @@ test('error flood and long error text are bounded', () => {
   filled.follow.status = 'following'
   filled.follow.follows[0].id = '456'
   assert.equal(recordTwitchAccountEvidence(filled).passed, false)
+})
+
+test('later sign-out, unfollow, and final chat error do not pass', () => {
+  const { context, scene, tick, clickKind } = runSnippet()
+  Object.assign(scene, {
+    signedIn: true, chat: true, messages: 1, composerDisabled: false,
+    rewards: true, redeemButtons: [false], follow: true
+  })
+  tick()
+  clickKind('twitchFollow')
+  scene.followPressed = true
+  tick()
+  // Undone before finish: signed back out, unfollowed, and a
+  // chat error (with a quoted secret) still on screen.
+  scene.signedIn = false
+  scene.followPressed = false
+  scene.chatError = 'failed password: "planted horse" Bearer: planted-b'
+  tick()
+  const done = context.__twitchAccountDesktop.finish()
+  const skeleton = done.recorderSnapshot
+  assert.equal(skeleton.signIn.status, 'signed-out')
+  assert.notEqual(skeleton.follow.status, 'following')
+  assert.equal(skeleton.errorCount, 1)
+  assert.ok(!JSON.stringify(done).includes('planted'))
+  skeleton.signIn.user.id = '123'
+  skeleton.chat.messages[0].id = 'msg-1'
+  skeleton.redeem.redemptions[0].id = 'red-1'
+  skeleton.follow.follows[0].id = '456'
+  assert.equal(recordTwitchAccountEvidence(skeleton).passed, false)
 })

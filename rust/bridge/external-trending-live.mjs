@@ -100,7 +100,9 @@ const DM_VIDEO_FIELDS =
 // list of empty objects (schema drift, a swallowed error) is no
 // list at all. An error payload vetoes ok even beside items.
 const isId = (value) =>
-  (typeof value === 'string' && /^[\w.:-]{1,128}$/.test(value)) ||
+  (typeof value === 'string' &&
+    /^[A-Za-z0-9][\w.:-]{0,127}$/.test(value) &&
+    !/^(0+|false|null|undefined|none|error)$/i.test(value)) ||
   (typeof value === 'number' && Number.isSafeInteger(value) && value > 0);
 // A flood past any page these APIs serve is schema drift, not
 // evidence: it counts as zero, never truncated into a page.
@@ -115,22 +117,33 @@ const FAILURE_STATUSES = new Set([
   'incomplete', 'unconfirmed', 'not-confirmed', 'unknown',
   'disconnected', 'offline', 'rate-limited', 'banned',
   'suspended', 'deleted', 'disabled', 'inactive', 'not-active',
+  'manual-pending', 'fixture', 'unavailable', 'gone',
+  'internal-error', 'service-unavailable', 'too-many-requests',
 ]);
 // An error payload vetoes beside items in any shape the APIs
 // use, not only the one field each plan names: error/errors/
 // detail, a non-success code, a failure status/state, a
 // failed/truncated flag, or an ok/success/passed false.
-function hasErrorPayload(json) {
+function errorFields(json, top, depth = 0, budget = { left: 100_000 }) {
   if (!json || typeof json !== 'object' || Array.isArray(json)) {
     return false;
   }
-  if (json.detail) return true;
-  if (json.code != null &&
+  if (top && json.detail) return true;
+  if (top && json.code != null &&
       !['0', '200', 'ok', 'success'].includes(
         String(json.code).toLowerCase())) {
     return true;
   }
   for (const [key, value] of Object.entries(json)) {
+    if (budget.left-- <= 0) return true;
+    // An error inside a container object (result, data, meta)
+    // vetoes the document; item lists are arrays and stay
+    // per-item, so one bad item excludes only itself.
+    if (value && typeof value === 'object' &&
+        !Array.isArray(value) && depth < 5 &&
+        errorFields(value, false, depth + 1, budget)) {
+      return true;
+    }
     const name = key.toLowerCase().replace(/[-_]/g, '');
     const present = Array.isArray(value) ? value.length > 0 : Boolean(value);
     const falseClaim = value === false || value === 0 ||
@@ -139,35 +152,72 @@ function hasErrorPayload(json) {
     const trueFlag = value === true || value === 1 ||
       (typeof value === 'string' &&
         ['true', 'yes', 'on', '1'].includes(value.trim().toLowerCase()));
-    if ((name.startsWith('error') || name.startsWith('failure') ||
-          name.startsWith('exception') || name === 'err') &&
+    if ((name.startsWith('err') || name === 'haserror' ||
+          name === 'iserror' || name.startsWith('failure') ||
+          name.startsWith('exception') || name.startsWith('fault')) &&
         present && name !== 'errorfree' &&
-        !((name === 'errorcount' || name === 'errorscount') &&
+        !((name === 'errorcount' || name === 'errorscount' ||
+            name === 'failurecount' || name === 'failurescount') &&
           Number(value) === 0) &&
         !(name === 'errorcode' &&
           ['0', 'ok', 'success', 'none'].includes(
             String(value).toLowerCase()))) {
       return true;
     }
-    if (['ok', 'success', 'passed', 'complete', 'completed']
-        .includes(name) && falseClaim) return true;
+    if (['ok', 'success', 'successful', 'issuccess', 'succeeded',
+        'passed', 'complete', 'completed', 'done', 'verified',
+        'confirmed', 'authenticated', 'authorized', 'valid',
+        'available'].includes(name) && falseClaim) return true;
     if (['failed', 'truncated', 'incomplete', 'partial',
       'cancelled', 'canceled', 'expired', 'denied', 'rejected',
       'revoked', 'blocked', 'skipped', 'aborted', 'declined',
-      'pending', 'loading', 'inactive'].includes(name) &&
+      'pending', 'loading', 'inactive', 'banned', 'suspended',
+      'disabled', 'deleted', 'errored', 'unsuccessful',
+      'unconfirmed', 'notconfirmed', 'notfound', 'unavailable',
+      'gone'].includes(name) &&
         trueFlag) return true;
-    if ((name === 'status' || name === 'state') &&
+    if ((name === 'status' || name === 'state' ||
+          name === 'result' || name === 'outcome' ||
+          name === 'verdict') &&
         typeof value === 'string' &&
-        FAILURE_STATUSES.has(value.toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''))) {
+        (FAILURE_STATUSES.has(value.toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')) ||
+          /(^|-)(error|failed|failure|unavailable)(-|$)/
+            .test(value.toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-')))) {
       return true;
+    }
+    if ((name === 'evidencetier' || name === 'tier') &&
+        value !== 'live' && value !== 'fetch') return true;
+  }
+  return false;
+}
+// Document level stays container-shallow; inside an item the
+// check runs deep, so an error in its owner/channel/result
+// object excludes that item. Past the entry budget the item
+// is excluded unscanned rather than counted clean.
+function hasErrorPayload(json, deep = false) {
+  if (!deep) return errorFields(json, true);
+  const seen = new WeakSet();
+  const stack = [[json, true]];
+  let budget = 100_000;
+  while (stack.length > 0) {
+    const [current, top] = stack.pop();
+    if (!current || typeof current !== 'object' || seen.has(current)) {
+      continue;
+    }
+    seen.add(current);
+    if (!Array.isArray(current) && errorFields(current, top)) return true;
+    for (const value of Object.values(current)) {
+      if (budget-- <= 0) return true;
+      if (value && typeof value === 'object') stack.push([value, false]);
     }
   }
   return false;
 }
 const countDistinct = (list, idOf) =>
   Array.isArray(list) && list.length <= MAX_ITEMS
-    ? new Set(list.filter((item) => !hasErrorPayload(item))
+    ? new Set(list.filter((item) => !hasErrorPayload(item, true))
         .map(idOf).filter((id) => id != null).map(String)).size
     : 0;
 const countWith = (list, key) =>
@@ -183,12 +233,18 @@ export const plans = [
       'https://api-v2.soundcloud.com/mixed-selections?limit=20&linked_partitioning=1',
     needsClientId: true,
     items: (json) => countDistinct(json?.collection, (row) => {
-      if (isId(row?.track?.id)) return `track:${row.track.id}`;
-      if (isId(row?.playlist?.id)) return `playlist:${row.playlist.id}`;
+      if (isId(row?.track?.id) && !hasErrorPayload(row.track, true)) {
+        return `track:${row.track.id}`;
+      }
+      if (isId(row?.playlist?.id) &&
+          !hasErrorPayload(row.playlist, true)) {
+        return `playlist:${row.playlist.id}`;
+      }
       const item = Array.isArray(row?.items?.collection) &&
         row.items.collection.length <= MAX_ITEMS
         ? row.items.collection.find(
-            (entry) => isId(entry?.id) && !hasErrorPayload(entry) &&
+            (entry) => isId(entry?.id) &&
+              !hasErrorPayload(entry, true) &&
               (entry.kind === 'track' || entry.kind === 'playlist'))
         : null;
       return item ? `${item.kind}:${item.id}` : null;
@@ -231,8 +287,16 @@ export const plans = [
       `?fields=${encodeURIComponent(DM_VIDEO_FIELDS)}` +
       '&sort=trending&limit=20&page=1',
     items: (json) => countDistinct(json?.list, (item) =>
-      isId(item?.id) && item.private !== true &&
-        item.published !== false ? item.id : null),
+      isId(item?.id) &&
+        !(item.private === true || item.private === 1 ||
+          (typeof item.private === 'string' &&
+            ['true', 'yes', '1'].includes(
+              item.private.trim().toLowerCase()))) &&
+        !(item.published === false || item.published === 0 ||
+          (typeof item.published === 'string' &&
+            ['false', 'no', '0'].includes(
+              item.published.trim().toLowerCase())))
+        ? item.id : null),
     error: (json) => (json?.error ? 'API error' : null),
   },
   {
@@ -259,12 +323,35 @@ export const plans = [
     url:
       'https://tilvids.com/api/v1/videos' +
       '?start=0&count=20&sort=-trending&nsfw=false',
-    items: (json) => countDistinct(json?.data, (item) => {
-      for (const key of ['uuid', 'shortUUID', 'id']) {
-        if (isId(item?.[key])) return `${key}:${item[key]}`;
+    items: (json) => {
+      if (!Array.isArray(json?.data) || json.data.length > MAX_ITEMS) {
+        return 0;
       }
-      return null;
-    }),
+      // An item naming itself under two id keys links those
+      // names, so a second listing under either is one item.
+      const idSets = json.data
+        .filter((item) => !hasErrorPayload(item, true))
+        .map((item) => ['uuid', 'shortUUID', 'id']
+          .filter((key) => isId(item?.[key]))
+          .map((key) => `${key}:${item[key]}`))
+        .filter((ids) => ids.length > 0);
+      const parent = idSets.map((_, i) => i);
+      const find = (i) => {
+        while (parent[i] !== i) {
+          parent[i] = parent[parent[i]];
+          i = parent[i];
+        }
+        return i;
+      };
+      const owner = new Map();
+      idSets.forEach((ids, i) => {
+        for (const id of ids) {
+          if (owner.has(id)) parent[find(i)] = find(owner.get(id));
+          else owner.set(id, i);
+        }
+      });
+      return new Set(idSets.map((_, i) => find(i))).size;
+    },
     error: (json) => (json?.detail || json?.error ? 'API error' : null),
   },
 ];

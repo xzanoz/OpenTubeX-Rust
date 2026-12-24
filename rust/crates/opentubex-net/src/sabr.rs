@@ -105,6 +105,25 @@ const MAX_UMP_METADATA_BYTES: usize = 1024 * 1024;
 /// allocate up to the whole response budget.
 const MAX_XTAGS_BYTES: usize = 256;
 
+/// Longest format-id string accepted: itag (10 digits), separator,
+/// lastModified (20 digits), separator, and xtags at its cap. A
+/// longer string is judged before its digit runs are scanned or
+/// its xtags copied.
+const MAX_FORMAT_ID_BYTES: usize = 10 + 1 + 20 + 1 + MAX_XTAGS_BYTES;
+
+/// Longest mime type kept on a format. A real `mimeType` with its
+/// codecs parameter is well under this; a longer one is not copied
+/// into the manifest (where XML escaping would multiply it).
+const MAX_MIME_TYPE_BYTES: usize = 256;
+
+/// Most formats one manifest may carry, and the longest scheme
+/// naming its segment URIs. Real adaptive sets are a few dozen
+/// formats under a short scheme; the caps bound the grouping walk
+/// (quadratic in distinct mime types) and the manifest strings a
+/// hostile format list can expand into.
+const MAX_MANIFEST_FORMATS: usize = 1024;
+const MAX_MANIFEST_SCHEME_BYTES: usize = 64;
+
 /// `Number.MAX_SAFE_INTEGER`: timeline values past it lose integer
 /// precision in the bridge, so they name no usable position.
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
@@ -235,6 +254,9 @@ impl FormatId {
     /// `parseSabrFormatId`: only the first two separators are
     /// structural. `None` on a string that is not a format id.
     pub fn parse(text: &str) -> Option<Self> {
+        if text.len() > MAX_FORMAT_ID_BYTES {
+            return None;
+        }
         let (itag, rest) = text.split_once('-')?;
         let (last_modified, xtags) = rest.split_once('-')?;
         if xtags.len() > MAX_XTAGS_BYTES {
@@ -875,6 +897,10 @@ impl SabrSession {
         {
             self.playback_cookie = Some(cookie.clone());
         }
+        // A hand-built session may carry an active list past the
+        // entry cap; cut it before the membership sets below copy
+        // it, not only in the rebuild at the end.
+        self.active_context_types.truncate(MAX_UMP_METADATA_ENTRIES);
         // Membership and byte totals are tracked once, not rescanned
         // per event: at the entry cap, linear scans would make one
         // small response cost entries-squared comparisons.
@@ -972,11 +998,28 @@ impl SabrSession {
     /// `(contexts to send, types held back)` for the next request,
     /// `prepareSabrContexts` in the source.
     pub fn request_contexts(&self) -> (Vec<SabrContext>, Vec<i32>) {
-        let active: HashSet<i32> = self.active_context_types.iter().copied().collect();
+        // The session budgets hold here too, not only in `apply`:
+        // a hand-built session must not clone an unbounded context
+        // map (or active list) into every request before the
+        // request budget can judge it. A value that would pass the
+        // shared byte budget is held back instead of copied.
+        let active: HashSet<i32> = self
+            .active_context_types
+            .iter()
+            .take(MAX_UMP_METADATA_ENTRIES)
+            .copied()
+            .collect();
         let mut send = Vec::new();
         let mut unsent = Vec::new();
+        let mut send_bytes = 0usize;
         for (context_type, value) in &self.contexts {
-            if active.contains(context_type) {
+            if send.len() + unsent.len() >= MAX_UMP_METADATA_ENTRIES {
+                break;
+            }
+            if active.contains(context_type)
+                && send_bytes.saturating_add(value.len()) <= MAX_UMP_METADATA_BYTES
+            {
+                send_bytes += value.len();
                 send.push(SabrContext {
                     context_type: *context_type,
                     value: value.clone(),
@@ -1812,7 +1855,13 @@ impl SabrFormat {
         Self {
             // Saturate, never wrap: 2^32 + 251 must not alias itag 251.
             format_id: FormatId::new(i32::try_from(format.itag).unwrap_or(i32::MAX)),
-            mime_type: format.mime_type.clone(),
+            // An over-long mime type names no usable format; do
+            // not copy it onward toward the manifest.
+            mime_type: if format.mime_type.len() <= MAX_MIME_TYPE_BYTES {
+                format.mime_type.clone()
+            } else {
+                String::new()
+            },
             bitrate: format.bitrate,
             width: format.width,
             height: format.height,
@@ -1978,6 +2027,13 @@ impl InitIndex {
     pub fn apply_to(&self, format: &mut SabrFormat) {
         format.init_range = Some((self.init_range.start, self.init_range.end));
         format.index_range = Some((self.index_range.start, self.index_range.end));
+        // A hand-built index past the reference cap is not cloned
+        // into the format for `segment_references` to refuse after
+        // the copy; the parsed indexes never reach it.
+        if self.references.len() > MAX_SEGMENT_REFERENCES {
+            format.segments = Vec::new();
+            return;
+        }
         format.segments = self
             .references
             .iter()
@@ -2723,7 +2779,13 @@ pub fn dash_manifest(
     server_abr_streaming_url: &str,
     options: &ManifestOptions,
 ) -> Option<DashManifest> {
-    if server_abr_streaming_url.trim().is_empty() || options.segment_duration_ms == 0 {
+    // Lengths before the trim scan, as in the bridge request.
+    if server_abr_streaming_url.len() > MAX_SABR_URL_BYTES
+        || options.scheme.len() > MAX_MANIFEST_SCHEME_BYTES
+        || formats.len() > MAX_MANIFEST_FORMATS
+        || server_abr_streaming_url.trim().is_empty()
+        || options.segment_duration_ms == 0
+    {
         return None;
     }
     let mut seen: HashSet<String> = HashSet::new();
@@ -2736,6 +2798,7 @@ pub fn dash_manifest(
         // hand-built format; received ones cap at the bridge)
         // must not be copied into every manifest string.
         if format.format_id.itag <= 0
+            || format.mime_type.len() > MAX_MIME_TYPE_BYTES
             || format
                 .format_id
                 .xtags
@@ -4454,6 +4517,100 @@ mod tests {
         assert_eq!(send.len(), 1);
         assert_eq!(send[0].value, b"value");
         assert!(unsent.is_empty());
+    }
+
+    #[test]
+    fn hostile_format_and_session_inputs_are_budgeted_before_copying() {
+        // A format id at the exact field widths parses; a digit
+        // run past them is refused whole, not scanned and aliased.
+        let max_id = format!("{}-{}-{}", i32::MAX, u64::MAX, "x".repeat(MAX_XTAGS_BYTES));
+        assert_eq!(max_id.len(), MAX_FORMAT_ID_BYTES);
+        assert!(FormatId::parse(&max_id).is_some());
+        assert_eq!(
+            FormatId::parse(&format!("{}251-0-", "0".repeat(MAX_FORMAT_ID_BYTES))),
+            None
+        );
+
+        // Manifest inputs past their budgets produce no manifest:
+        // too many formats, an over-long scheme or session URL, and
+        // a format whose mime type would multiply through XML
+        // escaping.
+        let url = "https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=1";
+        let many = vec![timeline_format(None); MAX_MANIFEST_FORMATS + 1];
+        assert_eq!(dash_manifest(&many, url, &ManifestOptions::default()), None);
+        let one = [timeline_format(None)];
+        assert_eq!(
+            dash_manifest(
+                &one,
+                url,
+                &ManifestOptions {
+                    scheme: "s".repeat(MAX_MANIFEST_SCHEME_BYTES + 1),
+                    ..ManifestOptions::default()
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            dash_manifest(
+                &one,
+                &format!("{url}{}", "x".repeat(MAX_SABR_URL_BYTES)),
+                &ManifestOptions::default()
+            ),
+            None
+        );
+        let mut long_mime = timeline_format(None);
+        long_mime.mime_type = format!("audio/mp4; codecs=\"{}\"", "&".repeat(MAX_MIME_TYPE_BYTES));
+        assert_eq!(
+            dash_manifest(&[long_mime], url, &ManifestOptions::default()),
+            None
+        );
+
+        // A hand-built session past the entry and byte budgets is
+        // cut before its contexts are cloned for a request, and
+        // its active list is cut before `apply` copies it into
+        // membership sets.
+        let mut session = SabrSession::new(url);
+        for context_type in 1..=(MAX_UMP_METADATA_ENTRIES as i32 + 10) {
+            session.contexts.insert(context_type, vec![1]);
+            session.active_context_types.push(context_type);
+        }
+        let (send, unsent) = session.request_contexts();
+        assert_eq!(send.len() + unsent.len(), MAX_UMP_METADATA_ENTRIES);
+        session.apply(&ParsedResponse::default());
+        assert!(session.active_context_types.len() <= MAX_UMP_METADATA_ENTRIES);
+
+        let mut session = SabrSession::new(url);
+        session.contexts.insert(1, vec![0; MAX_UMP_METADATA_BYTES]);
+        session.contexts.insert(2, vec![0]);
+        session.active_context_types = vec![1, 2];
+        let (send, unsent) = session.request_contexts();
+        assert_eq!(send.len(), 1);
+        assert_eq!(unsent, vec![2]);
+
+        // A hand-built index past the reference cap is not cloned
+        // into a format.
+        let index = InitIndex {
+            init_range: ByteRange { start: 0, end: 0 },
+            index_range: ByteRange { start: 1, end: 1 },
+            init_data: Vec::new(),
+            index_data: Vec::new(),
+            timescale: 1000,
+            earliest_presentation_time: 0,
+            first_offset: 0,
+            references: vec![
+                SidxReference {
+                    sequence_number: 1,
+                    start_byte: 0,
+                    end_byte: 0,
+                    start_ms: 0,
+                    end_ms: 1,
+                };
+                MAX_SEGMENT_REFERENCES + 1
+            ],
+        };
+        let mut format = timeline_format(None);
+        index.apply_to(&mut format);
+        assert!(format.segments.is_empty());
     }
 
     #[test]

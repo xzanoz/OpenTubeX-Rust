@@ -22,6 +22,7 @@ test('initial gate JSON: passed false, manual items owed, surfaces split', () =>
   const gate = JSON.parse(match[1])
   assert.equal(gate.passed, false)
   assert.equal(gate.runAllCompleted, false)
+  assert.equal(gate.runAllCompletedAt, null)
   assert.deepEqual(gate.page,
     { origin: null, path: null, queryOrHashPresent: null })
   assert.equal(gate.dist, null)
@@ -126,9 +127,9 @@ test('no false pass: run-all coherence, exact 404, stamp, height', () => {
   // (or a late settle after a run-all timeout) clears it, so stale
   // passes from before a rebuild cannot combine into the verdict.
   assert.match(html,
-    /runAllOk &&\s*RUN_ALL_IDS\.every\(id => gate\.checks\[id\]\.status === 'pass'\) &&\s*gate\.dist\?\.wasm\?\.sha256 && gate\.dist\?\.indexSha256 &&\s*resourceObserverOk &&\s*gate\.loadProblems\.length === 0 &&\s*gate\.checks\.extractor\.status === 'pass'/)
+    /runAllOk && runAllCompletedAt &&\s*RUN_ALL_IDS\.every\(id => gate\.checks\[id\]\.status === 'pass'\) &&\s*gate\.dist\?\.wasm\?\.sha256 && gate\.dist\?\.indexSha256 &&[\s\S]*?resourceObserverOk &&\s*gate\.loadProblems\.length === 0 &&[\s\S]*?gate\.checks\.extractor\.status === 'pass'/)
   assert.match(html,
-    /if \(!inRunAll && RUN_ALL_IDS\.includes\(id\)\) runAllOk = false/)
+    /if \(!inRunAll && RUN_ALL_IDS\.includes\(id\)\) \{\s*runAllOk = false\s*runAllCompletedAt = null\s*\}/)
   assert.match(html, /gate\.runAllCompleted = runAllOk/)
   // The deliberate missing-Shaka import is excused by exact URL
   // only, not by any same-named file anywhere.
@@ -279,4 +280,27 @@ test('no false pass: encoded traversal, junk payloads, stalled player', () => {
   // still advance when sampled a second later.
   assert.match(html, /const advanced = video\.currentTime - sampledAt/)
   assert.match(html, /advanced >= 0\.25/)
+})
+
+test('no false pass: extractor pin, session order, plain secure page', () => {
+  // A console-added select option pointing at a fake local
+  // youtubei.js must not earn automated-observed: the verdict
+  // binds the extractor detail to the two pinned CDN builds.
+  assert.match(html, /const EXTRACTOR_URLS = \[/)
+  assert.match(html, /https:\/\/esm\.sh\/youtubei\.js@18\.3\.0\/web/)
+  assert.match(html,
+    /EXTRACTOR_URLS\.some\(url =>\s*gate\.checks\.extractor\.detail ===/)
+  // Extractor/bgutils passes from before the run-all that earned
+  // the verdict mix two sessions; both must be stamped at or
+  // after run-all completed, and the stamp clears with runAllOk.
+  assert.match(html,
+    /gate\.checks\.extractor\.at >= runAllCompletedAt/)
+  assert.match(html, /gate\.checks\.bgutils\.at >= runAllCompletedAt/)
+  assert.match(html,
+    /runAllCompletedAt = ok \? new Date\(\)\.toISOString\(\) : null/)
+  // A flagged query/hash URL or an insecure origin earns no
+  // automated-observed, and every dist asset hash must stand.
+  assert.match(html, /isSecureContext && !gate\.page\.queryOrHashPresent/)
+  assert.match(html,
+    /gate\.dist\.assets\.every\(asset => asset\.bytes && asset\.sha256\)/)
 })

@@ -937,3 +937,35 @@ test('claim spellings, failure flags, and wrapper labels veto', () => {
     assert.equal(report.passed, false, JSON.stringify(wrapper))
   }
 })
+
+test('result claims, junk ids, and wrapper verdicts veto the pass', () => {
+  for (const mutate of [
+    (s) => { s.chat.result = 'failed' },
+    (s) => { s.chat.verdict = 'manual-pending' },
+    (s) => { s.chat.evidenceTier = 'fixture' },
+    (s) => { s.chat.detail = { state: 'send-failed' } },
+    (s) => { s.chat.successful = false },
+    (s) => { s.chat.errMsg = 'boom' },
+    (s) => { s.chat.notFound = true },
+    (s) => { s.chat.messages = [{ id: '0' }] },
+    (s) => { s.passkey = 'msg-1' },
+    (s) => { s.keystore = 'msg-1' },
+  ]) {
+    const snapshot = complete({ live: true })
+    mutate(snapshot)
+    assert.equal(recordTwitchAccountEvidence(snapshot).passed, false)
+  }
+  // A long secret truncated to id length is still scrubbed.
+  const truncated = complete({ live: true })
+  truncated.token = 'm'.repeat(64) + 'tail'
+  truncated.chat.messages = [{ id: 'm'.repeat(64) }]
+  const scrubbed = recordTwitchAccountEvidence(truncated)
+  assert.deepEqual(
+    [scrubbed.passed, scrubbed.sections.chat.ids], [false, []])
+  // A wrapper claiming failed beside a complete skeleton vetoes.
+  const wrapped = recordTwitchAccountEvidence({
+    recorderSnapshot: complete({ live: true }),
+    verdict: 'failed'
+  })
+  assert.equal(wrapped.passed, false)
+})

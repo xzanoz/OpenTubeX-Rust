@@ -184,3 +184,41 @@ test('duplicate targets and claim-shaped errors veto', async () => {
     assert.equal(result.ok, false, JSON.stringify(payload));
   }
 });
+
+test('container errors, junk ids, and string flags do not pass', async () => {
+  for (const payload of [
+    { acronym: '38c3', meta: { error: 'gone' }, events: [{ guid: 'g1' }] },
+    { acronym: '38c3', status: 'internal_error', events: [{ guid: 'g1' }] },
+    { acronym: '38c3', successful: false, events: [{ guid: 'g1' }] },
+    { acronym: '38c3', result: 'failed', events: [{ guid: 'g1' }] },
+    { acronym: '38c3', events: [{ guid: '0' }] },
+    { acronym: '38c3', events: [{ guid: 'error' }] },
+  ]) {
+    mockFetch([['api.media.ccc.de', payload]]);
+    const result = await run.mediaccc('38c3');
+    assert.equal(result.ok, false, JSON.stringify(payload));
+  }
+  // Private/unpublished in string form are still not rendered.
+  mockFetch([
+    ['api.dailymotion.com/user/example/videos', {
+      list: [{ id: 'x1', private: 'true', published: 'false' }],
+    }],
+    ['api.dailymotion.com/user/example', { id: 'u1', username: 'example' }],
+  ]);
+  assert.deepEqual(
+    [(await run.dailymotion('example')).items], [0]);
+  // A live entry must name an actual live status for this uid.
+  for (const entry of [{ foo: 1 }, { uid: 999, liveStatus: 0 }]) {
+    mockFetch([
+      ['app.bilibili.com', {
+        code: 0,
+        data: {
+          card: { mid: 2 },
+          archive: { item: [{ bvid: 'BV1' }] },
+        },
+      }],
+      ['api.live.bilibili.com', { code: 0, data: { 2: entry } }],
+    ]);
+    assert.equal((await run.bilibili('2')).ok, false, JSON.stringify(entry));
+  }
+});

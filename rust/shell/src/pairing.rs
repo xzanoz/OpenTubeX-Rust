@@ -45,7 +45,9 @@ use hpke::rand_core::{Infallible, TryCryptoRng, TryRng};
 use hpke::{Deserializable, Kem as _, OpModeR, OpModeS, PskBundle, Serializable};
 use opentubex_core::sync_pairing_payload::{create_pairing_invite_payload, PairingInvite};
 use opentubex_core::sync_pairing_transfer::{create_pairing_invite, EntropySource, PairingHpke};
-use opentubex_core::sync_server_pairing::{PAIRING_SECRET_BYTES, X25519_PUBLIC_KEY_BYTES};
+use opentubex_core::sync_server_pairing::{
+    HPKE_INFO, MAX_ENCRYPTED_PAYLOAD_BYTES, PAIRING_SECRET_BYTES, X25519_PUBLIC_KEY_BYTES,
+};
 
 /// The one suite this adapter runs, named once so seal and
 /// open cannot drift apart: DHKEM(X25519, HKDF-SHA256),
@@ -54,6 +56,20 @@ use opentubex_core::sync_server_pairing::{PAIRING_SECRET_BYTES, X25519_PUBLIC_KE
 type PairingKem = hpke::kem::X25519HkdfSha256;
 type PairingKdf = hpke::kdf::HkdfSha256;
 type PairingAead = hpke::aead::AesGcm256;
+
+/// Payload caps from the framed wire format (version byte +
+/// encapsulated key + ciphertext, at most
+/// [`MAX_ENCRYPTED_PAYLOAD_BYTES`]): the largest plaintext and
+/// ciphertext this adapter will touch, so a direct caller
+/// cannot make it seal or open past what the relay framing
+/// accepts. Additional data is the encryption-context JSON
+/// (well under the same bound); it is capped there too.
+const MAX_PLAINTEXT_BYTES: usize = MAX_ENCRYPTED_PAYLOAD_BYTES - 1 - X25519_PUBLIC_KEY_BYTES - 16;
+const MAX_CIPHERTEXT_BYTES: usize = MAX_ENCRYPTED_PAYLOAD_BYTES - 1 - X25519_PUBLIC_KEY_BYTES;
+
+/// The PSK id is the session id string: 32 bytes as unpadded
+/// base64url, 43 characters.
+const PSK_ID_BYTES: usize = 43;
 
 /// Why the pairing exchange refuses, in words the renderer can
 /// show as-is. It names the missing piece instead of a generic
@@ -175,11 +191,19 @@ fn to_array32(bytes: &[u8]) -> [u8; X25519_PUBLIC_KEY_BYTES] {
 /// The protocol's PSK bundle, or `None`. The crate accepts a
 /// bundle whose PSK and id are both empty and then runs PSK
 /// mode as unauthenticated base mode, so the seam pins the
-/// wire shape itself: exactly the 32-byte pairing secret and
-/// a nonempty id (the session id string). Anything else
-/// fails closed before any entropy is drawn.
+/// wire shape itself: exactly the 32-byte pairing secret,
+/// nonzero (an all-zero secret is known to anyone who saw the
+/// session id, so it authenticates nobody), and the session
+/// id string as the id (43 base64url characters). Anything
+/// else fails closed before any entropy is drawn.
 fn psk_bundle<'a>(psk_id: &'a [u8], psk: &'a [u8]) -> Option<PskBundle<'a>> {
-    if psk.len() != PAIRING_SECRET_BYTES || psk_id.is_empty() {
+    if psk.len() != PAIRING_SECRET_BYTES
+        || is_all_zero(psk)
+        || psk_id.len() != PSK_ID_BYTES
+        || !psk_id
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+    {
         return None;
     }
     PskBundle::new(psk, psk_id).ok()
@@ -235,9 +259,11 @@ impl PairingHpke for ShellHpke {
         // low-order point the crate would only reject after
         // minting an ephemeral key pair.
         if is_all_zero(recipient_public_key)
-            || info.is_empty()
+            || info != HPKE_INFO
             || additional_data.is_empty()
+            || additional_data.len() > MAX_ENCRYPTED_PAYLOAD_BYTES
             || plaintext.is_empty()
+            || plaintext.len() > MAX_PLAINTEXT_BYTES
         {
             return None;
         }
@@ -283,9 +309,11 @@ impl PairingHpke for ShellHpke {
         // refuse here instead of relying on the DH check.
         if is_all_zero(recipient_key.as_bytes())
             || is_all_zero(encapsulated_key)
-            || info.is_empty()
+            || info != HPKE_INFO
             || additional_data.is_empty()
+            || additional_data.len() > MAX_ENCRYPTED_PAYLOAD_BYTES
             || ciphertext.len() <= 16
+            || ciphertext.len() > MAX_CIPHERTEXT_BYTES
         {
             return None;
         }
@@ -573,10 +601,11 @@ mod tests {
             &'a [u8],
             &'a [u8],
         );
-        let cases: [SealCase<'_>; 7] = [
+        let zero_psk = [0u8; PAIRING_SECRET_BYTES];
+        let cases: [SealCase<'_>; 10] = [
             (
                 &public_key,
-                b"session",
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
                 &[],
                 HPKE_INFO,
                 b"context",
@@ -585,7 +614,7 @@ mod tests {
             (&public_key, b"", &[], HPKE_INFO, b"context", b"payload"),
             (
                 &public_key,
-                b"session",
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
                 &psk[..16],
                 HPKE_INFO,
                 b"context",
@@ -593,10 +622,56 @@ mod tests {
             ),
             (&public_key, b"", &psk, HPKE_INFO, b"context", b"payload"),
             (
-                &[0u8; 32], b"session", &psk, HPKE_INFO, b"context", b"payload",
+                &[0u8; 32],
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+                &psk,
+                HPKE_INFO,
+                b"context",
+                b"payload",
             ),
-            (&public_key, b"session", &psk, b"", b"context", b"payload"),
-            (&public_key, b"session", &psk, HPKE_INFO, b"", b"payload"),
+            (
+                &public_key,
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+                &psk,
+                b"",
+                b"context",
+                b"payload",
+            ),
+            (
+                &public_key,
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+                &psk,
+                HPKE_INFO,
+                b"",
+                b"payload",
+            ),
+            // A short PSK id is not a session id string, an
+            // all-zero PSK authenticates nobody, and only the
+            // protocol's exact info string seals.
+            (
+                &public_key,
+                b"session",
+                &psk,
+                HPKE_INFO,
+                b"context",
+                b"payload",
+            ),
+            (
+                &public_key,
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+                &zero_psk,
+                HPKE_INFO,
+                b"context",
+                b"payload",
+            ),
+            (
+                &public_key,
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+                &psk,
+                b"OpenTubeX key pairing v2",
+                b"context",
+                b"payload",
+            ),
         ];
         for (key, psk_id, psk, info, additional_data, plaintext) in cases {
             let mut entropy = CountingEntropy::default();
@@ -618,7 +693,7 @@ mod tests {
             .seal(
                 &mut entropy,
                 &public_key,
-                b"session",
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
                 &psk,
                 HPKE_INFO,
                 b"context",
@@ -626,13 +701,36 @@ mod tests {
             )
             .is_none());
         assert_eq!(entropy.fills, 0);
+        // Past the framed payload cap, plaintext and additional
+        // data refuse before entropy too.
+        for (additional_data, plaintext) in [
+            (
+                vec![b'x'; MAX_ENCRYPTED_PAYLOAD_BYTES + 1],
+                b"payload".to_vec(),
+            ),
+            (b"context".to_vec(), vec![b'x'; MAX_PLAINTEXT_BYTES + 1]),
+        ] {
+            let mut entropy = CountingEntropy::default();
+            assert!(hpke
+                .seal(
+                    &mut entropy,
+                    &public_key,
+                    b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+                    &psk,
+                    HPKE_INFO,
+                    &additional_data,
+                    &plaintext,
+                )
+                .is_none());
+            assert_eq!(entropy.fills, 0);
+        }
         // The well-formed call does draw, and seals.
         let mut entropy = CountingEntropy::default();
         assert!(hpke
             .seal(
                 &mut entropy,
                 &public_key,
-                b"session",
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
                 &psk,
                 HPKE_INFO,
                 b"context",
@@ -653,7 +751,7 @@ mod tests {
             .seal(
                 &mut ZeroEntropy,
                 &public_key,
-                b"session",
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
                 &[9u8; PAIRING_SECRET_BYTES],
                 HPKE_INFO,
                 b"context",
@@ -673,7 +771,7 @@ mod tests {
             .seal(
                 &mut FixedEntropy(7),
                 &public_key,
-                b"session",
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
                 &psk,
                 HPKE_INFO,
                 b"context",
@@ -699,7 +797,7 @@ mod tests {
                 &mut hpke,
                 &recipient_key,
                 &encapsulated_key,
-                b"session",
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
                 &psk,
                 HPKE_INFO,
                 b"context",
@@ -723,7 +821,7 @@ mod tests {
                 &mut hpke,
                 &recipient_key,
                 &encapsulated_key,
-                b"session",
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
                 &psk[..16],
                 HPKE_INFO,
                 b"context",
@@ -733,7 +831,7 @@ mod tests {
                 &mut hpke,
                 &zero_key,
                 &encapsulated_key,
-                b"session",
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
                 &psk,
                 HPKE_INFO,
                 b"context",
@@ -743,7 +841,7 @@ mod tests {
                 &mut hpke,
                 &recipient_key,
                 &[0u8; 32],
-                b"session",
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
                 &psk,
                 HPKE_INFO,
                 b"context",
@@ -753,7 +851,7 @@ mod tests {
                 &mut hpke,
                 &recipient_key,
                 &encapsulated_key,
-                b"session",
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
                 &psk,
                 b"",
                 b"context",
@@ -763,7 +861,7 @@ mod tests {
                 &mut hpke,
                 &recipient_key,
                 &encapsulated_key,
-                b"session",
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
                 &psk,
                 HPKE_INFO,
                 b"",
@@ -773,11 +871,51 @@ mod tests {
                 &mut hpke,
                 &recipient_key,
                 &encapsulated_key,
-                b"session",
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
                 &psk,
                 HPKE_INFO,
                 b"context",
                 &ciphertext[..16],
+            ),
+            open(
+                &mut hpke,
+                &recipient_key,
+                &encapsulated_key,
+                b"session",
+                &psk,
+                HPKE_INFO,
+                b"context",
+                &ciphertext,
+            ),
+            open(
+                &mut hpke,
+                &recipient_key,
+                &encapsulated_key,
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+                &[0u8; PAIRING_SECRET_BYTES],
+                HPKE_INFO,
+                b"context",
+                &ciphertext,
+            ),
+            open(
+                &mut hpke,
+                &recipient_key,
+                &encapsulated_key,
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+                &psk,
+                b"OpenTubeX key pairing v2",
+                b"context",
+                &ciphertext,
+            ),
+            open(
+                &mut hpke,
+                &recipient_key,
+                &encapsulated_key,
+                b"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+                &psk,
+                HPKE_INFO,
+                b"context",
+                &vec![0u8; MAX_CIPHERTEXT_BYTES + 1],
             ),
         ] {
             assert_eq!(refused, None);

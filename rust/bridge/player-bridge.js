@@ -5096,8 +5096,9 @@ export function externalGateVerdict(evidence = {}) {
  * (opt-in Shaka EME/media probe), externalPlatform /
  * externalFetch (caller-observed external-route evidence, judged
  * by externalGateVerdict; the external-route check stays manual
- * whatever they say). Never claims a pass: see the honesty rules
- * above.
+ * whatever they say). Overrides are named in `overridesUsed` and
+ * withhold the live verdict: stub evidence is diagnostics, never
+ * a phone run. Never claims a pass: see the honesty rules above.
  */
 export async function browserGate(options = {}) {
   const {
@@ -5122,6 +5123,14 @@ export async function browserGate(options = {}) {
   const win = options?.window ?? globalThis.window ?? globalThis
   const nav = options?.navigator ?? win?.navigator ?? globalThis.navigator ?? null
   const doc = options?.document ?? win?.document ?? globalThis.document ?? null
+  // Caller-supplied stand-ins are diagnostics, not phone evidence:
+  // a stub window/player can manufacture every signal below, so
+  // the report names each override used and the live verdict is
+  // withheld while any is present. The runbook call
+  // (browserGate({ sampleMs: 2000 }) in the dist app, or the send
+  // JSON path) passes none.
+  const overridesUsed = ['player', 'shaka', 'video', 'window',
+    'navigator', 'document'].filter(name => options?.[name] != null)
   const checks = []
 
   const inBrowser = !!(win && doc && nav)
@@ -5162,23 +5171,35 @@ export async function browserGate(options = {}) {
   // orientation (landscape watch pages are wider than 480) and the
   // long side is not a desktop/tablet window; touch is required so a
   // narrow desktop window cannot earn the pass, pinch zoom must be
-  // reset, and the page must not scroll sideways. Anything else is
-  // 'warn', not 'fail': a desktop run is still useful diagnostics,
-  // it just cannot support the phone verdict below.
+  // reset, and the page must not scroll sideways. The short side
+  // also has a floor (a 200x300 sliver is no phone) and the primary
+  // pointer must be coarse, as the harness viewport check already
+  // requires: a touchscreen laptop in a narrow window has touch
+  // points but a fine primary pointer. Anything else is 'warn', not
+  // 'fail': a desktop run is still useful diagnostics, it just
+  // cannot support the phone verdict below.
   viewport.phoneViewport = viewport.width > 0 && viewport.height > 0 &&
+    Math.min(viewport.width, viewport.height) >= 320 &&
     Math.min(viewport.width, viewport.height) <= 480 &&
+    Math.max(viewport.width, viewport.height) >= 480 &&
     Math.max(viewport.width, viewport.height) <= 1024
   viewport.horizontalOverflow = scrollWidth != null && viewport.width > 0
     ? scrollWidth > viewport.width : null
+  try {
+    viewport.coarsePointer = typeof win?.matchMedia === 'function'
+      ? win.matchMedia('(pointer: coarse)').matches === true : null
+  } catch { viewport.coarsePointer = null }
   const viewportOk = viewport.phoneViewport &&
     viewport.maxTouchPoints > 0 &&
+    viewport.coarsePointer === true &&
     viewport.horizontalOverflow !== true &&
     (viewport.visualScale == null ||
       (viewport.visualScale >= 0.99 && viewport.visualScale <= 1.01))
   viewport.note = viewportOk
     ? 'phone-sized touch viewport, no horizontal overflow'
-    : 'not a phone viewport run: need short side <= 480, long side ' +
-      '<= 1024, touch points, zoom reset, no horizontal overflow'
+    : 'not a phone viewport run: need short side 320-480, long ' +
+      'side 480-1024, touch points, coarse primary pointer, zoom ' +
+      'reset, no horizontal overflow'
   checks.push(gateCheck('viewport', viewportOk ? 'pass' : 'warn', viewport))
 
   const mediaSource = win?.MediaSource ?? win?.ManagedMediaSource ?? null
@@ -5442,11 +5463,15 @@ export async function browserGate(options = {}) {
         ? win.location.pathname : null
     },
     passed: false,
+    overridesUsed,
     // Playback advancing on a desktop window is not the phone gate:
-    // the live verdict also needs the phone viewport check above.
+    // the live verdict also needs the phone viewport check above,
+    // and no caller-supplied stand-in behind any signal.
     verdict: blocked ? 'blocked'
       : liveObserved && viewportOk && doc?.visibilityState === 'visible'
-        ? 'live-playback-observed-manual-pending'
+        ? overridesUsed.length
+          ? 'live-playback-observed-with-overrides-manual-pending'
+          : 'live-playback-observed-manual-pending'
         : 'ready-for-manual-check',
     note: 'passed is always false here: the manual checklist ' +
       'decides the gate, not this report; plain-web-phone items ' +

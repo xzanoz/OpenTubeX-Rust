@@ -283,16 +283,28 @@
 //! magic in every dex entry, and stale-install
 //! removal in the smoke scripts; no live or
 //! desktop run recorded and no P0 status
-//! rose), and `1df54ca` (documentation-label
+//! rose), `1df54ca` (documentation-label
 //! refresh only here: HEAD label, test counts,
 //! and CI state; no item was re-audited and no
-//! P0 status rose). Latest test counts: bridge
-//! 173/173 in total; web 472 and net 184; in the
-//! latest reported CI Conflicts, rust, web, and tvos
-//! succeeded and the rest were still running
-//! or queued when reported; running or queued
-//! is not a pass, and none of that closes a
-//! P0 below.
+//! P0 status rose), and `b6270b9`
+//! (documentation alignment only here: mint
+//! worker respawn, SABR policy parsing, gate
+//! and recorder vetoes, pairing PSK pinning, a
+//! downloads claim guard, and CI scope
+//! tightening, all code, harness, and CI
+//! configuration only; watching still needs no
+//! account, YouTube stays in front with the
+//! external platforms behind the one "Platform
+//! lain" menu, no live run recorded, and no P0
+//! status rose). Latest known test counts: web
+//! 472, net 185, and bridge 183/183 in total. No
+//! CI result for `b6270b9` is recorded here; in
+//! the latest CI reported before it Conflicts,
+//! rust, web, and tvos succeeded and the rest
+//! were still running or queued when reported;
+//! running or queued is not a pass, that report
+//! is not a result for `b6270b9`, and none of
+//! that closes a P0 below.
 //!
 //! This module is documentation plus the pure decisions the wiring
 //! uses (`menu_spec`, `menu_item_visible`, `tauri_accelerator`,
@@ -347,9 +359,9 @@
 //! proof (deep-link delivery, PO mint, SABR/UMP playback
 //! in a packaged shell, presentation transitions) is
 //! missing. The five live-proof P0 gates in
-//! `RUST-MIGRATION.md` all stay open at `1df54ca`:
-//! (1) a PO-token mint inside the packaged app, now
-//! blocked only by live proof, not by missing wiring;
+//! `RUST-MIGRATION.md` all five stay open at `b6270b9`:
+//! (1) a PO-token mint inside the packaged app,
+//! with live proof still missing;
 //! (2) YouTube/SABR playback end to end, sustained and
 //! fully attested; (3) the real-phone browser gate and
 //! the yt.nazuaf.com switch-over it unlocks (not yet
@@ -364,11 +376,13 @@
 //! load-more is wired in code for the non-Twitch and Twitch
 //! home/search routes (`f16d4bc`, Twitch at `9ac8078`), not yet proven
 //! live, so it closes none of the five
-//! P0 gates. Latest counts: web 472 tests
-//! (net 184; bridge 173/173) and the latest
-//! reported CI (Conflicts, rust, web, and tvos
-//! succeeded, the rest still running or queued
-//! when reported) close none of them.
+//! P0 gates. Latest known counts: web 472 tests
+//! (net 185; bridge 183/183) close none of them.
+//! No CI result for `b6270b9` is recorded here;
+//! the latest CI reported before it (Conflicts,
+//! rust, web, and tvos succeeded, the rest still
+//! running or queued when reported) is not a
+//! result for `b6270b9` and closes none of them.
 //! A headless-Chromium harness run did decode
 //! real SABR segments (`currentTime` 2.398 s,
 //! `playbackProven: true`), but `STREAM_PROTECTION_STATUS`
@@ -914,8 +928,8 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      platforms play without a PO token \
                      instead of minting); a live \
                      packaged mint is still unproven, so \
-                     the wiring is code-complete and only \
-                     live proof is missing. (3) \
+                     the wiring exists in code and live \
+                     proof is missing. (3) \
                      sabrUmpRequest plain web: lib.rs \
                      injects the hook into every shell \
                      renderer, forwarding to the registered \
@@ -1233,7 +1247,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     },
 ];
 
-/// The remaining gaps at HEAD `1df54ca`, ranked P0 (SABR
+/// The remaining gaps at HEAD `b6270b9`, ranked P0 (SABR
 /// playback cannot start in a shipped build) through P3
 /// (polish and dedupe). Each entry is (priority, area in
 /// `PARITY_AUDIT`, file evidence), in priority order. The
@@ -1335,9 +1349,15 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// or desktop run and no P0 status rose, and
 /// at `1df54ca` for documentation labels only
 /// (HEAD, test counts, and CI state), with no
-/// item re-audited and no P0 status rose;
-/// latest test counts web 472,
-/// net 184, bridge 173/173,
+/// item re-audited and no P0 status rose, and
+/// at `b6270b9` for mint worker respawn, SABR
+/// policy parsing, gate and recorder vetoes,
+/// pairing PSK pinning, a downloads claim
+/// guard, and CI scope tightening, code,
+/// harness, and CI configuration only with no
+/// live run and no P0 status rose;
+/// latest known test counts web 472,
+/// net 185, bridge 183/183,
 /// bridge Twitch account tests 14/14; the
 /// SoundCloud/PeerTube/Rumble trending endpoint fixes
 /// from `96dd1a3` replace the endpoints that failed the
@@ -1345,10 +1365,12 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// proof claimed, and continuation load-more is
 /// wired in code for the non-Twitch home/search
 /// route and Twitch live/search, not yet proven live;
-/// in the latest reported CI Conflicts, rust,
-/// web, and tvos succeeded and the rest were
-/// still running or queued when reported,
-/// which is not a pass for the rest); the
+/// no CI result for `b6270b9` is recorded here,
+/// and in the latest CI reported before it
+/// Conflicts, rust, web, and tvos succeeded and
+/// the rest were still running or queued when
+/// reported, which is not a pass for the rest
+/// and not a result for `b6270b9`); the
 /// rest stand
 /// as last audited. Closed and therefore absent: the
 /// renderer PO-mint dispatch (opentubex-web

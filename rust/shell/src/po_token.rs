@@ -670,25 +670,47 @@ const MAX_ERROR_CHARS: usize = 300;
 /// control character is redacted whole (no forged log lines
 /// or terminal escapes), and the result is capped. URL-shaped
 /// includes the spellings without a scheme (protocol-relative,
-/// or a bare host carrying a query), and an assignment-shaped
+/// a bare host carrying a query, or a dotted host carrying a
+/// path, whose segments can be session values even with no
+/// query to mark them), and an assignment-shaped
 /// word (`name=value`, or `name:value` with the colon not
 /// merely trailing prose punctuation) is redacted at any
 /// length, since a short session value rides one as easily as
 /// a long token rides a bare word; so are userinfo (`@`), a
-/// `host:port` endpoint, and path-shaped words (a leading `/`
+/// `host:port` endpoint, path-shaped words (a leading `/`
 /// or any `\`), which can carry a proxy credential, the proxy
-/// endpoint, or a local path. The token is never in an error
+/// endpoint, or a local path, and a token-shaped word (32+
+/// websafe characters carrying a digit, punctuation at the
+/// edges aside): a PO token under the length cap is still a
+/// token, while long prose identifiers carry no digit and
+/// survive. The token is never in an error
 /// to begin with; this keeps it that way for everything else.
 fn sanitize_mint_error(message: &str) -> String {
+    fn token_shaped(word: &str) -> bool {
+        let core = word
+            .trim_matches(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '=')));
+        core.len() >= 32
+            && core.bytes().any(|b| b.is_ascii_digit())
+            && core
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+    }
     let mut sanitized = String::new();
     for word in message.split_whitespace() {
         if !sanitized.is_empty() {
             sanitized.push(' ');
         }
         sanitized.push_str(
-            if word.contains("://") || word.starts_with("//") || word.contains('?') {
+            if word.contains("://")
+                || word.starts_with("//")
+                || word.contains('?')
+                || word
+                    .split_once('/')
+                    .is_some_and(|(host, _)| host.contains('.'))
+            {
                 "<url>"
             } else if word.len() > 64
+                || token_shaped(word)
                 || word.contains('=')
                 || word.contains('@')
                 || word.contains('\\')
@@ -1856,7 +1878,7 @@ impl Host {
             std::thread::sleep(POLL_INTERVAL);
         }
         let data_dir = po_token_data_dir(&self.app)?;
-        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = remove_session_dir(&data_dir);
         std::fs::create_dir_all(&data_dir)
             .map_err(|_| "PO token webview data directory could not be created".to_string())?;
         let webview_url = match page {
@@ -2058,6 +2080,38 @@ fn po_token_data_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Strin
         .map_err(|_| "PO token webview data directory is unavailable".to_string())
 }
 
+/// Removes the mint session directory, retrying briefly: the
+/// window close above is asynchronous, so a first removal can
+/// lose to files the closing webview still holds (locked on
+/// Windows), and without a retry that stale session sits in
+/// the cache until some later mint happens to clear it. The
+/// retry is bounded, so a directory that cannot be removed
+/// delays the worker by under half a second, never wedges it.
+/// A symlink at the path is unlinked, never followed: the
+/// directory is shell-owned, so a link there is stale or
+/// planted, and removing through it would delete whatever it
+/// points at (and building on it would write the mint session
+/// there). Returns whether the path is gone.
+fn remove_session_dir(path: &std::path::Path) -> bool {
+    for attempt in 0..10 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let removed = match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => std::fs::remove_file(path),
+            Ok(_) => std::fs::remove_dir_all(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => continue,
+        };
+        match removed {
+            Ok(()) => return true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => {}
+        }
+    }
+    !path.exists()
+}
+
 /// Clears browsing data, closes the minting window, and removes
 /// its data directory, all best-effort.
 fn clear_and_close(app: &tauri::AppHandle) {
@@ -2067,7 +2121,7 @@ fn clear_and_close(app: &tauri::AppHandle) {
         let _ = window.close();
     }
     if let Ok(data_dir) = po_token_data_dir(app) {
-        let _ = std::fs::remove_dir_all(data_dir);
+        let _ = remove_session_dir(&data_dir);
     }
 }
 
@@ -3425,6 +3479,30 @@ mod tests {
             sanitize_mint_error("po-token/challenge-failed: att/get failed with status 403"),
             "po-token/challenge-failed: att/get failed with status 403"
         );
+        // A dotted host carrying a path is a URL even with no
+        // scheme or query to mark it; its segments can be
+        // session values. The att/get stage above has no dot
+        // and stays prose.
+        assert_eq!(
+            sanitize_mint_error("failed www.youtube.com/s/player/abc123"),
+            "failed <url>"
+        );
+        // A token under the length cap is still a token:
+        // token-shaped words redact at 32 websafe characters
+        // carrying a digit, edge punctuation aside, while a
+        // long prose identifier with no digit survives.
+        assert_eq!(
+            sanitize_mint_error("failed Ab3dEf6hIjKlMnOpQrStUvWxYz0123456789-_"),
+            "failed <redacted>"
+        );
+        assert_eq!(
+            sanitize_mint_error("failed (Ab3dEf6hIjKlMnOpQrStUvWxYz0123456789-_),"),
+            "failed <redacted>"
+        );
+        assert_eq!(
+            sanitize_mint_error("failed privateDoNotAccessOrElseTrustedResourceUrlWrappedValue"),
+            "failed privateDoNotAccessOrElseTrustedResourceUrlWrappedValue"
+        );
         // A bridge code is short; one past the cap is dropped
         // like any other forged code instead of riding into
         // the caller error at slot length, and one at the cap
@@ -3451,6 +3529,34 @@ mod tests {
             valid_for_secs: 1.0,
         };
         assert!(!format!("{done:?}").contains("secret-token"));
+    }
+
+    #[test]
+    fn session_dir_removal_clears_stale_and_never_follows_a_link() {
+        let base =
+            std::env::temp_dir().join(format!("opentubex-po-token-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // A stale session tree is removed whole; an absent one
+        // is already clean, not an error to retry.
+        let session = base.join("po-token-webview");
+        std::fs::create_dir_all(session.join("nested")).unwrap();
+        std::fs::write(session.join("nested").join("cookies"), "x").unwrap();
+        assert!(remove_session_dir(&session));
+        assert!(!session.exists());
+        assert!(remove_session_dir(&session));
+        // A symlink at the session path is unlinked, and what
+        // it points at is untouched.
+        #[cfg(unix)]
+        {
+            let target = base.join("elsewhere");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("keep"), "x").unwrap();
+            std::os::unix::fs::symlink(&target, &session).unwrap();
+            assert!(remove_session_dir(&session));
+            assert!(!session.exists());
+            assert!(target.join("keep").exists());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -39,6 +39,8 @@
 #![allow(unexpected_cfgs)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -59,6 +61,18 @@ const DEFAULT_LOCALE: &str = "en";
 /// tens of kilobytes on a real watch page, with `context`
 /// duplicated out of it; four mebibytes is headroom, not a target.
 const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Longest the caller waits for the fetch. The producer's own
+/// budget is 10 seconds per request over at most two requests
+/// (watch page, then `/att/get`), so this is headroom for
+/// parsing, not a second budget: it exists so a fetch stuck
+/// past its own timeouts fails its caller instead of hanging
+/// the command (and the renderer awaiting it) forever. The
+/// fetch itself is not cancelled and keeps the single-flight
+/// guard until it ends, so a timeout never admits a second
+/// concurrent watch-page request.
+#[cfg_attr(attestation_command_standalone, allow(dead_code))]
+const FETCH_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Shell windows a renderer command may come from, mirroring
 /// `renderer_window` in `po_token.rs`; the `po-token` mint
@@ -213,6 +227,22 @@ fn fetch_attestation(video_id: &str, locale: &str) -> Result<Value, String> {
     attestation_json(raw.initial_attestation_data, raw.yt_config, raw.context)
 }
 
+/// Waits for the blocking fetch's result, bounded by
+/// [`FETCH_WAIT_TIMEOUT`]. Both failure shapes are fixed text:
+/// a disconnected channel means the fetch task died (its panic
+/// payload never crosses), and a timeout means it is stuck
+/// past the producer's own budget.
+fn recv_fetch(
+    receiver: Receiver<Result<Value, String>>,
+    timeout: Duration,
+) -> Result<Value, String> {
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err("attestation fetch timed out".to_string()),
+        Err(RecvTimeoutError::Disconnected) => Err("attestation fetch failed".to_string()),
+    }
+}
+
 /// Raw attestation for one video, anonymously, as
 /// `{ initialAttestationData, ytConfig, context }` for the
 /// renderer to merge into the watch document (see the module
@@ -232,16 +262,20 @@ pub async fn attestation_produce(
     let (video_id, locale) = validate_inputs(&video_id, locale.as_deref())?;
     // Single-flight is taken before spawning, so a renderer loop
     // is refused here instead of queueing blocking threads that
-    // only fail; the guard moves into the blocking task, so it
-    // is held until the fetch itself ends even if this caller
-    // goes away first.
+    // only fail; the guard moves into the fetch task, so it is
+    // held until the fetch itself ends even if this caller
+    // times out or goes away first. The wait runs on its own
+    // blocking thread so it can be bounded (see
+    // `FETCH_WAIT_TIMEOUT`) without cancelling the fetch.
     let guard = InFlightGuard::acquire(&IN_FLIGHT)?;
+    let (sender, receiver) = std::sync::mpsc::channel();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
-        fetch_attestation(&video_id, &locale)
-    })
-    .await
-    .map_err(|_| "attestation fetch failed".to_string())?
+        let _ = sender.send(fetch_attestation(&video_id, &locale));
+    });
+    tauri::async_runtime::spawn_blocking(move || recv_fetch(receiver, FETCH_WAIT_TIMEOUT))
+        .await
+        .map_err(|_| "attestation fetch failed".to_string())?
 }
 
 #[cfg(test)]
@@ -356,6 +390,32 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, "attestation result exceeds the size limit");
+    }
+
+    #[test]
+    fn fetch_wait_is_bounded_and_fixed_text() {
+        // A result that arrives passes through, error included.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender.send(Ok(json!({ "ok": true }))).unwrap();
+        assert_eq!(
+            recv_fetch(receiver, Duration::from_secs(1)).unwrap(),
+            json!({ "ok": true })
+        );
+        // A fetch task that dies without sending is a fixed
+        // failure, never its panic payload.
+        let (sender, receiver) = std::sync::mpsc::channel::<Result<Value, String>>();
+        drop(sender);
+        assert_eq!(
+            recv_fetch(receiver, Duration::from_secs(1)).unwrap_err(),
+            "attestation fetch failed"
+        );
+        // A fetch stuck past the wait fails the caller instead
+        // of hanging it; the sender (and its guard) live on.
+        let (_sender, receiver) = std::sync::mpsc::channel::<Result<Value, String>>();
+        assert_eq!(
+            recv_fetch(receiver, Duration::from_millis(10)).unwrap_err(),
+            "attestation fetch timed out"
+        );
     }
 
     #[test]

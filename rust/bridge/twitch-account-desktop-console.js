@@ -51,7 +51,7 @@
   // Bearer/Basic first: otherwise the authorization pattern eats
   // the scheme word and leaves the credential behind.
   const redact = value => value == null ? null : value.slice(0, 2000)
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
+    .replace(/\b(Bearer|Basic)(?:\s*:\s*|\s+)[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
     .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
     // The shapes the shell redactor in desktop-session.sh
     // already strips: a bare JWT, URL userinfo, an
@@ -62,12 +62,16 @@
     .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
       '[redacted]')
     .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@\s"]+@/g, '$1[redacted]@')
-    .replace(/\b(authorization["' ]*[:=]["' ]*)(?!(?:Bearer|Basic)\b)[^\s"',}]+(?:\s+[^\s"',}]+)?/gi,
+    .replace(/\b(authorization["' ]*[:=]["' ]*)(?!(?:Bearer|Basic)\b)[^\n\r"}]*/gi,
       '$1[redacted]')
     .replace(/\b(cookie["' ]*[:=]["' ]*)[^\s";]+(?:;\s*[^\s";]+)*/gi,
       '$1[redacted]')
     .replace(/([?&](?:code|otp|sig|signature|auth|key)=)[^&\s"]+/gi,
       '$1[redacted]')
+    // A quoted secret value can contain spaces; the generic
+    // pattern below would redact only its first word.
+    .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:(?!\3)[\s\S])*?\3/gi,
+      '$1$2$3[redacted]$3')
     .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature)[\w-]*)(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
       '$1$2[redacted]').slice(0, 500)
   const pushError = message => {
@@ -176,24 +180,55 @@
     return report.events.slice(events)
       .some(event => confirms(state[key], event[key]))
   }
+  // Sign-in status from the last event that showed an account
+  // state at all: signing in and later signing out (or back
+  // to a pending code) is not a signed-in session, however
+  // clean the earlier state read. Navigating to a page with
+  // no account element shows none of them and changes nothing.
+  const accountStatus = () => {
+    for (let i = report.events.length - 1; i >= 0; i--) {
+      const event = report.events[i]
+      if (event.signedIn) return 'signed-in'
+      if (event.signInCodePending) return 'code-pending'
+      if (event.signInNotWired) return 'not-wired'
+      if (event.signedOut) return 'signed-out'
+    }
+    return 'signed-out'
+  }
+  // A follow bracketed by unpressed -> pressed, then undone
+  // (pressed false again), is not a following session.
+  const followConfirmed = () => {
+    const index = report.clicks
+      .findIndex(c => c.kind === 'follow' && !c.disabled)
+    if (index === -1) return false
+    const { events, state } = clickBaselines[index]
+    if (state.followPressed === true) return false
+    const confirm = report.events
+      .findIndex((event, i) => i >= events && event.followPressed === true)
+    return confirm !== -1 &&
+      !report.events.slice(confirm + 1)
+        .some(event => event.followPressed === false)
+  }
   const skeleton = () => ({
     live: true,
     capturedAt: new Date().toISOString(),
     // The skeleton carries the session's own blemishes, so
     // saving it alone cannot launder an errored or truncated
-    // session into a clean pass once ids are filled.
-    ...(report.errors.length
-      ? { errorCount: report.errors.length } : {}),
+    // session into a clean pass once ids are filled. A chat
+    // error still on screen at finish is one of them.
+    ...(report.errors.length || report.events.at(-1)?.chatError
+      ? {
+          errorCount: report.errors.length +
+            (report.events.at(-1)?.chatError ? 1 : 0)
+        }
+      : {}),
     ...(report.truncated ? { truncated: true } : {}),
     note: 'Fill each empty id from the screen only if it is ' +
       'shown; leave it empty otherwise. Never add a credential, ' +
       'sign-in code, account name, or chat text.',
     signIn: {
       method: 'device-code',
-      status: report.events.some(e => e.signedIn) ? 'signed-in'
-        : report.events.some(e => e.signInCodePending) ? 'code-pending'
-          : report.events.some(e => e.signInNotWired) ? 'not-wired'
-            : 'signed-out',
+      status: accountStatus(),
       user: { id: '' }
     },
     chat: {
@@ -214,8 +249,7 @@
       // Only a click bracketed by unpressed -> pressed claims
       // the follow; already-following stays a non-success
       // status the recorder will not pass.
-      status: bracketed('follow', 'followPressed',
-        (a, b) => a !== true && b === true)
+      status: followConfirmed()
         ? 'following'
         : report.events.some(e => e.followPressed === true)
           ? 'already-following'

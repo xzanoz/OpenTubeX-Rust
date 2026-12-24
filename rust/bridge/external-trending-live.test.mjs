@@ -203,3 +203,33 @@ test('duplicates, floods, generic errors, and empty selection fail', async () =>
   assert.deepEqual(
     [flooded.results[0].ok, flooded.results[0].items], [false, 0]);
 });
+
+test('container and nested item errors veto; linked ids count once', async () => {
+  const odysee = async () => Response.json({
+    result: {
+      error: 'gone',
+      items: [{ claim_id: 'a'.repeat(40) }],
+    },
+  });
+  const vetoed = await runTrending(['odysee'], odysee);
+  assert.deepEqual(
+    [vetoed.results[0].ok, vetoed.results[0].passed], [false, false]);
+
+  const peertube = async () => Response.json({
+    data: [
+      { uuid: 'u1', id: 7, channel: { error: 'gone' } },
+      { uuid: 'u2', id: 8 },
+      { id: 8 },
+    ],
+  });
+  const report = await runTrending(['peertube'], peertube);
+  assert.deepEqual(
+    [report.results[0].ok, report.results[0].items], [true, 1]);
+
+  const mediaccc = async () => Response.json({
+    conferences: [{ acronym: 'error' }, { acronym: '0' }],
+  });
+  const junk = await runTrending(['mediaccc'], mediaccc);
+  assert.deepEqual(
+    [junk.results[0].ok, junk.results[0].items], [false, 0]);
+});

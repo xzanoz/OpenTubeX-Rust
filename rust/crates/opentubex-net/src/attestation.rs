@@ -355,7 +355,6 @@ pub fn parse_watch_page(html: &str) -> Result<RawAttestation, Error> {
     let context = yt_config
         .get("INNERTUBE_CONTEXT")
         .filter(|context| context.is_object())
-        .cloned()
         .ok_or_else(|| {
             Error::Protocol("watch page ytcfg has no INNERTUBE_CONTEXT object".into())
         })?;
@@ -368,6 +367,13 @@ pub fn parse_watch_page(html: &str) -> Result<RawAttestation, Error> {
     }
     let initial_attestation_data = parse_loose_json(attestation_text)?;
     validate_attestation_shape(&initial_attestation_data)?;
+    // The context cap is judged on the borrowed value, before the
+    // clone below copies it out of the config: a context past its
+    // budget must not be duplicated on its way to rejection.
+    if !serialized_within(context, MAX_CONTEXT_BYTES) {
+        return Err(Error::TooLarge { what: "context" });
+    }
+    let context = context.clone();
     let raw = RawAttestation {
         initial_attestation_data,
         yt_config,
@@ -531,10 +537,22 @@ fn interpreter_url(initial: &Value) -> Result<Option<String>, Error> {
     match wrapped {
         Value::Null => Ok(None),
         Value::String(url) if url.is_empty() => Ok(None),
-        Value::String(url) => Ok(Some(match url.strip_prefix("//") {
-            Some(rest) => format!("https://{rest}"),
-            None => url.clone(),
-        })),
+        Value::String(url) => {
+            // Judged before the clone: a caller-built value past
+            // the URL cap must not be copied whole for
+            // `validate_interpreter_url` to refuse after. The
+            // protocol-relative form gains `https:` (6 bytes).
+            let final_len = url.len() + usize::from(url.starts_with("//")) * 6;
+            if final_len > MAX_INTERPRETER_URL_BYTES {
+                return Err(Error::Protocol(
+                    "bgChallenge interpreterUrl is not an https URL".into(),
+                ));
+            }
+            Ok(Some(match url.strip_prefix("//") {
+                Some(rest) => format!("https://{rest}"),
+                None => url.clone(),
+            }))
+        }
         _ => Err(Error::Protocol(
             "bgChallenge interpreterUrl is not a string".into(),
         )),
@@ -1206,6 +1224,25 @@ mod tests {
             parse_watch_page(&big_page),
             Err(Error::TooLarge { what: "watch page" })
         );
+
+        // A context past its budget is refused before it is
+        // cloned out of the config, and an interpreter URL past
+        // its cap before it is cloned out of the challenge.
+        let big_context_page = format!(
+            "ytcfg.set({{\"INNERTUBE_CONTEXT\":{{\"pad\":\"{}\"}}}});\
+             window.ytAtN({{\"R\":{{\"bgChallenge\":{{}}}}}})",
+            "x".repeat(MAX_CONTEXT_BYTES)
+        );
+        assert_eq!(
+            parse_watch_page(&big_context_page),
+            Err(Error::TooLarge { what: "context" })
+        );
+        let mut raw = parse_watch_page(WATCH_PAGE).unwrap();
+        raw.initial_attestation_data["R"]["bgChallenge"]["interpreterUrl"]
+            ["privateDoNotAccessOrElseTrustedResourceUrlWrappedValue"] =
+            json!(format!("//{}", "a".repeat(MAX_INTERPRETER_URL_BYTES)));
+        let error = raw.interpreter_url().unwrap_err();
+        assert!(error.to_string().contains("interpreterUrl"), "{error}");
 
         let big_answer = "x".repeat(MAX_ATT_GET_BYTES + 1);
         let transport = QueueTransport::ok(vec![WATCH_PAGE_NO_INTERPRETER, &big_answer]);

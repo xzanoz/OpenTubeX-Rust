@@ -3650,6 +3650,7 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
       search: '?sig=must-not-ride', hash: '#/watch?v=must-not-ride'
     },
     screen: { width: 390, height: 844, orientation: { type: 'portrait-primary' } },
+    matchMedia: query => ({ matches: query === '(pointer: coarse)' }),
     MediaSource: { isTypeSupported: mime => !mime.includes('av01') },
     OpenTubeXBridge
   }
@@ -3706,7 +3707,13 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   setTimeout(() => { state.currentTime = 5.04 }, 10)
   const live = await gate({ sampleMs: 40 })
   assert.equal(live.passed, false)
-  assert.equal(live.verdict, 'live-playback-observed-manual-pending')
+  // Stub stand-ins manufacture every signal, so the report names
+  // them and withholds the plain live verdict: this JSON must not
+  // read as a real-phone run. The runbook call passes no overrides.
+  assert.deepEqual(live.overridesUsed,
+    ['player', 'shaka', 'video', 'window', 'navigator', 'document'])
+  assert.equal(live.verdict,
+    'live-playback-observed-with-overrides-manual-pending')
   assert.equal(byId(live)['player-live'].status, 'pass')
   assert.equal(byId(live)['player-live'].detail.classification, 'playing-observed')
   assert.equal(byId(live)['player-live'].detail.sample.advancing, true)
@@ -3808,8 +3815,20 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   assert.equal(byId(overflow)['viewport'].status, 'warn')
   assert.equal(byId(overflow)['viewport'].detail.horizontalOverflow, true)
   delete doc.documentElement
+  // A sliver window is no phone, and a touchscreen laptop's fine
+  // primary pointer is not a phone pointer either.
+  win.innerWidth = 200
+  win.innerHeight = 300
+  const sliver = await gate()
+  assert.equal(byId(sliver)['viewport'].status, 'warn')
+  assert.equal(byId(sliver)['viewport'].detail.phoneViewport, false)
   win.innerWidth = 390
   win.innerHeight = 844
+  win.matchMedia = () => ({ matches: false })
+  const finePointer = await gate()
+  assert.equal(byId(finePointer)['viewport'].status, 'warn')
+  assert.equal(byId(finePointer)['viewport'].detail.coarsePointer, false)
+  win.matchMedia = query => ({ matches: query === '(pointer: coarse)' })
 
   // Advancing without a video frame (audio-only or frameless) and
   // advancing in a hidden page earn no live verdict.

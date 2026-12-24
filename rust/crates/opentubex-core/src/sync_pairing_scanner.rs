@@ -52,13 +52,25 @@ pub struct MountPlan {
     pub options: ScannerOptions,
 }
 
-/// An event the caller should emit.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An event the caller should emit. `Debug` is manual: the
+/// scanned code carries the pairing secret (and, for an invite,
+/// the recipient token), so a derived `Debug` would print it
+/// into any log that formats an [`Outcome`].
+#[derive(Clone, PartialEq, Eq)]
 pub enum Emit {
     /// `scan` with the decoded pairing code.
     Scan(String),
     /// `unavailable`: the camera could not start.
     Unavailable,
+}
+
+impl std::fmt::Debug for Emit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Scan(_) => formatter.write_str("Scan([redacted])"),
+            Self::Unavailable => formatter.write_str("Unavailable"),
+        }
+    }
 }
 
 /// What the caller should do after a scanner callback.
@@ -251,6 +263,16 @@ mod tests {
         assert!(!scanner.is_active());
         // Unmounting twice stays harmless.
         assert_eq!(scanner.unmount(), Outcome::NOTHING);
+    }
+
+    #[test]
+    fn debug_output_redacts_the_scanned_code() {
+        let mut scanner = mounted_scanner();
+        let outcome = scanner.on_scan("opentubex-pairing-invite:secret");
+        let shown = format!("{outcome:?}");
+        assert!(shown.contains("[redacted]"), "{shown}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert_eq!(format!("{:?}", Emit::Unavailable), "Unavailable");
     }
 
     #[test]

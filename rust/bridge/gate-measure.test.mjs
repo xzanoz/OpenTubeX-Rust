@@ -459,11 +459,22 @@ test('commented-out references are not measured or counted external', async () =
 })
 
 test('verdict carries warnings; clean only with stamp and no warnings', async () => {
+  // Clean needs the whole runbook shape: head stamp, 5 runs, and
+  // a wasm asset in the new build.
+  const withWasm = async url => url.endsWith('.wasm')
+    ? new Response('\0asm' + 'x'.repeat(96),
+        { headers: { 'content-type': 'application/wasm' } })
+    : url.includes('app.js')
+      ? new Response('x')
+      : htmlRes('<script src="app.js"></script>' +
+          "<script>init('./app_bg.wasm')</script>")
   const clean = await compareLoads({
     newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
-    runs: 1, head: 'abcdef0', fetchImpl: okPage })
+    runs: 5, head: 'abcdef0', fetchImpl: withWasm })
   assert.equal(clean.passed, false)
   assert.equal(clean.verdict, 'measured-manual-pending')
+  assert.equal(clean.wasmWarning, undefined)
+  assert.equal(clean.runsWarning, undefined)
   const unstamped = await compareLoads({
     newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
     runs: 1, fetchImpl: okPage })
@@ -473,6 +484,34 @@ test('verdict carries warnings; clean only with stamp and no warnings', async ()
     newUrl: 'http://127.0.0.1:9/dist/', oldUrl: 'http://127.0.0.1:9/dist/',
     runs: 1, head: 'abcdef0', fetchImpl: okPage })
   assert.equal(same.verdict, 'measured-with-warnings-manual-pending')
+  // Fewer than the runbook 5 runs, or a new build naming no wasm,
+  // each withhold the clean verdict on their own.
+  const fewRuns = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1, head: 'abcdef0', fetchImpl: withWasm })
+  assert.match(fewRuns.runsWarning, /only 1 run/)
+  assert.equal(fewRuns.verdict, 'measured-with-warnings-manual-pending')
+  const noWasm = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 5, head: 'abcdef0', fetchImpl: okPage })
+  assert.match(noWasm.wasmWarning, /no \.wasm asset/)
+  assert.equal(noWasm.verdict, 'measured-with-warnings-manual-pending')
+})
+
+test('loopback aliases are the same build; poster/object/srcset counted', async () => {
+  const report = await compareLoads({
+    newUrl: 'http://localhost:9/dist/', oldUrl: 'http://127.0.0.1:9/dist/',
+    runs: 1, head: 'abcdef0', fetchImpl: okPage })
+  assert.equal(report.passed, false)
+  assert.match(report.warning, /same URL/)
+  assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
+  const html = '<video poster="hero.jpg"></video>' +
+    '<object data="movie.mp4"></object>' +
+    '<img srcset="data:image/png;base64,AA 1x, real.png 2x">'
+  assert.deepEqual(assetUrls(html, 'http://127.0.0.1:9/app/'),
+    ['http://127.0.0.1:9/app/hero.jpg',
+     'http://127.0.0.1:9/app/movie.mp4',
+     'http://127.0.0.1:9/app/real.png'])
 })
 
 test('same-origin redirect to another path is flagged', async () => {

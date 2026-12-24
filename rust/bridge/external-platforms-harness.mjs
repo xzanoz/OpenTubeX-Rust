@@ -104,7 +104,9 @@ export function parseArgs(argv) {
 // whitespace-free string or a positive safe integer; 0, false,
 // 1.5, and an object in the id slot are schema drift, not an item.
 const isId = (value) =>
-  (typeof value === 'string' && /^[\w.:-]{1,128}$/.test(value)) ||
+  (typeof value === 'string' &&
+    /^[A-Za-z0-9][\w.:-]{0,127}$/.test(value) &&
+    !/^(0+|false|null|undefined|none|error)$/i.test(value)) ||
   (typeof value === 'number' && Number.isSafeInteger(value) && value > 0);
 // An error payload vetoes in any shape and spelling the APIs
 // use: error/errorMessage/error_code beside items, an errors
@@ -127,8 +129,10 @@ const FAILURE_STATUSES = new Set([
   'disconnected', 'offline', 'rate-limited', 'banned',
   'suspended', 'deleted', 'disabled', 'inactive',
   'not-active', 'manual-pending', 'fixture', 'fetch',
+  'unavailable', 'gone', 'internal-error',
+  'service-unavailable', 'too-many-requests',
 ]);
-function errorFields(json, top) {
+function errorFields(json, top, depth = 0, budget = { left: 100_000 }) {
   if (!json || typeof json !== 'object') return false;
   if (top && Boolean(json.detail)) return true;
   if (top && json.code != null &&
@@ -137,6 +141,15 @@ function errorFields(json, top) {
     return true;
   }
   for (const [key, value] of Object.entries(json)) {
+    if (budget.left-- <= 0) return true;
+    // An error inside a container object (meta, result, data)
+    // vetoes the document; item lists are arrays and stay
+    // per-item, so one bad item excludes only itself.
+    if (value && typeof value === 'object' &&
+        !Array.isArray(value) && depth < 5 &&
+        errorFields(value, false, depth + 1, budget)) {
+      return true;
+    }
     const name = key.toLowerCase().replace(/[-_]/g, '');
     const present = Array.isArray(value) ? value.length > 0 : Boolean(value);
     if (name === 'errorcode') {
@@ -148,13 +161,15 @@ function errorFields(json, top) {
     } else if (['errorcount', 'errorscount', 'failurecount',
       'failurescount'].includes(name)) {
       if (Number(value) > 0) return true;
-    } else if (((name.startsWith('error') ||
+    } else if (((name.startsWith('err') || name === 'haserror' ||
+        name === 'iserror' ||
         name.startsWith('failure') || name.startsWith('exception') ||
-        name.startsWith('fault') || name === 'err' ||
-        name === 'haserror' || name === 'iserror') && present &&
+        name.startsWith('fault')) && present &&
         name !== 'errorfree') ||
-        (['ok', 'success', 'passed', 'complete', 'completed',
-          'done', 'verified', 'confirmed'].includes(name) &&
+        (['ok', 'success', 'successful', 'issuccess', 'succeeded',
+          'passed', 'complete', 'completed', 'done', 'verified',
+          'confirmed', 'authenticated', 'authorized', 'valid',
+          'available'].includes(name) &&
           (value === false || value === 0 ||
             (typeof value === 'string' &&
               ['false', 'no', 'off', '0'].includes(
@@ -164,7 +179,8 @@ function errorFields(json, top) {
           'blocked', 'skipped', 'aborted', 'declined', 'banned',
           'suspended', 'disabled', 'deleted', 'errored',
           'unsuccessful', 'unconfirmed', 'notconfirmed',
-          'pending', 'loading', 'inactive'].includes(name) &&
+          'pending', 'loading', 'inactive', 'notfound',
+          'unavailable', 'gone'].includes(name) &&
           (value === true || value === 1 ||
             (typeof value === 'string' &&
               ['true', 'yes', 'on', '1'].includes(
@@ -174,11 +190,18 @@ function errorFields(json, top) {
           !(typeof value === 'string' &&
             ['false', 'no', 'off', '0'].includes(
               value.trim().toLowerCase()))) ||
-        ((name === 'status' || name === 'state') &&
+        ((name === 'status' || name === 'state' ||
+            name === 'result' || name === 'outcome' ||
+            name === 'verdict') &&
           typeof value === 'string' &&
-          FAILURE_STATUSES.has(value.toLowerCase()
+          (FAILURE_STATUSES.has(value.toLowerCase()
             .replace(/[^a-z0-9]+/g, '-')
-            .replace(/^-|-$/g, '')))) {
+            .replace(/^-|-$/g, '')) ||
+            /(^|-)(error|failed|failure|unavailable)(-|$)/
+              .test(value.toLowerCase()
+                .replace(/[^a-z0-9]+/g, '-')))) ||
+        ((name === 'evidencetier' || name === 'tier') &&
+          value !== 'live' && value !== 'fetch')) {
       return true;
     }
   }
@@ -401,7 +424,9 @@ async function soundcloud(permalink) {
         isId(item?.id) && !hasErrors(item, true) &&
         (item.kind == null || item.kind === 'track') &&
         (item.user_id == null || String(item.user_id) === String(userId)) &&
-        (item.user?.id == null || String(item.user.id) === String(userId)),
+        (item.user?.id == null || String(item.user.id) === String(userId)) &&
+        (item.user?.permalink == null ||
+          sameTarget(item.user.permalink, permalink.replace(/^@/, ''))),
       ), (item) => item.id)
     : 0;
   return {
@@ -450,12 +475,17 @@ async function bilibili(mid) {
   // an empty data object, or an empty per-uid object, is an
   // unknown uid, not a known offline room.
   const liveEntry = live.json?.data?.[mid];
+  // Known means an actual live status for this uid (the
+  // live_status the app parser reads, 0 offline or 1 live),
+  // not any non-empty object keyed by the mid.
+  const liveStatus = liveEntry?.live_status ?? liveEntry?.liveStatus;
   const liveKnown =
     live.json?.code === 0 &&
     liveEntry != null &&
     typeof liveEntry === 'object' &&
     !Array.isArray(liveEntry) &&
-    Object.keys(liveEntry).length > 0;
+    (liveStatus === 0 || liveStatus === 1) &&
+    (liveEntry.uid == null || String(liveEntry.uid) === String(mid));
   return {
     ok:
       space.status === 200 &&
@@ -521,8 +551,14 @@ async function dailymotion(user) {
             ? item.owner.username
             : undefined);
         return isId(item?.id) && !hasErrors(item, true) &&
-          item.private !== true &&
-          item.published !== false &&
+          !(item.private === true || item.private === 1 ||
+            (typeof item.private === 'string' &&
+              ['true', 'yes', '1'].includes(
+                item.private.trim().toLowerCase()))) &&
+          !(item.published === false || item.published === 0 ||
+            (typeof item.published === 'string' &&
+              ['false', 'no', '0'].includes(
+                item.published.trim().toLowerCase()))) &&
           (ownerId == null || channel.json?.id == null ||
             String(ownerId) === String(channel.json.id)) &&
           (ownerName == null || sameTarget(ownerName, user));
@@ -591,6 +627,8 @@ async function peertube(id) {
             String(item.channelId) === String(channel.json.id)) &&
           (itemChannel?.id == null || channel.json?.id == null ||
             String(itemChannel.id) === String(channel.json.id)) &&
+          (itemChannel == null || channelName !== null ||
+            itemChannel.id != null) &&
           (channelName === null || sameTarget(channelName, id));
       }).map((item) => ['uuid', 'shortUUID', 'id']
         .filter((k) => isId(item[k]))

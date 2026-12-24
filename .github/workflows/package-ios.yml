@@ -34,22 +34,28 @@ jobs:
       artifact-name: ${{ steps.package.outputs.name }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      timeout-minutes: 10
       with:
         fetch-depth: 0
         persist-credentials: false
         ref: ${{ inputs.ref }}
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      timeout-minutes: 15
       with:
         node-version: 24.x
         package-manager-cache: false
     - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      timeout-minutes: 15
       with:
         cache: false
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      timeout-minutes: 15
       with:
         python-version: '3.14'
     - run: pnpm run ci
+      timeout-minutes: 30
     - name: Set package version
+      timeout-minutes: 5
       id: package
       env:
         SNAPSHOT: ${{ inputs.snapshot }}
@@ -72,10 +78,13 @@ jobs:
     # renderer pack, Capacitor sync and prepare steps after it
     # run without the workflow token in their environment.
     - run: bash _scripts/ios/setupYtDlp.sh
+      timeout-minutes: 15
       env:
         GH_TOKEN: ${{ github.token }}
     - run: pnpm run pack:ios && pnpm exec cap sync ios && node _scripts/ios/prepare.mjs
+      timeout-minutes: 20
     - name: Archive and package without Apple signing credentials
+      timeout-minutes: 25
       env:
         IPA_NAME: ${{ steps.package.outputs.name }}
       shell: bash
@@ -109,6 +118,7 @@ jobs:
     # device platform, a non-empty Mach-O executable, and both
     # app extensions the signing step above ad-hoc signed.
     - name: Verify unsigned IPA contents
+      timeout-minutes: 5
       env:
         IPA_PATH: ios/${{ steps.package.outputs.name }}
       shell: bash

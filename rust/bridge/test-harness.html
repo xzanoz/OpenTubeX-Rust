@@ -282,7 +282,7 @@
 </p>
 <button id="run-all" type="button">Run automated gate checks</button>
 <p id="run-all-verdict" aria-live="polite">Not run yet.</p>
-<pre id="gate-json">{"schemaVersion":1,"passed":false,"runAllCompleted":false,"page":{"origin":null,"path":null,"queryOrHashPresent":null},"verdict":"manual-pending","manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","manual:real-sabr-video","screenshot-home","screenshot-watch","load-comparison"],"surfaces":{"plainWebPhone":{"manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","screenshot-home","screenshot-watch"],"note":"provable in a phone browser on the plain-web dist, player items on a playable non-SABR source"},"shellOrDesktop":{"manualPending":["manual:real-sabr-video","load-comparison"],"note":"real SABR watch needs an injected sabrUmpRequest (shell/host); plain web rejects SABR segments with player/sabr-unsupported, the expected outcome there, not that item passed or failed; load comparison is a desktop script"}},"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"manual-pending"},"external-route":{"status":"manual-pending"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"},"manual-dist-app":{"status":"manual-pending"},"browser-gate-console":{"status":"manual-pending"},"manual:tap-play":{"status":"manual-pending"},"manual:seek":{"status":"manual-pending"},"manual:quality-caption":{"status":"manual-pending"},"manual:fullscreen-rotate":{"status":"manual-pending"},"manual:background-foreground":{"status":"manual-pending"},"manual:real-sabr-video":{"status":"manual-pending"},"screenshot-home":{"status":"manual-pending"},"screenshot-watch":{"status":"manual-pending"},"load-comparison":{"status":"manual-pending"}},"player":null,"sabr":null,"dist":null}</pre>
+<pre id="gate-json">{"schemaVersion":1,"passed":false,"runAllCompleted":false,"runAllCompletedAt":null,"page":{"origin":null,"path":null,"queryOrHashPresent":null},"verdict":"manual-pending","manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","manual:real-sabr-video","screenshot-home","screenshot-watch","load-comparison"],"surfaces":{"plainWebPhone":{"manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","screenshot-home","screenshot-watch"],"note":"provable in a phone browser on the plain-web dist, player items on a playable non-SABR source"},"shellOrDesktop":{"manualPending":["manual:real-sabr-video","load-comparison"],"note":"real SABR watch needs an injected sabrUmpRequest (shell/host); plain web rejects SABR segments with player/sabr-unsupported, the expected outcome there, not that item passed or failed; load comparison is a desktop script"}},"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"manual-pending"},"external-route":{"status":"manual-pending"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"},"manual-dist-app":{"status":"manual-pending"},"browser-gate-console":{"status":"manual-pending"},"manual:tap-play":{"status":"manual-pending"},"manual:seek":{"status":"manual-pending"},"manual:quality-caption":{"status":"manual-pending"},"manual:fullscreen-rotate":{"status":"manual-pending"},"manual:background-foreground":{"status":"manual-pending"},"manual:real-sabr-video":{"status":"manual-pending"},"screenshot-home":{"status":"manual-pending"},"screenshot-watch":{"status":"manual-pending"},"load-comparison":{"status":"manual-pending"}},"player":null,"sabr":null,"dist":null}</pre>
 
 <h2>Environment</h2>
 <pre id="env">reading...</pre>
@@ -491,7 +491,17 @@ const RUN_ALL_IDS = ['viewport', 'dist', 'locale', 'instance', 'clean',
 // individual buttons across a dist rebuild or viewport change:
 // any run-all check rerun outside run-all clears this again.
 let runAllOk = false
+let runAllCompletedAt = null
 let inRunAll = false
+// The only youtubei.js builds the extractor pass may bind to: the
+// select ships exactly these two pinned 18.3.0 CDN URLs, and a
+// console-added option pointing at a fake local module must not
+// earn the automated-observed verdict (its detail would name the
+// URL, but a verdict-only reader would never see it).
+const EXTRACTOR_URLS = [
+  'https://esm.sh/youtubei.js@18.3.0/web',
+  'https://cdn.jsdelivr.net/npm/youtubei.js@18.3.0/+esm'
+]
 const gate = {
   schemaVersion: 1,
   verdict: 'manual-pending',
@@ -587,20 +597,36 @@ function publishGate () {
     loadProblems: gate.loadProblems.length
   }
   gate.runAllCompleted = runAllOk
+  gate.runAllCompletedAt = runAllOk ? runAllCompletedAt : null
   // runAllOk alone is not the verdict: every run-all check must
   // still read pass and the dist stamp must still carry its
   // hashes, so a check or stamp changed after run-all (resize,
   // late load problem, a rerun that only rewrote one entry)
-  // cannot leave automated-observed standing over it.
+  // cannot leave automated-observed standing over it. The
+  // extractor/bgutils passes must also be stamped at or after
+  // that run-all finished (a pass from before it, surviving only
+  // because the reset was bypassed, mixes two sessions), the
+  // extractor must name a pinned CDN build, and the page itself
+  // must be the plain secure-context harness URL the runbook
+  // opens: a flagged query/hash URL or an insecure origin earns
+  // no automated-observed, however green the checks read.
   gate.verdict = CHECK_IDS.some(id => gate.checks[id].status === 'fail')
     ? 'blocked-manual-pending'
-    : runAllOk &&
+    : runAllOk && runAllCompletedAt &&
         RUN_ALL_IDS.every(id => gate.checks[id].status === 'pass') &&
         gate.dist?.wasm?.sha256 && gate.dist?.indexSha256 &&
+        gate.dist?.assets?.length > 0 &&
+        gate.dist.assets.every(asset => asset.bytes && asset.sha256) &&
         resourceObserverOk &&
         gate.loadProblems.length === 0 &&
+        isSecureContext && !gate.page.queryOrHashPresent &&
         gate.checks.extractor.status === 'pass' &&
-        gate.checks.bgutils.status === 'pass'
+        EXTRACTOR_URLS.some(url =>
+          gate.checks.extractor.detail ===
+            `pass: real search via ${url} (see log)`) &&
+        gate.checks.extractor.at >= runAllCompletedAt &&
+        gate.checks.bgutils.status === 'pass' &&
+        gate.checks.bgutils.at >= runAllCompletedAt
       ? 'automated-observed-manual-pending'
       : 'manual-pending'
   gate.updatedAt = new Date().toISOString()
@@ -623,7 +649,10 @@ function publishGate () {
 }
 
 function setCheck (id, ok, text) {
-  if (!inRunAll && RUN_ALL_IDS.includes(id)) runAllOk = false
+  if (!inRunAll && RUN_ALL_IDS.includes(id)) {
+    runAllOk = false
+    runAllCompletedAt = null
+  }
   if (MANUAL_IDS.includes(id)) {
     log(`refused setCheck(${id}): manual-pending items are human-only`)
     return
@@ -1726,6 +1755,7 @@ document.getElementById('run-all').addEventListener('click', async (event) => {
   ]
   let timedOutButton = null
   runAllOk = false
+  runAllCompletedAt = null
   inRunAll = true
   for (const id of CHECK_IDS.filter(id => !MANUAL_IDS.includes(id))) {
     gate.checks[id] = { status: 'not-run' }
@@ -1796,6 +1826,7 @@ document.getElementById('run-all').addEventListener('click', async (event) => {
     verdict.className = ok ? '' : 'fail'
     log(`run-all: done, ${passed}/${ids.length} passed`)
     runAllOk = ok
+    runAllCompletedAt = ok ? new Date().toISOString() : null
     publishGate()
   } finally {
     inRunAll = false

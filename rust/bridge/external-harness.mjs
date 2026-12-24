@@ -155,7 +155,7 @@ function errorText (error) {
 // Basic as well as Bearer, or the scheme word is eaten and the
 // credential behind it survives.
 const redact = (value) => String(value)
-  .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
+  .replace(/\b(Bearer|Basic)(?:\s*:\s*|\s+)[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
   .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
   // The shapes the shell redactor in desktop-session.sh
   // already strips: a bare JWT, URL userinfo, an
@@ -166,12 +166,16 @@ const redact = (value) => String(value)
   .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
     '[redacted]')
   .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@\s"]+@/g, '$1[redacted]@')
-  .replace(/\b(authorization["' ]*[:=]["' ]*)(?!(?:Bearer|Basic)\b)[^\s"',}]+(?:\s+[^\s"',}]+)?/gi,
+  .replace(/\b(authorization["' ]*[:=]["' ]*)(?!(?:Bearer|Basic)\b)[^\n\r"}]*/gi,
     '$1[redacted]')
   .replace(/\b(cookie["' ]*[:=]["' ]*)[^\s";]+(?:;\s*[^\s";]+)*/gi,
     '$1[redacted]')
   .replace(/([?&](?:code|otp|sig|signature|auth|key)=)[^&\s"]+/gi,
     '$1[redacted]')
+  // A quoted secret value can contain spaces; the generic
+  // pattern below would redact only its first word.
+  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:(?!\3)[\s\S])*?\3/gi,
+    '$1$2$3[redacted]$3')
   .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature)[\w-]*)(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
     '$1$2[redacted]')
 const headerText = (value) =>
@@ -397,7 +401,12 @@ export function countRumbleChannelVideos (html) {
     grids++
     try {
       const items = JSON.parse(match[1]).items
-      if (Array.isArray(items) && items.length <= 10_000) {
+      // A flood grid beside a clean one is still a flood:
+      // fail closed instead of counting the clean grid alone.
+      if (Array.isArray(items) && items.length > 10_000) {
+        return { grids, videos: 0 }
+      }
+      if (Array.isArray(items)) {
         // parse_listed_video also needs a Rumble video link:
         // an entry with no url, or one off Rumble, is no video.
         // The same video listed twice counts once, by its id.
@@ -441,7 +450,7 @@ async function rumbleSteps (config, fetchImpl) {
     step.firstTitle = counted.firstTitle
     channelId = counted.firstChannelId
     step.firstChannelId = channelId
-    step.ok = search.status === 200 && counted.results > 0
+    step.ok = search.status === 200 && counted.results > 0 && !step.error
   }
   steps.push(step)
 
@@ -463,7 +472,8 @@ async function rumbleSteps (config, fetchImpl) {
       const counted = countRumbleChannelVideos(page.body)
       channelStep.grids = counted.grids
       channelStep.videos = counted.videos
-      channelStep.ok = page.status === 200 && counted.videos > 0
+      channelStep.ok = page.status === 200 && counted.videos > 0 &&
+        !channelStep.error
     }
     steps.push(channelStep)
   }
@@ -491,12 +501,42 @@ async function odyseeRpc (fetchImpl, method, params) {
 const isClaimId = (value) =>
   typeof value === 'string' && /^[0-9a-f]{40}$/.test(value)
 
+// An error claim in any shape the proxy uses vetoes the step
+// or excludes the item: error/errors beside the payload, a
+// non-success errorCode/code, a failure status/state, or an
+// ok/success/successful false.
+const FAILURE_STATUSES = new Set([
+  'error', 'errored', 'failed', 'failure', 'unsuccessful',
+  'denied', 'rejected', 'cancelled', 'canceled', 'expired',
+  'timeout', 'unauthorized', 'forbidden', 'not-found',
+  'pending', 'blocked', 'revoked', 'invalid', 'unavailable',
+  'internal-error', 'service-unavailable', 'too-many-requests'
+])
+const failureStatus = (value) =>
+  typeof value === 'string' &&
+  FAILURE_STATUSES.has(value.toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''))
+function hasErrorShape (obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false
+  return Boolean(obj.error) ||
+    (Array.isArray(obj.errors) ? obj.errors.length > 0 : Boolean(obj.errors)) ||
+    obj.ok === false || obj.success === false ||
+    obj.successful === false || obj.succeeded === false ||
+    (obj.errorCode != null &&
+      !['0', 'ok', 'success', 'none'].includes(
+        String(obj.errorCode).toLowerCase())) ||
+    failureStatus(obj.status) || failureStatus(obj.state)
+}
+
 function rpcError (doc) {
   // Fixed text, never the server's message: an error body can
   // echo request data, and the verdict only needs the veto.
-  return doc?.error ||
-    (Array.isArray(doc?.errors) ? doc.errors.length > 0 : doc?.errors) ||
-    doc?.result?.error
+  // The error may sit on the document or inside its result
+  // container, beside otherwise clean items.
+  return hasErrorShape(doc) || hasErrorShape(doc?.result) ||
+    (doc?.code != null &&
+      !['0', '200', 'ok', 'success'].includes(
+        String(doc.code).toLowerCase()))
     ? 'RPC error' : null
 }
 
@@ -528,7 +568,7 @@ async function odyseeSteps (config, fetchImpl) {
       // odysee_search_ids keeps only hits with a valid claimId,
       // deduped; a hit list of anything else loads no results.
       const ids = hits.length > 10_000 ? [] : [...new Set(
-        hits.filter(hit => !hit?.error && !hit?.errors)
+        hits.filter(hit => !hasErrorShape(hit))
           .map(hit => hit?.claimId).filter(isClaimId))]
       searchStep.hits = ids.length
       searchStep.ok = response.status === 200 && ids.length > 0
@@ -563,7 +603,7 @@ async function odyseeSteps (config, fetchImpl) {
       isClaimId(claim?.claim_id) &&
       typeof claim?.name === 'string' &&
       claim.name.toLowerCase() === wanted &&
-      !claim.error
+      !hasErrorShape(claim)
     claimId = isChannel && !rpcError(doc) ? claim.claim_id : null
     resolveStep.claimFound = Boolean(isChannel)
     // value_type is server free text: only a claim-type-shaped
@@ -574,7 +614,7 @@ async function odyseeSteps (config, fetchImpl) {
         ? claim.value_type
         : null
     resolveStep.error = tooLarge ? 'response too large'
-      : rpcError(doc) ?? (claim?.error ? 'resolve error' : null)
+      : rpcError(doc) ?? (hasErrorShape(claim) ? 'resolve error' : null)
     resolveStep.ok = status === 200 && resolveStep.claimFound &&
       Boolean(claimId)
   } catch (error) {
@@ -604,7 +644,8 @@ async function odyseeSteps (config, fetchImpl) {
         // riding in the answer is not this channel's proof.
         const valid = items.length > 10_000 ? [] : [...new Map(
           items.filter(item => isClaimId(item?.claim_id) &&
-            !item?.error && !item?.errors &&
+            !hasErrorShape(item) &&
+            !hasErrorShape(item?.signing_channel) &&
             item?.signing_channel?.claim_id === claimId)
             .map(item => [item.claim_id, item])).values()]
         pageStep.items = valid.length

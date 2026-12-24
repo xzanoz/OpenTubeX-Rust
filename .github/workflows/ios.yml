@@ -41,6 +41,7 @@ jobs:
   # Homebrew has no Intel bottles, so on the macOS runner it would build FFmpeg
   # and its dependencies from source, past the simulator job's timeout.
   python:
+    name: iOS Python tests on Linux (not a device run)
     if: github.repository == 'OpenTubeX/OpenTubeX' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -48,18 +49,24 @@ jobs:
       contents: read
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      timeout-minutes: 10
       with:
         persist-credentials: false
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      timeout-minutes: 15
       with:
         python-version: '3.14'
     - run: bash _scripts/github/install-ffmpeg.sh
+      timeout-minutes: 10
     - run: bash _scripts/ios/setupYtDlp.sh
+      timeout-minutes: 15
       env:
         GH_TOKEN: ${{ github.token }}
     - run: PYTHONPATH=ios/App/python-packages:ios/App/App python3 -m unittest discover -s tests -p 'ios_*python_test.py'
+      timeout-minutes: 10
 
   simulator:
+    name: ${{ matrix.device }} simulator tests (not a device run)
     if: github.repository == 'OpenTubeX/OpenTubeX' || github.event_name == 'workflow_dispatch'
     # Hosted macOS arm64 runners are rarely available, so the suite runs on
     # Intel, which has the same Xcode. On macOS 26 Intel runners it takes
@@ -87,26 +94,33 @@ jobs:
         device: ${{ fromJSON(github.event_name == 'push' && '["iPhone"]' || '["iPhone", "iPad"]') }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      timeout-minutes: 10
       with:
         persist-credentials: false
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      timeout-minutes: 15
       with:
         node-version: 24.x
         package-manager-cache: false
     - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      timeout-minutes: 15
       with:
         cache: false
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      timeout-minutes: 15
       with:
         python-version: '3.14'
     - run: pnpm run ci
+      timeout-minutes: 30
     # Only the yt-dlp download talks to the GitHub API; the
     # renderer pack, Capacitor sync and prepare steps after it
     # run without the workflow token in their environment.
     - run: bash _scripts/ios/setupYtDlp.sh
+      timeout-minutes: 15
       env:
         GH_TOKEN: ${{ github.token }}
     - run: pnpm run pack:ios && pnpm exec cap sync ios && node _scripts/ios/prepare.mjs
+      timeout-minutes: 20
     - name: Boot an installed simulator
       # Intel runners can take minutes to list simulators and migrate data on
       # the first boot.
@@ -131,6 +145,7 @@ jobs:
     # the tailnet's resolvers, and CI may not reach the first of them, a node in
     # the tailnet. Keep the runner's own resolvers for everything else.
     - name: Save the DNS settings
+      timeout-minutes: 5
       if: ${{ inputs.playback && github.ref == 'refs/heads/development' }}
       run: |
         for setting in dnsservers searchdomains; do
@@ -140,6 +155,7 @@ jobs:
     # the E2E tests' proxy on a residential connection when they can (see
     # e2e/README.md). Without the proxy, they talk to YouTube directly.
     - name: Connect to the YouTube proxy
+      timeout-minutes: 30
       id: youtube_proxy
       if: ${{ inputs.playback && github.ref == 'refs/heads/development' }}
       continue-on-error: true
@@ -151,6 +167,7 @@ jobs:
         args: --accept-dns=false
         ping: ${{ vars.YOUTUBE_PROXY_HOST }}
     - name: Restore the DNS settings
+      timeout-minutes: 5
       if: ${{ inputs.playback && github.ref == 'refs/heads/development' }}
       run: |
         for setting in dnsservers searchdomains; do
@@ -163,6 +180,7 @@ jobs:
     # passes on from TEST_RUNNER_ ones. The router in between sends only the
     # bot-checked YouTube hosts through the proxy, and loopback fixtures bypass it.
     - name: Route YouTube through the proxy
+      timeout-minutes: 5
       if: ${{ steps.youtube_proxy.outcome == 'success' }}
       env:
         PROXY: ${{ vars.YOUTUBE_PROXY_HOST }}:3128
@@ -229,6 +247,7 @@ jobs:
           "${args[@]}" 2>&1 |
           sed -l -E 's/(([?&]|\\u0026|%26)ip=|\/ip\/|remoteHost\\?":\\?")[0-9A-Fa-f.:%]+/\1redacted/g'
     - name: Find tests that passed only on retry
+      timeout-minutes: 10
       if: ${{ !cancelled() }}
       env:
         DEVICE_FAMILY: ${{ matrix.device }}
@@ -248,6 +267,7 @@ jobs:
         if-no-files-found: ignore
         retention-days: 7
     - name: Hide the YouTube proxy's address in the test results
+      timeout-minutes: 10
       id: redact-proxy
       if: ${{ always() && steps.youtube_proxy.outcome == 'success' }}
       env:
@@ -271,6 +291,12 @@ jobs:
         open(path, "w").write(text)
         PY
         fi
+    # error, not ignore, like tvos.yml: a green run must prove the
+    # test results were actually uploaded, not merely that the test
+    # step exited zero. On an already-red run that failed before
+    # testing this adds a second failure; it never turns a failed
+    # test green. (The flaky-tests upload above stays ignore: that
+    # file exists only when a test passed on retry.)
     - name: Preserve simulator test results
       # Never upload results the redaction step failed to clean:
       # always() alone would ship the proxy address it exists to
@@ -286,7 +312,7 @@ jobs:
           ios/TestResults.xcresult
           ios/TestResults
           ios/youtube-proxy-tunnels.jsonl
-        if-no-files-found: ignore
+        if-no-files-found: error
         retention-days: 7
 
   device:

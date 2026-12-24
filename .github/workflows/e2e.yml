@@ -151,6 +151,9 @@ jobs:
       with:
         name: dist-e2e
         path: dist-e2e/
+        # error, not the warn default: an empty build upload would
+        # leave every shard to fail on download instead of here.
+        if-no-files-found: error
         retention-days: 1
 
   e2e-shard:
@@ -356,6 +359,11 @@ jobs:
         path: |
           e2e/report/
           e2e/results/
+        # error, not the warn default, like tvos.yml: a green shard
+        # must prove its report was uploaded. On an already-red
+        # shard that failed before testing this adds a second
+        # failure; it never turns a failed test green.
+        if-no-files-found: error
         retention-days: 14
 
     # Read by the Flaky Tests workflow.

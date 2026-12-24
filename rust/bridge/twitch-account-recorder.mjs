@@ -72,7 +72,7 @@ import { createReadStream } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 const SECRET_KEY =
-  /token|secret|password|passwd|passphrase|passcode|pincode|authorization|cookie|device[-_]?code|user[-_]?code|verification[-_]?code|auth[-_]?code|api[-_]?key|client[-_]?id|credential|session|bearer|private[-_]?key|one[-_]?time[-_]?code|oauth|jwt|otp|totp|csrf|xsrf|signature|signing|encryption[-_]?key|master[-_]?key|access[-_]?key|(?:confirmation|activation|login|security|recovery|backup|authentication)[-_]?code|(?:recovery|backup)[-_]?phrase|(^|[-_])(?:auth|pass|pwd|pin|salt)($|[-_])/i
+  /token|secret|passkey|keystore|hmac|password|passwd|passphrase|passcode|pincode|authorization|cookie|device[-_]?code|user[-_]?code|verification[-_]?code|auth[-_]?code|api[-_]?key|client[-_]?id|credential|session|bearer|private[-_]?key|one[-_]?time[-_]?code|oauth|jwt|otp|totp|csrf|xsrf|signature|signing|encryption[-_]?key|master[-_]?key|access[-_]?key|(?:confirmation|activation|login|security|recovery|backup|authentication)[-_]?code|(?:recovery|backup)[-_]?phrase|(^|[-_])(?:auth|pass|pwd|pin|salt)($|[-_])/i
 // The short names a device-code snapshot actually uses (code,
 // passcode, pinCode, authValue, key, mfa, seed) at a word edge
 // or camel boundary, without matching author, monkey,
@@ -98,7 +98,8 @@ const isObject = (value) =>
 // must look like ids; anything else (a pasted token, say) is not
 // an identity and does not count.
 const validId = (value) =>
-  (typeof value === 'string' && ID_PATTERN.test(value)) ||
+  (typeof value === 'string' && ID_PATTERN.test(value) &&
+    !/^(0+|false|null|undefined|none|error)$/i.test(value)) ||
   (typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
     ? String(value)
     : null
@@ -128,9 +129,17 @@ function scanSecrets (value) {
     // padding or in another case is still that secret when
     // it poses as an id or login, however long the padding
     // makes the recorded value.
-    if (typeof entry === 'string' && entry.trim().length <= 64) {
-      if (entry.length <= 64) values.add(entry)
-      values.add(entry.trim().toLowerCase())
+    if (typeof entry === 'string') {
+      const trimmed = entry.trim()
+      if (trimmed.length <= 64) {
+        if (entry.length <= 64) values.add(entry)
+        values.add(trimmed.toLowerCase())
+      } else {
+        // A longer secret truncated to an id (64) or login
+        // (25) length is still that secret's head.
+        values.add(trimmed.slice(0, 64).toLowerCase())
+        values.add(trimmed.slice(0, 25).toLowerCase())
+      }
     } else if (typeof entry === 'number' ||
         typeof entry === 'boolean') {
       values.add(String(entry))
@@ -187,7 +196,8 @@ const FAILURE_STATUSES = new Set([
   'send-not-confirmed', 'not-attempted', 'already-following',
   'not-following', 'inactive', 'not-active',
   'manual-pending', 'fixture', 'fetch', 'live-incomplete',
-  'not-success', 'non-success'
+  'not-success', 'non-success', 'unavailable', 'gone',
+  'internal-error', 'service-unavailable', 'too-many-requests'
 ])
 // Boolean claim fields: false (or the string 'false') under any
 // of these names contradicts a success status in the section.
@@ -203,10 +213,13 @@ const FAILURE_FIELDS = new Set([
   'awaiting', 'queued', 'processing', 'inprogress',
   'disconnected', 'offline', 'ratelimited', 'notsent',
   'unsent', 'unfollowed', 'signedout', 'notsignedin',
-  'notfollowing', 'alreadyfollowing', 'inactive'
+  'notfollowing', 'alreadyfollowing', 'inactive', 'notfound',
+  'unavailable', 'gone'
 ])
 const CLAIM_FIELDS = new Set([
-  'ok', 'success', 'succeeded', 'passed', 'verdict', 'complete', 'completed',
+  'ok', 'success', 'successful', 'issuccess', 'succeeded',
+  'passed', 'verdict', 'complete', 'completed', 'valid',
+  'available',
   'done', 'signedin', 'issignedin', 'loggedin', 'authenticated',
   'authorized', 'verified', 'confirmed', 'sent', 'redeemed',
   'following', 'isfollowing', 'followed', 'hasfollowed'
@@ -231,10 +244,10 @@ function deepError (section) {
       const present = Array.isArray(entry)
         ? entry.length > 0
         : Boolean(entry)
-      if (((name.startsWith('error') || name.startsWith('failure') ||
-            name.startsWith('exception') || name.startsWith('fault') ||
-            name === 'haserror' || name === 'iserror' ||
-            name === 'err') && present &&
+      if (((name.startsWith('err') || name === 'haserror' ||
+            name === 'iserror' || name.startsWith('failure') ||
+            name.startsWith('exception') ||
+            name.startsWith('fault')) && present &&
             name !== 'errorfree' && name !== 'errorcode' &&
             // A zero error count is a clean count, and a false
             // hasError is a denial, not a failure claim.
@@ -259,11 +272,20 @@ function deepError (section) {
             !(typeof entry === 'string' &&
               ['false', 'no', 'off', '0'].includes(
                 entry.trim().toLowerCase()))) ||
-          ((name === 'status' || name === 'state') &&
+          ((name === 'status' || name === 'state' ||
+              name === 'result' || name === 'outcome' ||
+              name === 'verdict') &&
             typeof entry === 'string' &&
-            FAILURE_STATUSES.has(entry.toLowerCase()
+            (FAILURE_STATUSES.has(entry.toLowerCase()
               .replace(/[^a-z0-9]+/g, '-')
-              .replace(/^-|-$/g, '')))) {
+              .replace(/^-|-$/g, '')) ||
+              /(^|-)(error|failed|failure|unavailable)(-|$)/
+                .test(entry.toLowerCase()
+                  .replace(/[^a-z0-9]+/g, '-')))) ||
+          // A section (or the snapshot) labelling its own
+          // evidence anything but live contradicts a live pass.
+          ((name === 'evidencetier' || name === 'tier') &&
+            entry !== 'live')) {
         return 'error'
       }
       if (entry && typeof entry === 'object') stack.push(entry)
@@ -739,7 +761,7 @@ export function recordTwitchAccountEvidence (snapshot) {
       const name = key.toLowerCase().replace(/[-_]/g, '')
       const present = Array.isArray(value)
         ? value.length > 0 : Boolean(value)
-      return ((name.startsWith('error') ||
+      return ((name.startsWith('err') ||
           name.startsWith('failure') || name.startsWith('exception')) &&
           present && name !== 'errorfree' &&
           !((name === 'errorcount' || name === 'errorscount') &&
@@ -750,6 +772,16 @@ export function recordTwitchAccountEvidence (snapshot) {
         // legitimately wraps the skeleton in passed false and
         // manual-pending.
         (name === 'evidencetier' && value !== 'live') ||
+        // The console wrapper's own verdict is manual-pending;
+        // a wrapper claiming failed/error beside a complete
+        // skeleton contradicts the pass it wraps.
+        (name === 'verdict' && typeof value === 'string' &&
+          value.toLowerCase() !== 'manual-pending') ||
+        ((name === 'result' || name === 'outcome') &&
+          typeof value === 'string' &&
+          FAILURE_STATUSES.has(value.toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-|-$/g, ''))) ||
         (FAILURE_FIELDS.has(name) &&
           (value === true || value === 1 ||
             (typeof value === 'string' &&

@@ -10,6 +10,7 @@ jobs:
     name: Build development nightly
     if: github.repository == 'OpenTubeX/OpenTubeX'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     permissions:
       actions: write
@@ -17,6 +18,7 @@ jobs:
 
     steps:
     - name: Check for an existing release
+      timeout-minutes: 10
       id: nightly
       env:
         GH_TOKEN: ${{ github.token }}
@@ -68,6 +70,7 @@ jobs:
         fi
 
     - name: Dispatch development build
+      timeout-minutes: 5
       if: steps.nightly.outputs.needed == 'true'
       env:
         GH_TOKEN: ${{ github.token }}

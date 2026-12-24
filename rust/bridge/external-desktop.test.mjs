@@ -683,3 +683,23 @@ test('harness hex-IP hosts and oversized targets fetch nothing', async () => {
     () => { throw new Error('must not fetch') })
   assert.deepEqual([mid.result.ok, mid.urls.length], [false, 0])
 })
+
+test('a page error during a step vetoes its rendered claim', () => {
+  const { context, scene, tick, listeners } = runSnippet()
+  Object.assign(scene, {
+    heading: 'password: "planted horse" Bearer: planted-bearer',
+    note: true, cards: 0
+  })
+  listeners.error({ message: 'boom', type: 'error' })
+  tick()
+  const report = context.__externalDesktop
+  assert.equal(report.steps[0].rendered, false)
+  // The next step, with no new error, renders on its own.
+  Object.assign(scene, { note: false, cards: 3, heading: 'Twitch' })
+  tick()
+  assert.equal(report.steps[1].rendered, true)
+  assert.ok(!JSON.stringify(report).includes('planted'))
+  assert.deepEqual([report.passed, report.verdict],
+    [false, 'manual-pending'])
+  report.finish()
+})

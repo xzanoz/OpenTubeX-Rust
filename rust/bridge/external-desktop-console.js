@@ -70,7 +70,7 @@
   // evidence. Bearer/Basic first, so the authorization pattern
   // cannot eat the scheme word and leave the credential behind.
   const redact = value => value == null ? null : value.slice(0, 2000)
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
+    .replace(/\b(Bearer|Basic)(?:\s*:\s*|\s+)[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
     .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
     // The shapes the shell redactor in desktop-session.sh
     // already strips: a bare JWT, URL userinfo, an auth
@@ -81,12 +81,16 @@
     .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
       '[redacted]')
     .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@\s"]+@/g, '$1[redacted]@')
-    .replace(/\b(authorization["' ]*[:=]["' ]*)(?!(?:Bearer|Basic)\b)[^\s"',}]+(?:\s+[^\s"',}]+)?/gi,
+    .replace(/\b(authorization["' ]*[:=]["' ]*)(?!(?:Bearer|Basic)\b)[^\n\r"}]*/gi,
       '$1[redacted]')
     .replace(/\b(cookie["' ]*[:=]["' ]*)[^\s";]+(?:;\s*[^\s";]+)*/gi,
       '$1[redacted]')
     .replace(/([?&](?:code|otp|sig|signature|auth|key)=)[^&\s"]+/gi,
       '$1[redacted]')
+    // A quoted secret value can contain spaces; the generic
+    // pattern below would redact only its first word.
+    .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:(?!\3)[\s\S])*?\3/gi,
+      '$1$2$3[redacted]$3')
     .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature)[\w-]*)(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
       '$1$2[redacted]').slice(0, 500)
   // Errors are capped like every other kept list: a page error
@@ -161,6 +165,9 @@
   let media = null
   let mediaHash = null
   let lastTime = null
+  // Errors recorded while a step was on screen veto that
+  // step's rendered claim, however many cards it shows.
+  let errorsAtLastRecord = 0
   const advance = snap => {
     stepIndex += 1
     if (stepIndex >= steps.length) {
@@ -229,8 +236,11 @@
       report.steps.push({
         t: at(), ...step, timedOut, ...snap,
         hash: recordedHash(snap.hash),
-        rendered: !timedOut && rendered(step.page, snap)
+        rendered: !timedOut &&
+          report.errors.length === errorsAtLastRecord &&
+          rendered(step.page, snap)
       })
+      errorsAtLastRecord = report.errors.length
       console.log('[external-desktop] recorded', step.platform,
         step.page, 'cards', snap.cards,
         snap.alert ? `alert: ${snap.alert}` : '')
@@ -249,8 +259,10 @@
         report.steps.push({
           t: at(), platform: null, page: 'manual', timedOut: false,
           ...snap, hash: recordedHash(snap.hash),
-          rendered: rendered('manual', snap)
+          rendered: report.errors.length === errorsAtLastRecord &&
+            rendered('manual', snap)
         })
+        errorsAtLastRecord = report.errors.length
       }
     }
   }, 500)

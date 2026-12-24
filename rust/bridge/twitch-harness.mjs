@@ -143,7 +143,30 @@ export function channelLoadMore (login, cursor, clips = false) {
 // videos carry id, games and clips carry slug.
 const MAX_ITEMS = 10_000
 const isNodeId = (value) =>
-  typeof value === 'string' && /^[A-Za-z0-9][\w-]{0,127}$/.test(value)
+  typeof value === 'string' && /^[A-Za-z0-9][\w-]{0,127}$/.test(value) &&
+  !/^(0+|false|null|undefined|none|error)$/i.test(value)
+// A node carrying its own error claim is not an item, however
+// valid its id: error/errors beside the node, a failure
+// status/state, or an ok/success/successful false.
+const FAILURE_STATUSES = new Set([
+  'error', 'errored', 'failed', 'failure', 'unsuccessful',
+  'denied', 'rejected', 'cancelled', 'canceled', 'expired',
+  'timeout', 'unauthorized', 'forbidden', 'not-found',
+  'pending', 'blocked', 'revoked', 'invalid', 'unavailable',
+  'internal-error', 'service-unavailable', 'too-many-requests'
+])
+const failureStatus = (value) =>
+  typeof value === 'string' &&
+  FAILURE_STATUSES.has(value.toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''))
+const hasErrorShape = (obj) =>
+  Boolean(obj) && typeof obj === 'object' && !Array.isArray(obj) &&
+  (Boolean(obj.error) ||
+    (Array.isArray(obj.errors) ? obj.errors.length > 0
+      : Boolean(obj.errors)) ||
+    obj.ok === false || obj.success === false ||
+    obj.successful === false || obj.succeeded === false ||
+    failureStatus(obj.status) || failureStatus(obj.state))
 const edges = (node) => {
   if (!Array.isArray(node?.edges) || node.edges.length > MAX_ITEMS) {
     return []
@@ -153,7 +176,7 @@ const edges = (node) => {
   const seen = new Set()
   return node.edges.map((e) => e?.node).filter((n) => {
     const id = n?.id ?? n?.slug
-    if (!isNodeId(id) || seen.has(id)) return false
+    if (!isNodeId(id) || seen.has(id) || hasErrorShape(n)) return false
     seen.add(id)
     return true
   })
@@ -164,7 +187,7 @@ const edges = (node) => {
 // console recorders. Basic as well as Bearer: an authorization
 // pattern alone eats the scheme word and leaves the credential.
 const redact = (value) => String(value)
-  .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
+  .replace(/\b(Bearer|Basic)(?:\s*:\s*|\s+)[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
   .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
   // The shapes the shell redactor in desktop-session.sh
   // already strips: a bare JWT, URL userinfo, an
@@ -175,12 +198,16 @@ const redact = (value) => String(value)
   .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
     '[redacted]')
   .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@\s"]+@/g, '$1[redacted]@')
-  .replace(/\b(authorization["' ]*[:=]["' ]*)(?!(?:Bearer|Basic)\b)[^\s"',}]+(?:\s+[^\s"',}]+)?/gi,
+  .replace(/\b(authorization["' ]*[:=]["' ]*)(?!(?:Bearer|Basic)\b)[^\n\r"}]*/gi,
     '$1[redacted]')
   .replace(/\b(cookie["' ]*[:=]["' ]*)[^\s";]+(?:;\s*[^\s";]+)*/gi,
     '$1[redacted]')
   .replace(/([?&](?:code|otp|sig|signature|auth|key)=)[^&\s"]+/gi,
     '$1[redacted]')
+  // A quoted secret value can contain spaces; the generic
+  // pattern below would redact only its first word.
+  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:(?!\3)[\s\S])*?\3/gi,
+    '$1$2$3[redacted]$3')
   .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature)[\w-]*)(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
     '$1$2[redacted]')
 // Sample fields are scalars: a string is redacted, a finite
@@ -263,6 +290,7 @@ function summarize(name, data) {
       // the gate checks the requested channel was found (logins
       // compare case-insensitively), items stays honest.
       found:
+        isNodeId(user?.id) && !hasErrorShape(user) &&
         typeof user?.login === 'string' &&
         user.login.toLowerCase() === name.slice('channel:'.length).toLowerCase(),
       fields: present(user, ['id', 'login', 'displayName', 'profileImageURL', 'description']),
@@ -278,7 +306,8 @@ function summarize(name, data) {
     const game = data.game
     return {
       items: edges(game?.streams).length,
-      found: game?.slug === name.slice('category:'.length),
+      found: isNodeId(game?.slug) && !hasErrorShape(game) &&
+        game.slug === name.slice('category:'.length),
       fields: present(game, ['slug', 'displayName', 'viewersCount', 'boxArtURL', 'followersCount']),
       sample: game && { slug: game.slug, displayName: game.displayName }
     }
@@ -288,7 +317,8 @@ function summarize(name, data) {
     const seen = new Set()
     const items = Array.isArray(raw) && raw.length <= MAX_ITEMS
       ? raw.filter((item) => {
-          if (!isNodeId(item?.id) || seen.has(item.id)) return false
+          if (!isNodeId(item?.id) || seen.has(item.id) ||
+              hasErrorShape(item)) return false
           seen.add(item.id)
           return true
         })
@@ -348,12 +378,17 @@ async function run(request, fetchImpl = fetch) {
       client: request.client,
       httpStatus: response.status,
       ms: Date.now() - started,
-      // A malformed errors field is still an error, never a pass.
-      graphqlErrors: !doc?.errors
-        ? []
-        : (Array.isArray(doc.errors) ? doc.errors : [doc.errors])
-            .slice(0, 10)
-            .map((e) => redactText(String(e?.message ?? e))),
+      // A malformed errors field is still an error, never a
+      // pass, and neither is a singular error beside clean
+      // data (on the document or inside its data container).
+      graphqlErrors: [
+        ...(Array.isArray(doc?.errors) ? doc.errors
+          : doc?.errors ? [doc.errors] : []),
+        ...(doc?.error ? [doc.error] : []),
+        ...(doc?.data?.error ? [doc.data.error] : [])
+      ]
+        .slice(0, 10)
+        .map((e) => redactText(String(e?.message ?? e))),
       ...summary,
       data: doc?.data ?? null
     }
@@ -415,6 +450,7 @@ export async function checkChannelLoadMore (login, cursor, fetchImpl = fetch, cl
   const owner = result.data?.user?.login
   const ok =
     result.httpStatus === 200 &&
+    !result.error &&
     !(result.graphqlErrors?.length > 0) &&
     typeof owner === 'string' &&
     owner.toLowerCase() === login.toLowerCase() &&
@@ -443,6 +479,9 @@ export function harnessOk (results) {
     results.some((r) => r.name.startsWith('channel:')) &&
     results.every(
       (r) =>
+        (r.name === 'home-streams' || r.name === 'home-games' ||
+          r.name === 'search' || r.name.startsWith('channel:') ||
+          r.name.startsWith('category:')) &&
         r.httpStatus === 200 &&
         !r.error &&
         !(r.graphqlErrors?.length > 0) &&

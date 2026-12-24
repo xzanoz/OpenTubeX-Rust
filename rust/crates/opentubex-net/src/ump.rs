@@ -87,6 +87,16 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// segment request of the session.
 const MAX_SESSION_BYTES: usize = 64 * 1024;
 
+/// Longest base64 text naming [`MAX_SESSION_BYTES`] decoded bytes,
+/// judged before any decode allocation.
+const MAX_SESSION_BASE64_BYTES: usize = MAX_SESSION_BYTES.div_ceil(3) * 4;
+
+/// Longest bridge segment URI scanned for the `&drc` / `&vb`
+/// flags. A real segment URI is a scheme, a kind, and a format id;
+/// a longer one is not scanned for flags it cannot legitimately
+/// carry at that size.
+const MAX_BRIDGE_URI_BYTES: usize = 8 * 1024;
+
 /// Longest bridge-supplied string kept (xtags, client-info fields).
 const MAX_BRIDGE_STRING_BYTES: usize = 256;
 
@@ -165,7 +175,11 @@ impl UmpHostRequest {
         };
         let url = field("url")
             .and_then(Value::as_str)
-            .filter(|url| !url.trim().is_empty())
+            // Length before the trim scan: an all-whitespace value
+            // past the SABR URL cap must not be scanned whole to
+            // learn it is empty. `validate_sabr_url` applies the
+            // same cap to what passes.
+            .filter(|url| url.len() <= MAX_BRIDGE_URI_BYTES && !url.trim().is_empty())
             .ok_or_else(|| Error::Protocol("UMP host request has no url".into()))?;
         // The body POSTed there carries the PO token; the bridge
         // URL must be an https googlevideo endpoint before any
@@ -179,6 +193,7 @@ impl UmpHostRequest {
         let uri = request
             .get("uri")
             .and_then(Value::as_str)
+            .filter(|uri| uri.len() <= MAX_BRIDGE_URI_BYTES)
             .unwrap_or_default();
         Ok(Self {
             url,
@@ -264,7 +279,10 @@ fn parse_format(format: Option<&Value>, format_id: Option<&Value>) -> Option<For
     if let Some(format) = format.filter(|value| value.is_object()) {
         let itag = format.get("itag").and_then(Value::as_i64)?;
         let last_modified = match format.get("lastModified") {
-            Some(Value::String(text)) => text.parse().ok()?,
+            // A u64 names at most 20 digits; a longer run is
+            // refused before the parse scans it.
+            Some(Value::String(text)) if text.len() <= 20 => text.parse().ok()?,
+            Some(Value::String(_)) => return None,
             // A float/negative number is not the unset 0: aliasing
             // it there could match a header that omits the field.
             Some(value) => value.as_u64()?,
@@ -354,7 +372,7 @@ fn decode_base64_field(value: Option<&Value>, name: &str) -> Result<Vec<u8>, Err
         Some(Value::String(text)) => {
             // Reject by encoded length first so an oversized value
             // is never decoded into a session-sized allocation.
-            if text.len() > MAX_SESSION_BYTES.div_ceil(3) * 4 {
+            if text.len() > MAX_SESSION_BASE64_BYTES {
                 return Err(Error::Protocol(format!(
                     "UMP host request {name} is too large"
                 )));
@@ -371,7 +389,13 @@ fn decode_base64_field(value: Option<&Value>, name: &str) -> Result<Vec<u8>, Err
 
 /// `base64ToU8` parity: standard and URL-safe alphabets, padding
 /// optional, anything else rejected instead of silently skipped.
+/// Session-sized values only: text past the encoded cap is refused
+/// before the decode buffers are reserved, so a hostile string is
+/// not mirrored into two allocations on its way to rejection.
 pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    if text.len() > MAX_SESSION_BASE64_BYTES {
+        return None;
+    }
     let mut values = Vec::with_capacity(text.len());
     for (index, byte) in text.bytes().enumerate() {
         if byte == b'=' {
@@ -1141,6 +1165,27 @@ mod tests {
         assert_eq!(decode_base64("dG9rZW4"), Some(b"token".to_vec()));
         assert_eq!(decode_base64("not base64!"), None);
         assert_eq!(decode_base64("dG9rZW4=garbage"), None);
+        // Past the encoded session cap, refused before decoding.
+        assert_eq!(
+            decode_base64(&"A".repeat(MAX_SESSION_BASE64_BYTES + 4)),
+            None
+        );
+
+        // A lastModified digit run past u64 width, and a segment
+        // URI past its scan budget, are not read whole.
+        let mut bad = bridge_request();
+        bad["format"]["lastModified"] = json!(format!("{}1", "0".repeat(20)));
+        assert!(UmpHostRequest::from_bridge_json(&bad).is_err());
+        let mut long_uri = bridge_request();
+        long_uri["uri"] = json!(format!(
+            "sabr0:audio?{}&drc",
+            "x".repeat(MAX_BRIDGE_URI_BYTES)
+        ));
+        assert!(
+            !UmpHostRequest::from_bridge_json(&long_uri)
+                .unwrap()
+                .drc_enabled
+        );
 
         // Off-allowlist session URLs are refused, value not echoed.
         let mut bad_url = bridge_request();

@@ -298,3 +298,43 @@ test('duplicate options, floods, and dot-dot channels fail closed', () => {
     '<a href="/c/..">x</a></article>'
   assert.equal(countRumbleSearchResults(dotdot).firstChannelId, null)
 })
+
+test('nested Odysee errors, flood grids, quoted secrets fail closed', async () => {
+  const claim = 'a'.repeat(40)
+  const fetchImpl = async (url) => {
+    if (url.includes('rumble.com/search')) {
+      return new Response(
+        '<article class="video-item "><a href="/v1abc-x.html"></a>' +
+        '<h3 class="video-item--title">password: "planted horse" ' +
+        'Bearer: planted-bearer</h3><a href="/c/Example">E</a></article>',
+        { headers: { 'content-type': 'text/html' } })
+    }
+    if (url.includes('rumble.com/c/Example')) {
+      const flood = JSON.stringify({
+        items: Array.from({ length: 10_001 }, (_, i) => ({ url: `/v${i}-x` }))
+      })
+      return new Response(
+        `<rum-videos-grid><script>${flood}</script></rum-videos-grid>` +
+        '<rum-videos-grid><script>{"items":[{"url":"/v1abc-x"}]}' +
+        '</script></rum-videos-grid>',
+        { headers: { 'content-type': 'text/html' } })
+    }
+    if (url.includes('lighthouse')) {
+      return Response.json([{ claimId: claim, status: 'failed' }])
+    }
+    if (url.includes('m=resolve')) {
+      return Response.json({ result: { 'lbry://@Odysee': {
+        claim_id: claim, value_type: 'channel', name: '@Odysee',
+        errors: ['gone']
+      } } })
+    }
+    throw new Error('channel page must not run after a claim error')
+  }
+  const report = await run(parseArgs([]), fetchImpl)
+  assert.equal(report.passed, false)
+  assert.equal(report.verdict.rumble.channelOk, false)
+  assert.equal(report.verdict.rumble.channelVideos, 0)
+  assert.equal(report.verdict.odysee.searchOk, false)
+  assert.equal(report.verdict.odysee.resolveOk, false)
+  assert.ok(!JSON.stringify(report).includes('planted'))
+})

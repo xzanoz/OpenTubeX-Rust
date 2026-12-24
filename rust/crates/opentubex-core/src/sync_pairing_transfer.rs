@@ -112,8 +112,12 @@ pub trait PairingHpke {
 
 fn random_base64_url(entropy: &mut dyn EntropySource, length: usize) -> Option<String> {
     let mut bytes = vec![0u8; length];
-    entropy
-        .fill(&mut bytes)
+    // An all-zero fill is a no-op source claiming success (the
+    // shell adapter rejects it for the key pair and sealing):
+    // minting it would publish a known session id, pairing
+    // secret, recipient token, or device id. A real draw is
+    // all-zero with probability 2^-128 or less at these sizes.
+    (entropy.fill(&mut bytes) && bytes.iter().any(|byte| *byte != 0))
         .then(|| bytes_to_base64_url(&bytes))
 }
 
@@ -230,11 +234,18 @@ pub fn create_pairing_recipient<H: PairingHpke>(
         return None;
     }
     let (public_key, recipient_key) = hpke.generate_recipient_key_pair(entropy)?;
+    // An all-zero public key is a low-order point no approver
+    // can seal to; an adapter that mints one drew no entropy.
+    if public_key.iter().all(|byte| *byte == 0) {
+        return None;
+    }
     let recipient_token_bytes = match invite {
         Some(invite) => base64_url_to_bytes(&invite.recipient_token, Some(RECIPIENT_TOKEN_BYTES))?,
         None => {
             let mut bytes = vec![0u8; RECIPIENT_TOKEN_BYTES];
-            if !entropy.fill(&mut bytes) {
+            // Same all-zero rejection as `random_base64_url`:
+            // the token is a secret, not an identifier.
+            if !entropy.fill(&mut bytes) || bytes.iter().all(|byte| *byte == 0) {
                 return None;
             }
             bytes
@@ -308,7 +319,7 @@ impl std::fmt::Debug for PairingPrivacyTransfer {
             .field("key", &"[redacted]")
             .field("salt", &"[redacted]")
             .field("version", &self.version)
-            .field("verification_code", &self.verification_code)
+            .field("verification_code", &"[redacted]")
             .finish()
     }
 }
@@ -1032,6 +1043,37 @@ mod tests {
     }
 
     #[test]
+    fn zero_entropy_mints_no_secret() {
+        // A source that reports success while writing only zeros
+        // must not mint a known session id, pairing secret,
+        // recipient token, or device id.
+        struct ZeroEntropy;
+        impl EntropySource for ZeroEntropy {
+            fn fill(&mut self, dest: &mut [u8]) -> bool {
+                dest.fill(0);
+                true
+            }
+        }
+        assert_eq!(
+            create_pairing_invite(&mut ZeroEntropy, ORIGIN, ACCOUNT_ID),
+            None
+        );
+        assert_eq!(random_pairing_device_id(&mut ZeroEntropy), None);
+        let mut hpke = FakeHpke::default();
+        assert_eq!(
+            create_pairing_recipient(&mut hpke, &mut ZeroEntropy, "Phone", None, None),
+            None
+        );
+        // Isolate the recipient-token draw: a real key pair, then
+        // an all-zero token.
+        let mut entropy = ScriptedEntropy::new(&[&[7u8; 32], &[0u8; 32]]);
+        assert_eq!(
+            create_pairing_recipient(&mut hpke, &mut entropy, "Phone", None, None),
+            None
+        );
+    }
+
+    #[test]
     fn debug_output_redacts_pairing_secrets() {
         let (_hpke, recipient, _invite) = recipient_with_invite();
         let shown = format!("{recipient:?}");
@@ -1043,6 +1085,7 @@ mod tests {
         assert!(!shown.contains("header.payload.signature"));
         assert!(!shown.contains(&transfer().key));
         assert!(!shown.contains(&transfer().salt));
+        assert!(!shown.contains("042731"));
         assert!(shown.contains("sync-user"));
     }
 

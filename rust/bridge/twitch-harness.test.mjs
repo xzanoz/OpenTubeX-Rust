@@ -263,3 +263,43 @@ test('duplicate nodes, invalid login, and secret shapes fail closed', async () =
   assert.equal(dry.status, 0, dry.stderr)
   assert.ok(!dry.stdout.includes('planted'))
 })
+
+test('singular errors, errored nodes, and id-less channels do not pass', async () => {
+  const home = await runRequest(
+    { name: 'home-streams', client: 'tv', url: 'https://gql.twitch.tv/gql', headers: {}, body: {} },
+    async () => Response.json({
+      error: { message: 'boom password: "planted horse"' },
+      data: { streams: { edges: [
+        { node: { id: '1', title: 'Bearer: planted-bearer' } },
+        { node: { id: '2', status: 'failed' } },
+        { node: { id: '0' } }
+      ] } }
+    }))
+  assert.equal(home.items, 1)
+  assert.equal(home.graphqlErrors.length, 1)
+  assert.ok(!JSON.stringify(home.sample).includes('planted'))
+  assert.ok(!home.graphqlErrors[0].includes('planted'))
+  assert.equal(harnessOk([
+    { name: 'home-streams', httpStatus: 200, items: home.items,
+      graphqlErrors: home.graphqlErrors },
+    { name: 'home-games', httpStatus: 200, items: 1, graphqlErrors: [] },
+    { name: 'channel:somechannel', httpStatus: 200, items: 0,
+      found: true, graphqlErrors: [] }
+  ]), false)
+  // An unknown result name is not evidence either.
+  assert.equal(harnessOk([
+    { name: 'home-streams', httpStatus: 200, items: 1, graphqlErrors: [] },
+    { name: 'home-games', httpStatus: 200, items: 1, graphqlErrors: [] },
+    { name: 'channel:somechannel', httpStatus: 200, items: 0,
+      found: true, graphqlErrors: [] },
+    { name: 'mystery', httpStatus: 200, items: 1, graphqlErrors: [] }
+  ]), false)
+
+  // A login echoed back without a valid user id is not found.
+  const channel = await runRequest(
+    { name: 'channel:somechannel', client: 'tv', url: 'https://gql.twitch.tv/gql', headers: {}, body: {} },
+    async () => Response.json({ data: { user: {
+      login: 'somechannel', videos: { edges: [] }
+    } } }))
+  assert.equal(channel.found, false)
+})
